@@ -49,7 +49,7 @@ where
     }
     #[cfg(not(feature = "auctioneer"))]
     {
-        let _ = deserializer;
+        drop(deserializer);
         Err(D::Error::custom(
             "AuctioneerUnavailable: [auctioneer] requires the auctioneer Cargo feature; internal execution remains unavailable",
         ))
