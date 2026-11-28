@@ -20,10 +20,15 @@ static VERSION_TEXT: LazyLock<String> = LazyLock::new(|| version_text(TS_GIT_VER
 
 fn version_text(source: Option<&str>) -> String {
     format!(
-        "package={} source={} target={} variant=default",
+        "package={} source={} target={} variant={}",
         env!("CARGO_PKG_VERSION"),
         source.unwrap_or("unknown"),
         env!("TRUSTED_SERVER__BUILD_TARGET"),
+        if trusted_server_core::auctioneer_policy::CONFIG_AVAILABLE {
+            "auctioneer-config"
+        } else {
+            "default"
+        },
     )
 }
 

@@ -283,6 +283,39 @@ debug = false
 provider = "pbs-main"
 ```
 
+## Auctioneer policy staging
+
+A build with the nondefault `auctioneer` Cargo feature accepts an optional
+`[auctioneer]` section using Auctioneer's shared operator policy and generated
+bidder settings. The existing `[auction]` section keeps Trusted Server routing
+and provider execution settings.
+
+```toml
+[auctioneer]
+schema_version = 1
+
+[auctioneer.account_defaults]
+debug_allow = false
+```
+
+For an authored leaf, `TRUSTED_SERVER__AUCTIONEER__ACCOUNT_DEFAULTS__DEBUG_ALLOW=true`
+overrides this value through the normal typed CLI pipeline. The loader does not
+create missing sections or leaves. `--no-env` preserves the file values; runtime
+instances read the resolved app-config blob.
+
+This is configuration staging with shared structural validation. Effective
+policy admission still requires Auctioneer's compiled defaults and selected
+catalog. Internal `execution = "auctioneer"` remains unavailable, including
+when a policy is present. Default builds reject an authored `[auctioneer]`
+section with `AuctioneerUnavailable`; they omit the absent section from blobs.
+The feature-enabled CLI reports `variant=auctioneer-config` in `ts --version`.
+Use matching feature-enabled binaries to stage and load these blobs, and restore
+a compatible blob before returning to a default binary. This staging variant is
+not an Auctioneer execution release.
+
+Bidder credential names in this section remain deferred references. They are
+not added to Trusted Server's eager static-secret resolver.
+
 ## Detailed Reference
 
 The sections below consolidate the full configuration reference on this page.

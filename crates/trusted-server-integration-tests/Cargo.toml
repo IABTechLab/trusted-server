@@ -8,6 +8,8 @@ publish = { workspace = true }
 version = { workspace = true }
 
 [features]
+# Stage the shared policy without enabling internal auction execution.
+auctioneer = ["trusted-server-core/auctioneer"]
 html-eof-runtime = []
 
 [[test]]

@@ -11,6 +11,10 @@ version = { workspace = true }
 name = "ts"
 path = "src/main.rs"
 
+[features]
+# Stage the shared policy without enabling internal auction execution.
+auctioneer = ["trusted-server-core/auctioneer"]
+
 [lints]
 workspace = true
 

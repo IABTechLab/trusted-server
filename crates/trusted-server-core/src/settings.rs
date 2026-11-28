@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq as _;
 use url::Url;
@@ -17,6 +17,7 @@ use validator::{Validate, ValidationError};
 
 use crate::asset_image_optimizer::image_optimizer_region;
 use crate::auction_config_types::AuctionConfig;
+use crate::auctioneer_policy::{AuctioneerConfig, deserialize_policy, validate_policy};
 use crate::cache_policy::{CachePolicy, CacheVisibility};
 use crate::consent_config::ConsentConfig;
 use crate::constants::INTERNAL_HEADERS;
@@ -3278,9 +3279,19 @@ fn validate_trust_header_collisions(settings: &Settings) -> Result<(), Validatio
     Ok(())
 }
 
+fn validate_settings_schema(settings: &Settings) -> Result<(), ValidationError> {
+    validate_trust_header_collisions(settings)?;
+    if let Some(policy) = &settings.auctioneer {
+        // A field custom validator attaches the serialized value to its error.
+        // Keep operator policy out of validation diagnostics.
+        validate_policy(policy)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
-#[validate(schema(function = validate_trust_header_collisions, skip_on_field_errors = false))]
+#[validate(schema(function = validate_settings_schema, skip_on_field_errors = false))]
 pub struct Settings {
     #[validate(nested)]
     pub publisher: Publisher,
@@ -3321,6 +3332,17 @@ pub struct Settings {
     #[serde(default)]
     #[validate(nested)]
     pub auction: AuctionConfig,
+    /// Optional shared Auctioneer operator policy, staged without local execution.
+    ///
+    /// Requires the nondefault `auctioneer` Cargo feature. Shared structural
+    /// checks run during validation; effective engine admission remains pending.
+    /// Absent policies stay omitted from existing config blobs.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_policy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auctioneer: Option<Arc<AuctioneerConfig>>,
     #[serde(default)]
     pub consent: ConsentConfig,
     #[serde(default)]
@@ -9938,5 +9960,204 @@ formats = [{{ width = 300, height = 250 }}]
                  Settings::ADMIN_ENDPOINTS — add it to ensure auth coverage"
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "auctioneer"))]
+mod auctioneer_configuration_tests {
+    use crate::config::TrustedServerAppConfig;
+    use crate::settings::Settings;
+    use crate::test_support::tests::{crate_test_settings_str, create_test_settings};
+    use serde_json::{Value, json};
+    use validator::Validate as _;
+
+    fn shared_policy() -> Value {
+        json!({
+            "schema_version": 1,
+            "account_defaults": { "debug_allow": false },
+            "bidders": {
+                "example-bidder": {
+                    "implementation": "rubicon",
+                    "settings": { "region": "na", "credentials_secret": "example-auctioneer-credential" }
+                }
+            },
+            "features": { "returnallbidstatus_default": false }
+        })
+    }
+
+    fn settings_with_policy(policy: Value) -> Value {
+        let mut data = serde_json::to_value(create_test_settings())
+            .expect("should serialize baseline settings");
+        data["auctioneer"] = policy;
+        data
+    }
+
+    #[test]
+    fn auctioneer_config_toml_and_json_round_trip_shared_policy() {
+        let text = format!(
+            "{}\n[auctioneer]\nschema_version = 1\n[auctioneer.account_defaults]\ndebug_allow = true\n[auctioneer.features]\nreturnallbidstatus_default = false\n",
+            crate_test_settings_str()
+        );
+        let settings =
+            Settings::from_toml(&text).expect("should parse the shared top-level policy");
+        let data = serde_json::to_value(&settings).expect("should serialize the typed policy");
+        assert_eq!(
+            data["auctioneer"]["schema_version"],
+            json!(1),
+            "should preserve the upstream schema version"
+        );
+        assert_eq!(
+            data["auctioneer"]["account_defaults"]["debug_allow"],
+            json!(true),
+            "should preserve the shared policy value"
+        );
+        let reconstructed = Settings::from_json_value(data.clone())
+            .expect("should load the same policy from a config blob value");
+        assert_eq!(
+            serde_json::to_value(reconstructed).expect("should serialize reconstructed settings"),
+            data,
+            "should preserve the canonical shared wire shape"
+        );
+    }
+
+    #[test]
+    fn auctioneer_config_preserves_generated_bidder_settings_and_redaction() {
+        let settings = Settings::from_json_value(settings_with_policy(shared_policy()))
+            .expect("should accept the actual generated bidder settings");
+        let policy: &crate::auctioneer_policy::AuctioneerConfig = settings
+            .auctioneer
+            .as_ref()
+            .expect("should contain the shared type")
+            .as_ref();
+        let _: &auctioneer_config::policy::OperatorPolicy<auctioneer_bidder::BidderSettings> =
+            policy;
+        let cloned = settings.clone();
+        assert!(
+            std::sync::Arc::ptr_eq(
+                settings.auctioneer.as_ref().expect("should contain policy"),
+                cloned.auctioneer.as_ref().expect("should retain policy")
+            ),
+            "should share the immutable upstream policy when settings are cloned"
+        );
+        let data = serde_json::to_value(&settings).expect("should serialize the shared model");
+        assert_eq!(
+            data["auctioneer"]["bidders"]["example-bidder"]["implementation"],
+            json!("rubicon"),
+            "should preserve the generated implementation tag"
+        );
+        assert_eq!(
+            data["auctioneer"]["bidders"]["example-bidder"]["settings"]["credentials_secret"],
+            json!("example-auctioneer-credential"),
+            "should retain a reference rather than resolving credentials"
+        );
+        assert!(
+            !format!("{settings:?}").contains("example-auctioneer-credential"),
+            "should use the shared policy's redacted Debug"
+        );
+    }
+
+    #[test]
+    fn auctioneer_config_absence_preserves_remote_only_output() {
+        let data = serde_json::to_value(create_test_settings())
+            .expect("should serialize baseline settings");
+        assert!(
+            data.get("auctioneer").is_none(),
+            "should omit the absent section from existing config blobs"
+        );
+        assert!(
+            serde_json::to_value(Settings::default())
+                .expect("should serialize defaults")
+                .get("auctioneer")
+                .is_none(),
+            "should not manufacture an Auctioneer policy"
+        );
+    }
+
+    #[test]
+    fn auctioneer_config_structural_validation_covers_all_settings_entry_points() {
+        let mut policy = shared_policy();
+        policy["account_defaults"]["bid_rounding"] = json!("");
+        let data = settings_with_policy(policy);
+        let raw: Settings = serde_json::from_value(data.clone())
+            .expect("should deserialize shape before structural validation");
+        let error = raw
+            .validate()
+            .expect_err("should apply shared structural validation to direct Settings validation");
+        assert!(
+            !format!("{error:?}").contains("example-auctioneer-credential"),
+            "should keep shared policy values out of validation errors"
+        );
+        assert!(
+            TrustedServerAppConfig::new(raw).is_err(),
+            "should apply shared validation to programmatic CLI config"
+        );
+        assert!(
+            Settings::from_json_value(data).is_err(),
+            "should apply shared validation to runtime JSON loading"
+        );
+    }
+
+    #[test]
+    fn auctioneer_config_reuses_upstream_version_and_unknown_field_checks() {
+        Settings::from_json_value(settings_with_policy(shared_policy()))
+            .expect("should accept the positive control first");
+        for policy in [
+            json!({"schema_version": 2}),
+            json!({"schema_version": 1, "unknown": true}),
+            json!([1]),
+            json!({"schema_version": 1, "host": []}),
+            json!({"schema_version": 1, "account_defaults": []}),
+            Value::Null,
+        ] {
+            assert!(
+                Settings::from_json_value(settings_with_policy(policy)).is_err(),
+                "should reject unsupported versions, fields, positional arrays and null policies"
+            );
+        }
+    }
+
+    #[test]
+    fn auctioneer_config_does_not_change_remote_routing_or_enable_internal_execution() {
+        let baseline = create_test_settings();
+        let settings = Settings::from_json_value(settings_with_policy(shared_policy()))
+            .expect("should stage a typed policy with existing remote settings");
+        assert_eq!(
+            serde_json::to_value(&settings.auction).expect("should serialize effective TS routing"),
+            serde_json::to_value(&baseline.auction).expect("should serialize baseline routing"),
+            "should keep TS execution and routing independent of policy presence"
+        );
+        let mut data = serde_json::to_value(settings).expect("should serialize staged settings");
+        data["auction"]["providers"] = json!({"example-provider":{"execution":"auctioneer"}});
+        let error = Settings::from_json_value(data)
+            .expect_err("should refuse unavailable internal execution");
+        assert!(
+            format!("{error:?}").contains("AuctioneerUnavailable"),
+            "should preserve the execution barrier with a valid shared policy"
+        );
+    }
+}
+
+#[cfg(all(test, not(feature = "auctioneer")))]
+mod auctioneer_feature_off_tests {
+    use super::*;
+    use crate::test_support::tests::create_test_settings;
+    use serde_json::json;
+
+    #[test]
+    fn auctioneer_config_absence_preserves_default_blobs() {
+        let settings = create_test_settings();
+        let mut data = serde_json::to_value(&settings).expect("should serialize baseline settings");
+        assert!(
+            data.get("auctioneer").is_none(),
+            "should omit an absent policy"
+        );
+        Settings::from_json_value(data.clone()).expect("should load a remote-only blob");
+        data["auctioneer"] = json!({"schema_version": 1});
+        let error = Settings::from_json_value(data)
+            .expect_err("should reject policy without compiled support");
+        assert!(
+            format!("{error:?}").contains("AuctioneerUnavailable"),
+            "should identify the missing feature"
+        );
     }
 }

@@ -840,3 +840,260 @@ fn config_validate_and_push_reject_unknown_integration_ids_and_fields() {
         }
     }
 }
+
+fn load_pushed_auctioneer_settings(
+    project: &MigratedProject,
+) -> trusted_server_core::settings::Settings {
+    let path = project
+        .directory
+        .path()
+        .join(".edgezero/local-config-trusted_server_config.json");
+    let store: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).expect("should read pushed config store"))
+            .expect("should decode config store");
+    let encoded = store
+        .as_object()
+        .and_then(|entries| entries.values().next())
+        .and_then(serde_json::Value::as_str)
+        .expect("should retain the actual blob envelope");
+    let value = Some("example-resolved-secret-at-least-thirty-two-bytes");
+    temp_env::with_vars(
+        [
+            (
+                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PROXY_SECRET",
+                value,
+            ),
+            (
+                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_EC_PASSPHRASE",
+                value,
+            ),
+            (
+                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PARTNER_TOKEN_ALPHA",
+                Some("example-partner-alpha-resolved-secret-at-least-32-bytes"),
+            ),
+            (
+                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PARTNER_TOKEN_BRAVO",
+                Some("example-partner-bravo-resolved-secret-at-least-32-bytes"),
+            ),
+            (
+                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_ADMIN_PASSWORD",
+                value,
+            ),
+        ],
+        || {
+            trusted_server_core::config_payload::settings_from_config_blob(
+            encoded,
+            &trusted_server_adapter_axum::platform::AxumPlatformSecretStore,
+            &trusted_server_core::platform::StoreName::from("trusted_server_secrets"),
+        ).expect("should verify the actual pushed envelope and resolve host credentials before loading shared settings")
+        },
+    )
+}
+
+#[cfg(feature = "auctioneer")]
+mod auctioneer_configuration_tests {
+    use super::*;
+    const AUCTIONEER_DEBUG_ENV: &str = "TRUSTED_SERVER__AUCTIONEER__ACCOUNT_DEFAULTS__DEBUG_ALLOW";
+
+    fn auctioneer_config_project(debug_leaf: bool) -> MigratedProject {
+        let project = migrated_project();
+        let mut document = fs::read_to_string(&project.config_path)
+            .expect("should read config")
+            .parse::<DocumentMut>()
+            .expect("should parse config");
+        document["auctioneer"] = toml_edit::table();
+        document["auctioneer"]["schema_version"] = value(1);
+        if debug_leaf {
+            document["auctioneer"]["account_defaults"] = toml_edit::table();
+            document["auctioneer"]["account_defaults"]["debug_allow"] = value(false);
+            document["auctioneer"]["account_defaults"]["bid_rounding"] = value("down");
+        }
+        fs::write(&project.config_path, document.to_string()).expect("should write shared policy");
+        project
+    }
+
+    fn read_pushed_config(project: &MigratedProject) -> serde_json::Value {
+        let path = project
+            .directory
+            .path()
+            .join(".edgezero/local-config-trusted_server_config.json");
+        let store: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(path).expect("should read local config store"),
+        )
+        .expect("should decode local store");
+        let encoded = store
+            .as_object()
+            .and_then(|entries| entries.values().next())
+            .and_then(serde_json::Value::as_str)
+            .expect("should retain an encoded config blob");
+        let envelope: serde_json::Value =
+            serde_json::from_str(encoded).expect("should decode config envelope");
+        envelope["data"].clone()
+    }
+
+    #[test]
+    fn auctioneer_config_scalar_overlay_survives_push_and_runtime_shape_loading() {
+        let project = auctioneer_config_project(true);
+        let data = pushed_config_with_env(&project, AUCTIONEER_DEBUG_ENV, "true");
+        assert_eq!(
+            data["auctioneer"]["account_defaults"]["debug_allow"], true,
+            "should apply the generic nested environment override"
+        );
+        let settings = load_pushed_auctioneer_settings(&project);
+        assert_eq!(
+            serde_json::to_value(settings).expect("should serialize runtime settings")["auctioneer"]
+                ["account_defaults"]["debug_allow"],
+            true,
+            "should preserve the override through runtime shape loading"
+        );
+    }
+
+    #[test]
+    fn auctioneer_config_no_env_retains_authored_shared_value() {
+        let project = auctioneer_config_project(true);
+        let output = Command::new(env!("CARGO_BIN_EXE_ts"))
+            .args(["config", "push", "--adapter", "axum", "--manifest"])
+            .arg(&project.manifest_path)
+            .arg("--app-config")
+            .arg(&project.config_path)
+            .args(["--yes", "--no-diff", "--no-env"])
+            .current_dir(project.directory.path())
+            .env(AUCTIONEER_DEBUG_ENV, "true")
+            .output()
+            .expect("should run push with overlays disabled");
+        assert!(
+            output.status.success(),
+            "should accept the shared policy without the override: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            read_pushed_config(&project)["auctioneer"]["account_defaults"]["debug_allow"],
+            false,
+            "should retain the authored value under --no-env"
+        );
+    }
+
+    #[test]
+    fn auctioneer_config_overlays_do_not_create_absent_sections_or_leaves() {
+        let missing_section = migrated_project();
+        let data = pushed_config_with_env(&missing_section, AUCTIONEER_DEBUG_ENV, "true");
+        assert!(
+            data.get("auctioneer").is_none(),
+            "should preserve remote-only output when the section is absent"
+        );
+        let missing_leaf = auctioneer_config_project(false);
+        let data = pushed_config_with_env(&missing_leaf, AUCTIONEER_DEBUG_ENV, "true");
+        assert!(
+            data["auctioneer"]["account_defaults"]
+                .get("debug_allow")
+                .is_none(),
+            "should preserve the existing-leaf overlay contract"
+        );
+    }
+
+    #[test]
+    fn auctioneer_config_invalid_overlays_preserve_published_configuration() {
+        let project = auctioneer_config_project(true);
+        pushed_config_with_env(&project, AUCTIONEER_DEBUG_ENV, "false");
+        let store = project
+            .directory
+            .path()
+            .join(".edgezero/local-config-trusted_server_config.json");
+        let previous = fs::read(&store).expect("should read accepted config bytes");
+        for (key, raw) in [
+            (AUCTIONEER_DEBUG_ENV, "not-a-boolean"),
+            (
+                "TRUSTED_SERVER__AUCTIONEER__ACCOUNT_DEFAULTS__BID_ROUNDING",
+                "",
+            ),
+            ("TRUSTED_SERVER__AUCTIONEER__SCHEMA_VERSION", "2"),
+        ] {
+            for operation in ["validate", "push"] {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_ts"));
+                command
+                    .args(["config", operation, "--manifest"])
+                    .arg(&project.manifest_path)
+                    .arg("--app-config")
+                    .arg(&project.config_path)
+                    .current_dir(project.directory.path())
+                    .env(key, raw);
+                if operation == "push" {
+                    command.args(["--adapter", "axum", "--yes", "--no-diff"]);
+                }
+                let output = command
+                    .output()
+                    .expect("should run shared config validation");
+                assert!(
+                    !output.status.success(),
+                    "should reject invalid shared policy during {operation}"
+                );
+                assert_eq!(
+                    fs::read(&store).expect("should read the retained config store"),
+                    previous,
+                    "should preserve accepted bytes after a rejected {operation}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn auctioneer_config_effective_feature_controls_authored_section() {
+    let project = migrated_project();
+    pushed_config_with_env(&project, REWRITE_ENV, "true");
+    let store = project
+        .directory
+        .path()
+        .join(".edgezero/local-config-trusted_server_config.json");
+    let previous = fs::read(&store).expect("should read baseline config bytes");
+    let mut document = fs::read_to_string(&project.config_path)
+        .expect("should read config")
+        .parse::<DocumentMut>()
+        .expect("should parse config");
+    document["auctioneer"] = toml_edit::table();
+    document["auctioneer"]["schema_version"] = value(1);
+    fs::write(&project.config_path, document.to_string()).expect("should author shared policy");
+    for operation in ["validate", "push"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ts"));
+        command
+            .args(["config", operation, "--manifest"])
+            .arg(&project.manifest_path)
+            .arg("--app-config")
+            .arg(&project.config_path)
+            .current_dir(project.directory.path());
+        if operation == "push" {
+            command.args(["--adapter", "axum", "--yes", "--no-diff"]);
+        }
+        let output = command
+            .output()
+            .expect("should validate authored policy without compiled support");
+        let available = trusted_server_core::auctioneer_policy::CONFIG_AVAILABLE;
+        assert_eq!(
+            output.status.success(),
+            available,
+            "should follow the effective core feature during {operation}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !available {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("AuctioneerUnavailable"),
+                "should identify the feature boundary during {operation}"
+            );
+        }
+        if !available || operation == "validate" {
+            assert_eq!(
+                fs::read(&store).expect("should read baseline config"),
+                previous,
+                "should preserve accepted bytes when no new policy was published"
+            );
+        }
+    }
+    if trusted_server_core::auctioneer_policy::CONFIG_AVAILABLE {
+        let data = pushed_config_with_env(&project, REWRITE_ENV, "true");
+        assert_eq!(
+            data["auctioneer"]["schema_version"], 1,
+            "should publish the shared policy under the effective core feature"
+        );
+        load_pushed_auctioneer_settings(&project);
+    }
+}
