@@ -1,4 +1,4 @@
-name: "Run Format"
+name: 'Run Format'
 
 on:
   push:
@@ -55,8 +55,11 @@ jobs:
         with:
           node-version-file: .tool-versions
 
+      - name: Lint the policy test selection helper
+        run: shellcheck scripts/test-auctioneer-config.sh
+
       - name: Test the guard
-        run: node --test scripts/check-ci-node-pin.test.mjs
+        run: node --test scripts/check-ci-node-pin.test.mjs scripts/test-auctioneer-config.test.mjs
 
       # Every job that compiles trusted-server-core also runs the TSJS build, so
       # it must set up the `.tool-versions` Node first (see issue #1204).
@@ -99,7 +102,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           target: wasm32-wasip1,wasm32-unknown-unknown
-          components: "clippy, rustfmt"
+          components: 'clippy, rustfmt'
           cache-key: cargo-clippy
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
@@ -148,6 +151,9 @@ jobs:
       - name: Run host-target core build-digest test clippy
         run: cargo clippy --package trusted-server-core --target x86_64-unknown-linux-gnu --test template_build_digest -- -D warnings
 
+      - name: Lint native core policy-staging code and tests
+        run: cargo clippy --locked --package trusted-server-core --target x86_64-unknown-linux-gnu --features auctioneer --all-targets -- -D warnings
+
   format-typescript:
     runs-on: ubuntu-latest
     defaults:
@@ -167,7 +173,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
-          cache: "npm"
+          cache: 'npm'
           cache-dependency-path: crates/trusted-server-js/lib/package.json
 
       - name: Install dependencies
@@ -198,7 +204,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
-          cache: "npm"
+          cache: 'npm'
           cache-dependency-path: docs/package.json
 
       - name: Install dependencies
