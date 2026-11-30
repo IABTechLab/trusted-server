@@ -71,9 +71,11 @@ The server will be available at `http://localhost:7676`.
 
 No Fastly account, CLI, or Viceroy needed. Runs natively on your machine.
 
-The Axum adapter reads the EdgeZero config blob and secret store from
-environment variables — it does **not** auto-load `.env` files. You must export
-the variables into your shell before starting the server.
+The Axum adapter reads the pushed config envelope from a local config
+directory and its secret values from environment variables. It validates both
+before it listens and exits with status 1 if either is missing or invalid. It
+does **not** auto-load `.env` files, so export the variables into your shell
+before starting the server.
 
 ```bash
 # Create the local app config and apply the non-secret development overlay.
@@ -86,17 +88,15 @@ export TRUSTED_SERVER__PUBLISHER__PUBLIC_ORIGIN=http://localhost:8787
 unset EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME
 unset EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__KEY
 
-# Create the local blob-backed config-store entry.
+# Write the local config envelope to .edgezero/ and point the server at it.
 ts config push --adapter axum --local --yes
-export TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG="$(
-  jq -r '.trusted_server_config' .edgezero/local-config-trusted_server_config.json
-)"
+export EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero"
 
 # Populate the three secret references from the starter config for this shell.
 # Use stable values only if you need existing proxy URLs or EC IDs to remain valid.
-export TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_PUBLISHER_PROXY_SECRET="$(openssl rand -base64 32)"
-export TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_EC_PASSPHRASE="$(openssl rand -base64 32)"
-export TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_HANDLER_PASSWORD="$(openssl rand -base64 32)"
+export EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET="$(openssl rand -base64 32)"
+export EDGEZERO__SECRETS__EC_PASSPHRASE="$(openssl rand -base64 32)"
+export EDGEZERO__SECRETS__HANDLER_PASSWORD="$(openssl rand -base64 32)"
 
 # Build and start the dev server in the same shell.
 cargo run -p trusted-server-adapter-axum
@@ -109,28 +109,27 @@ set `EDGEZERO__ADAPTER__PORT=<port>` before `cargo run` and set
 
 **Environment variable conventions used by the Axum adapter:**
 
-| Purpose            | Pattern                               | Example                                                               |
-| ------------------ | ------------------------------------- | --------------------------------------------------------------------- |
-| Config store value | `TRUSTED_SERVER_CONFIG_{STORE}_{KEY}` | `TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG=…` |
-| Secret store value | `TRUSTED_SERVER_SECRET_{STORE}_{KEY}` | `TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_PROXY_KEY=…`            |
+| Purpose            | Variable                        | Example                                          |
+| ------------------ | ------------------------------- | ------------------------------------------------ |
+| Config directory   | `EDGEZERO__ADAPTER__CONFIG_DIR` | `EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero"` |
+| Secret store value | `EDGEZERO__SECRETS__{KEY}`      | `EDGEZERO__SECRETS__EC_PASSPHRASE=…`             |
 
-The repeated `TRUSTED_SERVER_CONFIG` segments in the example are intentional:
-`TRUSTED_SERVER_CONFIG_` is the adapter prefix, followed by the resolved store
-name and blob key. Both default to `[stores.config].default` in `edgezero.toml`,
-currently `trusted_server_config`. The commands above assume that repository
-default and clear any name/key overrides left in the shell.
+`EDGEZERO__ADAPTER__CONFIG_DIR` must be an existing absolute directory. The
+server reads `local-config-trusted_server_config.json` from it, the file
+`ts config push --local` writes, and takes the envelope at the
+`trusted_server_config` key. Both names come from `[stores.config].default` in
+`edgezero.toml`. The commands above assume that repository default and clear
+any name/key overrides left in the shell. If you set
+`EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__KEY`, pass the same `--key`
+to `ts config push`. The local JSON filename always uses the logical store ID.
 
-If you customize the defaults or use `EDGEZERO__STORES__CONFIG__<ID>__NAME` or
-`__KEY`, adjust the exported variable's store/key segments and the `jq` key to
-match. Pass a matching `--key` to `ts config push` when overriding the runtime
-key. The local JSON filename still uses the logical store ID, even with a
-physical-name override.
-
-The config-store value is the verified app-config blob. Secret-store values are
-looked up by the key names in that blob. Store names and key names are uppercased
-with hyphens, dots, and spaces replaced by underscores. The quick-start exports
-ephemeral secret-store values only into the current shell; do not put secret
-values in the TOML config, config-store blob, or a source-controlled environment
+Secret values are looked up by the key names in the pushed config. Each key maps
+to `EDGEZERO__SECRETS__` followed by the key in ASCII uppercase. The server reads
+only the secrets the config references, once at startup; restart it after
+changing the config or a secret. Legacy `TRUSTED_SERVER_CONFIG_*` and
+`TRUSTED_SERVER_SECRET_*` variables and `PORT` are not read. The quick-start
+exports ephemeral secret values only into the current shell; do not put secret
+values in the TOML config, the pushed config, or a source-controlled environment
 file.
 
 > **Dev server limitations:** The Axum adapter does not support KV store,
