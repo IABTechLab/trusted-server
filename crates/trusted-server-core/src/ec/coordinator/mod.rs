@@ -280,6 +280,13 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         entry: Option<&KvEntry>,
         now: UnixSeconds,
     ) -> (Vec<SourceDomain>, bool) {
+        // A failed refresh must also wait, even while its stored UID is live.
+        if entry
+            .and_then(|entry| entry.retry_after.get(&registered.id))
+            .is_some_and(|until| *until > now.get())
+        {
+            return (Vec::new(), false);
+        }
         let capabilities = registered.provider.capabilities();
         let mut input_blocked = false;
         let mut due = Vec::new();
@@ -652,15 +659,20 @@ mod tests {
     use super::*;
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::TcfConsent;
+    use crate::ec::coordinator::transport::OutboundLookupTransport;
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, UidValue};
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvRefresh, KvUid};
+    use crate::ec::page_load::{NavigationPermit, RowChange};
     use crate::ec::provider::{
         EidLevelFields, EidShape, ProviderCapabilities, ProviderEid, ProviderError, ProviderExpiry,
         ProviderRequest, ProviderUid, SourceCapability,
     };
+    use crate::ec::write_plan::{WritePlanInput, plan_write};
     use crate::error::TrustedServerError;
     use crate::settings::EcPartner;
+    use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
+    use edgezero_core::error::EdgeError;
     use std::borrow::Cow;
     use std::cell::RefCell;
     use std::num::NonZeroUsize;
@@ -928,6 +940,290 @@ mod tests {
             graph.create(EC_ID, entry).await.expect("should seed");
             graph.load_snapshot(EC_ID).await
         })
+    }
+
+    fn retry_navigation(
+        coordinator: &ProviderCoordinator<EchoProvider>,
+        transport: &OutboundLookupTransport,
+        clock: &TestClock,
+        snapshot: &EcKvSnapshot,
+        now: UnixSeconds,
+    ) -> LookupResults {
+        let context = LookupContext {
+            ec_id: EC_ID,
+            snapshot,
+            minted_entry: None,
+            consent: &granting(),
+            client: ClientSignals {
+                ip: None,
+                user_agent: None,
+            },
+            publisher_domain: "www.example.com",
+            rate_limiter: &Limiter(false),
+            now,
+        };
+        clock.drive(async {
+            let pending = coordinator.dispatch(transport, &context).await;
+            coordinator.collect(transport, pending).await
+        })
+    }
+
+    fn assert_retry_suppression(script: ScriptedReply, expected: LookupStatus, seconds: u64) {
+        // Arrange: use the same fake clock and outbound client as the transport tests.
+        let clock = TestClock::new();
+        let started = clock.monotonic_clock().now();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            http::Method::GET,
+            "https://ids.example.com/lookup?due=1",
+            script,
+        );
+        client.respond_to(
+            http::Method::GET,
+            "https://ids.example.com/lookup?due=1",
+            ScriptedReply::status(http::StatusCode::OK).body(&b"p-1"[..]),
+        );
+        let transport = OutboundLookupTransport::new(&client.http_client());
+        let coordinator = coordinator("");
+        let graph = KvIdentityGraph::in_memory("retry");
+        let initial = live_row();
+        clock
+            .drive(graph.create(EC_ID, initial.entry_for(EC_ID).expect("should hold a row")))
+            .expect("should seed row");
+        let snapshot = clock.drive(graph.load_snapshot(EC_ID));
+        let now = UnixSeconds::new(1000);
+
+        // Act: collect and persist the first navigation's lookup.
+        let results = retry_navigation(&coordinator, &transport, &clock, &snapshot, now);
+        assert_eq!(
+            only_status(&results),
+            expected,
+            "should exercise the intended outcome"
+        );
+        let change = plan_write(&WritePlanInput {
+            ec_id: EC_ID,
+            snapshot: &snapshot,
+            new_entry: None,
+            browser_ingest: &[],
+            lookups: &results,
+            registry: &partners(),
+            now,
+        })
+        .expect("should persist retry-after even without any IDs");
+        let permit = NavigationPermit::for_test()
+            .confirm(http::StatusCode::OK)
+            .expect("should permit a document write");
+        let entry = clock
+            .drive(graph.commit_page_load(permit, EC_ID, change))
+            .expect("should persist the retry-after");
+        let json = serde_json::to_value(&entry).expect("should serialize row");
+        assert_eq!(
+            json["retry_after"]["example-provider"],
+            1000 + seconds,
+            "should use the approved duration for this outcome"
+        );
+        let snapshot = clock.drive(graph.load_snapshot(EC_ID));
+
+        // Assert: even the last second before expiry makes no vendor call or write.
+        let elapsed = clock
+            .monotonic_clock()
+            .now()
+            .saturating_duration_since(started);
+        clock.advance(Duration::from_secs(seconds - 1).saturating_sub(elapsed));
+        let skipped = retry_navigation(
+            &coordinator,
+            &transport,
+            &clock,
+            &snapshot,
+            UnixSeconds::new(1000 + seconds - 1),
+        );
+        assert_eq!(
+            only_status(&skipped),
+            LookupStatus::Skipped(SkipReason::NotDue),
+            "should suppress the next navigation while retry-after is live"
+        );
+        assert_eq!(
+            client.requests().len(),
+            1,
+            "should make only the first vendor call"
+        );
+        assert!(
+            plan_write(&WritePlanInput {
+                ec_id: EC_ID,
+                snapshot: &snapshot,
+                new_entry: None,
+                browser_ingest: &[],
+                lookups: &skipped,
+                registry: &partners(),
+                now: UnixSeconds::new(1000 + seconds - 1),
+            })
+            .is_none(),
+            "should not renew retry-after from a cached skip"
+        );
+
+        // Act: at the exact deadline the source is due and the provider succeeds.
+        clock.advance(Duration::from_secs(1));
+        let found = retry_navigation(
+            &coordinator,
+            &transport,
+            &clock,
+            &snapshot,
+            UnixSeconds::new(1000 + seconds),
+        );
+        assert!(
+            matches!(only_status(&found), LookupStatus::Found { .. }),
+            "should call the provider again at expiry"
+        );
+        assert_eq!(client.requests().len(), 2, "should call again after expiry");
+        let Some(RowChange::Update { entry, .. }) = plan_write(&WritePlanInput {
+            ec_id: EC_ID,
+            snapshot: &snapshot,
+            new_entry: None,
+            browser_ingest: &[],
+            lookups: &found,
+            registry: &partners(),
+            now: UnixSeconds::new(1000 + seconds),
+        }) else {
+            panic!("should plan the successful update")
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "p-1",
+            "should keep the successful result"
+        );
+        assert!(
+            serde_json::to_value(entry)
+                .expect("should serialize")
+                .get("retry_after")
+                .is_none(),
+            "should clear retry-after after success"
+        );
+    }
+
+    #[test]
+    fn no_match_retry_after_suppresses_204_and_404_until_expiry() {
+        for status in [http::StatusCode::NO_CONTENT, http::StatusCode::NOT_FOUND] {
+            assert_retry_suppression(
+                ScriptedReply::status(status),
+                LookupStatus::NoMatch,
+                60 * 60,
+            );
+        }
+    }
+
+    #[test]
+    fn error_retry_after_suppresses_http_transport_and_parse_failures_until_expiry() {
+        assert_retry_suppression(
+            ScriptedReply::status(http::StatusCode::BAD_GATEWAY),
+            LookupStatus::HttpError(http::StatusCode::BAD_GATEWAY),
+            5 * 60,
+        );
+        assert_retry_suppression(
+            ScriptedReply::error(EdgeError::bad_request("example failure")),
+            LookupStatus::TransportFailed,
+            5 * 60,
+        );
+        assert_retry_suppression(
+            ScriptedReply::status(http::StatusCode::OK).body(&b"\xff"[..]),
+            LookupStatus::InvalidResponse,
+            5 * 60,
+        );
+    }
+
+    #[test]
+    fn timeout_retry_after_suppresses_the_provider_until_expiry() {
+        assert_retry_suppression(
+            ScriptedReply::status(http::StatusCode::OK).after(Duration::from_secs(1)),
+            LookupStatus::Timeout,
+            5 * 60,
+        );
+    }
+
+    #[test]
+    fn retry_after_suppresses_a_due_refresh_only_for_its_provider() {
+        let coordinator = coordinator("");
+        let mut snapshot = snapshot_holding(refreshable_record(900));
+        let EcKvSnapshot::Present { entry, .. } = &mut snapshot else {
+            panic!("should hold a row");
+        };
+        // An unrelated provider's backoff must not suppress this refresh.
+        entry
+            .retry_after
+            .insert(ProviderId::new("other-provider"), 2000);
+        let transport = CannedTransport::new(ok_reply);
+        assert!(
+            matches!(
+                only_status(&run(&coordinator, &transport, &snapshot, &granting())),
+                LookupStatus::Found { .. }
+            ),
+            "should refresh despite another provider's retry"
+        );
+        let EcKvSnapshot::Present { entry, .. } = &mut snapshot else {
+            panic!("should hold a row");
+        };
+        entry
+            .retry_after
+            .insert(ProviderId::new("example-provider"), 1001);
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::NotDue),
+            "should suppress even a refresh-due live UID"
+        );
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should send only the unblocked refresh"
+        );
+    }
+
+    #[test]
+    fn after_response_retry_after_suppresses_the_next_navigation() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            http::Method::GET,
+            "https://ids.example.com/lookup?due=1",
+            ScriptedReply::status(http::StatusCode::NO_CONTENT),
+        );
+        let transport = OutboundLookupTransport::new(&client.http_client());
+        let coordinator = coordinator("");
+        let graph = KvIdentityGraph::in_memory("after-response-retry-navigation");
+        let initial = live_row();
+        clock
+            .drive(graph.create(EC_ID, initial.entry_for(EC_ID).expect("should hold row")))
+            .expect("should seed row");
+        let snapshot = clock.drive(graph.load_snapshot(EC_ID));
+        let now = UnixSeconds::new(crate::ec::current_timestamp());
+        let results = retry_navigation(&coordinator, &transport, &clock, &snapshot, now);
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::NoMatch,
+            "should exercise a real miss"
+        );
+        let outcome = clock.drive(crate::ec::after_response::commit_after_response_lookups(
+            &graph,
+            crate::ec::page_load::AfterResponseWrite::for_test(),
+            &partners(),
+            EC_ID,
+            &results,
+        ));
+        assert_eq!(
+            outcome,
+            crate::ec::after_response::AfterResponseOutcome::Written,
+            "should persist retry memory in the follow-up write"
+        );
+        let snapshot = clock.drive(graph.load_snapshot(EC_ID));
+        let results = retry_navigation(&coordinator, &transport, &clock, &snapshot, now);
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::NotDue),
+            "should suppress a later navigation after an after-response miss"
+        );
+        assert_eq!(
+            client.requests().len(),
+            1,
+            "should make one vendor call across both navigations"
+        );
     }
 
     #[test]

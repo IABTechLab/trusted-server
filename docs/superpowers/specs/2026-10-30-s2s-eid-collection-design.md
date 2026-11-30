@@ -76,7 +76,7 @@ These were agreed before drafting and are binding on the rest of the spec.
 | --- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | D1  | Which request may write   | Only the top-level document navigation. `/auction`, `/_ts/page-bids` and integration-proxy requests never write KV.                                                                                        |
 | D2  | Provider timing           | Provider requests start when the navigation starts, run concurrently with the origin fetch, and are collected within a shared total budget of about 200 ms. Their results join the navigation's write.     |
-| D3  | Which navigations look up | Any navigation where an enabled provider has a due source (missing or expired UID). No-match results are not cached in V1.                                                                                 |
+| D3  | Which navigations look up | Any navigation where an enabled provider has a due source (missing or expired UID). NoMatch and failures suppress the provider until its stored retry-after expires (§8.3).                                |
 | D4  | Failed write              | Not retried in that page load. KV and the mirror cookie stay unchanged. A new EC is not issued if its row was not created. The next navigation is a new page load and may write.                           |
 | D5  | Availability              | Provider IDs are guaranteed to `/auction` from the next page load. On the same page they are used if the write already completed.                                                                          |
 | D6  | Mirror cookie             | JavaScript-readable. Holds provider-owned UIDs of `bidstream_enabled` sources only. Never trusted by the server over KV. Filled deterministically up to its size limit.                                    |
@@ -1269,7 +1269,20 @@ For each provider with a `Found` outcome and each source in its response:
 - The validated entries replace every UID of that source in the row, including
   unowned ones (D8). Each written UID records `owner` and `exp`.
 - Sources the provider claims but did not return stay unchanged.
-- `NoMatch`, failures, timeouts and skipped providers leave the row unchanged.
+- `NoMatch` records one hour of per-provider retry memory in `retry_after`;
+  failures (request-build, transport, HTTP and parse errors) and timeouts
+  record five minutes. This includes an empty validated result classified as
+  `NoMatch`. Five minutes allows recovery from transient failures, while an
+  hour reduces repeated anonymous misses at the cost of slower discovery of
+  a newly available ID. Both collection phases persist this state. These
+  outcomes do not clear stored IDs themselves; existing expiry pruning and
+  the row-size cap still apply. A live deadline suppresses every source of that
+  provider, refreshes included; the provider becomes due again at expiry.
+  `Found` and fresh `OptedOut` clear its retry state. Skips neither create nor
+  renew it. Rows without the field default to empty state; older readers
+  ignore the field and discard it on rewrite, losing suppression on rollback.
+  #1488 is gated on #1547; the optional hourly rate limit remains unlimited
+  by default.
 - `OptedOut` (a refresh reply, or from F1 a cookie) clears every source the provider
   claims and records the opt-out in the row's `opt_outs` map for 30 days. Until
   it lapses the provider is skipped as `skipped_opted_out` and not called, and

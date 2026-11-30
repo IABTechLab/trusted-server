@@ -967,6 +967,22 @@ When a provider reports an opt-out, its sources are cleared and the row
 remembers the opt-out for 30 days. The provider is not called for that EC
 again until the 30 days pass.
 
+A `NoMatch` result (including 404/204 in the core framework) records a
+per-provider retry-after for one hour. A request-build, transport, HTTP or
+parse failure, or a timeout, records five minutes instead. Five minutes allows
+recovery from transient failures; an hour reduces repeated anonymous misses,
+at the cost of delaying discovery of a newly available ID. These intervals
+apply to both page and after-response collection. The lookup outcome itself
+does not clear stored IDs; existing expiry pruning and the row-size cap still
+apply. While the retry-after is live the provider is skipped, including refresh
+lookups. At its deadline the provider becomes eligible again. A successful
+result or a fresh opt-out clears that provider's retry-after; ordinary skips
+never renew it.
+
+The first vendor implementation PR (#1488) is gated on the retry-after fix
+(#1547). The optional `rate_limit_per_hour` default remains unlimited; it is a
+separate traffic control, shared by ECs behind one IP.
+
 | Field                 | Type    | Required | Description                                                             |
 | --------------------- | ------- | -------- | ----------------------------------------------------------------------- |
 | `id`                  | String  | Yes      | Stable provider ID used in logs, metrics and KV ownership               |
@@ -1039,7 +1055,10 @@ budget to a non-default value, cannot be loaded by a build from before
 identity providers. Roll the runtime back only with a blob that leaves them
 out. Rows holding a provider UID over 512 bytes also fail to load on such a
 build, and an older writer drops a row's `eids` and provider opt-outs when it
-rewrites the row.
+rewrites the row. Rows without `retry_after` load with empty retry state.
+Builds from before the retry-after fix ignore the new field and discard it
+when rewriting a row, so rollback or mixed-version writers lose retry
+suppression even though the row remains readable.
 :::
 
 ### Field Details
