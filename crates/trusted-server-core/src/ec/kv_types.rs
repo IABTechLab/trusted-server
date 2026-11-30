@@ -14,9 +14,10 @@ use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
 use super::eid_types::{
-    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
-    UnixSeconds, optional_exp,
+    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, MatchMethod, ProviderId,
+    RawJson, UidValue, UnixSeconds, optional_exp,
 };
+use super::registry::ConfiguredProviders;
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -230,6 +231,35 @@ impl KvPartnerId {
             .any(|uid| uid.owner() == Some(owner) && uid.refresh_due(now))
     }
 
+    /// Whether this owner has a live UID, respecting the framework cap.
+    pub(crate) fn has_live_uid_for(
+        &self,
+        owner: &ProviderId,
+        created: u64,
+        now: UnixSeconds,
+    ) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.owner() == Some(owner) && uid.bounded_expiry(created).is_live(now))
+    }
+
+    /// Filters full-fidelity UIDs without falling back to their stale alias.
+    pub(crate) fn retain_uids(&mut self, mut keep: impl FnMut(&KvUid) -> bool) {
+        if self.eids.is_empty() {
+            return;
+        }
+        for eid in &mut self.eids {
+            eid.uids.retain(&mut keep);
+        }
+        self.eids.retain(|eid| !eid.uids.is_empty());
+        self.uid = self
+            .eids
+            .first()
+            .and_then(|eid| eid.uids.first())
+            .map_or_else(String::new, |uid| uid.id().as_str().to_owned());
+    }
+
     /// Whether the record holds a UID that may be served at `now`.
     #[must_use]
     pub fn has_live_uid(&self, now: UnixSeconds) -> bool {
@@ -409,6 +439,10 @@ pub struct KvUid {
     ext: Option<RawJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<ProviderId>,
+    /// Acquisition time for the framework lifetime cap. Older rows fall back
+    /// to the row's creation time rather than extending the cap on each read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acquired_at: Option<UnixSeconds>,
     #[serde(
         default,
         rename = "exp",
@@ -456,9 +490,31 @@ impl KvUid {
             atype,
             ext,
             owner,
+            acquired_at: None,
             expiry,
             refresh: None,
         }
+    }
+
+    /// Records when this provider result was acquired.
+    pub(crate) fn with_acquired_at(mut self, now: UnixSeconds) -> Self {
+        self.acquired_at = Some(now);
+        self
+    }
+
+    /// The effective finite expiry of an owned UID, including legacy rows.
+    pub(crate) fn bounded_expiry(&self, row_created: u64) -> Expiry {
+        if self.owner.is_none() {
+            return self.expiry;
+        }
+        let maximum = self
+            .acquired_at
+            .unwrap_or(UnixSeconds::new(row_created))
+            .saturating_add_secs(MAX_EXPIRY_SECS);
+        Expiry::At(match self.expiry {
+            Expiry::Never => maximum,
+            Expiry::At(at) => at.min(maximum),
+        })
     }
 
     /// Attaches the owning provider's private refresh state.
@@ -683,6 +739,25 @@ pub(crate) fn validated_stored_domain(domain: &str) -> Option<String> {
 }
 
 impl KvEntry {
+    /// Applies a stable lifetime bound to provider-written UIDs on read.
+    pub(crate) fn normalize_provider_expiries(&mut self) {
+        for record in self.ids.values_mut() {
+            for eid in &mut record.eids {
+                for uid in &mut eid.uids {
+                    uid.expiry = uid.bounded_expiry(self.created);
+                }
+            }
+        }
+    }
+
+    /// Removes UIDs whose recorded owner no longer claims their source.
+    pub(crate) fn prune_unconfigured_owners(&mut self, providers: &ConfiguredProviders) {
+        for (source, record) in &mut self.ids {
+            record.retain_uids(|uid| providers.contains_uid(source, uid));
+        }
+        self.ids.retain(|_, record| !record.uid.is_empty());
+    }
+
     /// Removes partner records holding no UID this build can serve.
     ///
     /// Lets this build load rows written by one with a higher

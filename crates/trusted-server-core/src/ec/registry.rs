@@ -9,11 +9,13 @@ use std::num::NonZeroU16;
 
 use error_stack::{Report, ResultExt as _};
 
+use super::eid_types::ProviderId;
+use super::kv_types::KvUid;
 use crate::consent::jurisdiction::Jurisdiction;
 use crate::consent::{ConsentContext, tcf_vendor_consent_denied};
 use crate::error::TrustedServerError;
 use crate::redacted::Redacted;
-use crate::settings::{Ec, EcPartner};
+use crate::settings::{Ec, EcPartner, IdentityProviderConfig};
 
 use super::partner::{hash_api_key, normalize_partner_source_domain};
 
@@ -81,6 +83,67 @@ impl PartnerConfig {
     }
 }
 
+/// Configuration for every provider owner, disabled instances included.
+/// Duplicate disabled IDs retain all matching vendor gates instead of
+/// overwriting the enabled instance's policy.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConfiguredProviders(HashMap<ProviderId, Vec<ConfiguredOwner>>);
+
+#[derive(Debug, Clone)]
+struct ConfiguredOwner {
+    sources: HashSet<String>,
+    vendor: Option<NonZeroU16>,
+}
+
+impl ConfiguredProviders {
+    pub(crate) fn new(providers: &[IdentityProviderConfig]) -> Self {
+        let mut owners: HashMap<ProviderId, Vec<ConfiguredOwner>> = HashMap::new();
+        for provider in providers {
+            owners
+                .entry(ProviderId::new(&provider.id))
+                .or_default()
+                .push(ConfiguredOwner {
+                    sources: provider
+                        .sources
+                        .iter()
+                        .filter_map(|source| normalize_partner_source_domain(source).ok())
+                        .collect(),
+                    vendor: provider.tcf_vendor_id,
+                });
+        }
+        Self(owners)
+    }
+
+    pub(crate) fn contains_uid(&self, source: &str, uid: &KvUid) -> bool {
+        uid.owner().is_none_or(|owner| {
+            self.0.get(owner).is_some_and(|policies| {
+                policies
+                    .iter()
+                    .any(|policy| policy.sources.contains(source))
+            })
+        })
+    }
+
+    fn allows(&self, source: &str, uid: &KvUid, consent: &ConsentContext) -> bool {
+        let Some(owner) = uid.owner() else {
+            return true;
+        };
+        let Some(policies) = self.0.get(owner) else {
+            return false;
+        };
+        let mut matching = policies
+            .iter()
+            .filter(|policy| policy.sources.contains(source))
+            .peekable();
+        matching.peek().is_some()
+            && matching.all(|policy| {
+                policy
+                    .vendor
+                    .is_none_or(|vendor| !tcf_vendor_consent_denied(consent, vendor))
+            })
+    }
+}
+
 /// In-memory partner registry with O(1) lookups by source domain and API key hash.
 ///
 /// Built once at startup from `[[ec.partners]]` in `trusted-server.toml`.
@@ -90,6 +153,7 @@ impl PartnerConfig {
 pub struct PartnerRegistry {
     by_source_domain: HashMap<String, PartnerConfig>,
     by_api_key_hash: HashMap<String, String>,
+    pub(crate) providers: ConfiguredProviders,
 }
 
 impl PartnerRegistry {
@@ -234,6 +298,7 @@ impl PartnerRegistry {
         Ok(Self {
             by_source_domain,
             by_api_key_hash,
+            providers: ConfiguredProviders::default(),
         })
     }
 
@@ -248,7 +313,9 @@ impl PartnerRegistry {
     ///
     /// Returns the same errors as [`Self::from_config`].
     pub fn from_ec(ec: &Ec) -> Result<Self, Report<TrustedServerError>> {
-        Self::from_config(&ec.partners)
+        let mut registry = Self::from_config(&ec.partners)?;
+        registry.providers = ConfiguredProviders::new(&ec.identity_providers);
+        Ok(registry)
     }
 
     /// Builds the registry from `[ec]` settings and marks every source claimed
@@ -265,7 +332,7 @@ impl PartnerRegistry {
         ec: &Ec,
         is_registered_kind: impl Fn(&str) -> bool,
     ) -> Result<Self, Report<TrustedServerError>> {
-        let mut registry = Self::from_config(&ec.partners)?;
+        let mut registry = Self::from_ec(ec)?;
         for provider in ec.identity_providers.iter().filter(|p| p.enabled) {
             if !is_registered_kind(provider.kind()) {
                 return Err(Report::new(TrustedServerError::Configuration {
@@ -296,6 +363,20 @@ impl PartnerRegistry {
         Self {
             by_source_domain: HashMap::new(),
             by_api_key_hash: HashMap::new(),
+            providers: ConfiguredProviders::default(),
+        }
+    }
+
+    /// Whether a stored UID's configured owner permits egress.
+    ///
+    /// Owned UIDs use their recorded owner's consent. Ownerless legacy UIDs
+    /// retain the source's existing aggregate vendor gates.
+    pub(crate) fn uid_allowed(&self, source: &str, uid: &KvUid, consent: &ConsentContext) -> bool {
+        if uid.owner().is_some() {
+            self.providers.allows(source, uid, consent)
+        } else {
+            self.get(source)
+                .is_some_and(|partner| !partner.owner_vendor_consent_denied(consent))
         }
     }
 

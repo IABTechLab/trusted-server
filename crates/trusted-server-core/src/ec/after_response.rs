@@ -166,11 +166,14 @@ mod tests {
             registry.mark_provider_owned("ids.example.com", None),
             "should mark the provider source as owned"
         );
+        registry.providers = super::super::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ids.example.com"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
+        ]);
         registry
     }
 
     fn live_entry() -> KvEntry {
-        let mut entry = KvEntry::tombstone(1000);
+        let mut entry = KvEntry::tombstone(current_timestamp());
         entry.consent.ok = true;
         entry
     }

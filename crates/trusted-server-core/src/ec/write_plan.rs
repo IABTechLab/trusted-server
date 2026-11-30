@@ -65,6 +65,8 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     // Prune first so an expired record frees its slot for browser ingest.
     // Pruning alone never triggers a write; it rides along with a real change.
     let mut entry = base;
+    entry.normalize_provider_expiries();
+    entry.prune_unconfigured_owners(&input.registry.providers);
     for record in entry.ids.values_mut() {
         record.prune_expired(input.now);
     }
@@ -88,6 +90,7 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
         }
         Vec::new()
     };
+    entry.normalize_provider_expiries();
     let had_change = entry != pruned;
     enforce_size_cap(&mut entry, &pruned, &written, &ingested);
     // The cap may trim the only real change away; trimming alone never writes.
@@ -399,6 +402,9 @@ mod tests {
                 "should mark {source}"
             );
         }
+        registry.providers = super::super::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ids.example.com","browser.example.com"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
+        ]);
         registry
     }
 
@@ -1713,6 +1719,35 @@ mod tests {
         assert_eq!(
             entry.ids["ids.example.com"].uid, "new-id",
             "should write a result dispatched after the opt-out"
+        );
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn removed_owners_uid_is_pruned_with_the_next_real_write() {
+        let registry = PartnerRegistry::from_config(&[
+            partner("browser.example.com"),
+            partner("ids.example.com"),
+        ])
+        .expect("should configure partners without providers");
+        let snapshot = present(&provider_entry(&["orphan-uid"])).await;
+        let change = plan_write(&WritePlanInput {
+            ec_id: EC_ID,
+            snapshot: &snapshot,
+            new_entry: None,
+            browser_ingest: &[PartnerIdUpdate::new("browser.example.com", "browser-uid")],
+            lookups: &LookupResults::default(),
+            registry: &registry,
+            now: UnixSeconds::new(1001),
+        });
+        let Some(RowChange::Update { entry, .. }) = change else {
+            panic!("should plan the browser write")
+        };
+        assert!(
+            !entry.ids.contains_key("ids.example.com"),
+            "should prune the orphan record and its legacy alias"
+        );
+        assert_eq!(
+            entry.ids["browser.example.com"].uid, "browser-uid",
+            "should preserve the unrelated write"
         );
     }
 }

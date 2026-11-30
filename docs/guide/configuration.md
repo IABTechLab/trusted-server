@@ -940,15 +940,36 @@ their results go into the write that creates the row. If that create fails or
 loses to another writer, their results are dropped. Providers that send the EC
 ID, and `after_response` lookups, wait for the next navigation. The page's own
 auction starts before lookups are collected, so it never carries provider IDs
-for a newly minted EC; they reach auctions from the next page load. The same vendor consent gates
-egress of the provider's `sources`, even while the provider is disabled: while
-it is withheld, every ID for those sources, whether a provider stored it or the
-browser sent it in `ts-eids` or the `/auction` body, is left out of auction
-`user.eids`, `x-ts-eids` and `/_ts/api/v1/identify`. Removing the provider's
-entry removes that gate, so keep a provider with `enabled = false` while its
-stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
-the EID-persistence purposes alone, so set it for any provider that has a TCF
-vendor ID.
+for a newly minted EC; they reach auctions from the next page load.
+
+Stored provider UIDs are gated by their recorded `owner`, which must still
+be configured for that source, and by that owner's vendor consent. Disabled
+providers remain configured and retain their consent gate. Renaming or removing
+a provider immediately withholds its old UIDs even when the partner remains;
+the next successful row write prunes them. A new owner becomes due without
+receiving the former owner's UID or refresh state. Ownerless browser and batch
+IDs retain their source-level consent gates. Auction `user.eids` (including
+publisher HTML auctions), `x-ts-eids`, identify's `uid` and `eid`, and admin
+row exports all check stored ownership. Pull-sync requests send the EC ID,
+not a stored provider UID.
+
+Every provider UID expires at the earlier of its stated expiry and 30 days
+after acquisition. No stated expiry also means 30 days; it no longer means
+unlimited validity. At that deadline the source becomes due again, subject
+to consent, input availability and any remembered retry deadline. An unspecified
+refresh time still supplies no refresh schedule.
+
+New provider UIDs store `acquired_at`. Existing owned UIDs with `Never` or a
+longer expiry are clamped on read to the row's creation time plus 30 days;
+repeated reads never move that deadline. No migration is required. An old row
+can therefore lose a recently acquired legacy UID immediately, because its
+actual acquisition time was not recorded. New acquisitions on old rows use
+their own timestamp. Older binaries ignore and discard the new field when
+rewriting a row; a later upgraded reader then uses the conservative row-age
+fallback. Ownerless IDs are unaffected. Pruning accompanies writes and does
+not add a separate cleanup write. Unparseable admin row bodies are omitted
+because their UID ownership cannot be checked; parse errors remain available.
+Without `tcf_vendor_id`, EID-persistence purpose consent still applies.
 
 Identity providers run only on Fastly. `ts config validate`, `push` and `diff`
 build every enabled provider and reject one whose `kind` or `settings` is
