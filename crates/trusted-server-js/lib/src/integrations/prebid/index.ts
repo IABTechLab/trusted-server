@@ -2515,22 +2515,26 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
     recordUserIdModuleDiagnostics();
 
     const opts = { ...(requestObj ?? {}) };
+    // Select ad units the way Prebid's requestBids and filterAdUnits do: the
+    // explicit adUnits (one unit or a list), else the global units, narrowed by
+    // adUnitCodes (one code or a list) unless it is absent or empty.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const explicitAdUnits = (opts as any).adUnits as TrustedServerAdUnit[] | undefined;
+    const rawAdUnits = (opts as any).adUnits || pbjs.adUnits || [];
+    const candidateAdUnits: TrustedServerAdUnit[] = Array.isArray(rawAdUnits)
+      ? rawAdUnits
+      : [rawAdUnits];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const rawAdUnitCodes = (opts as any).adUnitCodes as unknown;
-    // Prebid's filterAdUnits selects every ad unit for an empty adUnitCodes
-    // list, so only a non-empty list narrows the global units.
-    const requestedAdUnitCodes =
-      Array.isArray(rawAdUnitCodes) && rawAdUnitCodes.length > 0
-        ? new Set(rawAdUnitCodes.filter((code): code is string => typeof code === 'string'))
-        : undefined;
-    const adUnits = (explicitAdUnits ?? (pbjs.adUnits as TrustedServerAdUnit[]) ?? []).filter(
-      (unit) =>
-        explicitAdUnits !== undefined ||
-        requestedAdUnitCodes === undefined ||
-        requestedAdUnitCodes.has(unit.code ?? '')
-    );
+    const requestedAdUnitCodes: unknown[] =
+      rawAdUnitCodes == null
+        ? []
+        : Array.isArray(rawAdUnitCodes)
+          ? rawAdUnitCodes
+          : [rawAdUnitCodes];
+    const adUnits =
+      requestedAdUnitCodes.length === 0
+        ? candidateAdUnits
+        : candidateAdUnits.filter((unit) => requestedAdUnitCodes.includes(unit.code));
     const isSyntheticRefresh =
       adUnits.length > 0 && adUnits.every((unit) => syntheticRefreshAdUnits.has(unit));
     const publisherAdUnitCodes = new Set(

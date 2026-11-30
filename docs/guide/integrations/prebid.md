@@ -174,8 +174,10 @@ runs as before, as native browser demand. A config without `auctionEnabled`
 means the auction is on. Pages cached before the auction was turned off still
 call `POST /auction` and get the `404` until they expire.
 
-`pbjs.requestBids({ adUnitCodes: [] })` selects every ad unit in
-`pbjs.adUnits`, as in Prebid.
+`pbjs.requestBids` selects ad units as Prebid does: `adUnitCodes`, one code or
+a list, narrows the explicit `adUnits`, one unit or a list, or else
+`pbjs.adUnits`. An absent or empty `adUnitCodes`, such as
+`pbjs.requestBids({ adUnitCodes: [] })`, selects them all.
 
 The reserved `trustedServer` envelope cannot select a provider or endpoint. Its
 nested bidder keys resolve through `[auction.bidders]`, and one envelope accepts
