@@ -61,6 +61,7 @@ pub mod page_load;
 pub mod partner;
 pub mod prebid_eids;
 pub mod provider;
+pub mod provider_defaults;
 pub mod rate_limiter;
 pub mod record_backend;
 pub mod registry;

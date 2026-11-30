@@ -1056,6 +1056,65 @@ sources = ["ids.example.com"]
 token = "example_provider_token"
 ```
 
+#### Built-in kind defaults
+
+Each provider kind ships with defaults for its vendor's endpoint, allowed
+hosts, sources, TCF vendor ID and partner entry. List the kind and add only
+the values the vendor assigned to you:
+
+```toml
+[[ec.identity_providers]]
+kind = "sharedid"
+
+[[ec.identity_providers]]
+kind = "id5"
+[ec.identity_providers.settings]
+partner_id = 1234
+
+[[ec.identity_providers]]
+kind = "criteo"
+```
+
+- A kind runs only when you write an entry for it. A release that adds a kind
+  changes nothing for publishers who do not list it.
+- Writing an entry turns the kind on. `enabled = false` keeps the entry but
+  switches the kind off.
+- A field you write replaces its default. Writing `sources` replaces the
+  default sources and the partner entries generated for them.
+- `id` defaults to the kind. Set it only when two entries share one kind.
+- Each default source of an enabled entry that has no `[[ec.partners]]` entry
+  gets one generated from the table, with `bidstream_enabled = true`. A
+  written entry with the same `source_domain` replaces the generated one.
+- Values the vendor assigns to you have no default and stay required: ID5
+  `partner_id`, LiveRamp `placement_id` when an endpoint is set, and secret
+  tokens. LiveIntent `distributor_id` stays optional.
+- On GDPR traffic, IDs from a known kind's default sources reach bidders only
+  with that vendor's TCF consent, whether or not the kind is listed.
+
+| Kind         | Endpoint (allowed host)                              | Sources          | TCF vendor | Partner `atype` |
+| ------------ | ---------------------------------------------------- | ---------------- | ---------- | --------------- |
+| `sharedid`   | none                                                 | `pubcid.org`     | none       | 1               |
+| `id5`        | `https://id5-sync.com/gs/v2` (`id5-sync.com`)        | `id5-sync.com`   | 131        | 1               |
+| `liveintent` | `https://idx.liadm.com/idex` (`idx.liadm.com`)       | `liveintent.com` | 148        | 3               |
+| `liveramp`   | required for the envelope lookup                     | required         | 97         | 3               |
+| `connectid`  | none                                                 | `yahoo.com`      | 25         | 3               |
+| `uid2`       | optional; required for refresh (operator and region) | `uidapi.com`     | none       | 3               |
+| `criteo`     | none                                                 | `criteo.com`     | 91         | 1               |
+| `unifiedid`  | none                                                 | `adserver.org`   | 21         | 1               |
+
+Why some values have no default:
+
+- `sharedid` is the publisher's own first-party ID, so it has no vendor to
+  consent to.
+- LiveRamp assigns the source to each publisher, and its envelope lookup is
+  opt-in with a `placement_id`.
+- The UID2 refresh endpoint depends on the operator and region. UID2 is
+  withheld wherever GDPR applies, so it has no TCF vendor ID.
+- LiveIntent's default source covers only the default `nonId` attribute.
+  Write `sources` when `resolve` asks for other attributes.
+
+Full-form entries that write every field keep working unchanged.
+
 `collect = "after_response"` lookups run after the response is sent, within
 `identity_after_response_budget_ms`, with a configured record service and an
 eligible HTML document navigation or admitted EC POST. Navigation eligibility is method-neutral and includes HTML error documents and cached-document `304` responses without Content-Type. The request's
@@ -1077,7 +1136,7 @@ above are enforced as `ceil(value / 60)` per minute.
 **Validation**: configuration validation fails when an enabled provider's
 `endpoint` is not HTTPS or its host is not in `allowed_domains`, when it claims
 no sources, when a source has no `[[ec.partners]]` entry, when two enabled
-providers claim the same source, or when its `id` is empty or shared with
+providers claim the same source, or when its `id` (the kind, by default) is shared with
 another enabled provider. `identity_budget_ms` must be 1–1000 and
 `identity_after_response_budget_ms` 1–5000. Deploy validation also rejects an
 empty `secrets.token` key name and any enabled provider whose `kind` this

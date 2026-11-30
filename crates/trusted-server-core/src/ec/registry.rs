@@ -12,6 +12,7 @@ use http::HeaderValue;
 
 use crate::consent::jurisdiction::Jurisdiction;
 use crate::consent::{ConsentContext, tcf_vendor_consent_denied};
+use crate::ec::provider_defaults::KIND_DEFAULTS;
 use crate::error::TrustedServerError;
 use crate::redacted::Redacted;
 use crate::settings::{Ec, EcPartner};
@@ -322,7 +323,21 @@ impl PartnerRegistry {
     ///
     /// Returns the same errors as [`Self::from_config`].
     pub fn from_ec(ec: &Ec) -> Result<Self, Report<TrustedServerError>> {
-        Self::from_config(&ec.partners)
+        let mut registry = Self::from_config(&ec.partners)?;
+        registry.keep_default_vendor_gates();
+        Ok(registry)
+    }
+
+    /// Gates every known kind's default sources behind that vendor's TCF
+    /// consent, whether or not the kind is configured, so IDs browser ingest
+    /// or batch sync wrote for them reach bidders on GDPR traffic only with
+    /// the vendor's consent.
+    fn keep_default_vendor_gates(&mut self) {
+        for defaults in KIND_DEFAULTS {
+            for source in defaults.sources {
+                self.keep_vendor_gate(source, defaults.tcf_vendor_id());
+            }
+        }
     }
 
     /// Builds the registry from `[ec]` settings and marks every source claimed
@@ -339,7 +354,7 @@ impl PartnerRegistry {
         ec: &Ec,
         is_registered_kind: impl Fn(&str) -> bool,
     ) -> Result<Self, Report<TrustedServerError>> {
-        let mut registry = Self::from_config(&ec.partners)?;
+        let mut registry = Self::from_ec(ec)?;
         for provider in ec.identity_providers.iter().filter(|p| p.enabled) {
             if !is_registered_kind(provider.kind()) {
                 return Err(Report::new(TrustedServerError::Configuration {
