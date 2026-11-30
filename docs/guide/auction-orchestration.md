@@ -779,8 +779,8 @@ Common provider fields and defaults:
 | --------------------- | --------------- | ---------------------------------------------------------------------------------- |
 | `protocol`            | Required        | `openrtb-2.6`                                                                      |
 | `profile`             | `standard`      | Typed OpenRTB behavior                                                             |
-| `endpoint`            | Required        | Fixed absolute HTTPS endpoint                                                      |
-| `allow_insecure_http` | `false`         | Explicit per-provider HTTP opt-in for approved demos/tests; traffic is unencrypted |
+| `endpoint`            | Required        | Fixed absolute HTTPS endpoint; see the HTTP exceptions below                       |
+| `allow_insecure_http` | `false`         | Per-provider plain HTTP opt-in for approved demo/test endpoints; see warning below |
 | `timeout_ms`          | Profile default | PBS 1000 ms, APS 800 ms, standard inherits auction timeout                         |
 | `routing`             | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                 |
 | `profile_config`      | `{}`            | Profile-owned typed settings                                                       |
@@ -792,8 +792,14 @@ HTTPS remains the default. The existing plain-HTTP exception for literal
 require that provider's `allow_insecure_http = true`. Credentials, fragments and
 non-HTTP schemes remain invalid even with the opt-in.
 
-A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
-`[::1]`.
+::: warning Plaintext provider traffic
+`allow_insecure_http = true` sends that provider's requests without TLS. Their
+headers and OpenRTB bodies, including client IP, User-Agent, geo, consent
+signals and identifiers such as the EC ID and EIDs, are readable on the
+network, and bid prices, creatives and notification URLs in its responses can
+be altered in transit. The flag does not restrict which hosts are reachable.
+Settings load logs an `INSECURE:` warning naming each such provider.
+:::
 
 APS normally uses `all_eligible`, which sends every compatible banner slot but
 never another provider's bidder parameters. `explicit` providers receive only
