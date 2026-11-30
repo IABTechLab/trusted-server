@@ -10,7 +10,9 @@ use crate::auction::types::{
     AdFormat, AdSlot, AuctionRequest, DeviceInfo, MediaType, PublisherInfo, UserInfo,
 };
 use crate::consent::ConsentContext;
+use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
 use crate::geo::GeoInfo;
+use crate::http_util::RequestInfo;
 use crate::openrtb::{Eid, Uid};
 use crate::platform::{RuntimeServices, test_support::noop_services};
 use crate::settings::Settings;
@@ -118,4 +120,44 @@ pub(crate) fn canonical_parity_auction_request() -> AuctionRequest {
         site: None,
         context: HashMap::new(),
     }
+}
+
+/// Build an auction request through the server-side auction builder for an
+/// active EC under `consent`.
+///
+/// Provider tests use this to check what the real builder lets reach a bid
+/// body, rather than hand-writing `user.id` and `id`.
+pub(crate) fn server_side_auction_request(ec_id: &str, consent: &ConsentContext) -> AuctionRequest {
+    let slots = [CreativeOpportunitySlot {
+        id: "fictional-slot".to_string(),
+        gam_unit_path: None,
+        div_id: None,
+        page_patterns: vec!["/**".to_string()],
+        formats: vec![CreativeOpportunityFormat {
+            width: 300,
+            height: 250,
+            media_type: MediaType::Banner,
+        }],
+        floor_price: None,
+        targeting: HashMap::new(),
+        providers: Default::default(),
+        compiled_patterns: Vec::new(),
+        compiled_unit: None,
+    }];
+    let slots_ctx = crate::publisher::MatchedSlotsContext {
+        matched_slots: &slots,
+        request_path: "/article",
+    };
+    let request_info = RequestInfo {
+        host: "publisher.example.com".to_string(),
+        scheme: "https".to_string(),
+    };
+    crate::publisher::build_auction_request(
+        &slots_ctx,
+        Some(ec_id),
+        consent,
+        &request_info,
+        "publisher.example.com",
+        Some("Fictional Browser"),
+    )
 }

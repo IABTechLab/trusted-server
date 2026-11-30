@@ -6178,6 +6178,9 @@ fn apply_auction_eids_and_device(
 }
 
 /// Build an [`AuctionRequest`] from matched creative opportunity slots.
+///
+/// The request ID is always random. `ec_id` becomes `user.id` only when
+/// `consent_context` also allows it; see [`UserInfo::for_auction`].
 pub(crate) fn build_auction_request(
     slots_ctx: &MatchedSlotsContext<'_>,
     ec_id: Option<&str>,
@@ -6200,23 +6203,16 @@ pub(crate) fn build_auction_request(
         request_info.scheme, publisher_domain, slots_ctx.request_path
     );
     let page_url = sanitize_publisher_page_url(Some(&page_candidate), publisher_domain);
-    let ec_id = ec_id.filter(|id| !id.is_empty());
-    let request_id = ec_id.map_or_else(
-        || format!("ts-req-{}", uuid::Uuid::new_v4().simple()),
-        |id| format!("ts-{id}"),
-    );
     AuctionRequest {
-        id: request_id,
+        // Never derive the request ID from the EC: bidders receive it even
+        // when they may not receive `user.id`.
+        id: format!("ts-req-{}", uuid::Uuid::new_v4().simple()),
         slots,
         publisher: PublisherInfo {
             domain: publisher_domain.to_owned(),
             page_url: Some(page_url.clone()),
         },
-        user: UserInfo {
-            id: ec_id.map(str::to_string),
-            consent: Some(consent_context.clone()),
-            eids: None,
-        },
+        user: UserInfo::for_auction(ec_id, consent_context.clone()),
         device: user_agent.filter(|ua| !ua.is_empty()).map(|ua| DeviceInfo {
             user_agent: Some(ua.to_string()),
             ip: None,
@@ -6233,10 +6229,8 @@ pub(crate) fn build_auction_request(
 /// Mint the browser-visible auction correlation token for GPT diagnostics.
 ///
 /// The token is freshly generated per auction and carries no user identity.
-/// [`AuctionRequest::id`] must never be used here: for a consented visitor it is
-/// `ts-{ec_id}`, so publishing it in `window.tsjs.bids` would hand the `HttpOnly`
-/// EC identifier to any script on the page, and — being stable per visitor — it
-/// could not distinguish one auction from the next either.
+/// It is separate from [`AuctionRequest::id`], which is sent to bidders, so the
+/// browser-visible value never doubles as the outbound request ID.
 ///
 /// Returns `None` unless the GPT diagnostics integration is enabled, since
 /// nothing else consumes the value.
@@ -27346,7 +27340,9 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             build_bid_map, build_bids_script, diagnostics_auction_id, html_escape_for_script,
             write_bids_to_state,
         };
-        use crate::auction::types::{ApsRendererV1, ApsTagType, Bid, BidRenderer, MediaType};
+        use crate::auction::types::{
+            ApsRendererV1, ApsTagType, AuctionRequest, Bid, BidRenderer, MediaType,
+        };
         use crate::consent::ConsentContext;
         use crate::creative_opportunities::{
             CreativeOpportunitiesConfig, CreativeOpportunityFormat, CreativeOpportunitySlot,
@@ -28912,8 +28908,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             );
         }
 
-        #[test]
-        fn auction_request_with_ec_id_sets_user_id_and_ec_request_id() {
+        fn build_ec_auction_request(consent: &ConsentContext) -> AuctionRequest {
             let slot = make_slot();
             let slots = [slot];
             let slots_ctx = MatchedSlotsContext {
@@ -28925,23 +28920,48 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 scheme: "https".to_string(),
             };
 
-            let request = build_auction_request(
+            build_auction_request(
                 &slots_ctx,
                 Some("ec-abc"),
-                &ConsentContext::default(),
+                consent,
                 &request_info,
                 "publisher.example.com",
                 Some("Mozilla/5.0"),
+            )
+        }
+
+        #[test]
+        fn auction_request_with_eid_consent_sets_user_id_and_random_request_id() {
+            let request = build_ec_auction_request(
+                &crate::test_support::tests::purpose_one_and_four_consent(),
             );
 
             assert_eq!(
                 request.user.id.as_deref(),
                 Some("ec-abc"),
-                "should forward EC id when identity consent allows it"
+                "should forward the EC as user.id when Purposes 1 and 4 are granted"
             );
+            assert!(
+                request.id.starts_with("ts-req-") && !request.id.contains("ec-abc"),
+                "should never derive the request id from the EC, got {}",
+                request.id
+            );
+        }
+
+        #[test]
+        fn auction_request_without_purpose_four_omits_ec_everywhere() {
+            let request =
+                build_ec_auction_request(&crate::test_support::tests::purpose_one_only_consent());
+
             assert_eq!(
-                request.id, "ts-ec-abc",
-                "should preserve existing EC-derived request id when present"
+                request.user.id, None,
+                "should not forward the EC as user.id when Purpose 4 is refused"
+            );
+            let serialized =
+                serde_json::to_string(&request).expect("should serialize auction request");
+            assert!(
+                !serialized.contains("ec-abc"),
+                "should carry the EC nowhere in the auction request: {serialized}"
             );
         }
 
@@ -29667,9 +29687,16 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 .clone()
                 .expect("should dispatch a winning auction request");
 
+            assert!(
+                auction_request.id.starts_with("ts-req-")
+                    && !auction_request.id.contains("page-auction-example-123"),
+                "auction request ID should be random, not EC-derived, got `{}`",
+                auction_request.id
+            );
             assert_eq!(
-                auction_request.id, "ts-page-auction-example-123",
-                "test EC ID should produce a deterministic auction request ID"
+                auction_request.user.id.as_deref(),
+                Some("page-auction-example-123"),
+                "non-regulated consent should still send the EC as user.id"
             );
             let winning_auction_id = winning_body["bids"]["atf"]["hb_auction_id"]
                 .as_str()
@@ -29681,7 +29708,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             );
             assert_ne!(
                 winning_auction_id, auction_request.id,
-                "browser-visible auction ID must not be the EC-derived request ID"
+                "browser-visible auction ID must not be the outbound request ID"
             );
             assert!(
                 !winning_auction_id.contains("page-auction-example-123"),

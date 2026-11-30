@@ -1701,6 +1701,141 @@ mod tests {
         }
     }
 
+    /// Provider that records the auction request it received, serialized, then
+    /// fails its launch so no real transport handle is needed.
+    struct RequestCapturingProvider {
+        captured: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl AuctionProvider for RequestCapturingProvider {
+        fn provider_name(&self) -> &str {
+            "request_capturing_provider"
+        }
+
+        async fn request_bids(
+            &self,
+            request: &AuctionRequest,
+            _context: &AuctionContext<'_>,
+        ) -> Result<ProviderRequestOutcome, Report<TrustedServerError>> {
+            *self.captured.lock().expect("should lock captured request") =
+                Some(serde_json::to_string(request).expect("should serialize auction request"));
+            Err(Report::new(TrustedServerError::Auction {
+                message: "capture only".to_string(),
+            }))
+        }
+
+        async fn parse_response(
+            &self,
+            _response: PlatformResponse,
+            _response_time_ms: u64,
+        ) -> Result<AuctionResponse, Report<TrustedServerError>> {
+            panic!("parse_response must not run when the launch fails");
+        }
+
+        fn timeout_ms(&self) -> u32 {
+            100
+        }
+
+        fn backend_name(&self, _services: &RuntimeServices, _timeout_ms: u32) -> Option<String> {
+            Some("capture-backend".to_string())
+        }
+    }
+
+    /// Run `/auction` for an active EC under `consent` and return the auction
+    /// request the provider received, serialized.
+    async fn captured_auction_request(ec_id: &str, consent: ConsentContext) -> String {
+        let settings = create_test_settings();
+        let config = AuctionConfig {
+            enabled: true,
+            providers: AuctionConfig::legacy_provider_map(&["request_capturing_provider"]),
+            timeout_ms: 2000,
+            mediator: None,
+            ..Default::default()
+        };
+        let mut orchestrator = AuctionOrchestrator::new(config);
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        orchestrator.register_provider(Arc::new(RequestCapturingProvider {
+            captured: Arc::clone(&captured),
+        }));
+        let services = noop_services();
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.to_owned()), consent);
+        let body = json!({
+            "adUnits": [
+                {
+                    "code": "div-gpt-ad-1",
+                    "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+                }
+            ]
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example.com/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&body).expect("should serialize body"),
+            ))
+            .expect("should build auction request");
+
+        // The capturing provider fails its launch, so the auction errors
+        // overall; the assertion is on the request the provider received.
+        let _ = handle_auction(
+            &settings,
+            &orchestrator,
+            None,
+            None,
+            &mut ec_context,
+            &services,
+            req,
+        )
+        .await;
+
+        captured
+            .lock()
+            .expect("should lock captured request")
+            .clone()
+            .expect("should dispatch the auction to the provider")
+    }
+
+    #[tokio::test]
+    async fn auction_sends_no_ec_to_providers_without_purpose_four_consent() {
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+
+        let captured = captured_auction_request(
+            &ec_id,
+            crate::test_support::tests::purpose_one_only_consent(),
+        )
+        .await;
+
+        assert!(
+            !captured.contains(&"a".repeat(64)),
+            "providers should receive no EC when Purpose 4 is refused: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auction_sends_ec_only_as_user_id_with_purpose_one_and_four_consent() {
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+
+        let captured = captured_auction_request(
+            &ec_id,
+            crate::test_support::tests::purpose_one_and_four_consent(),
+        )
+        .await;
+
+        let request: JsonValue =
+            serde_json::from_str(&captured).expect("should parse captured request");
+        assert_eq!(
+            request["user"]["id"],
+            json!(ec_id),
+            "providers should receive the EC as user.id with Purposes 1 and 4"
+        );
+        assert_eq!(
+            captured.matches(&"a".repeat(64)).count(),
+            1,
+            "providers should receive the EC only in user.id: {captured}"
+        );
+    }
+
     #[tokio::test]
     async fn auction_strips_client_eids_when_ec_identity_denied() {
         // US-state opt-out via GPC: the server-side auction consent gate still
