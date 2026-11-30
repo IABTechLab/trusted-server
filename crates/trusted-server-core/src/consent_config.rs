@@ -188,6 +188,12 @@ impl Default for GdprConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsStatesConfig {
+    /// Apply US state rules to every US reader, including unresolved regions.
+    ///
+    /// Defaults to `false`, using [`Self::privacy_states`] to select regions.
+    #[serde(default)]
+    pub all_states: bool,
+
     /// US state codes with active comprehensive privacy laws.
     #[serde(default = "default_us_privacy_states")]
     pub privacy_states: Vec<String>,
@@ -196,6 +202,7 @@ pub struct UsStatesConfig {
 impl Default for UsStatesConfig {
     fn default() -> Self {
         Self {
+            all_states: false,
             privacy_states: str_vec(US_PRIVACY_STATES),
         }
     }

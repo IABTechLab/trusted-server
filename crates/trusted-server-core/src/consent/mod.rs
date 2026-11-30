@@ -503,6 +503,17 @@ pub(crate) fn allows_eid_persistence(ctx: &ConsentContext) -> bool {
 // EC consent gating
 // ---------------------------------------------------------------------------
 
+/// Returns whether a decoded signal explicitly refuses EC storage.
+fn explicit_refusal(ctx: &ConsentContext) -> bool {
+    effective_tcf(ctx).is_some_and(|tcf| !tcf.has_storage_consent())
+        || ctx.gpc
+        || ctx.gpp.as_ref().and_then(|gpp| gpp.us_opt_out) == Some(true)
+        || ctx
+            .us_privacy
+            .as_ref()
+            .is_some_and(|usp| usp.opt_out_sale == PrivacyFlag::Yes)
+}
+
 /// Determines whether Edge Cookie (EC) creation is permitted based on the
 /// user's consent and detected jurisdiction.
 ///
@@ -515,7 +526,8 @@ pub(crate) fn allows_eid_persistence(ctx: &ConsentContext) -> bool {
 ///   explicitly opted out via Global Privacy Control, GPP US opt-out, or
 ///   the US Privacy string. Explicit US opt-out signals take precedence over
 ///   TCF storage consent.
-/// - **Non-regulated**: EC is allowed (no consent requirement).
+/// - **Non-regulated**: EC is allowed unless a decoded signal explicitly
+///   refuses Purpose 1, GPC is asserted, or a US opt-out is present.
 /// - **Unknown**: fail-closed — jurisdiction cannot be determined so EC is
 ///   blocked as a precaution.
 #[must_use]
@@ -566,7 +578,7 @@ pub fn allows_ec_creation(ctx: &ConsentContext) -> bool {
             // allows_ec_creation() to return true." No signals = block.
             false
         }
-        jurisdiction::Jurisdiction::NonRegulated => true,
+        jurisdiction::Jurisdiction::NonRegulated => !explicit_refusal(ctx),
         // No geolocation data — cannot determine jurisdiction.
         // Fail-closed: block EC creation as a precaution.
         jurisdiction::Jurisdiction::Unknown => false,
@@ -605,7 +617,9 @@ pub fn has_explicit_ec_withdrawal(ctx: &ConsentContext) -> bool {
             }
             false
         }
-        jurisdiction::Jurisdiction::NonRegulated | jurisdiction::Jurisdiction::Unknown => false,
+        jurisdiction::Jurisdiction::NonRegulated | jurisdiction::Jurisdiction::Unknown => {
+            explicit_refusal(ctx)
+        }
     }
 }
 
@@ -699,6 +713,136 @@ mod tests {
             .uri("https://example.com")
             .body(EdgeBody::empty())
             .expect("should build consent test request")
+    }
+
+    #[test]
+    fn non_regulated_and_unknown_honor_each_explicit_refusal() {
+        let refusals = [
+            ConsentContext {
+                tcf: Some(TcfBuilder::new().build()),
+                ..ConsentContext::default()
+            },
+            ConsentContext {
+                gpp: Some(GppConsent {
+                    version: 1,
+                    section_ids: vec![2],
+                    eu_tcf: Some(TcfBuilder::new().build()),
+                    us_opt_out: None,
+                }),
+                ..ConsentContext::default()
+            },
+            ConsentContext {
+                gpc: true,
+                ..ConsentContext::default()
+            },
+            ConsentContext {
+                gpp: Some(GppConsent {
+                    version: 1,
+                    section_ids: vec![7],
+                    eu_tcf: None,
+                    us_opt_out: Some(true),
+                }),
+                ..ConsentContext::default()
+            },
+            ConsentContext {
+                us_privacy: Some(UsPrivacy {
+                    version: 1,
+                    notice_given: PrivacyFlag::Yes,
+                    opt_out_sale: PrivacyFlag::Yes,
+                    lspa_covered: PrivacyFlag::No,
+                }),
+                ..ConsentContext::default()
+            },
+        ];
+        let outcomes: Vec<_> = [Jurisdiction::NonRegulated, Jurisdiction::Unknown]
+            .into_iter()
+            .flat_map(|jurisdiction| {
+                refusals.iter().enumerate().map(move |(index, refusal)| {
+                    let ctx = ConsentContext {
+                        jurisdiction: jurisdiction.clone(),
+                        ..refusal.clone()
+                    };
+                    (
+                        jurisdiction.clone(),
+                        index,
+                        allows_ec_creation(&ctx),
+                        has_explicit_ec_withdrawal(&ctx),
+                    )
+                })
+            })
+            .collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, _, mint, withdraw)| !mint && *withdraw),
+            "should deny minting and withdraw for TC/GPP EU/GPC/GPP US/USP refusals: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn unlisted_country_decodes_purpose_one_refusal() {
+        // The synthetic TC string has zero timestamps; isolate refusal policy.
+        let config = ConsentConfig {
+            check_expiration: false,
+            ..ConsentConfig::default()
+        };
+        let geo = crate::geo::GeoInfo {
+            city: "Example".to_owned(),
+            country: "JP".to_owned(),
+            continent: "AS".to_owned(),
+            latitude: 0.0,
+            longitude: 0.0,
+            metro_code: 0,
+            region: None,
+            asn: None,
+        };
+        let req = build_request();
+        let jar = parse_cookies_to_jar("euconsent-v2=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let ctx = build_consent_context(&ConsentPipelineInput {
+            jar: Some(&jar),
+            req: &req,
+            config: &config,
+            geo: Some(&geo),
+        });
+        assert_eq!(
+            ctx.jurisdiction,
+            Jurisdiction::NonRegulated,
+            "should use unlisted country rules"
+        );
+        assert!(
+            !ctx.tcf
+                .as_ref()
+                .expect("should decode TC string")
+                .has_storage_consent(),
+            "should reach Purpose 1 refusal"
+        );
+        assert_eq!(
+            (allows_ec_creation(&ctx), has_explicit_ec_withdrawal(&ctx)),
+            (false, true),
+            "should deny new EC and withdraw existing EC"
+        );
+    }
+
+    #[test]
+    fn no_refusal_preserves_non_regulated_minting_and_unknown_cookie() {
+        for jurisdiction in [Jurisdiction::NonRegulated, Jurisdiction::Unknown] {
+            for tcf in [None, Some(TcfBuilder::new().with_storage(true).build())] {
+                let ctx = ConsentContext {
+                    jurisdiction: jurisdiction.clone(),
+                    tcf,
+                    ..ConsentContext::default()
+                };
+                assert_eq!(
+                    allows_ec_creation(&ctx),
+                    jurisdiction == Jurisdiction::NonRegulated,
+                    "should preserve jurisdiction creation default"
+                );
+                assert!(
+                    !has_explicit_ec_withdrawal(&ctx),
+                    "should preserve existing EC without refusal"
+                );
+            }
+        }
     }
 
     /// Builder for [`TcfConsent`] test fixtures with sensible defaults.

@@ -837,6 +837,58 @@ mod tests {
     }
 
     #[test]
+    fn non_regulated_tc_refusal_expires_and_tombstones_existing_ec() {
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("deny01");
+        assert!(is_valid_ec_id(&ec_id), "should seed a valid held EC");
+        let consent = ConsentContext {
+            jurisdiction: Jurisdiction::NonRegulated,
+            tcf: Some(
+                crate::consent::tcf::decode_tc_string(
+                    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                )
+                .expect("should decode synthetic Purpose 1 refusal"),
+            ),
+            ..Default::default()
+        };
+        let mut context =
+            make_context_with_consent(Some(&ec_id), Some(&ec_id), true, false, consent);
+        let kv = KvIdentityGraph::in_memory("test-store");
+        kv.create(
+            &ec_id,
+            &crate::ec::kv_types::KvEntry::minimal("publisher.example.com", "uid", 1),
+        )
+        .expect("should seed held EC");
+        let registry = PartnerRegistry::from_config(&[]).expect("should build registry");
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut context,
+            Some(&kv),
+            &registry,
+            None,
+            None,
+            &mut response,
+        );
+
+        assert!(
+            get_header_str(&response, "set-cookie")
+                .expect("should expire held EC")
+                .contains("Max-Age=0"),
+            "should delete browser EC"
+        );
+        let (entry, _) = kv
+            .get(&ec_id)
+            .expect("should read identity")
+            .expect("should retain tombstone");
+        assert!(
+            !entry.consent.ok && entry.ids.is_empty(),
+            "should tombstone held identity after refusal"
+        );
+    }
+
+    #[test]
     fn withdrawal_still_expires_the_cookie_when_the_store_is_unavailable() {
         // Cookie expiry is the primary enforcement, so it has to survive a
         // store that cannot answer at all — the case where the identity-graph

@@ -41,7 +41,8 @@ impl fmt::Display for Jurisdiction {
 /// Detects the privacy jurisdiction for a request based on geolocation.
 ///
 /// Checks the user's country against `config.gdpr.applies_in`, and for US
-/// users checks the region against `config.us_states.privacy_states`.
+/// users applies US rules to every region when `config.us_states.all_states`
+/// is enabled, or checks `config.us_states.privacy_states` otherwise.
 ///
 /// Returns [`Jurisdiction::Unknown`] when no geo data is available.
 #[must_use]
@@ -63,16 +64,20 @@ pub fn detect_jurisdiction(geo: Option<&GeoInfo>, config: &ConsentConfig) -> Jur
         return Jurisdiction::Gdpr;
     }
 
-    // For US users, check if the region is a state with a privacy law.
-    if geo.country.eq_ignore_ascii_case("US")
-        && let Some(region) = &geo.region
-        && config
-            .us_states
-            .privacy_states
-            .iter()
-            .any(|state| state.eq_ignore_ascii_case(region))
-    {
-        return Jurisdiction::UsState(region.to_uppercase());
+    // The all-states policy also covers US readers with no resolved region.
+    if geo.country.eq_ignore_ascii_case("US") {
+        if config.us_states.all_states {
+            return Jurisdiction::UsState(geo.region.as_deref().unwrap_or("US").to_uppercase());
+        }
+        if let Some(region) = &geo.region
+            && config
+                .us_states
+                .privacy_states
+                .iter()
+                .any(|state| state.eq_ignore_ascii_case(region))
+        {
+            return Jurisdiction::UsState(region.to_uppercase());
+        }
     }
 
     Jurisdiction::NonRegulated
@@ -85,6 +90,7 @@ pub fn detect_jurisdiction(geo: Option<&GeoInfo>, config: &ConsentConfig) -> Jur
 #[cfg(test)]
 mod tests {
     use super::{Jurisdiction, detect_jurisdiction};
+    use crate::consent::{ConsentContext, allows_ec_creation};
     use crate::consent_config::ConsentConfig;
     use crate::geo::GeoInfo;
 
@@ -197,6 +203,66 @@ mod tests {
             Jurisdiction::Gdpr,
             "lowercase country code should still match"
         );
+    }
+
+    #[test]
+    fn all_states_applies_us_rules_with_or_without_region() {
+        let config: ConsentConfig = serde_json::from_value(serde_json::json!({
+            "us_states": { "all_states": true }
+        }))
+        .expect("should parse all_states policy");
+        for region in [Some("wy"), Some("CA"), None] {
+            let geo = make_geo("us", region);
+            let expected = Jurisdiction::UsState(region.unwrap_or("US").to_uppercase());
+            assert_eq!(
+                detect_jurisdiction(Some(&geo), &config),
+                expected,
+                "should apply US rules to every US reader"
+            );
+        }
+        assert_eq!(
+            detect_jurisdiction(Some(&make_geo("JP", None)), &config),
+            Jurisdiction::NonRegulated,
+            "should preserve non-US classification"
+        );
+        assert_eq!(
+            detect_jurisdiction(Some(&make_geo("DE", None)), &config),
+            Jurisdiction::Gdpr,
+            "should preserve GDPR classification"
+        );
+        assert_eq!(
+            detect_jurisdiction(None, &config),
+            Jurisdiction::Unknown,
+            "should preserve missing geo classification"
+        );
+    }
+
+    #[test]
+    fn all_states_switch_controls_unlisted_us_no_signal_creation() {
+        for enabled in [false, true] {
+            let mut config = ConsentConfig::default();
+            config.us_states.all_states = enabled;
+            config.us_states.privacy_states.clear();
+            let mut geo = make_geo("US", Some("WY"));
+            for region in [Some("WY"), None] {
+                geo.region = region.map(str::to_owned);
+                let ctx = ConsentContext {
+                    jurisdiction: detect_jurisdiction(Some(&geo), &config),
+                    ..ConsentContext::default()
+                };
+                assert_eq!(
+                    allows_ec_creation(&ctx),
+                    !enabled,
+                    "should require a signal for all US readers only when enabled"
+                );
+            }
+            config.gdpr.applies_in.push("US".to_owned());
+            assert_eq!(
+                detect_jurisdiction(Some(&geo), &config),
+                Jurisdiction::Gdpr,
+                "should preserve configured GDPR precedence"
+            );
+        }
     }
 
     #[test]
