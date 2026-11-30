@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::ec::eid_types::{EidValidationError, ProviderId, SourceDomain};
-use crate::ec::kv_types::KvEid;
+use crate::ec::kv_types::{FAILURE_RETRY_SECONDS, KvEid, NO_MATCH_RETRY_SECONDS};
 
 /// Validation drops for one response, by reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -109,6 +109,20 @@ pub enum LookupStatus {
 }
 
 impl LookupStatus {
+    /// Retry interval for a fresh miss or failure; skipped providers never
+    /// establish or renew retry memory.
+    pub(crate) fn retry_delay_seconds(self) -> Option<u64> {
+        match self {
+            Self::NoMatch => Some(NO_MATCH_RETRY_SECONDS),
+            Self::Timeout
+            | Self::HttpError(_)
+            | Self::RequestFailed
+            | Self::TransportFailed
+            | Self::InvalidResponse => Some(FAILURE_RETRY_SECONDS),
+            Self::Found { .. } | Self::OptedOut | Self::Skipped(_) => None,
+        }
+    }
+
     /// Metric name for logs (spec §12.2).
     #[must_use]
     pub fn metric_name(&self) -> &'static str {

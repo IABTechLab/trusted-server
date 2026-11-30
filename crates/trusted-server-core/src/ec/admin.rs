@@ -395,6 +395,9 @@ fn build_lookup_response(
 
     match serde_json::from_slice::<JsonValue>(&lookup.body) {
         Ok(mut entry_json) => {
+            // Preserve diagnostic fields, but never export an unchecked UID
+            // alias or full-fidelity provider record, including in older schemas.
+            sanitize_diagnostic_ids(&mut entry_json, registry);
             add_iso_timestamp_companions(&mut entry_json);
             redact_refresh_state(&mut entry_json);
             payload.entry = Some(entry_json);
@@ -420,7 +423,7 @@ fn build_lookup_response(
         }
         Err(error) => {
             payload.entry_error = Some(format!("failed to parse entry JSON: {error}"));
-            payload.raw_body = Some(String::from_utf8_lossy(&lookup.body).into_owned());
+            // Opaque bytes cannot be filtered by owner; retain the parse error only.
         }
     }
 
@@ -471,6 +474,50 @@ fn add_iso_timestamp_companions(entry_json: &mut JsonValue) {
                 .or_insert(JsonValue::String(iso));
         }
     }
+}
+
+/// Filters the schema's UID-bearing records while preserving other diagnostics.
+fn sanitize_diagnostic_ids(value: &mut JsonValue, registry: &PartnerRegistry) {
+    let created = value
+        .get("created")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let Some(object) = value.as_object_mut() else {
+        *value = JsonValue::Null;
+        return;
+    };
+    let Some(ids) = object.get_mut("ids").and_then(JsonValue::as_object_mut) else {
+        object.remove("ids");
+        return;
+    };
+    ids.retain(|source, raw| {
+        let Ok(record) = serde_json::from_value::<super::kv_types::KvPartnerId>(raw.clone()) else {
+            return false;
+        };
+        if !record.is_provider_written() {
+            return true;
+        }
+        let mut entry = KvEntry::tombstone(created);
+        entry.ids.insert(source.clone(), record);
+        entry.normalize_provider_expiries();
+        entry.prune_unconfigured_owners(&registry.providers);
+        let Some(record) = entry.ids.get_mut(source) else {
+            return false;
+        };
+        record.prune_expired(UnixSeconds::new(current_timestamp()));
+        if record.uid.is_empty() {
+            return false;
+        }
+        let Ok(filtered) = serde_json::to_value(record) else {
+            return false;
+        };
+        let Some(raw) = raw.as_object_mut() else {
+            return false;
+        };
+        raw.insert("uid".to_owned(), filtered["uid"].clone());
+        raw.insert("eids".to_owned(), filtered["eids"].clone());
+        true
+    });
 }
 
 /// Placeholder served in place of a provider's private refresh state.
@@ -1217,7 +1264,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn corrupt_entry_returns_parse_error_and_raw_body() {
+    async fn corrupt_entry_returns_parse_error_without_opaque_uid_bytes() {
         let ec_id = test_ec_id();
         let kv = kv_with_raw_body(&ec_id, "not json at all").await;
         let req = get_request(&format!("/_ts/admin/ec/{ec_id}"));
@@ -1239,7 +1286,10 @@ mod tests {
                 .contains("failed to parse entry JSON"),
             "should describe the parse failure"
         );
-        assert_eq!(json["raw_body"], "not json at all");
+        assert!(
+            json.get("raw_body").is_none(),
+            "should omit unfilterable raw bytes"
+        );
         assert!(json.get("entry").is_none(), "should omit unparsed entry");
         assert!(
             json.get("auction").is_none(),
@@ -1589,11 +1639,14 @@ mod tests {
 
     #[test]
     fn auction_view_matches_live_auction_for_provider_records() {
-        let registry = PartnerRegistry::from_config(&[
+        let mut registry = PartnerRegistry::from_config(&[
             make_test_partner("expired.example", true),
             make_test_partner("live.example", true),
         ])
         .expect("should build registry");
+        registry.providers = super::super::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["expired.example","live.example"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
+        ]);
         let provider_record = |id: &str, expiry: Expiry| {
             let uid = KvUid::new(
                 UidValue::try_from(id).expect("should build uid"),
@@ -1601,7 +1654,8 @@ mod tests {
                 None,
                 Some(ProviderId::new("example-provider")),
                 expiry,
-            );
+            )
+            .with_acquired_at(UnixSeconds::new(current_timestamp()));
             KvPartnerId::from_eids(
                 vec![KvEid::new(EidFields::default(), vec![uid])],
                 UnixSeconds::new(0),
@@ -1661,6 +1715,51 @@ mod tests {
         assert_eq!(
             entry["ids"]["token.example"]["eids"][0]["uids"][0]["id"], "token",
             "should keep the UID"
+        );
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn admin_raw_export_does_not_serve_an_unconfigured_provider_uid() {
+        let ec_id = test_ec_id();
+        let mut body = serde_json::to_value(sample_entry()).expect("should encode row");
+        body["ids"]["bidstream.example"]["uid"] = serde_json::json!("orphan-provider-uid");
+        body["ids"]["bidstream.example"]["eids"] = serde_json::json!([{"uids":[{
+            "id":"orphan-provider-uid", "atype":1, "owner":"removed-provider"
+        }]}]);
+        let kv = kv_with_raw_body(&ec_id, &body.to_string()).await;
+        let response = handle_admin_ec_lookup(
+            Some(&kv),
+            &test_registry(),
+            &get_request(&format!("/_ts/admin/ec/{ec_id}")),
+        )
+        .await
+        .expect("should handle diagnostic lookup");
+        assert!(
+            !response_json(response)
+                .to_string()
+                .contains("orphan-provider-uid"),
+            "should withhold orphan UIDs from diagnostic exports too"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn malformed_raw_export_does_not_repeat_unfilterable_uid_bytes() {
+        let ec_id = test_ec_id();
+        let kv = kv_with_raw_body(&ec_id, "orphan-provider-uid").await;
+        let response = handle_admin_ec_lookup(
+            Some(&kv),
+            &test_registry(),
+            &get_request(&format!("/_ts/admin/ec/{ec_id}")),
+        )
+        .await
+        .expect("should handle corrupt diagnostic lookup");
+        let body = response_json(response);
+        assert!(
+            body.get("raw_body").is_none(),
+            "should omit opaque bytes whose owner cannot be checked"
+        );
+        assert!(
+            body.get("entry_error").is_some(),
+            "should preserve the diagnostic error"
         );
     }
 }

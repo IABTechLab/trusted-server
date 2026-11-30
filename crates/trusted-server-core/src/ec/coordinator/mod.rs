@@ -501,10 +501,18 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
     }
 
     /// Whether the row holds a live provider-written UID for `source`.
-    fn holds_live_uid(entry: Option<&KvEntry>, source: &str, now: UnixSeconds) -> bool {
-        entry
-            .and_then(|entry| entry.ids.get(source))
-            .is_some_and(|record| record.is_provider_written() && record.has_live_uid(now))
+    fn holds_live_uid(
+        entry: Option<&KvEntry>,
+        source: &str,
+        owner: &ProviderId,
+        now: UnixSeconds,
+    ) -> bool {
+        entry.is_some_and(|entry| {
+            entry
+                .ids
+                .get(source)
+                .is_some_and(|record| record.has_live_uid_for(owner, entry.created, now))
+        })
     }
 
     /// Claimed sources lacking a live provider-written UID (a browser
@@ -516,6 +524,13 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         entry: Option<&KvEntry>,
         now: UnixSeconds,
     ) -> (Vec<SourceDomain>, Vec<SourceDomain>) {
+        // A failed refresh must also wait, even while its stored UID is live.
+        if entry
+            .and_then(|entry| entry.retry_after.get(&registered.id))
+            .is_some_and(|until| *until > now.get())
+        {
+            return (Vec::new(), Vec::new());
+        }
         let capabilities = registered.provider.capabilities();
         let mut held = Vec::new();
         let mut due = Vec::new();
@@ -530,16 +545,13 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                 due.push(source.clone());
                 continue;
             }
-            // A pull-sync source counts any live UID, owned or not, as held:
-            // like legacy pull sync, it pulls only for sources with no UID, so
-            // an ownerless browser, batch or legacy record does not trigger a
-            // lookup (and an EC ID send) on every navigation. Sources with no
-            // UID stay bounded by the partner's hourly pull rate limit.
-            let holds_uid = record.is_some_and(|record| {
-                (registered.policy.pull_sync || record.is_provider_written())
-                    && record.has_live_uid(now)
-            });
-            if holds_uid {
+            // Pull sync still holds ownerless browser/batch/legacy IDs;
+            // provider-written UIDs only hold the requesting owner's lookup.
+            let ownerless_held = registered.policy.pull_sync
+                && record.is_some_and(|record| {
+                    !record.is_provider_written() && record.has_live_uid(now)
+                });
+            if ownerless_held || Self::holds_live_uid(entry, source.as_str(), &registered.id, now) {
                 continue;
             }
             let needs_input = capabilities
@@ -1131,7 +1143,12 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 eids.retain(|eid| {
                     SourceDomain::try_from(eid.source.as_ref()).is_ok_and(|source| {
                         due.contains(&source)
-                            && !Self::holds_live_uid(entry, source.as_str(), lookup.now)
+                            && !Self::holds_live_uid(
+                                entry,
+                                source.as_str(),
+                                &registered.id,
+                                lookup.now,
+                            )
                     })
                 });
                 if !eids.is_empty() {
@@ -1400,11 +1417,16 @@ fn stored_outlives_cookie(
     let Some(record) = entry.and_then(|entry| entry.ids.get(source.as_str())) else {
         return false;
     };
+    let owner = eids
+        .iter()
+        .flat_map(KvEid::uids)
+        .next()
+        .and_then(KvUid::owner);
     let Some(stored_until) = record
         .eids()
         .iter()
         .flat_map(KvEid::uids)
-        .filter(|uid| uid.is_live(now))
+        .filter(|uid| uid.owner() == owner && uid.is_live(now))
         .filter_map(|uid| match uid.expiry() {
             Expiry::At(at) => Some(at),
             Expiry::Never => None,
@@ -1423,7 +1445,7 @@ fn stored_outlives_cookie(
 
 /// Whether the row holds exactly the live UIDs in `eids` for `source`.
 ///
-/// UIDs are compared by ID, agent type, `ext` and their EID-level fields;
+/// UIDs are compared by owner, ID, agent type, `ext` and their EID-level fields;
 /// only expiry and refresh state are ignored, so a cookie that changes any
 /// stored field is still written.
 fn holds_same_uids_for(
@@ -1449,6 +1471,7 @@ fn holds_same_uids_for(
                 (right_fields, right): &(&EidFields, &KvUid)| {
         left_fields == right_fields
             && left.id() == right.id()
+            && left.owner() == right.owner()
             && left.atype() == right.atype()
             && left.ext() == right.ext()
     };
@@ -1486,15 +1509,20 @@ mod tests {
     use super::*;
     use crate::consent::types::TcfConsent;
     use crate::ec::coordinator::results::DropCounts;
-    use crate::ec::eid_types::{AgentType, UidValue};
+    use crate::ec::coordinator::transport::OutboundLookupTransport;
+    use crate::ec::eid_types::{AgentType, EidFields, Expiry, UidValue};
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvRefresh, KvUid};
+    use crate::ec::page_load::{NavigationPermit, RowChange};
     use crate::ec::provider::{
         EidLevelFields, EidShape, ProviderCapabilities, ProviderEid, ProviderError, ProviderExpiry,
         ProviderRequest, ProviderUid, SourceCapability,
     };
+    use crate::ec::write_plan::{WritePlanInput, plan_write};
     use crate::error::TrustedServerError;
     use crate::settings::EcPartner;
+    use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
+    use edgezero_core::error::EdgeError;
     use std::borrow::Cow;
     use std::cell::{Cell, RefCell};
     use std::num::NonZeroUsize;
@@ -1869,6 +1897,293 @@ mod tests {
             graph.create(EC_ID, entry).await.expect("should seed");
             graph.load_snapshot(EC_ID).await
         })
+    }
+
+    fn retry_navigation(
+        coordinator: &ProviderCoordinator<EchoProvider>,
+        transport: &OutboundLookupTransport,
+        clock: &TestClock,
+        snapshot: &EcKvSnapshot,
+        now: UnixSeconds,
+    ) -> LookupResults {
+        let context = LookupContext {
+            ec_id: EC_ID,
+            snapshot,
+            minted_entry: None,
+            consent: &granting(),
+            cookies: RequestCookies::new(""),
+            client: ClientSignals {
+                ip: None,
+                user_agent: None,
+                accept_language: None,
+                referer: None,
+            },
+            publisher_domain: "www.example.com",
+            rate_limiter: &Limiter(false),
+            now,
+        };
+        clock.drive(async {
+            let pending = coordinator.dispatch(transport, &context).await;
+            coordinator.collect(transport, pending).await
+        })
+    }
+
+    fn assert_retry_suppression(script: ScriptedReply, expected: LookupStatus, seconds: u64) {
+        // Arrange: use the same fake clock and outbound client as the transport tests.
+        let clock = TestClock::new();
+        let started = clock.monotonic_clock().now();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            http::Method::GET,
+            "https://ids.example.com/lookup?due=1",
+            script,
+        );
+        client.respond_to(
+            http::Method::GET,
+            "https://ids.example.com/lookup?due=1",
+            ScriptedReply::status(http::StatusCode::OK).body(&b"p-1"[..]),
+        );
+        let transport = OutboundLookupTransport::new(&client.http_client());
+        let coordinator = coordinator("");
+        let graph = KvIdentityGraph::in_memory("retry");
+        let initial = live_row();
+        clock
+            .drive(graph.create(EC_ID, initial.entry_for(EC_ID).expect("should hold a row")))
+            .expect("should seed row");
+        let snapshot = clock.drive(graph.load_snapshot(EC_ID));
+        let now = UnixSeconds::new(1000);
+
+        // Act: collect and persist the first navigation's lookup.
+        let results = retry_navigation(&coordinator, &transport, &clock, &snapshot, now);
+        assert_eq!(
+            only_status(&results),
+            expected,
+            "should exercise the intended outcome"
+        );
+        let change = plan_write(&WritePlanInput {
+            ec_id: EC_ID,
+            snapshot: &snapshot,
+            new_entry: None,
+            browser_ingest: &[],
+            lookups: &results,
+            registry: &partners(),
+            now,
+        })
+        .expect("should persist retry-after even without any IDs");
+        let permit = NavigationPermit::for_test()
+            .confirm(http::StatusCode::OK)
+            .expect("should permit a document write");
+        let entry = clock
+            .drive(graph.commit_page_load(permit, EC_ID, change))
+            .expect("should persist the retry-after");
+        let json = serde_json::to_value(&entry).expect("should serialize row");
+        assert_eq!(
+            json["retry_after"]["example-provider"],
+            1000 + seconds,
+            "should use the approved duration for this outcome"
+        );
+        let snapshot = clock.drive(graph.load_snapshot(EC_ID));
+
+        // Assert: even the last second before expiry makes no vendor call or write.
+        let elapsed = clock
+            .monotonic_clock()
+            .now()
+            .saturating_duration_since(started);
+        clock.advance(Duration::from_secs(seconds - 1).saturating_sub(elapsed));
+        let skipped = retry_navigation(
+            &coordinator,
+            &transport,
+            &clock,
+            &snapshot,
+            UnixSeconds::new(1000 + seconds - 1),
+        );
+        assert_eq!(
+            only_status(&skipped),
+            LookupStatus::Skipped(SkipReason::NotDue),
+            "should suppress the next navigation while retry-after is live"
+        );
+        assert_eq!(
+            client.requests().len(),
+            1,
+            "should make only the first vendor call"
+        );
+        assert!(
+            plan_write(&WritePlanInput {
+                ec_id: EC_ID,
+                snapshot: &snapshot,
+                new_entry: None,
+                browser_ingest: &[],
+                lookups: &skipped,
+                registry: &partners(),
+                now: UnixSeconds::new(1000 + seconds - 1),
+            })
+            .is_none(),
+            "should not renew retry-after from a cached skip"
+        );
+
+        // Act: at the exact deadline the source is due and the provider succeeds.
+        clock.advance(Duration::from_secs(1));
+        let found = retry_navigation(
+            &coordinator,
+            &transport,
+            &clock,
+            &snapshot,
+            UnixSeconds::new(1000 + seconds),
+        );
+        assert!(
+            matches!(only_status(&found), LookupStatus::Found { .. }),
+            "should call the provider again at expiry"
+        );
+        assert_eq!(client.requests().len(), 2, "should call again after expiry");
+        let Some(RowChange::Update { entry, .. }) = plan_write(&WritePlanInput {
+            ec_id: EC_ID,
+            snapshot: &snapshot,
+            new_entry: None,
+            browser_ingest: &[],
+            lookups: &found,
+            registry: &partners(),
+            now: UnixSeconds::new(1000 + seconds),
+        }) else {
+            panic!("should plan the successful update")
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "p-1",
+            "should keep the successful result"
+        );
+        assert!(
+            serde_json::to_value(entry)
+                .expect("should serialize")
+                .get("retry_after")
+                .is_none(),
+            "should clear retry-after after success"
+        );
+    }
+
+    #[test]
+    fn no_match_retry_after_suppresses_empty_and_404_until_expiry() {
+        for status in [http::StatusCode::OK, http::StatusCode::NOT_FOUND] {
+            assert_retry_suppression(
+                ScriptedReply::status(status),
+                LookupStatus::NoMatch,
+                60 * 60,
+            );
+        }
+    }
+
+    #[test]
+    fn error_retry_after_suppresses_http_transport_and_parse_failures_until_expiry() {
+        assert_retry_suppression(
+            ScriptedReply::status(http::StatusCode::BAD_GATEWAY),
+            LookupStatus::HttpError(http::StatusCode::BAD_GATEWAY),
+            5 * 60,
+        );
+        assert_retry_suppression(
+            ScriptedReply::error(EdgeError::bad_request("example failure")),
+            LookupStatus::TransportFailed,
+            5 * 60,
+        );
+        assert_retry_suppression(
+            ScriptedReply::status(http::StatusCode::OK).body(&b"\xff"[..]),
+            LookupStatus::InvalidResponse,
+            5 * 60,
+        );
+    }
+
+    #[test]
+    fn timeout_retry_after_suppresses_the_provider_until_expiry() {
+        assert_retry_suppression(
+            ScriptedReply::status(http::StatusCode::OK).after(Duration::from_secs(1)),
+            LookupStatus::Timeout,
+            5 * 60,
+        );
+    }
+
+    #[test]
+    fn retry_after_suppresses_a_due_refresh_only_for_its_provider() {
+        let coordinator = coordinator("");
+        let mut snapshot = snapshot_holding(refreshable_record(900));
+        let EcKvSnapshot::Present { entry, .. } = &mut snapshot else {
+            panic!("should hold a row");
+        };
+        // An unrelated provider's backoff must not suppress this refresh.
+        entry
+            .retry_after
+            .insert(ProviderId::new("other-provider"), 2000);
+        let transport = CannedTransport::new(ok_reply);
+        assert!(
+            matches!(
+                only_status(&run(&coordinator, &transport, &snapshot, &granting())),
+                LookupStatus::Found { .. }
+            ),
+            "should refresh despite another provider's retry"
+        );
+        let EcKvSnapshot::Present { entry, .. } = &mut snapshot else {
+            panic!("should hold a row");
+        };
+        entry
+            .retry_after
+            .insert(ProviderId::new("example-provider"), 1001);
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::NotDue),
+            "should suppress even a refresh-due live UID"
+        );
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should send only the unblocked refresh"
+        );
+    }
+
+    #[test]
+    fn after_response_retry_after_suppresses_the_next_navigation() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            http::Method::GET,
+            "https://ids.example.com/lookup?due=1",
+            ScriptedReply::status(http::StatusCode::NOT_FOUND),
+        );
+        let transport = OutboundLookupTransport::new(&client.http_client());
+        let coordinator = coordinator("");
+        let graph = KvIdentityGraph::in_memory("after-response-retry-navigation");
+        let initial = live_row();
+        clock
+            .drive(graph.create(EC_ID, initial.entry_for(EC_ID).expect("should hold row")))
+            .expect("should seed row");
+        let snapshot = clock.drive(graph.load_snapshot(EC_ID));
+        let now = UnixSeconds::new(crate::ec::current_timestamp());
+        let results = retry_navigation(&coordinator, &transport, &clock, &snapshot, now);
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::NoMatch,
+            "should exercise a real miss"
+        );
+        let outcome = clock.drive(crate::ec::after_response::commit_after_response_lookups(
+            &graph,
+            crate::ec::page_load::AfterResponseWrite::for_test(),
+            &partners(),
+            EC_ID,
+            &results,
+        ));
+        assert_eq!(
+            outcome,
+            crate::ec::after_response::AfterResponseOutcome::Written,
+            "should persist retry memory in the follow-up write"
+        );
+        let snapshot = clock.drive(graph.load_snapshot(EC_ID));
+        let results = retry_navigation(&coordinator, &transport, &clock, &snapshot, now);
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::NotDue),
+            "should suppress a later navigation after an after-response miss"
+        );
+        assert_eq!(
+            client.requests().len(),
+            1,
+            "should make one vendor call across both navigations"
+        );
     }
 
     #[test]
@@ -4007,14 +4322,13 @@ mod tests {
         );
 
         // Assert
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should not refresh a UID another provider wrote"
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should make a fresh lookup for the new owner"
         );
         assert!(
-            transport.sent.borrow().is_empty(),
-            "should not send another provider's refresh state"
+            transport.sent.borrow().len() == 1,
+            "should perform the new owner's lookup without reusing refresh state"
         );
     }
 
@@ -4474,7 +4788,11 @@ mod tests {
                 .expect("should build partner")
             })
             .collect();
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+        let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+        registry.providers = crate::ec::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ids.example.com",SECOND_SOURCE], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
+        ]);
+
         crate::ec::write_plan::plan_write(&crate::ec::write_plan::WritePlanInput {
             ec_id: EC_ID,
             snapshot,
@@ -4518,11 +4836,25 @@ mod tests {
                 );
 
                 // Assert
-                assert!(
-                    planned_change(&snapshot, &results).is_none(),
-                    "should plan no write for {label} with cookies `{cookies}`: {:?}",
-                    only_status(&results)
-                );
+                if let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) {
+                    assert_eq!(
+                        entry.ids,
+                        snapshot.entry_for(EC_ID).expect("should hold row").ids,
+                        "should preserve held IDs and refresh state after {label}"
+                    );
+                    assert!(
+                        !limited
+                            && entry
+                                .retry_after
+                                .contains_key(&ProviderId::new("example-provider")),
+                        "should only write retry memory after an attempted lookup"
+                    );
+                } else {
+                    assert!(
+                        limited,
+                        "should remember the attempted lookup's retry deadline"
+                    );
+                }
             }
         }
     }
@@ -4594,10 +4926,25 @@ mod tests {
                     "should not replace the held record after {label}: {:?}",
                     lookup.status
                 );
-                assert!(
-                    planned_change(&snapshot, &results).is_none(),
-                    "should plan no write that drops the refresh state for {label} with cookies `{cookies}`"
-                );
+                if let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) {
+                    assert_eq!(
+                        entry.ids,
+                        snapshot.entry_for(EC_ID).expect("should hold row").ids,
+                        "should preserve held IDs and refresh state after {label}"
+                    );
+                    assert!(
+                        !limited
+                            && entry
+                                .retry_after
+                                .contains_key(&ProviderId::new("example-provider")),
+                        "should only write retry memory after an attempted lookup"
+                    );
+                } else {
+                    assert!(
+                        limited,
+                        "should remember the attempted lookup's retry deadline"
+                    );
+                }
             }
         }
     }
@@ -4789,6 +5136,140 @@ mod tests {
             lookup.cleared,
             [SourceDomain::try_from("ids.example.com").expect("should parse")],
             "should remove the excluded source from the row"
+        );
+    }
+    #[test]
+    fn renamed_owner_is_due_without_receiving_the_previous_owners_uid() {
+        let coordinator = coordinator("");
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = snapshot_holding(refreshable_record_owned_by("old-provider", 2000));
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should look up the new owner despite the old owner's live UID"
+        );
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should contact the new provider"
+        );
+    }
+
+    #[test]
+    fn unspecified_uid_becomes_due_at_its_finite_deadline() {
+        let coordinator = coordinator("");
+        let transport = CannedTransport::new(ok_reply);
+        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let (_, eids) = &results.iter().next().expect("should have lookup").entries[0];
+        let uid = &eids[0].uids()[0];
+        let Expiry::At(deadline) = uid.expiry() else {
+            panic!("should give every provider UID a finite deadline")
+        };
+        let record = KvPartnerId::from_eids(eids.clone(), UnixSeconds::new(1000))
+            .expect("should retain the result");
+        let mut entry = KvEntry::tombstone(1000);
+        entry.ids.insert("ids.example.com".to_owned(), record);
+        let (before, _) = ProviderCoordinator::<EchoProvider>::due_sources(
+            &coordinator.providers[0],
+            Some(&entry),
+            UnixSeconds::new(deadline.get() - 1),
+        );
+        let (at, _) = ProviderCoordinator::<EchoProvider>::due_sources(
+            &coordinator.providers[0],
+            Some(&entry),
+            deadline,
+        );
+        assert!(
+            before.is_empty(),
+            "should hold a live UID before its deadline"
+        );
+        assert_eq!(at.len(), 1, "should look up again at the finite deadline");
+    }
+
+    #[test]
+    fn renamed_generated_provider_does_not_inherit_the_old_uid() {
+        let coordinator = generating_coordinator();
+        let transport = CannedTransport::new(ok_reply);
+        let results = run(
+            &coordinator,
+            &transport,
+            &snapshot_holding(refreshable_record_owned_by("old-provider", 2000)),
+            &granting(),
+        );
+        let lookup = results
+            .iter()
+            .next()
+            .expect("should have a generation result");
+        assert!(
+            matches!(lookup.status, LookupStatus::Found { .. }),
+            "should generate for the renamed owner"
+        );
+        assert_eq!(
+            lookup.entries[0].1[0].uids()[0].id().as_str(),
+            "generated-1",
+            "should issue a new UID instead of inheriting the old one"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should generate without a network lookup"
+        );
+    }
+
+    #[test]
+    fn same_cookie_value_is_acquired_again_when_its_owner_changes() {
+        let coordinator = cookie_coordinator();
+        let record: KvPartnerId =
+            serde_json::from_value(serde_json::json!({"uid":"c-1", "eids":[{"uids":[{
+                "id":"c-1", "atype":EcPartner::default_openrtb_atype(), "owner":"old-provider", "exp":5000
+            }]}]}))
+            .expect("should build the old owner's record");
+        let transport = CannedTransport::new(ok_reply);
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &snapshot_holding(record),
+            &granting(),
+            &Limiter(false),
+            "vendor_id=c-1",
+        );
+        let lookup = results
+            .iter()
+            .next()
+            .expect("should acquire the cookie UID");
+        assert!(
+            matches!(lookup.status, LookupStatus::Found { .. }),
+            "should acquire for the new owner"
+        );
+        assert_eq!(
+            lookup.entries[0].1[0].uids()[0].owner(),
+            Some(&ProviderId::new("example-provider")),
+            "should record the new owner"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should use the new owner's cookie without a needless lookup"
+        );
+    }
+
+    #[test]
+    fn another_owners_later_expiry_does_not_suppress_the_new_cookie() {
+        let snapshot = snapshot_holding(refreshable_record_owned_by("old-provider", 2000));
+        let uid = KvUid::new(
+            UidValue::try_from("new-uid").expect("should build UID"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new("example-provider")),
+            Expiry::At(UnixSeconds::new(2000)),
+        );
+        let eids = vec![KvEid::new(EidFields::default(), vec![uid])];
+        assert!(
+            !stored_outlives_cookie(
+                snapshot.entry_for(EC_ID),
+                &SourceDomain::try_from("ids.example.com").expect("should build source"),
+                &eids,
+                UnixSeconds::new(1000)
+            ),
+            "should not compare cookie age against a different owner"
         );
     }
 }
