@@ -160,6 +160,9 @@ fn settings() -> Settings {
 }
 
 fn router(store: Store, geo: Option<GeoInfo>) -> RouterService {
+    router_with_settings(settings(), store, geo)
+}
+fn router_with_settings(settings: Settings, store: Store, geo: Option<GeoInfo>) -> RouterService {
     let origin = NextJsAuctionOrigin::default();
     let scripted = nextjs_auction::services(&origin);
     let services = RuntimeServices::builder()
@@ -174,7 +177,7 @@ fn router(store: Store, geo: Option<GeoInfo>) -> RouterService {
             ..ClientInfo::default()
         })
         .build();
-    TrustedServerApp::routes_with_settings_services_and_ec_store(settings(), services, store)
+    TrustedServerApp::routes_with_settings_services_and_ec_store(settings, services, store)
         .expect("should construct native EC fixture router")
 }
 fn allowed_router(store: Store) -> RouterService {
@@ -412,6 +415,57 @@ async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_m
     assert!(
         ec_cookie(&call(&app, request(Method::GET, "/article", None)).await).is_none(),
         "uncertain writes must not issue phantom identities"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integration_route_navigation_does_not_mint() {
+    let mut settings = settings();
+    settings.auction.providers.insert(
+        "aps-main".parse().expect("should parse APS provider ID"),
+        trusted_server_core::auction::ProviderConfig {
+            allow_insecure_http: false,
+            protocol: "openrtb-2.6".to_string(),
+            profile: "aps".to_string(),
+            endpoint: "https://aps.example/e/pb/bid".to_string(),
+            timeout_ms: None,
+            routing: trusted_server_core::auction::RoutingMode::AllEligible,
+            notifications: trusted_server_core::auction::NotificationConfig::default(),
+            profile_config: "{\"account_id\":\"example-account\"}"
+                .parse()
+                .expect("should parse APS profile config"),
+        },
+    );
+    let store = Store::default();
+    let app = router_with_settings(
+        settings,
+        store.clone(),
+        Some(GeoInfo::country_region("AU", None)),
+    );
+    let response = call(
+        &app,
+        request(Method::GET, "/integrations/aps/renderer", None),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        200,
+        "should dispatch the consented browser navigation to the integration route"
+    );
+    assert!(
+        ec_cookie(&response).is_none(),
+        "integration routes must not issue an identity"
+    );
+    assert!(
+        store.is_empty().await,
+        "integration routes must not write identity rows"
+    );
+    // Control: the same app and request shape mint on a publisher page, so the
+    // absence above comes from the route boundary, not from consent or setup.
+    let publisher = call(&app, request(Method::GET, "/article", None)).await;
+    assert!(
+        ec_cookie(&publisher).is_some(),
+        "should mint on an eligible publisher navigation"
     );
 }
 
