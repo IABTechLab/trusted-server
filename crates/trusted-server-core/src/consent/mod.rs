@@ -692,6 +692,7 @@ mod tests {
     };
     use crate::consent_config::{ConflictMode, ConsentConfig, ConsentMode};
     use crate::cookies::parse_cookies_to_jar;
+    use crate::geo::GeoInfo;
 
     fn build_request() -> Request<EdgeBody> {
         Request::builder()
@@ -699,6 +700,77 @@ mod tests {
             .uri("https://example.com")
             .body(EdgeBody::empty())
             .expect("should build consent test request")
+    }
+
+    #[test]
+    fn country_only_us_consent_requires_a_signal() {
+        let config = ConsentConfig::default();
+        let geo = GeoInfo {
+            city: String::new(),
+            country: "US".to_owned(),
+            continent: String::new(),
+            latitude: 0.0,
+            longitude: 0.0,
+            metro_code: 0,
+            region: None,
+            asn: None,
+        };
+        for (cookie, gpc, allowed, withdrawn, forwarded_usp) in [
+            ("", false, false, false, None),
+            ("__gpp=DBABLA~BVQqAAAAAgA.QA", false, true, false, None),
+            ("__gpp=invalid", false, false, false, None),
+            ("us_privacy=1YNN", false, true, false, Some("1YNN")),
+            ("us_privacy=1YYN", false, false, true, Some("1YYN")),
+            ("", true, false, true, Some("1YYN")),
+            (
+                "__gpp=DBABLA~BVQqAAAAAgA.QA",
+                true,
+                false,
+                true,
+                Some("1YYN"),
+            ),
+        ] {
+            let mut req = build_request();
+            if gpc {
+                req.headers_mut()
+                    .insert("sec-gpc", "1".parse().expect("should parse GPC header"));
+            }
+            let jar = parse_cookies_to_jar(cookie);
+            let ctx = build_consent_context(&ConsentPipelineInput {
+                jar: Some(&jar),
+                req: &req,
+                config: &config,
+                geo: Some(&geo),
+            });
+            assert_eq!(
+                ctx.jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should retain country-only US policy"
+            );
+            assert_eq!(
+                allows_ec_creation(&ctx),
+                allowed,
+                "should gate country-only US EC for cookie {cookie:?} and GPC {gpc}"
+            );
+            assert_eq!(
+                has_explicit_ec_withdrawal(&ctx),
+                withdrawn,
+                "should distinguish missing consent from withdrawal"
+            );
+            assert_eq!(
+                ctx.raw_us_privacy.as_deref(),
+                forwarded_usp,
+                "should preserve or synthesize the US Privacy forwarding signal"
+            );
+            assert!(
+                !ctx.gdpr_applies,
+                "should not manufacture GDPR applicability from the US pseudo-state"
+            );
+            assert!(
+                consent_allows_server_side_auction(&ctx),
+                "should preserve US auction admission independently of EC creation"
+            );
+        }
     }
 
     /// Builder for [`TcfConsent`] test fixtures with sensible defaults.

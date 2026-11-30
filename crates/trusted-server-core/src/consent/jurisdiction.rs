@@ -1,9 +1,7 @@
-//! Jurisdiction detection for consent observability.
+//! Jurisdiction detection for consent policy and observability.
 //!
-//! Determines the applicable privacy regime based on geolocation data and
-//! publisher configuration. Used for **logging and monitoring only** — the
-//! detected jurisdiction never causes consent to be synthesized (see proposal
-//! Key Decision #3).
+//! Geography selects the applicable privacy rules, never synthesizes consent.
+//! Publisher configuration determines the regulated countries and US states.
 
 use core::fmt;
 
@@ -13,12 +11,14 @@ use crate::geo::GeoInfo;
 /// The privacy jurisdiction applicable to a request.
 ///
 /// Derived from the user's geolocation and the publisher's configured
-/// country/state lists. Used for observability — not for consent synthesis.
+/// country/state lists. Used for consent policy, not consent synthesis.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Jurisdiction {
     /// GDPR applies (EU/EEA/UK per `consent.gdpr.applies_in`).
     Gdpr,
-    /// A US state with an active comprehensive privacy law.
+    /// A configured US privacy state, or `"US"` when the state is unresolved.
+    ///
+    /// The country-only fallback applies the same strict US consent rules.
     UsState(String),
     /// Geolocation is known but no matching regulation was found.
     NonRegulated,
@@ -31,6 +31,7 @@ impl fmt::Display for Jurisdiction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gdpr => write!(f, "GDPR"),
+            Self::UsState(state) if state == "US" => write!(f, "US"),
             Self::UsState(state) => write!(f, "US-{state}"),
             Self::NonRegulated => write!(f, "non-regulated"),
             Self::Unknown => write!(f, "unknown"),
@@ -42,6 +43,9 @@ impl fmt::Display for Jurisdiction {
 ///
 /// Checks the user's country against `config.gdpr.applies_in`, and for US
 /// users checks the region against `config.us_states.privacy_states`.
+/// A missing or unreadable US region selects `UsState("US")`, applying the
+/// strict US rules without guessing a state. Readable unlisted regions retain
+/// [`Jurisdiction::NonRegulated`]. Configured state matches take precedence.
 ///
 /// Returns [`Jurisdiction::Unknown`] when no geo data is available.
 #[must_use]
@@ -63,16 +67,30 @@ pub fn detect_jurisdiction(geo: Option<&GeoInfo>, config: &ConsentConfig) -> Jur
         return Jurisdiction::Gdpr;
     }
 
-    // For US users, check if the region is a state with a privacy law.
-    if geo.country.eq_ignore_ascii_case("US")
-        && let Some(region) = &geo.region
-        && config
-            .us_states
-            .privacy_states
-            .iter()
-            .any(|state| state.eq_ignore_ascii_case(region))
-    {
-        return Jurisdiction::UsState(region.to_uppercase());
+    if geo.country.eq_ignore_ascii_case("US") {
+        if let Some(region) = &geo.region {
+            if config
+                .us_states
+                .privacy_states
+                .iter()
+                .any(|state| state.eq_ignore_ascii_case(region))
+            {
+                return Jurisdiction::UsState(region.to_uppercase());
+            }
+
+            // Readable subdivision components contain one to three ASCII
+            // alphanumerics. Do not require a catalogue match: valid unlisted
+            // states must retain their existing policy.
+            if (1..=3).contains(&region.len())
+                && region.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            {
+                return Jurisdiction::NonRegulated;
+            }
+        }
+
+        // A resolved US country still requires US consent when its state is
+        // missing or unreadable; losing state detail must not remove the gate.
+        return Jurisdiction::UsState("US".to_owned());
     }
 
     Jurisdiction::NonRegulated
@@ -157,14 +175,47 @@ mod tests {
     }
 
     #[test]
-    fn us_no_region_is_non_regulated() {
+    fn us_no_region_uses_strict_us_rules() {
         let config = ConsentConfig::default();
         let geo = make_geo("US", None);
         assert_eq!(
             detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::NonRegulated,
-            "US without region should be non-regulated"
+            Jurisdiction::UsState("US".to_owned()),
+            "should apply strict US rules without a resolved region"
         );
+    }
+
+    #[test]
+    fn us_unreadable_region_uses_strict_us_rules() {
+        let config = ConsentConfig::default();
+        for region in ["", "?", "NO REGION", "US-CA", " CA", "CÄ"] {
+            let geo = make_geo("us", Some(region));
+            assert_eq!(
+                detect_jurisdiction(Some(&geo), &config),
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply strict US rules for unreadable region {region:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn publisher_state_matches_precede_unreadable_fallback() {
+        let mut config = ConsentConfig::default();
+        config.us_states.privacy_states = vec!["zz".to_owned(), "custom".to_owned()];
+        for region in ["ZZ", "CUSTOM"] {
+            assert_eq!(
+                detect_jurisdiction(Some(&make_geo("US", Some(region))), &config),
+                Jurisdiction::UsState(region.to_owned()),
+                "should preserve publisher-configured state matches"
+            );
+        }
+        for region in ["CA", "WY", "01"] {
+            assert_eq!(
+                detect_jurisdiction(Some(&make_geo("US", Some(region))), &config),
+                Jurisdiction::NonRegulated,
+                "should preserve readable unlisted region {region:?} outside issue 1705"
+            );
+        }
     }
 
     #[test]
@@ -203,6 +254,11 @@ mod tests {
     fn display_formatting() {
         assert_eq!(Jurisdiction::Gdpr.to_string(), "GDPR");
         assert_eq!(Jurisdiction::UsState("CA".to_owned()).to_string(), "US-CA");
+        assert_eq!(
+            Jurisdiction::UsState("US".to_owned()).to_string(),
+            "US",
+            "should log the country-only policy without inventing a state"
+        );
         assert_eq!(Jurisdiction::NonRegulated.to_string(), "non-regulated");
         assert_eq!(Jurisdiction::Unknown.to_string(), "unknown");
     }

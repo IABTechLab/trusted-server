@@ -985,3 +985,100 @@ mod trace_dispatch_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod country_only_us_tests {
+    use super::*;
+    use crate::platform::{AxumPlatformBackend, AxumPlatformConfigStore, AxumPlatformSecretStore};
+    use edgezero_core::http::request_builder;
+    use std::net::IpAddr;
+    use trusted_server_core::consent::jurisdiction::Jurisdiction;
+    use trusted_server_core::platform::GeoInfo;
+    use trusted_server_core::platform::{
+        PlatformError, PlatformGeo, UnavailableHttpClient, UnavailableKvStore,
+    };
+
+    struct CountryOnlyUsGeo;
+
+    impl PlatformGeo for CountryOnlyUsGeo {
+        fn lookup(
+            &self,
+            _client_ip: Option<IpAddr>,
+        ) -> Result<Option<GeoInfo>, Report<PlatformError>> {
+            Ok(Some(GeoInfo {
+                country: "US".to_owned(),
+                region: None,
+                city: String::new(),
+                continent: String::new(),
+                latitude: 0.0,
+                longitude: 0.0,
+                metro_code: 0,
+                asn: None,
+            }))
+        }
+    }
+
+    #[test]
+    fn country_only_us_ec_requires_consent() {
+        let settings = Settings::from_toml(
+            r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "example-user"
+                password = "fictional-password"
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.example.com"
+                proxy_secret = "fictional-proxy-secret"
+                [ec]
+                passphrase = "fictional-passphrase-at-least-32-bytes"
+            "#,
+        )
+        .expect("should parse country-only US settings");
+        for (cookie, allowed) in [("", false), ("__gpp=DBABLA~BVQqAAAAAgA.QA", true)] {
+            let req = request_builder()
+                .uri("https://publisher.example.com/article")
+                .header("cookie", cookie)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build country-only US request");
+            let services = RuntimeServices::builder()
+                .config_store(Arc::new(AxumPlatformConfigStore))
+                .secret_store(Arc::new(AxumPlatformSecretStore))
+                .kv_store(Arc::new(UnavailableKvStore))
+                .backend(Arc::new(AxumPlatformBackend))
+                .http_client(Arc::new(UnavailableHttpClient))
+                .geo(Arc::new(CountryOnlyUsGeo))
+                .client_info(ClientInfo {
+                    client_ip: Some("203.0.113.7".parse().expect("should parse fixture IP")),
+                    ..ClientInfo::default()
+                })
+                .build();
+            let state =
+                build_state_with_settings(settings.clone()).expect("should build Axum state");
+            let mut ec = build_ec_context(&state, &services, &req);
+            assert_eq!(
+                ec.consent().jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply US policy without a state"
+            );
+            assert_eq!(
+                ec.ec_allowed(),
+                allowed,
+                "should require a US consent signal for cookie {cookie:?}"
+            );
+            ec.generate_if_needed(&settings, None)
+                .expect("should evaluate EC generation");
+            assert_eq!(
+                ec.ec_value().is_some(),
+                allowed,
+                "should mint EC only with the US GPP grant"
+            );
+            assert_eq!(
+                ec.ec_generated(),
+                allowed,
+                "should report the generation outcome"
+            );
+        }
+    }
+}

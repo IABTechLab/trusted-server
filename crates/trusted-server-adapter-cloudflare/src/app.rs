@@ -1305,3 +1305,65 @@ mod trace_dispatch_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod country_only_us_tests {
+    use super::*;
+    use edgezero_core::http::request_builder;
+    use edgezero_core::params::PathParams;
+    use trusted_server_core::consent::jurisdiction::Jurisdiction;
+
+    #[test]
+    fn country_only_us_ec_requires_consent() {
+        let settings = Settings::from_toml(
+            r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "example-user"
+                password = "fictional-password"
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.example.com"
+                proxy_secret = "fictional-proxy-secret"
+                [ec]
+                passphrase = "fictional-passphrase-at-least-32-bytes"
+            "#,
+        )
+        .expect("should parse country-only US settings");
+        for (cookie, allowed) in [("", false), ("__gpp=DBABLA~BVQqAAAAAgA.QA", true)] {
+            let req = request_builder()
+                .uri("https://publisher.example.com/article")
+                .header("cf-ipcountry", "US")
+                .header("cf-connecting-ip", "203.0.113.7")
+                .header("cookie", cookie)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build country-only US request");
+            let ctx = RequestContext::new(req, PathParams::default());
+            let services = build_runtime_services(&ctx);
+            let mut ec = build_ec_context(&settings, &services, ctx.request());
+            assert_eq!(
+                ec.consent().jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply US policy without a state"
+            );
+            assert_eq!(
+                ec.ec_allowed(),
+                allowed,
+                "should require a US consent signal for cookie {cookie:?}"
+            );
+            ec.generate_if_needed(&settings, None)
+                .expect("should evaluate EC generation");
+            assert_eq!(
+                ec.ec_value().is_some(),
+                allowed,
+                "should mint EC only with the US GPP grant"
+            );
+            assert_eq!(
+                ec.ec_generated(),
+                allowed,
+                "should report the generation outcome"
+            );
+        }
+    }
+}
