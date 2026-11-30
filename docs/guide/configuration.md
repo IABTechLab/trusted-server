@@ -2404,11 +2404,8 @@ missing leaf is silently ignored. `rewrite_clicks` is unset by default and so
 cannot appear as a TOML leaf until you set it; add `rewrite_clicks = true` or
 `false` under `[auction]` before relying on
 `TRUSTED_SERVER__AUCTION__REWRITE_CLICKS`. The leaf only preserves today's
-behavior when it matches what unset resolves to: with `rewrite_creatives =
-true`, `rewrite_clicks = true` does, but with `rewrite_creatives = false` no
-value does. `true` wraps auction links. `false` stops wrapping links in HTML
-that a non-streaming integration proxy, such as Google Tag Manager, still
-rewrites; `/first-party/proxy` itself is off in that state.
+behavior when it matches what unset resolves to, which is the value of
+`rewrite_creatives`.
 :::
 
 ### Provider map

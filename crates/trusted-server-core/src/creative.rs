@@ -43,10 +43,11 @@
 //!   rewrite pass is skipped.
 //! - HTML fetched through `/first-party/proxy` rewrites asset URLs and wraps
 //!   links unless `rewrite_clicks` is explicitly `false`
-//!   ([`AuctionConfig::rewrites_proxied_clicks`]). That route answers only
-//!   while [`AuctionConfig::rewrite_creatives`] is on. Other proxy callers that
-//!   do not stream, such as the Google Tag Manager integration, run the same
-//!   pass whatever `rewrite_creatives` says.
+//!   ([`AuctionConfig::rewrites_proxied_clicks`]). The pass runs only while
+//!   [`AuctionConfig::rewrite_creatives`] is on, which is also when that route
+//!   answers. Other proxy callers that do not stream, such as the Google Tag
+//!   Manager integration, follow the same switch and pass HTML and CSS through
+//!   unchanged while it is off.
 //! - The public [`rewrite_creative_html`] and [`rewrite_inline_creative_html`]
 //!   wrappers rewrite assets and links unconditionally.
 //!
@@ -1172,11 +1173,10 @@ pub fn rewrite_creative_html(settings: &Settings, markup: &str) -> String {
 /// 1 MiB. The creative runtime is always injected; its click guard acts only
 /// on links wrapped by this pass.
 ///
-/// The `/first-party/proxy` route runs this pass only while
-/// `[auction] rewrite_creatives = true`; otherwise the route answers its
-/// turned-off `404`. Other proxy callers that do not stream, such as the
-/// Google Tag Manager integration, still run it on HTML responses whatever
-/// `rewrite_creatives` says. Asset rewriting is unconditional, and click
+/// Proxy finalization runs this pass only while
+/// `[auction] rewrite_creatives = true`, for `/first-party/proxy` and for other
+/// proxy callers that do not stream, such as the Google Tag Manager
+/// integration. Within the pass, asset rewriting is unconditional and click
 /// wrapping follows [`AuctionConfig::rewrites_proxied_clicks`].
 ///
 /// [`AuctionConfig::rewrites_proxied_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_proxied_clicks
@@ -1596,9 +1596,9 @@ fn rewrite_creative_html_impl(
 /// This processor buffers input chunks and processes the complete HTML document
 /// when the stream ends, using [`rewrite_proxied_html`] internally. Asset URLs are
 /// always proxied; links are wrapped unless `[auction] rewrite_clicks` is
-/// explicitly `false`. The `/first-party/proxy` route itself answers only while
-/// `[auction] rewrite_creatives = true`; other callers, such as the Google Tag
-/// Manager integration, run this processor whatever `rewrite_creatives` says.
+/// explicitly `false`. Proxy finalization runs this processor only while
+/// `[auction] rewrite_creatives = true`, for `/first-party/proxy` and for other
+/// callers, such as the Google Tag Manager integration.
 pub struct CreativeHtmlProcessor<'a> {
     settings: &'a Settings,
     buffer: Vec<u8>,

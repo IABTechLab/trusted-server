@@ -927,6 +927,13 @@ async fn turned_off_endpoints_answer_404_locally() {
             Some("no-store, private"),
             "{label}: should keep the turned-off answer out of every cache"
         );
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8"),
+            "{label}: should answer the turned-off body as plain text"
+        );
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .expect("should read the turned-off body");
@@ -935,6 +942,55 @@ async fn turned_off_endpoints_answer_404_locally() {
             ENDPOINT_TURNED_OFF_BODY.as_bytes(),
             "{label}: should answer the turned-off body"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_switch_turns_off_only_its_own_endpoints() {
+    // The first case is the default auction config: the auction off and the
+    // creative switches at their defaults.
+    for (auction_enabled, rewrite_creatives) in [(false, true), (true, false)] {
+        let mut settings = test_settings();
+        settings.auction.enabled = auction_enabled;
+        settings.auction.rewrite_creatives = rewrite_creatives;
+        let router = TrustedServerApp::routes_with_settings(settings)
+            .expect("should build router for the switches");
+        let mut svc = EdgeZeroAxumService::new(router);
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!(
+                "{method} {path} with auction.enabled = {auction_enabled}, \
+                 rewrite_creatives = {rewrite_creatives}"
+            );
+            let expected_off = if *path == "/auction" {
+                !auction_enabled
+            } else {
+                !rewrite_creatives
+            };
+            let req = Request::builder()
+                .method(*method)
+                .uri(*path)
+                .body(AxumBody::empty())
+                .expect("should build switch request");
+
+            let resp = svc
+                .ready()
+                .await
+                .expect("should be ready")
+                .call(req)
+                .await
+                .expect("should respond");
+
+            let status = resp.status().as_u16();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("should read the response body");
+            let turned_off = status == 404 && body.as_ref() == ENDPOINT_TURNED_OFF_BODY.as_bytes();
+            assert_eq!(
+                turned_off, expected_off,
+                "{label}: should follow only its own switch"
+            );
+        }
     }
 }
 

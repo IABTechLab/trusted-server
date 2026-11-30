@@ -27,8 +27,8 @@ available.
 
 ## Exercise `POST /auction`
 
-Configure each provider endpoint to a controlled fixture, then send a
-Prebid-compatible request:
+Set `[auction].enabled = true`, configure each provider endpoint to a
+controlled fixture, then send a Prebid-compatible request:
 
 ```bash
 curl --fail-with-body \

@@ -660,20 +660,26 @@ fn finalize_proxied_response(
     let meta = origin_response_metadata(req, &beresp, target_url, true);
     let ct = meta.ct_raw.to_ascii_lowercase();
     let compression = Compression::from_content_encoding(&meta.content_encoding);
+    // The creative pass writes `/first-party/proxy` and `/first-party/click`
+    // URLs, which answer only while `[auction] rewrite_creatives = true`. While
+    // it is off, HTML and CSS from proxy callers that do not stream, such as
+    // the Google Tag Manager integration, pass through unchanged.
+    let rewrites_body =
+        settings.auction.rewrite_creatives && (ct.contains("text/html") || ct.contains("text/css"));
 
     // A HEAD response has no body to rewrite, and decoding its empty body would
     // fail for a compressed type, so skip the rewrite. Its representation
     // headers must still describe the body a GET would return: the GET path
     // rewrites HTML and CSS and drops the upstream length, so drop it here too.
     if req.method() == Method::HEAD {
-        if ct.contains("text/html") || ct.contains("text/css") {
+        if rewrites_body {
             beresp.headers_mut().remove(header::CONTENT_LENGTH);
         }
         apply_image_passthrough_metadata(req, target_url, &ct, &mut beresp, "");
         return Ok(beresp);
     }
 
-    if ct.contains("text/html") {
+    if rewrites_body && ct.contains("text/html") {
         let processor = CreativeHtmlProcessor::new(settings);
         return process_response_with_pipeline(
             beresp,
@@ -684,7 +690,7 @@ fn finalize_proxied_response(
         );
     }
 
-    if ct.contains("text/css") {
+    if rewrites_body && ct.contains("text/css") {
         let processor = CreativeCssProcessor::new(settings);
         return process_response_with_pipeline(
             beresp,
@@ -1624,6 +1630,18 @@ pub async fn handle_first_party_proxy(
     .await
 }
 
+/// Name the setting that decides
+/// [`AuctionConfig::rewrites_auction_clicks`](crate::auction_config_types::AuctionConfig::rewrites_auction_clicks):
+/// `rewrite_clicks` when the operator set it, otherwise `rewrite_creatives`,
+/// which an unset `rewrite_clicks` follows.
+fn auction_clicks_switch(settings: &Settings) -> &'static str {
+    if settings.auction.rewrite_clicks.is_some() {
+        "auction.rewrite_clicks"
+    } else {
+        "auction.rewrite_creatives"
+    }
+}
+
 /// First-party click redirect endpoint.
 ///
 /// Accepts the same parameters as the proxy scheme, but instead of proxying the
@@ -1648,7 +1666,7 @@ pub async fn handle_first_party_click(
     if !settings.auction.rewrites_auction_clicks() {
         return Ok(endpoint_turned_off_response(
             "/first-party/click",
-            "auction.rewrite_clicks",
+            auction_clicks_switch(settings),
         ));
     }
 
@@ -1941,7 +1959,7 @@ pub async fn handle_first_party_proxy_rebuild(
     if !settings.auction.rewrites_auction_clicks() {
         return Ok(endpoint_turned_off_response(
             "/first-party/proxy-rebuild",
-            "auction.rewrite_clicks",
+            auction_clicks_switch(settings),
         ));
     }
 
@@ -4183,70 +4201,104 @@ mod tests {
     }
 
     #[test]
-    fn auction_rewrite_setting_does_not_change_proxied_html_or_css_rewriting() {
-        let mut settings = create_test_settings();
-        settings.auction.rewrite_creatives = false;
-        let req = build_http_request(Method::GET, "https://edge.example/first-party/proxy");
+    fn auction_clicks_switch_names_the_setting_that_decides_click_wrapping() {
+        let cases = [
+            (None, "auction.rewrite_creatives"),
+            (Some(false), "auction.rewrite_clicks"),
+            (Some(true), "auction.rewrite_clicks"),
+        ];
 
-        let html = r#"<html><body><img src="https://cdn.example/ad.png"></body></html>"#;
-        let mut html_response = build_http_response(StatusCode::OK, EdgeBody::from(html));
-        html_response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        );
-        let html_output = finalize(
-            &settings,
-            &req,
-            "https://cdn.example/creative.html",
-            html_response,
-        )
-        .expect("should finalize proxied HTML");
-        let html_body = response_body_string(html_output);
+        for (rewrite_clicks, expected) in cases {
+            let mut settings = create_test_settings();
+            settings.auction.rewrite_creatives = false;
+            settings.auction.rewrite_clicks = rewrite_clicks;
 
+            assert_eq!(
+                super::auction_clicks_switch(&settings),
+                expected,
+                "rewrite_clicks={rewrite_clicks:?}: should name the setting that decides click wrapping"
+            );
+        }
+    }
+
+    #[test]
+    fn creative_rewriting_off_passes_proxied_html_and_css_through_unchanged() {
+        // While `/first-party/proxy` is turned off, only proxy callers that do
+        // not stream, such as the Google Tag Manager integration, reach this
+        // pass. Rewriting there would write URLs for endpoints that answer the
+        // turned-off `404`, whatever `rewrite_clicks` says.
+        let html = r#"<html><body><a href="https://landing.example/page"><img src="https://cdn.example/ad.png"></a></body></html>"#;
         let css = "body{background:url(https://cdn.example/bg.png)}";
-        let mut css_response = build_http_response(StatusCode::OK, EdgeBody::from(css));
-        css_response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/css"));
-        let css_output = finalize(
-            &settings,
-            &req,
-            "https://cdn.example/creative.css",
-            css_response,
-        )
-        .expect("should finalize proxied CSS");
-        let css_body = response_body_string(css_output);
 
-        assert!(
-            html_body.contains("/first-party/proxy?tsurl="),
-            "should keep rewriting proxied HTML when auction rewriting is disabled: {html_body}"
-        );
-        assert!(
-            css_body.contains("/first-party/proxy?tsurl="),
-            "should keep rewriting proxied CSS when auction rewriting is disabled: {css_body}"
-        );
+        for rewrite_clicks in [None, Some(true), Some(false)] {
+            let mut settings = create_test_settings();
+            settings.auction.rewrite_creatives = false;
+            settings.auction.rewrite_clicks = rewrite_clicks;
+
+            for (method, content_type, upstream) in [
+                (Method::GET, "text/html; charset=utf-8", html),
+                (Method::GET, "text/css", css),
+                (Method::HEAD, "text/html; charset=utf-8", html),
+                (Method::HEAD, "text/css", css),
+            ] {
+                let label =
+                    format!("{method} {content_type} with rewrite_clicks={rewrite_clicks:?}");
+                let req = build_http_request(
+                    method.clone(),
+                    "https://edge.example/integrations/example/asset",
+                );
+                let body = if method == Method::HEAD {
+                    EdgeBody::empty()
+                } else {
+                    EdgeBody::from(upstream)
+                };
+                let mut response = build_http_response(StatusCode::OK, body);
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from(upstream.len()));
+
+                let out = finalize(&settings, &req, "https://cdn.example/asset", response)
+                    .unwrap_or_else(|err| panic!("{label}: should finalize: {err:?}"));
+
+                assert_eq!(
+                    out.headers().get(header::CONTENT_TYPE),
+                    Some(&HeaderValue::from_static(content_type)),
+                    "{label}: should keep the upstream Content-Type"
+                );
+                assert_eq!(
+                    out.headers().get(header::CONTENT_LENGTH),
+                    Some(&HeaderValue::from(upstream.len())),
+                    "{label}: should keep the upstream Content-Length"
+                );
+                if method == Method::GET {
+                    assert_eq!(
+                        response_body_string(out),
+                        upstream,
+                        "{label}: should pass the body through unchanged"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
     fn proxied_html_click_wrapping_follows_explicit_rewrite_clicks() {
         let html = r#"<html><head><base href="https://base.example.com/"></head><body><a href="https://landing.example.com/page"><img src="https://cdn.example.com/ad.png"></a><a href="https://excluded.example.com/page">Excluded</a></body></html>"#;
-        // (rewrite_creatives, rewrite_clicks, expect wrapped clicks)
-        let cases = [
-            (true, None, true),
-            (false, None, true),
-            (true, Some(true), true),
-            (true, Some(false), false),
-            (false, Some(false), false),
-            (false, Some(true), true),
-        ];
+        // (rewrite_clicks, expect wrapped clicks). The pass runs only while
+        // `rewrite_creatives` is on;
+        // `creative_rewriting_off_passes_proxied_html_and_css_through_unchanged`
+        // covers it off.
+        let cases = [(None, true), (Some(true), true), (Some(false), false)];
 
-        for (rewrite_creatives, rewrite_clicks, expect_clicks) in cases {
+        for (rewrite_clicks, expect_clicks) in cases {
             let mut settings = create_test_settings();
-            settings.auction.rewrite_creatives = rewrite_creatives;
+            settings.auction.rewrite_creatives = true;
             settings.auction.rewrite_clicks = rewrite_clicks;
             settings.rewrite.exclude_domains = vec!["excluded.example.com".to_owned()];
-            let label =
-                format!("rewrite_creatives={rewrite_creatives} rewrite_clicks={rewrite_clicks:?}");
+            let label = format!("rewrite_clicks={rewrite_clicks:?}");
             let req = build_http_request(Method::GET, "https://edge.example.com/first-party/proxy");
             let mut response = build_http_response(StatusCode::OK, EdgeBody::from(html));
             response.headers_mut().insert(

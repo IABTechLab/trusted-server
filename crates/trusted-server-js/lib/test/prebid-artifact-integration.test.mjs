@@ -375,11 +375,12 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
     // The original shim measures 40,354 characters. Shared strict trace JSON
-    // validation, request-ID hook association, and bounded pending lifecycle add
-    // 11,676 characters (52,030 total). Keep a narrow guard: Prebid remains a separate artifact above 200 KB, and importing
-    // its runtime or private rendering helpers must still fail this regression.
-    // Skipping the trustedServer bid and request while the auction is off adds
-    // about 140 characters, so the guard is 52.75 KB.
+    // validation, request-ID hook association, bounded pending lifecycle, and
+    // skipping the trustedServer bid and request while the auction is off bring
+    // it to 52,602 characters. Keep a narrow guard: Prebid remains a separate
+    // artifact above 200 KB, and importing its runtime or private rendering
+    // helpers must still fail this regression. The 52.75 KB guard leaves 148
+    // characters of headroom.
     expect(shimCode.length).toBeLessThan(52_750);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });

@@ -891,6 +891,13 @@ async fn turned_off_endpoints_parity() {
                 "{adapter} {label}: should keep the turned-off answer out of every cache"
             );
             assert_eq!(
+                headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{adapter} {label}: should answer the turned-off body as plain text"
+            );
+            assert_eq!(
                 body.as_ref(),
                 ENDPOINT_TURNED_OFF_BODY.as_bytes(),
                 "{adapter} {label}: should answer the turned-off body"
@@ -912,6 +919,53 @@ async fn turned_off_endpoints_parity() {
             cf_body, spin_body,
             "{label}: body must match across adapters (cf vs spin)"
         );
+    }
+}
+
+/// Shared test settings with the given auction and creative-rewriting switches.
+fn switch_settings(auction_enabled: bool, rewrite_creatives: bool) -> Settings {
+    let mut settings = test_settings();
+    settings.auction.enabled = auction_enabled;
+    settings.auction.rewrite_creatives = rewrite_creatives;
+    settings
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_switch_turns_off_only_its_own_endpoints_parity() {
+    // The first case is the default auction config: the auction off and the
+    // creative switches at their defaults.
+    for (auction_enabled, rewrite_creatives) in [(false, true), (true, false)] {
+        let axum = axum_router_with(switch_settings(auction_enabled, rewrite_creatives));
+        let cf = cf_router_with(switch_settings(auction_enabled, rewrite_creatives));
+        let spin = spin_router_with(switch_settings(auction_enabled, rewrite_creatives));
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!(
+                "{method} {path} with auction.enabled = {auction_enabled}, \
+                 rewrite_creatives = {rewrite_creatives}"
+            );
+            let expected_off = if *path == "/auction" {
+                !auction_enabled
+            } else {
+                !rewrite_creatives
+            };
+            let (axum_status, _, axum_body) = axum_send(axum.clone(), method, path, "").await;
+            let (cf_status, _, cf_body) = cf_send(cf.clone(), method, path, "").await;
+            let (spin_status, _, spin_body) = spin_send(spin.clone(), method, path, "").await;
+
+            for (adapter, status, body) in [
+                ("Axum", axum_status, &axum_body),
+                ("Cloudflare", cf_status, &cf_body),
+                ("Spin", spin_status, &spin_body),
+            ] {
+                let turned_off =
+                    status == 404 && body.as_ref() == ENDPOINT_TURNED_OFF_BODY.as_bytes();
+                assert_eq!(
+                    turned_off, expected_off,
+                    "{adapter} {label}: should follow only its own switch"
+                );
+            }
+        }
     }
 }
 

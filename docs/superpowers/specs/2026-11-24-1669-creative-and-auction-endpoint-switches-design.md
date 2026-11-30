@@ -11,7 +11,7 @@ Every adapter registers four first-party creative endpoints and `POST /auction`,
 Only creative rewriting puts first-party creative URLs on a page:
 
 - auction creatives on `POST /auction` and inline server-side rendering (`creative::process_auction_creative`, `process_inline_auction_creative`);
-- HTML and CSS fetched through `/first-party/proxy` (`CreativeHtmlProcessor`, `CreativeCssProcessor`);
+- HTML and CSS that proxy finalization rewrites (`CreativeHtmlProcessor`, `CreativeCssProcessor`), for `/first-party/proxy` and for other proxy callers that do not stream, such as the Google Tag Manager integration;
 - `/first-party/sign`, which hands the creative runtime's render guard a signed `/first-party/proxy` URL.
 
 No other feature emits them. The public `rewrite_creative_html` and `rewrite_inline_creative_html` wrappers have no production callers.
@@ -58,7 +58,7 @@ The creative switches control the creative endpoints, and `[auction].enabled` co
 
 The click endpoints follow click wrapping rather than `rewrite_creatives`, because `rewrite_clicks = true` wraps links while asset rewriting is off. Gating them on `rewrite_creatives` would wrap links in that state and then answer every click with a `404`.
 
-Proxied HTML wraps clicks unless `rewrite_clicks = false` (`rewrites_proxied_clicks()`). Proxied HTML only exists while `/first-party/proxy` is on, which requires `rewrite_creatives = true`, and in that state `rewrites_auction_clicks()` and `rewrites_proxied_clicks()` agree. One condition therefore covers both paths.
+Proxied HTML wraps clicks unless `rewrite_clicks = false` (`rewrites_proxied_clicks()`). Proxy finalization rewrites HTML and CSS only while `rewrite_creatives = true`, the switch `/first-party/proxy` also needs, so other proxy callers that do not stream, such as the Google Tag Manager integration, pass their HTML and CSS through unchanged while it is off. While the pass runs, `rewrites_auction_clicks()` and `rewrites_proxied_clicks()` agree. One condition therefore covers both paths.
 
 ### This reverses #1234 for the click endpoints
 
@@ -87,7 +87,7 @@ On Fastly, integration request filters run before route dispatch. DataDome prote
 
 So on a DataDome-protected Fastly service, a turned-off `/auction` can still cost one verdict call per request. Prebid on freshly served pages sends no such request. Pages cached before the switch-off still do, and so does any publisher code that calls `tsjs.requestAds`, which this design leaves unchanged. `/first-party/` is excluded from DataDome by default. This is a design call, open to review.
 
-On Fastly, the adapter's `/auction` arm tags the request for EID syncing before it calls `handle_auction`, and the shared response finalization runs after the handler returns. A turned-off `/auction` can therefore still record the browser's `ts-eids` cookie EIDs to KV, as today's disabled branch does. Stopping that would need Fastly adapter code, so this design keeps it. The other adapters pass no KV graph. This is a design call, open to review.
+On Fastly, the adapter's `/auction` arm tags the request for EID syncing and builds the partner registry before it calls `handle_auction`, and the shared response finalization runs after the handler returns. Today's disabled branch therefore still records the browser's `ts-eids` cookie EIDs to KV. A turned-off `/auction` serves no auction, so the arm does both only while the auction is on, and a turned-off request authorizes no EID persistence, as a challenged request already does not. This is the only adapter code the design changes; the review settled this call. The other adapters pass no KV graph.
 
 ### Prebid stops calling `/auction` when the auction is off
 
@@ -103,7 +103,7 @@ On Fastly, the adapter's `/auction` arm tags the request for EID syncing before 
 
 ## Approaches considered
 
-1. **Check at the top of each shared core handler (picked).** `handle_first_party_proxy`, `handle_first_party_proxy_sign`, `handle_first_party_click` and `handle_first_party_proxy_rebuild` in `proxy.rs`, and `handle_auction` in `auction/endpoints.rs`. All four adapters already call these handlers, so they behave the same with no adapter code changes.
+1. **Check at the top of each shared core handler (picked).** `handle_first_party_proxy`, `handle_first_party_proxy_sign`, `handle_first_party_click` and `handle_first_party_proxy_rebuild` in `proxy.rs`, and `handle_auction` in `auction/endpoints.rs`. All four adapters already call these handlers, so they behave the same. The only adapter change is Fastly's EID tagging on a turned-off `/auction` (see [Fastly request filters keep precedence](#fastly-request-filters-keep-precedence)).
 2. **Check in each adapter's dispatch.** The same five checks would be written four times and drift apart over time.
 3. **Skip route registration when a switch is off.** An unregistered path falls through to the publisher origin, which breaks the first anti-goal.
 
@@ -145,6 +145,8 @@ For the Prebid caller, the two other options were rejected:
 - [ ] With `[auction].enabled = false`, `POST /auction` returns the turned-off `404` on every adapter, and the creative endpoints follow only their own switches.
   - The handler does not parse the body, capture a trace or emit telemetry. EdgeZero's ingress buffering before routing is outside this guarantee.
   - A Fastly request filter that answers first, such as a DataDome challenge, keeps precedence.
+  - On Fastly, the turned-off request authorizes no EID persistence.
+- [ ] With `rewrite_creatives = false`, HTML and CSS from proxy callers that do not stream, such as the Google Tag Manager integration, pass through unchanged, whatever `rewrite_clicks` says.
 - [ ] On Fastly, a late request-filter `Cache-Control` change cannot make a turned-off response cacheable. It leaves with `Cache-Control: no-store, private`.
 - [ ] With `[auction].enabled = false`, the injected Prebid config says the auction is off, and `pbjs.requestBids` sends no `POST /auction`.
   - It leaves no `trustedServer` bid in the ad units, including one the publisher configured, for explicit ad units, `adUnitCodes` selections and `adUnitCodes: []`.
@@ -153,7 +155,7 @@ For the Prebid caller, the two other options were rejected:
   - With the auction on, or with no flag in the config, the shim behaves as today, except that `adUnitCodes: []` now selects every global ad unit.
   - Rust tests cover the injected flag, and Vitest covers both shim states.
 - [ ] The defaults (`rewrite_creatives = true`, `rewrite_clicks` unset) keep all four creative endpoints working.
-- [ ] Core tests cover each switch combination for each endpoint, and the route tests in the Fastly, Axum, Cloudflare and Spin adapters cover the turned-off case.
+- [ ] Core tests cover each switch combination for each endpoint, and the route tests in the Fastly, Axum, Cloudflare and Spin adapters cover the turned-off case and each switch on its own.
 - [ ] The docs and `CHANGELOG.md` changes above land, including the warning that creatives already on a page stop working after a switch is turned off.
 
 ## Dependencies

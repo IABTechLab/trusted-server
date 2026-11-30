@@ -673,13 +673,18 @@ async fn run_named_route(
         NamedRouteHandler::SetTester => handle_set_tester(&state.settings),
         NamedRouteHandler::ClearTester => handle_clear_tester(&state.settings),
         NamedRouteHandler::Auction => {
-            ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
-            let partner_registry = PartnerRegistry::from_config(&state.settings.ec.partners)?;
-            let registry_ref = if partner_registry.is_empty() {
-                None
+            // A turned-off `/auction` serves no auction: `handle_auction` answers
+            // it with the turned-off `404`, so the request must not authorize EID
+            // persistence and needs no partner registry.
+            let partner_registry = if state.orchestrator.is_enabled() {
+                ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
+                Some(PartnerRegistry::from_config(&state.settings.ec.partners)?)
             } else {
-                Some(&partner_registry)
+                None
             };
+            let registry_ref = partner_registry
+                .as_ref()
+                .filter(|registry| !registry.is_empty());
             handle_auction(
                 &state.settings,
                 &state.orchestrator,
@@ -2902,12 +2907,20 @@ mod tests {
                 Some("no-store, private"),
                 "{label}: should keep the turned-off answer out of every cache"
             );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{label}: should answer the turned-off body as plain text"
+            );
             assert!(
                 response
                     .extensions()
                     .get::<TerminalPrivateResponse>()
                     .is_some(),
-                "{label}: should reach the send boundary marked terminal-private"
+                "{label}: should leave the router marked terminal-private"
             );
             let body = response
                 .into_body()
@@ -2919,6 +2932,70 @@ mod tests {
                 "{label}: should answer the turned-off body"
             );
         }
+    }
+
+    #[test]
+    fn each_switch_turns_off_only_its_own_endpoints() {
+        // The first case is the default auction config: the auction off and
+        // the creative switches at their defaults.
+        for (auction_enabled, rewrite_creatives) in [(false, true), (true, false)] {
+            let mut settings = test_settings();
+            settings.auction.enabled = auction_enabled;
+            settings.auction.rewrite_creatives = rewrite_creatives;
+            let state =
+                build_state_from_settings(settings).expect("should build state for the switches");
+            let router = TrustedServerApp::routes_for_state(&state);
+
+            for (method, path) in TURNED_OFF_REQUESTS {
+                let label = format!(
+                    "{method} {path} with auction.enabled = {auction_enabled}, \
+                     rewrite_creatives = {rewrite_creatives}"
+                );
+                let expected_off = if *path == "/auction" {
+                    !auction_enabled
+                } else {
+                    !rewrite_creatives
+                };
+                let request_method =
+                    Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+                let response = route(&router, empty_request(request_method, path));
+
+                let turned_off = response.status() == StatusCode::NOT_FOUND
+                    && response.into_body().into_bytes().is_some_and(|body| {
+                        body.as_ref()
+                            == trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes()
+                    });
+                assert_eq!(
+                    turned_off, expected_off,
+                    "{label}: should follow only its own switch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turned_off_auction_is_not_eligible_for_eid_persistence() {
+        // A turned-off `/auction` serves no auction, so, like a challenged
+        // request, it must not authorize EID persistence.
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the auction turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
+
+        assert_eq!(
+            auction.status(),
+            StatusCode::NOT_FOUND,
+            "a turned-off auction should answer 404"
+        );
+        assert_eq!(
+            eid_sync_source_of(&auction),
+            None,
+            "a turned-off auction must not authorize EID persistence"
+        );
     }
 
     #[test]

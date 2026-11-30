@@ -58,7 +58,7 @@ flowchart TD
 The creative rewriters are invoked by independent delivery paths:
 
 1. **Auction `adm`**: Winning-bid HTML returned by `POST /auction` is optionally sanitized (`[auction].sanitize_creatives`, opt-in, default `false`) and rewritten (`[auction].rewrite_creatives`, default `true`). Click-through links are wrapped according to `[auction].rewrite_clicks`, which follows `rewrite_creatives` when unset.
-2. **First-party proxy**: Non-streaming `text/html` and `text/css` responses fetched through `/first-party/proxy` are rewritten only while that endpoint is on, which needs `[auction].rewrite_creatives = true`. `[auction].enabled` does not affect them. An explicitly set `[auction].rewrite_clicks` also applies to links in proxied HTML.
+2. **First-party proxy**: Non-streaming `text/html` and `text/css` responses fetched through `/first-party/proxy` are rewritten only while that endpoint is on, which needs `[auction].rewrite_creatives = true`. `[auction].enabled` does not affect them. An explicitly set `[auction].rewrite_clicks` also applies to links in proxied HTML. Integration proxies that do not stream, such as Google Tag Manager, follow the same switch: while `rewrite_creatives = false`, their HTML and CSS pass through unchanged.
 3. **Integration processing**: Publisher HTML integrations use their own registration and configuration controls.
 
 ::: info Streaming Mode

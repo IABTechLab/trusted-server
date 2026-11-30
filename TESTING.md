@@ -126,7 +126,8 @@ enabled = false
 - `Cache-Control: no-store, private`.
 
 The handler answers before it reads or parses the body. It emits no telemetry
-event and performs no provider or mediator work. It no longer logs
+event and performs no provider or mediator work. On Fastly, it also records
+none of the browser's EID cookies. It no longer logs
 `/auction: auction is disabled; returning no-bid response`; at `debug` level the
 request logs:
 

@@ -36,6 +36,23 @@ flowchart TD
 
 ## Core Endpoints
 
+Each endpoint answers only while the switch that runs it is on:
+
+| Endpoint                                           | Switch                                                                                                                                |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `/first-party/proxy`, `/first-party/sign`          | `[auction].rewrite_creatives = true`, the default                                                                                     |
+| `/first-party/click`, `/first-party/proxy-rebuild` | click wrapping for auction creatives: `rewrite_clicks = true`, or `rewrite_creatives = true` with `rewrite_clicks` unset, the default |
+
+While its switch is off, an endpoint returns `404` with the plain-text body
+`This endpoint is turned off` and `Cache-Control: no-store, private`. See
+[Route availability](/guide/api-reference#route-availability) and
+[Auction Configuration](/guide/configuration#auction-configuration).
+
+::: warning
+Creatives already on a page keep their rewritten URLs. Once a switch is turned
+off, they stop loading proxied assets or redirecting clicks.
+:::
+
 ### `/first-party/proxy` - Signed Asset Proxy
 
 Proxies third-party assets with automatic HTML/CSS rewriting.
@@ -567,7 +584,7 @@ ProxyRequestConfig::new(url)
 
 **Buffered** (default):
 
-- Enables HTML/CSS rewriting
+- Enables HTML/CSS rewriting while `[auction].rewrite_creatives = true`; otherwise HTML and CSS pass through unchanged
 - Decompresses response
 - Higher memory usage
 - Best for: ad creatives, landing pages
@@ -665,6 +682,18 @@ Missing required parameter: tsurl
 - Ensure `tsurl` parameter is present
 - Include `tstoken` in request
 - Verify URL encoding is correct
+
+**Endpoint Turned Off**:
+
+```
+HTTP 404 Not Found
+This endpoint is turned off
+```
+
+**Solutions**:
+
+- Turn on the endpoint's switch: `[auction].rewrite_creatives` for `/first-party/proxy` and `/first-party/sign`, click wrapping for `/first-party/click` and `/first-party/proxy-rebuild` (see [Core Endpoints](#core-endpoints))
+- Expect it for creatives served before the switch was turned off
 
 ### Redirect Limit
 
