@@ -499,6 +499,12 @@ pub(crate) fn allows_eid_persistence(ctx: &ConsentContext) -> bool {
     }
 }
 
+/// Decide whether current-request consent permits creative proxy EC disclosure.
+#[must_use]
+pub(crate) fn allows_proxy_ec_disclosure(ctx: &ConsentContext) -> bool {
+    !ctx.expired && !ctx.gpc && allows_ec_creation(ctx) && allows_eid_persistence(ctx)
+}
+
 // ---------------------------------------------------------------------------
 // EC consent gating
 // ---------------------------------------------------------------------------

@@ -753,9 +753,12 @@ fn build_router(state: &Arc<AppState>) -> RouterService {
             async move {
                 let services = s.services_for_request(&ctx);
                 let req = ctx.into_request();
-                Ok(handle_first_party_click(&s.settings, &services, req)
-                    .await
-                    .unwrap_or_else(|e| http_error(&e)))
+                let ec_context = build_ec_context(&s.settings, &services, &req);
+                Ok(
+                    handle_first_party_click(&s.settings, &services, &ec_context, req)
+                        .await
+                        .unwrap_or_else(|e| http_error(&e)),
+                )
             }
         };
 

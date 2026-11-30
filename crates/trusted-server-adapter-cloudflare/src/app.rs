@@ -687,7 +687,8 @@ fn build_router(state: &Arc<AppState>) -> RouterService {
             .get(
                 "/first-party/click",
                 make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_first_party_click(&s.settings, &services, req).await
+                    let ec_context = build_ec_context(&s.settings, &services, &req);
+                    handle_first_party_click(&s.settings, &services, &ec_context, req).await
                 }),
             )
             .get(

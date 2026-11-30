@@ -549,7 +549,8 @@ fn named_route_handler(
                         handle_first_party_proxy(&state.settings, &services, req).await
                     }
                     NamedRouteHandler::FirstPartyClick => {
-                        handle_first_party_click(&state.settings, &services, req).await
+                        let ec_context = build_ec_context(&state, &services, &req);
+                        handle_first_party_click(&state.settings, &services, &ec_context, req).await
                     }
                     NamedRouteHandler::FirstPartySign => {
                         handle_first_party_proxy_sign(&state.settings, &services, req).await
