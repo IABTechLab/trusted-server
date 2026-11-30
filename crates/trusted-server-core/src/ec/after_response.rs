@@ -73,13 +73,15 @@ pub async fn commit_after_response_lookups(
     ec_id: &str,
     lookups: &LookupResults,
 ) -> AfterResponseOutcome {
-    // Only found UIDs or cleared sources can change the row. A newly reported
+    // Fresh misses and failures also change retry memory. A newly reported
     // opt-out clears every source of its provider, which claims at least one;
     // a remembered one clears only sources the row still stores, so a
     // navigation that finds nothing left to clear needs no re-read.
-    let can_change = lookups
-        .iter()
-        .any(|lookup| !lookup.entries.is_empty() || !lookup.cleared.is_empty());
+    let can_change = lookups.iter().any(|lookup| {
+        !lookup.entries.is_empty()
+            || !lookup.cleared.is_empty()
+            || lookup.status.retry_delay_seconds().is_some()
+    });
     if !can_change {
         return AfterResponseOutcome::Unchanged;
     }
@@ -536,6 +538,63 @@ mod tests {
             AfterResponseOutcome::Unchanged,
             "should make no write without results"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_after_only_results_are_persisted_after_response() {
+        for status in [
+            LookupStatus::NoMatch,
+            LookupStatus::Timeout,
+            LookupStatus::HttpError(http::StatusCode::BAD_GATEWAY),
+        ] {
+            // Arrange
+            let graph = KvIdentityGraph::in_memory("after-response-retry");
+            graph
+                .create(EC_ID, &live_entry())
+                .await
+                .expect("should seed row");
+            let results = LookupResults::new(
+                EC_ID,
+                vec![ProviderLookup {
+                    provider: ProviderId::new("example-provider"),
+                    status,
+                    entries: Vec::new(),
+                    cleared: Vec::new(),
+                    opt_out: OptOutMemory::Unchanged,
+                }],
+            );
+            let before = current_timestamp();
+            // Act
+            let outcome = commit_after_response_lookups(
+                &graph,
+                AfterResponseWrite::for_test(),
+                &registry(),
+                EC_ID,
+                &results,
+            )
+            .await;
+            // Assert
+            assert_eq!(
+                outcome,
+                AfterResponseOutcome::Written,
+                "should not discard a retry-only outcome"
+            );
+            let snapshot = graph.load_snapshot(EC_ID).await;
+            let entry = snapshot.entry_for(EC_ID).expect("should hold updated row");
+            let json = serde_json::to_value(entry).expect("should serialize");
+            let until = json["retry_after"]["example-provider"]
+                .as_u64()
+                .expect("should store retry deadline");
+            let seconds = if status == LookupStatus::NoMatch {
+                60 * 60
+            } else {
+                5 * 60
+            };
+            assert!(
+                (before + seconds..=current_timestamp() + seconds).contains(&until),
+                "should persist the distinct duration for this outcome"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

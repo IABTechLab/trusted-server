@@ -70,6 +70,16 @@ pub fn opt_out_uid_hash(uid: &str) -> String {
 /// How long the row keeps the time of a provider's latest reported opt-out, in
 /// seconds (one day): far longer than any lookup stays in flight.
 pub const REVOCATION_MEMORY_SECONDS: u64 = 24 * 60 * 60;
+/// Retry interval after a provider failure (five minutes).
+///
+/// Bounds repeated calls while allowing recovery from a transient outage.
+pub(crate) const FAILURE_RETRY_SECONDS: u64 = 5 * 60;
+
+/// Retry interval after a provider reports no matching ID (one hour).
+///
+/// A known miss is retried less often than a transient failure, at the cost
+/// of delaying discovery of a newly available ID by up to an hour.
+pub(crate) const NO_MATCH_RETRY_SECONDS: u64 = 60 * 60;
 
 /// Full KV entry stored as the body of an EC identity graph record.
 ///
@@ -114,6 +124,11 @@ pub struct KvEntry {
     /// written over it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revocations: BTreeMap<ProviderId, u64>,
+    /// Provider ID → Unix time before which a `NoMatch` or failed lookup is not retried.
+    ///
+    /// Older readers ignore this field and drop it on rewrite.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retry_after: BTreeMap<ProviderId, u64>,
 }
 
 /// Consent state within a KV entry.
@@ -712,6 +727,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -826,6 +842,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -861,6 +878,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -1005,6 +1023,30 @@ mod tests {
             region: Some("CA".to_owned()),
             asn: Some(7922),
         }
+    }
+
+    #[test]
+    fn retry_after_defaults_when_reading_an_older_row() {
+        // Arrange: a row from before retry-after existed.
+        let mut json = serde_json::to_value(KvEntry::minimal("ids.example.com", "p-1", 1000))
+            .expect("should serialize");
+        json.as_object_mut()
+            .expect("should hold an object")
+            .remove("retry_after");
+        // Act
+        let entry: KvEntry = serde_json::from_value(json).expect("should read older rows");
+        // Assert
+        assert!(
+            serde_json::to_value(&entry)
+                .expect("should serialize")
+                .get("retry_after")
+                .is_none(),
+            "should omit empty retry state"
+        );
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "p-1",
+            "should preserve older IDs"
+        );
     }
 
     #[test]
