@@ -2853,19 +2853,6 @@ describe('prebid/installPrebidNpm', () => {
       expect(otherUnit.bids).toEqual([{ bidder: 'rubicon', params: { accountId: 2 } }]);
     });
 
-    it('accepts a single explicit ad unit object, as Prebid does', () => {
-      const unit: TestAdUnit = {
-        code: 'div-single',
-        bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
-      };
-      const pbjs = installPrebidNpm();
-
-      expect(() => pbjs.requestBids({ adUnits: unit } as unknown as RequestBidsArg)).not.toThrow();
-
-      expect(unit.bids?.map((bid) => bid.bidder)).toEqual(['trustedServer']);
-      expect(mockRequestBids).toHaveBeenCalled();
-    });
-
     it('adds no trustedServer bid when the auction is off', () => {
       testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
       const pbjs = installPrebidNpm();

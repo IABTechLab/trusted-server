@@ -98,7 +98,7 @@ On Fastly, the adapter's `/auction` arm tags the request for EID syncing and bui
   - A publisher can alias the adapter with `pbjs.aliasBidder('trustedServer', '<alias>')`, and Prebid gives the alias a copy of the same adapter spec. An alias bid would therefore still post to `/auction`.
   - Snapshot-backed refresh keeps such an alias as browser demand.
 - A config without the flag means the auction is on, so a page without it behaves as today.
-- The shim selects ad units as Prebid's `requestBids` and `filterAdUnits` (`prebid.ts`) do: the explicit `adUnits`, one unit or a list, or else the global units, narrowed by `adUnitCodes`, one code or a list, unless it is absent or empty. Today an empty `adUnitCodes` list selects none, a single code string selects every global unit, explicit units ignore `adUnitCodes`, and a single explicit unit object makes the shim throw. With the auction off, that would leave a publisher-configured `trustedServer` bid in place, and Prebid would still call `/auction`. The change also aligns the auction-on case with Prebid's selection.
+- The shim selects ad units as Prebid's `requestBids` and `filterAdUnits` (`prebid.ts`) do: the explicit `adUnits`, or else the global units, narrowed by `adUnitCodes`, one code or a list, unless it is absent or empty. Today an empty `adUnitCodes` list selects none, a single code string selects every global unit, and explicit units ignore `adUnitCodes`. With the auction off, that would leave a publisher-configured `trustedServer` bid in place, and Prebid would still call `/auction`. The change also aligns the auction-on case with Prebid's selection.
 - Pages cached before the switch was turned off still call `/auction` and get the `404` until they expire.
 
 ## Approaches considered

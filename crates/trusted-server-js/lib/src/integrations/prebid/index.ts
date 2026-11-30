@@ -2516,13 +2516,10 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
 
     const opts = { ...(requestObj ?? {}) };
     // Select ad units the way Prebid's requestBids and filterAdUnits do: the
-    // explicit adUnits (one unit or a list), else the global units, narrowed by
-    // adUnitCodes (one code or a list) unless it is absent or empty.
+    // explicit adUnits, else the global units, narrowed by adUnitCodes (one code
+    // or a list) unless it is absent or empty.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const rawAdUnits = (opts as any).adUnits || pbjs.adUnits || [];
-    const candidateAdUnits: TrustedServerAdUnit[] = Array.isArray(rawAdUnits)
-      ? rawAdUnits
-      : [rawAdUnits];
+    const candidateAdUnits: TrustedServerAdUnit[] = (opts as any).adUnits || pbjs.adUnits || [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const rawAdUnitCodes = (opts as any).adUnitCodes as unknown;
     const requestedAdUnitCodes: unknown[] =
