@@ -340,7 +340,7 @@ fn compiled_out_geo_selection_fails_before_store_preparation_and_listen() {
 
 #[test]
 #[cfg(feature = "geo-cloudfront")]
-fn managed_geo_is_partial_immutable_per_request_and_finalized_on_auth_errors() {
+fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() {
     let mut server = ServerFixture::new(Some(ENVELOPE));
     server.spawn_configured(false, false, Some(GEO_PROFILE));
     let health = server.wait_ready();
@@ -364,18 +364,31 @@ fn managed_geo_is_partial_immutable_per_request_and_finalized_on_auth_errors() {
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "should preserve route status: {response}"
         );
-        assert!(
-            lower.contains("x-geo-info-available: true"),
-            "should mark managed US/CA Geo available on {path}"
-        );
-        assert!(
-            lower.contains("x-geo-country: us"),
-            "should retain the managed US country on {path}"
-        );
-        assert!(
-            lower.contains("x-geo-region: ca"),
-            "should retain the managed CA region on {path}"
-        );
+        if status == "401" {
+            assert!(
+                lower.contains("x-geo-info-available: false"),
+                "should report Geo unavailable on the unauthenticated {path} 401"
+            );
+            for withheld in ["x-geo-country:", "x-geo-region:"] {
+                assert!(
+                    !lower.contains(withheld),
+                    "should withhold {withheld} from the unauthenticated {path} 401"
+                );
+            }
+        } else {
+            assert!(
+                lower.contains("x-geo-info-available: true"),
+                "should mark managed US/CA Geo available on {path}"
+            );
+            assert!(
+                lower.contains("x-geo-country: us"),
+                "should retain the managed US country on {path}"
+            );
+            assert!(
+                lower.contains("x-geo-region: ca"),
+                "should retain the managed CA region on {path}"
+            );
+        }
         for absent in [
             "x-geo-coordinates:",
             "x-geo-city:",
