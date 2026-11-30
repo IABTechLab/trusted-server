@@ -301,13 +301,14 @@ pub struct GppConsent {
     pub section_ids: Vec<u16>,
     /// Decoded EU TCF v2.2 section (if present in GPP, section ID 2).
     pub eu_tcf: Option<TcfConsent>,
-    /// Whether the user opted out of sale of personal information via a US GPP
-    /// section (IDs 7–23).
+    /// Whether any decoded US GPP section (IDs 7–23) contains an explicit
+    /// sale, sharing, targeted-advertising, known-child, or GPC refusal.
     ///
-    /// - `Some(true)` — a US section is present and `sale_opt_out == OptedOut`
-    /// - `Some(false)` — a US section is present and user did not opt out
-    /// - `None` — no US section exists in the GPP string
-    pub us_sale_opt_out: Option<bool>,
+    /// - `Some(true)` — at least one section contains an explicit refusal.
+    /// - `Some(false)` — at least one section decodes, with no explicit refusal.
+    ///   Not Applicable fields retain this existing non-refusal behavior.
+    /// - `None` — no US section decodes into a supported National/state type.
+    pub us_opt_out: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
