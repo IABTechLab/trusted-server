@@ -160,6 +160,9 @@ fn settings() -> Settings {
 }
 
 fn router(store: Store, geo: Option<GeoInfo>) -> RouterService {
+    router_with_settings(settings(), store, geo)
+}
+fn router_with_settings(settings: Settings, store: Store, geo: Option<GeoInfo>) -> RouterService {
     let origin = NextJsAuctionOrigin::default();
     let scripted = nextjs_auction::services(&origin);
     let services = RuntimeServices::builder()
@@ -174,7 +177,7 @@ fn router(store: Store, geo: Option<GeoInfo>) -> RouterService {
             ..ClientInfo::default()
         })
         .build();
-    TrustedServerApp::routes_with_settings_services_and_ec_store(settings(), services, store)
+    TrustedServerApp::routes_with_settings_services_and_ec_store(settings, services, store)
         .expect("should construct native EC fixture router")
 }
 fn allowed_router(store: Store) -> RouterService {
@@ -345,6 +348,35 @@ async fn persists_before_cookie_reuses_across_app_recreation_and_withdraws() {
     )
     .expect("should decode retained tombstone");
     assert_eq!(row["consent"]["ok"], false);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_persistence_advertises_sourcepoint_consent_sync() {
+    let mut settings = settings();
+    settings
+        .integrations
+        .insert_config("sourcepoint", &json!({ "enabled": true }))
+        .expect("should enable the Sourcepoint integration");
+    let app = router_with_settings(
+        settings,
+        Store::default(),
+        Some(GeoInfo::country_region("AU", None)),
+    );
+    let response = call(&app, request(Method::GET, "/article", None)).await;
+    assert_eq!(response.status(), 200, "should serve the fixture page");
+    let html = String::from_utf8(
+        response
+            .into_body()
+            .into_bytes_bounded(1024 * 1024)
+            .await
+            .expect("should read the fixture page")
+            .to_vec(),
+    )
+    .expect("should decode the fixture page");
+    assert!(
+        html.contains("\"syncConsent\":true"),
+        "should enable consent sync where native EC persistence is wired"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

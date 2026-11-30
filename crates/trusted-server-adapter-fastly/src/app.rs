@@ -249,6 +249,7 @@ pub(crate) fn build_state_from_settings(
     let default_kv_store = Arc::new(UnavailableKvStore) as Arc<dyn PlatformKvStore>;
     let settings = Arc::new(settings);
     let identity = build_identity_app(Arc::clone(&settings))?;
+    let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
         settings,
@@ -1039,16 +1040,14 @@ async fn run_named_route(
             .await
         }
         NamedRouteHandler::ConsentUpdate => {
-            // The finalize graph: present for browsers and for withdrawals
-            // from any client, matching the response-finalization write gate.
-            let finalize_kv_graph = state
-                .identity
-                .identity_graph()
-                .filter(|_| ec.use_finalize_kv);
+            // Acknowledge by store availability, as Axum does. Finalization
+            // keeps withdrawal writes for every client; a grant writes nothing
+            // here, so the bot gate must not turn it into a reported failure.
+            let identity_graph = state.identity.identity_graph();
             Ok(
                 trusted_server_core::ec::consent_update::handle_consent_update(
                     &req,
-                    finalize_kv_graph.as_ref(),
+                    identity_graph.as_ref(),
                 ),
             )
         }
@@ -1476,6 +1475,9 @@ const LEGACY_ADMIN_DENY_METHODS: &[Method] = &[
 const NAMED_ROUTES: &[NamedRoute] = &[
     NamedRoute {
         path: trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH,
+        // Claim every method so non-POST requests reach `prepare_consent_update`
+        // and get a local 405 with `Allow: POST` instead of falling through to
+        // the publisher proxy.
         primary_methods: &[
             Method::GET,
             Method::POST,
@@ -4698,6 +4700,116 @@ mod tests {
                 .is_some(),
             "named-route responses should carry EcFinalizeState for entry-point EC finalization"
         );
+    }
+
+    fn consent_update_request(origin: &str) -> edgezero_core::http::Request {
+        let mut request = request_builder()
+            .method(Method::POST)
+            .uri("https://test-publisher.com/_ts/consent")
+            .header(header::HOST, "test-publisher.com")
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"gppString":null,"applicableSections":[]}"#))
+            .expect("should build consent update request");
+        // The entry point records runtime TLS metadata, which makes the
+        // serving origin HTTPS for the same-origin check.
+        request.extensions_mut().insert(ClientInfo {
+            tls_protocol: Some("TLSv1.3".to_owned()),
+            ..ClientInfo::default()
+        });
+        request
+    }
+
+    #[test]
+    fn consent_update_rejects_other_methods_and_foreign_origins_locally() {
+        let origin = ScriptedHttpClient::forbidding();
+        let router = test_router();
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::TRACE,
+        ] {
+            let response = route_through(
+                &router,
+                empty_request(method.clone(), "/_ts/consent"),
+                &origin,
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "should reject {method} locally"
+            );
+            assert_eq!(
+                response.headers()[header::ALLOW],
+                "POST",
+                "should advertise POST for {method}"
+            );
+            assert!(
+                response.headers().get(header::SET_COOKIE).is_none(),
+                "should not set cookies when rejecting {method}"
+            );
+        }
+
+        let response = route_through(
+            &router,
+            consent_update_request("https://foreign.example.com"),
+            &origin,
+        );
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should reject a foreign origin"
+        );
+        assert!(
+            response.headers().get(header::SET_COOKIE).is_none(),
+            "should not set cookies for a foreign origin"
+        );
+        origin.assert_no_requests();
+    }
+
+    #[test]
+    fn consent_update_acknowledges_by_store_availability_not_the_bot_gate() {
+        // The fixture request carries no browser signals, so it fails the bot
+        // gate. A grant writes nothing here, so only store absence reports 503.
+        for (ec_store, expected) in [
+            (None, StatusCode::SERVICE_UNAVAILABLE),
+            (Some("ec_identity_store".to_owned()), StatusCode::NO_CONTENT),
+        ] {
+            let origin = ScriptedHttpClient::forbidding();
+            let mut settings = test_settings();
+            settings.ec.ec_store = ec_store.clone();
+            let state = app_state_for_settings(settings);
+            assert_eq!(
+                state.registry.identity_graph_available(),
+                ec_store.is_some(),
+                "should advertise consent sync only with a record store (ec_store {ec_store:?})"
+            );
+            let router = TrustedServerApp::routes_for_state(&state);
+
+            let response = route_through(
+                &router,
+                consent_update_request("https://test-publisher.com"),
+                &origin,
+            );
+
+            assert_eq!(
+                response.status(),
+                expected,
+                "should acknowledge by store availability (ec_store {ec_store:?})"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<super::EcFinalizeState>()
+                    .is_some(),
+                "should carry EcFinalizeState so entry-point finalization reconciles the snapshot"
+            );
+            origin.assert_no_requests();
+        }
     }
 
     #[test]
