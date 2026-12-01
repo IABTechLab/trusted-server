@@ -71,10 +71,12 @@ pub enum EcKvWriteOutcome {
 /// write precondition failures are part of the normal control flow and are
 /// returned as [`EcKvWriteOutcome::PreconditionFailed`] instead of errors.
 ///
-/// I/O returns local futures so native backends can yield without blocking the
-/// request runtime. Neither stores nor their futures need to be `Send` or `Sync`;
-/// a store the shared identity app holds across requests must be both (see
-/// [`crate::ec::app::IdentityPlatform`]).
+/// I/O returns local futures so a backend with real async I/O can yield without
+/// blocking the request runtime. Neither stores nor their futures need to be
+/// `Send` or `Sync`; a store the shared identity app holds across requests must
+/// be both (see [`crate::ec::app::IdentityPlatform`]). Dropping a returned
+/// future does not roll back a write that may already have committed; callers
+/// must not infer either outcome without the returned result.
 #[async_trait::async_trait(?Send)]
 pub trait EcKvStore {
     /// Returns the platform store name, used in log and error messages.

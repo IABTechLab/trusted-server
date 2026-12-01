@@ -117,6 +117,11 @@ impl AppState {
         Arc::get_mut(&mut self.identity)
             .expect("should uniquely own the initializing identity app")
             .bind_record_store(Arc::new(store));
+        // Native persistence arrives after the registry is built; advertise it
+        // so the Sourcepoint module enables consent sync.
+        self.registry = Arc::new(
+            IntegrationRegistry::clone(&self.registry).with_identity_graph_available(true),
+        );
     }
 
     fn services_for_request(&self, ctx: &RequestContext) -> Result<RuntimeServices, EdgeError> {
@@ -454,6 +459,9 @@ fn named_routes() -> [NamedRoute; 17] {
     [
         NamedRoute {
             path: trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH,
+            // Claim every method so non-POST requests reach
+            // `prepare_consent_update` and get a local 405 with `Allow: POST`
+            // instead of falling through to the publisher proxy.
             primary_methods: &[
                 Method::GET,
                 Method::POST,

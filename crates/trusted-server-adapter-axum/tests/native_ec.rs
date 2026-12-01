@@ -285,12 +285,12 @@ fn router<S: EcKvStore + Clone + Send + Sync + 'static>(
     store: S,
     geo: Option<GeoInfo>,
 ) -> RouterService {
-    router_with_settings(store, geo, settings())
+    router_with_settings(settings(), store, geo)
 }
 fn router_with_settings<S: EcKvStore + Clone + Send + Sync + 'static>(
+    settings: Settings,
     store: S,
     geo: Option<GeoInfo>,
-    settings: Settings,
 ) -> RouterService {
     let origin = NextJsAuctionOrigin::default();
     let scripted = nextjs_auction::services(&origin);
@@ -479,6 +479,35 @@ async fn persists_before_cookie_reuses_across_app_recreation_and_withdraws() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn native_persistence_advertises_sourcepoint_consent_sync() {
+    let mut settings = settings();
+    settings
+        .integrations
+        .insert_config("sourcepoint", &json!({ "enabled": true }))
+        .expect("should enable the Sourcepoint integration");
+    let app = router_with_settings(
+        settings,
+        Store::default(),
+        Some(GeoInfo::country_region("AU", None)),
+    );
+    let response = call(&app, request(Method::GET, "/article", None)).await;
+    assert_eq!(response.status(), 200, "should serve the fixture page");
+    let html = String::from_utf8(
+        response
+            .into_body()
+            .into_bytes_bounded(1024 * 1024)
+            .await
+            .expect("should read the fixture page")
+            .to_vec(),
+    )
+    .expect("should decode the fixture page");
+    assert!(
+        html.contains("\"syncConsent\":true"),
+        "should enable consent sync where native EC persistence is wired"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_mint() {
     let store = Store::default();
     for geo in [
@@ -537,6 +566,57 @@ async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_m
     assert!(
         ec_cookie(&call(&app, request(Method::GET, "/article", None)).await).is_none(),
         "uncertain writes must not issue phantom identities"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integration_route_navigation_does_not_mint() {
+    let mut settings = settings();
+    settings.auction.providers.insert(
+        "aps-main".parse().expect("should parse APS provider ID"),
+        trusted_server_core::auction::ProviderConfig {
+            allow_insecure_http: false,
+            protocol: "openrtb-2.6".to_string(),
+            profile: "aps".to_string(),
+            endpoint: "https://aps.example/e/pb/bid".to_string(),
+            timeout_ms: None,
+            routing: trusted_server_core::auction::RoutingMode::AllEligible,
+            notifications: trusted_server_core::auction::NotificationConfig::default(),
+            profile_config: "{\"account_id\":\"example-account\"}"
+                .parse()
+                .expect("should parse APS profile config"),
+        },
+    );
+    let store = Store::default();
+    let app = router_with_settings(
+        settings,
+        store.clone(),
+        Some(GeoInfo::country_region("AU", None)),
+    );
+    let response = call(
+        &app,
+        request(Method::GET, "/integrations/aps/renderer", None),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        200,
+        "should dispatch the consented browser navigation to the integration route"
+    );
+    assert!(
+        ec_cookie(&response).is_none(),
+        "integration routes must not issue an identity"
+    );
+    assert!(
+        store.is_empty().await,
+        "integration routes must not write identity rows"
+    );
+    // Control: the same app and request shape mint on a publisher page, so the
+    // absence above comes from the route boundary, not from consent or setup.
+    let publisher = call(&app, request(Method::GET, "/article", None)).await;
+    assert!(
+        ec_cookie(&publisher).is_some(),
+        "should mint on an eligible publisher navigation"
     );
 }
 
@@ -994,9 +1074,9 @@ async fn final_operator_representation_controls_identity_cookie_eligibility() {
             .response_headers
             .insert("content-type".to_owned(), content_type.to_owned());
         let app = router_with_settings(
+            configured,
             Store::default(),
             Some(GeoInfo::country_region("AU", None)),
-            configured,
         );
         let response = call(&app, request(Method::GET, "/article", None)).await;
         assert_eq!(

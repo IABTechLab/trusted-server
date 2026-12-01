@@ -18,6 +18,17 @@ Count compile-time inputs separately: `TS_GIT_VERSION` uses
 `env!("TRUSTED_SERVER_DEFAULT_CONFIG_STORE_ID")`, emitted by core `build.rs`.
 The identifier `TS_GIT_VERSION` is not an environment name.
 
+## Current implementation status
+
+The base merges added three Axum native Geo reads: the profile path in selection
+and store declaration, and the provider override used for store declaration.
+They now use the checked macro alongside the original seven reads. Its Unicode
+return contract rejects non-Unicode profile environment values even when the
+underlying Unix file is readable; the operator guide records that requirement.
+The five production passes select adapter features explicitly and exclude
+`test-utils`; identity providers are primary packages only in the Fastly passes.
+Compiler fixtures also run metadata-only checks for Linux ARM64.
+
 ## Decisions
 
 The approved scope is runtime **process-environment** reads in serving crates.
@@ -30,13 +41,16 @@ Three `EnvConfig::from_env()` calls in `settings_data.rs` delegate selectors to
 EdgeZero. `EDGEZERO__*` loading and provider preparation belong to EdgeZero;
 this change does not implement or lint dependency internals.
 
-Allow `TRUSTED_SERVER__` names and four explicit platform exceptions:
+Allow `TRUSTED_SERVER__` names and five explicit platform exceptions:
 
 - `FASTLY_IS_STAGING`: Fastly staging metadata used by response tagging and
   DataDome's existing staging protection-test behavior.
 - `FASTLY_SERVICE_VERSION`: Fastly deployment version exposed in response headers.
 - `FASTLY_HOSTNAME`: Fastly server metadata used by the platform abstraction.
 - `FASTLY_REGION`: Fastly server region used by the platform abstraction.
+- `EDGEZERO__ADAPTER__GEO__PROVIDER`: EdgeZero's native provider override. Axum
+  reads it only to decide whether its current startup path declares the Geo KV
+  store. Provider selection and environment loading remain owned by EdgeZero.
 
 Each exception has a justification beside its definition. Additions require a
 reviewed reason, following the domain allowlist policy; no wildcard exception
@@ -55,9 +69,10 @@ Include known process-environment alternatives such as libc getenv and the
 `config::Environment` loader. Flag the read site regardless of the argument;
 computed names and environment-wide scans cannot evade checking.
 
-Route the seven existing reads through a core `runtime_env!` macro. Its key is
+Route the original seven reads and the three added Axum reads through a core
+`runtime_env!` macro. Its key is
 a compile-time `&str` constant expression. Validation in the named key constant accepts
-only the approved prefix or four justified exceptions. The macro permits just
+only the approved prefix or five justified exceptions. The macro permits just
 its own `std::env::var` expression and returns the unchanged `Result`.
 Constant identifiers remain usable; runtime-built arguments cannot compile.
 
@@ -70,8 +85,9 @@ example and benchmark targets. Rust removes test-only items, including nested
 because Cargo also checks them during production Clippy runs.
 
 Wire the guard and its fixture tests into the existing Rust format/lint job.
-Document the command in AGENTS.md's CI Gates list. No runtime config, consent,
-privacy, provider, or deployment behavior changes.
+Document the command in AGENTS.md's CI Gates list. Apart from the Unicode
+profile-path requirement above, runtime config, consent, privacy, provider and
+deployment behavior stay unchanged.
 
 ## Verification
 
