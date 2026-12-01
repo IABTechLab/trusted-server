@@ -3889,7 +3889,7 @@ mod tests {
     fn ec_post_hands_finalized_followup_to_committed_delivery() {
         for committed in [false, true] {
             let fixture = after_response_fixture();
-            let ec_id = format!("{}.ecpost", "a".repeat(64));
+            let ec_id = format!("{}.ecpst{}", "a".repeat(64), usize::from(committed));
             seed_live_row(&fixture.graph, &ec_id);
             let router = TrustedServerApp::routes_for_state(&fixture.state);
             let mut request = consented_request(
