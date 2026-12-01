@@ -5,6 +5,13 @@
 > tasks when authorized. Steps use checkboxes for tracking. Implementation and local verification are complete;
 > release qualification is tracked below.
 
+Current implementation note: the branch now uses the EdgeZero redirect follower.
+Terminal creative 3xx rejection applies to retained normalized `Location` headers.
+The pinned SDK drops original Location evidence before returning a finished response;
+rejecting from that evidence is deferred, and an SDK-filtered Location can leave a
+headerless 3xx. See the specification's terminal-redirect limitation. The historical
+plan below does not establish that stronger protection on the current revision.
+
 **Goal:** Stop unintended creative-proxy EC disclosure and coordinate explicit
 identity delivery with headers, redirects, cache bypass, and response privacy.
 
