@@ -434,7 +434,7 @@ impl ServerFixture {
                 String::new()
             };
             if status.is_some()
-                && diagnostic.contains("startup bind: listener: address unavailable")
+                && diagnostic.contains("startup bind: listener: address in use")
                 && retries < 4
                 && Instant::now() < deadline
             {

@@ -216,7 +216,7 @@ impl Server {
                         .expect("should join native startup worker");
                     if result
                         .as_ref()
-                        .is_err_and(|error| error == "startup bind: listener: address unavailable")
+                        .is_err_and(|error| error == "startup bind: listener: address in use")
                         && attempt < 4
                     {
                         break;
