@@ -16,6 +16,13 @@ use crate::run::RunOutcome;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Most decoded response bytes either route may return.
+///
+/// A discovery document or verification answer is a few KiB; the cap keeps a hostile or
+/// misconfigured service from exhausting memory, including through a gzip body that
+/// expands far beyond its wire size.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// Subcommands under `ts keys`.
 #[derive(Debug, Subcommand)]
 pub enum KeysCommand {
@@ -111,10 +118,8 @@ fn send(endpoint: &str, request: &KeysRequest<'_>) -> CliResult<(reqwest::Status
             .await
             .map_err(|error| format!("could not reach {endpoint}: {error}"))?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|error| format!("could not read the response from {endpoint}: {error}"))?;
+        let body = read_bounded(response, endpoint, status).await?;
+        let text = String::from_utf8_lossy(&body).into_owned();
         // Error bodies are service-controlled and reach stderr, so escape them;
         // successful bodies stay byte for byte for `--json` and parsing.
         let text = if status.is_success() {
@@ -124,4 +129,30 @@ fn send(endpoint: &str, request: &KeysRequest<'_>) -> CliResult<(reqwest::Status
         };
         Ok((status, text))
     })
+}
+
+/// Read the decoded response body, failing once it passes [`MAX_RESPONSE_BYTES`].
+///
+/// Counts decoded chunks rather than trusting `content-length`, so neither a chunked nor
+/// a compressed body can bypass the limit. Nothing partial is returned on failure.
+async fn read_bounded(
+    mut response: reqwest::Response,
+    endpoint: &str,
+    status: reqwest::StatusCode,
+) -> CliResult<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("could not read the response from {endpoint}: {error}"))?
+    {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "the response from {endpoint} (status {status}) exceeded the \
+                 {MAX_RESPONSE_BYTES}-byte limit"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }

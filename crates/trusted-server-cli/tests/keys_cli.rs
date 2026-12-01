@@ -5,6 +5,10 @@
 
 mod support_origin;
 
+use std::io::Write as _;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde_json::json;
 use support_origin::{FixtureResponse, FixtureServer};
 use trusted_server_cli::RunOutcome;
@@ -256,6 +260,114 @@ fn plaintext_remote_services_are_rejected() {
         assert!(
             error.contains("HTTPS"),
             "should explain the transport requirement: {error}"
+        );
+    }
+}
+
+/// Larger than the CLI's 1 MiB response limit.
+const OVERSIZED_BYTES: usize = 2 * 1024 * 1024;
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(bytes)
+        .expect("should compress the fixture body");
+    encoder.finish().expect("should finish the gzip stream")
+}
+
+/// Run both commands against `server` and return their errors.
+fn both_errors(server: &FixtureServer) -> [String; 2] {
+    let mut list_out = Vec::new();
+    let list_error = run(KeysCommand::List(list_args(server, true)), &mut list_out)
+        .expect_err("list should refuse an oversized response");
+    assert!(list_out.is_empty(), "list should print no partial result");
+
+    let mut verify_out = Vec::new();
+    let verify_error = run(KeysCommand::Verify(verify_args(server)), &mut verify_out)
+        .expect_err("verify should refuse an oversized response");
+    assert!(
+        verify_out.is_empty(),
+        "verify should print no partial result"
+    );
+
+    [list_error, verify_error]
+}
+
+fn assert_limit_errors(errors: &[String; 2]) {
+    for error in errors {
+        assert!(
+            error.contains("1048576-byte limit"),
+            "should name the response limit: {error}"
+        );
+        assert!(
+            error.len() < 1024,
+            "should keep the error short, got {} bytes",
+            error.len()
+        );
+    }
+}
+
+#[test]
+fn oversized_fixed_length_responses_are_refused() {
+    let server = FixtureServer::start(|_request| {
+        json_response(format!("\"{}\"", "a".repeat(OVERSIZED_BYTES)))
+    });
+
+    assert_limit_errors(&both_errors(&server));
+}
+
+#[test]
+fn oversized_chunked_responses_are_refused() {
+    let server = FixtureServer::start(|_request| {
+        json_response(format!("\"{}\"", "a".repeat(OVERSIZED_BYTES))).chunked()
+    });
+
+    assert_limit_errors(&both_errors(&server));
+}
+
+#[test]
+fn gzip_responses_that_expand_past_the_limit_are_refused() {
+    // Compresses to a few KiB but decodes to 16 MiB.
+    let compressed = gzip(&vec![b' '; 16 * 1024 * 1024]);
+    assert!(
+        compressed.len() < 1024 * 1024,
+        "the wire body should fit under the limit"
+    );
+    let server = FixtureServer::start(move |_request| {
+        json_response(String::new())
+            .with_body(compressed.clone())
+            .with_header("content-encoding", "gzip")
+    });
+
+    assert_limit_errors(&both_errors(&server));
+}
+
+#[test]
+fn oversized_error_bodies_are_refused_before_escaping() {
+    let body = "\u{1b}".repeat(OVERSIZED_BYTES);
+    let server =
+        FixtureServer::start(move |_request| FixtureResponse::html(body.clone()).with_status(500));
+
+    assert_limit_errors(&both_errors(&server));
+}
+
+#[test]
+fn gzip_and_chunked_discovery_documents_within_the_limit_still_list() {
+    let compressed = gzip(discovery_body().as_bytes());
+    let gzip_server = FixtureServer::start(move |_request| {
+        json_response(String::new())
+            .with_body(compressed.clone())
+            .with_header("content-encoding", "gzip")
+    });
+    let chunked_server = FixtureServer::start(|_request| json_response(discovery_body()).chunked());
+
+    for server in [&gzip_server, &chunked_server] {
+        let mut out = Vec::new();
+        run(KeysCommand::List(list_args(server, false)), &mut out).expect("should list the keys");
+        let rendered = String::from_utf8(out).expect("output should be UTF-8");
+        assert_eq!(
+            rendered, "ts-2024-01-15\tOKP\tEd25519\nts-2024-02-15\tOKP\tEd25519\n",
+            "should decode the body before parsing"
         );
     }
 }
