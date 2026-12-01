@@ -15,7 +15,7 @@ use url::{Host, Url};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::ec::provider::validate_enabled_configs;
-use crate::ec::registry::{PULL_SYNC_KIND, PartnerRegistry};
+use crate::ec::registry::{PULL_SYNC_KIND, PULL_SYNC_PROVIDER_ID_PREFIX, PartnerRegistry};
 use crate::error::TrustedServerError;
 use crate::integrations::{
     adserver_mock::AdServerMockConfig,
@@ -583,6 +583,21 @@ fn validate_identity_providers(ec: &Ec) -> Result<(), Report<TrustedServerError>
         return Err(Report::new(TrustedServerError::Configuration {
             message: format!(
                 "ec.identity_providers: provider `{}` uses kind `{PULL_SYNC_KIND}`; configure pull sync on its [[ec.partners]] entry instead",
+                config.id
+            ),
+        }));
+    }
+    // Generated pull-sync provider IDs share this prefix; an enabled provider
+    // using it could collide with one and share its opt-out and rate-limit
+    // state.
+    if let Some(config) = ec
+        .identity_providers
+        .iter()
+        .find(|config| config.enabled && config.id.starts_with(PULL_SYNC_PROVIDER_ID_PREFIX))
+    {
+        return Err(Report::new(TrustedServerError::Configuration {
+            message: format!(
+                "ec.identity_providers: provider ID `{}` uses the reserved prefix `{PULL_SYNC_PROVIDER_ID_PREFIX}` of generated pull-sync providers",
                 config.id
             ),
         }));
@@ -1901,6 +1916,68 @@ gam_network_id = "99999"
             err.to_string().contains("[[ec.partners]]"),
             "should point to partner config: {err:?}"
         );
+    }
+
+    #[test]
+    fn runtime_validation_rejects_a_provider_id_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+        }));
+
+        let err = validate_settings_for_runtime(&settings)
+            .expect_err("should reject a provider ID in the generated pull-sync namespace");
+
+        assert!(
+            err.to_string().contains("reserved prefix"),
+            "should name the reserved prefix: {err:?}"
+        );
+    }
+
+    #[test]
+    fn deploy_validation_rejects_a_provider_id_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+        }));
+
+        let err = validate_settings_for_deploy(&settings)
+            .expect_err("should reject a provider ID in the generated pull-sync namespace");
+
+        assert!(
+            err.to_string().contains("reserved prefix"),
+            "should name the reserved prefix: {err:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_validation_accepts_a_distinct_provider_id_beside_pull_sync() {
+        let mut settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync-lookup",
+        }));
+        settings.ec.partners.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "partner",
+                "source_domain": "partner.example.com",
+                "pull_sync_enabled": true,
+                "pull_sync_url": "https://sync.example.com/pull",
+                "pull_sync_allowed_domains": ["sync.example.com"],
+                "ts_pull_token": "example-pull-token-32-bytes-minimum",
+            }))
+            .expect("should build partner"),
+        );
+
+        validate_settings_for_runtime(&settings)
+            .expect("should accept a provider ID outside the pull-sync namespace");
+    }
+
+    #[test]
+    fn runtime_validation_accepts_a_disabled_provider_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+            "enabled": false,
+        }));
+
+        validate_settings_for_runtime(&settings)
+            .expect("should accept a disabled provider that never runs");
     }
 
     #[test]
