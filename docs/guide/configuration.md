@@ -1133,7 +1133,12 @@ timeout_ms = 100
 
 An endpoint that authenticates with a header rather than the `Cookie` header
 can take that header from a cookie. When the named cookie is missing, the
-visitor cannot be signed in, so Trusted Server makes no call. `headers` cannot
+visitor cannot be signed in, so Trusted Server makes no call. Set such a
+header, for example `x-session = { cookie = "session" }`, even when the
+endpoint reads the `Cookie` header. Otherwise a signed-out visitor never gets a
+LiveRamp envelope, so the source stays due and every navigation with a cookie
+calls the endpoint and spends up to `timeout_ms` of the lookups' budget.
+`rate_limit_per_hour` does not cover this call. `headers` cannot
 set `Cookie`, `Host`, `Content-Length` or `Transfer-Encoding`, and `body` is
 rejected without `method = "POST"`.
 
