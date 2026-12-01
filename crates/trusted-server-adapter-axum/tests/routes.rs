@@ -346,8 +346,15 @@ async fn consent_route_rejects_other_methods_and_foreign_origins_locally() {
             405,
             "should reject {method} locally"
         );
-        assert!(!response.headers().contains_key("set-cookie"));
-        assert_eq!(response.headers()["allow"], "POST");
+        assert!(
+            !response.headers().contains_key("set-cookie"),
+            "should not set cookies when rejecting {method}"
+        );
+        assert_eq!(
+            response.headers()["allow"],
+            "POST",
+            "should advertise POST for {method}"
+        );
     }
     let response = send(
         server
@@ -362,7 +369,10 @@ async fn consent_route_rejects_other_methods_and_foreign_origins_locally() {
         403,
         "should reject a foreign origin"
     );
-    assert!(!response.headers().contains_key("set-cookie"));
+    assert!(
+        !response.headers().contains_key("set-cookie"),
+        "should not set cookies for a foreign origin"
+    );
     server.assert_no_outbound_requests();
 }
 
@@ -383,7 +393,10 @@ async fn consent_route_without_storage_is_unavailable_and_does_not_mint() {
         503,
         "should not acknowledge unavailable storage"
     );
-    assert!(!response.headers().contains_key("set-cookie"));
+    assert!(
+        !response.headers().contains_key("set-cookie"),
+        "should not mint an EC cookie without storage"
+    );
     server.assert_no_outbound_requests();
 }
 
