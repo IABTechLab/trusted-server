@@ -344,7 +344,8 @@ mod tests {
             .expect_err("should not fall back to legacy environment stores");
         assert_eq!(
             error.to_string(),
-            "internal error: request has no prepared native store snapshot"
+            "internal error: request has no prepared native store snapshot",
+            "should report the missing prepared snapshot"
         );
     }
 

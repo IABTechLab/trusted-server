@@ -15,6 +15,9 @@ pub const PROFILE_FILE_ENV: &str = "TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE";
 
 pub(crate) const GEO_STORE_ID: &str = "geo_index";
 
+/// `EdgeZero`'s native Geo provider setting, read when no TS profile is supplied.
+const EDGEZERO_GEO_PROVIDER_ENV: &str = "EDGEZERO__ADAPTER__GEO__PROVIDER";
+
 /// Declare the Geo store only for deployments selecting KV Geo through native settings.
 pub(crate) fn kv_selected() -> bool {
     cfg!(feature = "geo-kv")
@@ -22,8 +25,7 @@ pub(crate) fn kv_selected() -> bool {
             trusted_server_core::runtime_env!(PROFILE_FILE_ENV),
             Err(VarError::NotPresent)
         )
-        && trusted_server_core::runtime_env!("EDGEZERO__ADAPTER__GEO__PROVIDER").as_deref()
-            == Ok("kv")
+        && trusted_server_core::runtime_env!(EDGEZERO_GEO_PROVIDER_ENV).as_deref() == Ok("kv")
 }
 
 /// Safe startup categories that never retain profile bytes or policy inputs.
@@ -191,6 +193,52 @@ origin_credential_header_name = "x-origin-fixture-private-name"
                 "should let EdgeZero select Geo when no profile is selected"
             );
         });
+    }
+
+    #[test]
+    fn kv_store_is_declared_only_for_native_kv_selection_without_a_profile() {
+        temp_env::with_vars(
+            [
+                (PROFILE_FILE_ENV, None),
+                (EDGEZERO_GEO_PROVIDER_ENV, Some("kv")),
+            ],
+            || {
+                assert_eq!(
+                    kv_selected(),
+                    cfg!(feature = "geo-kv"),
+                    "should declare the Geo store for native KV selection only when geo-kv is compiled"
+                );
+            },
+        );
+        temp_env::with_vars(
+            [
+                (
+                    PROFILE_FILE_ENV,
+                    Some("/nonexistent/native-geo-profile.toml"),
+                ),
+                (EDGEZERO_GEO_PROVIDER_ENV, Some("kv")),
+            ],
+            || {
+                assert!(
+                    !kv_selected(),
+                    "should not declare the Geo store when a TS profile overrides native settings"
+                );
+            },
+        );
+        for provider in [None, Some("off"), Some("cloudfront")] {
+            temp_env::with_vars(
+                [
+                    (PROFILE_FILE_ENV, None),
+                    (EDGEZERO_GEO_PROVIDER_ENV, provider),
+                ],
+                || {
+                    assert!(
+                        !kv_selected(),
+                        "should not declare the Geo store for native provider {provider:?}"
+                    );
+                },
+            );
+        }
     }
 
     #[test]
