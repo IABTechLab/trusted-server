@@ -389,7 +389,6 @@ impl FastlyAdapter {
         handle_delivery(delivery, &counters, |_| {});
         ApiObservation {
             response: observation.expect("should deliver a finalized response"),
-            origin_requests: self.origin.requests().len() - before_requests,
             outbound: self.origin.requests()[before_requests..].to_vec(),
             cache_control,
             edge_cache_headers_present,

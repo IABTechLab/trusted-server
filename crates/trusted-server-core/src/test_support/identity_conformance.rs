@@ -798,9 +798,6 @@ impl ApiRequest {
 pub struct ApiObservation {
     /// Fully consumed response.
     pub response: Observation,
-    /// Outbound requests the exchange made: those to the publisher origin,
-    /// plus any to an ID5 provider or bidder the request turned on.
-    pub origin_requests: usize,
     /// Response cache policy.
     pub cache_control: Option<String>,
     /// Whether a runtime shared-cache directive survived finalization.
@@ -809,7 +806,20 @@ pub struct ApiObservation {
     pub outbound: Vec<RecordedRequest>,
 }
 
+/// The host of the publisher origin every adapter fixture forwards to.
+pub const PUBLISHER_ORIGIN_HOST: &str = "origin.example.com";
+
 impl ApiObservation {
+    /// Counts outbound requests forwarded to the publisher origin, leaving
+    /// out provider and bidder traffic.
+    #[must_use]
+    pub fn publisher_requests(&self) -> usize {
+        self.outbound
+            .iter()
+            .filter(|request| request.uri.host() == Some(PUBLISHER_ORIGIN_HOST))
+            .count()
+    }
+
     /// Counts outbound requests sent to `url`.
     #[must_use]
     pub fn requests_to(&self, url: &str) -> usize {
@@ -867,6 +877,27 @@ fn prebid_fixture(storage_type: &str) -> serde_json::Value {
     })
 }
 
+/// The ID5 provider whose lookups go to [`ID5_LOOKUP`], with its default
+/// collection timing. Set `collect` on the result to choose another.
+#[must_use]
+pub fn id5_provider_fixture() -> serde_json::Value {
+    serde_json::json!({
+        "id":"id5", "kind":"id5", "endpoint":"https://id5.example.com/gs/v2",
+        "allowed_domains":["id5.example.com"], "sources":["id5.example.com"],
+        "settings":{"partner_id":1234}
+    })
+}
+
+/// The bidstream partner for [`id5_provider_fixture`]'s source, mirrored to
+/// the browser when `mirror_enabled` is set.
+#[must_use]
+pub fn id5_partner_fixture(mirror_enabled: bool) -> serde_json::Value {
+    serde_json::json!({
+        "name":"ID5 fixture", "source_domain":"id5.example.com",
+        "bidstream_enabled":true, "mirror_enabled":mirror_enabled
+    })
+}
+
 /// Applies one request's fixture switches on top of [`configure_http_fixture`].
 ///
 /// # Panics
@@ -881,18 +912,12 @@ pub fn configure_api_request(settings: &mut crate::settings::Settings, request: 
     }
     if request.identity_provider {
         settings.ec.identity_providers.push(
-            serde_json::from_value(serde_json::json!({
-                "id":"id5", "kind":"id5", "endpoint":"https://id5.example.com/gs/v2",
-                "allowed_domains":["id5.example.com"], "sources":["id5.example.com"],
-                "settings":{"partner_id":1234}
-            }))
-            .expect("should configure the ID5 provider"),
+            serde_json::from_value(id5_provider_fixture())
+                .expect("should configure the ID5 provider"),
         );
         settings.ec.partners.push(
-            serde_json::from_value(serde_json::json!({
-                "name":"ID5 fixture", "source_domain":"id5.example.com", "bidstream_enabled":true
-            }))
-            .expect("should configure the ID5 partner"),
+            serde_json::from_value(id5_partner_fixture(false))
+                .expect("should configure the ID5 partner"),
         );
     }
     if request.bidder {
@@ -983,8 +1008,8 @@ fn verify_ec_route_fixture(adapter: &mut impl Adapter, store: &RecordingStore) {
             "should accept shared contract case: {}",
             case["name"]
         );
-        assert_eq!(
-            observed.origin_requests, 0,
+        assert!(
+            observed.outbound.is_empty(),
             "should answer contract POST locally"
         );
         let (mirror, sharedid) = route_json(&observed);
@@ -1305,7 +1330,7 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
             observed.response.status, status,
             "should preserve publisher status"
         );
-        assert_eq!(observed.origin_requests, 1, "should reach publisher");
+        assert_eq!(observed.publisher_requests(), 1, "should reach publisher");
         let identity = assert_created(&observed.response, store);
         document.headers.retain(|(name, _)| name != "cookie");
         document.headers.push((
@@ -1374,7 +1399,7 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
         StatusCode::OK,
         "should accept same-origin EC POST"
     );
-    assert_eq!(created.origin_requests, 0, "should answer EC POST locally");
+    assert!(created.outbound.is_empty(), "should answer EC POST locally");
     assert!(
         created
             .cache_control
@@ -1482,7 +1507,10 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
         StatusCode::OK,
         "should process batch sync with the configured graph"
     );
-    assert_eq!(synced.origin_requests, 0, "should never forward batch sync");
+    assert!(
+        synced.outbound.is_empty(),
+        "should never forward batch sync"
+    );
     assert_no_identity_cookies(&synced.response);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&synced.response.body)
@@ -1509,8 +1537,8 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
         StatusCode::OK,
         "should identify from the same graph"
     );
-    assert_eq!(
-        identified.origin_requests, 0,
+    assert!(
+        identified.outbound.is_empty(),
         "should never forward identify"
     );
     assert_no_identity_cookies(&identified.response);
@@ -1528,8 +1556,8 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
             StatusCode::NOT_IMPLEMENTED,
             "should answer missing-store partner requests with 501"
         );
-        assert_eq!(
-            local.origin_requests, 0,
+        assert!(
+            local.outbound.is_empty(),
             "should never disclose partner requests to the publisher"
         );
         assert_no_identity_cookies(&local.response);
@@ -1592,7 +1620,7 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
             .push(("accept".to_owned(), "text/html".to_owned()));
         let response = adapter.exchange(&asset);
         assert_eq!(
-            response.origin_requests,
+            response.publisher_requests(),
             1,
             "should prove {path} reached the publisher: status={}, body={}",
             response.response.status,
@@ -1738,7 +1766,7 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
             observed.response.body.is_empty(),
             "should keep the pixel response empty"
         );
-        assert_eq!(observed.origin_requests, 0, "should answer EC GET locally");
+        assert!(observed.outbound.is_empty(), "should answer EC GET locally");
         if should_restore {
             assert!(
                 observed
@@ -1866,7 +1894,7 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
             StatusCode::FORBIDDEN,
             "should reject untrusted EC origins"
         );
-        assert_eq!(denied.origin_requests, 0, "should reject locally");
+        assert!(denied.outbound.is_empty(), "should reject locally");
         assert_no_identity_cookies(&denied.response);
     }
 
@@ -1892,8 +1920,8 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
             invalid.response.status, status,
             "should bound and validate consent before identity work"
         );
-        assert_eq!(
-            invalid.origin_requests, 0,
+        assert!(
+            invalid.outbound.is_empty(),
             "should reject malformed consent locally"
         );
         assert_no_identity_cookies(&invalid.response);
@@ -2159,24 +2187,40 @@ fn sharedid_cookies(response: &Observation) -> Vec<&String> {
         .collect()
 }
 
-/// The `user.eids` sources of the one bid request the capture bidder received.
-fn bid_sources(observed: &ApiObservation) -> Vec<String> {
+/// The one bid request the capture bidder received.
+fn bid_request(observed: &ApiObservation) -> serde_json::Value {
     let bids: Vec<_> = observed
         .outbound
         .iter()
         .filter(|request| request.uri == BIDDER_ENDPOINT)
         .collect();
     assert_eq!(bids.len(), 1, "should send one bid request to the bidder");
-    let body: serde_json::Value =
-        serde_json::from_slice(&bids[0].body).expect("should send a JSON bid request");
-    body["user"]["eids"]
-        .as_array()
+    serde_json::from_slice(&bids[0].body).expect("should send a JSON bid request")
+}
+
+/// The `source` of every EID in `eids`, an `OpenRTB` EID array if present.
+fn eid_sources(eids: &serde_json::Value) -> Vec<String> {
+    eids.as_array()
         .map(|eids| {
             eids.iter()
                 .filter_map(|eid| eid["source"].as_str().map(str::to_owned))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The `user.eids` sources of the one bid request the capture bidder received.
+fn bid_sources(observed: &ApiObservation) -> Vec<String> {
+    eid_sources(&bid_request(observed)["user"]["eids"])
+}
+
+/// The sources in both `user.eids` and `user.ext.eids` of the one bid request
+/// the capture bidder received, so an absence check covers either field.
+fn all_bid_sources(observed: &ApiObservation) -> Vec<String> {
+    let body = bid_request(observed);
+    let mut sources = eid_sources(&body["user"]["eids"]);
+    sources.extend(eid_sources(&body["user"]["ext"]["eids"]));
+    sources
 }
 
 fn auction(cookie: String) -> ApiRequest {
@@ -2191,7 +2235,7 @@ fn auction(cookie: String) -> ApiRequest {
 ///
 /// SID-1: the configured `_pubcid` cookie is read and `sharedId` is not.
 /// SID-2 and SID-6: an opt-out, or Purpose 4 denied with Purpose 1 granted,
-/// keeps `SharedID` out of the record, the bid request and the response.
+/// prevents importing a browser `SharedID`, sending it, or writing it back.
 /// WB-3: Purpose 1 denied expires `SharedID` and its companion, and `html5`
 /// storage gets no server-made `SharedID`. ID-9: a cross-site `POST` and a
 /// `GET` call no provider.
@@ -2268,10 +2312,10 @@ pub fn verify_identity_gates(adapter: &mut impl Adapter, store: &RecordingStore)
     ] {
         let withheld = adapter.exchange(&auction(cookie));
         assert!(
-            !bid_sources(&withheld)
+            !all_bid_sources(&withheld)
                 .iter()
                 .any(|source| source == "pubcid.org"),
-            "should send no SharedID with {case}"
+            "should send no SharedID in user.eids or user.ext.eids with {case}"
         );
     }
 
@@ -2335,7 +2379,9 @@ pub fn verify_identity_gates(adapter: &mut impl Adapter, store: &RecordingStore)
     clear_store(store);
     let opted_out = adapter.exchange(&ec_post(
         consent_body(&granted),
-        Some(format!("_pubcid={BROWSER_SHAREDID}; _pubcid_optout=1")),
+        Some(format!(
+            "_pubcid={BROWSER_SHAREDID}; _pubcid_cst=AAAAAA%3D%3D; _pubcid_optout=1"
+        )),
     ));
     let opted_out_identity = assert_created(&opted_out.response, store);
     assert_eq!(
@@ -2343,11 +2389,23 @@ pub fn verify_identity_gates(adapter: &mut impl Adapter, store: &RecordingStore)
         None,
         "should not read the browser SharedID after an opt-out"
     );
+    for name in ["_pubcid", "_pubcid_cst"] {
+        assert!(
+            opted_out
+                .response
+                .cookies
+                .iter()
+                .any(|cookie| cookie.starts_with(&format!("{name}=;"))
+                    && cookie.contains("Max-Age=0")),
+            "should expire {name} after an opt-out: {:?}",
+            opted_out.response.cookies
+        );
+    }
     assert!(
         sharedid_cookies(&opted_out.response)
             .iter()
             .all(|cookie| cookie.contains("Max-Age=0")),
-        "should set no SharedID after an opt-out: {:?}",
+        "should set no live SharedID after an opt-out: {:?}",
         opted_out.response.cookies
     );
 
@@ -2493,8 +2551,8 @@ pub fn verify_failed_ec_creation(adapter: &mut impl Adapter, store: &RecordingSt
     ));
     post.body = serde_json::json!({"tcString":cookie.strip_prefix("euconsent-v2=").expect("should encode TCF"),"applicableSections":[]}).to_string();
     let failed = adapter.exchange(&post);
-    assert_eq!(
-        failed.origin_requests, 0,
+    assert!(
+        failed.outbound.is_empty(),
         "should answer failed EC creation locally"
     );
     assert!(

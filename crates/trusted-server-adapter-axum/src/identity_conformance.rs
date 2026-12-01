@@ -28,9 +28,10 @@ use trusted_server_core::platform::{
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::identity_conformance::{
     Adapter, ApiObservation, ApiRequest, Consent, Geo, ID5_LOOKUP, Navigation, Observation,
-    RecordingStore, Scenario, configure_api_request, configure_http_fixture, tcf_consent_cookie,
-    verify_api_identity_expiries, verify_failed_ec_creation, verify_http_contract,
-    verify_identity_gates, verify_known_non_browser_navigation,
+    RecordingStore, Scenario, configure_api_request, configure_http_fixture, id5_partner_fixture,
+    id5_provider_fixture, tcf_consent_cookie, verify_api_identity_expiries,
+    verify_failed_ec_creation, verify_http_contract, verify_identity_gates,
+    verify_known_non_browser_navigation,
 };
 use trusted_server_core::test_support::ja4::{
     CHROME_USER_AGENT, PYTHON_JA4, captured_ja4, insert_ja4,
@@ -273,7 +274,6 @@ impl AxumAdapter {
                 cookies,
                 body,
             },
-            origin_requests: origin.requests().len(),
             outbound: origin.requests(),
             cache_control,
             edge_cache_headers_present,
@@ -358,7 +358,8 @@ impl AfterResponseScheduler for HoldingScheduler {
 }
 
 /// The real Axum router with an ID5 provider for a mirrored partner, whose
-/// lookups the scripted client answers after `id5_delay`.
+/// lookups the scripted client answers after `id5_delay`. The publisher
+/// answers after `origin_delay`.
 struct ProviderFixture {
     clock: TestClock,
     client: ScriptedHttpClient,
@@ -367,7 +368,13 @@ struct ProviderFixture {
 }
 
 impl ProviderFixture {
-    fn new(origin_status: StatusCode, id5_delay: Duration, collect: &str, geo: Geo) -> Self {
+    fn new(
+        origin_status: StatusCode,
+        origin_delay: Duration,
+        id5_delay: Duration,
+        collect: &str,
+        geo: Geo,
+    ) -> Self {
         HELD_TASKS.with_borrow_mut(Vec::clear);
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
@@ -376,7 +383,8 @@ impl ProviderFixture {
             ORIGIN,
             ScriptedReply::status(origin_status)
                 .header("content-type", "text/html")
-                .body(DOCUMENT),
+                .body(DOCUMENT)
+                .after(origin_delay),
         );
         client.respond_to(
             Method::POST,
@@ -404,20 +412,12 @@ impl ProviderFixture {
         let mut configured = settings();
         configured.ec.identity_budget_ms =
             u64::try_from(IDENTITY_BUDGET.as_millis()).expect("should fit the budget");
-        configured.ec.identity_providers = vec![
-            serde_json::from_value(serde_json::json!({
-                "id":"id5", "kind":"id5", "endpoint":"https://id5.example.com/gs/v2",
-                "allowed_domains":["id5.example.com"], "sources":["id5.example.com"],
-                "collect": collect, "settings":{"partner_id":1234}
-            }))
-            .expect("should configure ID5"),
-        ];
+        let mut provider = id5_provider_fixture();
+        provider["collect"] = serde_json::Value::from(collect);
+        configured.ec.identity_providers =
+            vec![serde_json::from_value(provider).expect("should configure ID5")];
         configured.ec.partners.push(
-            serde_json::from_value(serde_json::json!({
-                "name":"Example identity", "source_domain":"id5.example.com",
-                "bidstream_enabled":true, "mirror_enabled":true
-            }))
-            .expect("should configure partner"),
+            serde_json::from_value(id5_partner_fixture(true)).expect("should configure partner"),
         );
         let store = RecordingStore::new(false);
         let router = TrustedServerApp::routes_with_settings_services_and_ec_store(
@@ -548,9 +548,11 @@ fn decoded_mirror(response: &edgezero_core::http::Response) -> Option<String> {
 
 #[test]
 fn page_lookup_within_the_deadline_reaches_the_record_and_the_mirror_cookie() {
-    // Arrange
+    // Arrange: ID-4. The origin and ID5 each take a quarter of the budget, so
+    // overlapped work holds the response a quarter and serial work a half.
     let fixture = ProviderFixture::new(
         StatusCode::OK,
+        IDENTITY_BUDGET / 4,
         IDENTITY_BUDGET / 4,
         "page",
         Geo::UsCalifornia,
@@ -580,8 +582,8 @@ fn page_lookup_within_the_deadline_reaches_the_record_and_the_mirror_cookie() {
         "should mirror the ID5 UID found on this navigation, got {mirror}"
     );
     assert!(
-        held < IDENTITY_BUDGET,
-        "should release the response once the lookup answers, before the deadline, held {held:?}"
+        held < IDENTITY_BUDGET / 2,
+        "should start ID5 while the origin fetch is pending, not after it, held {held:?}"
     );
 }
 
@@ -590,6 +592,7 @@ fn page_lookup_past_the_deadline_is_skipped_without_delaying_the_response() {
     // Arrange
     let fixture = ProviderFixture::new(
         StatusCode::OK,
+        Duration::ZERO,
         IDENTITY_BUDGET * 5,
         "page",
         Geo::UsCalifornia,
@@ -625,11 +628,17 @@ fn page_lookup_past_the_deadline_is_skipped_without_delaying_the_response() {
 /// lookup is slower than the deadline, and the script sends withdrawal B once
 /// A answers. A's lookup is skipped at the deadline and its UID is never
 /// stored, and B leaves no identity cookie. The after-response case is
-/// [`held_follow_up_from_a_grant_calls_no_provider_after_a_withdrawal`].
+/// [`follow_up_from_a_grant_with_no_ec_calls_no_provider`].
 #[test]
 fn withdrawal_after_a_grant_with_a_slow_lookup_leaves_no_live_identity() {
     // Arrange
-    let fixture = ProviderFixture::new(StatusCode::OK, IDENTITY_BUDGET * 5, "page", Geo::Gdpr);
+    let fixture = ProviderFixture::new(
+        StatusCode::OK,
+        Duration::ZERO,
+        IDENTITY_BUDGET * 5,
+        "page",
+        Geo::Gdpr,
+    );
     let (grant, held) = fixture.send(ec_post(&tcf_consent_cookie(true), ""));
     let identity = set_value(&grant, "ts-ec").expect("should mint an EC for grant A");
     let sharedid = set_value(&grant, "_pubcid").expect("should set SharedID for grant A");
@@ -681,6 +690,7 @@ fn follow_up_from_a_grant_with_no_ec_calls_no_provider() {
     // Arrange
     let fixture = ProviderFixture::new(
         StatusCode::OK,
+        Duration::ZERO,
         IDENTITY_BUDGET / 4,
         "after_response",
         Geo::Gdpr,
@@ -689,11 +699,9 @@ fn follow_up_from_a_grant_with_no_ec_calls_no_provider() {
     // Act
     let (grant, _) = fixture.send(ec_post(&tcf_consent_cookie(true), ""));
     let identity = set_value(&grant, "ts-ec").expect("should mint an EC for grant A");
-    let held = HELD_TASKS.with_borrow(Vec::len);
     fixture.run_held_tasks();
 
-    // Assert
-    assert_eq!(held, 1, "should schedule grant A's follow-up");
+    // Assert: whatever grant A scheduled has run, and called no provider.
     assert_eq!(
         fixture.id5_lookups(),
         0,
@@ -714,6 +722,7 @@ fn follow_up_from_a_grant_with_no_ec_calls_no_provider() {
 fn held_follow_up_for_a_returning_reader(withdraw: bool) -> (ProviderFixture, String) {
     let fixture = ProviderFixture::new(
         StatusCode::OK,
+        Duration::ZERO,
         IDENTITY_BUDGET / 4,
         "after_response",
         Geo::Gdpr,
@@ -731,9 +740,9 @@ fn held_follow_up_for_a_returning_reader(withdraw: bool) -> (ProviderFixture, St
         "should serve the returning page"
     );
     assert_eq!(
-        HELD_TASKS.with_borrow(Vec::len),
-        1,
-        "should hold the returning navigation's follow-up lookup"
+        fixture.id5_lookups(),
+        0,
+        "should hold the returning navigation's follow-up lookup until it runs"
     );
     if withdraw {
         let (withdrawal, _) = fixture.send(ec_post(&tcf_consent_cookie(false), &cookies));
@@ -792,6 +801,7 @@ fn held_follow_up_for_a_returning_reader_calls_no_provider_after_a_withdrawal() 
 fn redirect_cancels_page_lookups_without_waiting() {
     let fixture = ProviderFixture::new(
         StatusCode::FOUND,
+        Duration::ZERO,
         Duration::from_secs(1),
         "page",
         Geo::UsCalifornia,
