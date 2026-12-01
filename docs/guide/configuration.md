@@ -1912,7 +1912,10 @@ chain private/no-store, even without EC. Unmatched resources use platform-defaul
 caching and preserve origin policy and `Vary`; public caching is not guaranteed.
 Creative sends use fixed `TrustedServer/1.0` UA, valid client Accept/Language, and
 supported normalized encoding only, with no browser cookies, authorization,
-referrer, or client IP. Terminal 3xx responses carrying Location fail with 502.
+referrer, or client IP. Terminal 3xx responses carrying a retained normalized
+Location fail with 502. The pinned SDK can remove Location without preserving its
+original presence in the finished response; that case can return a headerless
+3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
 Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
 for execution, response protections, and the separate future #982 capability.
 

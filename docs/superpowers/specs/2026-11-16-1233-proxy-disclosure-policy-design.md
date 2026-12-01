@@ -105,7 +105,7 @@ pending cutover is part of this delivery. Add strict creative userinfo rejection
 before initial or redirected sends; the whitelist header profile sends no Cookie
 or Authorization at any hop. Existing integration contracts remain unchanged.
 
-Pinned Viceroy 0.21.0 does not implement HTTP readthrough caching. Runtime origin
+Earlier observations used Viceroy 0.21.0 without HTTP readthrough caching; current commands use the `.tool-versions` pin. Runtime origin
 URL observations there are useful; actual Fastly cache-hit qualification requires
 a real Fastly service. Neither source inspection nor agreement on this document
 constitutes that runtime qualification.
@@ -130,7 +130,7 @@ acceptance remain independent of that transport change.
    decision are both required. No new identity is generated.
 6. Identity endpoints bypass upstream caches whether or not an EC is available.
 7. Once any identity endpoint is visited, final response privacy never relaxes.
-8. Strict creative fetches never return an unprocessed redirect `Location`.
+8. Strict creative fetches never return a retained normalized terminal redirect `Location`.
 9. Mutable identity/chain state is request-local, never retained in settings,
    globals, thread locals, or reusable app state.
 10. CORS permissions remain owned by the route, not granted by an endpoint rule.
@@ -391,10 +391,19 @@ deduplicates an event. It also does not purge previously cached responses.
 
 The strict creative contract follows only the currently supported redirect
 statuses under the existing limit and per-hop timeouts. At every loop exit,
-any 3xx response carrying `Location` is rejected with a private/no-store 502;
+any 3xx response carrying a retained normalized `Location` is rejected with a private/no-store 502;
 do not expose that header to the browser. This includes an exhausted limit,
 unsupported target scheme, a policy stop, and other unfollowed redirects. A 3xx
-without `Location` retains its status and body subject to normal response privacy.
+without a retained `Location` retains its status and body subject to normal response privacy.
+
+At EdgeZero pin `1619078`, original Location evidence exists on `OutboundHead`
+but is lost when the follower returns an `OutboundResponse`. A non-followable
+status can finish before the creative redirect callback. If normalization removed
+Location, Trusted Server therefore returns the headerless terminal status rather
+than the originally intended 502. The removed header is not exposed to the browser.
+Rejecting on original evidence is deferred until that evidence survives the SDK's
+response API; it must still distinguish genuine absence. The current contract is
+limited to retained normalized headers, not original-header detection.
 
 Do not re-sign terminal locations into fresh chains or reset budgets. Keep
 supported method/body transitions and existing fetch allowlist enforcement.
@@ -535,7 +544,7 @@ prove absence only and cannot qualify the positive delivery case.
 | A9  | Invalid/expired TS signature or forbidden fetch host                                     | No origin request even if an identity rule matches                                                                    |
 | A10 | Public personalized event origin; repeated events by one reader                          | Different readers get their own bytes; each event dispatch bypasses; no-store                                         |
 | A11 | Event followed by timeout/rewrite error/terminal redirect                                | Error status preserved as specified; final no-store without raw Location                                              |
-| A12 | Exhausted redirect limit and non-followable Location                                     | Strict creative 502; no additional origin request or browser escape                                                   |
+| A12 | Exhausted redirect limit and retained non-followable Location                            | Strict creative 502; no additional origin request or browser escape                                                   |
 | A13 | Late public/edge-cache header mutation                                                   | Terminal privacy survives every adapter's final hooks                                                                 |
 | A14 | Origin state-setting/CORS headers                                                        | Stripped at creative response boundary                                                                                |
 | A15 | Ordinary resource cache policy, compression, HTML/CSS rewrites                           | Origin private/no-store and Vary preserved; rewrites still produce usable signed URLs                                 |

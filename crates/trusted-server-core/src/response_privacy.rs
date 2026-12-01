@@ -9,7 +9,7 @@
 //! cache such as Cloudflare would otherwise serve an operator/origin
 //! `Cache-Control: public` on a cookie-bearing response as-is.
 
-use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Response, header};
+use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, Uri, header};
 
 use crate::cache_policy::{
     CacheControlPolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
@@ -23,6 +23,50 @@ use crate::settings::Settings;
 /// late integrations run without rewriting unrelated origin-private responses.
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalPrivateResponse;
+
+/// Error privacy selected before a creative request is dispatched.
+#[derive(Debug, Clone, Copy)]
+pub struct CreativeProxyErrorPrivacy {
+    applies: bool,
+}
+
+impl CreativeProxyErrorPrivacy {
+    /// Capture whether this is the signed creative GET route.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use edgezero_core::http::{Method, Uri};
+    /// use trusted_server_core::response_privacy::CreativeProxyErrorPrivacy;
+    /// let policy = CreativeProxyErrorPrivacy::for_request(&Method::GET, &Uri::from_static("/first-party/proxy"));
+    /// ```
+    #[must_use]
+    pub fn for_request(method: &Method, uri: &Uri) -> Self {
+        Self {
+            applies: method == Method::GET && uri.path() == "/first-party/proxy",
+        }
+    }
+
+    /// Mark creative client/server errors before adapter finalization.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use edgezero_core::{body::Body, http::{Method, Response, Uri}};
+    /// use trusted_server_core::response_privacy::CreativeProxyErrorPrivacy;
+    /// let policy = CreativeProxyErrorPrivacy::for_request(&Method::GET, &Uri::from_static("/first-party/proxy"));
+    /// let mut response = Response::builder().status(502).body(Body::empty()).expect("should build response");
+    /// policy.apply(&mut response);
+    /// assert_eq!(response.headers()["cache-control"], "no-store, private");
+    /// ```
+    pub fn apply(self, response: &mut Response) {
+        if self.applies
+            && (response.status().is_client_error() || response.status().is_server_error())
+        {
+            enforce_terminal_private_cache_privacy(response);
+        }
+    }
+}
 
 const INACTIVE_AD_STACK_BROWSER_CACHE_CONTROL: &str = "private, max-age=60";
 
