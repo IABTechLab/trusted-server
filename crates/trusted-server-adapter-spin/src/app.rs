@@ -153,6 +153,9 @@ fn build_state_with_services(
 
     let settings = Arc::new(settings);
     let identity = IdentityApp::build(Arc::clone(&settings), IdentityPlatform::default())?;
+    // Follows the identity app, so wiring an EC record store here later
+    // enables Sourcepoint consent sync without another setting.
+    let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
         settings,

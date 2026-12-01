@@ -3838,6 +3838,140 @@ mod tests {
         );
     }
 
+    #[test]
+    fn finalize_completes_under_futures_block_on() {
+        // Fastly's `finalize_response` hook drives finalization with
+        // `futures::executor::block_on`, which panics if an awaited step nests
+        // a second blocking executor. Tokio tests tolerate that nesting.
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+
+            let withdrawn = sample_ec_id("fxwd01");
+            let consent = ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpc: true,
+                source: ConsentSource::Cookie,
+                ..Default::default()
+            };
+            let mut ec_context =
+                make_context_with_consent(Some(&withdrawn), Some(&withdrawn), true, false, consent);
+            let graph = KvIdentityGraph::in_memory("test_store");
+            graph
+                .create(&withdrawn, &live_entry())
+                .await
+                .expect("should seed the withdrawn identity");
+            ec_context.set_kv_snapshot(graph.load_snapshot(&withdrawn).await);
+            let mut response = empty_response();
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
+            let (entry, _) = graph
+                .get(&withdrawn)
+                .await
+                .expect("should read the withdrawn row")
+                .expect("should keep the withdrawn row");
+            assert!(
+                !entry.consent.ok,
+                "should tombstone the withdrawn identity under a blocking executor"
+            );
+
+            let orphan = sample_ec_id("fxor01");
+            let mut ec_context = returning_user_context(
+                &orphan,
+                EcKvSnapshot::Missing {
+                    ec_id: orphan.clone(),
+                },
+                true,
+            );
+            let mut response = empty_response();
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
+            assert_ne!(
+                ec_context.ec_value(),
+                Some(orphan.as_str()),
+                "should rotate the orphaned identity under a blocking executor"
+            );
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_withdrawal_keeps_the_active_snapshot_when_the_cookie_id_differs() {
+        // Withdrawal IDs come from a HashSet, so visit order varies between
+        // runs. Repeat with fresh sets so a snapshot overwritten by the
+        // non-active cookie ID's outcome cannot pass by luck.
+        for round in 0..16 {
+            let settings = create_test_settings();
+            let active_ec = sample_ec_id("activ9");
+            let cookie_ec = sample_ec_id("cook9e");
+            let consent = ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpc: true,
+                source: ConsentSource::Cookie,
+                ..Default::default()
+            };
+            let mut ec_context =
+                make_context_with_consent(Some(&active_ec), Some(&cookie_ec), true, false, consent);
+            let graph = KvIdentityGraph::in_memory("test_store");
+            graph
+                .create(&active_ec, &live_entry())
+                .await
+                .expect("should seed active row");
+            graph
+                .create(&cookie_ec, &live_entry())
+                .await
+                .expect("should seed cookie row");
+            ec_context.set_kv_snapshot(graph.load_snapshot(&active_ec).await);
+            let mut response = empty_response();
+
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
+
+            assert!(
+                ec_context.kv_snapshot().belongs_to(&active_ec),
+                "round {round}: the context snapshot should stay on the active ID"
+            );
+            assert!(
+                ec_context
+                    .kv_snapshot()
+                    .entry_for(&active_ec)
+                    .is_some_and(|entry| !entry.consent.ok),
+                "round {round}: the context snapshot should hold the active ID's tombstone"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn finalize_withdrawal_keeps_cookie_deletion_on_kv_failure() {
         let settings = create_test_settings();
