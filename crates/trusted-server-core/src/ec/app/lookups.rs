@@ -1,10 +1,14 @@
 //! Shared provider and pull-sync request orchestration.
 
+use core::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use edgezero_core::http::{Request, header};
+use crate::ec::page_load::NavigationPermit;
+use crate::error::TrustedServerError;
+use edgezero_core::http::{Request, Response, header};
 use edgezero_core::outbound::HttpClient;
+use error_stack::Report;
 
 use crate::consent::ConsentContext;
 use crate::ec::after_response::{after_response_lookups_allowed, commit_after_response_lookups};
@@ -248,6 +252,46 @@ impl IdentityApp {
             .prepare_identity_lookups(services, req, context, graph)
             .await?;
         Some(dispatch.start(self, services).await)
+    }
+
+    /// Starts page lookup dispatch alongside the publisher response.
+    ///
+    /// Redirects cancel unfinished status/dispatch work. Other responses retain
+    /// the provider coordinator's existing shared deadline and collection path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the publisher response error and drops unfinished dispatch.
+    pub async fn dispatch_with_response<F>(
+        &self,
+        services: &RuntimeServices,
+        dispatch: Option<PageIdentityDispatch>,
+        response: F,
+    ) -> Result<(Response, Option<IdentityLookups>), Report<TrustedServerError>>
+    where
+        F: Future<Output = Result<Response, Report<TrustedServerError>>>,
+    {
+        let start = async {
+            match dispatch {
+                Some(dispatch) => Some(dispatch.start(self, services).await),
+                None => None,
+            }
+        };
+        futures::pin_mut!(start, response);
+        match futures::future::select(start, response).await {
+            futures::future::Either::Left((lookups, response)) => {
+                response.await.map(|response| (response, lookups))
+            }
+            futures::future::Either::Right((response, lookups)) => {
+                let response = response?;
+                let lookups = if NavigationPermit::is_redirect(response.status()) {
+                    None
+                } else {
+                    lookups.await
+                };
+                Ok((response, lookups))
+            }
+        }
     }
 
     /// Records on the EC context the sources whose identity providers' own

@@ -4,7 +4,10 @@ use std::io::{self, Write};
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
-use trusted_server_core::config::validate_settings_for_deploy;
+use trusted_server_core::proxy::{
+    CREATIVE_HEADER_PROFILE, CREATIVE_REDIRECT_PROFILE, CreativeHeaderProfile,
+    CreativeRedirectProfile,
+};
 use url::Url;
 
 use crate::ad_templates::output::escape_terminal_text;
@@ -37,25 +40,10 @@ struct Explanation<'a> {
     fetch_allowed: bool,
     rule_id: Option<&'a str>,
     identity_eligibility: &'static str,
-    headers: HeaderExplanation,
+    headers: &'static CreativeHeaderProfile,
     upstream_cache: &'static str,
     downstream_cache: &'static str,
-    redirects: RedirectExplanation,
-}
-
-#[derive(Serialize)]
-struct HeaderExplanation {
-    profile: &'static str,
-    forwarded: [&'static str; 2],
-    user_agent: &'static str,
-    accept_encoding: &'static str,
-    cors: &'static str,
-}
-
-#[derive(Serialize)]
-struct RedirectExplanation {
-    policy: &'static str,
-    terminal_location: &'static str,
+    redirects: &'static CreativeRedirectProfile,
 }
 
 /// Explain creative policy without fetching a URL or evaluating real consent.
@@ -80,8 +68,6 @@ pub fn run_proxy(command: &ProxyCommand) -> Result<RunOutcome, String> {
         return Err("proxy target must not contain userinfo".to_owned());
     }
     let mut loaded = load_settings(&args.config)?;
-    validate_settings_for_deploy(&loaded.settings)
-        .map_err(|error| format!("invalid proxy configuration: {error}"))?;
     loaded
         .settings
         .proxy
@@ -92,7 +78,7 @@ pub fn run_proxy(command: &ProxyCommand) -> Result<RunOutcome, String> {
         .proxy
         .identity_policy()
         .evaluate(&target, &loaded.settings.proxy.allowed_domains);
-    let fetch_allowed = decision.fetch_allowed;
+    let fetch_allowed = decision.fetch_allowed();
     let endpoint = decision.endpoint;
     let explanation = Explanation {
         version: 1,
@@ -104,27 +90,20 @@ pub fn run_proxy(command: &ProxyCommand) -> Result<RunOutcome, String> {
         } else {
             "denied"
         },
-        headers: HeaderExplanation {
-            profile: "creative_resource",
-            forwarded: ["accept", "accept-language"],
-            user_agent: "TrustedServer/1.0",
-            accept_encoding: "platform_supported",
-            cors: "strip_upstream_grants",
-        },
-        upstream_cache: if endpoint.is_some() {
+        headers: &CREATIVE_HEADER_PROFILE,
+        upstream_cache: if !fetch_allowed {
+            "no_dispatch"
+        } else if endpoint.is_some() {
             "bypass"
         } else {
             "platform_default"
         },
-        downstream_cache: if endpoint.is_some() {
+        downstream_cache: if !fetch_allowed || endpoint.is_some() {
             "private_no_store"
         } else {
             "origin"
         },
-        redirects: RedirectExplanation {
-            policy: "strict_creative",
-            terminal_location: "reject",
-        },
+        redirects: &CREATIVE_REDIRECT_PROFILE,
     };
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -151,7 +130,17 @@ pub fn run_proxy(command: &ProxyCommand) -> Result<RunOutcome, String> {
         };
         writeln!(out, "identity: {}", escape_terminal_text(&reason))
             .map_err(|error| output_error(&error))?;
-        writeln!(out, "headers: creative_resource; accept, accept-language; fixed TrustedServer/1.0 user agent; platform-supported encodings; upstream CORS grants stripped").map_err(|error| output_error(&error))?;
+        let headers = explanation.headers;
+        writeln!(
+            out,
+            "headers: {}; {}; fixed {} user agent; {} encodings; CORS {}",
+            headers.profile,
+            headers.forwarded.join(", "),
+            headers.user_agent,
+            headers.accept_encoding,
+            headers.cors
+        )
+        .map_err(|error| output_error(&error))?;
         writeln!(
             out,
             "upstream cache: {}; downstream cache: {}",
@@ -160,7 +149,8 @@ pub fn run_proxy(command: &ProxyCommand) -> Result<RunOutcome, String> {
         .map_err(|error| output_error(&error))?;
         writeln!(
             out,
-            "redirects: strict_creative; reject terminal Location; re-evaluate each destination"
+            "redirects: {}; {} retained terminal Location; re-evaluate each destination",
+            explanation.redirects.policy, explanation.redirects.terminal_location
         )
         .map_err(|error| output_error(&error))?;
     }

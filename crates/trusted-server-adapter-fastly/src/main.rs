@@ -534,7 +534,11 @@ fn finalize_response(
         return None;
     }
 
-    let ec_state = response.extensions_mut().remove::<EcFinalizeState>();
+    let finalized_ec_route = response.extensions_mut().remove::<app::FinalizedEcRoute>();
+    let needs_identity_finalization = finalized_ec_route.is_none();
+    let ec_state = finalized_ec_route
+        .map(|state| state.0)
+        .or_else(|| response.extensions_mut().remove::<EcFinalizeState>());
     let asset_cache_policy = response.extensions_mut().remove::<AssetProxyCachePolicy>();
     let request_filter_effects = response.extensions_mut().remove::<RequestFilterEffects>();
 
@@ -547,17 +551,23 @@ fn finalize_response(
         policy.apply_after_route_finalization(response, EdgeCacheHeader::SurrogateControl);
     }
 
+    if let Some(effects) = request_filter_effects.as_ref() {
+        effects.apply_to_response(response);
+    }
+
     let state = ec_state.map(|mut ec_state| {
         // `EdgeZero` calls `finalize` synchronously after its dispatch executor
         // has returned, and Fastly's KV SDK completes I/O through blocking
         // hostcalls. Keep this bridge here, never in native or worker executors.
         // The navigation's page-phase identity lookups were already collected
         // by the handler into the EC context.
-        futures::executor::block_on(apply_edgezero_ec_finalize(
-            inputs.state,
-            &mut ec_state,
-            response,
-        ));
+        if needs_identity_finalization {
+            futures::executor::block_on(apply_edgezero_ec_finalize(
+                inputs.state,
+                &mut ec_state,
+                response,
+            ));
+        }
         let after_response = ec_state.after_response.take();
         FinalizeState {
             identity: Arc::clone(&inputs.state.identity),
@@ -566,7 +576,7 @@ fn finalize_response(
         }
     });
 
-    apply_terminal_response_effects(response, request_filter_effects.as_ref());
+    apply_terminal_response_effects(response, None);
     if metrics_enabled(settings) {
         attach_sandbox_counters(response, inputs.counters);
     }

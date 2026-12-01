@@ -24,7 +24,8 @@ use crate::error::{TrustedServerError, http_error};
 use crate::http_util::is_navigation_request;
 use crate::platform::RuntimeServices;
 use crate::response_privacy::{
-    enforce_set_cookie_cache_privacy, enforce_terminal_private_cache_privacy,
+    apply_response_headers_with_cache_privacy, enforce_set_cookie_cache_privacy,
+    enforce_terminal_private_cache_privacy,
 };
 
 /// The identity inputs and graph used throughout one request.
@@ -170,6 +171,7 @@ impl IdentityApp {
         use_store: bool,
         response: &mut Response,
     ) {
+        apply_response_headers_with_cache_privacy(&self.settings, response);
         let ec_route = response.extensions().get::<EcRouteResponse>().is_some();
         // A document revalidation inherits the cached representation: 304
         // commonly omits Content-Type, and keeps the navigation permission.
