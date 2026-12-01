@@ -418,9 +418,8 @@ impl PartnerRegistry {
         }
     }
 
-    /// Adds a disabled provider's TCF vendor ID to the gate for `source`, even
-    /// when an enabled provider now owns it, so egress still checks that
-    /// vendor's consent for the UIDs the disabled provider stored.
+    /// Adds a disabled provider's TCF vendor ID to the source gate for
+    /// ownerless UIDs. Owned UIDs use their recorded owner's configured gate.
     fn keep_vendor_gate(&mut self, source: &str, tcf_vendor_id: Option<NonZeroU16>) {
         let Ok(normalized) = normalize_partner_source_domain(source) else {
             return;

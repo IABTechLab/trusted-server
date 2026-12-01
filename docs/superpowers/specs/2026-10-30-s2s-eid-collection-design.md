@@ -1325,8 +1325,11 @@ For each provider with a `Found` outcome and each source in its response:
   outcomes do not clear stored IDs themselves; existing expiry pruning and
   the row-size cap still apply. A live deadline suppresses every source of that
   provider, refreshes included; the provider becomes due again at expiry.
-  `Found` and fresh `OptedOut` clear its retry state. Skips neither create nor
-  renew it. Rows without the field default to empty state; older readers
+  A successful lookup or generated result and fresh `OptedOut` clear its retry
+  state. Cookie-only updates preserve the deadline. When cookie IDs are kept
+  alongside another source's failed lookup, its miss or failure interval is
+  still recorded, even if those cookie IDs are later excluded. Skips neither
+  create nor renew it. Rows without the field default to empty state; older readers
   ignore the field and discard it on rewrite, losing suppression on rollback.
   #1488 is gated on #1547; the optional hourly rate limit remains unlimited
   by default.

@@ -1014,8 +1014,9 @@ apply to both page and after-response collection. The lookup outcome itself
 does not clear stored IDs; existing expiry pruning and the row-size cap still
 apply. While the retry-after is live the provider is skipped, including refresh
 lookups. At its deadline the provider becomes eligible again. A successful
-result or a fresh opt-out clears that provider's retry-after; ordinary skips
-never renew it.
+lookup or generated result, or a fresh opt-out, clears that provider's
+retry-after. Cookie-only updates preserve the deadline; a cookie ID does not
+make another source's failed lookup successful. Ordinary skips never renew it.
 
 The first vendor implementation PR (#1488) is gated on the retry-after fix
 (#1547). The optional `rate_limit_per_hour` default remains unlimited; it is a
