@@ -10,11 +10,24 @@ function clearMirror(): void {
 }
 const mirrored = [{ source: 'mirror.example', uids: [{ id: 'server-id', atype: 1 }] }];
 function mockPrebid() {
-  return {
-    registerBidAdapter: vi.fn(),
-    requestBids: vi.fn(function (this: unknown, _options?: Record<string, unknown>) {
+  type Request = Record<string, unknown>;
+  const hooks: Array<(next: (options: Request) => void, options: Request) => void> = [];
+  const requestBids = Object.assign(
+    vi.fn(function (this: unknown, options: Request = {}) {
+      const invoke = (index: number, request: Request): void => {
+        if (hooks[index]) hooks[index]((next) => invoke(index + 1, next), request);
+      };
+      invoke(0, options);
       return Promise.resolve();
     }),
+    {
+      before: (hook: (next: (options: Request) => void, options: Request) => void) =>
+        hooks.push(hook),
+    }
+  );
+  return {
+    registerBidAdapter: vi.fn(),
+    requestBids,
     processQueue: vi.fn(),
     removeAdUnit: vi.fn(),
     onEvent: vi.fn(),
@@ -85,6 +98,39 @@ describe('identity-only Prebid integration', () => {
     expect(original).not.toHaveBeenCalled();
   });
 
+  it('captures only native IDs and clears them while publisher-configured IDs remain', () => {
+    const publisher = { user: { ext: { eids: mirrored } } };
+    prebid.getConfig.mockReturnValue(publisher);
+    vi.advanceTimersByTime(1000);
+    expect(capturedEids()).toEqual(prebid.getUserIdsAsEids());
+    prebid.getUserIdsAsEids.mockReturnValue([]);
+    vi.advanceTimersByTime(1000);
+    expect(capturedEids()).toBeUndefined();
+    prebid.requestBids();
+    (options().bidsBackHandler as () => void)();
+    expect(capturedEids()).toBeUndefined();
+    expect(publisher.user.ext.eids).toEqual(mirrored);
+  });
+
+  it('pauses polling while hidden and captures immediately when visible again', () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    visibility.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    prebid.getUserIdsAsEids.mockClear();
+    vi.advanceTimersByTime(5000);
+    expect(prebid.getUserIdsAsEids).not.toHaveBeenCalled();
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    expect(prebid.getUserIdsAsEids).not.toHaveBeenCalled();
+    prebid.getUserIdsAsEids.mockReturnValue([]);
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(capturedEids()).toBeUndefined();
+    prebid.getUserIdsAsEids.mockClear();
+    vi.advanceTimersByTime(1000);
+    expect(prebid.getUserIdsAsEids).toHaveBeenCalledOnce();
+  });
+
   it('does not rewrite unchanged cookies and restores a removed cookie', () => {
     const write = vi.spyOn(document, 'cookie', 'set');
     vi.advanceTimersByTime(3000);
@@ -138,7 +184,11 @@ describe('identity-only Prebid integration', () => {
       window.dispatchEvent(new PageTransitionEvent('pagehide'));
       delete page.__tsjsPrebidShimInstalled;
       document.cookie = 'ts-eids=stale; Path=/; Secure';
-      const blocked = vi.spyOn(document, 'cookie', accessor).mockImplementation(() => {
+      const blocked =
+        accessor === 'get'
+          ? vi.spyOn(document, 'cookie', 'get')
+          : vi.spyOn(document, 'cookie', 'set');
+      blocked.mockImplementation(() => {
         throw new DOMException('Cookie access denied', 'SecurityError');
       });
       try {
@@ -248,6 +298,92 @@ describe('identity-only Prebid integration', () => {
     expect(prebid.registerBidAdapter).not.toHaveBeenCalled();
   });
 
+  it.each(['complete', 'loading'] as const)(
+    'retries managed consent at load without applying a User Sync preset: %s',
+    async (state) => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide'));
+      vi.resetModules();
+      delete page.__tsjsPrebidShimInstalled;
+      prebid = mockPrebid();
+      original = prebid.requestBids;
+      const setConfig = prebid.setConfig;
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+      page.pbjs = prebid;
+      page.__tsjs_prebid = { mode: 'identity', managedUserIds: [{ name: 'sharedId' }] };
+      const ready = vi.spyOn(document, 'readyState', 'get').mockReturnValue('loading');
+      const silent = vi.fn();
+      page.__tcfapi = silent;
+      let consentReads = 0;
+      const consent = { gdpr: { cmpApi: 'static', consentData: { gdprApplies: false } } };
+      prebid.getConfig.mockImplementation((key) => {
+        if (key === 'consentManagement') {
+          consentReads++;
+          // The initial retry is deferred; the next opportunity sees the
+          // publisher-owned policy without another publisher setConfig call.
+          return consentReads > 1 ? consent : undefined;
+        }
+        return undefined;
+      });
+      ready.mockReturnValue(state);
+      await import('../../../src/integrations/prebid/index');
+      if (state === 'loading') window.dispatchEvent(new Event('load'));
+      expect(setConfig).toHaveBeenCalledWith({ userSync: { userIds: [{ name: 'sharedId' }] } });
+      expect(setConfig).not.toHaveBeenCalledWith(
+        expect.objectContaining({ userSync: expect.objectContaining({ syncEnabled: true }) })
+      );
+      expect(original).not.toHaveBeenCalled();
+      delete page.__tcfapi;
+    }
+  );
+
+  it('retries a CMP replaced while the publisher queue runs before load', () => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    delete page.__tsjsPrebidShimInstalled;
+    prebid.requestBids = original;
+    vi.spyOn(document, 'readyState', 'get').mockReturnValue('loading');
+    const setConfig = prebid.setConfig;
+    page.__tsjs_prebid = { mode: 'identity', managedUserIds: [{ name: 'sharedId' }] };
+    page.__tcfapi = vi.fn();
+    const replacement = vi.fn((command, _version, callback) => {
+      if (command === 'addEventListener') callback({ gdprApplies: false }, true);
+    });
+    prebid.processQueue.mockImplementation(() => {
+      page.__tcfapi = replacement;
+    });
+    install();
+    vi.advanceTimersByTime(1000);
+    expect(replacement).toHaveBeenCalledWith('addEventListener', 2, expect.any(Function));
+    expect(setConfig).toHaveBeenCalledWith({ userSync: { userIds: [{ name: 'sharedId' }] } });
+    expect(original).not.toHaveBeenCalled();
+    delete page.__tcfapi;
+  });
+
+  it('does not repeatedly subscribe to an unchanged CMP that refuses consent subscriptions', () => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    delete page.__tsjsPrebidShimInstalled;
+    prebid.requestBids = original;
+    page.__tsjs_prebid = { mode: 'identity', managedUserIds: [{ name: 'sharedId' }] };
+    const refuse = vi.fn((command, _version, callback) => {
+      if (command === 'addEventListener') callback({}, false);
+    });
+    page.__tcfapi = refuse;
+    install();
+    refuse.mockClear();
+    vi.advanceTimersByTime(3000);
+    expect(refuse).not.toHaveBeenCalled();
+    const replacement = vi.fn((command, _version, callback) => {
+      if (command === 'addEventListener') callback({}, false);
+    });
+    page.__tcfapi = replacement;
+    vi.advanceTimersByTime(1000);
+    expect(replacement).toHaveBeenCalledOnce();
+    replacement.mockClear();
+    vi.advanceTimersByTime(3000);
+    expect(replacement).not.toHaveBeenCalled();
+    expect(original).not.toHaveBeenCalled();
+    delete page.__tcfapi;
+  });
+
   it('waits for a late CMP terminal result and retries a replaced silent CMP', () => {
     delete page.__tsjsPrebidShimInstalled;
     prebid.requestBids = original;
@@ -265,8 +401,13 @@ describe('identity-only Prebid integration', () => {
     page.__tcfapi = vi.fn((command, _version, callback) => {
       if (command === 'addEventListener') answer = callback;
     });
-    prebid.requestBids();
+    vi.advanceTimersByTime(1000);
+    expect(original).not.toHaveBeenCalled();
     expect(answer).toBeTypeOf('function');
+    const replacement = page.__tcfapi as ReturnType<typeof vi.fn>;
+    expect(replacement).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(3000);
+    expect(replacement).toHaveBeenCalledOnce();
     answer!({ eventStatus: 'cmpuishown', gdprApplies: true, listenerId: 2 }, true);
     expect(setConfig).not.toHaveBeenCalledWith(
       expect.objectContaining({ userSync: expect.objectContaining({ userIds: expect.anything() }) })

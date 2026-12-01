@@ -37,9 +37,12 @@ managed User ID configuration and its existing consent handling. Publisher
 bidders, ad units and GPT refresh remain under publisher control: no
 `trustedServer` bidder is registered or added. Include the publisher's required
 bidder and User ID modules in the external bundle as usual. Identity mode leaves
-publisher auction timeout/debug settings untouched; configure them through Prebid.
+publisher auction timeout/debug and User Sync settings untouched; configure them
+through Prebid. The auction-mode User Sync preset is not applied in identity mode.
+Managed User ID consent setup still retries at load and during active sampling,
+including when a silent CMP stub is replaced.
 
-Before each publisher auction, tsjs reads `__Host-ts-eids-mirror` and adds its live
+After Prebid admits each publisher auction (including prerender activation), tsjs reads `__Host-ts-eids-mirror` and adds its live
 IDs to that auction's first-party data. Existing publisher IDs and other data are
 preserved, and Prebid's normal activity controls apply before bidder delivery.
 The server writes this mirror only for eligible provider-owned IDs from partners
@@ -49,12 +52,22 @@ mirror IDs are never stored in global Prebid configuration.
 
 Native Prebid User ID module IDs are captured into the existing one-day
 `ts-eids` cookie for server ingestion, including pages that never run an auction.
-Identity mode samples Prebid's unmodified, consent-filtered native getter after
-the publisher queue runs and once per second. It writes changed values only and
-clears stale capture when the native getter returns no usable IDs or fails.
-Visibility changes trigger a fresh read; background timers may be throttled by
-the browser. Sampling pauses on `pagehide` and resumes after a BFCache restore.
-No auction or forced ID refresh is started to obtain IDs.
+Identity mode samples Prebid's unmodified, consent-filtered native getter when
+the shim starts and once per second while the document is visible. It writes
+changed values only and clears stale capture when the native getter returns no
+usable IDs or fails. Publisher-configured `ortb2.user.ext.eids` remain available
+to publisher auctions but are excluded from identity-mode capture.
+
+Prebid can yield while processing queued publisher setup, so its getter may be
+empty during startup even when the carried cookie is still valid. The first
+sample clears that unconfirmed cookie; a later sample restores it once native
+IDs become available. This deliberately avoids retaining IDs for a startup grace
+period that could also delay clearing after consent denial.
+
+Sampling pauses while hidden and on `pagehide`, and resumes with a fresh read
+when visible or after a visible BFCache restore. A hidden document's cookie is
+rechecked on its next active sample. No auction or forced ID refresh is started
+to obtain IDs.
 
 Mirrored IDs are not copied back into this cookie. This mode does not call an
 EC endpoint or independently grant consent. It does not disable server auctions

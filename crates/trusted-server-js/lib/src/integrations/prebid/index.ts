@@ -34,6 +34,7 @@ import { createTracePending, type TracePendingHandle } from '../../trace/pending
 
 import { mergeIdentityMirror } from './identity';
 import { installNativeIdCapture } from './native_capture';
+import { MAX_OPENRTB_ATYPE } from './openrtb';
 import {
   PREBID_USER_ID_MODULE_REGISTRY,
   userIdConfigNameAliases,
@@ -154,9 +155,6 @@ const APS_BIDDER_CODE = 'aps';
 // both after the registration attempt.
 const APS_RENDERER_FIELD = 'trustedServerRenderer';
 const APS_BID_RESPONSE_LISTENER_SENTINEL = '__tsApsBidResponseListenerInstalled';
-// OpenRTB permits vendor-specific agent types; PAIR uses 571187.
-// Keep this range aligned with the signed 32-bit Rust/OpenRTB representation.
-const MAX_OPENRTB_ATYPE = 2_147_483_647;
 const BIDDER_PARAMS_KEY = 'bidderParams';
 const STORED_REQUEST_KEY = 'storedRequest';
 const ZONE_KEY = 'zone';
@@ -1932,15 +1930,17 @@ function readConfiguredOrtb2Eids(): unknown {
  * `ortb2.user.ext.eids` follow, so the cookie's tail trim drops those
  * config-only sources first. A source present in both is emitted once at its
  * User ID Module position with the configured uids appended, and a uid id
- * already seen for that source is skipped.
+ * already seen for that source is skipped. Identity capture selects only the
+ * native getter, leaving publisher-configured EIDs out of server ingestion.
  */
-function collectAuctionEids(): AuctionEid[] | undefined {
+function collectAuctionEids(nativeOnly = false): AuctionEid[] | undefined {
   const eids: AuctionEid[] = [];
   const eidsBySource = new Map<string, AuctionEid>();
   const userIdModuleEids =
     typeof pbjs.getUserIdsAsEids === 'function' ? pbjs.getUserIdsAsEids() : undefined;
 
-  for (const rawEids of [userIdModuleEids, readConfiguredOrtb2Eids()]) {
+  const configuredEids = nativeOnly ? undefined : readConfiguredOrtb2Eids();
+  for (const rawEids of [userIdModuleEids, configuredEids]) {
     if (!Array.isArray(rawEids)) {
       continue;
     }
@@ -2380,13 +2380,25 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   }
 
   if (injected?.mode === 'identity') {
-    const originalRequestBids = pbjs.requestBids;
+    type RequestOptions = NonNullable<Parameters<typeof pbjs.requestBids>[0]>;
+    const originalRequestBids = pbjs.requestBids as typeof pbjs.requestBids & {
+      before: (
+        hook: (next: (options: RequestOptions) => void, options: RequestOptions) => void,
+        priority: number
+      ) => void;
+    };
+    // Native request hooks run after prerender admission and before Prebid
+    // constructs first-party data. Read the cookie then, rather than retaining
+    // a snapshot from a request made while the page was still prerendering.
+    originalRequestBids.before((next, opts) => {
+      const ortb2 = mergeIdentityMirror(opts.ortb2, () => pbjs.getConfig('ortb2'));
+      if (ortb2 !== opts.ortb2) opts.ortb2 = ortb2 as typeof opts.ortb2;
+      next(opts);
+    }, 5);
     pbjs.requestBids = function (requestObj?: Parameters<typeof originalRequestBids>[0]) {
       trySeedManagedUserIds?.();
       recordUserIdModuleDiagnostics();
       const opts = { ...(requestObj ?? {}) };
-      const ortb2 = mergeIdentityMirror(opts.ortb2, () => pbjs.getConfig('ortb2'));
-      if (ortb2 !== opts.ortb2) opts.ortb2 = ortb2 as typeof opts.ortb2;
       const originalBidsBack = opts.bidsBackHandler;
       opts.bidsBackHandler = function (...args: unknown[]) {
         syncPrebidEidsCookie(true);
@@ -2396,8 +2408,33 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       };
       return originalRequestBids.call(this, opts);
     };
+    // Keep Prebid's public hook methods connected to the original delegate.
+    Object.defineProperties(
+      pbjs.requestBids,
+      Object.fromEntries(
+        ['before', 'after', 'getHooks', 'removeAll'].map((method) => [
+          method,
+          { get: () => Reflect.get(originalRequestBids, method) },
+        ])
+      )
+    );
+    let sampledTcfApi = (window as { __tcfapi?: unknown }).__tcfapi;
     pbjs.processQueue();
-    installNativeIdCapture(() => syncPrebidEidsCookie(true));
+    // Retry managed consent at load without changing publisher User Sync
+    // policy. Auction mode's preset formerly provided this retry implicitly.
+    const retryManagedConsent = (): void => trySeedManagedUserIds?.();
+    if (document.readyState === 'complete') retryManagedConsent();
+    else window.addEventListener('load', retryManagedConsent, { once: true });
+    installNativeIdCapture(() => {
+      const currentTcfApi = (window as { __tcfapi?: unknown }).__tcfapi;
+      // A refused, unchanged CMP must not receive a new subscription per tick.
+      // Publisher configuration and load retain their own explicit retries.
+      if (currentTcfApi !== sampledTcfApi) {
+        sampledTcfApi = currentTcfApi;
+        trySeedManagedUserIds?.();
+      }
+      syncPrebidEidsCookie(true);
+    });
     recordUserIdModuleDiagnostics();
     return pbjs;
   }
@@ -3049,6 +3086,7 @@ export function installRefreshHandler(timeoutMs = 1500): void {
  * those modules synchronize identities; it does not select or register modules.
  */
 export function installUserIdModules(): void {
+  if (getInjectedConfig()?.mode === 'identity') return;
   try {
     pbjs.setConfig({
       userSync: {
@@ -3149,19 +3187,20 @@ let nativeCaptureFailureWarned = false;
 /**
  * Collects EIDs from Prebid's User ID Module and `ortb2.user.ext.eids` config
  * and writes them as a base64-encoded OpenRTB-style JSON cookie (`ts-eids`) for
- * backend ingestion and auction fallback on later requests.
+ * backend ingestion and auction fallback on later requests. Identity capture
+ * excludes configured EIDs and writes only changed native values.
  */
-function syncPrebidEidsCookie(onlyChanges = false): void {
+function syncPrebidEidsCookie(nativeOnly = false): void {
   const currentValue = (): string | undefined =>
     document.cookie
       .split('; ')
       .find((part) => part.startsWith(`${EID_COOKIE_NAME}=`))
       ?.slice(EID_COOKIE_NAME.length + 1);
   const clearStale = (): void => {
-    if (!onlyChanges || currentValue() !== undefined) clearPrebidEidsCookie();
+    if (!nativeOnly || currentValue() !== undefined) clearPrebidEidsCookie();
   };
   try {
-    const eids = collectAuctionEids();
+    const eids = collectAuctionEids(nativeOnly);
     const payload = eids ? fitAuctionEidsToCookie(eids) : undefined;
     if (!payload) {
       clearStale();
@@ -3169,16 +3208,16 @@ function syncPrebidEidsCookie(onlyChanges = false): void {
       return;
     }
     const encoded = btoa(JSON.stringify(payload));
-    if (!onlyChanges || encoded !== currentValue()) {
+    if (!nativeOnly || encoded !== currentValue()) {
       document.cookie = `${EID_COOKIE_NAME}=${encoded}; Path=/; Secure; SameSite=Lax; Max-Age=${EID_COOKIE_MAX_AGE}`;
       log.debug(`[tsjs-prebid] synced ${payload.length} EID sources to cookie`);
     }
     nativeCaptureFailureWarned = false;
   } catch (err) {
-    if (!onlyChanges || !nativeCaptureFailureWarned) {
+    if (!nativeOnly || !nativeCaptureFailureWarned) {
       log.warn('[tsjs-prebid] failed to sync EIDs cookie', err);
     }
-    if (onlyChanges) {
+    if (nativeOnly) {
       nativeCaptureFailureWarned = true;
       try {
         clearStale();
@@ -3196,8 +3235,8 @@ if (typeof window !== 'undefined') {
   // pbjs.requestBids is undefined. Installing the refresh handler anyway
   // would clear TS-applied GPT targeting on every publisher refresh and then
   // fail to run the replacement auction — leave GPT untouched instead.
-  if (hasPrebidJsApi()) {
-    if (getInjectedConfig()?.mode !== 'identity') installRefreshHandler();
+  if (hasPrebidJsApi() && getInjectedConfig()?.mode !== 'identity') {
+    installRefreshHandler();
     // The slim-Prebid lazy loader appends this bundle from a window.load
     // handler, so `load` may already have fired by the time this code runs —
     // waiting for it again would skip user ID setup entirely on that path.
