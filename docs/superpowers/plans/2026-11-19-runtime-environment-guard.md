@@ -7,6 +7,17 @@ wasm clock guard. A compile-time checked core macro preserves approved reads.
 
 **Tech stack:** Rust/Clippy 1.98.1, Bash, existing adapter build targets.
 
+## Current implementation status
+
+The historical plan below described seven reads. Base merges added three Axum
+native Geo reads, now guarded too, and the fifth individually justified exception,
+`EDGEZERO__ADAPTER__GEO__PROVIDER`, for Geo store declaration. The checked reader
+requires a Unicode profile environment value. Regression fixtures use a readable
+valid file with a non-Unicode basename, and CI separately enables `geo-kv` for the
+absent-versus-selected store check. Production lint passes exclude `test-utils`
+and select identity providers only with Fastly; libc fixtures use the target's
+`c_char` and run on host and Linux ARM64.
+
 ## Files
 
 - Create `scripts/clippy-runtime-env/clippy.toml`, `scripts/lint-runtime-env.sh`

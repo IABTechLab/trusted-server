@@ -8,6 +8,9 @@ use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
 
 pub(crate) const STORE_ID: &str = "trusted_server_kv";
 
+const UNPREPARED_STORE: &str = "configured EC record store is not prepared; \
+    declare it at native boot before provider preparation";
+
 pub(crate) fn configure(app: &mut App) -> Result<(), EdgeError> {
     app.require_record_store(STORE_ID, EcRecordLayout)
         .map_err(|_| EdgeError::validation("invalid native EC record declaration"))
@@ -24,8 +27,10 @@ pub(crate) fn acquire(
     stores: &PreparedStores,
     store_id: &str,
 ) -> Result<RecordEcKvStore, EdgeError> {
-    let handle = stores.kv().and_then(|registry| registry.named_ref(store_id))
-        .ok_or_else(|| EdgeError::validation("configured EC record store is not prepared; declare it at native boot before provider preparation"))?;
+    let handle = stores
+        .kv()
+        .and_then(|registry| registry.named_ref(store_id))
+        .ok_or_else(|| EdgeError::validation(UNPREPARED_STORE))?;
     acquire_handle(store_id, handle)
 }
 
