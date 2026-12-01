@@ -4473,8 +4473,29 @@ mod tests {
             }),
         ));
         request.extensions_mut().insert(ClientInfo::default());
-        let mut response =
-            block_on(router.oneshot(request)).expect("should route signed creative request");
+        // Admission must use the scripted client's clock: its deliberate
+        // process-clock offset rejects deadlines from unadmitted oneshot calls.
+        let mut app = edgezero_core::app::App::new(router.clone());
+        app.set_monotonic_clock(clock.monotonic_clock());
+        let resolved = router.resolve(request.method(), request.uri().path());
+        let head = edgezero_core::IngressHead::from_request(
+            &request,
+            app.monotonic_now(),
+            resolved.resolution().clone(),
+            edgezero_core::IngressHeadAccounting::HostManaged,
+            edgezero_core::IngressFraming::HostManaged,
+        );
+        let edgezero_core::IngressAdmissionOutcome::Admitted {
+            completion: _completion,
+            ingress,
+        } = app
+            .admit_ingress(&head)
+            .expect("should admit the signed creative request")
+        else {
+            panic!("should admit the signed creative request");
+        };
+        let mut response = block_on(router.dispatch_resolved(resolved, request, ingress))
+            .expect("should route signed creative request on the scripted clock");
         assert_eq!(
             response.status(),
             StatusCode::OK,
