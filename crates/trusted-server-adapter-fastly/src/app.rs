@@ -3879,7 +3879,7 @@ mod tests {
             &self,
             _budget: Duration,
             _task: futures::future::LocalBoxFuture<'static, ()>,
-        ) -> Result<(), EdgeError> {
+        ) -> Result<(), edgezero_core::error::EdgeError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }

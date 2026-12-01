@@ -153,7 +153,7 @@ impl WriteBackCookies {
     }
 }
 
-/// Returns whether any Cookie field carries the SharedID opt-out marker.
+/// Returns whether any Cookie field carries the `SharedID` opt-out marker.
 pub(crate) fn sharedid_opted_out<B>(request: &Request<B>) -> bool {
     cookie_value_all_fields(request, SHAREDID_OPTOUT_COOKIE).is_some()
 }
