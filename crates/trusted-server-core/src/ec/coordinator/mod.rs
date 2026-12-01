@@ -1264,8 +1264,13 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             });
         }
         for (slot, value) in slots.iter_mut().zip(filled) {
-            if value.is_some() {
-                *slot = value;
+            if let Some(value) = value {
+                // Cookie IDs coexist with request-build failures recorded
+                // before transport starts; retain both outcomes.
+                *slot = Some(match slot.take() {
+                    Some(early) => merge_lookups(value, early),
+                    None => value,
+                });
             }
         }
         for Tagged { provider, value } in excluded {
@@ -4851,6 +4856,56 @@ mod tests {
             ("invalid", invalid_reply, false),
             ("rate-limited", ok_reply, true),
         ]
+    }
+
+    struct CookieRequestFailure(TwoSourceProvider);
+
+    impl IdentityProvider for CookieRequestFailure {
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.0.capabilities()
+        }
+        fn build_request(
+            &self,
+            _lookup: &LookupInput<'_>,
+        ) -> Result<ProviderRequest, Report<ProviderError>> {
+            Err(Report::new(ProviderError::Request))
+        }
+        fn parse_response<'body>(
+            &self,
+            response: ProviderResponse<'body>,
+        ) -> Result<LookupOutcome<'body>, Report<ProviderError>> {
+            self.0.parse_response(response)
+        }
+        fn read_request_cookies<'cookie>(
+            &self,
+            cookies: RequestCookies<'cookie>,
+        ) -> CookieRead<'cookie> {
+            self.0.read_request_cookies(cookies)
+        }
+    }
+
+    #[test]
+    fn cookie_kept_with_request_build_failure_records_short_retry() {
+        let coordinator = two_source_coordinator(CookieRequestFailure);
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = live_row();
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+        let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) else {
+            panic!("should save the cookie and retry deadline");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should retain cookie source"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should not send a request that failed to build"
+        );
+        assert_eq!(
+            entry.retry_after.get(&ProviderId::new("example-provider")),
+            Some(&1300),
+            "should retain request failure retry interval alongside cookie IDs"
+        );
     }
 
     #[test]
