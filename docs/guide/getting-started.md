@@ -104,16 +104,16 @@ export TRUSTED_SERVER__PUBLISHER__PUBLIC_ORIGIN=http://localhost:8787
 unset EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME
 unset EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__KEY
 
-# Write .edgezero/local-config-trusted_server_config.json.
+# Write the local config envelope to .edgezero/ and point the server at it.
 ts config push --adapter axum --local --yes
 export EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero"
 export EDGEZERO__ADAPTER__DATA_DIR="$PWD/.edgezero"
 
 # Populate the three secret references from the starter config for this shell.
 # Use stable values only if you need existing proxy URLs or EC IDs to remain valid.
-export EDGEZERO__SECRETS__HANDLER_PASSWORD="$(openssl rand -base64 32)"
 export EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET="$(openssl rand -base64 32)"
 export EDGEZERO__SECRETS__EC_PASSPHRASE="$(openssl rand -base64 32)"
+export EDGEZERO__SECRETS__HANDLER_PASSWORD="$(openssl rand -base64 32)"
 
 # Build and start the server in the same shell.
 ts serve --adapter axum
@@ -138,11 +138,31 @@ listens with the failure router, answers `/ready` and every route with `503`,
 and logs the config field of the missing secret. Restart the process to pick
 up a changed config or secret.
 
+| Purpose            | Variable                        | Example                                          |
+| ------------------ | ------------------------------- | ------------------------------------------------ |
+| Config directory   | `EDGEZERO__ADAPTER__CONFIG_DIR` | `EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero"` |
+| Secret store value | `EDGEZERO__SECRETS__{KEY}`      | `EDGEZERO__SECRETS__EC_PASSPHRASE=…`             |
+
 `TRUSTED_SERVER__*` variables are applied by `ts config push` when it builds
-the envelope; the running server does not read them. The older
-`TRUSTED_SERVER_CONFIG_*` and `TRUSTED_SERVER_SECRET_*` variables are ignored.
-Do not put secret values in the TOML config, the config-store file, or a
-source-controlled environment file.
+the envelope; the running server does not read them.
+
+`EDGEZERO__ADAPTER__CONFIG_DIR` must be an existing absolute directory. The
+server reads `local-config-trusted_server_config.json` from it, the file
+`ts config push --local` writes, and takes the envelope at the
+`trusted_server_config` key. Both names come from `[stores.config].default` in
+`edgezero.toml`. The commands above assume that repository default and clear
+any name/key overrides left in the shell. If you set
+`EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__KEY`, pass the same `--key`
+to `ts config push`. The local JSON filename always uses the logical store ID.
+
+Secret values are looked up by the key names in the pushed config. Each key maps
+to `EDGEZERO__SECRETS__` followed by the key in ASCII uppercase. The server reads
+only the secrets the config references, once at startup; restart it after
+changing the config or a secret. Legacy `TRUSTED_SERVER_CONFIG_*` and
+`TRUSTED_SERVER_SECRET_*` variables and `PORT` are not read. The quick-start
+exports ephemeral secret values only into the current shell; do not put secret
+values in the TOML config, the pushed config, or a source-controlled environment
+file.
 
 > **Axum capabilities:** The shared identity app uses EdgeZero's prepared record
 > service; the local provider stores records in `EDGEZERO__ADAPTER__DATA_DIR`.

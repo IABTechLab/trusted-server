@@ -20,11 +20,11 @@ use crate::ec::current_timestamp;
 use crate::ec::eid_types::UnixSeconds;
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::kv_types::{MAX_STORED_UID_LENGTH, MAX_UID_LENGTH};
+use crate::ec::page_load::KvWriteError;
 use crate::ec::prebid_eids::{collect_eid_updates, parse_prebid_eids_cookie};
 use crate::ec::registry::PartnerRegistry;
 use crate::ec::sharedid::{
-    SHAREDID_OPTOUT_COOKIE, canonical_source, canonicalize_sharedid_eid,
-    strip_opted_out_sharedid_eids,
+    canonical_source, canonicalize_sharedid_eid, sharedid_opted_out, strip_opted_out_sharedid_eids,
 };
 use crate::error::TrustedServerError;
 use crate::http_util::read_request_body;
@@ -416,7 +416,7 @@ pub async fn handle_auction(
     let client_eids = drop_vendor_denied_client_eids(client_eids, registry, ec_context);
     let merged_eids = strip_opted_out_sharedid_eids(
         merge_auction_eids(client_eids, eids),
-        extract_cookie_value(&http_req, SHAREDID_OPTOUT_COOKIE).is_some(),
+        sharedid_opted_out(&http_req),
     );
     let had_eids = merged_eids.as_ref().is_some_and(|v| !v.is_empty());
     auction_request.user.eids =
@@ -569,7 +569,7 @@ async fn persist_auction_body(
     };
     let body_eids = strip_opted_out_sharedid_eids(
         drop_vendor_denied_client_eids(parse_client_auction_eids(raw), Some(registry), context),
-        extract_cookie_value(request, SHAREDID_OPTOUT_COOKIE).is_some(),
+        sharedid_opted_out(request),
     );
     let updates = collect_eid_updates(None, None, body_eids.as_deref(), registry);
     if updates.is_empty() {
@@ -589,7 +589,13 @@ async fn persist_auction_body(
             };
         }
         Ok(None) => {}
-        Err(error) => log::warn!("Auction body EID persistence failed: {error:?}"),
+        Err(error) => {
+            if matches!(error.current_context(), KvWriteError::Conflict) {
+                // The failed generation check proves the disclosure snapshot is stale.
+                snapshot = EcKvSnapshot::Failed { ec_id };
+            }
+            log::warn!("Auction body EID persistence failed: {error:?}");
+        }
     }
     context.set_kv_snapshot(snapshot.clone());
     Some(snapshot)
@@ -1696,6 +1702,13 @@ mod tests {
             let mut context = make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id));
             context.set_eid_sync_source(crate::ec::EidSyncSource::Auction);
             ingest_body_for_test(&graph, &registry, &mut context, request).await;
+            if conflict_first {
+                assert!(
+                    matches!(context.kv_snapshot(), EcKvSnapshot::Failed { .. }),
+                    "should discard the stale consented snapshot after a conditional write conflict"
+                );
+            }
+
             let mut response = Response::new(EdgeBody::empty());
             crate::ec::finalize::ec_finalize_response(
                 &create_test_settings(),
@@ -1897,7 +1910,13 @@ mod tests {
             {"source": "sharedid.org", "uids": [{"id": "11111111-1111-4111-8111-111111111111", "atype": 1}]},
             {"source": "unowned.example.com", "uids": [{"id": "body-uid", "atype": 1}]}
         ])));
-        request.headers_mut().insert(
+        request.headers_mut().append(
+            header::COOKIE,
+            "unrelated=present"
+                .parse()
+                .expect("should set first cookie field"),
+        );
+        request.headers_mut().append(
             header::COOKIE,
             "_pubcid_optout=1"
                 .parse()
@@ -2806,6 +2825,15 @@ mod tests {
         ec_id: &str,
         body_eids: JsonValue,
     ) -> serde_json::Value {
+        bid_request_with_headers(identity, ec_id, body_eids, &[]).await
+    }
+
+    async fn bid_request_with_headers(
+        identity: AuctionIdentity<'_>,
+        ec_id: &str,
+        body_eids: JsonValue,
+        cookie_fields: &[&str],
+    ) -> serde_json::Value {
         let settings = create_test_settings();
         let orchestrator = orchestrator_with(AuctionConfig {
             enabled: true,
@@ -2823,7 +2851,7 @@ mod tests {
         );
         let services = build_services_with_outbound_client(&bidders, &clock);
         let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(ec_id));
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method("POST")
             .uri("https://publisher.example.com/auction")
             .body(EdgeBody::from(
@@ -2839,6 +2867,13 @@ mod tests {
                 .expect("should serialize body"),
             ))
             .expect("should build auction request");
+
+        for value in cookie_fields {
+            req.headers_mut().append(
+                header::COOKIE,
+                value.parse().expect("should encode split fixture cookie"),
+            );
+        }
 
         let _ = handle_auction(
             &settings,
@@ -2857,6 +2892,100 @@ mod tests {
             "should send the auction request to the bidder"
         );
         serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    #[tokio::test]
+    async fn split_cookie_optout_withholds_sharedid_from_actual_bidder() {
+        let graph = KvIdentityGraph::in_memory("split-sharedid-bidder");
+        let registry = partner_registry(&["pubcid.org", "other.example.com"]);
+        let ec_id = format!("{}.split1", "a".repeat(64));
+        let mut row = KvEntry::tombstone(crate::ec::current_timestamp());
+        row.consent.ok = true;
+        row.ids.insert(
+            "pubcid.org".to_owned(),
+            KvPartnerId::single("11111111-1111-4111-8111-111111111111".to_owned()),
+        );
+        graph
+            .create(&ec_id, &row)
+            .await
+            .expect("should seed stored SharedID");
+        let sent = bid_request_with_headers(
+            AuctionIdentity { graph: Some(&graph), registry: Some(&registry), persist_body: true },
+            &ec_id,
+            json!([
+                {"source":"sharedid.org","uids":[{"id":"22222222-2222-4222-8222-222222222222","atype":1}]},
+                {"source":"other.example.com","uids":[{"id":"other-uid","atype":1}]}
+            ]),
+            &["unrelated=present", "_pubcid_optout=1"],
+        ).await;
+        let encoded = sent.to_string();
+        assert!(
+            !encoded.contains("11111111") && !encoded.contains("22222222"),
+            "should remove both stored and explicit alias SharedID from bidder output"
+        );
+        assert!(
+            encoded.contains("other-uid"),
+            "should preserve unrelated current-request identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn auction_conflict_with_concurrent_deletion_withholds_stored_identity_from_bidder() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let graph = KvIdentityGraph::new(ConditionalWriteCountingEcKv::deleting_on_conflict(
+            Arc::clone(&writes),
+        ));
+        let registry = partner_registry(&["stored.example.com", "body.example.com"]);
+        let ec_id = format!("{}.cas001", "a".repeat(64));
+        let mut entry = KvEntry::tombstone(crate::ec::current_timestamp());
+        entry.consent.ok = true;
+        entry.ids.insert(
+            "stored.example.com".to_owned(),
+            KvPartnerId::single("stored-uid".to_owned()),
+        );
+        graph
+            .create(&ec_id, &entry)
+            .await
+            .expect("should seed consented record");
+        let sent = bid_request_with(
+            AuctionIdentity {
+                graph: Some(&graph),
+                registry: Some(&registry),
+                persist_body: true,
+            },
+            &ec_id,
+            json!([{"source":"body.example.com","uids":[{"id":"body-uid","atype":1}]}]),
+        )
+        .await;
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            1,
+            "should attempt only one conditional write"
+        );
+        assert!(
+            graph
+                .get(&ec_id)
+                .await
+                .expect("should inspect concurrently deleted record")
+                .is_none(),
+            "should preserve the concurrent deletion"
+        );
+        assert!(
+            sent["user"]["id"].is_null(),
+            "should withhold EC after conflict"
+        );
+        assert!(
+            !sent.to_string().contains(&ec_id),
+            "should disclose no EC in any bidder field"
+        );
+        assert!(
+            !sent.to_string().contains("stored-uid"),
+            "should withhold stale stored EIDs"
+        );
+        assert!(
+            sent.to_string().contains("body-uid"),
+            "should retain independently supplied current-request EIDs"
+        );
     }
 
     #[tokio::test]
