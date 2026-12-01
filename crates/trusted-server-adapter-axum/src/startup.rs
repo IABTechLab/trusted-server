@@ -339,8 +339,14 @@ mod tests {
         };
         let error = validate_snapshot_consumers(&settings)
             .expect_err("should reject signing before readiness");
-        assert!(error.to_string().contains("disable signing"));
-        assert!(error.to_string().contains("KID"));
+        assert!(
+            error.to_string().contains("disable signing"),
+            "should tell operators to disable signing: {error}"
+        );
+        assert!(
+            error.to_string().contains("KID"),
+            "should name the missing KID validation: {error}"
+        );
     }
 
     #[test]
@@ -354,7 +360,10 @@ mod tests {
             settings.publisher.origin_url = origin.to_owned();
             let error = validate_snapshot_consumers(&settings)
                 .expect_err("should reject an unusable native origin before readiness");
-            assert!(error.to_string().contains("publisher.origin_url"));
+            assert!(
+                error.to_string().contains("publisher.origin_url"),
+                "should name the invalid origin setting for {origin}: {error}"
+            );
         }
     }
 
@@ -390,7 +399,10 @@ mod tests {
         ] {
             let error = validate_snapshot_consumers(&datadome_settings(extra))
                 .expect_err("should reject dynamic config reads before readiness");
-            assert!(error.to_string().contains("use inline"));
+            assert!(
+                error.to_string().contains("use inline"),
+                "should point operators to inline CIDRs: {error}"
+            );
         }
         validate_snapshot_consumers(&datadome_settings(
             "protection_excluded_ip_cidrs = ['192.0.2.0/24']",
@@ -409,21 +421,30 @@ mod tests {
             config
                 .get(&config_name, "config")
                 .expect("should read loaded envelope"),
-            "envelope"
+            "envelope",
+            "should return the loaded envelope"
         );
-        assert!(config.get(&config_name, "missing").is_err());
-        assert!(config.get(&StoreName::from("other"), "config").is_err());
+        assert!(
+            config.get(&config_name, "missing").is_err(),
+            "should reject a key outside the snapshot"
+        );
+        assert!(
+            config.get(&StoreName::from("other"), "config").is_err(),
+            "should reject an undeclared config store"
+        );
         assert!(
             config
                 .put(&StoreId::from(DEFAULT_CONFIG_STORE_ID), "config", "new")
                 .await
-                .is_err()
+                .is_err(),
+            "should reject config writes"
         );
         assert!(
             config
                 .delete(&StoreId::from(DEFAULT_CONFIG_STORE_ID), "config")
                 .await
-                .is_err()
+                .is_err(),
+            "should reject config deletes"
         );
         let secrets = SecretSnapshot(BTreeMap::from([(
             "token".to_owned(),
@@ -438,25 +459,32 @@ mod tests {
             secrets
                 .get_bytes(&secret_name, "token")
                 .expect("should retain immutable value"),
-            b"fixture-value"
+            b"fixture-value",
+            "should not let a caller mutate the stored secret"
         );
-        assert!(secrets.get_bytes(&secret_name, "missing").is_err());
+        assert!(
+            secrets.get_bytes(&secret_name, "missing").is_err(),
+            "should reject a secret outside the snapshot"
+        );
         assert!(
             secrets
                 .get_bytes(&StoreName::from("other"), "token")
-                .is_err()
+                .is_err(),
+            "should reject an undeclared secret store"
         );
         assert!(
             secrets
                 .create(&StoreId::from(DEFAULT_SECRET_STORE_ID), "token", "new")
                 .await
-                .is_err()
+                .is_err(),
+            "should reject secret writes"
         );
         assert!(
             secrets
                 .delete(&StoreId::from(DEFAULT_SECRET_STORE_ID), "token")
                 .await
-                .is_err()
+                .is_err(),
+            "should reject secret deletes"
         );
     }
 
