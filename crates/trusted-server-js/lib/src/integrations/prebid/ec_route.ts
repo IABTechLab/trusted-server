@@ -4,11 +4,8 @@ import { GppConsentCapture, type GppWindow } from '../../shared/gpp_capture';
 import {
   ConsentQueue,
   isKnownWithdrawal,
-  readConsentCookies,
-  requestBody,
   sendableSnapshot,
   type ConsentSnapshot,
-  type CookieView,
   type QueueEntry,
 } from './consent_queue';
 import {
@@ -22,16 +19,19 @@ import {
 import { TcfReader } from './tcf_reader';
 
 const MAX_RESPONSE_BYTES = 16 * 1024;
+const MAX_REQUEST_BYTES = 16 * 1024;
+const MAX_SIGNAL_BYTES = 8 * 1024;
 
 type Fetch = (input: string, init: RequestInit) => Promise<Response>;
 
-/** Returns the injected route path when it is a path on this page's origin. */
+/** Returns the absolute URL for an injected path on this page's origin. */
 export function validEcRoute(value: unknown, location: Location): string | undefined {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) {
     return undefined;
   }
   try {
-    return new URL(value, location.origin).origin === location.origin ? value : undefined;
+    const url = new URL(value, location.origin);
+    return url.origin === location.origin ? url.href : undefined;
   } catch {
     return undefined;
   }
@@ -44,16 +44,12 @@ async function readResult(response: Response): Promise<MirrorEid[] | undefined> 
   if (declared > MAX_RESPONSE_BYTES) return undefined;
   const text = await response.text();
   if (new TextEncoder().encode(text).length > MAX_RESPONSE_BYTES) return undefined;
-  return parseMirrorEnvelope(JSON.parse(text));
-}
-
-function consentCookies(): CookieView {
-  try {
-    return readConsentCookies(document.cookie);
-  } catch {
-    // Unreadable cookies cannot show what the navigation carried.
-    return { euconsent: null, gpp: null };
+  const value = JSON.parse(text);
+  const eids = parseMirrorEnvelope(value);
+  if (eids && typeof value.sharedId === 'string' && value.sharedId.trim()) {
+    eids.push({ source: 'pubcid.org', uids: [{ id: value.sharedId, atype: 1 }] });
   }
+  return eids;
 }
 
 /**
@@ -62,7 +58,6 @@ function consentCookies(): CookieView {
  */
 export class EcRouteClient {
   private readonly queue = new ConsentQueue();
-  private sending = false;
   private suppressed = false;
   // A known withdrawal the server cannot receive as a TCF signal (its TC
   // string is unsendable) is not sent at all: without its TC string the
@@ -93,17 +88,9 @@ export class EcRouteClient {
         return;
       }
     }
-    const entry = this.queue.offer(snapshot, consentCookies());
-    if (entry?.kind === 'barrier') this.suppress();
-    if (entry) {
-      this.entryEpochs.set(entry, this.fenceEpoch);
-    } else {
-      // A reading equal to a call still pending is carried by that call, so
-      // its answer reflects the current state and may lift a later fence.
-      const body = requestBody(snapshot);
-      const pending = body === undefined ? undefined : this.queue.pendingWithBody(body);
-      if (pending) this.entryEpochs.set(pending, this.fenceEpoch);
-    }
+    const entry = this.queue.offer(snapshot);
+    if (entry?.kind === 'barrier' || entry?.overtakes) this.suppress();
+    if (entry) this.entryEpochs.set(entry, this.fenceEpoch);
     this.pump();
   }
 
@@ -112,13 +99,32 @@ export class EcRouteClient {
     this.suppressed = true;
   }
 
+  private nextReport(): QueueEntry | undefined {
+    for (let entry = this.queue.next(); entry; entry = this.queue.next()) {
+      const { tcf, gpp } = entry.snapshot;
+      // Serialized signals and section IDs are ASCII. Reject the whole report:
+      // omitting a field would let stale consent cookies supply that decision.
+      // A keepalive quota rejection never reaches the server's validation.
+      if (
+        entry.body.length <= MAX_REQUEST_BYTES &&
+        (!tcf?.gdprApplies || tcf.tcString.length <= MAX_SIGNAL_BYTES) &&
+        (gpp?.gppString.length ?? 0) <= MAX_SIGNAL_BYTES
+      )
+        return entry;
+      log.warn('[tsjs-prebid] EC route consent report exceeds size limits');
+      this.suppress();
+      this.queue.rejected();
+    }
+    return undefined;
+  }
+
   /** Sends the head of the queue unless a call is in flight. */
   pump(): void {
-    if (this.sending) return;
-    this.beforeSend();
-    const entry = this.queue.next();
+    const entry = this.nextReport();
     if (!entry) return;
-    this.sending = true;
+    // Claim through the queue before synchronizing storage; no second call
+    // can start while the synchronization callback runs.
+    this.beforeSend();
     let request: Promise<Response>;
     try {
       request = this.fetch(this.path, {
@@ -133,26 +139,40 @@ export class EcRouteClient {
     } catch (error) {
       request = Promise.reject(error);
     }
+    let rejected = false;
     void request
-      .then(readResult)
+      .then((response) => {
+        // These statuses reject the request before consent reconciliation.
+        // Retrying the same invalid barrier would strand every later choice.
+        rejected = [400, 413, 422].includes(response.status);
+        return readResult(response);
+      })
       .catch(() => undefined)
       .then((eids) => {
-        this.sending = false;
         if (eids === undefined) {
           log.warn('[tsjs-prebid] EC route consent report was not confirmed');
           // A failed barrier waits for a trigger rather than retrying in a
           // loop; a dropped grant must not hold back what queued behind it.
-          if (this.queue.failed() === 'grant') this.pump();
+          if (rejected) {
+            this.suppress();
+            this.queue.rejected();
+            this.pump();
+          } else if (this.queue.failed() === 'grant') this.pump();
           return;
         }
-        if (this.queue.succeeded()) {
-          if (this.entryEpochs.get(entry) === this.fenceEpoch) {
+        const currentEpoch = this.entryEpochs.get(entry) === this.fenceEpoch;
+        const nothingWaiting = this.queue.succeeded();
+        // A pre-fence success cannot become confirmed deduplication state,
+        // even when a newer waiting grant later fails.
+        if (!currentEpoch) this.queue.forgetSent();
+        if (nothingWaiting) {
+          if (currentEpoch) {
             this.applied = { eids, cookie: readMirrorCookieValue() };
             this.suppressed = false;
           }
         } else {
           // Overtaken by a waiting change: never fall back to an older result.
-          this.applied = undefined;
+          this.suppress();
         }
         this.pump();
       });
@@ -197,13 +217,9 @@ export function installEcRouteClient(
     // previous reading rather than reporting a change.
     () => {}
   );
-  let gppApi = target.__gpp;
   const discover = (): void => {
     tcf.refresh();
-    if (target.__gpp !== gppApi) {
-      gppApi = target.__gpp;
-      gpp.refresh();
-    }
+    gpp.discover();
   };
   const onLifecycle = (): void => {
     discover();

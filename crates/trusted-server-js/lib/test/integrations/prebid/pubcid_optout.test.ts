@@ -178,7 +178,7 @@ describe('isPubcidOptedOut', () => {
   it('reports a cookie-only or localStorage-only opt-out', () => {
     expect(isPubcidOptedOut()).toBe(false);
     document.cookie = '_pubcid_optout=; Path=/';
-    expect(isPubcidOptedOut(), 'should ignore an empty cookie as Prebid does').toBe(false);
+    expect(isPubcidOptedOut(), 'should honor cookie presence as the server does').toBe(true);
     document.cookie = '_pubcid_optout=yes; Path=/';
     expect(isPubcidOptedOut(), 'should honor a cookie opt-out').toBe(true);
     document.cookie = '_pubcid_optout=; Path=/; Max-Age=0';

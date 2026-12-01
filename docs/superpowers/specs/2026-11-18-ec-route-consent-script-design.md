@@ -2,11 +2,11 @@
 
 Issue #1599 implements the browser half of ID-9, plus WB-6's merge of route
 results and SID-2's localStorage opt-out copy, from the server-side identity
-design. Stack on #1646 (`feat/1574-axum-shared-identity`), which supplies the
-shared EC route, and merge #1620 (identity-only tsjs mode, #1594) as the other
-browser dependency.
+design. The live base is #1662 (`feat/1598-ec-route-fastly`), which contains the
+shared EC route. #1620 (identity-only tsjs mode, #1594) supplies the browser
+dependency.
 
-The route and server contract are implemented by #1646. This change also
+The shared route originated in #1646 and is already mounted in #1662. This change
 supplies the part of #1598 (T19) needed for activation: server-side Prebid
 head injection tied to the mounted identity app's record-store capability.
 Safari lifetime and deployed qualification remain separate acceptance work.
@@ -26,7 +26,8 @@ The assignment follows config creation and precedes the external Prebid bundle
 and tsjs execution, including the prepared head-injection path.
 
 The browser accepts only a path beginning with exactly one `/` that resolves
-to `location.origin`. It reports consent and merges the answer in identity mode.
+to `location.origin`, then sends that validated absolute URL so an external
+`<base href>` cannot change the destination. It reports consent and merges the answer in identity mode.
 Its existing transport can accept a manually supplied route in auction mode,
 but normal server injection does not activate that path.
 
@@ -45,7 +46,7 @@ synthesize consent. With no CMP API there is no reading and no call.
   A replaced TCF API is resubscribed. Listener IDs belong to their accepting
   API, so stale callbacks never remove IDs through an unrelated replacement.
   A transferred listener held by an unreachable stub stays inert under the
-  generation guard instead of risking the active CMP subscription.
+  retired subscription guard instead of risking the active CMP subscription.
 - **GPP:** reuse #1535's reviewed `GppConsentCapture` from
   `src/shared/gpp_capture.ts`, shared by Prebid and Sourcepoint with common
   API tests in `test/shared/gpp_capture.test.ts`. It installs an accessor on `__gpp` only when the
@@ -57,9 +58,10 @@ synthesize consent. With no CMP API there is no reading and no call.
 - **Discovery:** read both globals at install, on `DOMContentLoaded`, on
   resource `load` events (capture phase), on `visibilitychange` and on
   persisted `pageshow`, and in identity mode on the existing capture tick.
-  Re-subscribe or refresh only when a global's function differs from the one
-  in use, so the tick never pings an unchanged CMP. No accessor is installed
-  over `__tcfapi`.
+  Retain active TCF subscriptions but retry a failed registration even when
+  the function is unchanged. GPP capture owns discovery and refreshes its
+  inactive API on lifecycle discovery, allowing a failed ping to recover
+  without duplicate subscriptions. No accessor is installed over `__tcfapi`.
 
 Each new reading produces a snapshot combining the latest TCF and GPP readings.
 
@@ -83,7 +85,11 @@ gate keys GDPR off the TC string's presence, so telling it to drop the cookie
 would release IDs a navigation withholds. `applicableSections` appears only
 with `gppString`, contains at most 32 IDs, and GPP values use #1535's
 cookie-safe validation. Readings with more than 32 IDs are omitted rather than
-truncated. Exact request bodies are checked against the server's shared
+truncated. Each posted signal is at most 8 KiB and the complete ASCII JSON
+request at most 16 KiB, matching the mounted route. An oversized report is
+discarded as a whole before fetch, without lifting suppression; dropping only
+one field could restore stale cookie consent. This also prevents a keepalive
+quota failure from permanently blocking later valid decisions. Exact request bodies are checked against the server's shared
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json` fixture
 both at queue serialization and at the fetch boundary.
 
@@ -97,7 +103,11 @@ valid reading is answered.
 
 Responses: `200` with a JSON body `{"v":1,"eids":[...]}` in the mirror
 envelope's decoded shape, including any `exp` (WB-4's view for that request,
-SharedID only under SID-2 and SID-6); `204` means no IDs. Any other status, a
+with an optional separate `sharedId` under SID-2 and SID-6); `204` means no IDs.
+A nonempty string `sharedId` becomes a canonical `pubcid.org` EID with `atype: 1`,
+under the same request-local deduplication and opt-out filtering as mirrored IDs.
+Validation rejections (400, 413, 422) discard that report without confirming
+consent; suppression stays active and later decisions proceed. Other statuses, a
 redirect, a network error, a body over 16 KiB or an invalid envelope is a
 failure.
 
@@ -126,21 +136,14 @@ different value; an API's first reading is _new_.
 - **Barrier:** a known withdrawal; a changed TCF reading that turns a
   previously true purpose or vendor consent or legitimate interest false, or
   turns `gdprApplies` from false to true; a changed GPP reading, which the
-  browser cannot classify without decoding GPP sections; and a new reading
-  that the navigation could not have applied: a TCF reading with
-  `gdprApplies === true` whose `tcString` differs from the `euconsent-v2`
-  cookie, or a GPP reading whose `gppString` differs from the `__gpp` cookie. A
-  cookie name that appears more than once in `document.cookie` counts as a
-  mismatch, because the browser and the server may pick different copies.
+  browser cannot classify without decoding GPP sections; and any API's first
+  applicable reading (TCF with GDPR applying, or GPP).
 - **Grant:** any other snapshot.
 
-A returning reader whose CMP keeps its signal in those cookies therefore sends
-a grant on load and keeps the mirror the navigation issued. Any CMP that
-answers an API without writing that API's cookie (Sourcepoint without its
-cookie integration, or a TCF CMP that also exposes `__gpp` but writes no
-`__gpp` cookie) makes the first reading a barrier, so merging waits for the
-route's answer on each page view. This is an accepted cost: the navigation
-could not have applied that signal, so its mirror may predate an opt-out.
+A matching current cookie cannot prove what navigation used: a late CMP may
+write a withdrawal before its first callback. First readings therefore withhold
+mirrored IDs until the route confirms them, including returning readers with
+unchanged consent. This conservative delay avoids trusting an unverified grant.
 
 A new snapshot replaces the last waiting one only when that waiting snapshot is
 a grant. Waiting barriers are never replaced; later snapshots queue behind
@@ -148,20 +151,20 @@ them. Every withdrawal therefore reaches the server after any grant in flight
 and before any later grant: with grant A in flight, withdrawal B and grant C
 are sent as A, B, C.
 
-A barrier that fails stays at the head of the queue and is resent on the next
+A barrier with uncertain delivery stays at the head of the queue and is resent on the next
 trigger (a new reading, `visibilitychange`, `focus` or persisted `pageshow`),
 with no background retry timer, as #1535's consent sync does. A grant that
 fails is dropped: resending an older grant on focus could override a
-withdrawal made in another tab. Only a new reading produces another grant. A
-reading equal to the dropped grant is ignored only when it also equals the
-last snapshot successfully sent, which the server already holds.
+withdrawal made in another tab. Only a new reading produces another grant. A failed response also invalidates the remembered confirmation: the server
+may already have processed the request or set cookies. Any new reading must be
+confirmed again, including a return to an earlier consent state.
 
 On `pagehide` a waiting snapshot is not sent ahead of the call in flight, so a
 withdrawal made while a call is in flight can be lost when the tab closes. This
 deviates from "every withdrawal reaches the server" for that page: the server
 keeps the earlier grant's record and cookies until the reader's next page,
 whose navigation carries the CMP's consent cookies where the CMP writes them
-and whose first reading is sent as a barrier where it does not. Sending it
+and whose first applicable reading is sent as a barrier. Sending it
 concurrently would break the in-order guarantee instead.
 
 ## Merging into Prebid (identity mode)
@@ -184,8 +187,12 @@ request-local merging are unchanged from #1620. Route results live only in
 memory; they never reach Prebid's configuration or the native `ts-eids`
 capture.
 
-Queuing a barrier, or discarding a result, clears the applied route result.
-Queuing a barrier also suppresses merging until a result is applied, which
+Queuing a barrier or a distinct report behind an in-flight call suppresses
+merging immediately. The latter still retains its grant classification for
+coalescing; queue-owned overlap metadata only controls source eligibility. This
+covers cookies set at headers while the body is pending and failed or truncated
+bodies. Discarding an overtaken result or receiving a validation
+rejection clears the applied result and suppresses merging until a result is applied, which
 happens only when nothing is waiting, so suppression lasts through every call
 after the barrier.
 
@@ -195,8 +202,10 @@ rises with each such withdrawal, and an answer lifts suppression only when its
 call carries the current count. The answer to any call queued before the
 withdrawal therefore cannot lift it, and only a later valid reading's answer
 can. A later reading equal to a call still waiting or in flight is not queued
-again; that call is re-stamped instead, since its answer reflects the current
-reading.
+again; the exact matching tail call is re-stamped instead, since its answer reflects the current
+reading. A pre-fence answer also cannot restore the last confirmed state used
+for deduplication, including when a newer queued grant subsequently fails. A
+fresh identical reading after that answer must still be confirmed.
 
 A known withdrawal also expires `__Host-ts-eids-mirror` from script at once
 (`Path=/; Secure; Max-Age=0`), because a grant in flight may still deliver that
@@ -220,7 +229,7 @@ it on the normal request path.
 Use Prebid 10.26's own predicate: localStorage `_pubcid_optout` is active when
 its value is truthy and `_pubcid_optout_exp` is falsy or
 `new Date(exp).getTime() - Date.now() > 0`. In both modes, when it is active
-and no truthy `_pubcid_optout` cookie exists, write
+and no `_pubcid_optout` cookie exists, write
 `_pubcid_optout=1; Path=/; Secure; SameSite=Lax`, host-only, with `Max-Age`
 of one year or, with a valid `_exp`, the whole seconds left until it,
 whichever is shorter. Also write the marker
@@ -234,10 +243,9 @@ error leaves both untouched.
 Check at install, on `visibilitychange`, on each identity-mode capture tick,
 before each route call and, in auction mode, before each `requestBids`.
 
-While a `_pubcid_optout` cookie has a truthy value or the localStorage opt-out
-is active,
-merging drops `pubcid.org` IDs as a defense in depth; the server already omits
-them.
+While a `_pubcid_optout` cookie is present (even empty) or the localStorage
+opt-out is active, merging drops both `pubcid.org` and `sharedid.org` IDs
+case-insensitively, matching the server. LocalStorage retains Prebid's truthy-value rule.
 
 ## Alternatives
 
@@ -251,8 +259,9 @@ them.
 - Waiting for every present CMP to report before the first call: rejected; a
   stub that never readies, or a refused subscription, would block calls
   forever. Absent fields fall back to cookies instead.
-- Implementing T19 here: out of scope; it depends on #1591, #1592, #1593 and
-  #1600, none of which has landed.
+- Reimplementing T19's mounted route here: unnecessary; #1662 already supplies
+  it. This PR adds browser activation and consent reporting; Safari lifetime
+  and deployed acceptance remain separate qualification.
 
 ## Verification
 
@@ -260,8 +269,8 @@ them.
   replaced CMP; GPP capture tests carried from #1535 plus not-applicable and
   not-ready handling; request body and options; deduplication against the
   queue tail including A, B, A; an out-of-scope TCF reading sending no TCF
-  field and, alone, no call; a duplicated consent cookie making a new reading a
-  barrier; grant coalescing; barrier retention and A, B, C
+  field and, alone, no call; first readings suppressing regardless of current
+  consent cookies; grant coalescing; barrier retention and A, B, C
   ordering; partial TCF revocation as a barrier; failure retained at the head
   and resent on triggers; discard of overtaken results; clearing and
   suppression; route result superseded by a changed cookie; expiry at merge;
@@ -272,7 +281,9 @@ them.
   supplied by a fixture and the route answered by a controlled responder, a
   controlled bidder receives the route's ID, and grant/withdrawal/regrant
   ordering, suppression and the opt-out copy hold. The responder stands in for
-  T19; this does not qualify T19's server behavior or Safari's cookie lifetime.
+  the already-mounted route for browser isolation; it does not qualify the
+  actual route, deployed adapters or Safari's cookie lifetime. Real-route
+  acceptance must exercise #1662's mounted implementation separately.
 - Repository CI gates.
 
 ## Review log

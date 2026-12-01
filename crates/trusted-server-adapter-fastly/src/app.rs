@@ -234,7 +234,7 @@ pub(crate) fn build_state_from_settings(
     let default_kv_store = Arc::new(UnavailableKvStore) as Arc<dyn PlatformKvStore>;
     let settings = Arc::new(settings);
     let identity = build_identity_app(Arc::clone(&settings))?;
-    registry.set_identity_app(&identity);
+    registry.update_ec_route_availability(&identity);
 
     Ok(Arc::new(AppState {
         settings,

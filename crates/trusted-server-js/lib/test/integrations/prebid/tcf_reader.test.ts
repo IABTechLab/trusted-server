@@ -175,6 +175,34 @@ describe('TcfReader', () => {
     expect(readings).toEqual([]);
   });
 
+  it('accepts only numeric grant IDs and keeps purposes distinct from vendor grants', () => {
+    const { target, readings, reader } = setup();
+    const vendor = cmp();
+    target.__tcfapi = vendor.api;
+    reader.refresh();
+    vendor.emit({
+      ...granted,
+      purpose: { consents: { 1: true, 4: true, bad: true, '-1': true, '1x': true } },
+    });
+    expect(readings[0].granted).toEqual(['p1', 'p4', 'v755']);
+  });
+
+  it('retries a refused subscription when the same API recovers', () => {
+    const { target, readings, reader } = setup();
+    let ready = false;
+    const api = vi.fn((command: string, _version: number, callback: Callback) => {
+      if (command === 'addEventListener')
+        callback(ready ? { ...granted, listenerId: 1 } : undefined, ready);
+    });
+    target.__tcfapi = api;
+    reader.refresh();
+    ready = true;
+    reader.refresh();
+    expect(readings.map((reading) => reading.tcString)).toEqual(['CPgrant.AA']);
+    reader.refresh();
+    expect(api.mock.calls.filter(([command]) => command === 'addEventListener')).toHaveLength(2);
+  });
+
   it('does nothing without a CMP', () => {
     const { readings, reader } = setup();
     expect(() => reader.refresh()).not.toThrow();

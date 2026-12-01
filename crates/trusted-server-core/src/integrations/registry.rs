@@ -953,9 +953,9 @@ impl IntegrationRegistry {
     /// # Examples
     ///
     /// ```ignore
-    /// registry.set_identity_app(&identity);
+    /// registry.update_ec_route_availability(&identity);
     /// ```
-    pub fn set_identity_app(&mut self, identity: &IdentityApp) {
+    pub fn update_ec_route_availability(&mut self, identity: &IdentityApp) {
         self.ec_route_available = identity.identity_graph().is_some();
     }
 

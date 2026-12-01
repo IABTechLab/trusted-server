@@ -1,11 +1,17 @@
 import { log } from '../../core/log';
 
+import { TcfListener } from './tcf_listener';
+
+type GrantCategory = 'p' | 'pl' | 'v' | 'vl';
+/** A consent or legitimate-interest grant in a checked TCF namespace. */
+export type TcfGrantKey = `${GrantCategory}${number}`;
+
 /** One settled TCF decision, reduced to what the EC route client needs. */
 export interface TcfReading {
   gdprApplies: boolean;
   tcString: string;
   /** Sorted true-valued grants: `p<id>`/`pl<id>` purposes, `v<id>`/`vl<id>` vendors. */
-  granted: string[];
+  granted: TcfGrantKey[];
 }
 
 type TcfCallback = (data: unknown, success: boolean) => void;
@@ -25,10 +31,13 @@ function fields(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function trueKeys(map: unknown, prefix: string): string[] {
+function trueKeys(map: unknown, prefix: GrantCategory): TcfGrantKey[] {
   return Object.entries(fields(map))
-    .filter(([, value]) => value === true)
-    .map(([key]) => `${prefix}${key}`);
+    .filter(
+      ([key, value]) =>
+        value === true && /^[1-9][0-9]*$/.test(key) && Number.isSafeInteger(Number(key))
+    )
+    .map(([key]): TcfGrantKey => `${prefix}${Number(key)}`);
 }
 
 function toReading(data: unknown): TcfReading | undefined {
@@ -56,6 +65,11 @@ function toReading(data: unknown): TcfReading | undefined {
   };
 }
 
+/** Tests a purpose-consent grant using the same key representation as the reader. */
+export function hasPurposeConsent(reading: TcfReading, purposeId: number): boolean {
+  return reading.granted.includes(`p${purposeId}`);
+}
+
 /**
  * Observes the publisher's existing TCF v2 CMP. It never installs a CMP, stub
  * or accessor; callers re-run {@link TcfReader.refresh} to discover a late or
@@ -63,61 +77,50 @@ function toReading(data: unknown): TcfReading | undefined {
  */
 export class TcfReader {
   private api?: TcfApi;
-  private listenerId?: unknown;
-  private generation = 0;
+  private listener?: TcfListener;
 
   constructor(
     private readonly target: TcfWindow,
     private readonly onReading: (reading: TcfReading) => void
   ) {}
 
-  /** Subscribes to a newly published or replaced CMP; an unchanged one is left alone. */
+  /** Subscribes to a new/replaced CMP or retries a failed subscription. */
   refresh(): void {
     const next = this.target.__tcfapi;
-    if (typeof next !== 'function' || next === this.api) return;
+    if (next === this.api) return;
     this.unsubscribe();
-    this.api = next as TcfApi;
-    const generation = this.generation;
+    this.api = typeof next === 'function' ? (next as TcfApi) : undefined;
+    if (!this.api) return;
     const api = this.api;
-    let staleRemoved = false;
+    const listener = new TcfListener(this.target, api);
+    this.listener = listener;
     const onEvent: TcfCallback = (data, success) => {
-      const listenerId = fields(data).listenerId;
-      const hasId = listenerId !== undefined && listenerId !== null;
-      if (generation !== this.generation) {
-        // Listener IDs belong to the API that accepted the subscription.
-        // A replacement CMP may reuse the same ID for its active listener.
-        // An unreachable stub listener stays inert behind the generation guard.
-        if (hasId && !staleRemoved) {
-          staleRemoved = true;
-          try {
-            api.call(this.target, 'removeEventListener', 2, () => {}, listenerId);
-          } catch (error) {
-            log.warn('[tsjs-prebid] stale TCF consent listener cleanup failed', error);
-          }
+      if (!listener.capture(data)) return;
+      if (success !== true) {
+        listener.retire();
+        if (this.listener === listener) {
+          this.listener = undefined;
+          this.api = undefined;
         }
         return;
       }
-      if (hasId) this.listenerId = listenerId;
-      if (success !== true) return;
       const reading = toReading(data);
       if (reading) this.onReading(reading);
     };
     try {
       api.call(this.target, 'addEventListener', 2, onEvent);
     } catch (error) {
+      listener.retire();
+      if (this.listener === listener) {
+        this.listener = undefined;
+        this.api = undefined;
+      }
       log.warn('[tsjs-prebid] TCF consent subscription failed', error);
     }
   }
 
   private unsubscribe(): void {
-    this.generation++;
-    const { api, listenerId } = this;
-    this.listenerId = undefined;
-    if (!api || listenerId === undefined) return;
-    try {
-      api.call(this.target, 'removeEventListener', 2, () => {}, listenerId);
-    } catch (error) {
-      log.warn('[tsjs-prebid] TCF consent listener cleanup failed', error);
-    }
+    this.listener?.retire();
+    this.listener = undefined;
   }
 }

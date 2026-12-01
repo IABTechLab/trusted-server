@@ -1,5 +1,10 @@
 import { log } from '../../core/log';
-import { GppConsentCapture, isCookieSafeGppString, type GppWindow } from '../../shared/gpp_capture';
+import {
+  GppConsentCapture,
+  isApplicableGppSection,
+  isCookieSafeGppString,
+  type GppWindow,
+} from '../../shared/gpp_capture';
 
 import { ConsentSync } from './consent_sync';
 import { installSourcepointGuard } from './script_guard';
@@ -270,7 +275,7 @@ function writeMirroredConsent(consent: MirroredSourcepointConsent): boolean {
   const { gppString, applicableSections } = consent;
   if (
     !isCookieSafeGppString(gppString) ||
-    applicableSections?.some((id) => !Number.isInteger(id) || id <= 0 || id > 65535)
+    applicableSections?.some((id) => !isApplicableGppSection(id))
   ) {
     clearSourcepointCookies();
     log.debug('sourcepoint: GPP snapshot cannot be represented as consent cookies');

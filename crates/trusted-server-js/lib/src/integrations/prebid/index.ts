@@ -32,6 +32,7 @@ import type { AuctionSlot, TsjsApi } from '../../core/types';
 import { getActiveTraceCollector, prepareTraceAuctionRequest } from '../../trace/runtime';
 import { createTracePending, type TracePendingHandle } from '../../trace/pending';
 
+import { TcfListener } from './tcf_listener';
 import { installEcRouteClient, validEcRoute } from './ec_route';
 import { mergeIdentityMirror, readMirror, type MirrorEid } from './identity';
 import { installNativeIdCapture } from './native_capture';
@@ -214,7 +215,7 @@ const SHARED_ID_SOURCE = 'pubcid.org';
 /** Drops SharedID from mirrored IDs while the reader has opted out of it (SID-2). */
 function withoutOptedOutSharedId(eids: MirrorEid[]): MirrorEid[] {
   return eids.length && isPubcidOptedOut()
-    ? eids.filter((eid) => eid.source !== SHARED_ID_SOURCE)
+    ? eids.filter((eid) => ![SHARED_ID_SOURCE, 'sharedid.org'].includes(eid.source.toLowerCase()))
     : eids;
 }
 
@@ -734,38 +735,14 @@ function awaitTerminalTcfConsent(
   if (typeof tcfApi !== 'function') return undefined;
 
   let settled = false;
-  let retired = false;
   let answered = false;
-  let listenerId: unknown;
-
-  const removeListener = () => {
-    if (listenerId === undefined || listenerId === null) return;
-    const pendingId = listenerId;
-    listenerId = undefined;
-    try {
-      // Listener ids belong to the API that accepted the subscription. A
-      // replacement may use the same id for an unrelated consumer. Keep using
-      // the original API, including when a retired listener answers late;
-      // bootstrap stubs must forward cleanup to their own backing CMP.
-      (tcfApi as TcfApi).call(window, 'removeEventListener', 2, () => {}, pendingId);
-    } catch (error) {
-      log.error('[tsjs-prebid] terminal TCF consent listener could not be removed', error);
-    }
-  };
+  const listener = new TcfListener(window, tcfApi as TcfApi);
 
   const onCmpEvent = (result: unknown, success: boolean) => {
     // Any callback at all, terminal or not, proves this CMP is reachable and
     // still answering on this subscription.
     answered = true;
-    // Capture the id before any early return. It only ever arrives with a
-    // callback, and without it the subscription can never be removed — so a
-    // retirement that happened before the CMP first answered has to wait for
-    // this moment to do the real removal.
-    if (isRecord(result)) listenerId = result.listenerId;
-    if (retired) {
-      removeListener();
-      return;
-    }
+    if (!listener.capture(result)) return;
     if (settled) return;
     if (success === false) {
       // A refusal is not an absence of GDPR, so managed IDs stay deferred. It
@@ -776,13 +753,14 @@ function awaitTerminalTcfConsent(
     }
     if (!isTerminalTcfResult(result)) return;
     settled = true;
-    removeListener();
+    listener.retire();
     onSettled();
   };
 
   try {
     (tcfApi as TcfApi).call(window, 'addEventListener', 2, onCmpEvent);
   } catch (error) {
+    listener.retire();
     log.error('[tsjs-prebid] CMP consent result could not be awaited', error);
     return undefined;
   }
@@ -791,9 +769,8 @@ function awaitTerminalTcfConsent(
     tcfApi,
     hasAnswered: () => answered,
     retire: () => {
-      retired = true;
       settled = true;
-      removeListener();
+      listener.retire();
     },
   };
 }

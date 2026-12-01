@@ -1,27 +1,18 @@
-import { isCookieSafeGppString } from '../../shared/gpp_capture';
+import {
+  isApplicableGppSection,
+  isCookieSafeGppString,
+  type GppConsent,
+} from '../../shared/gpp_capture';
 
-import type { TcfReading } from './tcf_reader';
+import { hasPurposeConsent, type TcfReading } from './tcf_reader';
 
 /** One ready GPP decision. */
-export interface GppReading {
-  gppString: string;
-  applicableSections: number[];
-}
+export type GppReading = GppConsent;
 
 /** The latest reading of each CMP API present on the page. */
 export interface ConsentSnapshot {
   tcf?: TcfReading;
   gpp?: GppReading;
-}
-
-/**
- * Consent cookies the navigation request could have carried: `null` when the
- * name appears more than once, since the browser and server may pick
- * different copies.
- */
-export interface CookieView {
-  euconsent?: string | null;
-  gpp?: string | null;
 }
 
 export type ConsentKind = 'grant' | 'barrier';
@@ -30,6 +21,8 @@ export interface QueueEntry {
   snapshot: ConsentSnapshot;
   body: string;
   kind: ConsentKind;
+  /** A distinct reading queued behind an active report invalidates its result. */
+  readonly overtakes: boolean;
 }
 
 const TC_STRING = /^[A-Za-z0-9._-]+$/;
@@ -38,25 +31,12 @@ function sendableTcf(reading: TcfReading | undefined): boolean {
   return !!reading && (!reading.gdprApplies || TC_STRING.test(reading.tcString));
 }
 
-/** Reads one consent cookie, reporting a duplicated name as `null`. */
-export function readConsentCookies(cookieHeader: string): CookieView {
-  const view: Record<string, string | null> = {};
-  for (const part of cookieHeader.split(';')) {
-    const separator = part.indexOf('=');
-    const name = part.slice(0, separator).trim();
-    const key = name === 'euconsent-v2' ? 'euconsent' : name === '__gpp' ? 'gpp' : undefined;
-    if (separator < 0 || !key) continue;
-    view[key] = key in view ? null : part.slice(separator + 1).trim();
-  }
-  return view;
-}
-
 function sendableGpp(reading: GppReading | undefined): reading is GppReading {
   return (
     !!reading &&
     isCookieSafeGppString(reading.gppString) &&
     reading.applicableSections.length <= 32 &&
-    reading.applicableSections.every((id) => Number.isInteger(id) && id > 0 && id <= 65535)
+    reading.applicableSections.every(isApplicableGppSection)
   );
 }
 
@@ -89,28 +69,20 @@ export function requestBody(snapshot: ConsentSnapshot): string | undefined {
 /** TCF says GDPR applies and Purpose 1 or 4 is not consented. */
 export function isKnownWithdrawal(snapshot: ConsentSnapshot): boolean {
   const tcf = snapshot.tcf;
-  return !!tcf?.gdprApplies && !(tcf.granted.includes('p1') && tcf.granted.includes('p4'));
+  return !!tcf?.gdprApplies && !(hasPurposeConsent(tcf, 1) && hasPurposeConsent(tcf, 4));
 }
 
-function tcfBarrier(
-  current: TcfReading | undefined,
-  previous: TcfReading | undefined,
-  cookies: CookieView
-): boolean {
+function tcfBarrier(current: TcfReading | undefined, previous: TcfReading | undefined): boolean {
   if (!current) return false;
-  if (!previous) return current.gdprApplies && current.tcString !== cookies.euconsent;
+  if (!previous) return current.gdprApplies;
   if (current.gdprApplies && !previous.gdprApplies) return true;
   const now = new Set(current.granted);
   return previous.granted.some((grant) => !now.has(grant));
 }
 
-function gppBarrier(
-  current: GppReading | undefined,
-  previous: GppReading | undefined,
-  cookies: CookieView
-): boolean {
+function gppBarrier(current: GppReading | undefined, previous: GppReading | undefined): boolean {
   if (!current) return false;
-  if (!previous) return current.gppString !== cookies.gpp;
+  if (!previous) return true;
   return (
     current.gppString !== previous.gppString ||
     current.applicableSections.join(',') !== previous.applicableSections.join(',')
@@ -123,12 +95,11 @@ function gppBarrier(
  */
 export function classify(
   snapshot: ConsentSnapshot,
-  previous: ConsentSnapshot | undefined,
-  cookies: CookieView
+  previous: ConsentSnapshot | undefined
 ): ConsentKind {
   return isKnownWithdrawal(snapshot) ||
-    tcfBarrier(snapshot.tcf, previous?.tcf, cookies) ||
-    gppBarrier(snapshot.gpp, previous?.gpp, cookies)
+    tcfBarrier(snapshot.tcf, previous?.tcf) ||
+    gppBarrier(snapshot.gpp, previous?.gpp)
     ? 'barrier'
     : 'grant';
 }
@@ -146,22 +117,23 @@ export class ConsentQueue {
     return this.waiting[this.waiting.length - 1] ?? this.inFlight ?? this.lastSent;
   }
 
-  /** Queues a snapshot; returns the new entry, or `undefined` when it is ignored. */
-  offer(raw: ConsentSnapshot, cookies: CookieView): QueueEntry | undefined {
+  /** Returns the new entry or the exact pending tail carrying a duplicate reading. */
+  offer(raw: ConsentSnapshot): QueueEntry | undefined {
     const snapshot = sendableSnapshot(raw);
     const body = requestBody(snapshot);
     const tail = this.tail();
-    if (body === undefined || body === tail?.body) return undefined;
-    const entry: QueueEntry = { snapshot, body, kind: classify(snapshot, tail?.snapshot, cookies) };
+    if (body === undefined) return undefined;
+    if (body === tail?.body) return tail === this.lastSent ? undefined : tail;
+    const entry: QueueEntry = {
+      snapshot,
+      body,
+      kind: classify(snapshot, tail?.snapshot),
+      overtakes: !!this.inFlight,
+    };
     const last = this.waiting[this.waiting.length - 1];
     if (last?.kind === 'grant') this.waiting[this.waiting.length - 1] = entry;
     else this.waiting.push(entry);
     return entry;
-  }
-
-  /** The waiting or in-flight call carrying this request body, if any. */
-  pendingWithBody(body: string): QueueEntry | undefined {
-    return [this.inFlight, ...this.waiting].find((entry) => entry?.body === body);
   }
 
   /**
@@ -187,6 +159,12 @@ export class ConsentQueue {
     return this.waiting.length === 0;
   }
 
+  /** Drops a report the route definitively rejected without marking it confirmed. */
+  rejected(): void {
+    this.lastSent = undefined;
+    this.inFlight = undefined;
+  }
+
   /**
    * A failed barrier returns to the head; a failed grant is dropped. Returns
    * the failed entry's kind.
@@ -194,6 +172,8 @@ export class ConsentQueue {
   failed(): ConsentKind | undefined {
     const entry = this.inFlight;
     this.inFlight = undefined;
+    // A failed response may follow a server-side update or Set-Cookie.
+    this.forgetSent();
     if (entry?.kind === 'barrier') this.waiting.unshift(entry);
     return entry?.kind;
   }

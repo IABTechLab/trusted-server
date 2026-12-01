@@ -85,9 +85,14 @@ string, with at most 32 applicable GPP section IDs. Reports are sent in order, o
 grant still waiting to be sent, but a possible withdrawal is never replaced:
 it is sent after the call in flight and before any later change. A failed
 withdrawal is resent on the next consent change, focus or visibility change;
-a failed grant is dropped until the CMP reports again.
+a failed grant is dropped until the CMP reports again. Validation rejections
+(400, 413 or 422) discard the rejected report while keeping IDs suppressed, so
+a later valid decision can reach the route. The browser also rejects reports
+over the route's 8 KiB per-signal or 16 KiB total-body limits before fetch, so a
+local keepalive quota failure cannot strand a later decision.
 
-When EC reporting is active, the route's answer is merged into identity-mode
+When EC reporting is active, the route's mirrored IDs and separate `sharedId`
+(as a `pubcid.org` EID) are merged into identity-mode
 publisher auctions in place
 of the mirror cookie while that cookie is unchanged. While a possible
 withdrawal is waiting or in flight, no mirrored or route IDs are merged; a
@@ -96,9 +101,13 @@ happens when the publisher calls `requestBids`, so a withdrawal made while
 Prebid is still delaying that auction does not reach it. Auction mode merges
 nothing in the browser.
 
-CMPs that keep their decision outside the standard `euconsent-v2` and `__gpp`
-cookies cause each page's first report to be treated as a possible withdrawal,
-so mirrored IDs wait for the route's answer on every page view.
+Each API's first applicable reading is treated as a possible withdrawal, even
+if it matches a current cookie: the CMP may have changed that cookie since
+navigation. Mirrored IDs wait for confirmation on every page view. An overtaken
+answer also suppresses merging until a later report is confirmed, so its newly
+written cookie cannot reintroduce stale IDs. Suppression starts as soon as a
+distinct report queues behind an in-flight call, because response cookies can
+arrive before its body finishes; a failed body cannot lift suppression either.
 
 ### SharedID opt-out
 
@@ -108,8 +117,10 @@ copies an active localStorage opt-out, using Prebid's own rule (a non-empty
 value whose optional `_pubcid_optout_exp` is in the future), into a host-only
 `_pubcid_optout` cookie with a `_ts_pubcid_optout_src` marker. The copy lasts
 until the localStorage expiry or one year, and is removed when the localStorage
-opt-out ends. A publisher-written `_pubcid_optout` cookie is left alone. While
-either opt-out is present, identity mode drops `pubcid.org` IDs from mirrored
+opt-out ends. Unmarked publisher cookies are left alone, but the marker cannot
+identify a publisher overwrite of a marked copy. While the cookie is present
+(including an empty value) or localStorage opt-out is active, identity mode
+drops `pubcid.org` and `sharedid.org` IDs, case-insensitively, from mirrored
 and route IDs. The copy runs at load, on visibility changes, before each route
 report and, in auction mode, before each `requestBids`; in identity mode it
 also runs once per second.

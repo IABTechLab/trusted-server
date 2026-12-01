@@ -55,7 +55,8 @@ export function parseMirrorEnvelope(value: unknown): MirrorEid[] | undefined {
 }
 
 /** Drops UIDs whose `exp` has passed and strips the mirror-only `exp` field. */
-export function liveMirrorEids(eids: MirrorEid[], nowSeconds = Date.now() / 1000): MirrorEid[] {
+export function liveMirrorEids(eids: MirrorEid[]): MirrorEid[] {
+  const nowSeconds = Date.now() / 1000;
   return eids.flatMap((eid): MirrorEid[] => {
     const uids = eid.uids.flatMap((uid): MirrorUid[] => {
       if ('exp' in uid && !((uid.exp as number) > nowSeconds)) return [];
@@ -108,7 +109,7 @@ function uidKey(source: unknown, uid: Fields): string {
 export function mergeIdentityMirror(
   ortb2: unknown,
   getGlobalOrtb2: () => unknown,
-  mirror: MirrorEid[] = readMirror()
+  mirror: MirrorEid[]
 ): unknown {
   if (!mirror.length) return ortb2;
   const seen = new Set<string>();

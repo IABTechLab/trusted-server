@@ -45,7 +45,7 @@ export function syncPubcidOptOut(): void {
     const storage = window.localStorage;
     const active = localStorageOptOutActive(storage);
     const maxAge = active ? copyMaxAge(storage) : 0;
-    const cookieOptOut = !!readCookie(OPT_OUT_NAME);
+    const cookieOptOut = readCookie(OPT_OUT_NAME) !== undefined;
     const marked = readCookie(MARKER_NAME) === MARKER_VALUE;
     if (active && !cookieOptOut && maxAge > 0) {
       document.cookie = `${OPT_OUT_NAME}=${COPY_VALUE}; ${ATTRIBUTES}; Max-Age=${maxAge}`;
@@ -60,13 +60,12 @@ export function syncPubcidOptOut(): void {
 }
 
 /**
- * Reports a SharedID opt-out from a truthy cookie or localStorage, as Prebid
- * does. Fails
+ * Reports a SharedID opt-out from cookie presence or truthy localStorage. Fails
  * closed: when either store cannot be read, the reader is treated as opted out.
  */
 export function isPubcidOptedOut(): boolean {
   try {
-    return !!readCookie(OPT_OUT_NAME) || localStorageOptOutActive(window.localStorage);
+    return readCookie(OPT_OUT_NAME) !== undefined || localStorageOptOutActive(window.localStorage);
   } catch {
     return true;
   }
