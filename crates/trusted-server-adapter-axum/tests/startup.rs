@@ -17,6 +17,17 @@ use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRE
 // BlobEnvelope v1 format. All values are synthetic local fixture inputs.
 const ENVELOPE: &str = r#"{"data":{"ec":{"passphrase":"ec_key"},"handlers":[{"password":"admin_key","path":"^/_ts/admin","username":"admin"}],"publisher":{"cookie_domain":".publisher.example.com","domain":"publisher.example.com","origin_url":"https://origin.publisher.example.com","proxy_secret":"proxy_key"},"request_signing":null},"sha256":"f4dc03017deb24bfd589efde7dce0f9f8a20d952c28ebcbdb6141b08661cd137","version":1,"generated_at":"2026-10-20T00:00:00Z"}"#;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+const PROXY_SECRET: &str = "native-fixture-proxy-secret-32-bytes";
+const ADMIN_PASSWORD: &str = "native-fixture-admin-password";
+const EC_PASSPHRASE: &str = "native-fixture-passphrase-32-bytes-minimum";
+// Under the 32-byte minimum, and unique so any logged copy is detectable.
+const SHORT_EC_PASSPHRASE: &str = "SENTINEL-short-ec-7f3a";
+const FIXTURE_SECRETS: [&str; 4] = [
+    PROXY_SECRET,
+    ADMIN_PASSWORD,
+    EC_PASSPHRASE,
+    SHORT_EC_PASSPHRASE,
+];
 
 struct ServerFixture {
     root: PathBuf,
@@ -25,8 +36,9 @@ struct ServerFixture {
 }
 
 fn reserve_port() -> tokio::net::TcpSocket {
-    // A listening reservation can survive another test's concurrent spawn and
-    // satisfy a negative startup probe before that child reaches exec.
+    // Bind without listening so another test's startup probe cannot connect.
+    // The caller drops this socket after reading the port, so the child gets a
+    // free ephemeral port, not a held reservation; parallel tests can still race.
     let socket = tokio::net::TcpSocket::new_v4().expect("should create a port reservation");
     socket
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -44,6 +56,12 @@ fn fixture_port_reservation_does_not_create_a_listener() {
         TcpStream::connect_timeout(&address, Duration::from_millis(20)).is_err(),
         "port allocation itself must not create a listener observed by concurrent startup probes"
     );
+}
+
+fn connected_to_listener(stream: &TcpStream) -> bool {
+    // Linux can self-connect when the ephemeral source port equals the target.
+    // That connection has no listener; a real listener has distinct endpoints.
+    stream.local_addr().ok() != stream.peer_addr().ok()
 }
 
 impl ServerFixture {
@@ -92,14 +110,8 @@ impl ServerFixture {
             .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
             .env("EDGEZERO__ADAPTER__PORT", self.addr.port().to_string())
             .env("EDGEZERO__ADAPTER__CONFIG_DIR", &self.root)
-            .env(
-                "EDGEZERO__SECRETS__PROXY_KEY",
-                "native-fixture-proxy-secret-32-bytes",
-            )
-            .env(
-                "EDGEZERO__SECRETS__ADMIN_KEY",
-                "native-fixture-admin-password",
-            )
+            .env("EDGEZERO__SECRETS__PROXY_KEY", PROXY_SECRET)
+            .env("EDGEZERO__SECRETS__ADMIN_KEY", ADMIN_PASSWORD)
             // These poisoned legacy values must never become native inputs.
             .env(
                 "TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG",
@@ -120,9 +132,9 @@ impl ServerFixture {
             command.env(
                 "EDGEZERO__SECRETS__EC_KEY",
                 if short_passphrase {
-                    "short"
+                    SHORT_EC_PASSPHRASE
                 } else {
-                    "native-fixture-passphrase-32-bytes-minimum"
+                    EC_PASSPHRASE
                 },
             );
         }
@@ -136,8 +148,11 @@ impl ServerFixture {
     fn assert_failed_before_listen(&mut self, expected: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
+            let listener_reachable =
+                TcpStream::connect_timeout(&self.addr, Duration::from_millis(20))
+                    .is_ok_and(|stream| connected_to_listener(&stream));
             assert!(
-                TcpStream::connect_timeout(&self.addr, Duration::from_millis(20)).is_err(),
+                !listener_reachable,
                 "should not listen while required startup inputs are invalid"
             );
             if let Some(status) = self
@@ -170,10 +185,12 @@ impl ServerFixture {
                     !diagnostic.contains("poisoned-legacy"),
                     "should not expose legacy inputs"
                 );
-                assert!(
-                    !diagnostic.contains("native-fixture-passphrase"),
-                    "should not expose resolved secrets"
-                );
+                for secret in FIXTURE_SECRETS {
+                    assert!(
+                        !diagnostic.contains(secret),
+                        "should not expose resolved secrets: {diagnostic}"
+                    );
+                }
                 return;
             }
             assert!(
@@ -233,6 +250,12 @@ impl ServerFixture {
 
     fn get_with_headers(&self, path: &str, headers: &str) -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100))?;
+        if !connected_to_listener(&stream) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "self-connection is not a listener",
+            ));
+        }
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         write!(
             stream,
@@ -258,8 +281,9 @@ impl Drop for ServerFixture {
 fn missing_config_fails_before_listen_without_legacy_fallback() {
     let mut server = ServerFixture::new(None);
     server.spawn(false, false);
-    // Local preparation itself rejects an absent required file.
-    server.assert_failed_before_listen("startup");
+    // Local preparation itself rejects an absent required file. A legacy
+    // fallback would fail differently or start, so require this exact cause.
+    server.assert_failed_before_listen("required snapshot missing");
 }
 
 #[test]
@@ -285,11 +309,14 @@ fn tampered_envelope_fails_before_listen() {
 }
 
 #[test]
-fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_until_restart() {
+fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_running() {
     let mut server = ServerFixture::new(Some(ENVELOPE));
     server.spawn(false, false);
     let health = server.wait_ready();
-    assert!(health.to_ascii_lowercase().contains("x-ts-version:"));
+    assert!(
+        health.to_ascii_lowercase().contains("x-ts-version:"),
+        "should finalize health responses: {health}"
+    );
     let tsjs = server
         .get("/static/tsjs=0000000000000000")
         .expect("should reach TSJS route");
@@ -299,7 +326,8 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_until_resta
     );
     assert!(
         tsjs.to_ascii_lowercase()
-            .contains("x-geo-info-available: false")
+            .contains("x-geo-info-available: false"),
+        "should report unavailable native geography: {tsjs}"
     );
     fs::write(
         server
@@ -312,7 +340,8 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_until_resta
         server
             .get("/health")
             .expect("should retain initialized state")
-            .starts_with("HTTP/1.1 200")
+            .starts_with("HTTP/1.1 200"),
+        "should keep serving the startup snapshot after its input changes"
     );
 }
 
@@ -340,7 +369,7 @@ fn compiled_out_geo_selection_fails_before_store_preparation_and_listen() {
 
 #[test]
 #[cfg(feature = "geo-cloudfront")]
-fn managed_geo_is_partial_immutable_per_request_and_finalized_on_auth_errors() {
+fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() {
     let mut server = ServerFixture::new(Some(ENVELOPE));
     server.spawn_configured(false, false, Some(GEO_PROFILE));
     let health = server.wait_ready();
@@ -364,18 +393,31 @@ fn managed_geo_is_partial_immutable_per_request_and_finalized_on_auth_errors() {
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "should preserve route status: {response}"
         );
-        assert!(
-            lower.contains("x-geo-info-available: true"),
-            "should mark managed US/CA Geo available on {path}"
-        );
-        assert!(
-            lower.contains("x-geo-country: us"),
-            "should retain the managed US country on {path}"
-        );
-        assert!(
-            lower.contains("x-geo-region: ca"),
-            "should retain the managed CA region on {path}"
-        );
+        if status == "401" {
+            assert!(
+                lower.contains("x-geo-info-available: false"),
+                "should report Geo unavailable on the unauthenticated {path} 401"
+            );
+            for withheld in ["x-geo-country:", "x-geo-region:"] {
+                assert!(
+                    !lower.contains(withheld),
+                    "should withhold {withheld} from the unauthenticated {path} 401"
+                );
+            }
+        } else {
+            assert!(
+                lower.contains("x-geo-info-available: true"),
+                "should mark managed US/CA Geo available on {path}"
+            );
+            assert!(
+                lower.contains("x-geo-country: us"),
+                "should retain the managed US country on {path}"
+            );
+            assert!(
+                lower.contains("x-geo-region: ca"),
+                "should retain the managed CA region on {path}"
+            );
+        }
         for absent in [
             "x-geo-coordinates:",
             "x-geo-city:",
@@ -885,16 +927,26 @@ fn handwritten_store_metadata_matches_the_manifest() {
                 .filter_map(|(index, part)| (index % 2 == 1).then_some(part))
                 .collect()
         };
-        assert_eq!(quoted_values("default"), vec![default]);
-        assert_eq!(quoted_values("ids"), ids);
+        assert_eq!(
+            quoted_values("default"),
+            vec![default],
+            "should match the manifest's default {kind} store"
+        );
+        assert_eq!(
+            quoted_values("ids"),
+            ids,
+            "should match the manifest's {kind} store ids"
+        );
     }
     assert_eq!(
         stores.config.expect("should declare config").default,
-        DEFAULT_CONFIG_STORE_ID
+        DEFAULT_CONFIG_STORE_ID,
+        "should default to the core config store id"
     );
     assert_eq!(
         stores.secrets.expect("should declare secrets").default,
-        DEFAULT_SECRET_STORE_ID
+        DEFAULT_SECRET_STORE_ID,
+        "should default to the core secret store id"
     );
     assert!(stores.kv.is_none(), "should not prepare unused generic KV");
     // The portable manifest may declare KV for other adapters. Native startup

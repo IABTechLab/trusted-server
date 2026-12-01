@@ -104,7 +104,10 @@ sessions.
 
 Axum implements the read-only `/_ts/admin/eids` diagnostic. EC record lookup
 and key rotation are registered but return not-supported responses because the
-adapter has no request-time KV implementation. It sanitizes forwarded client-IP
+adapter has no request-time KV implementation. Its startup snapshots hold only
+the Trusted Server config and the secrets it references, not a JWKS or signing
+key store, so `/.well-known/trusted-server.json` answers the shared `500` and
+`/verify-signature` always reports `verified: false`. It sanitizes forwarded client-IP
 headers but does not resolve `[trusted_client_ip]`; see the
 [adapter matrix](./api-reference#adapter-and-startup-support).
 
