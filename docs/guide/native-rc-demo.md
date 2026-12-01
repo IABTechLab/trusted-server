@@ -119,6 +119,8 @@ profile and secrets before starting it.
 
 Compile `geo-cloudfront` explicitly and set
 `TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE` to a separately delivered boot
+profile. The environment value must be Unicode, even on Unix filesystems that
+permit non-Unicode filenames. A non-Unicode value is reported as an unavailable
 profile. Compiling the feature does not select it.
 EdgeZero does not read this TS selection from publisher AppConfig, store bindings
 or an `EDGEZERO__GEO__*` environment variable.
