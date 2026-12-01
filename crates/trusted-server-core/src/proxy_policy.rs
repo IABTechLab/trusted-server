@@ -1,6 +1,7 @@
 //! Validated destination grants for creative proxy identity disclosure.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use error_stack::Report;
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,7 @@ pub struct ProxyIdentityEndpoint {
 /// Immutable validated creative identity destination policy.
 #[derive(Debug, Clone, Default)]
 pub struct CompiledProxyPolicy {
-    endpoints: Vec<CompiledEndpoint>,
+    endpoints: Arc<[CompiledEndpoint]>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,25 +38,79 @@ struct CompiledEndpoint {
     rule: ProxyIdentityEndpoint,
     host: String,
     port: u16,
+    selector: PathSelector,
 }
 
-/// Select whether a proxy contract may disclose canonical query identity.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
-pub enum ProxyQueryIdentity {
-    /// Never disclose identity through the proxy query.
-    #[default]
-    Disabled,
-    /// Consult explicit creative identity endpoint grants and request consent.
-    CreativeEndpoints,
+#[derive(Debug, Clone)]
+enum PathSelector {
+    Exact(String),
+    Prefix(String),
+}
+
+impl PathSelector {
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Exact(exact) => path == exact,
+            Self::Prefix(prefix) => path.starts_with(prefix),
+        }
+    }
+
+    fn rank(&self) -> (bool, usize) {
+        match self {
+            Self::Exact(path) => (true, path.len()),
+            Self::Prefix(path) => (false, path.len()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FetchDenial {
+    Scheme,
+    MissingHost,
+    Userinfo,
+    Host,
 }
 
 /// Effective destination permission and identity delivery contract for one hop.
 #[derive(Debug, Clone, Copy)]
 pub struct ProxyHopDecision<'a> {
     /// Whether the creative route may fetch this parsed target.
-    pub fetch_allowed: bool,
+    fetch: Result<(), FetchDenial>,
     /// Explicit recipient grant, absent when fetching or disclosure is denied.
     pub endpoint: Option<&'a ProxyIdentityEndpoint>,
+}
+
+impl ProxyHopDecision<'_> {
+    /// Returns whether the creative route may send this target.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::proxy_policy::CompiledProxyPolicy;
+    /// let target = url::Url::parse("https://example.com/asset").expect("should parse target");
+    /// assert!(CompiledProxyPolicy::default().evaluate(&target, &[]).fetch_allowed());
+    /// ```
+    #[must_use]
+    pub fn fetch_allowed(&self) -> bool {
+        self.fetch.is_ok()
+    }
+
+    pub(crate) fn enforce_fetch(&self, target: &Url) -> Result<(), TrustedServerError> {
+        let message = match self.fetch {
+            Ok(()) => return Ok(()),
+            Err(FetchDenial::Host) => {
+                return Err(TrustedServerError::AllowlistViolation {
+                    host: target.host_str().unwrap_or_default().to_owned(),
+                });
+            }
+            Err(FetchDenial::Scheme) => "unsupported proxy target scheme",
+            Err(FetchDenial::MissingHost) => "missing proxy target host",
+            Err(FetchDenial::Userinfo) => "userinfo is not permitted in creative targets",
+        };
+        Err(TrustedServerError::Proxy {
+            message: message.to_owned(),
+        })
+    }
 }
 
 /// Privacy accumulated across one creative fetch and all of its redirects.
@@ -185,10 +240,19 @@ impl CompiledProxyPolicy {
             }
             let mut rule = endpoint.clone();
             rule.origin = origin.origin().ascii_serialization();
-            compiled.push(CompiledEndpoint { rule, host, port });
+            compiled.push(CompiledEndpoint {
+                rule,
+                host,
+                port,
+                selector: if exact {
+                    PathSelector::Exact(path.clone())
+                } else {
+                    PathSelector::Prefix(path.clone())
+                },
+            });
         }
         Ok(Self {
-            endpoints: compiled,
+            endpoints: Arc::from(compiled),
         })
     }
 
@@ -203,19 +267,28 @@ impl CompiledProxyPolicy {
     /// use url::Url;
     /// let policy = CompiledProxyPolicy::default();
     /// let target = Url::parse("https://example.com/asset").expect("should parse URL");
-    /// assert!(policy.evaluate(&target, &[]).fetch_allowed);
+    /// assert!(policy.evaluate(&target, &[]).fetch_allowed());
     /// ```
     #[must_use]
     pub fn evaluate(&self, target: &Url, allowed_domains: &[String]) -> ProxyHopDecision<'_> {
-        let fetch_allowed = matches!(target.scheme(), "http" | "https")
-            && target
-                .host_str()
-                .is_some_and(|host| crate::proxy::is_host_permitted(allowed_domains, host))
-            && target.username().is_empty()
-            && target.password().is_none();
+        let fetch = if !matches!(target.scheme(), "http" | "https") {
+            Err(FetchDenial::Scheme)
+        } else if target.host_str().is_none_or(str::is_empty) {
+            Err(FetchDenial::MissingHost)
+        } else if !target.username().is_empty() || target.password().is_some() {
+            Err(FetchDenial::Userinfo)
+        } else if !crate::proxy::is_host_permitted(
+            allowed_domains,
+            target.host_str().unwrap_or_default(),
+        ) {
+            Err(FetchDenial::Host)
+        } else {
+            Ok(())
+        };
         ProxyHopDecision {
-            fetch_allowed,
-            endpoint: fetch_allowed
+            fetch,
+            endpoint: fetch
+                .is_ok()
                 .then(|| self.matching_endpoint(target))
                 .flatten(),
         }
@@ -226,17 +299,8 @@ impl CompiledProxyPolicy {
     /// Query parameters do not participate in matching. Percent-escaped paths,
     /// credentials, and non-HTTPS targets cannot receive an identity grant.
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// use trusted_server_core::proxy_policy::CompiledProxyPolicy;
-    /// use url::Url;
-    /// let policy = CompiledProxyPolicy::default();
-    /// let target = Url::parse("https://example.com/event").expect("should parse URL");
-    /// assert!(policy.matching_endpoint(&target).is_none());
-    /// ```
     #[must_use]
-    pub fn matching_endpoint(&self, target: &Url) -> Option<&ProxyIdentityEndpoint> {
+    pub(crate) fn matching_endpoint(&self, target: &Url) -> Option<&ProxyIdentityEndpoint> {
         if target.scheme() != "https"
             || !target.username().is_empty()
             || target.password().is_some()
@@ -249,23 +313,9 @@ impl CompiledProxyPolicy {
             .filter(|endpoint| {
                 target.host_str() == Some(endpoint.host.as_str())
                     && target.port_or_known_default() == Some(endpoint.port)
-                    && match (&endpoint.rule.path_exact, &endpoint.rule.path_prefix) {
-                        (Some(path), _) => target.path() == path,
-                        (_, Some(prefix)) => target.path().starts_with(prefix),
-                        _ => false,
-                    }
+                    && endpoint.selector.matches(target.path())
             })
-            .max_by_key(|endpoint| {
-                (
-                    endpoint.rule.path_exact.is_some(),
-                    endpoint
-                        .rule
-                        .path_exact
-                        .as_ref()
-                        .or(endpoint.rule.path_prefix.as_ref())
-                        .map_or(0, String::len),
-                )
-            })
+            .max_by_key(|endpoint| endpoint.selector.rank())
             .map(|endpoint| &endpoint.rule)
     }
 }
@@ -344,6 +394,37 @@ mod tests {
             path_exact: exact.map(str::to_owned),
             path_prefix: prefix.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn compiled_policy_clones_share_immutable_rules() {
+        let policy = CompiledProxyPolicy::compile(&[rule(
+            "event",
+            "https://example.com",
+            Some("/event"),
+            None,
+        )])
+        .expect("should compile rules");
+        let cloned = policy.clone();
+        assert!(
+            Arc::ptr_eq(&policy.endpoints, &cloned.endpoints),
+            "should share compiled rules"
+        );
+    }
+
+    #[test]
+    fn denied_fetch_decision_is_enforced_without_an_identity_rule() {
+        let policy = CompiledProxyPolicy::default();
+        let target = Url::parse("https://blocked.example/asset").expect("should parse target");
+        let decision = policy.evaluate(&target, &["allowed.example".to_owned()]);
+        assert!(!decision.fetch_allowed(), "should deny the fetch");
+        assert!(
+            matches!(
+                decision.enforce_fetch(&target),
+                Err(TrustedServerError::AllowlistViolation { .. })
+            ),
+            "should enforce the same denial used by diagnostics"
+        );
     }
 
     #[test]
