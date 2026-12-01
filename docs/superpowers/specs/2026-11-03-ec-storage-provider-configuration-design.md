@@ -1,6 +1,6 @@
 # EC storage provider configuration
 
-> Implementation update, 2026-11-14: the shared record contract supersedes this proposal's provider connection fields and late provider construction. Published `ec.storage` now references a logical prepared record binding; EdgeZero native bindings own endpoints, credentials and table/namespace selection. Fastly compatibility references also name declared logical IDs. See [Native EC persistence](../../guide/native-ec-persistence.md) for current configuration and qualification limits. The original design below is retained as history.
+> Implementation update, 2026-11-14: the shared record contract supersedes this proposal's provider connection fields and late provider construction. Published `ec.storage` now references a logical prepared record binding; EdgeZero native bindings own endpoints, credentials and table/namespace selection. Fastly compatibility references name the Fastly KV store's resource link. Legacy `ec.ec_store` is now Fastly-only: native, Cloudflare and Spin reject it at startup instead of leaving it inactive, which supersedes the resolution-table row and the legacy-input rules below. See [Native EC persistence](../../guide/native-ec-persistence.md) for current configuration and qualification limits. The original design below is retained as history.
 
 Status: Design decisions confirmed. This document specifies configuration and
 adapter selection changes, not an implemented feature. Native environment

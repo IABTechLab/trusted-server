@@ -1139,7 +1139,12 @@ timeout_ms = 100
 
 An endpoint that authenticates with a header rather than the `Cookie` header
 can take that header from a cookie. When the named cookie is missing, the
-visitor cannot be signed in, so Trusted Server makes no call. `headers` cannot
+visitor cannot be signed in, so Trusted Server makes no call. Set such a
+header, for example `x-session = { cookie = "session" }`, even when the
+endpoint reads the `Cookie` header. Otherwise a signed-out visitor never gets a
+LiveRamp envelope, so the source stays due and every navigation with a cookie
+calls the endpoint and spends up to `timeout_ms` of the lookups' budget.
+`rate_limit_per_hour` does not cover this call. `headers` cannot
 set `Cookie`, `Host`, `Content-Length` or `Transfer-Encoding`, and `body` is
 rejected without `method = "POST"`.
 
@@ -1921,7 +1926,10 @@ chain private/no-store, even without EC. Unmatched resources use platform-defaul
 caching and preserve origin policy and `Vary`; public caching is not guaranteed.
 Creative sends use fixed `TrustedServer/1.0` UA, valid client Accept/Language, and
 supported normalized encoding only, with no browser cookies, authorization,
-referrer, or client IP. Terminal 3xx responses carrying Location fail with 502.
+referrer, or client IP. Terminal 3xx responses carrying a retained normalized
+Location fail with 502. The pinned SDK can remove Location without preserving its
+original presence in the finished response; that case can return a headerless
+3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
 Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
 for execution, response protections, and the separate future #982 capability.
 
@@ -2874,7 +2882,8 @@ inventory, debug, and creative controls to the `aps` `profile_config`.
 Only bidder codes listed in `[auction.bidders]` are folded into Trusted Server
 requests. Unlisted publisher bids remain native browser demand. All provider
 endpoints must be absolute HTTPS URLs, except plain HTTP to `127.0.0.1` or
-`[::1]` for a local test bidder.
+`[::1]` for a local test bidder, or a provider that sets `allow_insecure_http`
+for an approved demo or test endpoint.
 
 The old and new blobs are mutually incompatible. Activate the new binary and
 map-shaped config together. A binary-first or config-first rolling deployment
@@ -2933,18 +2942,22 @@ endpoint = "https://mediator.example.com/mediate"
 timeout_ms = 500
 ```
 
-| Provider field   | Required | Default         | Description                                                   |
-| ---------------- | -------- | --------------- | ------------------------------------------------------------- |
-| `protocol`       | Yes      | None            | Must be `openrtb-2.6`                                         |
-| `profile`        | No       | `standard`      | `standard`, `prebid-server`, or `aps`                         |
-| `endpoint`       | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment   |
-| `timeout_ms`     | No       | Profile default | Provider logical budget before the remaining-auction cap      |
-| `routing`        | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles            |
-| `profile_config` | No       | `{}`            | Typed object owned by the selected profile                    |
-| `notifications`  | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization |
+| Provider field        | Required | Default         | Description                                                                                             |
+| --------------------- | -------- | --------------- | ------------------------------------------------------------------------------------------------------- |
+| `protocol`            | Yes      | None            | Must be `openrtb-2.6`                                                                                   |
+| `profile`             | No       | `standard`      | `standard`, `prebid-server`, or `aps`                                                                   |
+| `endpoint`            | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment; plain HTTP only with `allow_insecure_http` |
+| `allow_insecure_http` | No       | `false`         | Accept a plain `http://` endpoint for this provider only; approved demo/test endpoints only             |
+| `timeout_ms`          | No       | Profile default | Provider logical budget before the remaining-auction cap                                                |
+| `routing`             | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                                      |
+| `profile_config`      | No       | `{}`            | Typed object owned by the selected profile                                                              |
+| `notifications`       | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization                                           |
 
 A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
-`[::1]`.
+`[::1]`. Plain HTTP to any other host requires that provider's
+`allow_insecure_http = true` and is for approved demo or test endpoints only:
+its requests carry client IP, geo, consent signals and identifiers in
+cleartext, and its responses can be altered in transit.
 
 ### Profile configuration
 
@@ -3616,7 +3629,7 @@ Configuration is validated at startup:
 **Error Format**:
 
 ```
-Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], with a host and no credentials or fragment
+Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment
 ```
 
 ## Best Practices

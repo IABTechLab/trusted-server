@@ -101,7 +101,7 @@ Actual applicable GPP signals become host-scoped, Secure, SameSite=Lax session c
 flowchart TD
     CMP[Publisher CMP readiness or choice event] --> Read[Read current GPP snapshot]
     Read --> Mirror[Update Sourcepoint-owned consent cookies]
-    Mirror --> POST[POST /_ts/consent with the same snapshot]
+    Mirror --> POST[With an identity graph, POST /_ts/consent with the same snapshot]
     POST --> Policy[Existing server consent and Geo policy]
     Policy --> Finalize[Finalize EC and persist authoritative withdrawal]
 ```
@@ -112,7 +112,7 @@ The endpoint never creates or recovers identities, ingests EIDs, or restores a r
 
 Only `204` confirms processing; generic publisher `200` responses do not. Store absence or a failed withdrawal write returns `503`. Responses are private and no-store. Fastly uses its EC identity graph; native reconciliation requires native EC persistence. Adapters without an identity graph reserve the path and report failure rather than forwarding its payload to the publisher. Network failures are reported without logging consent values and can retry on a later CMP or focus event.
 
-Deploy the server endpoint and persistence support before enabling capture. Reload already-open pages to load the new observer. Validate actual CMP readiness, same-tab opt-out, the backing tombstone, and EC expiry on the reconciliation response before treating withdrawal as verified.
+The browser module posts snapshots only when the deployment has an EC identity graph. Trusted Server sets `syncConsent` in `window.__tsjs_sourcepoint` from the adapter's record store, with no separate setting. Without an identity graph, such as on Cloudflare and Spin today, the module still mirrors consent cookies but sends no `/_ts/consent` request. Reload already-open pages to load the new observer. Validate actual CMP readiness, same-tab opt-out, the backing tombstone, and EC expiry on the reconciliation response before treating withdrawal as verified.
 
 ## Cookie Forwarding and Caching
 
