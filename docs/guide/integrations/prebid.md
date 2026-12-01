@@ -27,7 +27,6 @@ Prebid configuration has two independent owners:
 enabled = true
 timeout_ms = 1000
 debug = false
-relay_soft_vendor_exception = false
 client_side_bidders = ["example-browser"]
 excluded_gam_ad_unit_path_suffixes = ["/example-tracking-only"]
 script_patterns = ["/prebid.js", "/prebid.min.js"]
@@ -299,8 +298,10 @@ endpoints remain responsible for enforcing consent for their individual vendors.
 Legacy top-level TCF settings are left unchanged; use the namespaced
 `consentManagement.gdpr` configuration for relay consent handling.
 
-For production, leave `relay_soft_vendor_exception = false` or omit it, which
-also defaults to false. The shim then leaves publisher consent rules unchanged.
+For production, omit `relay_soft_vendor_exception`; it defaults to false. The
+shim then leaves publisher consent rules unchanged. Binaries older than this
+setting reject the key, even when it is set to false, so remove it from the
+stored configuration before rolling back.
 Without a publisher-configured relay GVL identity or exception, Prebid's normal
 TCF vendor enforcement can still block relay auctions. Enabling this testing
 option is not a substitute for a production consent policy, and it does not set

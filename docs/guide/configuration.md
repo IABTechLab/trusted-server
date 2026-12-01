@@ -2008,6 +2008,7 @@ overrides, and notification suppression belong under `[auction]`.
 | `account_id`                         | String        | `None`                                                                 | Optional account value injected into browser Prebid configuration              |
 | `timeout_ms`                         | Integer       | `1000`                                                                 | Browser Prebid.js timeout; independent of every server provider timeout        |
 | `debug`                              | Boolean       | `false`                                                                | Browser Prebid.js debug flag; independent of server profile debug              |
+| `relay_soft_vendor_exception`        | Boolean       | `false`                                                                | Testing-only relay basic-ads soft vendor exception; omit in production         |
 | `client_side_bidders`                | Array[String] | `[]`                                                                   | Bidders kept on native browser adapters                                        |
 | `excluded_gam_ad_unit_path_suffixes` | Array[String] | `[]`                                                                   | GAM suffixes excluded from Trusted Server refresh auctions                     |
 | `script_patterns`                    | Array[String] | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid script paths intercepted by Trusted Server                    |

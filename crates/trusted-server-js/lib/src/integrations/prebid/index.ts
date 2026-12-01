@@ -530,7 +530,10 @@ export function auctionBidsToPrebidBids(
 
 type PbjsConfig = Parameters<typeof pbjs.setConfig>[0];
 type PrebidGetConfig = (key?: string) => unknown;
-type ManagedTcfConsentActivation = { acceptCmpEvents: boolean };
+type ManagedTcfConsentActivation = {
+  acceptCmpEvents: boolean;
+  applyConfig: typeof pbjs.setConfig;
+};
 type TcfApi = (
   command: string,
   version: number,
@@ -809,7 +812,10 @@ function activateManagedUserIdTcfConsent(
     return undefined;
   }
 
-  const activation: ManagedTcfConsentActivation = { acceptCmpEvents: true };
+  const activation: ManagedTcfConsentActivation = {
+    acceptCmpEvents: true,
+    applyConfig: setConfig,
+  };
   try {
     const effectiveConsent = effectiveConsentManagement ?? {};
     if (publisherOwnsTcfConsentManagement(effectiveConsentManagement)) {
@@ -817,9 +823,10 @@ function activateManagedUserIdTcfConsent(
     }
 
     const originalTcfApi = tcfApi as TcfApi;
-    // Prebid owns the callback once it subscribes. Guard only the subscription
-    // created by this automatic activation so a delayed first CMP response
-    // cannot overwrite consent after publisher ownership transfers.
+    // Prebid owns the callback once it subscribes. Guard every subscription
+    // created under this automatic owner, including internal relay rule
+    // updates, so a delayed CMP response cannot overwrite consent after
+    // publisher ownership transfers.
     const guardedTcfApi: TcfApi = function (command, version, callback, parameter) {
       if (command !== 'addEventListener' || typeof callback !== 'function') {
         return originalTcfApi.call(window, command, version, callback, parameter);
@@ -850,17 +857,21 @@ function activateManagedUserIdTcfConsent(
     };
 
     const tcfWindow = window as typeof window & { __tcfapi: TcfApi };
-    tcfWindow.__tcfapi = guardedTcfApi;
-    try {
-      setConfig({
-        consentManagement: {
-          ...effectiveConsent,
-          gdpr: { cmpApi: 'iab' },
-        },
-      } as PbjsConfig);
-    } finally {
-      if (tcfWindow.__tcfapi === guardedTcfApi) tcfWindow.__tcfapi = originalTcfApi;
-    }
+    activation.applyConfig = (value) => {
+      const previousTcfApi = tcfWindow.__tcfapi;
+      tcfWindow.__tcfapi = guardedTcfApi;
+      try {
+        return setConfig(value);
+      } finally {
+        if (tcfWindow.__tcfapi === guardedTcfApi) tcfWindow.__tcfapi = previousTcfApi;
+      }
+    };
+    activation.applyConfig({
+      consentManagement: {
+        ...effectiveConsent,
+        gdpr: { cmpApi: 'iab' },
+      },
+    } as PbjsConfig);
   } catch (error) {
     activation.acceptCmpEvents = false;
     log.error(
@@ -2051,6 +2062,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   const managedPbjs = pbjs as typeof pbjs & Record<string, unknown>;
   const injectedManagedUserIds = injected?.managedUserIds;
   let trySeedManagedUserIds: (() => void) | undefined;
+  let applyRelayConsentConfig = (value: PbjsConfig) => pbjs.setConfig(value);
   if (
     injectedManagedUserIds &&
     injectedManagedUserIds.length > 0 &&
@@ -2067,6 +2079,14 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
     const getConfig = (pbjs as unknown as { getConfig?: PrebidGetConfig }).getConfig;
 
     let automaticTcfConsentActivation: ManagedTcfConsentActivation | undefined;
+    // Relay rule updates are internal writes, not a publisher ownership claim.
+    // While the automatic owner is active, keep its CMP subscription guard.
+    applyRelayConsentConfig = (value) => {
+      const activeConsent = automaticTcfConsentActivation;
+      return activeConsent?.acceptCmpEvents
+        ? activeConsent.applyConfig(value)
+        : originalSetConfig(value);
+    };
     // Until CMP discovery resolves, managed entries stay out of every
     // configuration Prebid sees: a module seeded before the CMP is discoverable
     // would call its vendor with the GDPR handler disabled.
@@ -2484,7 +2504,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   const prepareRelayConsent = createRelayConsentGuard(
     ADAPTER_CODE,
     (key) => (pbjs as unknown as { getConfig?: PrebidGetConfig }).getConfig?.(key),
-    (value) => pbjs.setConfig(value as PbjsConfig)
+    (value) => applyRelayConsentConfig(value as PbjsConfig)
   );
 
   // Browser demand ownership is explicit. Only validated auction-plan route
