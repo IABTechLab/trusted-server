@@ -15,7 +15,7 @@ use crate::ec::batch_sync::{answer_batch_sync_locally, handle_batch_sync};
 use crate::ec::consent::ec_consent_withdrawn;
 use crate::ec::device::DeviceSignals;
 use crate::ec::eid_types::UnixSeconds;
-use crate::ec::finalize::{FinalizeRequest, ec_finalize_response};
+use crate::ec::finalize::{FinalizeRequest, ec_finalize_response_with_document};
 use crate::ec::identify::{answer_identify_locally, cors_preflight_identify, handle_identify};
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::kv_backend::EcKvStore;
@@ -188,9 +188,6 @@ impl IdentityApp {
                         })
                     }));
         let eligible = document || ec_route;
-        if self.settings.ec.sliding_refresh {
-            context.sliding_document = document && !ec_route;
-        }
         if !eligible {
             let _ = context.take_navigation_permit();
             // Establish provenance before core finalization: neither positive
@@ -205,7 +202,7 @@ impl IdentityApp {
         .then(checked_current_timestamp)
         .flatten()
         .map(UnixSeconds::new);
-        ec_finalize_response(
+        ec_finalize_response_with_document(
             &self.settings,
             context,
             graph.as_ref(),
@@ -216,6 +213,7 @@ impl IdentityApp {
                 now,
             },
             response,
+            document && !ec_route,
         )
         .await;
         if !eligible {

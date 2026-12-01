@@ -31,9 +31,12 @@ This authoritative browser reference justifies the validation bound; it does
 not promise that browsers retain cookies for the entire requested lifetime.
 
 Both defaults are omitted when serializing configuration. With no new settings,
-responses, storage operations and cookie attributes match #1646 at
-`aa315593fdf7b801ace5b5a12581995958eb74f2`, the base head merged into this
-proposal. That includes WB-1's core-generated identity expiries on any finalized
+renewal remains disabled, and storage operations and cookie lifetime attributes
+match the live #1661 base at `5d951a783ec15a94ae88253b1f49e906220580b9`,
+including its trusted JA4 contradiction and configured browser-gate checks.
+Shared response hardening also corrects field-qualified cache privacy and
+preserves unrelated configured cookies with renewal disabled; exact response
+parity is not claimed for those previously unsafe cases. That includes WB-1's core-generated identity expiries on any finalized
 response and their private, non-storable cache policy. The switch defaults to false. Explicitly
 configuring another lifetime changes positive issuance even with renewal disabled;
 it does not cause returning cookies to be reissued. No runtime environment reads,
@@ -51,7 +54,7 @@ a browser; a changed lifetime applies on the next positive issuance or renewal.
 Fastly and Axum already issue EC cookies through the shared identity lifecycle.
 They gain optional same-value renewal. Cloudflare and Spin do not issue EC
 cookies in #1646: they bind no identity record store, and their publisher paths
-only read incoming identity. Their responses remain identical to #1646 for both
+only read incoming identity. Their responses remain identical to the live #1661 base for both
 switch values. Adding issuance or renewal to those platforms is a separate
 follow-up and may require platform storage work outside this repository.
 
@@ -63,7 +66,7 @@ introduced there.
 ## Eligibility and output
 
 When enabled, the existing publisher lifecycle must first authorize the visit.
-Reuse #1646's classification and final-response gate exactly:
+Reuse the live baseline classification and final-response gate exactly:
 
 - `Sec-Fetch-Dest: document` wins; the existing Accept fallback remains unchanged.
 - There is no new GET-only or successful-status-only restriction.
@@ -73,9 +76,10 @@ Reuse #1646's classification and final-response gate exactly:
   prefix uses the publisher fallback and follows its document rules.
 - Named API/local routes, including EC POST, never renew a returning cookie even
   when document-looking headers are supplied.
-- The client must be allowed identity creation. #1646 gives a client it refuses
-  (a known non-browser) no navigation permit, so its held EC is never renewed
-  and renewal adds no record I/O for it.
+- The configured browser gate must allow identity creation, including trusted
+  JA4 contradiction checks and strict-mode requirements. A refused client has
+  no navigation permit, so its held EC is never renewed and renewal adds no
+  record I/O for it.
 - Request consent must allow EC and must not explicitly withdraw consent.
 - Require a valid incoming browser EC equal to the final active EC. Ignore the
   incoming `x-ts-ec` header, as #1646 does. Do not add a header-agreement rule.
@@ -154,10 +158,10 @@ never become shared-cache entries.
 Because there is no method or success-status restriction, renewing HEAD, non-GET
 and HTML error documents also carry Set-Cookie and become private.
 
-**Limitation:** an origin `Set-Cookie: ts-ec=...` on an eligible document passes
-through, as it already does for creation in #1646, so renewal can append a second
-`ts-ec` header to it. Stripping origin identity cookies from eligible responses is
-a lifecycle change for #1646, not this proposal.
+An origin `Set-Cookie: ts-ec=...` on an eligible document suppresses optional
+renewal for that response. This preserves an origin deletion or replacement, at
+the cost of skipping renewal on that visit; unrelated origin cookies still permit
+renewal. Creation and rotation retain their existing issuance rules.
 
 This changes the meaning of #1595's returning-reader acceptance rule when enabled:
 returning readers now intentionally receive Set-Cookie on eligible visits. The
@@ -169,15 +173,15 @@ Test lifetime defaults, omission, custom values, invalid bounds and all positive
 issuance entry points. Test every observed record state separately, the exact
 method/status/document matrix, API/asset exclusions, withdrawal, no extra record
 operations and private renewal responses. With renewal disabled, check that
-origin headers and cookies match the expected #1646 matrix, and run #1646's own
+origin headers and cookies match the expected live-baseline matrix, and run #1646's own
 lifecycle and WB-1 tests unchanged against this branch. Verify routed Fastly
 behavior through the router plus the entry point's finalization and terminal
 helpers, and Axum through its native routes. Verify Cloudflare/Spin unchanged for
 both switch values on EC GET/POST.
 
-Run targeted core and adapter tests, pinned isolated Viceroy 0.21.0, touched-target
-clippy, Rust formatting, changed-document formatting and the runtime environment
-guard. Hosted CI and independent full-PR review precede handoff. Do not run the
+Run targeted core and adapter tests with the Viceroy version pinned in
+`.tool-versions`, plus touched-target clippy, Rust formatting, changed-document
+formatting and the runtime environment guard. Hosted CI and independent full-PR review precede handoff. Do not run the
 full CI matrix locally. Safari/ITP, deployed platform and real-CMP qualification
 are not established by local unit/runtime fixtures.
 

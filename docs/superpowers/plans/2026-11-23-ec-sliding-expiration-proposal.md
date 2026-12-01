@@ -2,10 +2,10 @@
 
 ## Goal and boundaries
 
-Implement the approved configurable lifetime and opt-in every-visit renewal in
-[the spec](../specs/2026-11-23-ec-sliding-expiration-proposal-design.md). Keep
-#1646's default behavior, record operations and platform capabilities. The PR
-remains draft; its public title/description are not edited by this work.
+Implement the proposed configurable lifetime and opt-in every-visit renewal in
+[the spec](../specs/2026-11-23-ec-sliding-expiration-proposal-design.md). Preserve
+the live #1661 baseline behavior, record operations and platform capabilities.
+Do not merge until DEC-13 is recorded and #1595's WB-2/WB-5 wording is updated.
 
 ## Tasks
 
@@ -22,7 +22,7 @@ remains draft; its public title/description are not edited by this work.
 - [ ] Add failing shared-app tests for same-value renewal, private final headers,
       method/status/304 handling, API/assets, creation/rotation and withdrawal.
 - [ ] Test unread, unavailable, missing, revoked, failed and write-failed states
-      separately with observed record operations; implement the approved no-read
+      separately with observed record operations; implement the proposed no-read
       rule using existing write outcomes and request-local state.
 - [ ] Gate renewal only with the existing publisher document authorization.
       Keep the public API finalization contract and disabled path unchanged.
@@ -34,7 +34,7 @@ remains draft; its public title/description are not edited by this work.
 - [ ] Update configuration guidance and example values. Use a repository spec
       path instead of a branch-absolute link to an excluded documentation page.
 - [ ] Run only targeted core, `cargo test-axum`, `cargo test-cloudflare`,
-      `cargo test-spin` and Fastly tests under isolated Viceroy 0.21.0.
+      `cargo test-spin` and Fastly tests with the Viceroy version pinned in `.tool-versions`.
 - [ ] Run touched-target clippy, `cargo fmt --all -- --check`, changed-doc
       prettier, and `scripts/lint-runtime-env.sh`.
 - [ ] Recheck the live base, merge it if moved, sign commits, verify signatures,

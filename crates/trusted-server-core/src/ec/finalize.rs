@@ -12,11 +12,11 @@
 use std::collections::BTreeSet;
 
 use edgezero_core::body::Body as EdgeBody;
-use http::Response;
+use http::{Response, header};
 
 use super::consent::{ec_consent_granted, ec_consent_withdrawn};
 use crate::consent::{ConsentContext, allows_eid_persistence};
-use crate::constants::{COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
+use crate::constants::{COOKIE_TS_EC, COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
 use crate::settings::Settings;
 
 use super::EcContext;
@@ -71,8 +71,26 @@ pub async fn ec_finalize_response(
     request: &FinalizeRequest<'_>,
     response: &mut Response<EdgeBody>,
 ) {
-    let navigation =
-        finalize_response_inner(settings, ec_context, kv, registry, request, response).await;
+    ec_finalize_response_with_document(
+        settings, ec_context, kv, registry, request, response, false,
+    )
+    .await;
+}
+
+/// Finalizes identity with response-local publisher-document authorization.
+pub(crate) async fn ec_finalize_response_with_document(
+    settings: &Settings,
+    ec_context: &mut EcContext,
+    kv: Option<&KvIdentityGraph>,
+    registry: &PartnerRegistry,
+    request: &FinalizeRequest<'_>,
+    response: &mut Response<EdgeBody>,
+    document: bool,
+) {
+    let navigation = finalize_response_inner(
+        settings, ec_context, kv, registry, request, response, document,
+    )
+    .await;
     apply_mirror(ec_context, registry, navigation, request.now, response);
     expire_retired_pull_marker(ec_context, response);
 }
@@ -255,6 +273,7 @@ async fn finalize_response_inner(
     registry: &PartnerRegistry,
     request: &FinalizeRequest<'_>,
     response: &mut Response<EdgeBody>,
+    document: bool,
 ) -> bool {
     let FinalizeRequest {
         eids_cookie,
@@ -350,7 +369,12 @@ async fn finalize_response_inner(
         // mint a browser cookie with no backing identity-graph row.
         log::info!("Skipping generated EC response write because KV graph is unavailable");
     }
-    if settings.ec.sliding_refresh && page_write_allows_renewal {
+    if settings.ec.sliding_refresh
+        && document
+        && navigation
+        && !consent_withdrawn
+        && page_write_allows_renewal
+    {
         renew_returning_cookie(settings, ec_context, response);
     }
     navigation
@@ -362,9 +386,22 @@ fn renew_returning_cookie(
     context: &EcContext,
     response: &mut Response<EdgeBody>,
 ) {
-    if !context.sliding_document
-        || context.ec_generated()
-        || ec_consent_withdrawn(context.consent())
+    if context.ec_generated() {
+        return;
+    }
+    // Preserve origin deletions and replacements rather than undoing them.
+    if response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|value| {
+            let name = value
+                .as_bytes()
+                .split(|byte| *byte == b'=')
+                .next()
+                .unwrap_or_default();
+            name.trim_ascii() == COOKIE_TS_EC.as_bytes()
+        })
     {
         return;
     }
@@ -374,15 +411,11 @@ fn renew_returning_cookie(
     else {
         return;
     };
-    let state_allows_renewal = match context.kv_snapshot() {
-        EcKvSnapshot::NotRead => true,
-        EcKvSnapshot::Present {
-            ec_id: stored_id,
-            entry,
-            ..
-        } => stored_id == ec_id && entry.consent.ok,
-        EcKvSnapshot::Missing { .. } | EcKvSnapshot::Failed { .. } => false,
-    };
+    let snapshot = context.kv_snapshot();
+    let state_allows_renewal = matches!(snapshot, EcKvSnapshot::NotRead)
+        || snapshot
+            .entry_for(ec_id)
+            .is_some_and(|entry| entry.consent.ok);
     if state_allows_renewal {
         set_ec_cookie(settings, response, ec_id);
     }

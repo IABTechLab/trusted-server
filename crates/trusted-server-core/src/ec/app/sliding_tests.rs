@@ -907,3 +907,64 @@ fn identity_and_configured_sharedid_cookies_remain_forbidden_template_keys() {
         "should reject the configured SharedID name as shared template key"
     );
 }
+
+#[tokio::test]
+async fn renewal_authorization_cannot_be_reused_by_low_level_finalization() {
+    let fixture = Fixture::new(true, false);
+    let request = Case::default().request();
+    let mut identity = fixture
+        .app
+        .read_request(&fixture.services, &request)
+        .expect("should read returning browser");
+    fixture
+        .app
+        .prepare_navigation(&mut identity.context, &request, identity.creation_allowed)
+        .await;
+    let mut first = http::Response::builder()
+        .header(header::CONTENT_TYPE, "text/html")
+        .body(Body::empty())
+        .expect("should build initial document");
+    fixture
+        .app
+        .finalize(
+            &mut identity.context,
+            None,
+            &identity.sharedid,
+            false,
+            &mut first,
+        )
+        .await;
+    assert!(
+        first
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|value| value.as_bytes().starts_with(b"ts-ec=")),
+        "should establish positive renewal through the actual document caller"
+    );
+    let mut cloned = identity.context.clone();
+    for context in [&mut identity.context, &mut cloned] {
+        let mut second = Response::new(Body::empty());
+        crate::ec::finalize::ec_finalize_response(
+            fixture.app.settings(),
+            context,
+            None,
+            &fixture.app.partners,
+            &crate::ec::finalize::FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &identity.sharedid,
+                now: None,
+            },
+            &mut second,
+        )
+        .await;
+        assert!(
+            !second
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| value.as_bytes().starts_with(b"ts-ec=")),
+            "should not reuse consumed or cloned document authorization"
+        );
+    }
+}
