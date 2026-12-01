@@ -32,10 +32,60 @@ use super::types::{ConsentDecodeError, GppConsent, TcfConsent};
 /// triggering large allocations in the `iab_gpp` parser.
 const MAX_GPP_STRING_LEN: usize = 8192;
 
-/// Decodes a GPP string into a [`GppConsent`] struct.
+/// Minimum valid value in `__gpp_sid` (`-1` = no section applies per GPP CMP API).
+const MIN_GPP_SID: i32 = -1;
+
+/// Maximum valid value in `__gpp_sid` (upper bound of `u16` section IDs).
+const MAX_GPP_SID: i32 = u16::MAX as i32;
+
+/// GPP section ID for EU TCF v2.2.
+const GPP_SECTION_ID_TCF_EU_V2: u16 = 2;
+
+/// Classification of a CMP's `applicableSections` list (`__gpp_sid` cookie).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GppApplicability {
+    /// `[-1]` — CMP explicitly declared that no GPP section applies.
+    NoneApplicable,
+    /// Absent, `[0]`, or contradictory sentinel-only list — fall back to the
+    /// section IDs encoded in the GPP header.
+    FallbackToHeader,
+    /// One or more explicit positive section IDs (`1..=65535`).
+    Explicit(Vec<u16>),
+}
+
+/// Classifies parsed `__gpp_sid` entries into governing-section semantics.
+#[must_use]
+pub(crate) fn classify_applicable_sections(sections: Option<&[i32]>) -> GppApplicability {
+    let Some(sections) = sections.filter(|s| !s.is_empty()) else {
+        return GppApplicability::FallbackToHeader;
+    };
+
+    if sections.iter().all(|&id| id == -1) {
+        return GppApplicability::NoneApplicable;
+    }
+
+    if sections.iter().all(|&id| id == 0) {
+        return GppApplicability::FallbackToHeader;
+    }
+
+    let positive: Vec<u16> = sections
+        .iter()
+        .copied()
+        .filter_map(|id| u16::try_from(id).ok().filter(|&v| v > 0))
+        .collect();
+
+    if positive.is_empty() {
+        // Contradictory sentinel-only mix (e.g. `[-1, 0]`): fall back safely.
+        GppApplicability::FallbackToHeader
+    } else {
+        GppApplicability::Explicit(positive)
+    }
+}
+
+/// Decodes a GPP string into a [`GppConsent`] struct using all header sections.
 ///
-/// Parses the raw `__gpp` cookie value, extracts section IDs, and optionally
-/// decodes the EU TCF v2.2 section if present.
+/// Parses the raw `__gpp` cookie value, extracts section IDs, and decodes the
+/// EU TCF v2.2 and US sections present in the header.
 ///
 /// # Arguments
 ///
@@ -46,6 +96,22 @@ const MAX_GPP_STRING_LEN: usize = 8192;
 /// - [`ConsentDecodeError::InvalidGppString`] if the string exceeds
 ///   `MAX_GPP_STRING_LEN` or the `iab_gpp` parser fails.
 pub fn decode_gpp_string(gpp_string: &str) -> Result<GppConsent, Report<ConsentDecodeError>> {
+    decode_gpp_string_with_applicability(gpp_string, &GppApplicability::FallbackToHeader)
+}
+
+/// Decodes a GPP string scoped to the given [`GppApplicability`].
+///
+/// Always parses the header into [`GppConsent::section_ids`], while gating EU
+/// TCF decoding and US opt-out evaluation to only the governing sections.
+///
+/// # Errors
+///
+/// - [`ConsentDecodeError::InvalidGppString`] if the string exceeds
+///   `MAX_GPP_STRING_LEN` or the `iab_gpp` parser fails.
+pub(crate) fn decode_gpp_string_with_applicability(
+    gpp_string: &str,
+    applicability: &GppApplicability,
+) -> Result<GppConsent, Report<ConsentDecodeError>> {
     if gpp_string.len() > MAX_GPP_STRING_LEN {
         return Err(Report::new(ConsentDecodeError::InvalidGppString {
             reason: format!(
@@ -67,11 +133,22 @@ pub fn decode_gpp_string(gpp_string: &str) -> Result<GppConsent, Report<ConsentD
     // variant is guaranteed to fit in u16.
     let section_ids: Vec<u16> = parsed.section_ids().map(|id| *id as u16).collect();
 
-    // Attempt to extract and decode the EU TCF v2.2 section.
-    // Section ID 2 = TcfEuV2 in the GPP spec.
-    let eu_tcf = decode_tcf_from_gpp(&parsed);
-
-    let us_sale_opt_out = decode_us_sale_opt_out(&parsed);
+    let (eu_tcf, us_sale_opt_out) = match applicability {
+        GppApplicability::NoneApplicable => (None, None),
+        GppApplicability::FallbackToHeader => (
+            decode_tcf_from_gpp(&parsed),
+            decode_us_sale_opt_out(&parsed, None),
+        ),
+        GppApplicability::Explicit(ids) => {
+            let eu_tcf = if ids.contains(&GPP_SECTION_ID_TCF_EU_V2) {
+                decode_tcf_from_gpp(&parsed)
+            } else {
+                None
+            };
+            let us_sale_opt_out = decode_us_sale_opt_out(&parsed, Some(ids));
+            (eu_tcf, us_sale_opt_out)
+        }
+    };
 
     Ok(GppConsent {
         // The GPP header version is always 1 for current spec.
@@ -111,24 +188,29 @@ fn decode_tcf_from_gpp(parsed: &iab_gpp::v1::GPPString) -> Option<TcfConsent> {
 /// 21=UsNj, 22=UsTn, 23=UsMn.
 const US_SECTION_ID_RANGE: std::ops::RangeInclusive<u16> = 7..=23;
 
-/// Extracts the `sale_opt_out` signal across all US sections in a parsed GPP
-/// string.
+/// Extracts the `sale_opt_out` signal across governing US sections in a parsed
+/// GPP string.
 ///
-/// Iterates through section IDs looking for any in the US range (7–23),
-/// decodes each US section, and aggregates the result conservatively:
+/// Iterates through section IDs looking for any in the US range (7–23) —
+/// restricted to `applicable_ids` when supplied — decodes each matching US
+/// section, and aggregates the result conservatively:
 ///
-/// - `Some(true)` if any decodable US section says the user opted out of sale
-/// - `Some(false)` if at least one decodable US section says they did not opt
+/// - `Some(true)` if any decodable governing US section says the user opted out of sale
+/// - `Some(false)` if at least one decodable governing US section says they did not opt
 ///   out and none say they opted out
-/// - `None` if no US section is present or no decodable US section yields a
-///   usable `sale_opt_out` signal
-fn decode_us_sale_opt_out(parsed: &iab_gpp::v1::GPPString) -> Option<bool> {
+/// - `None` if no governing US section is present or no decodable governing US section
+///   yields a usable `sale_opt_out` signal
+fn decode_us_sale_opt_out(
+    parsed: &iab_gpp::v1::GPPString,
+    applicable_ids: Option<&[u16]>,
+) -> Option<bool> {
     let mut result = None;
 
-    for us_section_id in parsed
-        .section_ids()
-        .filter(|id| US_SECTION_ID_RANGE.contains(&(**id as u16)))
-    {
+    for us_section_id in parsed.section_ids().filter(|id| {
+        let raw_id = **id as u16;
+        US_SECTION_ID_RANGE.contains(&raw_id)
+            && applicable_ids.is_none_or(|ids| ids.contains(&raw_id))
+    }) {
         match parsed.decode_section(*us_section_id) {
             Ok(section) => match us_sale_opt_out_from_section(&section) {
                 Some(true) => return Some(true),
@@ -179,27 +261,28 @@ fn us_sale_opt_out_from_section(section: &iab_gpp::sections::Section) -> Option<
 
 /// Parses a `__gpp_sid` cookie value into a vector of section IDs.
 ///
-/// The cookie is a comma-separated list of integer section IDs, e.g. `"2,6"`.
-/// Invalid entries are silently skipped (logged at debug level) since the
-/// cookie is treated as a transport hint.
+/// The cookie is a comma-separated list of integer section IDs in `-1..=65535`,
+/// e.g. `"2,6"`, `"-1"` (no section applies), or `"0"` (undetermined).
+/// Invalid or out-of-range entries are silently skipped (logged at debug level).
 ///
 /// Returns `None` if the input is empty or contains no valid IDs.
 #[must_use]
-pub fn parse_gpp_sid_cookie(raw: &str) -> Option<Vec<u16>> {
+pub fn parse_gpp_sid_cookie(raw: &str) -> Option<Vec<i32>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let ids: Vec<u16> = trimmed
+    let ids: Vec<i32> = trimmed
         .split(',')
         .filter_map(|s| {
             let s = s.trim();
-            if let Ok(id) = s.parse::<u16>() {
-                Some(id)
-            } else {
-                log::debug!("Ignoring invalid __gpp_sid entry: {s:?}");
-                None
+            match s.parse::<i32>() {
+                Ok(id) if (MIN_GPP_SID..=MAX_GPP_SID).contains(&id) => Some(id),
+                _ => {
+                    log::debug!("Ignoring invalid __gpp_sid entry: {s:?}");
+                    None
+                }
             }
         })
         .collect();
@@ -208,7 +291,7 @@ pub fn parse_gpp_sid_cookie(raw: &str) -> Option<Vec<u16>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // A known-good GPP string with US Privacy section (section ID 6).
@@ -386,7 +469,7 @@ mod tests {
             .collect()
     }
 
-    fn gpp_with_sections(sections: &[(u16, &str)]) -> String {
+    pub(crate) fn gpp_with_sections(sections: &[(u16, &str)]) -> String {
         let ids = sections.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         let header = encode_header(&ids);
         let section_payloads = sections.iter().map(|(_, raw)| *raw).collect::<Vec<_>>();
@@ -459,6 +542,223 @@ mod tests {
         assert_eq!(
             result.us_sale_opt_out, None,
             "should return None when no decodable US section yields sale_opt_out"
+        );
+    }
+
+    #[test]
+    fn parse_gpp_sid_accepts_sentinels_and_rejects_out_of_range() {
+        assert_eq!(
+            parse_gpp_sid_cookie("-1"),
+            Some(vec![-1]),
+            "should accept -1 not-applicable sentinel"
+        );
+        assert_eq!(
+            parse_gpp_sid_cookie(" -1 "),
+            Some(vec![-1]),
+            "should trim whitespace around -1"
+        );
+        assert_eq!(
+            parse_gpp_sid_cookie("0"),
+            Some(vec![0]),
+            "should accept 0 undetermined sentinel"
+        );
+        assert_eq!(
+            parse_gpp_sid_cookie("65535"),
+            Some(vec![65535]),
+            "should accept maximum u16 section ID"
+        );
+        assert_eq!(
+            parse_gpp_sid_cookie("-2"),
+            None,
+            "should reject values below -1"
+        );
+        assert_eq!(
+            parse_gpp_sid_cookie("65536"),
+            None,
+            "should reject values above 65535"
+        );
+        assert_eq!(
+            parse_gpp_sid_cookie("-2, 7, 65536, 8"),
+            Some(vec![7, 8]),
+            "should skip out-of-range entries and retain valid IDs"
+        );
+    }
+
+    #[test]
+    fn classify_applicable_sections_handles_sentinels_and_mixed_lists() {
+        assert_eq!(
+            classify_applicable_sections(None),
+            GppApplicability::FallbackToHeader,
+            "absent list should fall back to header"
+        );
+        assert_eq!(
+            classify_applicable_sections(Some(&[])),
+            GppApplicability::FallbackToHeader,
+            "empty list should fall back to header"
+        );
+        assert_eq!(
+            classify_applicable_sections(Some(&[-1])),
+            GppApplicability::NoneApplicable,
+            "[-1] should signal no section applies"
+        );
+        assert_eq!(
+            classify_applicable_sections(Some(&[0])),
+            GppApplicability::FallbackToHeader,
+            "[0] should fall back to header"
+        );
+        assert_eq!(
+            classify_applicable_sections(Some(&[7, 8])),
+            GppApplicability::Explicit(vec![7, 8]),
+            "positive IDs should produce Explicit"
+        );
+        assert_eq!(
+            classify_applicable_sections(Some(&[-1, 7])),
+            GppApplicability::Explicit(vec![7]),
+            "mixed -1 and positive ID should keep positive ID"
+        );
+        assert_eq!(
+            classify_applicable_sections(Some(&[0, 7])),
+            GppApplicability::Explicit(vec![7]),
+            "mixed 0 and positive ID should keep positive ID"
+        );
+        assert_eq!(
+            classify_applicable_sections(Some(&[-1, 0])),
+            GppApplicability::FallbackToHeader,
+            "contradictory sentinel mix should fall back to header"
+        );
+    }
+
+    #[test]
+    fn decode_scoped_to_us_section_skips_header_tcf_and_other_us_sections() {
+        let tcf_and_usnat = gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+
+        let us_nat_only = decode_gpp_string_with_applicability(
+            &tcf_and_usnat,
+            &GppApplicability::Explicit(vec![7]),
+        )
+        .expect("should decode GPP scoped to section 7");
+        assert_eq!(
+            us_nat_only.section_ids,
+            vec![2, 7],
+            "should preserve header section IDs"
+        );
+        assert!(
+            us_nat_only.eu_tcf.is_none(),
+            "should skip EU TCF when section 2 is not applicable"
+        );
+        assert_eq!(
+            us_nat_only.us_sale_opt_out,
+            Some(false),
+            "should evaluate US National section 7"
+        );
+
+        let eu_only = decode_gpp_string_with_applicability(
+            &tcf_and_usnat,
+            &GppApplicability::Explicit(vec![2]),
+        )
+        .expect("should decode GPP scoped to section 2");
+        assert!(
+            eu_only.eu_tcf.is_some(),
+            "should decode EU TCF when section 2 is applicable"
+        );
+        assert_eq!(
+            eu_only.us_sale_opt_out, None,
+            "should skip US sections when only section 2 is applicable"
+        );
+
+        let multi_us = gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (9, "BVVVVVVVVWA.AA")]);
+
+        let us_nat_ignoring_va =
+            decode_gpp_string_with_applicability(&multi_us, &GppApplicability::Explicit(vec![7]))
+                .expect("should decode multi-US GPP scoped to section 7");
+        assert_eq!(
+            us_nat_ignoring_va.us_sale_opt_out,
+            Some(false),
+            "should evaluate only section 7 and ignore section 9 opt-out"
+        );
+
+        let us_va_only =
+            decode_gpp_string_with_applicability(&multi_us, &GppApplicability::Explicit(vec![9]))
+                .expect("should decode multi-US GPP scoped to section 9");
+        assert_eq!(
+            us_va_only.us_sale_opt_out,
+            Some(true),
+            "should evaluate section 9 opt-out when section 9 is applicable"
+        );
+
+        let both_us = decode_gpp_string_with_applicability(
+            &multi_us,
+            &GppApplicability::Explicit(vec![7, 9]),
+        )
+        .expect("should decode multi-US GPP scoped to sections 7 and 9");
+        assert_eq!(
+            both_us.us_sale_opt_out,
+            Some(true),
+            "should aggregate opt-out across all applicable US sections"
+        );
+    }
+
+    #[test]
+    fn decode_with_none_applicable_disables_all_gpp_signals() {
+        let gpp = gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (9, "BVVVVVVVVWA.AA"),
+        ]);
+
+        let result = decode_gpp_string_with_applicability(&gpp, &GppApplicability::NoneApplicable)
+            .expect("should parse header even when no section applies");
+
+        assert_eq!(
+            result.section_ids,
+            vec![2, 9],
+            "should preserve header section IDs"
+        );
+        assert!(
+            result.eu_tcf.is_none(),
+            "should omit EU TCF when applicableSections is [-1]"
+        );
+        assert_eq!(
+            result.us_sale_opt_out, None,
+            "should omit US opt-out when applicableSections is [-1]"
+        );
+    }
+
+    #[test]
+    fn decode_with_fallback_evaluates_header_sections() {
+        let gpp = gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+
+        let result =
+            decode_gpp_string_with_applicability(&gpp, &GppApplicability::FallbackToHeader)
+                .expect("should decode GPP using header fallback");
+
+        assert!(
+            result.eu_tcf.is_some(),
+            "should decode EU TCF on header fallback"
+        );
+        assert_eq!(
+            result.us_sale_opt_out,
+            Some(false),
+            "should evaluate US section on header fallback"
+        );
+    }
+
+    #[test]
+    fn decode_with_applicable_us_section_absent_from_header_returns_none() {
+        let gpp = gpp_with_sections(&[(7, "BVQqAAAAAgA.QA")]);
+
+        let result =
+            decode_gpp_string_with_applicability(&gpp, &GppApplicability::Explicit(vec![8]))
+                .expect("should decode header cleanly");
+
+        assert_eq!(
+            result.us_sale_opt_out, None,
+            "should return None when the applicable US section is not in the string"
         );
     }
 }

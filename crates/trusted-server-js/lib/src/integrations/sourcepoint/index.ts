@@ -28,20 +28,17 @@ const GPP_SID_COOKIE_NAME = '__gpp_sid';
 const GPP_SOURCE_COOKIE_NAME = '_ts_gpp_src';
 const GPP_SOURCE_SOURCEPOINT = 'sp';
 const INITIAL_RETRY_DELAY_MS = 500;
+const MIN_GPP_SECTION_ID = -1;
+const MAX_GPP_SECTION_ID = 65535;
 
 interface SourcepointGppData {
   gppString?: string;
   applicableSections?: number[];
 }
 
-interface SourcepointConsentStringEntry {
-  sectionId?: number;
-}
-
 interface SourcepointSectionPayload {
   consentString?: string;
   applicableSections?: number[];
-  consentStrings?: SourcepointConsentStringEntry[];
 }
 
 interface SourcepointConsentPayload {
@@ -62,19 +59,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isNumberArray(value: unknown): value is number[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'number');
+function isValidGppSectionId(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MIN_GPP_SECTION_ID &&
+    value <= MAX_GPP_SECTION_ID
+  );
 }
 
-function isConsentStringEntryArray(value: unknown): value is SourcepointConsentStringEntry[] {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      (item) =>
-        isRecord(item) &&
-        (typeof item.sectionId === 'number' || typeof item.sectionId === 'undefined')
-    )
-  );
+function isValidGppSectionIdArray(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every(isValidGppSectionId);
 }
 
 function normalizeSectionPayload(value: unknown): SourcepointSectionPayload | null {
@@ -82,23 +77,10 @@ function normalizeSectionPayload(value: unknown): SourcepointSectionPayload | nu
 
   return {
     consentString: typeof value.consentString === 'string' ? value.consentString : undefined,
-    applicableSections: isNumberArray(value.applicableSections)
+    applicableSections: isValidGppSectionIdArray(value.applicableSections)
       ? value.applicableSections
       : undefined,
-    consentStrings: isConsentStringEntryArray(value.consentStrings)
-      ? value.consentStrings
-      : undefined,
   };
-}
-
-function sectionIdsFromConsentStrings(
-  consentStrings: SourcepointConsentStringEntry[] | undefined
-): number[] | undefined {
-  const ids = consentStrings
-    ?.map((entry) => entry.sectionId)
-    .filter((sectionId): sectionId is number => typeof sectionId === 'number');
-
-  return ids && ids.length > 0 ? ids : undefined;
 }
 
 function looksLikeGpp(consentString: string): boolean {
@@ -111,7 +93,9 @@ function extractMirroredConsent(
   if (payload.gppData?.gppString) {
     return {
       gppString: payload.gppData.gppString,
-      applicableSections: payload.gppData.applicableSections,
+      applicableSections: isValidGppSectionIdArray(payload.gppData.applicableSections)
+        ? payload.gppData.applicableSections
+        : undefined,
     };
   }
 
@@ -123,8 +107,7 @@ function extractMirroredConsent(
 
     return {
       gppString: section.consentString,
-      applicableSections:
-        section.applicableSections ?? sectionIdsFromConsentStrings(section.consentStrings),
+      applicableSections: section.applicableSections,
     };
   }
 

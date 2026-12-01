@@ -106,7 +106,7 @@ pub struct RegsExt {
     pub gpp: Option<String>,
     /// GPP section ID list (mirrors `regs.gpp_sid`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpp_sid: Option<Vec<u16>>,
+    pub gpp_sid: Option<Vec<i32>>,
 }
 
 impl ToExt for RegsExt {}
@@ -293,11 +293,7 @@ mod tests {
             gdpr: Some(true),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext
-                .gpp_sid
-                .as_ref()
-                .map(|ids| ids.iter().map(|&id| i32::from(id)).collect())
-                .unwrap_or_default(),
+            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
             ext: ext.to_ext(),
         };
 
@@ -332,6 +328,35 @@ mod tests {
             ext["gpp_sid"],
             serde_json::json!([2, 6]),
             "ext gpp_sid should mirror top-level"
+        );
+    }
+
+    #[test]
+    fn regs_serializes_not_applicable_gpp_sid_sentinel() {
+        let ext = RegsExt {
+            gpp: Some("DBACNY~CPXxRfA".to_owned()),
+            gpp_sid: Some(vec![-1]),
+            ..Default::default()
+        };
+        let regs = Regs {
+            coppa: None,
+            gdpr: None,
+            us_privacy: None,
+            gpp: ext.gpp.clone(),
+            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
+            ext: ext.to_ext(),
+        };
+
+        let serialized = serde_json::to_value(&regs).expect("should serialize");
+        assert_eq!(
+            serialized["gpp_sid"],
+            serde_json::json!([-1]),
+            "should serialize -1 sentinel in top-level regs.gpp_sid"
+        );
+        assert_eq!(
+            serialized["ext"]["gpp_sid"],
+            serde_json::json!([-1]),
+            "should mirror -1 sentinel in regs.ext.gpp_sid"
         );
     }
 

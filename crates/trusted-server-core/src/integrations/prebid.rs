@@ -2227,6 +2227,11 @@ impl PrebidConsentCookies {
     }
 }
 
+/// Returns whether a trimmed `__gpp_sid` token is a valid decimal or `-1` sentinel.
+fn is_valid_gpp_sid_token(section: &str) -> bool {
+    section == "-1" || (!section.is_empty() && section.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Preserves safe values and normalizes decimal GPP section whitespace.
 fn prebid_cookie_value<'a>(name: &str, value: &'a str) -> Option<Cow<'a, str>> {
     if valid_prebid_cookie_value(name, value) {
@@ -2244,7 +2249,7 @@ fn prebid_cookie_value<'a>(name: &str, value: &'a str) -> Option<Cow<'a, str>> {
     let sections = unquoted.split(',').map(str::trim).collect::<Vec<_>>();
     if sections
         .iter()
-        .any(|section| section.is_empty() || !section.bytes().all(|byte| byte.is_ascii_digit()))
+        .any(|section| !is_valid_gpp_sid_token(section))
     {
         return None;
     }
@@ -2262,11 +2267,9 @@ fn valid_prebid_cookie_value(name: &str, value: &str) -> bool {
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .unwrap_or(value);
-    // GPP section IDs use comma-separated decimals, already accepted by consent extraction.
+    // GPP section IDs use comma-separated decimals (plus `-1` sentinel), already accepted by consent extraction.
     if name == COOKIE_GPP_SID && value.contains(',') {
-        return value.split(',').all(|section| {
-            !section.is_empty() && section.bytes().all(|byte| byte.is_ascii_digit())
-        });
+        return value.split(',').all(is_valid_gpp_sid_token);
     }
     // RFC 6265 cookie-octet excludes whitespace, quotes, commas, semicolons and backslashes.
     value
@@ -3127,12 +3130,11 @@ impl PrebidAuctionProvider {
         // RegsExt uses u8 for GDPR (Prebid convention) while the top-level
         // Regs uses bool (OpenRTB proto). Map accordingly.
         let gdpr_u8 = gdpr.map(u8::from);
-        let gpp_sid_u16 = gpp_sid.clone();
         let ext = RegsExt {
             gdpr: gdpr_u8,
             us_privacy: us_privacy.clone(),
             gpp: gpp.clone(),
-            gpp_sid: gpp_sid_u16,
+            gpp_sid: gpp_sid.clone(),
         };
 
         Some(Regs {
@@ -3140,9 +3142,7 @@ impl PrebidAuctionProvider {
             gdpr,
             us_privacy,
             gpp,
-            gpp_sid: gpp_sid
-                .map(|ids| ids.into_iter().map(i32::from).collect())
-                .unwrap_or_default(),
+            gpp_sid: gpp_sid.unwrap_or_default(),
             ext: ext.to_ext(),
         })
     }
@@ -6469,7 +6469,7 @@ external_bundle_sri = "sha384-AAAA"
         assert_eq!(
             regs.gpp_sid,
             vec![2i32, 6i32],
-            "should convert gpp_sid u16 to i32"
+            "should populate top-level regs.gpp_sid"
         );
 
         // Verify dual-placement in ext
@@ -6486,6 +6486,69 @@ external_bundle_sri = "sha384-AAAA"
             ext.get("gpp_sid"),
             Some(&serde_json::json!([2, 6])),
             "should mirror gpp_sid in regs.ext"
+        );
+    }
+
+    #[test]
+    fn build_regs_forwards_applicable_us_section_without_gdpr_true() {
+        let gpp_string = crate::consent::gpp::tests::gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+        let mut ctx =
+            crate::consent::build_context_from_signals(&crate::consent::RawConsentSignals {
+                raw_gpp_string: Some(gpp_string.clone()),
+                raw_gpp_sid: Some("7".to_owned()),
+                ..Default::default()
+            });
+        ctx.jurisdiction = crate::consent::jurisdiction::Jurisdiction::UsState("CA".to_owned());
+
+        let regs = PrebidAuctionProvider::build_regs(Some(&ctx))
+            .expect("should produce regs for US GPP context");
+
+        assert_eq!(
+            regs.gdpr,
+            Some(false),
+            "US request with __gpp_sid=7 should emit gdpr=false, not gdpr=true"
+        );
+        assert_eq!(regs.gpp.as_deref(), Some(gpp_string.as_str()));
+        assert_eq!(regs.gpp_sid, vec![7i32], "should forward applicable [7]");
+
+        let ext = regs
+            .ext
+            .as_ref()
+            .expect("should mirror fields into regs.ext");
+        assert_eq!(ext.get("gdpr"), Some(&serde_json::json!(0)));
+        assert_eq!(ext.get("gpp_sid"), Some(&serde_json::json!([7])));
+    }
+
+    #[test]
+    fn build_regs_forwards_not_applicable_gpp_sid_sentinel() {
+        let ctx = ConsentContext {
+            raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
+            applicable_sections: Some(vec![-1]),
+            gpp_section_ids: Some(vec![-1]),
+            jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+            ..Default::default()
+        };
+
+        let regs = PrebidAuctionProvider::build_regs(Some(&ctx))
+            .expect("should produce regs for GPP [-1] sentinel");
+
+        assert_eq!(regs.gdpr, Some(false));
+        assert_eq!(
+            regs.gpp_sid,
+            vec![-1i32],
+            "should forward -1 in top-level regs.gpp_sid"
+        );
+        let ext = regs
+            .ext
+            .as_ref()
+            .expect("should mirror fields into regs.ext");
+        assert_eq!(
+            ext.get("gpp_sid"),
+            Some(&serde_json::json!([-1])),
+            "should mirror -1 in regs.ext.gpp_sid"
         );
     }
 
@@ -10071,6 +10134,15 @@ set = { networkId = 42 }
                 "__gpp_sid=2, 6; __gpp_sid=7, 8",
                 Some("__gpp_sid=7,8"),
                 false,
+            ),
+            ("__gpp_sid=-1", Some("__gpp_sid=-1"), false),
+            ("__gpp_sid=\" -1 \"", Some("__gpp_sid=\"-1\""), false),
+            ("__gpp_sid=0", Some("__gpp_sid=0"), false),
+            ("__gpp_sid=-1, 7", Some("__gpp_sid=-1,7"), false),
+            (
+                "__gpp_sid=-2, 7; us_privacy=1YYN",
+                Some("us_privacy=1YYN"),
+                true,
             ),
             (
                 "__gpp=first; __gpp=bad\\value; us_privacy=1YYN",

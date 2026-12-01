@@ -254,6 +254,65 @@ describe('integrations/sourcepoint', () => {
     expect(getCookie(SOURCEPOINT_MARKER_COOKIE)).toBe('sp');
   });
 
+  it('mirrors -1 and 0 sentinel applicableSections from gppData and section shapes', () => {
+    localStorage.setItem(
+      '_sp_user_consent_12345',
+      JSON.stringify(sourcepointPayload('DBABLA~BVQqAAAAAgA.QA', [-1]))
+    );
+
+    expect(mirrorSourcepointConsent()).toBe(true);
+    expect(getCookie('__gpp_sid')).toBe('-1');
+
+    localStorage.setItem(
+      '_sp_user_consent_12345',
+      JSON.stringify({
+        usnat: {
+          applicableSections: [0],
+          consentString: 'DBABLA~BVQqAAAAAgA.QA',
+        },
+      })
+    );
+
+    expect(mirrorSourcepointConsent()).toBe(true);
+    expect(getCookie('__gpp_sid')).toBe('0');
+  });
+
+  it('clears __gpp_sid when section payload omits applicableSections even if consentStrings exist', () => {
+    document.cookie = '__gpp_sid=2,7; path=/';
+    document.cookie = `${SOURCEPOINT_MARKER_COOKIE}=sp; path=/`;
+    localStorage.setItem(
+      '_sp_user_consent_36922',
+      JSON.stringify({
+        usnat: {
+          consentString: 'DBABLA~BVQqAAAAAgA.QA',
+          consentStrings: [
+            { sectionId: 2, consentString: 'CPXxRfA' },
+            { sectionId: 7, consentString: 'BVQqAAAAAgA.QA' },
+          ],
+        },
+      })
+    );
+
+    const result = mirrorSourcepointConsent();
+
+    expect(result).toBe(true);
+    expect(getCookie('__gpp')).toBe('DBABLA~BVQqAAAAAgA.QA');
+    expect(getCookie('__gpp_sid')).toBeUndefined();
+  });
+
+  it('clears __gpp_sid when applicableSections contains out-of-range values', () => {
+    document.cookie = '__gpp_sid=7; path=/';
+    document.cookie = `${SOURCEPOINT_MARKER_COOKIE}=sp; path=/`;
+    localStorage.setItem(
+      '_sp_user_consent_12345',
+      JSON.stringify(sourcepointPayload('DBABLA~BVQqAAAAAgA.QA', [-2]))
+    );
+
+    expect(mirrorSourcepointConsent()).toBe(true);
+    expect(getCookie('__gpp')).toBe('DBABLA~BVQqAAAAAgA.QA');
+    expect(getCookie('__gpp_sid')).toBeUndefined();
+  });
+
   it('updates GPP cookies when Sourcepoint owns the marker', () => {
     document.cookie = '__gpp=stale-sourcepoint-gpp; path=/';
     document.cookie = '__gpp_sid=7; path=/';

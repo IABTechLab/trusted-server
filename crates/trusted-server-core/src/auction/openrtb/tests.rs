@@ -210,6 +210,16 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 ..Default::default()
             },
         ),
+        (
+            "gpp-not-applicable",
+            ConsentContext {
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::NonRegulated,
+                ..Default::default()
+            },
+        ),
     ];
     for (name, consent) in cases {
         for profile in ["standard", "prebid-server", "aps"] {
@@ -258,6 +268,13 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 assert_eq!(regs["ext"]["us_privacy"], "1YNN");
                 assert_eq!(regs["ext"]["gpp"], "gpp-string");
                 assert_eq!(regs["ext"]["gpp_sid"], json!([7, 8]));
+            }
+            if name == "gpp-not-applicable" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string");
+                assert_eq!(regs["gpp_sid"], json!([-1]));
+                assert_eq!(regs["ext"]["gpp"], "gpp-string");
+                assert_eq!(regs["ext"]["gpp_sid"], json!([-1]));
             }
         }
     }

@@ -83,6 +83,11 @@ Trusted Server also injects a `window._sp_` property trap that rewrites known So
 
 Single-page apps often insert CMP scripts after the initial HTML response. The `sourcepoint` tsjs module installs a DOM insertion guard so dynamically inserted Sourcepoint script and preload URLs are rewritten to first-party paths before the browser fetches them.
 
+The browser module also mirrors GPP consent stored by Sourcepoint in `_sp_user_consent_*` localStorage into first-party `__gpp` and `__gpp_sid` cookies (owned via `_ts_gpp_src=sp`):
+
+- `__gpp_sid` mirrors valid `applicableSections` integers in `-1..=65535`, including `-1` (no section applies) and `0` (undetermined).
+- When `applicableSections` is absent, empty, or contains invalid values, `__gpp_sid` is cleared rather than synthesized from `consentStrings`, allowing Trusted Server to fall back to the decoded GPP header.
+
 ## Cookie Forwarding and Caching
 
 Trusted Server forwards only Sourcepoint's documented cookie names upstream, plus the optional `auth_cookie_name` when configured. Unrelated publisher cookies are deliberately excluded so first-party application state is not leaked to Sourcepoint.
