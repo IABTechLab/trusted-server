@@ -65,6 +65,32 @@ pub fn sign_settings() -> Settings {
 /// assert_sign_inputs(&router).await;
 /// ```
 pub async fn assert_sign_inputs(router: &RouterService) {
+    assert_sign_inputs_with(router, |_| {}).await;
+}
+
+/// Asserts streamed signing input after running `prepare` on each request.
+///
+/// Adapters whose entry point attaches request-scoped extensions before routing
+/// (for example Fastly's `RequestGeo` and `ClientInfo`) pass `prepare` to
+/// populate those extensions on each `oneshot` request.
+///
+/// # Panics
+///
+/// Panics if routing fails, valid JSON is rejected, oversized JSON is accepted,
+/// or an overflowing frame causes another input frame to be read.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert_sign_inputs_with(&router, |req| {
+///     req.extensions_mut().insert(ClientInfo::default());
+/// })
+/// .await;
+/// ```
+pub async fn assert_sign_inputs_with(
+    router: &RouterService,
+    mut prepare: impl FnMut(&mut edgezero_core::http::Request),
+) {
     let valid = Body::stream(futures::stream::iter([
         Bytes::from_static(b"{\"url\":\""),
         Bytes::from_static(b"https://asset.example.com/image.png\"}"),
@@ -79,6 +105,7 @@ pub async fn assert_sign_inputs(router: &RouterService) {
         &mut request,
         HttpClient::with_client(ScriptedHttpClient::forbidding()),
     );
+    prepare(&mut request);
     let response = router
         .oneshot(request)
         .await
@@ -110,6 +137,7 @@ pub async fn assert_sign_inputs(router: &RouterService) {
         &mut request,
         HttpClient::with_client(ScriptedHttpClient::forbidding()),
     );
+    prepare(&mut request);
     let response = router
         .oneshot(request)
         .await

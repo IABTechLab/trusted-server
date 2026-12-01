@@ -1451,7 +1451,13 @@ mod tests {
         let state = build_state_from_settings(settings).expect("should build streamed-input state");
         let router = TrustedServerApp::routes_for_state(&state);
         futures::executor::block_on(
-            trusted_server_core::test_support::named_route_inputs::assert_sign_inputs(&router),
+            trusted_server_core::test_support::named_route_inputs::assert_sign_inputs_with(
+                &router,
+                |request| {
+                    request.extensions_mut().insert(ClientInfo::default());
+                    request.extensions_mut().insert(RequestGeo::default());
+                },
+            ),
         );
     }
 
