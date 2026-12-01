@@ -489,10 +489,8 @@ and 4 where applicable; expired consent, GPC, applicable US opt-outs and unknown
 jurisdiction block disclosure. Consent at the time the EC was issued is not
 sufficient.
 
-US opt-outs here follow the detected jurisdiction. Country-only US geography
-currently selects `NonRegulated`, so this check alone does not enforce those
-opt-outs when the state is unresolved, including Cloudflare's country-only
-geolocation. The strict US fallback is a separate jurisdiction-policy fix.
+US opt-outs here apply under the same jurisdiction and consent rules as EC
+creation; see the [Consent Model](/guide/edge-cookies#consent-model).
 
 When disclosure is denied, the redirect preserves the validated signed target
 and its existing query without appending an EC ID. Creative fetches follow the
