@@ -154,9 +154,11 @@ profile and secrets before starting it.
 
 Compile `geo-cloudfront` explicitly and set
 `TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE` to a separately delivered boot
-profile. Compiling the feature does not select it.
-EdgeZero does not read this TS selection from publisher AppConfig, store bindings
-or an `EDGEZERO__GEO__*` environment variable.
+profile. The environment value must be Unicode, even on Unix filesystems that
+permit non-Unicode filenames. A non-Unicode value is reported as an unavailable
+profile. Compiling the feature does not select it. A supplied profile overrides
+EdgeZero's own native Geo settings. EdgeZero does not read this TS profile from
+publisher AppConfig or store bindings.
 
 ```toml
 version = 1
@@ -167,7 +169,10 @@ alb_peer_cidrs = ["10.42.1.0/24", "10.42.2.0/24"]
 origin_credential_header_name = "x-origin-example-removal"
 ```
 
-An absent profile keeps Geo Off. An unreadable/invalid selected profile or a
+An absent profile defers to EdgeZero's native Geo settings
+(`EDGEZERO__ADAPTER__GEO__*`). With none set, Geo stays Off, because Trusted
+Server's `edgezero.toml` declares no `[adapters.axum.geo]` default. An
+unreadable/invalid selected profile, an invalid native Geo setting or a
 compiled-out provider fails before readiness. The profile contains admitted
 immediate ALB peer ranges and the credential header's removal name, never its
 expected value. Diagnostics do not retain profile bytes or policy inputs.
