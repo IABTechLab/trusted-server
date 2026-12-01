@@ -107,9 +107,8 @@ The shared location table is
 product with eight consent signals, six entry points and new/returning readers
 runs through the application. It covers DE, GB, US-CA, US-WY, country-only US,
 JP, missing/invalid/partial geography, lowercase input, untrusted ingress,
-provider failure and native provider selection being off. The current configured
-country/state decision rules remain unchanged, including country-only US being
-non-regulated. Fastly admits only countries in the pinned EdgeZero ISO-assigned
+provider failure and native provider selection being off. Country-only US, with
+a missing or unreadable subdivision, uses the strict US rules. Fastly admits only countries in the pinned EdgeZero ISO-assigned
 catalogue: unsupported codes become Unknown and fail closed, matching Axum,
 instead of reaching NonRegulated.
 
@@ -153,10 +152,11 @@ The assertions observe Set-Cookie, response geo headers and actual bidder JSON
 (country, subdivision, GDPR, GPP sections and US Privacy), after consuming the
 response body. New EC creation is limited to document/EC POST responses. Unknown
 geo never creates an EC, even with TCF Purpose 1, while that consent permits the
-auction. Returning ECs remain live with unknown geography. Withdrawal follows
-the existing jurisdiction-specific policy: GDPR TCF denial and applicable US
-opt-outs expire the cookie and tombstone its record; Unknown and NonRegulated
-retain it. EC GET is read-only and does not finalize withdrawal. Record liveness
+auction. Withdrawal follows the jurisdiction-specific policy: GDPR TCF denial
+expires the cookie and tombstones its record, and elsewhere an explicit refusal
+(TCF denial, GPC or a GPP US opt-out) does the same, including in Unknown and
+NonRegulated jurisdictions, where it also blocks a new EC. Without a refusal,
+returning ECs remain live with unknown geography. EC GET is read-only and does not finalize withdrawal. Record liveness
 is the one internal observation: response cookie retention cannot prove whether
 a backend row was silently tombstoned.
 
@@ -169,9 +169,9 @@ Fastly's unknown-subdivision sentinels (`?`, `NO REGION`, and empty) are treated
 as an absent region. Other malformed subdivisions also fail the pinned EdgeZero
 `SubdivisionCode` syntax check and are dropped while the valid country survives.
 The producer does not read consent configuration or choose a jurisdiction.
-Country-only US therefore remains NonRegulated under the existing configured
-rules, including when the SDK supplied a sentinel or malformed subdivision;
-TCF denial retains a returning EC there. A retained GDPR country such as DE
+Country-only US therefore uses the strict US rules, including when the SDK
+supplied a sentinel or malformed subdivision; TCF denial withdraws a returning
+EC there. A retained GDPR country such as DE
 still applies GDPR withdrawal. Absent subdivisions, syntax-valid `US/ZZ`, and
 valid SDK representations retain their existing behavior.
 

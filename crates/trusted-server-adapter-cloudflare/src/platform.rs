@@ -599,7 +599,12 @@ mod tests {
     fn build_geo_country_projection_preserves_core_consent_policy() {
         let config = ConsentConfig::default();
         let expected = vec![
-            (Some("US"), Jurisdiction::NonRegulated, true, true),
+            (
+                Some("US"),
+                Jurisdiction::UsState("US".to_owned()),
+                true,
+                false,
+            ),
             (Some("XK"), Jurisdiction::NonRegulated, true, true),
             (Some("T1"), Jurisdiction::NonRegulated, true, true),
             (Some("JP"), Jurisdiction::NonRegulated, true, true),

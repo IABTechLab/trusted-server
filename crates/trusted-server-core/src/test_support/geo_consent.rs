@@ -35,7 +35,8 @@ pub enum Source {
 pub enum Policy {
     /// GDPR opt-in.
     Gdpr,
-    /// US state rules requiring a subdivision and a usable signal.
+    /// US state rules requiring a usable signal, including the country-only
+    /// fallback for a missing or unreadable subdivision.
     UsState,
     /// A known location outside configured regulated jurisdictions.
     NonRegulated,
@@ -64,7 +65,7 @@ pub struct Location {
     pub fastly_drop_region: bool,
 }
 
-/// Shared locations. US without subdivision deliberately preserves current policy.
+/// Shared locations. US without a readable subdivision uses the strict US rules.
 pub static LOCATIONS: std::sync::LazyLock<Vec<Location>> = std::sync::LazyLock::new(|| {
     serde_json::from_str(include_str!("fixtures/geo-consent.json"))
         .expect("should parse shared geo cases")
@@ -378,13 +379,13 @@ fn verify_identity(
     let kind = request.kind;
     let identity = request.ec;
     let returning = identity.is_some();
+    // An explicit refusal withdraws a held EC outside GDPR too, including in
+    // non-regulated and unknown jurisdictions; a missing signal never does.
+    let refusal = matches!(signal, Signal::Denied | Signal::Gpc | Signal::GppOptOut);
     let withdrawal = returning
         && match location.policy {
             Policy::Gdpr => signal == Signal::Denied,
-            Policy::UsState => {
-                matches!(signal, Signal::Denied | Signal::Gpc | Signal::GppOptOut)
-            }
-            Policy::NonRegulated | Policy::Unknown => false,
+            Policy::UsState | Policy::NonRegulated | Policy::Unknown => refusal,
         };
     // EC GET is read-only and does not run identity finalization.
     let withdrawal = withdrawal && kind != Kind::EcGet;
@@ -393,7 +394,7 @@ fn verify_identity(
         Policy::UsState => {
             signal.grants_storage() || matches!(signal, Signal::GppUs | Signal::UsPrivacy)
         }
-        Policy::NonRegulated => true,
+        Policy::NonRegulated => !refusal,
         Policy::Unknown => false,
     };
     let ec = cookies(observed);

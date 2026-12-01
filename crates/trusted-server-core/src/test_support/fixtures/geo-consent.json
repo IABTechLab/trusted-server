@@ -32,7 +32,7 @@
     "country": "US",
     "region": null,
     "source": "Located",
-    "policy": "NonRegulated"
+    "policy": "UsState"
   },
   {
     "name": "jp",
@@ -159,7 +159,7 @@
     "region": "",
     "source": "Located",
     "policy": "Unknown",
-    "fastly_policy": "NonRegulated",
+    "fastly_policy": "UsState",
     "fastly_drop_region": true
   },
   {
@@ -168,7 +168,7 @@
     "region": "US-CA",
     "source": "Located",
     "policy": "Unknown",
-    "fastly_policy": "NonRegulated",
+    "fastly_policy": "UsState",
     "fastly_drop_region": true
   },
   {
@@ -211,7 +211,7 @@
     "region": "?",
     "source": "Located",
     "policy": "Unknown",
-    "fastly_policy": "NonRegulated",
+    "fastly_policy": "UsState",
     "fastly_drop_region": true
   },
   {
@@ -220,7 +220,7 @@
     "region": "NO REGION",
     "source": "Located",
     "policy": "Unknown",
-    "fastly_policy": "NonRegulated",
+    "fastly_policy": "UsState",
     "fastly_drop_region": true
   }
 ]

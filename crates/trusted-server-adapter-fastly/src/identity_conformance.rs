@@ -655,14 +655,13 @@ fn verify_country_only_consent_rules() {
                 .to_str()
                 .is_ok_and(|cookie| cookie.starts_with("ts-ec=") && cookie.contains("Max-Age=0"))
         });
-        assert_eq!(
-            expired, gdpr_override,
-            "should honor configured GDPR precedence for withdrawal"
+        assert!(
+            expired,
+            "should expire held EC after explicit refusal regardless of GDPR override"
         );
-        assert_eq!(
-            geo_consent::record_is_live(&adapter.store, &identity),
-            !gdpr_override,
-            "should honor configured withdrawal in authoritative storage"
+        assert!(
+            !geo_consent::record_is_live(&adapter.store, &identity),
+            "should tombstone held identity after explicit refusal regardless of GDPR override"
         );
     }
 }
