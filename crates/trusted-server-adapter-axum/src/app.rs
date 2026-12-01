@@ -18,6 +18,7 @@ use trusted_server_core::auction::{
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 use trusted_server_core::constants::COOKIE_TS_EIDS;
+use trusted_server_core::cookies::extract_cookie_value;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
 use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
 use trusted_server_core::ec::batch_sync::answer_batch_sync_locally;
@@ -128,6 +129,11 @@ impl AppState {
         S: EcKvStore + Clone + Send + Sync + 'static,
     {
         self.ec_graph = Some(Arc::new(move || KvIdentityGraph::new(store.clone())));
+        // Native persistence arrives after the registry is built; advertise it
+        // so the Sourcepoint module enables consent sync.
+        self.registry = Arc::new(
+            IntegrationRegistry::clone(&self.registry).with_identity_graph_available(true),
+        );
     }
 
     fn identity_graph(&self) -> Option<KvIdentityGraph> {
@@ -202,9 +208,11 @@ where
 /// Mirrors the Fastly entry point: `EcContext::default()` leaves jurisdiction
 /// Unknown, which fails the auction consent gate closed even for consented
 /// users. Geo comes from the immutable managed request snapshot. Off, untrusted
-/// or unavailable results remain Unknown unless real consent supplies it. A
-/// malformed EC cookie fails closed before dispatch rather than silently
-/// substituting a context. Consent decoding remains owned by core.
+/// or unavailable results remain Unknown unless real consent supplies it.
+/// Consent decoding remains owned by core, which ignores a malformed `ts-ec`
+/// value. `execute_handler` has already run `gpt_diagnostics::prepare_request`,
+/// which drops non-UTF-8 `Cookie` fields, so a cookie read error here is
+/// defensive. It fails closed rather than substituting a context, as on Fastly.
 fn build_ec_context(
     state: &AppState,
     services: &RuntimeServices,
@@ -239,17 +247,6 @@ fn native_browser_signals(req: &Request) -> (DeviceSignals, bool) {
     (signals, browser)
 }
 
-fn cookie_value(req: &Request, name: &str) -> Option<String> {
-    req.headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(key, _)| key.trim() == name)
-        .map(|(_, value)| value.trim().to_owned())
-}
-
 struct NativeEcRequest {
     context: EcContext,
     graph: Option<KvIdentityGraph>,
@@ -271,7 +268,7 @@ impl NativeEcRequest {
             context,
             graph: state.identity_graph(),
             browser,
-            eids_cookie: cookie_value(req, COOKIE_TS_EIDS),
+            eids_cookie: extract_cookie_value(req, COOKIE_TS_EIDS),
             sharedid: SharedIdRequest::from_request(
                 state.identity.sharedid_storage().cookie_name(),
                 req,
@@ -540,6 +537,9 @@ fn named_routes() -> [NamedRoute; 17] {
     [
         NamedRoute {
             path: trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH,
+            // Claim every method so non-POST requests reach
+            // `prepare_consent_update` and get a local 405 with `Allow: POST`
+            // instead of falling through to the publisher proxy.
             primary_methods: &[
                 Method::GET,
                 Method::POST,
