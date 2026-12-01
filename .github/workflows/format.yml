@@ -129,6 +129,9 @@ jobs:
       - name: Check wasm-safe clock usage in the Cloudflare build (wasm32-unknown-unknown)
         run: scripts/lint-wasm-clock.sh
 
+      - name: Check core production code for nested executors (wasm32-wasip1)
+        run: scripts/lint-core-block-on.sh
+
       - name: Run cargo clippy (Spin — native)
         run: cargo clippy-spin-native
 
