@@ -112,14 +112,10 @@ GET /first-party/click?tsurl=https://advertiser.example.com/landing&tstoken=sign
 **Behavior**:
 
 1. **Validates** the `tstoken` signature
-2. **Appends** `ts-ec` parameter to target URL
+2. **Appends** an available `ts-ec` only when current-request consent permits disclosure
 3. **Issues** 302 redirect to target (browser navigates directly)
-4. **Logs** click metadata:
-   - Target URL base (`tsurl`)
-   - Whether parameters were present
-   - Full reconstructed URL
-   - Referer, User-Agent
-   - EC ID (if available)
+4. **Logs** whether parameters were present and a redacted EC ID (if available),
+   without target URLs, Referer or User-Agent
 
 **Example**:
 
@@ -136,7 +132,7 @@ Click URL in creative:
 </a>
 ```
 
-User clicks → Server responds:
+With an existing EC and current-request disclosure consent, the server responds:
 
 ```
 HTTP/1.1 302 Found
@@ -426,7 +422,8 @@ This ensures downstream endpoints receive consistent IDs even through redirect c
 
 ### Click ID Forwarding
 
-Click redirects also forward EC IDs:
+Click redirects forward an existing EC ID when current-request consent permits
+disclosure:
 
 ```html
 <a
@@ -434,7 +431,7 @@ Click redirects also forward EC IDs:
 ></a>
 ```
 
-User clicks → redirect includes ID:
+With disclosure consent, the redirect includes the ID:
 
 ```
 302 Found
@@ -442,12 +439,21 @@ Location: https://advertiser.example.com?ts-ec=user123
 ```
 
 ::: tip Forwarding Conditions
-EC IDs are only forwarded when:
+Click redirects forward EC IDs only when an ID exists in the request and the
+current request permits both EC use and EID disclosure. TCF requires Purposes 1
+and 4 where applicable; expired consent, GPC, applicable US opt-outs and unknown
+jurisdiction block disclosure. Consent at the time the EC was issued is not
+sufficient.
 
-1. Consent rules permitted the EC ID to be issued (issuance is gated per jurisdiction)
-2. ID exists in request (header/cookie)
-3. Integration hasn't disabled forwarding (`forward_ec_id: false`)
-   :::
+US opt-outs here follow the detected jurisdiction. Country-only US geography
+currently selects `NonRegulated`, so this check alone does not enforce those
+opt-outs when the state is unresolved, including Cloudflare's country-only
+geolocation. The strict US fallback is a separate jurisdiction-policy fix.
+
+When disclosure is denied, the redirect preserves the validated signed target
+and its existing query without appending an EC ID. Content-proxy calls have a
+separate forwarding control, `forward_ec_id: false`.
+:::
 
 ## Configuration
 
@@ -734,8 +740,10 @@ Proxy requests emit detailed logs:
 ```
 proxy: origin response status=200 ct=text/html cl=1234 accept=text/html url=https://...
 proxy: likely pixel detected size=43 url=https://tracker.example.com/p.gif
-click: tsurl=https://advertiser.example.com had_params=true target=... referer=... ua=... tsid=...
+redirect params_present=true ec_id=aaaaaaaa…
 ```
+
+The click redirect log omits target URLs, Referer, User-Agent and the full EC ID.
 
 ### Diagnostic Headers
 
