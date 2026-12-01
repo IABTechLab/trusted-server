@@ -46,7 +46,7 @@ use crate::outbound::{
 use crate::platform::RuntimeServices;
 use crate::settings::{IntegrationConfig, Settings};
 
-const SOURCEPOINT_INTEGRATION_ID: &str = "sourcepoint";
+pub(crate) const SOURCEPOINT_INTEGRATION_ID: &str = "sourcepoint";
 const SOURCEPOINT_CDN_HOST: &str = "cdn.privacy-mgmt.com";
 const SOURCEPOINT_CDN_PREFIX: &str = "/integrations/sourcepoint/cdn";
 const SOURCEPOINT_SITE_DATA_PATH: &str = "/mms/v2/get_site_data";
@@ -309,6 +309,14 @@ fn validate_auth_cookie_name(value: &str) -> Result<(), ValidationError> {
 
     Ok(())
 }
+
+/// Document-state marker: this deployment can reconcile consent snapshots.
+///
+/// Seeded by the HTML processor when the adapter supplied an EC identity graph,
+/// so the browser module posts to `/_ts/consent` only where the endpoint can
+/// answer `204`. Cookie mirroring does not depend on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConsentSyncAvailable;
 
 struct SourcepointIntegration {
     config: Arc<SourcepointConfig>,
@@ -1077,10 +1085,14 @@ impl IntegrationHeadInjector for SourcepointIntegration {
         SOURCEPOINT_INTEGRATION_ID
     }
 
-    fn head_inserts(&self, _ctx: &IntegrationHtmlContext<'_>) -> Vec<String> {
+    fn head_inserts(&self, ctx: &IntegrationHtmlContext<'_>) -> Vec<String> {
+        let sync_consent = ctx
+            .document_state
+            .get::<ConsentSyncAvailable>(SOURCEPOINT_INTEGRATION_ID)
+            .is_some();
         let mut inserts = vec![format!(
-            "<script>window.__tsjs_sourcepoint={{\"rewriteSdk\":{}}};</script>",
-            self.config.rewrite_sdk
+            "<script>window.__tsjs_sourcepoint={{\"rewriteSdk\":{},\"syncConsent\":{}}};</script>",
+            self.config.rewrite_sdk, sync_consent
         )];
 
         if !self.config.rewrite_sdk {
@@ -2463,8 +2475,9 @@ mod tests {
 
         let config_script = &inserts[0];
         assert!(
-            config_script.contains("window.__tsjs_sourcepoint={\"rewriteSdk\":true}"),
-            "should emit rewrite SDK config script: {config_script}"
+            config_script
+                .contains("window.__tsjs_sourcepoint={\"rewriteSdk\":true,\"syncConsent\":false}"),
+            "should emit rewrite SDK config without consent sync: {config_script}"
         );
 
         let trap_script = &inserts[1];
@@ -2524,12 +2537,34 @@ mod tests {
             "should emit only config script when rewrite_sdk is false"
         );
         assert!(
-            inserts[0].contains("window.__tsjs_sourcepoint={\"rewriteSdk\":false}"),
+            inserts[0]
+                .contains("window.__tsjs_sourcepoint={\"rewriteSdk\":false,\"syncConsent\":false}"),
             "should flag rewriteSdk false"
         );
         assert!(
             !inserts[0].contains("Object.defineProperty"),
             "should not emit runtime trap when rewrite_sdk is disabled"
+        );
+    }
+
+    #[test]
+    fn head_injector_enables_consent_sync_only_with_an_identity_graph() {
+        let integration = SourcepointIntegration::new(Arc::new(config(true)));
+        let document_state = IntegrationDocumentState::default();
+        document_state.get_or_insert_with(SOURCEPOINT_INTEGRATION_ID, || ConsentSyncAvailable);
+        let ctx = IntegrationHtmlContext {
+            request_host: "ts.example.com",
+            request_scheme: "https",
+            origin_host: "origin.example.com",
+            document_state: &document_state,
+        };
+
+        let inserts = integration.head_inserts(&ctx);
+        assert!(
+            inserts[0]
+                .contains("window.__tsjs_sourcepoint={\"rewriteSdk\":true,\"syncConsent\":true}"),
+            "should enable consent sync where the deployment can reconcile it: {}",
+            inserts[0]
         );
     }
 

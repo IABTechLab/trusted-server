@@ -32,7 +32,7 @@ describe('Sourcepoint GPP cookie bridge', () => {
       .fn<typeof window.fetch>()
       .mockResolvedValue({ status: 204, body: null } as Response);
     Object.defineProperty(window, 'fetch', { configurable: true, value: fetchMock });
-    Object.assign(window, { __tsjs_sourcepoint: { rewriteSdk: false } });
+    Object.assign(window, { __tsjs_sourcepoint: { rewriteSdk: false, syncConsent: true } });
   });
 
   afterEach(() => {
@@ -145,6 +145,18 @@ describe('Sourcepoint GPP cookie bridge', () => {
     } finally {
       loading.mockRestore();
     }
+  });
+
+  it('mirrors cookies without posting when the deployment cannot sync consent', async () => {
+    Object.assign(window, { __tsjs_sourcepoint: { rewriteSdk: false } });
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    module = await import('../../../src/integrations/sourcepoint');
+    vendor.change(ready('synthetic-gpp-opt-out', [7]));
+    window.dispatchEvent(new Event('focus'));
+    expect(cookie('__gpp')).toBe('synthetic-gpp-opt-out');
+    expect(cookie('_ts_gpp_src')).toBe('sp');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('captures a late GPP publication after the legacy startup retry expired', async () => {

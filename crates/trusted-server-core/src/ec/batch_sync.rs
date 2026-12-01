@@ -45,7 +45,6 @@ const MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
 
 use super::kv_types::MAX_UID_LENGTH;
 
-#[async_trait::async_trait(?Send)]
 trait BatchSyncWriter {
     async fn upsert_partner_id_if_exists(
         &self,
@@ -55,7 +54,6 @@ trait BatchSyncWriter {
     ) -> Result<UpsertResult, Report<TrustedServerError>>;
 }
 
-#[async_trait::async_trait(?Send)]
 impl BatchSyncWriter for KvIdentityGraph {
     async fn upsert_partner_id_if_exists(
         &self,
@@ -178,8 +176,8 @@ pub fn answer_batch_sync_locally(req: &Request<EdgeBody>) -> Response<EdgeBody> 
     }
 }
 
-async fn handle_batch_sync_with_writer(
-    writer: &dyn BatchSyncWriter,
+async fn handle_batch_sync_with_writer<W: BatchSyncWriter>(
+    writer: &W,
     registry: &PartnerRegistry,
     rate_limiter: &dyn RateLimiter,
     req: Request<EdgeBody>,
@@ -253,8 +251,8 @@ async fn handle_batch_sync_with_writer(
 
 /// Processes mappings for one partner, rejecting all of them when an enabled
 /// identity provider owns the partner's source (spec §8.5).
-async fn process_mappings_for_partner(
-    writer: &dyn BatchSyncWriter,
+async fn process_mappings_for_partner<W: BatchSyncWriter>(
+    writer: &W,
     partner_id: &str,
     provider_owned: bool,
     mappings: &[SyncMapping],
@@ -281,8 +279,8 @@ async fn process_mappings_for_partner(
 /// group. On infrastructure failure, the failing group and all unprocessed
 /// valid groups are rejected as unavailable; already validated invalid inputs
 /// keep their specific errors. Errors are sorted by original input index.
-async fn process_mappings(
-    writer: &dyn BatchSyncWriter,
+async fn process_mappings<W: BatchSyncWriter>(
+    writer: &W,
     partner_id: &str,
     mappings: &[SyncMapping],
 ) -> (usize, Vec<MappingError>) {
@@ -513,7 +511,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait(?Send)]
     impl BatchSyncWriter for MockWriter {
         async fn upsert_partner_id_if_exists(
             &self,
