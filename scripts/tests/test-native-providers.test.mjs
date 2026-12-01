@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import {
   dockerEnvironment,
   envelope,
+  failureEvidence,
   fixtureEnvelope,
   images,
   isolatedEnvironment,
@@ -90,6 +91,24 @@ test('binary environment never inherits real credentials, proxy settings, or end
     if (previous === undefined) delete process.env.AWS_SESSION_TOKEN
     else process.env.AWS_SESSION_TOKEN = previous
   }
+})
+
+test('provider failure evidence requires its cause and no secret value', () => {
+  const cause =
+    'startup secrets: trusted_server_secrets: missing resource or version'
+  const log = `ERROR trusted-server-adapter-axum failed: ${cause}\n`
+  assert.ok(failureEvidence(log, cause, 'B'))
+  assert.ok(!failureEvidence('ERROR binding file unreadable\n', cause, 'B'))
+  assert.ok(
+    !failureEvidence(
+      `${log}synthetic-ec-passphrase-32-bytes-minimum-B`,
+      cause,
+      'B'
+    )
+  )
+  assert.ok(
+    !failureEvidence(`${log}{ "password": "synthetic-admin-B" }`, cause, 'B')
+  )
 })
 
 test('only the two independently pinned provider services are selected', () => {
