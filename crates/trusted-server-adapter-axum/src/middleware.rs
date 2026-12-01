@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
-use edgezero_core::http::{HeaderValue, Response};
+use edgezero_core::http::{HeaderValue, Response, StatusCode};
 use edgezero_core::middleware::{Middleware, Next};
 use trusted_server_core::auth::enforce_basic_auth;
 use trusted_server_core::constants::{
@@ -61,6 +61,7 @@ impl Middleware for SanitizeRequestMiddleware {
 ///
 /// Geo headers reflect the same immutable managed outcome used by handlers,
 /// without resolving the provider during finalization. Missing detail is omitted.
+/// 401 responses carry no Geo (see [`resolve_geo_for_response`]).
 /// `X-TS-Version` carries the compiled-in git version. The
 /// Fastly-specific headers (`X-TS-Fastly-Version`, `X-TS-ENV`) are skipped
 /// because the corresponding env vars are not set in a local dev context.
@@ -94,8 +95,26 @@ impl Middleware for FinalizeResponseMiddleware {
             Err(error) => handler_error_response(error)?,
         };
         creative_error_privacy.apply(&mut response);
-        apply_finalize_headers(&self.settings, geo.as_ref(), &mut response);
+        let geo = resolve_geo_for_response(&response, geo.as_ref());
+        apply_finalize_headers(&self.settings, geo, &mut response);
         Ok(response)
+    }
+}
+
+/// The geo a response's headers report: none for a 401, the request's `geo` otherwise.
+///
+/// Authentication rejections (401) carry no geo, so geo data never reaches an
+/// unauthenticated caller. The rule applies by status, so origin-forwarded and
+/// handler-produced 401s are covered as well as [`AuthMiddleware`] challenges.
+/// This matches the Fastly adapter's rule of the same name.
+pub(crate) fn resolve_geo_for_response<'geo>(
+    response: &Response,
+    geo: Option<&'geo GeoInfo>,
+) -> Option<&'geo GeoInfo> {
+    if response.status() == StatusCode::UNAUTHORIZED {
+        None
+    } else {
+        geo
     }
 }
 
@@ -195,7 +214,7 @@ mod tests {
 
     use edgezero_core::body::Body;
     use edgezero_core::context::RequestContext;
-    use edgezero_core::http::{Method, StatusCode, request_builder, response_builder};
+    use edgezero_core::http::{Method, request_builder, response_builder};
     use edgezero_core::middleware::Next;
     use edgezero_core::params::PathParams;
     use futures::executor::block_on;
@@ -351,6 +370,47 @@ mod tests {
         assert_eq!(response.headers()["x-geo-info-available"], "false");
         assert!(!response.headers().contains_key("x-geo-country"));
         assert!(!response.headers().contains_key("x-geo-region"));
+    }
+
+    #[test]
+    fn withholds_geo_from_a_401_and_keeps_it_on_other_statuses() {
+        let settings = settings_with_response_headers(vec![]);
+        let geo = GeoInfo::country_region("US", Some("CA".to_owned()));
+
+        let mut unauthorized = empty_response();
+        *unauthorized.status_mut() = StatusCode::UNAUTHORIZED;
+        let resolved = resolve_geo_for_response(&unauthorized, Some(&geo));
+        assert!(
+            resolved.is_none(),
+            "should withhold the request geo from a 401"
+        );
+        apply_finalize_headers(&settings, resolved, &mut unauthorized);
+        assert_eq!(
+            unauthorized.headers()["x-geo-info-available"],
+            "false",
+            "should report geo unavailable on a 401"
+        );
+        for name in ["x-geo-country", "x-geo-region"] {
+            assert!(
+                !unauthorized.headers().contains_key(name),
+                "should omit {name} from a 401"
+            );
+        }
+
+        for status in [
+            StatusCode::OK,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let mut response = empty_response();
+            *response.status_mut() = status;
+            assert_eq!(
+                resolve_geo_for_response(&response, Some(&geo)),
+                Some(&geo),
+                "should keep the request geo on a {status} response"
+            );
+        }
     }
 
     #[test]

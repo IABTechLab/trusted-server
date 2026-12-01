@@ -28,6 +28,8 @@ const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
 const EC_PASSPHRASE: &str = "native-ec-passphrase-32-bytes-example";
 const FORWARDER_AUTH_HEADER: &str = "x-ts-forwarder-auth";
 const FORWARDER_SECRET: &str = "native-forwarder-secret-32-bytes-example";
+// Under the 32-byte minimum, and unique so any logged copy is detectable.
+const SHORT_EC_PASSPHRASE: &str = "SENTINEL-short-ec-7f3a";
 
 struct Prepared {
     workspace: TempDir,
@@ -305,6 +307,7 @@ impl Running {
                     PROXY_SECRET,
                     EC_PASSPHRASE,
                     FORWARDER_SECRET,
+                    SHORT_EC_PASSPHRASE,
                 ] {
                     assert!(!log.contains(secret), "should not log secret values");
                 }
@@ -338,7 +341,9 @@ impl Drop for Running {
 }
 
 fn reserve_port() -> tokio::net::TcpSocket {
-    // A listening reservation can satisfy another test's negative startup probe.
+    // Bind without listening so another test's startup probe cannot connect.
+    // The caller drops this socket after reading the port, so the child gets a
+    // free ephemeral port, not a held reservation; parallel tests can still race.
     let socket = tokio::net::TcpSocket::new_v4().expect("should create port reservation");
     socket
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -478,7 +483,8 @@ fn prepared_envelope_serves_real_health_tsjs_and_rewritten_page() {
             .expect("should serve script content type")
             .to_str()
             .expect("should read content type")
-            .contains("javascript")
+            .contains("javascript"),
+        "should serve the injected TSJS URL as JavaScript"
     );
     assert!(
         successful_body(response).len() > 100,
@@ -519,7 +525,7 @@ fn missing_prepared_store_exits_and_invalid_inputs_serve_the_failure_router() {
     let mut invalid = Prepared::new(&origin.base_url);
     invalid
         .secrets
-        .insert("native_ec".to_owned(), "short".to_owned());
+        .insert("native_ec".to_owned(), SHORT_EC_PASSPHRASE.to_owned());
     invalid
         .spawn(false)
         .unavailable("Trusted Server initialization failed");
@@ -573,14 +579,19 @@ fn managed_post_bodies_reach_buffered_api_handlers_and_keep_their_limits() {
         .json(&json!({"adUnits": []}))
         .send()
         .expect("should submit a lazy managed auction body");
-    assert_eq!(auction.status().as_u16(), 200);
+    assert_eq!(
+        auction.status().as_u16(),
+        200,
+        "should buffer and answer the managed auction body"
+    );
     let auction: Value = auction
         .json()
         .expect("should receive a real OpenRTB no-bid response");
     assert!(
         auction
             .get("seatbid")
-            .is_none_or(|bids| bids.as_array().is_some_and(Vec::is_empty))
+            .is_none_or(|bids| bids.as_array().is_some_and(Vec::is_empty)),
+        "should return no bids without configured providers: {auction}"
     );
     let signed = client
         .post(format!("{}/first-party/sign", app.base_url()))
@@ -607,7 +618,11 @@ fn managed_post_bodies_reach_buffered_api_handlers_and_keep_their_limits() {
         .json(&json!({"payload": "x".repeat(4096), "signature": "invalid", "kid": "fixture"}))
         .send()
         .expect("should reject the bounded API upload");
-    assert_eq!(oversized.status().as_u16(), 413);
+    assert_eq!(
+        oversized.status().as_u16(),
+        413,
+        "should reject an API body over its buffer limit"
+    );
 }
 
 #[test]
@@ -618,7 +633,10 @@ fn running_snapshot_is_immutable_and_restart_adopts_config_and_secret() {
     let mut app = fixture.spawn(false);
     app.ready();
     let client = client();
-    assert!(page(&client, &app.base_url()).contains("snapshot-first"));
+    assert!(
+        page(&client, &app.base_url()).contains("snapshot-first"),
+        "should serve the first prepared origin"
+    );
     fixture.data["publisher"]["origin_url"] = json!(second.base_url);
     fixture.secrets.insert(
         "native_admin".to_owned(),
@@ -638,17 +656,22 @@ fn running_snapshot_is_immutable_and_restart_adopts_config_and_secret() {
             .expect("should authorize old snapshot password")
             .status()
             .as_u16(),
-        200
+        200,
+        "should keep authorizing the startup password"
     );
     assert_eq!(
         client
             .get(&protected)
             .basic_auth("admin", fixture.secrets.get("native_admin"))
             .send()
-            .expect("should reject unpublished child secret change")
+            .expect("should send the replacement password")
             .status()
             .as_u16(),
-        401
+        401,
+        // A running child's environment cannot change, so this half only sets
+        // up restart adoption below. Provider acceptance in
+        // scripts/test-native-providers.mjs covers running secret immutability.
+        "should not know the replacement password before restart"
     );
     drop(app);
     let mut app = fixture.spawn(false);
@@ -666,7 +689,8 @@ fn running_snapshot_is_immutable_and_restart_adopts_config_and_secret() {
             .expect("should reject superseded password")
             .status()
             .as_u16(),
-        401
+        401,
+        "should reject the superseded password after restart"
     );
     assert_eq!(
         client
@@ -676,7 +700,8 @@ fn running_snapshot_is_immutable_and_restart_adopts_config_and_secret() {
             .expect("should authorize restarted secret")
             .status()
             .as_u16(),
-        200
+        200,
+        "should adopt the replacement password after restart"
     );
 }
 
@@ -700,7 +725,10 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
         .expect("should send untrusted forwarding assertions");
     let body = successful_body(response);
     assert_rewrite(&body, &app.base_url(), &origin.base_url);
-    assert!(!body.contains("https://spoof.example.com/asset"));
+    assert!(
+        !body.contains("https://spoof.example.com/asset"),
+        "should ignore a direct spoofed public origin"
+    );
     drop(app);
 
     let mut app = fixture.spawn(true);
@@ -764,8 +792,14 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
             "https://beta.publisher.example.com",
             &origin.base_url,
         );
-        assert!(!alpha_body.contains("https://beta.publisher.example.com/asset"));
-        assert!(!beta_body.contains("https://alpha.publisher.example.com/asset"));
+        assert!(
+            !alpha_body.contains("https://beta.publisher.example.com/asset"),
+            "should not leak beta's public origin to alpha"
+        );
+        assert!(
+            !beta_body.contains("https://alpha.publisher.example.com/asset"),
+            "should not leak alpha's public origin to beta"
+        );
     });
     assert_rewrite(
         &page(&alpha_client, &alpha.base_url),
@@ -922,7 +956,11 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
             .body("[\"synthetic-action\"]")
             .send()
             .expect("should forward action after truncated POST");
-        assert_eq!(successful_body(response), "0:{\"accepted\":true}\n");
+        assert_eq!(
+            successful_body(response),
+            "0:{\"accepted\":true}\n",
+            "should return the origin's action result"
+        );
         let body = successful_body(
             client
                 .get(format!("{}/api/data", app.base_url()))
@@ -931,7 +969,8 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
         );
         assert_eq!(
             serde_json::from_str::<Value>(&body).expect("should retain API JSON"),
-            json!({"native": "transport-sequence"})
+            json!({"native": "transport-sequence"}),
+            "should return the origin's API body after the action"
         );
     }
     let received = origin
@@ -947,6 +986,14 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
             .count(),
         3,
         "should deliver three complete action bodies despite preceding truncated POST"
+    );
+    assert_eq!(
+        received
+            .iter()
+            .filter(|request| request.path == "/action")
+            .count(),
+        3,
+        "should never deliver the aborted upload as a complete action"
     );
 }
 
@@ -1015,7 +1062,8 @@ fn real_nextjs_action_and_api_after_truncated_post() {
             .expect("should redirect from action")
             .to_str()
             .expect("should read action redirect")
-            .contains("action=accepted")
+            .contains("action=accepted"),
+        "should redirect to the accepted action page"
     );
     let body = successful_body(
         client
@@ -1025,6 +1073,7 @@ fn real_nextjs_action_and_api_after_truncated_post() {
     );
     assert_eq!(
         serde_json::from_str::<Value>(&body).expect("should parse real API response"),
-        json!({"native": "real-nextjs-api"})
+        json!({"native": "real-nextjs-api"}),
+        "should return the real Next.js API body"
     );
 }
