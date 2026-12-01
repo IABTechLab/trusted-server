@@ -14,9 +14,12 @@ use crate::http_util::{RequestInfo, read_request_body};
 use crate::platform::RuntimeServices;
 use crate::response_privacy::enforce_terminal_private_cache_privacy;
 
+/// Same-origin path the Sourcepoint module posts consent snapshots to.
 pub const CONSENT_UPDATE_PATH: &str = "/_ts/consent";
-// Two browser-cookie-sized signals plus their JSON representation. This is a
-// consent-only transport, not another general auction or identity payload.
+/// Upper bound, in bytes, on a consent snapshot request body.
+///
+/// Two browser-cookie-sized signals plus their JSON representation. This is a
+/// consent-only transport, not another general auction or identity payload.
 pub const MAX_CONSENT_UPDATE_BODY_BYTES: usize = 16 * 1024;
 
 #[derive(Deserialize)]
@@ -268,12 +271,18 @@ mod tests {
                 "should preserve the shared status for {}",
                 expectation.name()
             );
-            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "should not set cookies when rejecting {}",
+                expectation.name()
+            );
             assert!(
                 response.headers()[header::CACHE_CONTROL]
                     .to_str()
                     .expect("should emit a private cache policy")
-                    .contains("no-store")
+                    .contains("no-store"),
+                "should keep the rejection out of caches for {}",
+                expectation.name()
             );
         }
     }
@@ -286,21 +295,53 @@ mod tests {
             HeaderValue::from_str(&format!(
                 "__gpp=synthetic-later-state; __gpp_sid=2; us_privacy=1YNN; ts-ec={EC}"
             ))
-            .expect("fixture cookie"),
+            .expect("should build the fixture cookie header"),
         );
         req.headers_mut()
             .insert("sec-gpc", HeaderValue::from_static("1"));
         let req = prepare_consent_update(&noop_services(), req)
             .await
-            .expect("valid snapshot");
+            .expect("should accept the valid snapshot");
         let cookies = crate::cookies::handle_request_cookies(&req)
-            .expect("cookies")
-            .expect("jar");
-        assert_eq!(cookies.get("__gpp").expect("GPP").value(), GPP);
-        assert_eq!(cookies.get("__gpp_sid").expect("sections").value(), "7");
-        assert_eq!(cookies.get("ts-ec").expect("identity").value(), EC);
-        assert_eq!(cookies.get("us_privacy").expect("legacy").value(), "1YNN");
-        assert_eq!(req.headers()["sec-gpc"], "1");
+            .expect("should parse the request cookies")
+            .expect("should carry a cookie jar");
+        assert_eq!(
+            cookies
+                .get("__gpp")
+                .expect("should carry the GPP cookie")
+                .value(),
+            GPP,
+            "should replace __gpp with the snapshot"
+        );
+        assert_eq!(
+            cookies
+                .get("__gpp_sid")
+                .expect("should carry the GPP section cookie")
+                .value(),
+            "7",
+            "should replace __gpp_sid with the snapshot sections"
+        );
+        assert_eq!(
+            cookies
+                .get("ts-ec")
+                .expect("should preserve the EC cookie")
+                .value(),
+            EC,
+            "should preserve the EC cookie"
+        );
+        assert_eq!(
+            cookies
+                .get("us_privacy")
+                .expect("should preserve the us_privacy cookie")
+                .value(),
+            "1YNN",
+            "should preserve the us_privacy signal"
+        );
+        assert_eq!(
+            req.headers()["sec-gpc"],
+            "1",
+            "should preserve the GPC header"
+        );
     }
 
     #[tokio::test]
@@ -318,13 +359,22 @@ mod tests {
         );
         let req = prepare_consent_update(&noop_services(), req)
             .await
-            .expect("missing snapshot");
+            .expect("should accept the missing-signal snapshot");
         let jar = crate::cookies::handle_request_cookies(&req)
-            .expect("cookies")
-            .expect("jar");
-        assert!(jar.get("__gpp").is_none());
-        assert!(jar.get("__gpp_sid").is_none());
-        assert!(jar.get("ordinary").is_some());
+            .expect("should parse the request cookies")
+            .expect("should carry a cookie jar");
+        assert!(
+            jar.get("__gpp").is_none(),
+            "should drop the stale __gpp cookie"
+        );
+        assert!(
+            jar.get("__gpp_sid").is_none(),
+            "should drop the stale __gpp_sid cookie"
+        );
+        assert!(
+            jar.get("ordinary").is_some(),
+            "should keep unrelated cookies"
+        );
     }
 
     #[tokio::test]
@@ -339,8 +389,12 @@ mod tests {
             let response =
                 prepare_consent_update(&noop_services(), request(Method::POST, origin, snapshot()))
                     .await
-                    .expect_err("must reject origin");
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                    .expect_err("should reject the origin");
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "should forbid origin {origin:?}"
+            );
         }
     }
 
@@ -349,12 +403,24 @@ mod tests {
         for method in [Method::GET, Method::OPTIONS, Method::HEAD] {
             let response = prepare_consent_update(
                 &noop_services(),
-                request(method, Some("https://publisher.example"), snapshot()),
+                request(
+                    method.clone(),
+                    Some("https://publisher.example"),
+                    snapshot(),
+                ),
             )
             .await
-            .expect_err("must reject method");
-            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-            assert_eq!(response.headers()[header::ALLOW], "POST");
+            .expect_err("should reject the method");
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "should reject {method} locally"
+            );
+            assert_eq!(
+                response.headers()[header::ALLOW],
+                "POST",
+                "should advertise POST for {method}"
+            );
         }
     }
 
@@ -373,8 +439,12 @@ mod tests {
                 request(Method::POST, Some("https://publisher.example"), body),
             )
             .await
-            .expect_err("must reject snapshot");
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            .expect_err("should reject the snapshot");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "should reject a malformed or inconsistent snapshot"
+            );
         }
     }
 
@@ -386,7 +456,7 @@ mod tests {
             request(Method::POST, Some("https://publisher.example"), snapshot()),
         )
         .await
-        .expect("valid snapshot");
+        .expect("should accept the valid snapshot");
         let graph = KvIdentityGraph::in_memory("consent-test");
         let mut ec = EcContext::new_for_test_with_ip(
             None,
@@ -410,9 +480,16 @@ mod tests {
             &mut response,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(ec.ec_value().is_none());
-        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "should acknowledge the grant"
+        );
+        assert!(ec.ec_value().is_none(), "should not mint an identity");
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should not issue an EC cookie"
+        );
     }
 
     #[tokio::test]
@@ -433,7 +510,7 @@ mod tests {
         original
             .generate_if_needed(&settings, Some(&graph))
             .await
-            .expect("fixture identity");
+            .expect("should generate the fixture identity");
         // The row is written by the page-load commit, not by generation.
         original.set_navigation_permit(crate::ec::page_load::NavigationPermit::for_test());
         ec_finalize_response(
@@ -449,7 +526,10 @@ mod tests {
             &mut Response::new(EdgeBody::empty()),
         )
         .await;
-        let id = original.ec_value().expect("fixture ID").to_owned();
+        let id = original
+            .ec_value()
+            .expect("should hold the fixture EC ID")
+            .to_owned();
         let mut req = request(
             Method::POST,
             Some("https://publisher.example"),
@@ -460,20 +540,21 @@ mod tests {
         req.headers_mut().insert(
             header::COOKIE,
             HeaderValue::from_str(&format!("ts-ec={id}; __gpp={GPP}; __gpp_sid=7"))
-                .expect("fixture cookie"),
+                .expect("should build the fixture cookie header"),
         );
         let req = prepare_consent_update(&services, req)
             .await
-            .expect("valid opt-out");
+            .expect("should accept the opt-out snapshot");
         let geo = crate::geo::GeoInfo::country_region("US", Some("TN".into()));
         let mut ec = EcContext::read_from_request_with_geo(&settings, &req, &services, Some(&geo))
-            .expect("consent context");
+            .expect("should build the consent context");
         assert_eq!(
             ec.consent()
                 .gpp
                 .as_ref()
                 .and_then(|gpp| gpp.us_sale_opt_out),
-            Some(true)
+            Some(true),
+            "should read the opt-out from the snapshot, not the later cookies"
         );
         let mut response = handle_consent_update(&req, Some(&graph));
         ec_finalize_response(
@@ -489,16 +570,21 @@ mod tests {
             &mut response,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "should acknowledge the persisted withdrawal"
+        );
         assert!(
             !graph
                 .get(&id)
                 .await
-                .expect("read")
-                .expect("tombstone")
+                .expect("should read the identity row")
+                .expect("should keep the tombstoned row")
                 .0
                 .consent
-                .ok
+                .ok,
+            "should tombstone the existing row"
         );
 
         // A concurrent older grant may arrive after withdrawal. This endpoint
@@ -509,7 +595,7 @@ mod tests {
             request(Method::POST, Some("https://publisher.example"), snapshot()),
         )
         .await
-        .expect("grant snapshot");
+        .expect("should accept the grant snapshot");
         let mut late = EcContext::new_for_test(
             Some(id.clone()),
             ConsentContext {
@@ -535,11 +621,12 @@ mod tests {
             !graph
                 .get(&id)
                 .await
-                .expect("read")
-                .expect("tombstone")
+                .expect("should read the identity row")
+                .expect("should keep the tombstoned row")
                 .0
                 .consent
-                .ok
+                .ok,
+            "should not restore the tombstoned row for a later grant"
         );
         assert!(
             response
@@ -550,7 +637,8 @@ mod tests {
                     value.to_str().is_ok_and(|value| {
                         !value.starts_with("ts-ec=") || value.contains("Max-Age=0")
                     })
-                })
+                }),
+            "should not issue a live EC cookie after withdrawal"
         );
     }
 
@@ -558,8 +646,12 @@ mod tests {
     async fn bounds_snapshot_body_before_parsing() {
         let response = prepare_consent_update(&noop_services(), request(Method::POST, Some("https://publisher.example"), serde_json::json!({
             "gppString": "x".repeat(MAX_CONSENT_UPDATE_BODY_BYTES + 1), "applicableSections": [7]
-        }))).await.expect_err("oversized snapshot");
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }))).await.expect_err("should reject the oversized snapshot");
+        assert_eq!(
+            response.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "should bound the body before parsing"
+        );
     }
 
     #[tokio::test]
@@ -569,9 +661,13 @@ mod tests {
             request(Method::POST, Some("https://publisher.example"), snapshot()),
         )
         .await
-        .expect("valid snapshot");
+        .expect("should accept the valid snapshot");
         let mut response = handle_consent_update(&req, None);
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "should not acknowledge without a store"
+        );
         let mut settings = create_test_settings();
         settings
             .response_headers
@@ -582,8 +678,11 @@ mod tests {
         );
         let cache = response.headers()[header::CACHE_CONTROL]
             .to_str()
-            .expect("cache policy");
-        assert!(cache.contains("private") && cache.contains("no-store"));
+            .expect("should emit a cache policy");
+        assert!(
+            cache.contains("private") && cache.contains("no-store"),
+            "should keep the failure private and uncached: {cache}"
+        );
     }
 
     #[tokio::test]
@@ -594,7 +693,7 @@ mod tests {
             request(Method::POST, Some("https://publisher.example"), snapshot()),
         )
         .await
-        .expect("valid snapshot");
+        .expect("should accept the valid snapshot");
         let graph = KvIdentityGraph::failing("unavailable-test-store");
         let mut ec = EcContext::new_for_test(
             Some(EC.to_owned()),
