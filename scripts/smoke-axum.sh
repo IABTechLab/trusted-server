@@ -52,11 +52,11 @@ sed \
         --yes \
         --no-diff
 )
-ENVELOPE=$(jq --exit-status --raw-output \
-    '.trusted_server_config' \
-    "$WORKSPACE/.edgezero/local-config-trusted_server_config.json")
+PREPARED_CONFIG_DIR="$WORKSPACE/.edgezero"
+EMPTY_CONFIG_DIR="$WORKSPACE/empty-config"
+mkdir -p "$EMPTY_CONFIG_DIR"
 
-# Starts Axum with the given config and secret values, or fails at startup.
+# Starts Axum with the given prepared config dir and secret values, or fails at startup.
 #
 # Without `expected_diagnostic` the publisher page must answer 200 through
 # the stub origin. With it, startup must fail: Axum exits non-zero before it
@@ -64,7 +64,7 @@ ENVELOPE=$(jq --exit-status --raw-output \
 run_case() {
     local case_name="$1"
     local port="$2"
-    local config_value="$3"
+    local config_dir="$3"
     local handler_value="$4"
     local proxy_value="$5"
     local ec_value="$6"
@@ -78,16 +78,21 @@ run_case() {
         -u "$SMOKE_HANDLER_ENV"
         -u "$SMOKE_PROXY_ENV"
         -u "$SMOKE_EC_ENV"
+        -u EDGEZERO__SECRETS__HANDLER_PASSWORD
+        -u EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET
+        -u EDGEZERO__SECRETS__EC_PASSPHRASE
     )
-    [ -z "$config_value" ] || env_args+=("$SMOKE_CONFIG_ENV=$config_value")
-    [ -z "$handler_value" ] || env_args+=("$SMOKE_HANDLER_ENV=$handler_value")
-    [ -z "$proxy_value" ] || env_args+=("$SMOKE_PROXY_ENV=$proxy_value")
-    [ -z "$ec_value" ] || env_args+=("$SMOKE_EC_ENV=$ec_value")
+    [ -z "$handler_value" ] || env_args+=("EDGEZERO__SECRETS__HANDLER_PASSWORD=$handler_value")
+    [ -z "$proxy_value" ] || env_args+=("EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET=$proxy_value")
+    [ -z "$ec_value" ] || env_args+=("EDGEZERO__SECRETS__EC_PASSPHRASE=$ec_value")
 
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
 
     "${env_args[@]}" \
+        EDGEZERO__ADAPTER__HOST="127.0.0.1" \
         EDGEZERO__ADAPTER__PORT="$port" \
+        EDGEZERO__ADAPTER__CONFIG_DIR="$config_dir" \
+        EDGEZERO__LOGGING__LEVEL="info" \
         "$AXUM_BINARY" >"$log_path" 2>&1 &
     APP_PID=$!
 
@@ -129,19 +134,19 @@ assert_startup_failure() {
     smoke_wait_log "$log_path" "$expected_diagnostic"
 }
 
-run_case missing-config "$BASE_PORT" "" \
+run_case missing-config "$BASE_PORT" "$EMPTY_CONFIG_DIR" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" \
-    "env var '$SMOKE_CONFIG_ENV' not set"
-run_case missing-handler "$((BASE_PORT + 1))" "$ENVELOPE" \
+    "startup config: trusted_server_config: required snapshot missing"
+run_case missing-handler "$((BASE_PORT + 1))" "$PREPARED_CONFIG_DIR" \
     "" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" \
-    "failed to resolve secret reference at \`handlers[0].password\`"
-run_case missing-proxy "$((BASE_PORT + 2))" "$ENVELOPE" \
+    "a required app-config secret is missing in trusted_server_secrets"
+run_case missing-proxy "$((BASE_PORT + 2))" "$PREPARED_CONFIG_DIR" \
     "$SMOKE_HANDLER_VALUE" "" "$SMOKE_EC_VALUE" \
-    "failed to resolve secret reference at \`publisher.proxy_secret\`"
-run_case missing-ec "$((BASE_PORT + 3))" "$ENVELOPE" \
+    "a required app-config secret is missing in trusted_server_secrets"
+run_case missing-ec "$((BASE_PORT + 3))" "$PREPARED_CONFIG_DIR" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "" \
-    "failed to resolve secret reference at \`ec.passphrase\`"
-run_case positive "$POSITIVE_PORT" "$ENVELOPE" \
+    "a required app-config secret is missing in trusted_server_secrets"
+run_case positive "$POSITIVE_PORT" "$PREPARED_CONFIG_DIR" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE"
 
 echo "Axum first-success smoke passed"

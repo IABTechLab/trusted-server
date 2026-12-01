@@ -20,7 +20,14 @@ fn main() {
             })
         })
     }) {
-        log::error!("trusted-server-adapter-axum failed: {error:#}");
+        if log::log_enabled!(log::Level::Error) {
+            log::error!("trusted-server-adapter-axum failed: {error:#}");
+        } else {
+            #[allow(clippy::print_stderr)]
+            {
+                eprintln!("trusted-server-adapter-axum failed: {error:#}");
+            }
+        }
         std::process::exit(1);
     }
 }

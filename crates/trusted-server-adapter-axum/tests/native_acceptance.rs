@@ -102,6 +102,10 @@ impl Prepared {
     }
 
     fn spawn(&self, trusted_proxy: bool) -> Running {
+        self.spawn_with_trusted_proxies(trusted_proxy.then_some("127.0.0.1/32"))
+    }
+
+    fn spawn_with_trusted_proxies(&self, trusted_proxy_cidrs: Option<&str>) -> Running {
         let port = TcpListener::bind("127.0.0.1:0")
             .expect("should reserve isolated port")
             .local_addr()
@@ -158,9 +162,9 @@ impl Prepared {
                 value,
             );
         }
-        if trusted_proxy {
+        if let Some(cidrs) = trusted_proxy_cidrs {
             command
-                .env("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "127.0.0.1/32")
+                .env("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", cidrs)
                 .env("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", "forwarded");
         }
         Running {
@@ -549,15 +553,13 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
     assert!(!body.contains("https://spoof.example.com/asset"));
     drop(app);
 
-    let mut app = fixture.spawn(true);
+    // Even when proxy trust is enabled, a direct request from a peer outside
+    // the trusted CIDR must have its forwarding headers ignored. Using a
+    // non-loopback CIDR avoids binding non-127.0.0.1 loopback aliases that are
+    // unavailable by default on macOS.
+    let mut app = fixture.spawn_with_trusted_proxies(Some("198.51.100.1/32"));
     app.ready();
-    // Only the gateways connect from the declared trusted 127.0.0.1 address.
-    // Visitors use distinct source addresses and independent client pools.
-    let alpha_client = client(Some(
-        "127.0.0.2".parse().expect("should parse alpha source"),
-    ));
-    let beta_client = client(Some("127.0.0.3".parse().expect("should parse beta source")));
-    let direct = alpha_client
+    let direct = client(None)
         .get(app.base_url())
         .header(
             "forwarded",
@@ -566,6 +568,13 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
         .send()
         .expect("should bypass gateway from an untrusted peer");
     assert_rewrite(&successful_body(direct), &app.base_url(), &origin.base_url);
+    drop(app);
+
+    let mut app = fixture.spawn(true);
+    app.ready();
+    // Each visitor uses an independent client pool through its own gateway.
+    let alpha_client = client(None);
+    let beta_client = client(None);
     let alpha = proxy::Proxy::start(&app.base_url(), "alpha.example.com", "192.0.2.10");
     let beta = proxy::Proxy::start(&app.base_url(), "beta.example.com", "192.0.2.20");
     std::thread::scope(|scope| {
