@@ -13,6 +13,12 @@ if [ ! -d "$runtime_dir" ] || [ ! -w "$runtime_dir" ] || [ ! -x "$runtime_dir" ]
     exit 1
 fi
 
+# The app reads this pointer. Refuse an override that would skip the published file.
+if [ "${EDGEZERO__STORE_BINDINGS_FILE:-}" != "$runtime_dir/native-bindings.toml" ]; then
+    printf '%s\n' 'EDGEZERO__STORE_BINDINGS_FILE must point at the published bindings file' >&2
+    exit 1
+fi
+
 # Plain mv moves the file into a directory at the target, and GNU mv -T is not
 # portable. Refuse a directory, or a link to one, before publishing.
 if [ -d "$runtime_dir/native-bindings.toml" ]; then
@@ -55,7 +61,8 @@ else
     unset TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE
 fi
 
-# The base image's local roots need not exist when both stores are remote.
+# The runtime image does not inherit the provider image's local roots. Drop any
+# task-supplied roots too: this wrapper supports remote config/secret stores only.
 unset EDGEZERO__ADAPTER__CONFIG_DIR EDGEZERO__ADAPTER__DATA_DIR
 unset TS_NATIVE_BINDINGS_TOML TS_NATIVE_GEO_PROFILE_TOML
 exec /usr/local/bin/app "$@"

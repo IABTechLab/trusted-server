@@ -80,6 +80,8 @@ Provider preparation and runtime operations use EdgeZero's bounded, single-attem
 
 Persistence does not grant consent. Native eligibility uses checked client metadata and existing browser/navigation rules, not invented Fastly TLS or JA4 signals. Health checks, static assets, preflights and rejected authentication must not mint identities. Missing qualifying consent remains blocking. Synthetic local fixtures are not real publisher CMP acceptance.
 
+Without a selected record store, Axum issues and persists no identities, but it still finalizes EC routes, so consent-driven cookie expiry applies as it does on Fastly without KV. Identify `GET` then answers 501 locally.
+
 Read-only identify does not create identities. Withdrawal remains writable for privacy-hardened clients, writes an authoritative tombstone, removes partner IDs and expires the browser cookie. Finalization is awaited before committing response headers.
 
 Native admin EC management, native S2S batch parity with Fastly, and native post-send pull sync remain separate work.
