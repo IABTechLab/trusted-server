@@ -3225,7 +3225,7 @@ pub struct DebugConfig {
 }
 
 /// Serde predicate for omitting `false` flags from serialized config blobs.
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
 

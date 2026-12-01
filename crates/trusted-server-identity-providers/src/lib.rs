@@ -33,7 +33,7 @@ use trusted_server_core::ec::coordinator::{ProviderCoordinator, RegisteredProvid
 use trusted_server_core::ec::provider::{
     IdentityProvider, ProviderConfigError, ProviderKind as _, build_kind,
 };
-use trusted_server_core::ec::registry::PartnerRegistry;
+use trusted_server_core::ec::registry::{PartnerRegistry, pull_sync_provider_id};
 use trusted_server_core::error::TrustedServerError;
 use trusted_server_core::integrations::prebid::{PrebidIntegrationConfig, PrebidUserIdStorageType};
 use trusted_server_core::settings::{
@@ -155,7 +155,7 @@ pub fn pull_sync_providers(ec: &Ec) -> impl Iterator<Item = IdentityProviderConf
         .filter_map(|partner| {
             let endpoint = partner.pull_sync_url.clone()?;
             let mut config = IdentityProviderConfig::new(
-                format!("pull-sync:{}", partner.source_domain),
+                pull_sync_provider_id(&partner.source_domain),
                 PullSync::KIND.to_owned(),
                 endpoint,
                 partner.pull_sync_allowed_domains.clone(),
