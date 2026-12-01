@@ -379,7 +379,8 @@ impl EcContext {
     /// # Errors
     ///
     /// Returns an error if the client IP is unavailable and generation is
-    /// needed, or if HMAC generation fails.
+    /// needed, if HMAC generation fails, if persisting the new ID to the
+    /// identity graph fails, or if five generated IDs in a row collide.
     pub async fn generate_if_needed(
         &mut self,
         settings: &Settings,
@@ -839,6 +840,31 @@ mod tests {
             source: ConsentSource::Cookie,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn generate_if_needed_completes_under_futures_block_on() {
+        // Fastly's dispatch runs under `futures::executor::block_on`, which
+        // panics if an awaited step nests a second blocking executor. Tokio
+        // tests tolerate that nesting.
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let mut ec = EcContext::new_for_test_with_ip(
+                None,
+                granting_consent(),
+                Some("192.0.2.7".to_owned()),
+            );
+            let graph = KvIdentityGraph::new(AddCollidingEcKv::new(1));
+
+            ec.generate_if_needed(&settings, Some(&graph))
+                .await
+                .expect("should generate under a blocking executor");
+
+            assert!(
+                matches!(ec.kv_snapshot(), EcKvSnapshot::Present { .. }),
+                "should persist the generated EC ID under a blocking executor"
+            );
+        });
     }
 
     #[tokio::test(flavor = "current_thread")]
