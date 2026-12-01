@@ -1,6 +1,6 @@
-//! Jurisdiction detection for consent policy and observability.
+//! Jurisdiction recognition for consent policy and observability.
 //!
-//! Geography selects the applicable privacy rules, never synthesizes consent.
+//! Geography selects the applicable policy, never synthesizes consent.
 //! Publisher configuration determines the regulated countries and US states.
 
 use core::fmt;
@@ -11,7 +11,7 @@ use crate::geo::GeoInfo;
 /// The privacy jurisdiction applicable to a request.
 ///
 /// Derived from the user's geolocation and the publisher's configured
-/// country/state lists. Used for consent policy, not consent synthesis.
+/// country/state lists. Used by consent policy, never for consent synthesis.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Jurisdiction {
     /// GDPR applies (EU/EEA/UK per `consent.gdpr.applies_in`).
@@ -42,9 +42,11 @@ impl fmt::Display for Jurisdiction {
 /// Detects the privacy jurisdiction for a request based on geolocation.
 ///
 /// Checks the user's country against `config.gdpr.applies_in`, and for US
-/// users checks the region against `config.us_states.privacy_states`.
-/// A missing or unreadable US region selects `UsState("US")`, applying the
-/// strict US rules without guessing a state. Readable unlisted regions retain
+/// users checks the region against `config.us_states.privacy_states`, or
+/// applies US rules to every readable region when
+/// `config.us_states.all_states` is enabled. A missing or unreadable US region
+/// selects `UsState("US")`, applying the strict US rules without guessing a
+/// state. Readable unlisted regions otherwise retain
 /// [`Jurisdiction::NonRegulated`]. Configured state matches take precedence.
 ///
 /// Returns [`Jurisdiction::Unknown`] when no geo data is available.
@@ -80,11 +82,16 @@ pub fn detect_jurisdiction(geo: Option<&GeoInfo>, config: &ConsentConfig) -> Jur
 
             // Readable subdivision components contain one to three ASCII
             // alphanumerics. Do not require a catalogue match: valid unlisted
-            // states must retain their existing policy.
+            // states keep their existing policy unless the all-states policy
+            // applies US rules to them.
             if (1..=3).contains(&region.len())
                 && region.bytes().all(|byte| byte.is_ascii_alphanumeric())
             {
-                return Jurisdiction::NonRegulated;
+                return if config.us_states.all_states {
+                    Jurisdiction::UsState(region.to_uppercase())
+                } else {
+                    Jurisdiction::NonRegulated
+                };
             }
         }
 
@@ -103,20 +110,12 @@ pub fn detect_jurisdiction(geo: Option<&GeoInfo>, config: &ConsentConfig) -> Jur
 #[cfg(test)]
 mod tests {
     use super::{Jurisdiction, detect_jurisdiction};
+    use crate::consent::{ConsentContext, allows_ec_creation, consent_allows_server_side_auction};
     use crate::consent_config::ConsentConfig;
     use crate::geo::GeoInfo;
 
     fn make_geo(country: &str, region: Option<&str>) -> GeoInfo {
-        GeoInfo {
-            city: "Test".to_owned(),
-            country: country.to_owned(),
-            continent: "Test".to_owned(),
-            latitude: 0.0,
-            longitude: 0.0,
-            metro_code: 0,
-            region: region.map(str::to_owned),
-            asn: None,
-        }
+        GeoInfo::country_region(country, region.map(str::to_owned))
     }
 
     #[test]
@@ -248,6 +247,147 @@ mod tests {
             Jurisdiction::Gdpr,
             "lowercase country code should still match"
         );
+    }
+
+    #[test]
+    fn publisher_country_list_is_authoritative() {
+        let mut config = ConsentConfig::default();
+        config.gdpr.applies_in = vec!["xk".to_owned(), "T1".to_owned()];
+        for country in ["XK", "t1"] {
+            assert_eq!(
+                detect_jurisdiction(Some(&make_geo(country, None)), &config),
+                Jurisdiction::Gdpr,
+                "should apply the publisher's GDPR list without an SDK country catalogue"
+            );
+        }
+        for country in ["DE", "", "XX", "ZZ", "UK", "USA"] {
+            assert_eq!(
+                detect_jurisdiction(Some(&make_geo(country, None)), &config),
+                Jurisdiction::NonRegulated,
+                "should retain the baseline fallback for countries outside the publisher's list"
+            );
+        }
+    }
+
+    #[test]
+    fn publisher_state_list_is_authoritative() {
+        let mut config = ConsentConfig::default();
+        config.us_states.privacy_states = vec!["zz".to_owned()];
+        assert_eq!(
+            detect_jurisdiction(Some(&make_geo("us", Some("ZZ"))), &config),
+            Jurisdiction::UsState("ZZ".to_owned()),
+            "should use the publisher's state list without an additional subdivision catalogue"
+        );
+        for region in ["CA", "01"] {
+            assert_eq!(
+                detect_jurisdiction(Some(&make_geo("US", Some(region))), &config),
+                Jurisdiction::NonRegulated,
+                "should retain the baseline fallback for readable regions outside the publisher's list"
+            );
+        }
+        for region in ["US-CA", "", " CA"] {
+            assert_eq!(
+                detect_jurisdiction(Some(&make_geo("US", Some(region))), &config),
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply strict US rules for unreadable region {region:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn geography_never_synthesizes_tcf_consent() {
+        let config = ConsentConfig::default();
+        for (geo, auction_allowed, ec_allowed) in [
+            (make_geo("US", None), true, false),
+            (make_geo("US", Some("ZZ")), true, true),
+            (make_geo("GB", None), false, false),
+            (make_geo("US", Some("CA")), true, false),
+        ] {
+            let mut context = ConsentContext {
+                jurisdiction: detect_jurisdiction(Some(&geo), &config),
+                ..ConsentContext::default()
+            };
+            assert_eq!(
+                consent_allows_server_side_auction(&context),
+                auction_allowed,
+                "should retain baseline auction admission for {geo:?}"
+            );
+            assert_eq!(
+                allows_ec_creation(&context),
+                ec_allowed,
+                "should retain baseline EC creation policy for {geo:?}"
+            );
+            assert!(
+                context.tcf.is_none() && !context.gdpr_applies,
+                "should not manufacture TCF consent or a TCF signal from geography"
+            );
+            context.gdpr_applies = true;
+            assert!(
+                !consent_allows_server_side_auction(&context),
+                "should still require TCF storage consent when an EU TCF signal is present"
+            );
+        }
+    }
+
+    #[test]
+    fn all_states_applies_us_rules_with_or_without_region() {
+        let config: ConsentConfig = serde_json::from_value(serde_json::json!({
+            "us_states": { "all_states": true }
+        }))
+        .expect("should parse all_states policy");
+        for region in [Some("wy"), Some("CA"), None] {
+            let geo = make_geo("us", region);
+            let expected = Jurisdiction::UsState(region.unwrap_or("US").to_uppercase());
+            assert_eq!(
+                detect_jurisdiction(Some(&geo), &config),
+                expected,
+                "should apply US rules to every US reader"
+            );
+        }
+        assert_eq!(
+            detect_jurisdiction(Some(&make_geo("JP", None)), &config),
+            Jurisdiction::NonRegulated,
+            "should preserve non-US classification"
+        );
+        assert_eq!(
+            detect_jurisdiction(Some(&make_geo("DE", None)), &config),
+            Jurisdiction::Gdpr,
+            "should preserve GDPR classification"
+        );
+        assert_eq!(
+            detect_jurisdiction(None, &config),
+            Jurisdiction::Unknown,
+            "should preserve missing geo classification"
+        );
+    }
+
+    #[test]
+    fn all_states_switch_controls_unlisted_us_no_signal_creation() {
+        for enabled in [false, true] {
+            let mut config = ConsentConfig::default();
+            config.us_states.all_states = enabled;
+            config.us_states.privacy_states.clear();
+            let mut geo = make_geo("US", Some("WY"));
+            for region in [Some("WY"), None] {
+                geo.region = region.map(str::to_owned);
+                let ctx = ConsentContext {
+                    jurisdiction: detect_jurisdiction(Some(&geo), &config),
+                    ..ConsentContext::default()
+                };
+                assert_eq!(
+                    allows_ec_creation(&ctx),
+                    region.is_some() && !enabled,
+                    "should require a signal for unlisted US readers only when enabled, \
+                     and always without a resolved region"
+                );
+            }
+            config.gdpr.applies_in.push("US".to_owned());
+            assert_eq!(
+                detect_jurisdiction(Some(&geo), &config),
+                Jurisdiction::Gdpr,
+                "should preserve configured GDPR precedence"
+            );
+        }
     }
 
     #[test]

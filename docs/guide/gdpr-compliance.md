@@ -100,6 +100,8 @@ max_consent_age_days = 365     # expiration check for dated signals
 applies_in = ["DE", "FR"]      # countries mapped to the GDPR rules
 
 [consent.us_states]
+# Apply US state rules to every US reader, even without a resolved region.
+all_states = false
 privacy_states = ["CA", "CO"]  # US states mapped to the US state rules
 
 [consent.us_privacy_defaults]
@@ -128,7 +130,16 @@ gates and their fail-closed defaults are built in.
   non-regulated rules. With no geolocation data, jurisdiction remains unknown
   and EC creation fails closed.
 - Audit logging records the consent decision per gated activity.
-- Regional rules are applied per detected jurisdiction.
+- Regional rules are applied per detected jurisdiction. Set
+  `consent.us_states.all_states = true` to apply the US rules to all US readers,
+  including those outside `privacy_states` or without a resolved region.
+- Non-regulated readers can receive an EC without a signal. A decoded Purpose 1
+  refusal, GPC, decoded GPP US opt-out, or US Privacy sale opt-out blocks EC
+  creation and expires a held EC there. These explicit refusals also withdraw a
+  held EC when jurisdiction is unknown; missing signals alone do not.
+- TCF refusals use the effective decoded consent after conflict resolution and
+  expiration checks. Proxy mode skips decoding, so these decoded refusals cannot
+  be inferred from raw strings in that mode; GPC remains directly available.
 
 ## Best Practices
 
