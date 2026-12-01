@@ -219,8 +219,9 @@ browser             TS (navigation)                          providers   KV
 - The follow-up write contains provider results only; browser ingest stays in
   the page write. It never creates or revives a row: a missing, tombstoned or
   withdrawn row, or one whose EC ID changed during the request, is skipped.
-- When no result can change the row (nothing found, nothing to clear), the
-  phase skips the read and the write and logs `unchanged`. A remembered
+- When no result can change the row (no IDs to store or clear and no retry
+  deadline to record), the phase skips the read and the write and logs
+  `unchanged`. A remembered
   opt-out clears only sources the row still stores.
 - The write is a compare-and-swap on the generation read just before it. On
   conflict the results are dropped; the source stays due and is retried on the
@@ -1586,14 +1587,15 @@ PR5 removes it.
 | CAS conflict or store error                         | No retry. Row unchanged. Mirror built from the unchanged row. New EC cookie not set. Counted.                              |
 | Tombstone write fails                               | Bounded CAS retry first. Mirror expired and no IDs served (consent gating). EC cookie kept so the next request retries it. |
 | EC-ID collision on create                           | Same as a CAS conflict; the next navigation generates a new EC.                                                            |
-| Provider timeout/outage/invalid                     | That provider's results are dropped; the write proceeds with everything else that is valid.                                |
-| All providers fail                                  | The write proceeds if browser ingest changed anything; otherwise no write.                                                 |
+| Provider timeout/outage/invalid                     | No new IDs are stored for that provider; its five-minute retry deadline is included in the write with other valid results. |
+| All providers fail                                  | Retry-only outcomes still plan a write, subject to the usual consent, row-size and conditional-write guards.               |
 | Coordinator budget exceeded                         | Late responses dropped; the response is never held past the budget.                                                        |
 | After-response row missing, withdrawn or EC changed | Nothing written (`no_row`); results dropped.                                                                               |
 | After-response write conflict                       | Results dropped; the source stays due and is retried on the next navigation. The sent response is unaffected.              |
 
 Failed lookups are retried only by a later navigation where the source is
-still due.
+still due and its retry deadline has expired. If the write fails, no new retry
+deadline is persisted.
 
 ## 10. Mirror cookie
 

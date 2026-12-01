@@ -928,7 +928,8 @@ TRUSTED_SERVER__EC__EC_STORE=ec_identity_store
 first-party cookies or a provider's server on publisher page navigations. Lookups run beside the origin fetch,
 share the `identity_budget_ms` budget, and are collected before the response is
 finalized. Results go into the navigation's single EC row write. A lookup that
-times out or fails leaves the row unchanged.
+times out or fails preserves the stored provider IDs and records a retry
+deadline, subject to the pruning and row-size limits described below.
 
 Lookups run only when consent allows EID persistence, and, when
 `tcf_vendor_id` is set and TCF applies to the request, only with TCF vendor
