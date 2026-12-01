@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** With `[integrations.prebid]` enabled, JS asset entries with
+  `proxy = "enabled"` whose `origin_url` matches Prebid `script_patterns`
+  now fail deploy validation and runtime startup. Before upgrading the
+  server, use the new `ts` CLI to run `ts config validate`, change overlapping
+  assets to `proxy = "disabled"` (preserves Prebid interception) or
+  `proxy = "blocked"`, and publish the corrected config with `ts config push`.
+  JS Asset Proxy now rewrites script tags before every other integration, and
+  its `enabled` replacement is final: no later integration rewrites or removes
+  the proxied tag.
 - **Breaking:** Known `[integrations.*]` tables, `[tester_cookie]`, and `[tinybird]` now reject unknown fields, including in disabled integration blocks. Integration parse errors name the offending key. `ts config validate` and `ts config push` also reject unknown integration IDs and list the supported IDs; runtime startup warns and ignores unknown IDs for compatibility with stored configs. Before deploying the new binary, use the new CLI to run `ts config validate` on the current config, correct the reported fields and IDs, then push the cleaned config while the old binary is still running. On Fastly, wait for the config-store propagation window to elapse before activating the new binary; a successful push does not mean every point of presence (POP) has the new config. Stored unknown fields can otherwise prevent startup. Intentionally open payload maps remain supported. Lockr uses `app_id`; remove unsupported `organization_id` and `project_id` fields.
 - The attested Fastly wasm reports `x-ts-version` as the full 40-character source commit; deploy-pipeline builds keep the tag, branch or short-commit value described below.
 - **Breaking:** `ts --version` now prints `ts package=<version> source=<source> target=<triple> variant=default` instead of `ts <version>`. `source` is the full commit in attested release binaries, and otherwise the development ref, short commit or `unknown`. Update scripts that parse the old output.
