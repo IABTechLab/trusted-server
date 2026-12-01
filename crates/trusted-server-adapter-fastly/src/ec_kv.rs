@@ -3,8 +3,8 @@
 //! Maps the platform-neutral identity-graph store operations onto the
 //! Fastly KV Store API, including generation markers for compare-and-swap
 //! writes (`if_generation_match`). The SDK exposes only blocking completion
-//! hostcalls for KV operations, so these local async methods retain that Fastly
-//! behavior. Native backends must yield during network I/O instead.
+//! hostcalls for KV operations, so these async methods finish their I/O before
+//! returning and never yield.
 
 use error_stack::{Report, ResultExt};
 use fastly::kv_store::{InsertMode, KVStore, KVStoreError, ListPage};
