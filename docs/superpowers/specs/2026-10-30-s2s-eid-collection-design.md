@@ -136,7 +136,7 @@ Reviewers should check these; each follows from a decision above.
 | owner          | The provider that wrote a UID. Browser and batch UIDs have no owner.                                                                                          |
 | provider-owned | A source claimed by an enabled provider. A source whose owner is disabled is not provider-owned; its owned UIDs serve until they expire or are pruned.        |
 | due source     | A source an enabled provider claims whose owned UIDs are missing or all expired, or one of whose live owned UIDs has refresh state with `from <= now` (§5.6). |
-| live UID       | A stored UID with no `exp`, or with `exp` greater than now.                                                                                                   |
+| live UID       | A stored UID whose effective expiry is after now; owned UIDs apply the framework cap (§5.6), while ownerless UIDs without `exp` remain live.                  |
 | mirror         | The `__Host-ts-eids-mirror` cookie.                                                                                                                           |
 
 ## 5. End-to-end flow
@@ -286,8 +286,8 @@ never write. They do not receive a permit, so the write API cannot be called
 - Once a UID expires its source is due like any source without a live UID,
   and its refresh state is still passed to the provider, so a refresh can
   still run: a vendor refresh token may outlive the UID (UID2's does). A
-  failing refresh keeps the state and is retried on later navigations;
-  only the provider's `rate_limit_per_hour` bounds the retries, and the
+  failing refresh waits for its persisted five-minute retry deadline before
+  retrying on later navigations; the optional `rate_limit_per_hour` also applies, and the
   state is dropped when the expired UID is pruned on the next write.
 - A refresh reply may report an opt-out (`LookupOutcome::OptedOut`). It is
   handled like a cookie opt-out: the provider's sources are cleared from the
@@ -1769,9 +1769,10 @@ PR A changes behaviour that operators and integrators can observe:
 - **Withdrawal.** The EC cookie is expired only once every tombstone is
   written or the row is proven absent; while a tombstone fails, the cookie is
   kept so the next request retries. On main the cookie was expired first.
-- **Vendor consent.** On Fastly, a provider's `tcf_vendor_id` gates every ID
-  of its sources at egress, browser-supplied ones included, and keeps doing so
-  while the provider is disabled (§8.6).
+- **Vendor consent.** On Fastly, an owned UID uses its recorded owner's
+  `tcf_vendor_id` gate at egress. Ownerless IDs, including browser-supplied
+  ones, retain the source's aggregate vendor gates. Disabled providers remain
+  in both policies (§8.6).
 - **Row size cap.** Rows are capped at 16 KiB (`MAX_ENTRY_BYTES`). Batch sync
   reports `row_full`. A row written before the cap is trimmed only when a
   write also carries a real change: its largest stored records are dropped

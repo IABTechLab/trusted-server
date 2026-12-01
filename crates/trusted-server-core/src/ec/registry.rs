@@ -56,8 +56,8 @@ pub struct PartnerConfig {
     /// ingest skips it and batch sync rejects it.
     pub provider_owned: bool,
     /// TCF vendor IDs of the configured providers, enabled or disabled, that
-    /// claim this source. Its UIDs leave the server only while every one of
-    /// these vendors has consent.
+    /// claim this source. Ownerless UIDs leave the server only while every
+    /// one of these vendors has consent; owned UIDs use their recorded owner.
     pub owner_tcf_vendor_ids: Vec<NonZeroU16>,
     /// Whether a configured provider, enabled or disabled, excludes this
     /// source where GDPR applies. Its UIDs then never leave the server for a

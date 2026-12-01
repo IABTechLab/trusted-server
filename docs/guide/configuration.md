@@ -1024,7 +1024,8 @@ separate traffic control, shared by ECs behind one IP.
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
 while the state is still held. A failing refresh is retried on later
-navigations, bounded only by `rate_limit_per_hour`.
+navigations after its persisted five-minute retry deadline, also subject to
+the optional `rate_limit_per_hour`.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; no cookie is set.
