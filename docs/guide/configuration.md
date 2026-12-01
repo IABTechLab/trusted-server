@@ -929,7 +929,8 @@ TRUSTED_SERVER__EC__EC_STORE=ec_identity_store
 first-party cookies or a provider's server on publisher page navigations. Lookups run beside the origin fetch,
 share the `identity_budget_ms` budget, and are collected before the response is
 finalized. Results go into the navigation's single EC row write. A lookup that
-times out or fails leaves the row unchanged.
+times out or fails preserves the stored provider IDs and records a retry
+deadline, subject to the pruning and row-size limits described below.
 
 Lookups run only when consent allows EID persistence, and, when
 `tcf_vendor_id` is set and TCF applies to the request, only with TCF vendor
@@ -1014,8 +1015,9 @@ apply to both page and after-response collection. The lookup outcome itself
 does not clear stored IDs; existing expiry pruning and the row-size cap still
 apply. While the retry-after is live the provider is skipped, including refresh
 lookups. At its deadline the provider becomes eligible again. A successful
-result or a fresh opt-out clears that provider's retry-after; ordinary skips
-never renew it.
+lookup or generated result, or a fresh opt-out, clears that provider's
+retry-after. Cookie-only updates preserve the deadline; a cookie ID does not
+make another source's failed lookup successful. Ordinary skips never renew it.
 
 The first vendor implementation PR (#1488) is gated on the retry-after fix
 (#1547). The optional `rate_limit_per_hour` default remains unlimited; it is a
@@ -1024,7 +1026,8 @@ separate traffic control, shared by ECs behind one IP.
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
 while the state is still held. A failing refresh is retried on later
-navigations, bounded only by `rate_limit_per_hour`.
+navigations after its persisted five-minute retry deadline, also subject to
+the optional `rate_limit_per_hour`.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; no cookie is set.

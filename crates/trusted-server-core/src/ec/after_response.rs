@@ -80,7 +80,7 @@ pub async fn commit_after_response_lookups(
     let can_change = lookups.iter().any(|lookup| {
         !lookup.entries.is_empty()
             || !lookup.cleared.is_empty()
-            || lookup.status.retry_delay_seconds().is_some()
+            || lookup.retry.delay_seconds().is_some()
     });
     if !can_change {
         return AfterResponseOutcome::Unchanged;
@@ -139,7 +139,7 @@ pub async fn commit_after_response_lookups(
 mod tests {
     use super::*;
     use crate::ec::coordinator::results::{
-        DropCounts, LookupStatus, OptOutMemory, ProviderLookup, SkipReason,
+        DropCounts, LookupStatus, OptOutMemory, ProviderLookup, RetryAction, SkipReason,
     };
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
     use crate::ec::kv::TombstoneOutcome;
@@ -194,6 +194,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("ids.example.com").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -221,6 +222,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::Skipped(SkipReason::NotDue),
+                retry: RetryAction::Preserve,
                 entries: Vec::new(),
                 cleared: Vec::new(),
                 opt_out: OptOutMemory::Unchanged,
@@ -597,6 +599,7 @@ mod tests {
                 vec![ProviderLookup {
                     provider: ProviderId::new("example-provider"),
                     status,
+                    retry: status.retry_action(),
                     entries: Vec::new(),
                     cleared: Vec::new(),
                     opt_out: OptOutMemory::Unchanged,
@@ -645,6 +648,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::Skipped(SkipReason::NotDue),
+                retry: RetryAction::Preserve,
                 entries: Vec::new(),
                 cleared: Vec::new(),
                 opt_out: OptOutMemory::Unchanged,
@@ -794,6 +798,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status,
+                retry: status.retry_action(),
                 entries: Vec::new(),
                 cleared,
                 opt_out: OptOutMemory::Unchanged,

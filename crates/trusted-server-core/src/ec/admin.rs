@@ -210,16 +210,16 @@ struct AdminEcLookupResponse {
     /// deserialize as a [`KvEntry`].
     #[serde(skip_serializing_if = "Option::is_none")]
     tombstone: Option<bool>,
-    /// The stored entry, preserved as raw JSON except for derived
-    /// `created_iso` / `updated_iso` companions added next to the stored
-    /// unix-seconds timestamps for readability. Absent when the body
-    /// was not valid JSON (see `entry_error` / `raw_body`).
+    /// The stored JSON with provider IDs filtered, refresh state redacted,
+    /// and `created_iso` / `updated_iso` timestamp companions added for
+    /// readability. Absent when the body was not valid JSON (see `entry_error`).
     #[serde(skip_serializing_if = "Option::is_none")]
     entry: Option<JsonValue>,
     /// JSON parsing, schema deserialization, or validation failure detail.
     #[serde(skip_serializing_if = "Option::is_none")]
     entry_error: Option<String>,
-    /// Raw entry body (lossy UTF-8) when it was not valid JSON.
+    /// Reserved raw-body field. Opaque bodies are omitted because their
+    /// provider IDs cannot be checked.
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_body: Option<String>,
     /// The stored KV metadata JSON, when present and parseable.
@@ -254,7 +254,8 @@ struct SkippedPartnerId {
     /// Partner namespace key in the entry's `ids` map.
     source_domain: String,
     /// Why the auction resolution skips it: `empty_uid`, `expired` (provider
-    /// record with no live UID), `not_in_registry`, or `bidstream_disabled`.
+    /// record with no live UID), `not_in_registry`, `bidstream_disabled`, or
+    /// `provider_policy` (withheld by the owner or effective lifetime policy).
     reason: &'static str,
 }
 
@@ -265,7 +266,7 @@ struct SkippedPartnerId {
 ///
 /// - `200 OK` with an [`AdminEcLookupResponse`] JSON body when the key
 ///   exists (including corrupt entries, which are reported with
-///   `entry_error` and `raw_body` instead of failing closed);
+///   `entry_error`; opaque row bodies are withheld);
 /// - `400 Bad Request` when the resolved ID is not a valid EC ID;
 /// - `404 Not Found` when the key does not exist, or the bare route was
 ///   called without a `ts-ec` cookie;
@@ -561,7 +562,7 @@ fn iso_timestamp(unix_seconds: u64) -> Option<String> {
 /// does not have, so no source is withheld for it here.
 fn build_auction_view(registry: &PartnerRegistry, entry: &KvEntry) -> AuctionEidsView {
     let now = UnixSeconds::new(current_timestamp());
-    let eids = entry
+    let eids: Vec<Eid> = entry
         .live_eids(registry, &ConsentContext::default(), now)
         .map(Eid::from)
         .collect();
@@ -572,6 +573,7 @@ fn build_auction_view(registry: &PartnerRegistry, entry: &KvEntry) -> AuctionEid
             match registry.get(source_domain) {
                 None => "not_in_registry",
                 Some(partner) if !partner.bidstream_enabled => "bidstream_disabled",
+                Some(_) if eids.iter().all(|eid| eid.source != *source_domain) => "provider_policy",
                 Some(_) => continue,
             }
         } else if partner_uid.is_provider_written() {
@@ -1694,6 +1696,79 @@ mod tests {
         assert_eq!(view.skipped.len(), 1, "should report the expired record");
         assert_eq!(view.skipped[0].source_domain, "expired.example");
         assert_eq!(view.skipped[0].reason, "expired", "should report expiry");
+    }
+
+    fn provider_auction_view(owner: &str, acquired_at: UnixSeconds) -> AuctionEidsView {
+        let mut registry =
+            PartnerRegistry::from_config(&[make_test_partner("ids.example.com", true)])
+                .expect("should build registry");
+        registry.providers =
+            super::super::registry::ConfiguredProviders::new(&[serde_json::from_value(
+                serde_json::json!({
+                    "id": "example-provider",
+                    "kind": "example",
+                    "enabled": false,
+                    "sources": ["ids.example.com"],
+                    "tcf_vendor_id": null
+                }),
+            )
+            .expect("should configure the stored UID owner")]);
+        let uid = KvUid::new(
+            UidValue::try_from("example-uid").expect("should build UID"),
+            AgentType::try_from(1).expect("should build agent type"),
+            None,
+            Some(ProviderId::new(owner)),
+            Expiry::Never,
+        )
+        .with_acquired_at(acquired_at);
+        let record = KvPartnerId::from_eids(
+            vec![KvEid::new(EidFields::default(), vec![uid])],
+            UnixSeconds::new(0),
+        )
+        .expect("should build provider record");
+        let mut entry = KvEntry::tombstone(0);
+        entry.consent.ok = true;
+        entry.ids.insert("ids.example.com".to_owned(), record);
+
+        build_auction_view(&registry, &entry)
+    }
+
+    #[test]
+    fn auction_view_reports_removed_provider_owner() {
+        let view = provider_auction_view("removed-provider", UnixSeconds::new(current_timestamp()));
+
+        assert!(
+            view.eids.is_empty(),
+            "should withhold the removed owner's UID"
+        );
+        assert_eq!(view.skipped.len(), 1, "should explain the excluded source");
+        assert_eq!(
+            view.skipped[0].source_domain, "ids.example.com",
+            "should identify the excluded source"
+        );
+        assert_eq!(
+            view.skipped[0].reason, "provider_policy",
+            "should explain the provider policy exclusion"
+        );
+    }
+
+    #[test]
+    fn auction_view_reports_framework_expired_provider_uid() {
+        let view = provider_auction_view("example-provider", UnixSeconds::new(0));
+
+        assert!(
+            view.eids.is_empty(),
+            "should withhold the framework-expired UID"
+        );
+        assert_eq!(view.skipped.len(), 1, "should explain the excluded source");
+        assert_eq!(
+            view.skipped[0].source_domain, "ids.example.com",
+            "should identify the excluded source"
+        );
+        assert_eq!(
+            view.skipped[0].reason, "provider_policy",
+            "should explain the provider policy exclusion"
+        );
     }
 
     #[test]

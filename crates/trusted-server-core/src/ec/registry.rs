@@ -67,8 +67,8 @@ pub struct PartnerConfig {
     /// Browser ingest skips it and batch sync rejects it.
     pub provider_owned: bool,
     /// TCF vendor IDs of the configured providers, enabled or disabled, that
-    /// claim this source. Its UIDs leave the server only while every one of
-    /// these vendors has consent.
+    /// claim this source. Ownerless UIDs leave the server only while every
+    /// one of these vendors has consent; owned UIDs use their recorded owner.
     pub owner_tcf_vendor_ids: Vec<NonZeroU16>,
     /// Whether a configured provider, enabled or disabled, excludes this
     /// source where GDPR applies. Its UIDs then never leave the server for a
@@ -465,9 +465,8 @@ impl PartnerRegistry {
         }
     }
 
-    /// Adds a disabled provider's TCF vendor ID to the gate for `source`, even
-    /// when an enabled provider now owns it, so egress still checks that
-    /// vendor's consent for the UIDs the disabled provider stored.
+    /// Adds a disabled provider's TCF vendor ID to the source gate for
+    /// ownerless UIDs. Owned UIDs use their recorded owner's configured gate.
     fn keep_vendor_gate(&mut self, source: &str, tcf_vendor_id: Option<NonZeroU16>) {
         let Ok(normalized) = normalize_partner_source_domain(source) else {
             return;
