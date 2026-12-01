@@ -117,6 +117,11 @@ impl AppState {
         Arc::get_mut(&mut self.identity)
             .expect("should uniquely own the initializing identity app")
             .bind_record_store(Arc::new(store));
+        // Native persistence arrives after the registry is built; advertise it
+        // so the Sourcepoint module enables consent sync.
+        self.registry = Arc::new(
+            IntegrationRegistry::clone(&self.registry).with_identity_graph_available(true),
+        );
     }
 
     fn services_for_request(&self, ctx: &RequestContext) -> Result<RuntimeServices, EdgeError> {
@@ -237,8 +242,9 @@ async fn dispatch_ec_route(
     {
         Ok(RequestFilterRegistryOutcome::Continue(effects)) => effects,
         Ok(RequestFilterRegistryOutcome::Respond { response, effects }) => {
-            let mut response = ec.finalize(&state.identity, *response).await;
+            let mut response = *response;
             effects.apply_to_response(&mut response);
+            let response = ec.finalize(&state.identity, response).await;
             return Ok(response);
         }
         Err(error) => return Ok(ec.finalize(&state.identity, http_error(&error)).await),
@@ -307,11 +313,15 @@ async fn dispatch_ec_route(
                 .await;
             let eligible =
                 ec.context.has_navigation_permit() && ec.creation_allowed && graph.is_some();
-            if eligible {
-                page_lookups = state
+            let page_identity = if eligible {
+                state
                     .identity
-                    .dispatch_identity_lookups(services, &req, &mut ec.context, graph)
-                    .await;
+                    .prepare_identity_lookups(services, &req, &mut ec.context, graph)
+                    .await
+            } else {
+                None
+            };
+            if eligible {
                 after_response = state.identity.prepare_after_response_lookups(
                     services,
                     &req,
@@ -321,7 +331,7 @@ async fn dispatch_ec_route(
                 );
             }
             // Keep errors inside this route result so withdrawal still finalizes.
-            async {
+            let origin = async {
                 let input_cap = publisher_input_cap(&state.settings, u64::MAX);
                 let (publisher_response, owner) = handle_publisher_request(
                     &state.settings,
@@ -349,8 +359,18 @@ async fn dispatch_ec_route(
                 )
                 .await?;
                 owner.attach(response).map_err(publisher_owner_error)
+            };
+            match state
+                .identity
+                .dispatch_with_response(services, page_identity, origin)
+                .await
+            {
+                Ok((response, lookups)) => {
+                    page_lookups = lookups;
+                    Ok(response)
+                }
+                Err(error) => Err(error),
             }
-            .await
         }
     };
     let mut response = result.unwrap_or_else(|error| http_error(&error));
@@ -362,6 +382,7 @@ async fn dispatch_ec_route(
             .collect_identity_lookups(lookups, &mut ec.context)
             .await;
     }
+    effects.apply_to_response(&mut response);
     state
         .identity
         .finalize(
@@ -379,7 +400,6 @@ async fn dispatch_ec_route(
         scheduler,
         services.outbound_client().clone(),
     );
-    effects.apply_to_response(&mut response);
     Ok(response)
 }
 
@@ -440,6 +460,9 @@ fn named_routes() -> [NamedRoute; 17] {
     [
         NamedRoute {
             path: trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH,
+            // Claim every method so non-POST requests reach
+            // `prepare_consent_update` and get a local 405 with `Allow: POST`
+            // instead of falling through to the publisher proxy.
             primary_methods: &[
                 Method::GET,
                 Method::POST,

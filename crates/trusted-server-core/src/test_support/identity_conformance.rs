@@ -814,6 +814,43 @@ pub fn configure_http_fixture(settings: &mut crate::settings::Settings) {
 
 // Static cross-language consent strings test transport and policy, not age.
 fn verify_ec_route_fixture(adapter: &mut impl Adapter, store: &RecordingStore) {
+    for malformed in ["DBABLA~A", "DBABLA~not-a-valid-usnat-section"] {
+        let mut before = store.events();
+        let mut post = ApiRequest::new(http::Method::POST, "/_ts/api/v1/ec");
+        post.geo = Geo::UsCalifornia;
+        post.body =
+            serde_json::json!({"gppString": malformed, "applicableSections":[7]}).to_string();
+        post.headers = vec![
+            (
+                "origin".to_owned(),
+                "https://publisher.example.com".to_owned(),
+            ),
+            (
+                "cookie".to_owned(),
+                "__gpp=DBABRg~BVVVVVVVVWA.AA; __gpp_sid=9; us_privacy=1YNN".to_owned(),
+            ),
+        ];
+        let observed = adapter.exchange(&post);
+        assert_eq!(
+            observed.response.status,
+            http::StatusCode::BAD_REQUEST,
+            "should reject malformed declared GPP payload before replacing an existing optout"
+        );
+        assert!(
+            observed.response.cookies.is_empty(),
+            "should issue no cookies for rejected snapshot"
+        );
+        before.push(Event::ResponseReleased);
+        assert_eq!(
+            store.events(),
+            before,
+            "should perform no record write for rejected consent snapshot"
+        );
+        assert_eq!(
+            observed.origin_requests, 0,
+            "should reject malformed consent locally"
+        );
+    }
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../trusted-server-js/lib/test/fixtures/ec-route-contract.json"
     ))

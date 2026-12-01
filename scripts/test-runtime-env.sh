@@ -9,6 +9,10 @@ export CLIPPY_CONF_DIR="$root/scripts/clippy-runtime-env"
 driver=$(rustup which clippy-driver)
 rustc=$(rustup which rustc)
 count=0
+# Metadata-only cross-target fixtures need the target standard library, not a linker.
+fixture_target=${1:-$("$rustc" -vV | sed -n 's/^host: //p')}
+: "${fixture_target:?should identify the fixture target}"
+fixture_target_args=(--target "$fixture_target")
 
 check() {
     local name=$1 expected=$2 diagnostic=${3:-disallowed_methods}
@@ -19,7 +23,7 @@ check() {
         set --
     fi
     cat > "$source"
-    TRUSTED_SERVER_DEFAULT_CONFIG_STORE_ID=fixture "$driver" --edition=2024 --crate-type=lib --emit=metadata \
+    TRUSTED_SERVER_DEFAULT_CONFIG_STORE_ID=fixture "$driver" "${fixture_target_args[@]}" --edition=2024 --crate-type=lib --emit=metadata \
         -A warnings -D clippy::disallowed_methods -D clippy::disallowed_types \
         --extern "helper=$scratch/libhelper.rlib" \
         --extern "config=$scratch/libconfig.rlib" \
@@ -44,7 +48,7 @@ cat > "$scratch/helper.rs" <<'RS'
 #[macro_export]
 macro_rules! foreign_read { () => { std::env::var("TS_EXTERNAL_MACRO") }; }
 RS
-"$rustc" --edition=2024 --crate-type=rlib --crate-name helper \
+"$rustc" "${fixture_target_args[@]}" --edition=2024 --crate-type=rlib --crate-name helper \
     "$scratch/helper.rs" -o "$scratch/libhelper.rlib"
 # A stand-in isolates the equivalent loader's type rule without fetching crates.
 cat > "$scratch/config.rs" <<'RS'
@@ -54,16 +58,16 @@ mod env {
 }
 pub use env::Environment;
 RS
-"$rustc" --edition=2024 --crate-type=rlib --crate-name config \
+"$rustc" "${fixture_target_args[@]}" --edition=2024 --crate-type=rlib --crate-name config \
     "$scratch/config.rs" -o "$scratch/libconfig.rlib"
 
 cat > "$scratch/libc.rs" <<'RS'
 unsafe extern "C" {
-    pub fn getenv(name: *const i8) -> *mut i8;
-    pub fn secure_getenv(name: *const i8) -> *mut i8;
+    pub fn getenv(name: *const core::ffi::c_char) -> *mut core::ffi::c_char;
+    pub fn secure_getenv(name: *const core::ffi::c_char) -> *mut core::ffi::c_char;
 }
 RS
-"$rustc" --edition=2024 --crate-type=rlib --crate-name libc \
+"$rustc" "${fixture_target_args[@]}" --edition=2024 --crate-type=rlib --crate-name libc \
     "$scratch/libc.rs" -o "$scratch/liblibc.rlib"
 
 check valid_rust pass <<'RS'
@@ -163,7 +167,7 @@ pub const BUILD_ONLY: Option<&str> = option_env!("TS_BUILD_INPUT");
 RS
 
 # Test the actual exported macro as a dependency, as Fastly consumes it.
-"$rustc" --edition=2024 --crate-type=rlib --crate-name checked \
+"$rustc" "${fixture_target_args[@]}" --edition=2024 --crate-type=rlib --crate-name checked \
     "$root/crates/trusted-server-core/src/runtime_env.rs" -o "$scratch/libchecked.rlib"
 # Make the checked macro available through the fixture helper's existing extern.
 cp "$scratch/libchecked.rlib" "$scratch/libhelper.rlib"

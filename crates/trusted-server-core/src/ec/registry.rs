@@ -24,6 +24,16 @@ use super::sharedid::{LEGACY_SHAREDID_SOURCE, SHAREDID_SOURCE, is_sharedid_sourc
 /// Provider kind under which pull-sync partners run as identity providers.
 pub const PULL_SYNC_KIND: &str = "pull-sync";
 
+/// Prefix of every generated pull-sync provider ID, reserved so a configured
+/// provider cannot share an ID with one.
+pub const PULL_SYNC_PROVIDER_ID_PREFIX: &str = "pull-sync:";
+
+/// The generated provider ID of the pull-sync partner for `source_domain`.
+#[must_use]
+pub fn pull_sync_provider_id(source_domain: &str) -> String {
+    format!("{PULL_SYNC_PROVIDER_ID_PREFIX}{source_domain}")
+}
+
 /// Minimum length for inbound partner Bearer API tokens.
 pub const MIN_API_TOKEN_LENGTH: usize = 32;
 

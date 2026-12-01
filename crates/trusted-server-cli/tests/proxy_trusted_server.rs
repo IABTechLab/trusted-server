@@ -88,12 +88,16 @@ async fn serve_trusted_server(origin: &str, trust: bool) -> AxumTestServer {
     .expect("should start the actual Axum HTTP listener")
 }
 
+struct OriginRequest {
+    uri: String,
+    headers: HeaderMap,
+}
+
 struct Fixture {
     addr: SocketAddr,
     // Held for its lifetime: dropping it shuts the listener down.
     _server: AxumTestServer,
-    origin_headers: Arc<Mutex<Vec<HeaderMap>>>,
-    origin_uris: Arc<Mutex<Vec<String>>>,
+    origin_requests: Arc<Mutex<Vec<OriginRequest>>>,
     origin_url: String,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -116,25 +120,21 @@ async fn start_fixture(trust: bool) -> Fixture {
     );
     let headers = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&headers);
-    let uris = Arc::new(Mutex::new(Vec::new()));
-    let recorded_uris = Arc::clone(&uris);
     let html =
         format!("<html><head></head><body><a href=\"{origin_url}/next\">next</a></body></html>");
     let origin_task = tokio::spawn(async move {
         while let Ok((stream, _)) = origin.accept().await {
             let recorded = Arc::clone(&recorded);
-            let recorded_uris = Arc::clone(&recorded_uris);
             let html = html.clone();
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                     recorded
                         .lock()
                         .expect("should record publisher-bound headers")
-                        .push(request.headers().clone());
-                    recorded_uris
-                        .lock()
-                        .expect("should record origin URI")
-                        .push(request.uri().to_string());
+                        .push(OriginRequest {
+                            uri: request.uri().to_string(),
+                            headers: request.headers().clone(),
+                        });
                     let asset = request.uri().path() == "/proxy-resource";
                     let html = html.clone();
                     async move {
@@ -167,8 +167,7 @@ async fn start_fixture(trust: bool) -> Fixture {
     Fixture {
         addr: server.address(),
         _server: server,
-        origin_headers: headers,
-        origin_uris: uris,
+        origin_requests: headers,
         origin_url,
         tasks: vec![origin_task],
     }
@@ -553,7 +552,7 @@ async fn real_publisher_rewrites_public_port_and_strips_forwarding_credentials()
     );
     {
         let requests = fixture
-            .origin_headers
+            .origin_requests
             .lock()
             .expect("should inspect publisher requests");
         assert_eq!(
@@ -562,12 +561,16 @@ async fn real_publisher_rewrites_public_port_and_strips_forwarding_credentials()
             "should send exactly one publisher request"
         );
         assert_eq!(
-            requests[0].get(header::HOST).and_then(|v| v.to_str().ok()),
+            requests[0]
+                .headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok()),
             Some("origin.example.com"),
             "should retain the configured publisher backend Host"
         );
         assert_eq!(
             requests[0]
+                .headers
                 .get(header::ORIGIN)
                 .and_then(|v| v.to_str().ok()),
             Some(PUBLIC_ORIGIN),
@@ -579,7 +582,7 @@ async fn real_publisher_rewrites_public_port_and_strips_forwarding_credentials()
             "x-forwarded-proto",
         ] {
             assert!(
-                !requests[0].contains_key(name),
+                !requests[0].headers.contains_key(name),
                 "should remove {name} before ordinary outbound forwarding"
             );
         }
@@ -687,12 +690,15 @@ async fn proxy_policy_cli_transport_preserves_static_fetch_and_cache_headers() {
         }
     }
     let observed = fixture
-        .origin_uris
+        .origin_requests
         .lock()
         .expect("should inspect actual origin URIs");
     assert_eq!(
-        observed.as_slice(),
-        vec![expected_origin; 4],
+        observed
+            .iter()
+            .map(|request| request.uri.as_str())
+            .collect::<Vec<_>>(),
+        vec![expected_origin.as_str(); 4],
         "should use the same identity-free upstream URL directly and through CLI for both readers"
     );
 }
