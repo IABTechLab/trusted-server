@@ -11,8 +11,9 @@ use edgezero_core::router::RouterBuilder;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::IdentityApp;
 use super::lifecycle::EcRouteResponse;
+use super::{AfterResponseLookups, IdentityApp};
+use crate::ec::EcContext;
 use crate::ec::eid_types::UnixSeconds;
 use crate::ec::mirror::{MirrorCookie, build_mirror};
 use crate::ec::page_load::NavigationPermit;
@@ -100,6 +101,31 @@ impl IdentityApp {
             .extensions()
             .get::<edgezero_core::after_response::AfterResponseHandle>()
             .cloned();
+        self.ec_route_with_after_response(services, request, |context, lookups, _response| {
+            // Registration failures are logged inside; the response is sent either way.
+            let _registered = self.schedule_after_response(
+                context,
+                lookups,
+                scheduler,
+                services.outbound_client().clone(),
+            );
+        })
+        .await
+    }
+
+    /// Processes an EC request and hands finalized follow-up work to the adapter.
+    ///
+    /// Fastly uses this handoff to wait for committed application delivery;
+    /// [`Self::ec_route`] uses the native drained scheduler instead.
+    pub async fn ec_route_with_after_response<F>(
+        self: &Arc<Self>,
+        services: &RuntimeServices,
+        request: Request,
+        finalized: F,
+    ) -> Response
+    where
+        F: FnOnce(EcContext, Option<AfterResponseLookups>, &mut Response),
+    {
         let request = match self.prepare(request) {
             Ok(request) => request,
             Err(error) => return private_error(http_error(&error)),
@@ -182,6 +208,10 @@ impl IdentityApp {
         }
         let mut result = response(StatusCode::OK);
         result.extensions_mut().insert(EcRouteResponse);
+        result.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
         crate::ec::consent_update::require_reconciliation(&mut result);
         let use_store = identity.store_writes_allowed();
         self.finalize(
@@ -209,19 +239,23 @@ impl IdentityApp {
             MirrorCookie::Expire => json!({"v":1,"eids":[]}),
         };
         *result.body_mut() = edgezero_core::body::Body::from(mirror.to_string());
-        result.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/json"),
-        );
-        // Registration failures are logged inside; the response is sent either way.
-        let _registered = self.schedule_after_response(
-            identity.context,
-            after_response,
-            scheduler,
-            services.outbound_client().clone(),
-        );
+        finalized(identity.context, after_response, &mut result);
         result
     }
+}
+
+// A posted snapshot replaces authoritative request consent, so every declared
+// section must decode. Cookie parsing deliberately remains best-effort.
+fn valid_posted_gpp(value: &str) -> bool {
+    let Ok(parsed) = iab_gpp::v1::GPPString::parse_str(value) else {
+        return false;
+    };
+    parsed
+        .section_ids()
+        .all(|id| parsed.decode_section(*id).is_ok())
+        && parsed
+            .section(iab_gpp::sections::SectionId::TcfEuV2)
+            .is_none_or(|value| crate::consent::tcf::decode_tc_string(value).is_ok())
 }
 
 async fn prepare_snapshot(
@@ -248,7 +282,7 @@ async fn prepare_snapshot(
             || !value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._~=-".contains(&byte))
-            || crate::consent::gpp::decode_gpp_string(value).is_err()
+            || !valid_posted_gpp(value)
     }) || snapshot
         .applicable_sections
         .as_ref()
@@ -400,6 +434,8 @@ mod tests {
         for body in [
             json!({"tcfString": "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA"}),
             json!({"tcString": "invalid"}),
+            json!({"gppString": "DBABLA~A"}),
+            json!({"gppString": "DBABLA~not-a-valid-usnat-section"}),
             json!({"unknown": true}),
             json!({"tcString": null}),
             json!({"gppString": null}),

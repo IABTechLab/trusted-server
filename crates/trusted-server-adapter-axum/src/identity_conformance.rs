@@ -390,3 +390,104 @@ fn redirect_cancels_page_lookups_without_waiting() {
         "should write no identity record on redirect"
     );
 }
+
+#[test]
+fn redirect_cancels_delayed_hashed_email_status_without_waiting() {
+    let clock = TestClock::new();
+    let client = ScriptedHttpClient::new(&clock);
+    client.respond_to(
+        Method::GET,
+        ORIGIN,
+        ScriptedReply::status(StatusCode::FOUND).header("content-type", "text/html"),
+    );
+    client.respond_to(Method::POST, "https://id5.example.com/gs/v2/1234.json",
+        ScriptedReply::status(StatusCode::OK).body(serde_json::json!({"universal_uid":"example-id", "signature":"", "cache_control":{"max_age_sec":3600}}).to_string()).after(std::time::Duration::from_secs(1)));
+    let services = RuntimeServices::builder()
+        .config_store(Arc::new(UnusedStores))
+        .secret_store(Arc::new(UnusedStores))
+        .kv_store(Arc::new(UnavailableKvStore))
+        .outbound_client(client.http_client())
+        .clock(clock.monotonic_clock())
+        .geo(Arc::new(FixtureGeo(Geo::UsCalifornia)))
+        .client_info(ClientInfo {
+            client_ip: Some("192.0.2.7".parse().expect("should parse IP")),
+            ..ClientInfo::default()
+        })
+        .build();
+    let mut configured = settings();
+    configured.ec.identity_budget_ms = 200;
+    configured.ec.identity_providers = vec![serde_json::from_value(serde_json::json!({
+        "id":"id5", "kind":"id5", "endpoint":"https://id5.example.com/gs/v2",
+        "allowed_domains":["id5.example.com"], "sources":["id5.example.com"], "settings":{"partner_id":1234}
+    })).expect("should configure ID5")];
+    configured.ec.partners = serde_json::from_value(serde_json::json!([{"name":"Example identity", "source_domain":"id5.example.com", "bidstream_enabled":true}])).expect("should configure partner");
+    configured.ec.hashed_email = Some(
+        serde_json::from_value(serde_json::json!({
+            "endpoint":"https://status.example.com/status", "timeout_ms":100
+        }))
+        .expect("should configure bounded status lookup"),
+    );
+    configured.ec.identity_providers =
+        vec![serde_json::from_value(serde_json::json!({
+        "id":"liveramp", "kind":"liveramp", "endpoint":"https://envelope.example.com/lookup",
+        "allowed_domains":["envelope.example.com"], "sources":["liveramp.example.com"],
+        "settings":{"placement_id":14,"hashed_email":{"enabled":true,"path":".liveramp"}}
+    })).expect("should configure status-dependent provider")];
+    configured.ec.partners = serde_json::from_value(serde_json::json!([
+        {"name":"Example envelope", "source_domain":"liveramp.example.com", "bidstream_enabled":true}
+    ])).expect("should configure envelope source");
+    client.respond_to(
+        Method::GET,
+        "https://status.example.com/status",
+        ScriptedReply::status(StatusCode::OK)
+            .body(serde_json::json!({"liveramp":"fictional-hash"}).to_string())
+            .after(std::time::Duration::from_secs(1)),
+    );
+    let store = RecordingStore::new(false);
+    let router = TrustedServerApp::routes_with_settings_services_and_ec_store(
+        configured,
+        services,
+        store.clone(),
+    )
+    .expect("should build router");
+    let mut request = request_builder()
+        .method(Method::GET)
+        .uri("https://publisher.example.com/article")
+        .header("sec-fetch-dest", "document")
+        .header("sec-fetch-mode", "navigate")
+        .header(header::USER_AGENT, CHROME_USER_AGENT)
+        .header(header::COOKIE, "us_privacy=1YNN")
+        .body(Body::empty())
+        .expect("should build navigation");
+    request.extensions_mut().insert(RuntimeRequestOrigin::new(
+        InboundOrigin::parse("https", "publisher.example.com", OriginSource::RuntimeUri)
+            .expect("should validate origin"),
+    ));
+    let timer = clock.monotonic_clock();
+    let started = timer.now();
+    let response = clock
+        .drive(router.oneshot(request))
+        .expect("should dispatch redirect");
+    assert_eq!(
+        response.status(),
+        StatusCode::FOUND,
+        "should preserve redirect"
+    );
+    assert_eq!(
+        client.requests().len(),
+        2,
+        "should start origin and status request before cancelling unfinished dispatch"
+    );
+    assert!(
+        timer.now().duration_since(started) < std::time::Duration::from_millis(100),
+        "should cancel redirect lookups without waiting for their deadline"
+    );
+    assert!(
+        !response.headers().contains_key(header::SET_COOKIE),
+        "should issue no identity cookies on redirect"
+    );
+    assert!(
+        store.events().is_empty(),
+        "should write no identity record on redirect"
+    );
+}
