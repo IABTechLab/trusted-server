@@ -404,8 +404,11 @@ Returns EC identity plus the authenticated partner's UID and EID for the current
 **Contract:** The request has no body and uses the `ts-ec` cookie plus the
 request consent context. `200` returns the JSON shape below; `204` means there
 is no active EC ID; `401` means the Bearer token is unknown; and `403` means
-consent or the request origin was denied. A KV read failure still returns `200`
-with `degraded: true`. Every response is `no-store`, varies on `Origin` and
+consent or the request origin was denied, or the EC record is tombstoned or
+missing. Disclosure requires both EC consent and EID-persistence consent
+(TCF Purposes 1 and 4). Consent and record denials return `{"consent":"denied"}`
+without `ec`. A KV read failure returns `503` with `{"error":"kv_unavailable"}`
+and no `ec`. Every response is `no-store`, varies on `Origin` and
 `Authorization`, and also sends `Pragma: no-cache`. HTTPS origins equal to or
 below `[publisher].domain` receive reflected credentialed CORS for
 `GET, OPTIONS`; every other supplied origin receives `403`. `OPTIONS` returns
@@ -442,8 +445,7 @@ proxied to the publisher origin.
 ```
 
 `uid`, `eid`, and `cluster_size` are optional and omitted when unavailable
-(e.g. no partner UID synced yet, KV read degraded, or cluster size not
-re-evaluated within the recheck window).
+(e.g. no partner UID synced yet or cluster size evaluation failed).
 
 ---
 
@@ -598,13 +600,16 @@ Click tracking redirect endpoint.
 **Response:**
 
 - **Status:** `302 Found`
-- **Location:** Reconstructed target URL with EC ID injected
+- **Location:** Reconstructed target URL, with an available EC ID injected only
+  when current-request consent permits disclosure
 
 **Behavior:**
 
 - Validates `tstoken` against reconstructed URL
-- Injects `ts-ec` query parameter
-- Logs click metadata (tsurl, referer, user agent)
+- Injects `ts-ec` only when current-request consent permits both EC use and EID
+  disclosure; denial preserves the validated target and its existing query
+- Logs parameter presence and a redacted EC ID, omitting target URLs, referer
+  and user agent
 - Does not proxy content (redirect only)
 
 **Contract:** Auth: signed query token. A valid request returns `302` with

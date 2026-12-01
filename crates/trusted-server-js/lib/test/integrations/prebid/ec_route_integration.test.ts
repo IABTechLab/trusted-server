@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import contract from '../../fixtures/ec-route-contract.json';
+
 const page = window as unknown as Record<string, unknown>;
 const mirrorName = '__Host-ts-eids-mirror';
 const routeId = { source: 'route.example', uids: [{ id: 'route-id', atype: 1 }] };
@@ -36,9 +38,26 @@ function clearCookies(): void {
 }
 
 function mockPrebid() {
+  type Request = Record<string, unknown>;
+  const hooks: Array<(next: (options: Request) => void, options: Request) => void> = [];
+  // Prebid runs `requestBids.before` hooks on the admitted request, so the
+  // identity mirror merges into the options the delegate receives.
+  const requestBids = Object.assign(
+    vi.fn(function (this: unknown, options: Request = {}) {
+      const invoke = (index: number, request: Request): void => {
+        if (hooks[index]) hooks[index]((next) => invoke(index + 1, next), request);
+      };
+      invoke(0, options);
+      return Promise.resolve();
+    }),
+    {
+      before: (hook: (next: (options: Request) => void, options: Request) => void) =>
+        hooks.push(hook),
+    }
+  );
   return {
     registerBidAdapter: vi.fn(),
-    requestBids: vi.fn((_options?: Record<string, unknown>) => Promise.resolve()),
+    requestBids,
     processQueue: vi.fn(),
     removeAdUnit: vi.fn(),
     onEvent: vi.fn(),
@@ -91,11 +110,14 @@ function lastAuctionEids(): unknown {
 
 beforeEach(() => {
   vi.resetModules();
+  vi.spyOn(document, 'addEventListener');
+  vi.spyOn(window, 'addEventListener');
   vi.useFakeTimers();
   clearCookies();
   localStorage.clear();
   delete page.__tsjsPrebidShimInstalled;
   delete page.__tcfapi;
+  delete page.__gpp;
   prebid = mockPrebid();
   original = prebid.requestBids;
   page.pbjs = prebid;
@@ -115,7 +137,13 @@ afterEach(() => {
   localStorage.clear();
   delete page.__tsjs_prebid;
   delete page.__tcfapi;
+  delete page.__gpp;
   delete page.googletag;
+  for (const target of [document, window]) {
+    for (const [name, listener, options] of vi.mocked(target.addEventListener).mock.calls) {
+      target.removeEventListener(name, listener, options);
+    }
+  }
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -142,6 +170,23 @@ describe('EC route consent reporting through the Prebid integration', () => {
     expect(window.fetch).not.toHaveBeenCalled();
   });
 
+  it('uses the checked same-origin destination when the document has an external base', async () => {
+    const cmp = tcfCmp();
+    page.__tcfapi = cmp.api;
+    const base = document.createElement('base');
+    base.href = 'https://assets.example/';
+    document.head.append(base);
+    try {
+      await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });
+      cmp.emit(granted);
+      const destination = vi.mocked(window.fetch).mock.calls[0][0] as string;
+      expect(destination).toBe(`${window.location.origin}/_ts/api/v1/ec`);
+      expect(new URL(destination, document.baseURI).origin).toBe(window.location.origin);
+    } finally {
+      base.remove();
+    }
+  });
+
   it('reports consent and merges the answer into a publisher auction', async () => {
     const cmp = tcfCmp();
     page.__tcfapi = cmp.api;
@@ -154,6 +199,45 @@ describe('EC route consent reporting through the Prebid integration', () => {
     (window as unknown as { pbjs: { requestBids: (o: unknown) => unknown } }).pbjs.requestBids({});
     expect(lastAuctionEids()).toEqual([routeId]);
   });
+
+  it('merges writeback-only SharedID locally, deduplicates it and respects opt-out', async () => {
+    const cmp = tcfCmp();
+    page.__tcfapi = cmp.api;
+    await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });
+    cmp.emit(granted);
+    calls[0].resolve(Response.json({ v: 1, eids: [], sharedId: 'shared-id' }));
+    await settle();
+    const wrapped = (window as unknown as { pbjs: { requestBids: (o: unknown) => unknown } }).pbjs;
+    wrapped.requestBids({});
+    expect(lastAuctionEids()).toEqual([sharedId]);
+    wrapped.requestBids({ ortb2: { user: { ext: { eids: [sharedId] } } } });
+    expect(lastAuctionEids()).toEqual([sharedId]);
+    expect(prebid.setConfig).not.toHaveBeenCalledWith(
+      expect.objectContaining({ ortb2: expect.anything() })
+    );
+    expect(cookieValue('ts-eids')).toBeUndefined();
+    cmp.emit({ ...granted, tcString: 'CPnext.AA' });
+    calls[1].resolve(Response.json({ v: 1, eids: [sharedId], sharedId: 'shared-id' }));
+    await settle();
+    wrapped.requestBids({});
+    expect(lastAuctionEids(), 'mirror plus separate SharedID is merged once').toEqual([sharedId]);
+    document.cookie = '_pubcid_optout=; Path=/; Secure';
+    wrapped.requestBids({});
+    expect(lastAuctionEids()).toBeUndefined();
+  });
+
+  it.each(['pubcid.org', 'PUBCID.ORG', 'sharedid.org', 'SharedId.Org'])(
+    'filters TS %s on empty-cookie opt-out while preserving publisher EIDs',
+    async (source) => {
+      setMirror([{ ...sharedId, source }, routeId]);
+      document.cookie = '_pubcid_optout=; Path=/; Secure';
+      await install({ mode: 'identity' });
+      const wrapped = (window as unknown as { pbjs: { requestBids: (o: unknown) => unknown } })
+        .pbjs;
+      wrapped.requestBids({ ortb2: { user: { ext: { eids: [sharedId] } } } });
+      expect(lastAuctionEids()).toEqual([sharedId, routeId]);
+    }
+  );
 
   it('reports replacement-CMP withdrawal after an obsolete callback reuses its listener ID', async () => {
     function independentCmp() {
@@ -193,6 +277,68 @@ describe('EC route consent reporting through the Prebid integration', () => {
       'replacement withdrawal suppresses the previously applied route ID'
     ).toBeUndefined();
   });
+
+  it.each(['tcf', 'gpp'])(
+    'recovers an unchanged %s API after startup failure on a lifecycle event',
+    async (kind) => {
+      let ready = false;
+      let gppString = contract.cases[6].body.gppString!;
+      let applicableSections = contract.cases[6].body.applicableSections!;
+      const listeners = new Set<TcfCallback>();
+      const api = vi.fn((command: string, versionOrCallback: unknown, callback?: TcfCallback) => {
+        if (!ready) throw new Error('CMP not initialized');
+        if (kind === 'tcf') {
+          if (command === 'addEventListener') listeners.add(callback!);
+        } else {
+          const cb = versionOrCallback as (data: unknown, success: boolean) => void;
+          if (command === 'ping')
+            cb(
+              {
+                gppVersion: '1.1',
+                signalStatus: 'ready',
+                gppString,
+                applicableSections,
+              },
+              true
+            );
+          if (command === 'addEventListener') {
+            listeners.add(cb);
+            cb({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+          }
+        }
+      });
+      page[kind === 'tcf' ? '__tcfapi' : '__gpp'] = api;
+      await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });
+      expect(calls).toHaveLength(0);
+      ready = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      if (kind === 'tcf') for (const cb of listeners) cb({ ...granted, listenerId: 1 }, true);
+      expect(calls).toHaveLength(1);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(listeners.size).toBe(1);
+      calls[0].resolve(Response.json({ v: 1, eids: [routeId] }));
+      await settle();
+      if (kind === 'tcf')
+        for (const cb of listeners)
+          cb(
+            { ...granted, tcString: 'CPwithdraw.AA', purpose: { consents: {} }, listenerId: 1 },
+            true
+          );
+      else {
+        gppString = contract.cases[7].body.gppString!;
+        applicableSections = contract.cases[7].body.applicableSections!;
+        for (const cb of listeners) cb({ eventName: 'sectionChange' }, true);
+      }
+      expect(calls).toHaveLength(2);
+      expect(JSON.parse(calls[1].body)).toEqual(
+        kind === 'tcf' ? { tcString: 'CPwithdraw.AA' } : { gppString, applicableSections }
+      );
+      const wrapped = (window as unknown as { pbjs: { requestBids: (o: unknown) => unknown } })
+        .pbjs;
+      wrapped.requestBids({});
+      expect(lastAuctionEids()).toBeUndefined();
+    }
+  );
 
   it('discovers a CMP that appears after install on the capture tick', async () => {
     await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });

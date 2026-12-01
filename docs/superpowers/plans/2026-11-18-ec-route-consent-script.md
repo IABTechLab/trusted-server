@@ -8,7 +8,8 @@ cookie, as the spec `2026-11-18-ec-route-consent-script-design.md` defines.
 a TCF reader, #1535's GPP capture, a pure ordering queue, a route client, and an
 opt-out sync. `index.ts` wires them after managed User ID setup in both modes;
 identity mode's auction wrapper chooses its merge source from the route client.
-The shared EC route comes from #1646. The Prebid head injector also supplies
+The live base #1662 (`feat/1598-ec-route-fastly`) already mounts the shared
+EC route originally introduced by #1646. The Prebid head injector also supplies
 T19's activation: identity mode receives `ecRoute` only after the mounted
 identity app has a bound record store and Sourcepoint is disabled. Auction mode,
 501 apps and Sourcepoint-owned consent pages omit it.
@@ -33,14 +34,14 @@ identity app has a bound record store and Sourcepoint is disabled. Auction mode,
       API; replacement resubscribes; unchanged API is not resubscribed; a throw
       from the CMP is contained.
 - [x] **Ordering queue** (`src/integrations/prebid/consent_queue.ts`, pure,
-      no DOM; the route client passes it the parsed `euconsent-v2`/`__gpp`
-      cookies, with a duplicated name as a mismatch). Tests first:
+      no DOM; every first applicable reading is unverified and forms a barrier). Tests first:
       classification (known withdrawal, barrier rules incl. partial
       revocation, `gdprApplies` false→true, GPP change after first,
-      first-snapshot rule, duplicate cookies, out-of-scope TCF sending
+      first-snapshot rule regardless of current cookies, out-of-scope TCF sending
       nothing); dedupe against the tail (A, B, A sends three); grant
       replacement; barrier retention; A, B, C order; failed barrier retained
-      at the head; failed grant dropped and a new identical reading resent.
+      at the head on uncertain delivery; definitive validation rejection dropped
+      without lifting suppression; failed grant dropped and a new identical reading resent.
 - [x] **Route client** (`src/integrations/prebid/ec_route.ts`). Tests first
       with a mocked `fetch`: path validation (relative, `//host`, absolute
       other origin, non-string); exact shared server fixture bodies and fetch
@@ -51,7 +52,8 @@ identity app has a bound record store and Sourcepoint is disabled. Auction mode,
       that cannot be sent; failed barrier resent on a trigger; failed grant
       not replayed; opt-out sync before each call; merge source selection
       (suppressed, route while the cookie is unchanged, cookie once changed);
-      `exp` checked at merge.
+      `exp` checked at merge; separate `sharedId` merged request-locally;
+      external document base cannot alter the validated fetch destination.
 - [x] **Wire into `index.ts` and `identity.ts`.** Refactor `identity.ts` so
       envelope parsing and merging take EIDs from a supplied source; keep #1620
       behaviour when no route client exists. Start capture + client in both

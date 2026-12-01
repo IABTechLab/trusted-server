@@ -288,6 +288,13 @@ fn router<S: EcKvStore + Clone + Send + Sync + 'static>(
     store: S,
     geo: Option<GeoInfo>,
 ) -> RouterService {
+    router_with_settings(settings(), store, geo)
+}
+fn router_with_settings<S: EcKvStore + Clone + Send + Sync + 'static>(
+    settings: Settings,
+    store: S,
+    geo: Option<GeoInfo>,
+) -> RouterService {
     let origin = NextJsAuctionOrigin::default();
     let scripted = nextjs_auction::services(&origin);
     let services = RuntimeServices::builder()
@@ -302,7 +309,7 @@ fn router<S: EcKvStore + Clone + Send + Sync + 'static>(
             ..ClientInfo::default()
         })
         .build();
-    TrustedServerApp::routes_with_settings_services_and_ec_store(settings(), services, store)
+    TrustedServerApp::routes_with_settings_services_and_ec_store(settings, services, store)
         .expect("should construct native EC fixture router")
 }
 fn allowed_router<S: EcKvStore + Clone + Send + Sync + 'static>(store: S) -> RouterService {
@@ -475,6 +482,35 @@ async fn persists_before_cookie_reuses_across_app_recreation_and_withdraws() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn native_persistence_advertises_sourcepoint_consent_sync() {
+    let mut settings = settings();
+    settings
+        .integrations
+        .insert_config("sourcepoint", &json!({ "enabled": true }))
+        .expect("should enable the Sourcepoint integration");
+    let app = router_with_settings(
+        settings,
+        Store::default(),
+        Some(GeoInfo::country_region("AU", None)),
+    );
+    let response = call(&app, request(Method::GET, "/article", None)).await;
+    assert_eq!(response.status(), 200, "should serve the fixture page");
+    let html = String::from_utf8(
+        response
+            .into_body()
+            .into_bytes_bounded(1024 * 1024)
+            .await
+            .expect("should read the fixture page")
+            .to_vec(),
+    )
+    .expect("should decode the fixture page");
+    assert!(
+        html.contains("\"syncConsent\":true"),
+        "should enable consent sync where native EC persistence is wired"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_mint() {
     let store = Store::default();
     for geo in [
@@ -533,6 +569,57 @@ async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_m
     assert!(
         ec_cookie(&call(&app, request(Method::GET, "/article", None)).await).is_none(),
         "uncertain writes must not issue phantom identities"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integration_route_navigation_does_not_mint() {
+    let mut settings = settings();
+    settings.auction.providers.insert(
+        "aps-main".parse().expect("should parse APS provider ID"),
+        trusted_server_core::auction::ProviderConfig {
+            allow_insecure_http: false,
+            protocol: "openrtb-2.6".to_string(),
+            profile: "aps".to_string(),
+            endpoint: "https://aps.example/e/pb/bid".to_string(),
+            timeout_ms: None,
+            routing: trusted_server_core::auction::RoutingMode::AllEligible,
+            notifications: trusted_server_core::auction::NotificationConfig::default(),
+            profile_config: "{\"account_id\":\"example-account\"}"
+                .parse()
+                .expect("should parse APS profile config"),
+        },
+    );
+    let store = Store::default();
+    let app = router_with_settings(
+        settings,
+        store.clone(),
+        Some(GeoInfo::country_region("AU", None)),
+    );
+    let response = call(
+        &app,
+        request(Method::GET, "/integrations/aps/renderer", None),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        200,
+        "should dispatch the consented browser navigation to the integration route"
+    );
+    assert!(
+        ec_cookie(&response).is_none(),
+        "integration routes must not issue an identity"
+    );
+    assert!(
+        store.is_empty().await,
+        "integration routes must not write identity rows"
+    );
+    // Control: the same app and request shape mint on a publisher page, so the
+    // absence above comes from the route boundary, not from consent or setup.
+    let publisher = call(&app, request(Method::GET, "/article", None)).await;
+    assert!(
+        ec_cookie(&publisher).is_some(),
+        "should mint on an eligible publisher navigation"
     );
 }
 
@@ -1074,5 +1161,191 @@ async fn sliding_ec_renews_only_the_held_identity_on_publisher_documents_without
                 "should not renew on {path}, enabled={sliding}"
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sliding_ec_preserves_origin_mutations_operator_cookies_and_whole_response_privacy() {
+    let identity = format!("{}.test01", "a".repeat(64));
+    let cookie = format!("ts-ec={identity}");
+    for (status, policy, origin_cookie, operator_cookie, renews) in [
+        (
+            200,
+            "max-age=600, private=\"X-Reader-Hint\"",
+            None,
+            None,
+            true,
+        ),
+        (
+            304,
+            "max-age=600, private=\"X-Reader-Hint, X-Other\"",
+            None,
+            None,
+            true,
+        ),
+        (200, "no-store, private=\"X-Reader-Hint\"", None, None, true),
+        (
+            200,
+            "private, max-age=60",
+            None,
+            Some("operator=present; Path=/"),
+            true,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec=; Domain=.test-publisher.example.com; Path=/; Max-Age=0"),
+            None,
+            false,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec=origin-value; Path=/"),
+            None,
+            false,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec-other=present; Path=/"),
+            None,
+            true,
+        ),
+    ] {
+        let mut configured = serde_json::to_value(settings()).expect("should serialize settings");
+        configured["ec"]["sliding_refresh"] = json!(true);
+        configured["ec"]["storage"] = serde_json::Value::Null;
+        configured["ec"]["ec_store"] = serde_json::Value::Null;
+        if let Some(value) = operator_cookie {
+            configured["response_headers"]["set-cookie"] = json!(value);
+        }
+        let settings: Settings =
+            serde_json::from_value(configured).expect("should configure renewal regression");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        let mut reply = ScriptedReply::status(
+            axum::http::StatusCode::from_u16(status).expect("should parse fixture status"),
+        )
+        .header("cache-control", policy)
+        .header("etag", "fixture-validator")
+        .header("surrogate-control", "max-age=600");
+        if status != 304 {
+            reply = reply.header("content-type", "text/html");
+        }
+        if let Some(value) = origin_cookie {
+            reply = reply.header("set-cookie", value);
+        }
+        origin.respond_to(
+            Method::GET,
+            &format!("{}/article", settings.publisher.origin_url),
+            reply,
+        );
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(Geo(Some(GeoInfo::country_region("AU", None)))))
+            .client_info(ClientInfo {
+                client_ip: Some("198.51.100.42".parse().expect("should parse fixture IP")),
+                ..ClientInfo::default()
+            })
+            .build();
+        let app = TrustedServerApp::routes_with_settings_and_services(settings, services)
+            .expect("should construct regression router");
+        let response = call(&app, request(Method::GET, "/article", Some(&cookie))).await;
+        assert_eq!(
+            response.status().as_u16(),
+            status,
+            "should preserve origin status"
+        );
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().expect("should encode fixture cookie"))
+            .collect();
+        let renewals = cookies
+            .iter()
+            .filter(|value| value.starts_with(&format!("ts-ec={identity};")))
+            .count();
+        assert_eq!(
+            renewals,
+            usize::from(renews),
+            "should preserve renewal alongside unrelated cookies and skip origin EC mutations"
+        );
+        for expected in [origin_cookie, operator_cookie].into_iter().flatten() {
+            assert_eq!(
+                cookies.iter().filter(|value| **value == expected).count(),
+                1,
+                "should preserve each unrelated or origin cookie exactly once"
+            );
+        }
+        let actual_policy = response.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .expect("should encode cache policy");
+        assert!(
+            actual_policy
+                .split(',')
+                .any(|part| matches!(part.trim(), "private" | "no-store")),
+            "should forbid whole-response shared storage: {actual_policy}"
+        );
+        assert!(
+            !response.headers().contains_key("surrogate-control"),
+            "should strip independent shared-cache policy"
+        );
+        if status == 304 {
+            assert_eq!(
+                response.headers()[header::ETAG],
+                "fixture-validator",
+                "should preserve revalidation validator"
+            );
+        }
+        if policy.starts_with("no-store") {
+            assert_eq!(
+                actual_policy, policy,
+                "should preserve stricter origin cache policy"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_operator_representation_controls_identity_cookie_eligibility() {
+    for (content_type, creates) in [("text/html", true), ("application/json", false)] {
+        let mut configured = settings();
+        configured
+            .response_headers
+            .insert("content-type".to_owned(), content_type.to_owned());
+        let app = router_with_settings(
+            configured,
+            Store::default(),
+            Some(GeoInfo::country_region("AU", None)),
+        );
+        let response = call(&app, request(Method::GET, "/article", None)).await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            content_type,
+            "should deliver configured representation"
+        );
+        assert_eq!(
+            ec_cookie(&response).is_some(),
+            creates,
+            "should authorize positive EC only for the delivered document representation"
+        );
+        let post = ec_post(None);
+        let response = call(&app, post).await;
+        assert_eq!(
+            response.status(),
+            200,
+            "should retain explicit EC POST issuance"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            content_type,
+            "should preserve configured EC POST representation precedence"
+        );
     }
 }

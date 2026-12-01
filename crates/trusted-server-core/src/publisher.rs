@@ -72,7 +72,7 @@ use crate::creative_opportunities::{
 };
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::registry::PartnerRegistry;
-use crate::ec::sharedid::{SHAREDID_OPTOUT_COOKIE, strip_opted_out_sharedid_eids};
+use crate::ec::sharedid::{sharedid_opted_out, strip_opted_out_sharedid_eids};
 use crate::ec::{EcContext, EidSyncSource};
 use crate::error::TrustedServerError;
 use crate::html_processor::{
@@ -4549,6 +4549,7 @@ pub async fn handle_publisher_request(
         .filter(|_| ec_allowed && !ec_context.ec_generated());
     let ec_id = ec_id_owned.as_deref();
     let cookie_jar = handle_request_cookies(&req)?;
+    let sharedid_opted_out = sharedid_opted_out(&req);
     let geo = ec_context.geo_info().cloned();
 
     let parsed_origin = url::Url::parse(&settings.publisher.origin_url).change_context(
@@ -5007,6 +5008,7 @@ pub async fn handle_publisher_request(
                 &mut auction_request,
                 &AuctionEidTargeting {
                     cookie_jar: cookie_jar.as_ref(),
+                    sharedid_opted_out,
                     ec_id,
                     kv_snapshot: ec_context.kv_snapshot(),
                     partner_registry: auction.registry,
@@ -5670,6 +5672,7 @@ pub(crate) struct MatchedSlotsContext<'a> {
 /// helper within the project's 7-argument cap.
 struct AuctionEidTargeting<'a> {
     cookie_jar: Option<&'a CookieJar>,
+    sharedid_opted_out: bool,
     ec_id: Option<&'a str>,
     kv_snapshot: &'a crate::ec::EcKvSnapshot,
     partner_registry: Option<&'a PartnerRegistry>,
@@ -5710,11 +5713,10 @@ fn apply_auction_eids_and_device(
         targeting.kv_snapshot,
         targeting.ec_context,
     );
-    let sharedid_opted_out = targeting
-        .cookie_jar
-        .is_some_and(|jar| jar.get(SHAREDID_OPTOUT_COOKIE).is_some());
-    let merged_eids =
-        strip_opted_out_sharedid_eids(merge_auction_eids(client_eids, kv_eids), sharedid_opted_out);
+    let merged_eids = strip_opted_out_sharedid_eids(
+        merge_auction_eids(client_eids, kv_eids),
+        targeting.sharedid_opted_out,
+    );
     let had_eids = merged_eids.as_ref().is_some_and(|v| !v.is_empty());
     auction_request.user.eids =
         gate_eids_by_consent(merged_eids, auction_request.user.consent.as_ref());
@@ -5741,6 +5743,9 @@ fn apply_auction_eids_and_device(
 }
 
 /// Build an [`AuctionRequest`] from matched creative opportunity slots.
+///
+/// The request ID is always random. `ec_id` becomes `user.id` only when
+/// `consent_context` also allows it; see [`UserInfo::for_auction`].
 pub(crate) fn build_auction_request(
     slots_ctx: &MatchedSlotsContext<'_>,
     ec_id: Option<&str>,
@@ -5764,7 +5769,9 @@ pub(crate) fn build_auction_request(
     );
     let page_url = sanitize_publisher_page_url(Some(&page_candidate), publisher_domain);
     let mut request = AuctionRequest {
-        id: String::new(),
+        // Never derive the request ID from the EC: bidders receive it even
+        // when they may not receive `user.id`.
+        id: format!("ts-req-{}", uuid::Uuid::new_v4().simple()),
         slots,
         publisher: PublisherInfo {
             domain: publisher_domain.to_owned(),
@@ -5786,28 +5793,28 @@ pub(crate) fn build_auction_request(
         }),
         context: std::collections::HashMap::new(),
     };
-    set_auction_ec_identity(&mut request, ec_id);
+    set_auction_ec_identity(&mut request, ec_id, consent_context);
     request
 }
 
-/// Sets the auction's EC identity: `user.id` and a `ts-{ec}` request ID, or,
-/// without an EC, no `user.id` and a random `ts-req-` request ID.
-fn set_auction_ec_identity(request: &mut AuctionRequest, ec_id: Option<&str>) {
-    let ec_id = ec_id.filter(|id| !id.is_empty());
-    request.id = ec_id.map_or_else(
-        || format!("ts-req-{}", uuid::Uuid::new_v4().simple()),
-        |id| format!("ts-{id}"),
-    );
-    request.user.id = ec_id.map(str::to_owned);
+/// Sets the auction's `user.id` to `ec_id` through [`UserInfo::for_auction`],
+/// which passes the EC only when `consent` also allows it.
+///
+/// The request ID stays random: bidders receive it even when they may not
+/// receive `user.id`, so it is never derived from the EC.
+fn set_auction_ec_identity(
+    request: &mut AuctionRequest,
+    ec_id: Option<&str>,
+    consent: &crate::consent::ConsentContext,
+) {
+    request.user.id = UserInfo::for_auction(ec_id, consent.clone()).id;
 }
 
 /// Mint the browser-visible auction correlation token for GPT diagnostics.
 ///
 /// The token is freshly generated per auction and carries no user identity.
-/// [`AuctionRequest::id`] must never be used here: for a consented visitor it is
-/// `ts-{ec_id}`, so publishing it in `window.tsjs.bids` would hand the `HttpOnly`
-/// EC identifier to any script on the page, and — being stable per visitor — it
-/// could not distinguish one auction from the next either.
+/// It is separate from [`AuctionRequest::id`], which is sent to bidders, so the
+/// browser-visible value never doubles as the outbound request ID.
 ///
 /// Returns `None` unless the GPT diagnostics integration is enabled, since
 /// nothing else consumes the value.
@@ -7316,6 +7323,7 @@ pub async fn handle_page_bids(
     let consent_context = ec_context.consent().clone();
     let geo = ec_context.geo_info().cloned();
     let cookie_jar = handle_request_cookies(&req)?;
+    let sharedid_opted_out = sharedid_opted_out(&req);
 
     // Same fail-closed jurisdiction-aware gate the publisher navigation path
     // uses — relies on the adapter's geo-aware EC context.
@@ -7428,7 +7436,7 @@ pub async fn handle_page_bids(
             let mut auction_request = match trace_request.take() {
                 // The trace request was built before the row was read.
                 Some(mut request) => {
-                    set_auction_ec_identity(&mut request, bidder_ec);
+                    set_auction_ec_identity(&mut request, bidder_ec, &consent_context);
                     request
                 }
                 None => build_auction_request(
@@ -7444,6 +7452,7 @@ pub async fn handle_page_bids(
                 &mut auction_request,
                 &AuctionEidTargeting {
                     cookie_jar: cookie_jar.as_ref(),
+                    sharedid_opted_out,
                     ec_id: ec_id.as_deref(),
                     kv_snapshot: &page_bids_kv_snapshot,
                     partner_registry: auction.registry,
@@ -9507,6 +9516,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn publisher_targeting_honors_sharedid_optout_from_later_cookie_field() {
+        let eids = serde_json::json!([
+            {"source":"pubcid.org","uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1}]},
+            {"source":"other.example.com","uids":[{"id":"other-uid","atype":1}]}
+        ]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(eids.to_string());
+        let mut request = http::Request::builder()
+            .header(header::COOKIE, format!("ts-eids={encoded}"))
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build split-cookie publisher request");
+        request.headers_mut().append(
+            header::COOKIE,
+            "_pubcid_optout=1".parse().expect("should add later optout"),
+        );
+        let jar = handle_request_cookies(&request).expect("should parse first-field EIDs");
+        let ec_id = format!("{}.split1", "a".repeat(64));
+        let context = EcContext::new_for_test(
+            Some(ec_id.clone()),
+            ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..ConsentContext::default()
+            },
+        );
+        let services = noop_services();
+        let mut auction = test_auction_request();
+        apply_auction_eids_and_device(
+            &mut auction,
+            &AuctionEidTargeting {
+                cookie_jar: jar.as_ref(),
+                sharedid_opted_out: sharedid_opted_out(&request),
+                ec_id: Some(&ec_id),
+                kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
+                partner_registry: None,
+                ec_context: &context,
+                services: &services,
+                geo: None,
+                path_label: "Server-side",
+            },
+        );
+        let sources: Vec<_> = auction
+            .user
+            .eids
+            .expect("should retain unrelated EID")
+            .into_iter()
+            .map(|eid| eid.source)
+            .collect();
+        assert_eq!(
+            sources,
+            ["other.example.com"],
+            "should apply the all-field optout to both publisher and page-bids targeting"
+        );
+    }
+
     fn vendor_42_denied_consent() -> ConsentContext {
         let mut purposes = vec![false; 24];
         purposes[0] = true;
@@ -9597,6 +9660,7 @@ mod tests {
                 &mut auction_request,
                 &AuctionEidTargeting {
                     cookie_jar: Some(&jar),
+                    sharedid_opted_out: false,
                     ec_id: Some(&ec_id),
                     kv_snapshot: &snapshot,
                     partner_registry: Some(&registry),
@@ -9665,6 +9729,7 @@ mod tests {
             &mut auction_request,
             &AuctionEidTargeting {
                 cookie_jar: Some(&jar),
+                sharedid_opted_out: false,
                 ec_id: Some(&ec_id),
                 kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
                 partner_registry: Some(&registry),
@@ -25890,7 +25955,9 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             build_bid_map, build_bids_script, diagnostics_auction_id, html_escape_for_script,
             write_bids_to_state,
         };
-        use crate::auction::types::{ApsRendererV1, ApsTagType, Bid, BidRenderer, MediaType};
+        use crate::auction::types::{
+            ApsRendererV1, ApsTagType, AuctionRequest, Bid, BidRenderer, MediaType,
+        };
         use crate::consent::ConsentContext;
         use crate::creative_opportunities::{
             CreativeOpportunitiesConfig, CreativeOpportunityFormat, CreativeOpportunitySlot,
@@ -27456,8 +27523,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             );
         }
 
-        #[test]
-        fn auction_request_with_ec_id_sets_user_id_and_ec_request_id() {
+        fn build_ec_auction_request(consent: &ConsentContext) -> AuctionRequest {
             let slot = make_slot();
             let slots = [slot];
             let slots_ctx = MatchedSlotsContext {
@@ -27469,23 +27535,48 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 scheme: "https".to_string(),
             };
 
-            let request = build_auction_request(
+            build_auction_request(
                 &slots_ctx,
                 Some("ec-abc"),
-                &ConsentContext::default(),
+                consent,
                 &request_info,
                 "publisher.example.com",
                 Some("Mozilla/5.0"),
+            )
+        }
+
+        #[test]
+        fn auction_request_with_eid_consent_sets_user_id_and_random_request_id() {
+            let request = build_ec_auction_request(
+                &crate::test_support::tests::purpose_one_and_four_consent(),
             );
 
             assert_eq!(
                 request.user.id.as_deref(),
                 Some("ec-abc"),
-                "should forward EC id when identity consent allows it"
+                "should forward the EC as user.id when Purposes 1 and 4 are granted"
             );
+            assert!(
+                request.id.starts_with("ts-req-") && !request.id.contains("ec-abc"),
+                "should never derive the request id from the EC, got {}",
+                request.id
+            );
+        }
+
+        #[test]
+        fn auction_request_without_purpose_four_omits_ec_everywhere() {
+            let request =
+                build_ec_auction_request(&crate::test_support::tests::purpose_one_only_consent());
+
             assert_eq!(
-                request.id, "ts-ec-abc",
-                "should preserve existing EC-derived request id when present"
+                request.user.id, None,
+                "should not forward the EC as user.id when Purpose 4 is refused"
+            );
+            let serialized =
+                serde_json::to_string(&request).expect("should serialize auction request");
+            assert!(
+                !serialized.contains("ec-abc"),
+                "should carry the EC nowhere in the auction request: {serialized}"
             );
         }
 
@@ -28133,9 +28224,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 .as_str()
                 .expect("should send the auction request ID");
 
+            assert!(
+                auction_request_id.starts_with("ts-req-")
+                    && !auction_request_id.contains("page-auction-example-123"),
+                "auction request ID should be random, not EC-derived, got `{auction_request_id}`"
+            );
             assert_eq!(
-                auction_request_id, "ts-page-auction-example-123",
-                "test EC ID should produce a deterministic auction request ID"
+                auction_request["user"]["id"].as_str(),
+                Some("page-auction-example-123"),
+                "non-regulated consent should still send the EC as user.id"
             );
             let winning_auction_id = winning_body["bids"]["atf"]["hb_auction_id"]
                 .as_str()
@@ -28147,7 +28244,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             );
             assert_ne!(
                 winning_auction_id, auction_request_id,
-                "browser-visible auction ID must not be the EC-derived request ID"
+                "browser-visible auction ID must not be the outbound request ID"
             );
             assert!(
                 !winning_auction_id.contains("page-auction-example-123"),
@@ -29211,10 +29308,10 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 Some(ec_id),
                 "{path} should send an EC with a consented row as user.id"
             );
-            assert_eq!(
-                request["id"].as_str(),
-                Some(format!("ts-{ec_id}").as_str()),
-                "{path} should derive request.id from an EC with a consented row"
+            let request_id = request["id"].as_str().unwrap_or_default();
+            assert!(
+                request_id.starts_with("ts-req-") && !request_id.contains(ec_id),
+                "{path} should never derive request.id from the EC, got {request_id}"
             );
         }
 

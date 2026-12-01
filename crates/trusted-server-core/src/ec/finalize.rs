@@ -12,11 +12,11 @@
 use std::collections::BTreeSet;
 
 use edgezero_core::body::Body as EdgeBody;
-use http::Response;
+use http::{Response, header};
 
 use super::consent::{ec_consent_granted, ec_consent_withdrawn};
 use crate::consent::{ConsentContext, allows_eid_persistence};
-use crate::constants::{COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
+use crate::constants::{COOKIE_TS_EC, COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
 use crate::settings::Settings;
 
 use super::EcContext;
@@ -77,8 +77,26 @@ pub async fn ec_finalize_response(
     request: &FinalizeRequest<'_>,
     response: &mut Response<EdgeBody>,
 ) -> Option<MirrorCookie> {
-    let navigation =
-        finalize_response_inner(settings, ec_context, kv, registry, request, response).await;
+    ec_finalize_response_with_document(settings, ec_context, kv, registry, request, response, false)
+        .await
+}
+
+/// Finalizes identity with response-local publisher-document authorization.
+///
+/// Returns the mirror decision, as [`ec_finalize_response`] does.
+pub(crate) async fn ec_finalize_response_with_document(
+    settings: &Settings,
+    ec_context: &mut EcContext,
+    kv: Option<&KvIdentityGraph>,
+    registry: &PartnerRegistry,
+    request: &FinalizeRequest<'_>,
+    response: &mut Response<EdgeBody>,
+    document: bool,
+) -> Option<MirrorCookie> {
+    let navigation = finalize_response_inner(
+        settings, ec_context, kv, registry, request, response, document,
+    )
+    .await;
     let mirror = apply_mirror(ec_context, registry, navigation, request.now, response);
     expire_retired_pull_marker(ec_context, response);
     mirror
@@ -275,6 +293,7 @@ async fn finalize_response_inner(
     registry: &PartnerRegistry,
     request: &FinalizeRequest<'_>,
     response: &mut Response<EdgeBody>,
+    document: bool,
 ) -> bool {
     let FinalizeRequest {
         eids_cookie,
@@ -370,7 +389,12 @@ async fn finalize_response_inner(
         // mint a browser cookie with no backing identity-graph row.
         log::info!("Skipping generated EC response write because KV graph is unavailable");
     }
-    if settings.ec.sliding_refresh && page_write_allows_renewal {
+    if settings.ec.sliding_refresh
+        && document
+        && navigation
+        && !consent_withdrawn
+        && page_write_allows_renewal
+    {
         renew_returning_cookie(settings, ec_context, response);
     }
     navigation
@@ -382,9 +406,22 @@ fn renew_returning_cookie(
     context: &EcContext,
     response: &mut Response<EdgeBody>,
 ) {
-    if !context.sliding_document
-        || context.ec_generated()
-        || ec_consent_withdrawn(context.consent())
+    if context.ec_generated() {
+        return;
+    }
+    // Preserve origin deletions and replacements rather than undoing them.
+    if response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|value| {
+            let name = value
+                .as_bytes()
+                .split(|byte| *byte == b'=')
+                .next()
+                .unwrap_or_default();
+            name.trim_ascii() == COOKIE_TS_EC.as_bytes()
+        })
     {
         return;
     }
@@ -394,15 +431,11 @@ fn renew_returning_cookie(
     else {
         return;
     };
-    let state_allows_renewal = match context.kv_snapshot() {
-        EcKvSnapshot::NotRead => true,
-        EcKvSnapshot::Present {
-            ec_id: stored_id,
-            entry,
-            ..
-        } => stored_id == ec_id && entry.consent.ok,
-        EcKvSnapshot::Missing { .. } | EcKvSnapshot::Failed { .. } => false,
-    };
+    let snapshot = context.kv_snapshot();
+    let state_allows_renewal = matches!(snapshot, EcKvSnapshot::NotRead)
+        || snapshot
+            .entry_for(ec_id)
+            .is_some_and(|entry| entry.consent.ok);
     if state_allows_renewal {
         set_ec_cookie(settings, response, ec_id);
     }
@@ -1135,6 +1168,64 @@ mod tests {
         assert!(
             ec_context.take_after_response_permit().is_none(),
             "should not allow after-response lookups after a withdrawal"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn non_regulated_tc_refusal_expires_and_tombstones_existing_ec() {
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("deny01");
+        assert!(is_valid_ec_id(&ec_id), "should seed a valid held EC");
+        let consent = ConsentContext {
+            jurisdiction: Jurisdiction::NonRegulated,
+            tcf: Some(
+                crate::consent::tcf::decode_tc_string(
+                    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                )
+                .expect("should decode synthetic Purpose 1 refusal"),
+            ),
+            ..Default::default()
+        };
+        let mut context =
+            make_context_with_consent(Some(&ec_id), Some(&ec_id), true, false, consent);
+        let kv = KvIdentityGraph::in_memory("test-store");
+        kv.create(
+            &ec_id,
+            &crate::ec::kv_types::KvEntry::minimal("publisher.example.com", "uid", 1),
+        )
+        .await
+        .expect("should seed held EC");
+        let registry = PartnerRegistry::from_config(&[]).expect("should build registry");
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut context,
+            Some(&kv),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        assert!(
+            get_header_str(&response, "set-cookie")
+                .expect("should expire held EC")
+                .contains("Max-Age=0"),
+            "should delete browser EC"
+        );
+        let (entry, _) = kv
+            .get(&ec_id)
+            .await
+            .expect("should read identity")
+            .expect("should retain tombstone");
+        assert!(
+            !entry.consent.ok && entry.ids.is_empty(),
+            "should tombstone held identity after refusal"
         );
     }
 
@@ -3997,6 +4088,140 @@ mod tests {
             cookie_generation,
             "repeated finalization should not rewrite the cookie tombstone"
         );
+    }
+
+    #[test]
+    fn finalize_completes_under_futures_block_on() {
+        // Fastly's `finalize_response` hook drives finalization with
+        // `futures::executor::block_on`, which panics if an awaited step nests
+        // a second blocking executor. Tokio tests tolerate that nesting.
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+
+            let withdrawn = sample_ec_id("fxwd01");
+            let consent = ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpc: true,
+                source: ConsentSource::Cookie,
+                ..Default::default()
+            };
+            let mut ec_context =
+                make_context_with_consent(Some(&withdrawn), Some(&withdrawn), true, false, consent);
+            let graph = KvIdentityGraph::in_memory("test_store");
+            graph
+                .create(&withdrawn, &live_entry())
+                .await
+                .expect("should seed the withdrawn identity");
+            ec_context.set_kv_snapshot(graph.load_snapshot(&withdrawn).await);
+            let mut response = empty_response();
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
+            let (entry, _) = graph
+                .get(&withdrawn)
+                .await
+                .expect("should read the withdrawn row")
+                .expect("should keep the withdrawn row");
+            assert!(
+                !entry.consent.ok,
+                "should tombstone the withdrawn identity under a blocking executor"
+            );
+
+            let orphan = sample_ec_id("fxor01");
+            let mut ec_context = returning_user_context(
+                &orphan,
+                EcKvSnapshot::Missing {
+                    ec_id: orphan.clone(),
+                },
+                true,
+            );
+            let mut response = empty_response();
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
+            assert_ne!(
+                ec_context.ec_value(),
+                Some(orphan.as_str()),
+                "should rotate the orphaned identity under a blocking executor"
+            );
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_withdrawal_keeps_the_active_snapshot_when_the_cookie_id_differs() {
+        // Withdrawal IDs come from a HashSet, so visit order varies between
+        // runs. Repeat with fresh sets so a snapshot overwritten by the
+        // non-active cookie ID's outcome cannot pass by luck.
+        for round in 0..16 {
+            let settings = create_test_settings();
+            let active_ec = sample_ec_id("activ9");
+            let cookie_ec = sample_ec_id("cook9e");
+            let consent = ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpc: true,
+                source: ConsentSource::Cookie,
+                ..Default::default()
+            };
+            let mut ec_context =
+                make_context_with_consent(Some(&active_ec), Some(&cookie_ec), true, false, consent);
+            let graph = KvIdentityGraph::in_memory("test_store");
+            graph
+                .create(&active_ec, &live_entry())
+                .await
+                .expect("should seed active row");
+            graph
+                .create(&cookie_ec, &live_entry())
+                .await
+                .expect("should seed cookie row");
+            ec_context.set_kv_snapshot(graph.load_snapshot(&active_ec).await);
+            let mut response = empty_response();
+
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
+
+            assert!(
+                ec_context.kv_snapshot().belongs_to(&active_ec),
+                "round {round}: the context snapshot should stay on the active ID"
+            );
+            assert!(
+                ec_context
+                    .kv_snapshot()
+                    .entry_for(&active_ec)
+                    .is_some_and(|entry| !entry.consent.ok),
+                "round {round}: the context snapshot should hold the active ID's tombstone"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

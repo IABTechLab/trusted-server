@@ -23,8 +23,8 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 const ADMIN_PASSWORD: &str = "native-fixture-admin-password";
 const PROXY_SECRET: &str = "native-fixture-proxy-secret-32-bytes";
 const EC_PASSPHRASE: &str = "native-fixture-passphrase-32-bytes-minimum";
-// Too short for runtime validation, and distinctive enough to find in logs.
-const SHORT_EC_PASSPHRASE: &str = "short-ec-fixture";
+// Under the 32-byte minimum, and unique so any logged copy is detectable.
+const SHORT_EC_PASSPHRASE: &str = "SENTINEL-short-ec-7f3a";
 const LEGACY_PREFIX: &str = "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_";
 
 #[cfg(feature = "celld-ec")]
@@ -83,9 +83,9 @@ struct ServerFixture {
 }
 
 fn reserve_port() -> tokio::net::TcpSocket {
-    // Bind without listening to let the OS pick a free port. Callers drop the
-    // socket before spawning, so the port is released, not held: another
-    // process could take it, but no probe ever sees a fixture listener.
+    // Bind without listening so another test's startup probe cannot connect.
+    // The caller drops this socket after reading the port, so the child gets a
+    // free ephemeral port, not a held reservation; parallel tests can still race.
     let socket = tokio::net::TcpSocket::new_v4().expect("should create a port reservation");
     socket
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -140,6 +140,12 @@ fn geo_consent_fixture_retries_an_occupied_port() {
         );
         server.assert_logs_hold_no_secrets();
     });
+}
+
+fn connected_to_listener(stream: &TcpStream) -> bool {
+    // Linux can self-connect when the ephemeral source port equals the target.
+    // That connection has no listener; a real listener has distinct endpoints.
+    stream.local_addr().ok() != stream.peer_addr().ok()
 }
 
 impl ServerFixture {
@@ -301,15 +307,9 @@ impl ServerFixture {
     fn assert_failed_before_listen(&mut self, expected: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            // Linux can connect a socket to itself when its ephemeral source
-            // port equals the target port. That is not a listener.
             let listener_reachable =
-                TcpStream::connect_timeout(&self.addr, Duration::from_millis(20)).is_ok_and(
-                    |stream| {
-                        stream.local_addr().expect("should read probe source")
-                            != stream.peer_addr().expect("should read probe peer")
-                    },
-                );
+                TcpStream::connect_timeout(&self.addr, Duration::from_millis(20))
+                    .is_ok_and(|stream| connected_to_listener(&stream));
             assert!(
                 !listener_reachable,
                 "should not listen while required startup inputs are invalid"
@@ -434,7 +434,7 @@ impl ServerFixture {
                 String::new()
             };
             if status.is_some()
-                && diagnostic.contains("startup bind: listener: address unavailable")
+                && diagnostic.contains("startup bind: listener: address in use")
                 && retries < 4
                 && Instant::now() < deadline
             {
@@ -515,6 +515,12 @@ impl ServerFixture {
 
     fn get_with_headers(&self, path: &str, headers: &str) -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100))?;
+        if !connected_to_listener(&stream) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "self-connection is not a listener",
+            ));
+        }
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         write!(
             stream,
@@ -668,6 +674,8 @@ fn missing_config_fails_before_listen_without_legacy_fallback() {
     let mut server = ServerFixture::new(None);
     server.spawn(false, false);
     // Local preparation rejects the absent file before the initializer runs.
+    // A legacy fallback would fail differently or start, so require this exact
+    // cause.
     server.assert_failed_before_listen("required snapshot missing");
 }
 
@@ -705,7 +713,7 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_runni
     let health = server.wait_ready();
     assert!(
         health.to_ascii_lowercase().contains("x-ts-version:"),
-        "should report the compiled version on the liveness probe: {health}"
+        "should finalize health responses: {health}"
     );
     let tsjs = server
         .get("/static/tsjs=0000000000000000")
@@ -717,7 +725,7 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_runni
     assert!(
         tsjs.to_ascii_lowercase()
             .contains("x-geo-info-available: false"),
-        "should report unavailable geo on the native server: {tsjs}"
+        "should report unavailable native geography: {tsjs}"
     );
     fs::write(
         server
@@ -733,7 +741,7 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_runni
             .get("/ready")
             .expect("should retain initialized state")
             .starts_with("HTTP/1.1 200"),
-        "should keep serving the startup snapshot after the input changes"
+        "should keep serving the startup snapshot after its input changes"
     );
     server.assert_logs_hold_no_secrets();
 }
@@ -762,7 +770,7 @@ fn compiled_out_geo_selection_fails_before_store_preparation_and_listen() {
 
 #[test]
 #[cfg(feature = "geo-cloudfront")]
-fn managed_geo_is_partial_immutable_per_request_and_finalized_on_auth_errors() {
+fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() {
     let mut server = ServerFixture::new(Some(ENVELOPE));
     server.spawn_configured(false, false, Some(GEO_PROFILE));
     server.wait_ready();
@@ -794,18 +802,31 @@ fn managed_geo_is_partial_immutable_per_request_and_finalized_on_auth_errors() {
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "should preserve route status: {response}"
         );
-        assert!(
-            lower.contains("x-geo-info-available: true"),
-            "should mark managed US/CA Geo available on {path}"
-        );
-        assert!(
-            lower.contains("x-geo-country: us"),
-            "should retain the managed US country on {path}"
-        );
-        assert!(
-            lower.contains("x-geo-region: ca"),
-            "should retain the managed CA region on {path}"
-        );
+        if status == "401" {
+            assert!(
+                lower.contains("x-geo-info-available: false"),
+                "should report Geo unavailable on the unauthenticated {path} 401"
+            );
+            for withheld in ["x-geo-country:", "x-geo-region:"] {
+                assert!(
+                    !lower.contains(withheld),
+                    "should withhold {withheld} from the unauthenticated {path} 401"
+                );
+            }
+        } else {
+            assert!(
+                lower.contains("x-geo-info-available: true"),
+                "should mark managed US/CA Geo available on {path}"
+            );
+            assert!(
+                lower.contains("x-geo-country: us"),
+                "should retain the managed US country on {path}"
+            );
+            assert!(
+                lower.contains("x-geo-region: ca"),
+                "should retain the managed CA region on {path}"
+            );
+        }
         for absent in [
             "x-geo-coordinates:",
             "x-geo-city:",

@@ -13,7 +13,8 @@
 //!
 //! # Supported signals
 //!
-//! - **TCF v2** — `euconsent-v2` cookie (IAB Transparency & Consent Framework)
+//! - **TCF v2** — `euconsent-v2` cookie, falling back to the Sourcepoint
+//!   `__Host-ts-tcf` mirror (IAB Transparency & Consent Framework)
 //! - **GPP** — `__gpp` and `__gpp_sid` cookies (IAB Global Privacy Platform)
 //! - **US Privacy** — `us_privacy` cookie (IAB US Privacy / CCPA)
 //! - **GPC** — `Sec-GPC` header (Global Privacy Control)
@@ -527,6 +528,17 @@ pub(crate) fn allows_proxy_ec_disclosure(ctx: &ConsentContext) -> bool {
 // EC consent gating
 // ---------------------------------------------------------------------------
 
+/// Returns whether a decoded signal explicitly refuses EC storage.
+fn explicit_refusal(ctx: &ConsentContext) -> bool {
+    effective_tcf(ctx).is_some_and(|tcf| !tcf.has_storage_consent())
+        || ctx.gpc
+        || ctx.gpp.as_ref().and_then(|gpp| gpp.us_opt_out) == Some(true)
+        || ctx
+            .us_privacy
+            .as_ref()
+            .is_some_and(|usp| usp.opt_out_sale == PrivacyFlag::Yes)
+}
+
 /// Determines whether Edge Cookie (EC) creation is permitted based on the
 /// user's consent and detected jurisdiction.
 ///
@@ -536,10 +548,11 @@ pub(crate) fn allows_proxy_ec_disclosure(ctx: &ConsentContext) -> bool {
 ///   information on a device) must be explicitly consented. If no TCF data is
 ///   available under GDPR, consent is assumed absent and EC is blocked.
 /// - **US state privacy**: opt-out model — EC is allowed unless the user has
-///   explicitly opted out via Global Privacy Control, GPP US sale opt-out, or
+///   explicitly opted out via Global Privacy Control, GPP US opt-out, or
 ///   the US Privacy string. Explicit US opt-out signals take precedence over
 ///   TCF storage consent.
-/// - **Non-regulated**: EC is allowed (no consent requirement).
+/// - **Non-regulated**: EC is allowed unless a decoded signal explicitly
+///   refuses Purpose 1, GPC is asserted, or a US opt-out is present.
 /// - **Unknown**: fail-closed — jurisdiction cannot be determined so EC is
 ///   blocked as a precaution.
 #[must_use]
@@ -560,7 +573,7 @@ pub fn allows_ec_creation(ctx: &ConsentContext) -> bool {
             }
             // Explicit US opt-out signals take precedence over TCF storage
             // consent in US-state jurisdictions.
-            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_sale_opt_out) == Some(true) {
+            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_opt_out) == Some(true) {
                 return false;
             }
             if ctx
@@ -575,9 +588,9 @@ pub fn allows_ec_creation(ctx: &ConsentContext) -> bool {
             if let Some(tcf) = effective_tcf(ctx) {
                 return tcf.has_storage_consent();
             }
-            // GPP US sale_opt_out=false is an explicit non-opt-out signal.
+            // A decoded GPP US section without an explicit refusal permits EC creation.
             if let Some(gpp) = &ctx.gpp
-                && let Some(opted_out) = gpp.us_sale_opt_out
+                && let Some(opted_out) = gpp.us_opt_out
             {
                 return !opted_out;
             }
@@ -590,7 +603,7 @@ pub fn allows_ec_creation(ctx: &ConsentContext) -> bool {
             // allows_ec_creation() to return true." No signals = block.
             false
         }
-        jurisdiction::Jurisdiction::NonRegulated => true,
+        jurisdiction::Jurisdiction::NonRegulated => !explicit_refusal(ctx),
         // No geolocation data — cannot determine jurisdiction.
         // Fail-closed: block EC creation as a precaution.
         jurisdiction::Jurisdiction::Unknown => false,
@@ -614,7 +627,7 @@ pub fn has_explicit_ec_withdrawal(ctx: &ConsentContext) -> bool {
             if ctx.gpc {
                 return true;
             }
-            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_sale_opt_out) == Some(true) {
+            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_opt_out) == Some(true) {
                 return true;
             }
             if ctx
@@ -629,7 +642,9 @@ pub fn has_explicit_ec_withdrawal(ctx: &ConsentContext) -> bool {
             }
             false
         }
-        jurisdiction::Jurisdiction::NonRegulated | jurisdiction::Jurisdiction::Unknown => false,
+        jurisdiction::Jurisdiction::NonRegulated | jurisdiction::Jurisdiction::Unknown => {
+            explicit_refusal(ctx)
+        }
     }
 }
 
@@ -789,6 +804,189 @@ mod tests {
             .expect("should build consent test request")
     }
 
+    #[test]
+    fn non_regulated_and_unknown_honor_each_explicit_refusal() {
+        let refusals = [
+            ConsentContext {
+                tcf: Some(TcfBuilder::new().build()),
+                ..ConsentContext::default()
+            },
+            ConsentContext {
+                gpp: Some(GppConsent {
+                    version: 1,
+                    section_ids: vec![2],
+                    eu_tcf: Some(TcfBuilder::new().build()),
+                    us_opt_out: None,
+                }),
+                ..ConsentContext::default()
+            },
+            ConsentContext {
+                gpc: true,
+                ..ConsentContext::default()
+            },
+            ConsentContext {
+                gpp: Some(GppConsent {
+                    version: 1,
+                    section_ids: vec![7],
+                    eu_tcf: None,
+                    us_opt_out: Some(true),
+                }),
+                ..ConsentContext::default()
+            },
+            ConsentContext {
+                us_privacy: Some(UsPrivacy {
+                    version: 1,
+                    notice_given: PrivacyFlag::Yes,
+                    opt_out_sale: PrivacyFlag::Yes,
+                    lspa_covered: PrivacyFlag::No,
+                }),
+                ..ConsentContext::default()
+            },
+        ];
+        let outcomes: Vec<_> = [Jurisdiction::NonRegulated, Jurisdiction::Unknown]
+            .into_iter()
+            .flat_map(|jurisdiction| {
+                refusals.iter().enumerate().map(move |(index, refusal)| {
+                    let ctx = ConsentContext {
+                        jurisdiction: jurisdiction.clone(),
+                        ..refusal.clone()
+                    };
+                    (
+                        jurisdiction.clone(),
+                        index,
+                        allows_ec_creation(&ctx),
+                        has_explicit_ec_withdrawal(&ctx),
+                    )
+                })
+            })
+            .collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, _, mint, withdraw)| !mint && *withdraw),
+            "should deny minting and withdraw for TC/GPP EU/GPC/GPP US/USP refusals: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn unlisted_country_decodes_purpose_one_refusal() {
+        // The synthetic TC string has zero timestamps; isolate refusal policy.
+        let config = ConsentConfig {
+            check_expiration: false,
+            ..ConsentConfig::default()
+        };
+        let geo = crate::geo::GeoInfo::country_region("JP", None);
+        let req = build_request();
+        let jar = parse_cookies_to_jar("euconsent-v2=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let ctx = build_consent_context(&ConsentPipelineInput {
+            jar: Some(&jar),
+            req: &req,
+            config: &config,
+            geo: Some(&geo),
+        });
+        assert_eq!(
+            ctx.jurisdiction,
+            Jurisdiction::NonRegulated,
+            "should use unlisted country rules"
+        );
+        assert!(
+            !ctx.tcf
+                .as_ref()
+                .expect("should decode TC string")
+                .has_storage_consent(),
+            "should reach Purpose 1 refusal"
+        );
+        assert_eq!(
+            (allows_ec_creation(&ctx), has_explicit_ec_withdrawal(&ctx)),
+            (false, true),
+            "should deny new EC and withdraw existing EC"
+        );
+    }
+
+    #[test]
+    fn no_refusal_preserves_non_regulated_minting_and_unknown_cookie() {
+        for jurisdiction in [Jurisdiction::NonRegulated, Jurisdiction::Unknown] {
+            for tcf in [None, Some(TcfBuilder::new().with_storage(true).build())] {
+                let ctx = ConsentContext {
+                    jurisdiction: jurisdiction.clone(),
+                    tcf,
+                    ..ConsentContext::default()
+                };
+                assert_eq!(
+                    allows_ec_creation(&ctx),
+                    jurisdiction == Jurisdiction::NonRegulated,
+                    "should preserve jurisdiction creation default"
+                );
+                assert!(
+                    !has_explicit_ec_withdrawal(&ctx),
+                    "should preserve existing EC without refusal"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn country_only_us_consent_requires_a_signal() {
+        let config = ConsentConfig::default();
+        let geo = GeoInfo::country_region("US", None);
+        for (cookie, gpc, allowed, withdrawn, forwarded_usp) in [
+            ("", false, false, false, None),
+            ("__gpp=DBABLA~BVQqAAAAAgA.QA", false, true, false, None),
+            ("__gpp=invalid", false, false, false, None),
+            ("us_privacy=1YNN", false, true, false, Some("1YNN")),
+            ("us_privacy=1YYN", false, false, true, Some("1YYN")),
+            ("", true, false, true, Some("1YYN")),
+            (
+                "__gpp=DBABLA~BVQqAAAAAgA.QA",
+                true,
+                false,
+                true,
+                Some("1YYN"),
+            ),
+        ] {
+            let mut req = build_request();
+            if gpc {
+                req.headers_mut()
+                    .insert("sec-gpc", "1".parse().expect("should parse GPC header"));
+            }
+            let jar = parse_cookies_to_jar(cookie);
+            let ctx = build_consent_context(&ConsentPipelineInput {
+                jar: Some(&jar),
+                req: &req,
+                config: &config,
+                geo: Some(&geo),
+            });
+            assert_eq!(
+                ctx.jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should retain country-only US policy"
+            );
+            assert_eq!(
+                allows_ec_creation(&ctx),
+                allowed,
+                "should gate country-only US EC for cookie {cookie:?} and GPC {gpc}"
+            );
+            assert_eq!(
+                has_explicit_ec_withdrawal(&ctx),
+                withdrawn,
+                "should distinguish missing consent from withdrawal"
+            );
+            assert_eq!(
+                ctx.raw_us_privacy.as_deref(),
+                forwarded_usp,
+                "should preserve or synthesize the US Privacy forwarding signal"
+            );
+            assert!(
+                !ctx.gdpr_applies,
+                "should not manufacture GDPR applicability from the US pseudo-state"
+            );
+            assert!(
+                consent_allows_server_side_auction(&ctx),
+                "should preserve US auction admission independently of EC creation"
+            );
+        }
+    }
+
     /// Builder for [`TcfConsent`] test fixtures with sensible defaults.
     ///
     /// All purposes default to `false`, timestamps to `0`, and vendor lists
@@ -893,7 +1091,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf(gpp_last_updated_ds, gpp_allows_eids)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         }
@@ -905,7 +1103,7 @@ mod tests {
             version: 1,
             section_ids: vec![2],
             eu_tcf: Some(make_tcf(0, allows_eids)),
-            us_sale_opt_out: None,
+            us_opt_out: None,
         };
         let cases = [
             (
@@ -1065,7 +1263,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(TcfBuilder::new().with_storage(true).build()),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         };
@@ -1289,7 +1487,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf(0, true)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         };
@@ -1402,7 +1600,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf_with_storage(true)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             gdpr_applies: true,
             ..ConsentContext::default()
@@ -1617,7 +1815,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             ..ConsentContext::default()
         };
@@ -1635,7 +1833,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(true),
+                us_opt_out: Some(true),
             }),
             ..ConsentContext::default()
         };
@@ -1645,7 +1843,7 @@ mod tests {
         );
         assert!(
             has_explicit_ec_withdrawal(&ctx),
-            "GPP US sale opt-out should be treated as an explicit withdrawal"
+            "GPP US opt-out should be treated as an explicit withdrawal"
         );
     }
 
@@ -1658,7 +1856,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             ..ConsentContext::default()
         };
@@ -1677,7 +1875,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(true),
+                us_opt_out: Some(true),
             }),
             ..ConsentContext::default()
         };
@@ -1699,7 +1897,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             us_privacy: Some(UsPrivacy {
                 version: 1,
@@ -1727,7 +1925,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: None,
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             us_privacy: Some(UsPrivacy {
                 version: 1,

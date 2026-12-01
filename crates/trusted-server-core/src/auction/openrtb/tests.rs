@@ -15,7 +15,8 @@ use crate::auction::provider::{GenericOpenRtbProvider, ProviderRequestOutcome};
 use crate::auction::routing::RoutedAuction;
 use crate::auction::routing::route_auction;
 use crate::auction::test_support::{
-    aps_user_eids, assert_no_user_eids, canonical_parity_auction_request, user_eids,
+    aps_user_eids, assert_no_user_eids, canonical_parity_auction_request,
+    server_side_auction_request, user_eids,
 };
 use crate::auction::types::AuctionResponse;
 use crate::auction::types::{AdFormat, AdSlot, BidStatus, MediaType};
@@ -26,6 +27,9 @@ use crate::platform::test_support::{
 };
 use crate::request_signing::RequestSigner;
 use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
+use crate::test_support::tests::{
+    VALID_SYNTHETIC_ID, purpose_one_and_four_consent, purpose_one_only_consent,
+};
 
 fn config(profile: &str, profile_config: Value) -> AuctionPlanConfig {
     config_with_endpoint(
@@ -172,6 +176,100 @@ fn deterministic_signer() -> RequestSigner {
     RequestSigner::from_services(&services).expect("should load deterministic signer")
 }
 
+/// Build an auction request for an active EC through the server-side auction
+/// builder, with slots that the Prebid Server and APS test profiles admit.
+fn identity_auction_request(consent: &ConsentContext) -> crate::auction::types::AuctionRequest {
+    let mut request = server_side_auction_request(VALID_SYNTHETIC_ID, consent);
+    // The canonical slots route to the configured Prebid Server bidder. Slots
+    // carry no identity, so the identity fields still come from the real builder.
+    request.slots = canonical_parity_auction_request().slots;
+    request
+}
+
+/// Serialize the outbound body a profile builds for `request`, as both the
+/// exact JSON text and a parsed value.
+fn identity_body(profile: &str, request: crate::auction::types::AuctionRequest) -> (String, Value) {
+    let config = if profile == "aps" {
+        json!({"account_id": "example-account-id"})
+    } else {
+        json!({})
+    };
+    let (plan, routed) = routed_with_request(profile, config, request, None);
+    let finalization = RequestFinalization {
+        signer: None,
+        signing_params: SigningParams {
+            request_id: routed.inputs()[0].common_request().id.clone(),
+            request_host: "publisher.example".to_string(),
+            request_scheme: "https".to_string(),
+            timestamp: 1_706_900_000,
+        },
+    };
+    let built = match build_request(
+        &routed.inputs()[0],
+        &routed,
+        &plan.providers()[0],
+        321,
+        &finalization,
+    )
+    .expect("should build request")
+    {
+        OpenRtbBuildOutcome::Ready(request) => request,
+        OpenRtbBuildOutcome::NoImpressions => panic!("should retain impression"),
+    };
+    let text = serde_json::to_string(&built).expect("should serialize request");
+    let value = serde_json::from_str(&text).expect("should parse serialized request");
+    (text, value)
+}
+
+/// The EC's stable hash prefix. Any EC-derived value in a body contains it.
+fn ec_hash_prefix() -> &'static str {
+    VALID_SYNTHETIC_ID
+        .split_once('.')
+        .map(|(hash, _)| hash)
+        .expect("should have a hash prefix")
+}
+
+#[test]
+fn bid_bodies_carry_no_ec_without_purpose_four_consent() {
+    for profile in ["prebid-server", "aps"] {
+        let (body, _) = identity_body(
+            profile,
+            identity_auction_request(&purpose_one_only_consent()),
+        );
+
+        assert!(
+            !body.contains(ec_hash_prefix()),
+            "{profile} body should carry no EC when Purpose 4 is refused: {body}"
+        );
+    }
+}
+
+#[test]
+fn bid_bodies_carry_ec_only_as_user_id_with_purpose_one_and_four_consent() {
+    for profile in ["prebid-server", "aps"] {
+        let (body, value) = identity_body(
+            profile,
+            identity_auction_request(&purpose_one_and_four_consent()),
+        );
+
+        assert_eq!(
+            value["user"]["id"],
+            json!(VALID_SYNTHETIC_ID),
+            "{profile} body should send the EC as user.id with Purposes 1 and 4"
+        );
+        let request_id = value["id"].as_str().expect("should have a request id");
+        assert!(
+            request_id.starts_with("ts-req-") && !request_id.contains(ec_hash_prefix()),
+            "{profile} request id should be random, got {request_id}"
+        );
+        assert_eq!(
+            body.matches(ec_hash_prefix()).count(),
+            1,
+            "{profile} body should carry the EC only in user.id: {body}"
+        );
+    }
+}
+
 #[test]
 fn geo_exports_omit_unavailable_partial_fields_across_profiles() {
     for (profile, config) in [
@@ -241,6 +339,23 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
     let cases = [
         ("empty", ConsentContext::default()),
         (
+            "us-country-only-empty",
+            ConsentContext {
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
+            "us-country-only-signals",
+            ConsentContext {
+                raw_us_privacy: Some("1YNN".to_owned()),
+                raw_gpp_string: Some("DBABLA~BVQqAAAAAgA.QA".to_owned()),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
             "gdpr",
             ConsentContext {
                 gdpr_applies: true,
@@ -295,7 +410,7 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                     json!(u8::from(consent.gdpr_applies)),
                     "{name}"
                 );
-            } else if name == "empty" {
+            } else if name == "empty" || name == "us-country-only-empty" {
                 assert!(regs.is_none(), "{profile} should omit empty regs");
             } else {
                 let regs = regs.expect("should emit actionable regs");
@@ -315,6 +430,26 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 !serialized.contains("1YYY"),
                 "must never synthesize USP from GPC"
             );
+            if name == "us-country-only-signals" {
+                let regs = regs.expect("should forward country-only US signals");
+                assert_eq!(
+                    regs["gdpr"],
+                    json!(0),
+                    "should not serialize the US pseudo-state as GDPR"
+                );
+                for fields in [regs, &regs["ext"]] {
+                    assert_eq!(fields["us_privacy"], "1YNN", "should preserve US Privacy");
+                    assert_eq!(
+                        fields["gpp"], "DBABLA~BVQqAAAAAgA.QA",
+                        "should preserve GPP"
+                    );
+                    assert_eq!(
+                        fields["gpp_sid"],
+                        json!([7]),
+                        "should preserve real GPP section IDs"
+                    );
+                }
+            }
             if name == "usp-gpp" {
                 let regs = regs.expect("should have explicit fields");
                 assert_eq!(regs["us_privacy"], "1YNN");
@@ -1658,6 +1793,46 @@ fn prebid_endpoint_normalization_reaches_generic_execution_and_preserves_custom_
                     .is_empty()
             );
         }
+    });
+}
+
+#[test]
+fn opted_in_http_provider_is_sent_plain_http_on_its_configured_port() {
+    futures::executor::block_on(async {
+        let mut raw =
+            config_with_endpoint("prebid-server", json!({}), "http://pbs.example.com:8000");
+        raw.providers
+            .values_mut()
+            .for_each(|provider| provider.allow_insecure_http = true);
+        let plan = AuctionPlan::compile(raw).expect("should compile the opted-in HTTP provider");
+        let inbound = Request::builder()
+            .uri("https://publisher.example/auction")
+            .body(EdgeBody::empty())
+            .expect("should build inbound request");
+        let routed = route_auction(canonical_parity_auction_request(), &inbound, &plan, None);
+
+        let (_response, client) = execute_through_provider(
+            &plan,
+            &routed,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        )
+        .await;
+
+        let sent = client.requests();
+        assert_eq!(sent.len(), 1, "should send exactly one request");
+        assert_eq!(
+            (
+                sent[0].uri.scheme_str(),
+                sent[0].uri.port_u16(),
+                sent[0].uri.to_string()
+            ),
+            (
+                Some("http"),
+                Some(8000),
+                "http://pbs.example.com:8000/openrtb2/auction".to_owned()
+            ),
+            "should target the opted-in provider without TLS on its configured port"
+        );
     });
 }
 

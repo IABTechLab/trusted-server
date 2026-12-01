@@ -14,6 +14,11 @@ export function isCookieSafeGppString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && !/[^A-Za-z0-9._~=-]/.test(value);
 }
 
+/** Whether a section ID fits the GPP unsigned 16-bit range. */
+export function isApplicableGppSection(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 65535;
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -28,7 +33,7 @@ export class GppConsentCapture {
   private stopped = false;
   private restoreProperty?: () => void;
   private readonly onScriptLoaded = () => {
-    if (this.target.__gpp !== this.api) this.refresh();
+    this.discover();
   };
 
   constructor(
@@ -77,6 +82,16 @@ export class GppConsentCapture {
 
   hasApi(): boolean {
     return typeof this.target.__gpp === 'function';
+  }
+
+  /** Discovers a replacement API or retries capture that never became active. */
+  discover(): void {
+    if (
+      this.target.__gpp !== this.api ||
+      (this.listenerId === undefined && !this.registrationPending)
+    ) {
+      this.refresh();
+    }
   }
 
   refresh(): void {
@@ -203,7 +218,7 @@ export class GppConsentCapture {
       !isCookieSafeGppString(data.gppString) ||
       !Array.isArray(data.applicableSections) ||
       data.applicableSections.length === 0 ||
-      !data.applicableSections.every((id) => Number.isInteger(id) && id > 0 && id <= 65535)
+      !data.applicableSections.every(isApplicableGppSection)
     ) {
       this.onUnavailable();
       return;

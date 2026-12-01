@@ -818,10 +818,32 @@ pub struct ProxyDispatchInput<'a> {
 pub struct IntegrationRegistry {
     inner: Arc<IntegrationRegistryInner>,
     plan: Option<Arc<AuctionPlan>>,
+    /// Whether this deployment has an EC identity graph (record store).
+    ///
+    /// A deployment capability, not a per-request signal, so documents stored
+    /// as shared templates carry the same answer for every reader.
+    identity_graph_available: bool,
     ec_route_available: bool,
 }
 
 impl IntegrationRegistry {
+    /// Records whether the adapter supplied an EC identity graph.
+    ///
+    /// Integrations that depend on server-side identity persistence read this
+    /// instead of an operator setting. Adapters set it from their identity
+    /// app, so it follows the record store wherever one is wired.
+    #[must_use]
+    pub fn with_identity_graph_available(mut self, available: bool) -> Self {
+        self.identity_graph_available = available;
+        self
+    }
+
+    /// Returns whether this deployment has an EC identity graph.
+    #[must_use]
+    pub fn identity_graph_available(&self) -> bool {
+        self.identity_graph_available
+    }
+
     /// Build a registry and auction plan from the provided settings for tests.
     ///
     /// Runtime adapters should compile one plan and pass it to [`Self::with_plan`].
@@ -936,9 +958,20 @@ impl IntegrationRegistry {
             }
         }
 
+        // `js_asset_proxy` is the operator's per-URL override, so it runs before
+        // every native attribute rewriter regardless of registration order, and
+        // `rewrite_attribute` treats its replacement as terminal. Other
+        // replacements chain and removals short-circuit. The sort is stable, so
+        // the other rewriters keep registration order.
+        inner.html_rewriters.sort_by_key(|rewriter| {
+            rewriter.integration_id()
+                != crate::integrations::js_asset_proxy::JS_ASSET_PROXY_INTEGRATION_ID
+        });
+
         let registry = Self {
             inner: Arc::new(inner),
             plan: Some(plan),
+            identity_graph_available: false,
             ec_route_available: false,
         };
         registry.ensure_async_html_finish_allowed(settings)?;
@@ -953,9 +986,9 @@ impl IntegrationRegistry {
     /// # Examples
     ///
     /// ```ignore
-    /// registry.set_identity_app(&identity);
+    /// registry.update_ec_route_availability(&identity);
     /// ```
-    pub fn set_identity_app(&mut self, identity: &IdentityApp) {
+    pub fn update_ec_route_availability(&mut self, identity: &IdentityApp) {
         self.ec_route_available = identity.identity_graph().is_some();
     }
 
@@ -1076,6 +1109,9 @@ impl IntegrationRegistry {
     }
 
     /// Give integrations a chance to rewrite HTML attributes.
+    ///
+    /// Replacements chain through later rewriters, except a `js_asset_proxy`
+    /// replacement, which is returned as is. A removal ends the chain.
     #[must_use]
     pub fn rewrite_attribute(
         &self,
@@ -1092,6 +1128,13 @@ impl IntegrationRegistry {
             match rewriter.rewrite(attr_name, &current, ctx) {
                 AttributeRewriteAction::Keep => {}
                 AttributeRewriteAction::Replace(next_value) => {
+                    // A `js_asset_proxy` replacement is the operator's explicit
+                    // per-URL decision, so no later rewriter sees or changes it.
+                    if rewriter.integration_id()
+                        == crate::integrations::js_asset_proxy::JS_ASSET_PROXY_INTEGRATION_ID
+                    {
+                        return AttributeRewriteOutcome::Replaced(next_value);
+                    }
                     current = next_value;
                     changed = true;
                 }
@@ -1174,6 +1217,7 @@ impl IntegrationRegistry {
                 ..Default::default()
             }),
             plan: None,
+            identity_graph_available: false,
             ec_route_available: false,
         }
     }
@@ -1270,6 +1314,16 @@ impl IntegrationRegistry {
         map.into_values().collect()
     }
 
+    /// Return attribute rewriter integration IDs in execution order.
+    #[cfg(test)]
+    pub(crate) fn attribute_rewriter_ids(&self) -> Vec<&'static str> {
+        self.inner
+            .html_rewriters
+            .iter()
+            .map(|rewriter| rewriter.integration_id())
+            .collect()
+    }
+
     /// Return whether an integration is enabled in this registry.
     #[must_use]
     pub fn integration_enabled(&self, integration_id: &str) -> bool {
@@ -1330,6 +1384,7 @@ impl IntegrationRegistry {
         Self {
             inner: Arc::new(IntegrationRegistryInner::default()),
             plan: None,
+            identity_graph_available: false,
             ec_route_available: false,
         }
     }
@@ -1360,6 +1415,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
             ec_route_available: false,
         }
     }
@@ -1391,6 +1447,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
             ec_route_available: false,
         }
     }
@@ -1418,6 +1475,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
             ec_route_available: false,
         }
     }
@@ -1485,6 +1543,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
             ec_route_available: false,
         }
     }

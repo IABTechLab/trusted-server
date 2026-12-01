@@ -1,5 +1,10 @@
 import { log } from '../../core/log';
-import { GppConsentCapture, isCookieSafeGppString, type GppWindow } from '../../shared/gpp_capture';
+import {
+  GppConsentCapture,
+  isApplicableGppSection,
+  isCookieSafeGppString,
+  type GppWindow,
+} from '../../shared/gpp_capture';
 
 import { ConsentSync } from './consent_sync';
 import { installSourcepointGuard } from './script_guard';
@@ -8,6 +13,7 @@ import { installSourcepointTcfMirror } from './tcf_mirror';
 type SourcepointWindow = GppWindow & {
   __tsjs_sourcepoint?: {
     rewriteSdk?: boolean;
+    syncConsent?: boolean;
   };
 };
 
@@ -18,6 +24,15 @@ function shouldInstallSourcepointGuard(): boolean {
 
   const config = (window as SourcepointWindow).__tsjs_sourcepoint;
   return config?.rewriteSdk !== false;
+}
+
+/**
+ * The server sets `syncConsent` only when the deployment has an EC identity
+ * graph, so `/_ts/consent` can acknowledge the snapshot. Elsewhere the module
+ * still mirrors cookies but sends no request that can only fail.
+ */
+function shouldSyncConsent(): boolean {
+  return (window as SourcepointWindow).__tsjs_sourcepoint?.syncConsent === true;
 }
 
 if (typeof window !== 'undefined' && shouldInstallSourcepointGuard()) {
@@ -270,7 +285,7 @@ function writeMirroredConsent(consent: MirroredSourcepointConsent): boolean {
   const { gppString, applicableSections } = consent;
   if (
     !isCookieSafeGppString(gppString) ||
-    applicableSections?.some((id) => !Number.isInteger(id) || id <= 0 || id > 65535)
+    applicableSections?.some((id) => !isApplicableGppSection(id))
   ) {
     clearSourcepointCookies();
     log.debug('sourcepoint: GPP snapshot cannot be represented as consent cookies');
@@ -314,7 +329,9 @@ export function initializeSourcepointConsentMirror(): void {
 
   initialized = true;
   consentSync =
-    typeof window.fetch === 'function' ? new ConsentSync(window.fetch.bind(window)) : undefined;
+    shouldSyncConsent() && typeof window.fetch === 'function'
+      ? new ConsentSync(window.fetch.bind(window))
+      : undefined;
   gppCapture = new GppConsentCapture(
     window as GppWindow,
     (consent) => {

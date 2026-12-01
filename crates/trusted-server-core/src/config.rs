@@ -15,7 +15,7 @@ use url::{Host, Url};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::ec::provider::validate_enabled_configs;
-use crate::ec::registry::{PULL_SYNC_KIND, PartnerRegistry};
+use crate::ec::registry::{PULL_SYNC_KIND, PULL_SYNC_PROVIDER_ID_PREFIX, PartnerRegistry};
 use crate::error::TrustedServerError;
 use crate::integrations::{
     adserver_mock::AdServerMockConfig,
@@ -25,7 +25,7 @@ use crate::integrations::{
     google_tag_manager::GoogleTagManagerConfig,
     gpt::GptConfig,
     gpt_diagnostics::{GPT_DIAGNOSTICS_INTEGRATION_ID, GptDiagnosticsConfig},
-    js_asset_proxy::{JS_ASSET_PROXY_INTEGRATION_ID, JsAssetProxyConfig},
+    js_asset_proxy::{JS_ASSET_PROXY_INTEGRATION_ID, JsAssetProxyConfig, JsAssetProxyMode},
     lockr::LockrConfig,
     nextjs::NextJsIntegrationConfig,
     osano::OsanoConfig,
@@ -588,6 +588,21 @@ fn validate_identity_providers(ec: &Ec) -> Result<(), Report<TrustedServerError>
             ),
         }));
     }
+    // Generated pull-sync provider IDs share this prefix; an enabled provider
+    // using it could collide with one and share its opt-out and rate-limit
+    // state.
+    if let Some(config) = ec
+        .identity_providers
+        .iter()
+        .find(|config| config.enabled && config.id.starts_with(PULL_SYNC_PROVIDER_ID_PREFIX))
+    {
+        return Err(Report::new(TrustedServerError::Configuration {
+            message: format!(
+                "ec.identity_providers: provider ID `{}` uses the reserved prefix `{PULL_SYNC_PROVIDER_ID_PREFIX}` of generated pull-sync providers",
+                config.id
+            ),
+        }));
+    }
     let partners = PartnerRegistry::from_ec(ec)?;
     validate_enabled_configs(&ec.identity_providers, &partners).map_err(|report| {
         let detail = report
@@ -632,7 +647,46 @@ fn validate_js_asset_proxy_config(settings: &Settings) -> Result<(), Report<Trus
                 "integration startup failed for `{JS_ASSET_PROXY_INTEGRATION_ID}`: {error}"
             ),
         })
-    })
+    })?;
+    validate_js_asset_proxy_prebid_overlap(settings, &config)
+}
+
+/// Rejects `enabled` JS assets that Prebid's script interception would remove.
+///
+/// Prebid removes publisher Prebid.js tags to keep a single Prebid instance next
+/// to the managed bundle. JS Asset Proxy decides first and its replacement is
+/// terminal, so an `enabled` asset for such a URL would load a second Prebid.js
+/// copy. Every conflicting asset is reported in one error.
+fn validate_js_asset_proxy_prebid_overlap(
+    settings: &Settings,
+    config: &JsAssetProxyConfig,
+) -> Result<(), Report<TrustedServerError>> {
+    if !config.enabled {
+        return Ok(());
+    }
+    let Some(prebid_config) =
+        settings.integration_config::<prebid::PrebidIntegrationConfig>("prebid")?
+    else {
+        return Ok(());
+    };
+    let conflicts: Vec<String> = config
+        .assets
+        .iter()
+        .filter(|asset| {
+            asset.proxy == JsAssetProxyMode::Enabled
+                && prebid_config.matches_script_url(&asset.origin_url)
+        })
+        .map(|asset| format!("`{}` (origin_url `{}`)", asset.path, asset.origin_url))
+        .collect();
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    Err(Report::new(TrustedServerError::Configuration {
+        message: format!(
+            "integration startup failed for `{JS_ASSET_PROXY_INTEGRATION_ID}`: assets {} have proxy = \"enabled\" in [[integrations.js_asset_proxy.assets]], but [integrations.prebid] script_patterns intercept those URLs to prevent duplicate Prebid instances; set proxy = \"disabled\" to keep Prebid's interception, set proxy = \"blocked\" to remove the script, or remove the matching pattern from [integrations.prebid] script_patterns (not recommended; may duplicate the managed bundle)",
+            conflicts.join(", ")
+        ),
+    }))
 }
 
 fn validate_enabled_integrations(
@@ -1936,6 +1990,68 @@ gam_network_id = "99999"
     }
 
     #[test]
+    fn runtime_validation_rejects_a_provider_id_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+        }));
+
+        let err = validate_settings_for_runtime(&settings)
+            .expect_err("should reject a provider ID in the generated pull-sync namespace");
+
+        assert!(
+            err.to_string().contains("reserved prefix"),
+            "should name the reserved prefix: {err:?}"
+        );
+    }
+
+    #[test]
+    fn deploy_validation_rejects_a_provider_id_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+        }));
+
+        let err = validate_settings_for_deploy(&settings)
+            .expect_err("should reject a provider ID in the generated pull-sync namespace");
+
+        assert!(
+            err.to_string().contains("reserved prefix"),
+            "should name the reserved prefix: {err:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_validation_accepts_a_distinct_provider_id_beside_pull_sync() {
+        let mut settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync-lookup",
+        }));
+        settings.ec.partners.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "partner",
+                "source_domain": "partner.example.com",
+                "pull_sync_enabled": true,
+                "pull_sync_url": "https://sync.example.com/pull",
+                "pull_sync_allowed_domains": ["sync.example.com"],
+                "ts_pull_token": "example-pull-token-32-bytes-minimum",
+            }))
+            .expect("should build partner"),
+        );
+
+        validate_settings_for_runtime(&settings)
+            .expect("should accept a provider ID outside the pull-sync namespace");
+    }
+
+    #[test]
+    fn runtime_validation_accepts_a_disabled_provider_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+            "enabled": false,
+        }));
+
+        validate_settings_for_runtime(&settings)
+            .expect("should accept a disabled provider that never runs");
+    }
+
+    #[test]
     fn runtime_validation_rejects_provider_source_without_partner() {
         let settings = settings_with_identity_provider(serde_json::json!({
             "sources": ["unknown.example.com"]
@@ -2680,6 +2796,130 @@ password = "production-admin-password-32-bytes"
         assert!(
             message.contains("empty_assets") || message.contains("assets"),
             "error should mention the missing assets"
+        );
+    }
+
+    fn settings_with_prebid_script_asset(mode: &str) -> Settings {
+        // `valid_settings` enables `[integrations.prebid]` with the default
+        // `script_patterns`, which match `/prebid.min.js`.
+        let mut settings = valid_settings();
+        settings
+            .integrations
+            .insert_config(
+                JS_ASSET_PROXY_INTEGRATION_ID,
+                &serde_json::json!({
+                    "enabled": true,
+                    "assets": [{
+                        "path": "/assets/vendor-pb.js",
+                        "origin_url": "https://cdn.example.com/prebid.min.js",
+                        "proxy": mode
+                    }]
+                }),
+            )
+            .expect("should insert JS asset proxy config");
+        settings
+    }
+
+    #[test]
+    fn validation_rejects_enabled_js_asset_intercepted_by_prebid() {
+        let settings = settings_with_prebid_script_asset("enabled");
+
+        for result in [
+            validate_settings_for_deploy(&settings),
+            validate_settings_for_runtime(&settings),
+        ] {
+            let message = result
+                .expect_err("should reject enabled asset intercepted by Prebid")
+                .to_string();
+            assert!(
+                message.contains("[[integrations.js_asset_proxy.assets]]")
+                    && message.contains("[integrations.prebid]"),
+                "error should name both tables: {message}"
+            );
+            assert!(
+                message.contains("/assets/vendor-pb.js"),
+                "error should name the conflicting asset: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_accepts_disabled_and_blocked_js_assets_intercepted_by_prebid() {
+        for mode in ["disabled", "blocked"] {
+            let settings = settings_with_prebid_script_asset(mode);
+
+            validate_settings_for_deploy(&settings)
+                .expect("should accept non-enabled asset intercepted by Prebid");
+        }
+    }
+
+    #[test]
+    fn validation_accepts_enabled_prebid_script_asset_when_prebid_disabled() {
+        let mut settings = settings_with_prebid_script_asset("enabled");
+        settings
+            .integrations
+            .insert_config("prebid", &serde_json::json!({ "enabled": false }))
+            .expect("should insert disabled prebid config");
+
+        validate_settings_for_deploy(&settings)
+            .expect("should accept enabled asset when Prebid interception is off");
+    }
+
+    #[test]
+    fn validation_accepts_enabled_prebid_script_asset_when_js_asset_proxy_disabled() {
+        let mut settings = valid_settings();
+        settings
+            .integrations
+            .insert_config(
+                JS_ASSET_PROXY_INTEGRATION_ID,
+                &serde_json::json!({
+                    "enabled": false,
+                    "assets": [{
+                        "path": "/assets/vendor-pb.js",
+                        "origin_url": "https://cdn.example.com/prebid.min.js",
+                        "proxy": "enabled"
+                    }]
+                }),
+            )
+            .expect("should insert disabled JS asset proxy config");
+
+        validate_settings_for_deploy(&settings)
+            .expect("should accept a staged enabled asset while JS asset proxy is disabled");
+    }
+
+    #[test]
+    fn validation_reports_every_enabled_js_asset_intercepted_by_prebid() {
+        let mut settings = valid_settings();
+        settings
+            .integrations
+            .insert_config(
+                JS_ASSET_PROXY_INTEGRATION_ID,
+                &serde_json::json!({
+                    "enabled": true,
+                    "assets": [
+                        {
+                            "path": "/assets/vendor-pb.js",
+                            "origin_url": "https://cdn.example.com/prebid.js",
+                            "proxy": "enabled"
+                        },
+                        {
+                            "path": "/assets/vendor-pb-min.js",
+                            "origin_url": "https://cdn.example.com/prebid.min.js",
+                            "proxy": "enabled"
+                        }
+                    ]
+                }),
+            )
+            .expect("should insert JS asset proxy config");
+
+        let message = validate_settings_for_deploy(&settings)
+            .expect_err("should reject enabled assets intercepted by Prebid")
+            .to_string();
+
+        assert!(
+            message.contains("/assets/vendor-pb.js")
+                && message.contains("/assets/vendor-pb-min.js"),
+            "error should name every conflicting asset: {message}"
         );
     }
 

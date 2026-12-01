@@ -925,41 +925,6 @@ An unknown value fails config loading. The rule runs on Fastly and on Axum
 with a trusted JA4 proxy header. Cloudflare creates no ECs yet, so both keys
 have no effect there.
 
-### Configurable EC lifetime and sliding expiration proposal
-
-**Proposal for DEC-13; off by default. Do not merge until DEC-13 is formally
-recorded as decided and #1595's returning-reader no-Set-Cookie rule is adjusted.**
-
-`ec.max_age_days` defaults to 365 and accepts only integers from 1 through 400.
-It controls positive `ts-ec` issuance on creation, rotation and optional renewal;
-withdrawal remains Max-Age=0. Omitted defaults produce the existing one-year
-cookie attributes and configuration payload. Publish settings through app config
-and `ts config push`; no new serving environment read is added.
-
-`ec.sliding_refresh = true` renews the same held EC with its full configured
-lifetime on each eligible, consented Fastly/Axum publisher document. Existing
-method/status/304 and asset/API eligibility rules are retained. Renewal adds no
-record reads or writes; unread/unavailable state permits it, while known missing,
-revoked, failed or write-failed state suppresses it. **An out-of-band revocation
-of an unread record is not observed until a later request reads that record.**
-
-Every renewing final response is private and non-storable by shared caches.
-Some returning pages are already private because of assembly or ad synthesis;
-other otherwise-shareable pages lose that cacheability when renewed. A neutral,
-cookie-free raw template may still be cached independently. EC renewal does not
-extend backing-record retention. SharedID, its consent companion and the EID
-mirror keep their independent lifetimes and unchanged-value suppression.
-
-Cloudflare and Spin do not issue EC cookies today and remain unchanged for both
-switch values; enabling renewal there is follow-up work. With no new setting,
-responses remain identical to #1646. Explicitly changing the lifetime affects
-positive issuance even when renewal is disabled. Browser retention can still be
-shorter than requested; local tests do not qualify Safari/ITP behavior.
-
-The repository proposal is
-`docs/superpowers/specs/2026-11-23-ec-sliding-expiration-proposal-design.md`.
-It is intentionally outside the published documentation site.
-
 ::: tip Partner keying
 `source_domain` is the canonical partner key. It matches incoming OpenRTB EID `source` values and is also used as the EC KV `ids` map key.
 :::
@@ -995,6 +960,55 @@ TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
 TRUSTED_SERVER__EC__STORAGE__PROVIDER=records
 TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
+
+### Configurable EC lifetime and sliding expiration proposal
+
+**Proposal for DEC-13; off by default. Do not merge until DEC-13 is formally
+recorded as decided and #1595's returning-reader no-Set-Cookie rule is adjusted.**
+
+`ec.max_age_days` defaults to 365 and accepts only integers from 1 through 400.
+It controls positive `ts-ec` issuance on creation, rotation and optional renewal;
+withdrawal remains Max-Age=0. Omitted defaults produce the existing one-year
+cookie attributes and configuration payload. Publish settings through app config
+and `ts config push`; no new serving environment read is added.
+
+`ec.sliding_refresh = true` renews the same held EC with its full configured
+lifetime on each eligible, consented Fastly/Axum publisher document. The configured
+browser gate, including trusted JA4 and strict-mode checks, and the existing
+method/status/304 and asset/API eligibility rules are retained. Renewal adds no
+record reads or writes; unread/unavailable state permits it, while known missing,
+revoked, failed or write-failed state suppresses it. **An out-of-band revocation
+of an unread record is not observed until a later request reads that record.**
+
+An origin `ts-ec` mutation suppresses optional renewal for that response, so
+renewal cannot undo an origin deletion or replacement.
+
+Every renewing final response is private and non-storable by shared caches.
+Some returning pages are already private because of assembly or ad synthesis;
+other otherwise-shareable pages lose that cacheability when renewed. A neutral,
+cookie-free raw template may still be cached independently. EC renewal does not
+extend backing-record retention. SharedID, its consent companion and the EID
+mirror keep their independent lifetimes and unchanged-value suppression.
+
+Cloudflare and Spin do not issue EC cookies today and remain unchanged for both
+switch values; enabling renewal there is follow-up work. With no new setting,
+renewal stays disabled and cookie lifetime attributes preserve the live #1661
+baseline, including its trusted JA4 contradiction checks. Shared cookie-privacy
+and response-cookie preservation fixes also protect responses when renewal is
+disabled. Explicitly changing the lifetime affects
+positive issuance even when renewal is disabled. Browser retention can still be
+shorter than requested; local tests do not qualify Safari/ITP behavior.
+
+The repository proposal is
+`docs/superpowers/specs/2026-11-23-ec-sliding-expiration-proposal-design.md`.
+It is intentionally outside the published documentation site.
+
+::: warning Upgrade sequencing and rollback
+Older binaries reject unknown EC fields. Upgrade every reader of the shared
+config store before publishing either non-default key through `ts config push`.
+Before rolling back, remove both keys and their environment overrides and
+republish the config while the newer binary is still running.
+:::
 
 ### Identity providers
 
@@ -1213,7 +1227,12 @@ timeout_ms = 100
 
 An endpoint that authenticates with a header rather than the `Cookie` header
 can take that header from a cookie. When the named cookie is missing, the
-visitor cannot be signed in, so Trusted Server makes no call. `headers` cannot
+visitor cannot be signed in, so Trusted Server makes no call. Set such a
+header, for example `x-session = { cookie = "session" }`, even when the
+endpoint reads the `Cookie` header. Otherwise a signed-out visitor never gets a
+LiveRamp envelope, so the source stays due and every navigation with a cookie
+calls the endpoint and spends up to `timeout_ms` of the lookups' budget.
+`rate_limit_per_hour` does not cover this call. `headers` cannot
 set `Cookie`, `Host`, `Content-Length` or `Transfer-Encoding`, and `body` is
 rejected without `method = "POST"`.
 
@@ -1345,18 +1364,19 @@ consent decision comes from its live signals.
 
 ### `[consent]`
 
-| Field                                          | Type          | Default                     | Contract                                                    |
-| ---------------------------------------------- | ------------- | --------------------------- | ----------------------------------------------------------- |
-| `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings |
-| `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                        |
-| `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                       |
-| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent             |
-| `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws        |
-| `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                 |
-| `us_privacy_defaults.lspa_covered`             | Boolean       | `false`                     | Publisher LSPA posture                                      |
-| `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                          |
-| `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                    |
-| `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                         |
+| Field                                          | Type          | Default                     | Contract                                                              |
+| ---------------------------------------------- | ------------- | --------------------------- | --------------------------------------------------------------------- |
+| `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings           |
+| `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                                  |
+| `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                                 |
+| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent                       |
+| `us_states.all_states`                         | Boolean       | `false`                     | Apply US state rules to every US reader, including unresolved regions |
+| `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws                  |
+| `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                           |
+| `us_privacy_defaults.lspa_covered`             | Boolean       | `false`                     | Publisher LSPA posture                                                |
+| `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                                    |
+| `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
+| `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                                   |
 
 In `proxy` mode Trusted Server does not decode the TC string, so it cannot
 confirm TCF Purpose 1 + 4. When a TC cookie is present, it fails closed:
@@ -1373,6 +1393,30 @@ max_consent_age_days = 395
 mode = "restrictive"
 freshness_threshold_days = 30
 ```
+
+With `consent.us_states.all_states = true`, every US reader uses the US state
+EC rules, even when the region is absent or is outside `privacy_states`.
+Without a signal, those rules block EC creation. With the default `false`,
+only listed US regions use those rules among readable regions; a US request
+with a missing or unreadable region still uses the strict US rules.
+
+The default `false` is omitted when serializing configuration, so a new CLI
+can still push the default policy to a binary that predates this option.
+Deploy supporting binaries before publishing `all_states = true`; older
+strict readers reject the enabled key. Before rolling back to an older
+binary, publish configuration with the option disabled or omitted. Allow the
+managed store's propagation window and verify availability of the compatible
+payload across the serving group before activating older binaries. Older
+tools reading TOML directly require the new key to be removed, even if it is
+set to `false`.
+
+In `NonRegulated` jurisdictions, no signal still permits EC creation. A decoded
+TCF Purpose 1 refusal (including an effective GPP EU TCF section), GPC, decoded
+GPP US opt-out, or US Privacy sale opt-out blocks creation and withdraws a held
+EC. The same explicit signals withdraw a held EC when jurisdiction is unknown;
+missing geo alone continues to block creation without withdrawing it. Malformed
+or absent decoded consent is not an explicit refusal. Proxy mode skips decoding,
+so only the directly extracted GPC signal can establish these refusals there.
 
 `applies_in` and `privacy_states` are policy inputs. Review them against the
 publisher's operating jurisdictions instead of assuming the built-in lists are
@@ -1995,7 +2039,10 @@ chain private/no-store, even without EC. Unmatched resources use platform-defaul
 caching and preserve origin policy and `Vary`; public caching is not guaranteed.
 Creative sends use fixed `TrustedServer/1.0` UA, valid client Accept/Language, and
 supported normalized encoding only, with no browser cookies, authorization,
-referrer, or client IP. Terminal 3xx responses carrying Location fail with 502.
+referrer, or client IP. Terminal 3xx responses carrying a retained normalized
+Location fail with 502. The pinned SDK can remove Location without preserving its
+original presence in the finished response; that case can return a headerless
+3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
 Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
 for execution, response protections, and the separate future #982 capability.
 
@@ -2527,6 +2574,17 @@ Each `[[integrations.js_asset_proxy.assets]]` entry:
 | `proxy`             | String  | `enabled` | `enabled`, `disabled`, or `blocked` (removes script tags) |
 | `cache_ttl_seconds` | Integer | None      | Optional per-asset downstream cache TTL override          |
 
+JS Asset Proxy decides first for each script whose `src` matches an asset's
+`origin_url`, before other integrations rewrite the tag: `enabled` serves it
+from `path`, `blocked` removes the script, and `disabled` leaves it to other
+integrations.
+
+While `[integrations.prebid]` is enabled, an `enabled` asset whose `origin_url`
+matches Prebid `script_patterns` fails `ts config validate` and server startup,
+because it would load a second Prebid.js next to the managed bundle. Use
+`proxy = "disabled"` to let Prebid intercept the script, or `proxy = "blocked"`
+to remove it.
+
 ### lockr Integration
 
 **Section**: `[integrations.lockr]`
@@ -2948,7 +3006,8 @@ inventory, debug, and creative controls to the `aps` `profile_config`.
 Only bidder codes listed in `[auction.bidders]` are folded into Trusted Server
 requests. Unlisted publisher bids remain native browser demand. All provider
 endpoints must be absolute HTTPS URLs, except plain HTTP to `127.0.0.1` or
-`[::1]` for a local test bidder.
+`[::1]` for a local test bidder, or a provider that sets `allow_insecure_http`
+for an approved demo or test endpoint.
 
 The old and new blobs are mutually incompatible. Activate the new binary and
 map-shaped config together. A binary-first or config-first rolling deployment
@@ -3007,18 +3066,22 @@ endpoint = "https://mediator.example.com/mediate"
 timeout_ms = 500
 ```
 
-| Provider field   | Required | Default         | Description                                                   |
-| ---------------- | -------- | --------------- | ------------------------------------------------------------- |
-| `protocol`       | Yes      | None            | Must be `openrtb-2.6`                                         |
-| `profile`        | No       | `standard`      | `standard`, `prebid-server`, or `aps`                         |
-| `endpoint`       | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment   |
-| `timeout_ms`     | No       | Profile default | Provider logical budget before the remaining-auction cap      |
-| `routing`        | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles            |
-| `profile_config` | No       | `{}`            | Typed object owned by the selected profile                    |
-| `notifications`  | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization |
+| Provider field        | Required | Default         | Description                                                                                             |
+| --------------------- | -------- | --------------- | ------------------------------------------------------------------------------------------------------- |
+| `protocol`            | Yes      | None            | Must be `openrtb-2.6`                                                                                   |
+| `profile`             | No       | `standard`      | `standard`, `prebid-server`, or `aps`                                                                   |
+| `endpoint`            | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment; plain HTTP only with `allow_insecure_http` |
+| `allow_insecure_http` | No       | `false`         | Accept a plain `http://` endpoint for this provider only; approved demo/test endpoints only             |
+| `timeout_ms`          | No       | Profile default | Provider logical budget before the remaining-auction cap                                                |
+| `routing`             | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                                      |
+| `profile_config`      | No       | `{}`            | Typed object owned by the selected profile                                                              |
+| `notifications`       | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization                                           |
 
 A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
-`[::1]`.
+`[::1]`. Plain HTTP to any other host requires that provider's
+`allow_insecure_http = true` and is for approved demo or test endpoints only:
+its requests carry client IP, geo, consent signals and identifiers in
+cleartext, and its responses can be altered in transit.
 
 ### Profile configuration
 
@@ -3690,7 +3753,7 @@ Configuration is validated at startup:
 **Error Format**:
 
 ```
-Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], with a host and no credentials or fragment
+Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment
 ```
 
 ## Best Practices

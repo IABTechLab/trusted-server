@@ -153,6 +153,9 @@ fn build_state_with_services(
 
     let settings = Arc::new(settings);
     let identity = IdentityApp::build(Arc::clone(&settings), IdentityPlatform::default())?;
+    // Follows the identity app, so wiring an EC record store here later
+    // enables Sourcepoint consent sync without another setting.
+    let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
         settings,
@@ -756,8 +759,9 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             async move {
                 let services = s.services_for_request(&ctx)?;
                 let req = ctx.into_request()?;
+                let ec_context = build_ec_context(&s.settings, &services, &req);
                 Ok::<Response, EdgeError>(
-                    handle_first_party_click(&s.settings, &services, req)
+                    handle_first_party_click(&s.settings, &services, &ec_context, req)
                         .await
                         .unwrap_or_else(|e| http_error(&e)),
                 )

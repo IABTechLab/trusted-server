@@ -15,7 +15,7 @@ use crate::ec::batch_sync::{answer_batch_sync_locally, handle_batch_sync};
 use crate::ec::consent::ec_consent_withdrawn;
 use crate::ec::device::DeviceSignals;
 use crate::ec::eid_types::UnixSeconds;
-use crate::ec::finalize::{FinalizeRequest, ec_finalize_response};
+use crate::ec::finalize::{FinalizeRequest, ec_finalize_response_with_document};
 use crate::ec::identify::{answer_identify_locally, cors_preflight_identify, handle_identify};
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::kv_backend::EcKvStore;
@@ -27,7 +27,8 @@ use crate::error::{TrustedServerError, http_error};
 use crate::http_util::is_navigation_request;
 use crate::platform::RuntimeServices;
 use crate::response_privacy::{
-    enforce_set_cookie_cache_privacy, enforce_terminal_private_cache_privacy,
+    apply_response_headers_with_cache_privacy, enforce_set_cookie_cache_privacy,
+    enforce_terminal_private_cache_privacy,
 };
 
 /// The identity inputs and graph used throughout one request.
@@ -174,6 +175,7 @@ impl IdentityApp {
         use_store: bool,
         response: &mut Response,
     ) -> Option<MirrorCookie> {
+        apply_response_headers_with_cache_privacy(&self.settings, response);
         let ec_route = response.extensions().get::<EcRouteResponse>().is_some();
         // A document revalidation inherits the cached representation: 304
         // commonly omits Content-Type, and keeps the navigation permission.
@@ -191,9 +193,6 @@ impl IdentityApp {
                         })
                     }));
         let eligible = document || ec_route;
-        if self.settings.ec.sliding_refresh {
-            context.sliding_document = document && !ec_route;
-        }
         if !eligible {
             let _ = context.take_navigation_permit();
             // Establish provenance before core finalization: neither positive
@@ -208,7 +207,7 @@ impl IdentityApp {
         .then(checked_current_timestamp)
         .flatten()
         .map(UnixSeconds::new);
-        let mirror = ec_finalize_response(
+        let mirror = ec_finalize_response_with_document(
             &self.settings,
             context,
             graph.as_ref(),
@@ -219,6 +218,7 @@ impl IdentityApp {
                 now,
             },
             response,
+            document && !ec_route,
         )
         .await;
         if !eligible {

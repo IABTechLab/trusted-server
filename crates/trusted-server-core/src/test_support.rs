@@ -324,6 +324,18 @@ pub mod tests {
             ..ConsentContext::default()
         }
     }
+
+    /// GDPR consent granting TCF Purposes 1 (storage/EC) and 4 (personalized
+    /// ads), so both EC use and EID persistence are allowed.
+    #[must_use]
+    pub fn purpose_one_and_four_consent() -> ConsentContext {
+        let mut consent = purpose_one_only_consent();
+        if let Some(tcf) = consent.tcf.as_mut() {
+            // Purpose 4 is index 3.
+            tcf.purpose_consents[3] = true;
+        }
+        consent
+    }
 }
 
 /// Shared Next.js + auction origin fixture.

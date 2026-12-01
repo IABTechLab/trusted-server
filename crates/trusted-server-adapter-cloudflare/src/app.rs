@@ -221,6 +221,9 @@ fn build_state_with_services(
 
     let settings = Arc::new(settings);
     let identity = IdentityApp::build(Arc::clone(&settings), IdentityPlatform::default())?;
+    // Follows the identity app, so wiring an EC record store here later
+    // enables Sourcepoint consent sync without another setting.
+    let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
         settings,
@@ -689,7 +692,8 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             .get(
                 "/first-party/click",
                 make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_first_party_click(&s.settings, &services, req).await
+                    let ec_context = build_ec_context(&s.settings, &services, &req);
+                    handle_first_party_click(&s.settings, &services, &ec_context, req).await
                 }),
             )
             .get(
@@ -1388,5 +1392,73 @@ mod startup_contract_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod country_only_us_tests {
+    use super::*;
+    use edgezero_core::http::request_builder;
+    use edgezero_core::params::PathParams;
+    use futures::executor::block_on;
+    use trusted_server_core::consent::jurisdiction::Jurisdiction;
+    use trusted_server_core::platform::HttpClient;
+    use trusted_server_core::test_support::scripted_client::ScriptedHttpClient;
+
+    #[test]
+    fn country_only_us_ec_requires_consent() {
+        let settings = Settings::from_toml(
+            r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "example-user"
+                password = "fictional-password"
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.example.com"
+                proxy_secret = "fictional-proxy-secret"
+                [ec]
+                passphrase = "fictional-passphrase-at-least-32-bytes"
+            "#,
+        )
+        .expect("should parse country-only US settings");
+        for (cookie, allowed) in [("", false), ("__gpp=DBABLA~BVQqAAAAAgA.QA", true)] {
+            let mut req = request_builder()
+                .uri("https://publisher.example.com/article")
+                .header("cf-ipcountry", "US")
+                .header("cf-connecting-ip", "203.0.113.7")
+                .header("cookie", cookie)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build country-only US request");
+            req.extensions_mut()
+                .insert(HttpClient::with_client(ScriptedHttpClient::forbidding()));
+            let ctx = RequestContext::new(req, PathParams::default());
+            let services = build_runtime_services(&ctx).expect("should build runtime services");
+            let req = ctx.into_request().expect("should recover the request");
+            let mut ec = build_ec_context(&settings, &services, &req);
+            assert_eq!(
+                ec.consent().jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply US policy without a state"
+            );
+            assert_eq!(
+                ec.ec_allowed(),
+                allowed,
+                "should require a US consent signal for cookie {cookie:?}"
+            );
+            block_on(ec.generate_if_needed(&settings, None))
+                .expect("should evaluate EC generation");
+            assert_eq!(
+                ec.ec_value().is_some(),
+                allowed,
+                "should mint EC only with the US GPP grant"
+            );
+            assert_eq!(
+                ec.ec_generated(),
+                allowed,
+                "should report the generation outcome"
+            );
+        }
     }
 }

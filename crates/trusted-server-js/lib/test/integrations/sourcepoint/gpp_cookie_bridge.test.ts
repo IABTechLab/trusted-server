@@ -1,44 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { GppApi, GppWindow } from '../../../src/shared/gpp_capture';
-
-type Callback = Parameters<GppApi>[1];
-const ready = (gppString = 'synthetic-gpp-allow', applicableSections = [7]) => ({
-  gppVersion: '1.1',
-  cmpStatus: 'loaded',
-  signalStatus: 'ready',
-  gppString,
-  applicableSections,
-});
-
-function cmp(initial: Record<string, unknown> = ready()) {
-  let state = initial;
-  let nextId = 1;
-  const listeners = new Map<number, Callback>();
-  const api: GppApi = vi.fn((command, callback, parameter) => {
-    if (command === 'ping') callback(state, true);
-    else if (command === 'addEventListener') {
-      const id = nextId++;
-      listeners.set(id, callback);
-      callback(
-        { eventName: 'listenerRegistered', listenerId: id, data: true, pingData: state },
-        true
-      );
-    } else if (command === 'removeEventListener') {
-      callback(listeners.delete(parameter!), true);
-    } else callback(undefined, false);
-  });
-  return {
-    api,
-    listeners,
-    change(next: Record<string, unknown>, eventName = 'sectionChange') {
-      state = next;
-      for (const [id, callback] of listeners) {
-        callback({ eventName, listenerId: id, pingData: state }, true);
-      }
-    },
-  };
-}
+import type { GppWindow } from '../../../src/shared/gpp_capture';
+import { cmp, ready } from '../../helpers/gpp_cmp';
 
 describe('Sourcepoint GPP cookie bridge', () => {
   const target = window as GppWindow;
@@ -69,7 +32,7 @@ describe('Sourcepoint GPP cookie bridge', () => {
       .fn<typeof window.fetch>()
       .mockResolvedValue({ status: 204, body: null } as Response);
     Object.defineProperty(window, 'fetch', { configurable: true, value: fetchMock });
-    Object.assign(window, { __tsjs_sourcepoint: { rewriteSdk: false } });
+    Object.assign(window, { __tsjs_sourcepoint: { rewriteSdk: false, syncConsent: true } });
   });
 
   afterEach(() => {
@@ -182,6 +145,18 @@ describe('Sourcepoint GPP cookie bridge', () => {
     } finally {
       loading.mockRestore();
     }
+  });
+
+  it('mirrors cookies without posting when the deployment cannot sync consent', async () => {
+    Object.assign(window, { __tsjs_sourcepoint: { rewriteSdk: false } });
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    module = await import('../../../src/integrations/sourcepoint');
+    vendor.change(ready('synthetic-gpp-opt-out', [7]));
+    window.dispatchEvent(new Event('focus'));
+    expect(cookie('__gpp')).toBe('synthetic-gpp-opt-out');
+    expect(cookie('_ts_gpp_src')).toBe('sp');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('captures a late GPP publication after the legacy startup retry expired', async () => {

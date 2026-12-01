@@ -7,7 +7,7 @@
 //! - `Path=/` makes the cookie available on all paths
 //! - `Secure` restricts to HTTPS
 //! - `SameSite=Lax` provides CSRF protection while allowing top-level navigations
-//! - Configured `Max-Age` in days (365 by default, or 0 to expire)
+//! - `Max-Age` in seconds, derived from `ec.max_age_days` (365 days by default, or 0 to expire)
 //! - `HttpOnly` prevents client-side JS from reading the cookie via
 //!   `document.cookie`, providing XSS defense-in-depth. The identify
 //!   endpoint (`/_ts/api/v1/identify`) exposes the EC ID in its response

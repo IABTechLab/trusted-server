@@ -18,7 +18,7 @@ sanitization, size limit, expiry and empty-result clearing. Auctions remain an
 additional capture opportunity, not a prerequisite. Do not change `getUserIdsAsEids` or capture
 server mirror values back into this cookie.
 
-Before each publisher auction, read `__Host-ts-eids-mirror`, the unpadded
+After Prebid admits each publisher auction, including prerender activation, read `__Host-ts-eids-mirror`, the unpadded
 base64url UTF-8 JSON envelope `{v:1,eids:[...]}` supplied by #1489. Validate its
 version, 3,584-byte encoded size cap, source and UID shapes. `exp`, when
 present, must be a finite nonnegative integer of Unix seconds later than now;
@@ -45,6 +45,10 @@ The wrapper preserves request options, callback receiver/arguments, return value
 exceptions and default-auction behavior when options are omitted (a generated
 options object supplies capture). Never mutate publisher request/global data. Installation is idempotent. Common managed User
 ID setup precedes mode selection; auction-specific state and hooks follow it.
+Identity mode preserves publisher User Sync policy, with explicit managed-consent
+retries at load and during active sampling; it does not apply the auction preset.
+Keep the native request hook API on the thin options-copying wrapper, and merge
+the mirror in the admitted request hook before first-party data is built.
 
 ## Automatic native capture
 
@@ -54,10 +58,12 @@ Identity-only pages may initialize native User ID modules without ever calling
 zero. Configuration callbacks cannot establish that asynchronous IDs or consent
 have settled. Waiting only for that promise or for an auction misses this path.
 
-Sample the unmodified, consent-filtered native getter immediately after the
-publisher queue runs, then once per second while this document is active.
-Visibility changes request an immediate fresh read; browsers may throttle
-background timers. Stop on `pagehide`, resume once on BFCache `pageshow`, and
+Sample the unmodified, consent-filtered native getter after starting the
+publisher queue, then once per second while this document is visible. Prebid may
+yield before queued ID setup finishes. An empty startup getter clears carried
+capture rather than granting a grace period that could retain IDs after consent
+denial; the next sample recaptures available native IDs. Pause hidden-document
+polling and request an immediate fresh read when visible again. Stop on `pagehide`, resume once on BFCache `pageshow`, and
 remove listeners on permanent navigation. Never start auctions, force ID
 refreshes, change Prebid's synchronization timing, or patch its getter.
 

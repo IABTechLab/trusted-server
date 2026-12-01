@@ -1,3 +1,5 @@
+import { MAX_OPENRTB_ATYPE } from './openrtb';
+
 // The mirror is request-local first-party data. Never put it in Prebid's User ID
 // getter or global config: both survive cookie replacement and can echo to ingest.
 const MIRROR_COOKIE_NAME = '__Host-ts-eids-mirror';
@@ -44,7 +46,7 @@ export function parseMirrorEnvelope(value: unknown): MirrorEid[] | undefined {
         (typeof uid.atype !== 'number' ||
           !Number.isInteger(uid.atype) ||
           uid.atype < 0 ||
-          uid.atype > 2_147_483_647)
+          uid.atype > MAX_OPENRTB_ATYPE)
       )
         return [];
       if ('exp' in uid && (typeof uid.exp !== 'number' || !Number.isInteger(uid.exp))) return [];
@@ -55,7 +57,8 @@ export function parseMirrorEnvelope(value: unknown): MirrorEid[] | undefined {
 }
 
 /** Drops UIDs whose `exp` has passed and strips the mirror-only `exp` field. */
-export function liveMirrorEids(eids: MirrorEid[], nowSeconds = Date.now() / 1000): MirrorEid[] {
+export function liveMirrorEids(eids: MirrorEid[]): MirrorEid[] {
+  const nowSeconds = Date.now() / 1000;
   return eids.flatMap((eid): MirrorEid[] => {
     const uids = eid.uids.flatMap((uid): MirrorUid[] => {
       if ('exp' in uid && !((uid.exp as number) > nowSeconds)) return [];
@@ -108,7 +111,7 @@ function uidKey(source: unknown, uid: Fields): string {
 export function mergeIdentityMirror(
   ortb2: unknown,
   getGlobalOrtb2: () => unknown,
-  mirror: MirrorEid[] = readMirror()
+  mirror: MirrorEid[]
 ): unknown {
   if (!mirror.length) return ortb2;
   const seen = new Set<string>();

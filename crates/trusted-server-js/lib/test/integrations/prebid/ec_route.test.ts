@@ -2,10 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import contract from '../../fixtures/ec-route-contract.json';
 import { EcRouteClient, validEcRoute } from '../../../src/integrations/prebid/ec_route';
+import type { TcfGrantKey } from '../../../src/integrations/prebid/tcf_reader';
+import type { ConsentSnapshot } from '../../../src/integrations/prebid/consent_queue';
+
+const gppOptOut = contract.cases.find(
+  (fixture) => fixture.name === 'Posted GPP opt-out overrides a US Privacy grant'
+)!.body;
+const tcfWithdrawal = contract.cases.find(
+  (fixture) => fixture.name === 'Withdrawal replaces TCF grant'
+)!.body.tcString!;
 
 const mirrorName = '__Host-ts-eids-mirror';
-const all = ['p1', 'p4', 'v755'];
-const tcf = (tcString: string, granted = all) => ({
+
+const all: TcfGrantKey[] = ['p1', 'p4', 'v755'];
+const tcf = (tcString: string, granted: TcfGrantKey[] = all) => ({
   tcf: { gdprApplies: true, tcString, granted },
 });
 const routeId = { source: 'route.example', uids: [{ id: 'route-id', atype: 1 }] };
@@ -55,7 +65,9 @@ function sentStrings(calls: Pending[]): string[] {
 
 describe('validEcRoute', () => {
   it('accepts only same-origin paths', () => {
-    expect(validEcRoute('/_ts/api/v1/ec', window.location)).toBe('/_ts/api/v1/ec');
+    expect(validEcRoute('/_ts/api/v1/ec', window.location)).toBe(
+      `${window.location.origin}/_ts/api/v1/ec`
+    );
     expect(validEcRoute('//evil.example/ec', window.location)).toBeUndefined();
     expect(validEcRoute('https://evil.example/ec', window.location)).toBeUndefined();
     expect(validEcRoute('relative/ec', window.location)).toBeUndefined();
@@ -68,13 +80,13 @@ describe('validEcRoute', () => {
 describe('EcRouteClient', () => {
   let fetch: ReturnType<typeof controlledFetch>['fetch'];
   let calls: Pending[];
-  let beforeSend: ReturnType<typeof vi.fn>;
+  let beforeSend: ReturnType<typeof vi.fn<() => void>>;
   let client: EcRouteClient;
 
   beforeEach(() => {
     clearCookies();
     ({ fetch, calls } = controlledFetch());
-    beforeSend = vi.fn();
+    beforeSend = vi.fn<() => void>();
     client = new EcRouteClient('/_ts/api/v1/ec', fetch, beforeSend);
     document.cookie = 'euconsent-v2=CPa.AA; Path=/; Secure';
   });
@@ -112,10 +124,284 @@ describe('EcRouteClient', () => {
     });
   });
 
+  it('sends the validated absolute URL despite an external document base', () => {
+    const base = document.createElement('base');
+    base.href = 'https://assets.example/';
+    document.head.append(base);
+    try {
+      const path = validEcRoute('/_ts/api/v1/ec', window.location)!;
+      new EcRouteClient(path, fetch, beforeSend).report(tcf('CPa.AA'));
+      expect(new URL(fetch.mock.calls[0][0], document.baseURI).origin).toBe(window.location.origin);
+    } finally {
+      base.remove();
+    }
+  });
+
+  it.each(['tcf', 'gpp'])(
+    'suppresses an unverified first %s reading even with a matching cookie',
+    async (kind) => {
+      setMirror([cookieId]);
+      const snapshot: ConsentSnapshot =
+        kind === 'tcf'
+          ? tcf('CPa.AA', ['p1', 'p4'])
+          : {
+              gpp: {
+                gppString: gppOptOut.gppString!,
+                applicableSections: gppOptOut.applicableSections!,
+              },
+            };
+      if (snapshot.gpp) document.cookie = `__gpp=${snapshot.gpp.gppString}; Path=/; Secure`;
+      client.report(snapshot);
+      expect(client.mirrorSource()).toEqual([]);
+      calls[0].reject(new TypeError('network'));
+      await settle();
+      client.pump();
+      expect(calls).toHaveLength(2);
+      expect(client.mirrorSource()).toEqual([]);
+      calls[1].resolve(new Response(null, { status: 204 }));
+      await settle();
+      expect(client.mirrorSource()).toEqual([]);
+    }
+  );
+
+  it.each([400, 413, 422])(
+    'lets a later valid withdrawal pass a definitively rejected report (%s)',
+    async (status) => {
+      const invalid = 'CPinvalid.AA';
+      const withdrawal = tcfWithdrawal;
+      client.report(tcf(invalid, ['p1']));
+      client.report(tcf(withdrawal, []));
+      calls[0].resolve(new Response('', { status }));
+      await settle();
+      expect(sentStrings(calls)).toEqual([invalid, withdrawal]);
+      expect(client.mirrorSource()).toEqual([]);
+      calls[1].resolve(new Response(null, { status: 204 }));
+      await settle();
+      client.pump();
+      expect(calls).toHaveLength(2);
+    }
+  );
+
+  it.each(['tcf', 'gpp', 'body'])(
+    'rejects oversized %s before keepalive fetch and allows the next valid decision',
+    async (kind) => {
+      const oversized: ConsentSnapshot =
+        kind === 'tcf'
+          ? tcf('A'.repeat(8193))
+          : kind === 'gpp'
+            ? { gpp: { gppString: 'A'.repeat(65537), applicableSections: [7] } }
+            : {
+                ...tcf('A'.repeat(8192)),
+                gpp: { gppString: 'A'.repeat(8192), applicableSections: [7] },
+              };
+      setMirror([cookieId]);
+      client.report(oversized);
+      expect(calls, 'the route-invalid payload must never reach keepalive fetch').toHaveLength(0);
+      expect(client.mirrorSource(), 'local validation cannot confirm consent').toEqual([]);
+      client.report(tcf(tcfWithdrawal, []));
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(calls[0].body)).toEqual({ tcString: tcfWithdrawal });
+      calls[0].resolve(new Response(null, { status: 204 }));
+      await settle();
+      expect(client.mirrorSource()).toEqual([]);
+    }
+  );
+
+  it('drains an oversized queued report without posting partial consent or blocking a valid withdrawal', async () => {
+    const grant = tcf(contract.cases[0].body.tcString!);
+    client.report(grant);
+    client.report({ ...grant, gpp: { gppString: 'A'.repeat(65537), applicableSections: [7] } });
+    client.report({
+      ...grant,
+      gpp: { gppString: gppOptOut.gppString!, applicableSections: gppOptOut.applicableSections! },
+    });
+    expect(calls).toHaveLength(1);
+    setMirror([routeId]);
+    calls[0].resolve(json([routeId]));
+    await settle();
+    expect(calls, 'only the full valid withdrawal follows the first grant').toHaveLength(2);
+    expect(JSON.parse(calls[1].body)).toEqual({
+      tcString: grant.tcf.tcString,
+      gppString: gppOptOut.gppString,
+      applicableSections: gppOptOut.applicableSections,
+    });
+    expect(client.mirrorSource()).toEqual([]);
+    calls[1].resolve(new Response(null, { status: 204 }));
+    await settle();
+    expect(client.mirrorSource()).toEqual([]);
+  });
+
+  it('delivers signals and a combined body exactly at the route limits', () => {
+    const tcString = 'A'.repeat(8192);
+    const overhead = JSON.stringify({ tcString, gppString: '', applicableSections: [7] }).length;
+    client.report({
+      ...tcf(tcString),
+      gpp: { gppString: 'A'.repeat(16384 - overhead), applicableSections: [7] },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toHaveLength(16384);
+    const local = controlledFetch();
+    new EcRouteClient('/_ts/api/v1/ec', local.fetch, () => {}).report({
+      gpp: { gppString: 'A'.repeat(8192), applicableSections: [7] },
+    });
+    expect(local.calls, 'the GPP signal limit itself is inclusive').toHaveLength(1);
+  });
+
+  it('reconfirms a previously accepted state after validation rejection', async () => {
+    client.report(tcf('CPa.AA'));
+    calls[0].resolve(json([routeId]));
+    await settle();
+    client.report(tcf('invalid', ['p1']));
+    calls[1].resolve(new Response('', { status: 400 }));
+    await settle();
+    expect(client.mirrorSource()).toEqual([]);
+    client.report(tcf('CPa.AA'));
+    expect(calls).toHaveLength(3);
+    calls[2].resolve(json([routeId]));
+    await settle();
+    expect(client.mirrorSource()).toEqual([routeId]);
+  });
+
+  it.each(['success', 'body failure'])(
+    'suppresses an overtaken cookie before its body completes (%s)',
+    async (outcome) => {
+      client.report(tcf('CPinitial.AA'));
+      calls[0].resolve(json([cookieId]));
+      await settle();
+      expect(
+        client.mirrorSource(),
+        'a confirmed source must be delivered before the overlap'
+      ).toEqual([cookieId]);
+      client.report(tcf('CPa.AA', [...all, 'v8']));
+      client.report(tcf('CPb.AA', [...all, 'v8', 'v9']));
+      let resolveBody!: (text: string) => void;
+      let rejectBody!: (error: unknown) => void;
+      const body = new Promise<string>((resolve, reject) => {
+        resolveBody = resolve;
+        rejectBody = reject;
+      });
+      const response = json([routeId]);
+      vi.spyOn(response, 'text').mockReturnValue(body);
+      setMirror([routeId]);
+      calls[1].resolve(response);
+      await settle();
+      expect(
+        client.mirrorSource(),
+        'headers can publish the overtaken cookie before body parsing'
+      ).toEqual([]);
+      if (outcome === 'success') resolveBody(JSON.stringify({ v: 1, eids: [routeId] }));
+      else rejectBody(new TypeError('truncated body'));
+      await settle();
+      expect(calls).toHaveLength(3);
+      expect(
+        client.mirrorSource(),
+        'suppression survives a failed overtaken body while the newer grant waits'
+      ).toEqual([]);
+      calls[2].resolve(json([cookieId]));
+      await settle();
+      expect(client.mirrorSource()).toEqual([cookieId]);
+    }
+  );
+
+  it('reconfirms an earlier consent after a newer grant has uncertain delivery', async () => {
+    client.report(tcf('CPinitial.AA'));
+    calls[0].resolve(json([cookieId]));
+    await settle();
+    client.report(tcf('CPa.AA', [...all, 'v8']));
+    setMirror([routeId]);
+    calls[1].resolve(new Response('truncated JSON', { status: 200 }));
+    await settle();
+    client.report(tcf('CPinitial.AA'));
+    expect(calls, 'a failed grant may already have changed the server state').toHaveLength(3);
+    expect(client.mirrorSource()).toEqual([]);
+    setMirror([cookieId]);
+    calls[2].resolve(json([cookieId]));
+    await settle();
+    expect(client.mirrorSource()).toEqual([cookieId]);
+  });
+
+  it('reconfirms an overtaken state after the newer queued grant fails', async () => {
+    client.report(tcf('CPinitial.AA'));
+    calls[0].resolve(json([cookieId]));
+    await settle();
+    const a = tcf('CPa.AA', [...all, 'v8']);
+    client.report(a);
+    client.report(tcf('CPb.AA', [...all, 'v8', 'v9']));
+    calls[1].resolve(json([routeId]));
+    await settle();
+    calls[2].reject(new TypeError('network'));
+    await settle();
+    client.report(a);
+    expect(
+      calls,
+      'a discarded result cannot deduplicate after a later uncertain delivery'
+    ).toHaveLength(4);
+    expect(client.mirrorSource()).toEqual([]);
+    calls[3].resolve(json([cookieId]));
+    await settle();
+    expect(client.mirrorSource()).toEqual([cookieId]);
+  });
+
+  it('does not read an overtaken answer from the cookie it just set', async () => {
+    client.report(tcf('CPa.AA'));
+    calls[0].resolve(json([cookieId]));
+    await settle();
+    client.report(tcf('CPb.AA', [...all, 'v8']));
+    client.report(tcf('CPc.AA', [...all, 'v8', 'v9']));
+    setMirror([routeId]);
+    calls[1].resolve(json([routeId]));
+    await settle();
+    expect(client.mirrorSource()).toEqual([]);
+    calls[2].reject(new TypeError('network'));
+    await settle();
+    expect(client.mirrorSource()).toEqual([]);
+  });
+
+  it('restamps the newest matching A in an A/B/A queue after an unsendable withdrawal', async () => {
+    client.report(tcf('CPa.AA'));
+    client.report(tcf('CPb.AA', ['p1']));
+    client.report(tcf('CPa.AA'));
+    client.report(tcf('', []));
+    client.report(tcf('CPa.AA'));
+    calls[0].resolve(json([routeId]));
+    await settle();
+    calls[1].resolve(new Response(null, { status: 204 }));
+    await settle();
+    calls[2].resolve(json([cookieId]));
+    await settle();
+    expect(sentStrings(calls)).toEqual(['CPa.AA', 'CPb.AA', 'CPa.AA']);
+    expect(client.mirrorSource()).toEqual([cookieId]);
+  });
+
+  it.each([null, 42, {}, '', '   '])(
+    'ignores malformed optional sharedId %j and retains mirrored IDs',
+    async (sharedId) => {
+      client.report(tcf('CPa.AA'));
+      calls[0].resolve(Response.json({ v: 1, eids: [routeId], sharedId }));
+      await settle();
+      expect(client.mirrorSource()).toEqual([routeId]);
+    }
+  );
+
+  it('suppresses a separate SharedID from an overtaken answer through withdrawal', async () => {
+    client.report(tcf('CPa.AA'));
+    client.report(tcf('CPb.AA', []));
+    setMirror([{ source: 'pubcid.org', uids: [{ id: 'shared-a', atype: 1 }] }]);
+    calls[0].resolve(Response.json({ v: 1, eids: [], sharedId: 'shared-a' }));
+    await settle();
+    expect(client.mirrorSource()).toEqual([]);
+    calls[1].resolve(new Response(null, { status: 204 }));
+    await settle();
+    expect(client.mirrorSource()).toEqual([]);
+  });
+
   it('merges an applied result while the mirror cookie is unchanged', async () => {
     setMirror([cookieId]);
     client.report(tcf('CPa.AA'));
-    expect(client.mirrorSource(), 'a grant keeps the navigation mirror').toEqual([cookieId]);
+    expect(
+      client.mirrorSource(),
+      'an unverified first reading withholds the navigation mirror'
+    ).toEqual([]);
     calls[0].resolve(json([routeId]));
     await settle();
     expect(client.mirrorSource()).toEqual([routeId]);
@@ -203,6 +489,10 @@ describe('EcRouteClient', () => {
   });
 
   it('sends what waited behind a failed grant without another trigger', async () => {
+    client.report(tcf('CPinitial.AA'));
+    calls[0].resolve(json([]));
+    await settle();
+    calls.length = 0;
     client.report(tcf('CPa.AA'));
     client.report(tcf('CPb.AA', ['v755']));
     calls[0].resolve(new Response('', { status: 500 }));
@@ -236,7 +526,7 @@ describe('EcRouteClient', () => {
     calls[2].resolve(new Response('', { status: 500 }));
     await settle();
     setMirror([cookieId]);
-    expect(client.mirrorSource(), 'falls back to the mirror cookie').toEqual([cookieId]);
+    expect(client.mirrorSource(), 'the overtaken cookie stays suppressed').toEqual([]);
     document.cookie = `${mirrorName}=; Path=/; Secure; Max-Age=0`;
     expect(client.mirrorSource(), 'not the earlier route result').toEqual([]);
   });
@@ -263,6 +553,10 @@ describe('EcRouteClient', () => {
   });
 
   it('drops a failed grant rather than replaying it on a trigger', async () => {
+    client.report(tcf('CPinitial.AA'));
+    calls[0].resolve(json([]));
+    await settle();
+    calls.length = 0;
     client.report(tcf('CPa.AA'));
     calls[0].resolve(new Response('', { status: 500 }));
     await settle();
@@ -312,6 +606,40 @@ describe('EcRouteClient', () => {
     calls[1].resolve(json([cookieId]));
     await settle();
     expect(client.mirrorSource(), 'a later valid reading lifts it').toEqual([cookieId]);
+  });
+
+  it('reconfirms an identical reading after a pre-fence answer arrives', async () => {
+    client.report(tcf('CPa.AA'));
+    client.report(tcf('', []));
+    calls[0].resolve(json([routeId]));
+    await settle();
+    expect(client.mirrorSource()).toEqual([]);
+    client.report(tcf('CPa.AA'));
+    expect(
+      calls,
+      'the pre-fence success must not deduplicate a fresh identical reading'
+    ).toHaveLength(2);
+    calls[1].resolve(json([cookieId]));
+    await settle();
+    expect(client.mirrorSource()).toEqual([cookieId]);
+  });
+
+  it('forgets an overtaken pre-fence answer when the newer grant fails', async () => {
+    client.report(tcf('CPa.AA'));
+    client.report(tcf('', []));
+    client.report(tcf('CPc.AA', [...all, 'v9']));
+    calls[0].resolve(json([routeId]));
+    await settle();
+    calls[1].reject(new TypeError('network'));
+    await settle();
+    client.report(tcf('CPa.AA'));
+    expect(
+      calls,
+      'a stale confirmed state cannot deduplicate after the newer grant fails'
+    ).toHaveLength(3);
+    calls[2].resolve(json([cookieId]));
+    await settle();
+    expect(client.mirrorSource()).toEqual([cookieId]);
   });
 
   it('resends an earlier state after an unsendable withdrawal and lifts on its answer', async () => {

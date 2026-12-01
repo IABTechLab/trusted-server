@@ -342,8 +342,6 @@ pub struct EcContext {
     mirror_cookie: Option<String>,
     /// Allowed returning-user EID persistence source, assigned only after request filters pass.
     eid_sync_source: Option<EidSyncSource>,
-    /// Existing publisher document authorization, confirmed before finalization.
-    sliding_document: bool,
     /// Navigation permit issued by the router for page-load navigations.
     navigation_permit: PermitSlot,
     /// Permit for the navigation's follow-up write after its response, set
@@ -442,7 +440,6 @@ impl EcContext {
             pull_marker_present: parsed.pull_marker_present,
             mirror_cookie: parsed.mirror_cookie,
             eid_sync_source: None,
-            sliding_document: false,
             navigation_permit: PermitSlot::default(),
             after_response_permit: AfterResponsePermitSlot::default(),
             lookup_results: LookupResults::default(),
@@ -829,7 +826,6 @@ impl EcContext {
             pull_marker_present: false,
             mirror_cookie: None,
             eid_sync_source: None,
-            sliding_document: false,
             navigation_permit: PermitSlot::default(),
             after_response_permit: AfterResponsePermitSlot::default(),
             lookup_results: LookupResults::default(),
@@ -862,7 +858,6 @@ impl EcContext {
             pull_marker_present: false,
             mirror_cookie: None,
             eid_sync_source: None,
-            sliding_document: false,
             navigation_permit: PermitSlot::default(),
             after_response_permit: AfterResponsePermitSlot::default(),
             lookup_results: LookupResults::default(),
@@ -898,7 +893,6 @@ impl EcContext {
             pull_marker_present: false,
             mirror_cookie: None,
             eid_sync_source: None,
-            sliding_document: false,
             navigation_permit: PermitSlot::default(),
             after_response_permit: AfterResponsePermitSlot::default(),
             lookup_results: LookupResults::default(),
@@ -964,6 +958,31 @@ mod tests {
             source: ConsentSource::Cookie,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn generate_if_needed_completes_under_futures_block_on() {
+        // Fastly's dispatch runs under `futures::executor::block_on`, which
+        // panics if an awaited step nests a second blocking executor. Tokio
+        // tests tolerate that nesting.
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let mut ec = EcContext::new_for_test_with_ip(
+                None,
+                granting_consent(),
+                Some("192.0.2.7".to_owned()),
+            );
+            let graph = KvIdentityGraph::in_memory("gen");
+
+            ec.generate_if_needed(&settings, Some(&graph))
+                .await
+                .expect("should generate under a blocking executor");
+
+            assert!(
+                ec.take_pending_entry().is_some(),
+                "should hold the generated EC row for finalize under a blocking executor"
+            );
+        });
     }
 
     #[tokio::test(flavor = "current_thread")]
