@@ -244,6 +244,26 @@ test(
   },
 );
 
+for (const [label, pointer] of [
+  ["an overridden", "/elsewhere/native-bindings.toml"],
+  ["a missing", undefined],
+]) {
+  test(`rejects ${label} bindings pointer without publishing or launching the app`, async (t) => {
+    const { runtime, start } = await fixture(t);
+    const result = await start("nonsecret sentinel", {
+      EDGEZERO__STORE_BINDINGS_FILE: pointer,
+    }).closed;
+    assert.notEqual(result.code, 0);
+    assert.equal(result.stdout, "");
+    assert.match(
+      result.stderr,
+      /EDGEZERO__STORE_BINDINGS_FILE must point at the published bindings file/,
+    );
+    assert.doesNotMatch(result.stderr, /nonsecret sentinel/);
+    assert.deepEqual(await readdir(runtime), []);
+  });
+}
+
 test("replaces an existing symlink without touching its target and resets file permissions", async (t) => {
   const { root, runtime, bindings, start } = await fixture(t);
   const target = join(root, "untouched");
@@ -352,13 +372,7 @@ test("Dockerfile-specific context permits only the bootstrap script without wide
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith("#"));
-  assert.deepEqual(rules, [
-    "**",
-    "!deploy/",
-    "!deploy/runtime/",
-    "!deploy/runtime/native-aws/",
-    "!deploy/runtime/native-aws/entrypoint.sh",
-  ]);
+  assert.deepEqual(rules, ["**", "!deploy/runtime/native-aws/entrypoint.sh"]);
   const rootIgnore = await readFile(
     new URL("../../../.dockerignore", import.meta.url),
     "utf8",
