@@ -11,6 +11,8 @@ Prebid Server (PBS) requests allow only these exact, case-sensitive consent cook
 - `__gpp_sid`
 - `us_privacy`
 
+When `euconsent-v2` is absent, the [Sourcepoint TCF mirror](./sourcepoint#tcf-consent-mirror) cookie `__Host-ts-tcf` is forwarded under the `euconsent-v2` name instead. The bridge cookie name never reaches PBS.
+
 The `consent_forwarding` setting selects how consent travels:
 
 | Mode             | Outbound `Cookie` header            | OpenRTB body consent                                                                         |

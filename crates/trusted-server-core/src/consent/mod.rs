@@ -13,7 +13,8 @@
 //!
 //! # Supported signals
 //!
-//! - **TCF v2** — `euconsent-v2` cookie (IAB Transparency & Consent Framework)
+//! - **TCF v2** — `euconsent-v2` cookie, falling back to the Sourcepoint
+//!   `__Host-ts-tcf` mirror (IAB Transparency & Consent Framework)
 //! - **GPP** — `__gpp` and `__gpp_sid` cookies (IAB Global Privacy Platform)
 //! - **US Privacy** — `us_privacy` cookie (IAB US Privacy / CCPA)
 //! - **GPC** — `Sec-GPC` header (Global Privacy Control)

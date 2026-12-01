@@ -94,6 +94,10 @@ pub const INTERNAL_HEADERS: &[&str] = &[
 // Consent-related cookie names
 pub const COOKIE_EUCONSENT_V2: &str = "euconsent-v2";
 /// Host-only copy of the Sourcepoint TCF decision for first-party requests.
+///
+/// Keep in sync with `COOKIE` in
+/// `crates/trusted-server-js/lib/src/integrations/sourcepoint/tcf_mirror.ts`,
+/// which writes this cookie.
 pub const COOKIE_SOURCEPOINT_TCF: &str = "__Host-ts-tcf";
 pub const COOKIE_GPP: &str = "__gpp";
 pub const COOKIE_GPP_SID: &str = "__gpp_sid";
