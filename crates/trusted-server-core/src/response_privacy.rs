@@ -52,10 +52,10 @@ impl CreativeProxyErrorPrivacy {
     /// # Examples
     ///
     /// ```
-    /// use edgezero_core::{body::Body, http::{Method, Response, Uri}};
+    /// use edgezero_core::{body::Body, http::{Method, Uri, response_builder}};
     /// use trusted_server_core::response_privacy::CreativeProxyErrorPrivacy;
     /// let policy = CreativeProxyErrorPrivacy::for_request(&Method::GET, &Uri::from_static("/first-party/proxy"));
-    /// let mut response = Response::builder().status(502).body(Body::empty()).expect("should build response");
+    /// let mut response = response_builder().status(502).body(Body::empty()).expect("should build response");
     /// policy.apply(&mut response);
     /// assert_eq!(response.headers()["cache-control"], "no-store, private");
     /// ```
