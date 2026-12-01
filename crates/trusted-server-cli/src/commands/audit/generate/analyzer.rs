@@ -13,6 +13,10 @@ use crate::error::{CliResult, report_error};
 
 const LOCKR_APP_ID_SELECTOR: &str = "meta[name=\"lockr-signin-app_id\"]";
 
+/// Recorded when page metadata carries more than one distinct lockr app ID.
+pub(super) const LOCKR_APP_ID_CONFLICT_WARNING: &str =
+    "page carries more than one distinct lockr app ID; the draft uses the first";
+
 static GTM_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bGTM-[A-Z0-9]{4,20}\b").expect("should compile GTM regex"));
 static GPT_INLINE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -81,10 +85,7 @@ pub(crate) fn analyze_collected_page(collected: &CollectedPage) -> CliResult<Aud
     if let Some(first) = &lockr_app_id
         && lockr_app_ids.any(|other| other != first.as_str())
     {
-        warnings.push(
-            "page carries more than one distinct lockr app ID; the draft uses the first"
-                .to_string(),
-        );
+        warnings.push(LOCKR_APP_ID_CONFLICT_WARNING.to_string());
     }
 
     for tag in &collected.script_tags {
@@ -366,10 +367,7 @@ mod tests {
             );
             let mut expected_warnings = vec!["existing warning".to_string()];
             if conflicting {
-                expected_warnings.push(
-                    "page carries more than one distinct lockr app ID; the draft uses the first"
-                        .to_string(),
-                );
+                expected_warnings.push(LOCKR_APP_ID_CONFLICT_WARNING.to_string());
             }
             assert_eq!(
                 artifact.warnings, expected_warnings,

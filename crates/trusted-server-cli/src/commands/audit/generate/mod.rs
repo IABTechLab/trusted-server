@@ -1439,6 +1439,11 @@ fn fold_collected(
     // so this is the complete set, not a second copy.
     let artifact = analyze_collected_page(collected)?;
     for warning in &artifact.warnings {
+        // Lockr app IDs only feed the `ts audit generate` draft. Slot generation
+        // writes no lockr settings, so the conflict is not actionable here.
+        if warning == analyzer::LOCKR_APP_ID_CONFLICT_WARNING {
+            continue;
+        }
         // The consent stub is a property of the run, not of this page. Scoping it
         // to a path and repeating it per page and profile buries the per-page
         // diagnostics an operator is reading these notes for.
@@ -3991,6 +3996,48 @@ mod tests {
             fs::read_to_string(&config_path).expect("should read config"),
             original,
             "incomplete profile coverage must not rewrite the config"
+        );
+    }
+
+    #[test]
+    fn update_slots_omits_lockr_app_id_conflicts_from_notes() {
+        let temp = TempDir::new().expect("should create temp dir");
+        let config_path = temp.path().join("trusted-server.toml");
+        fs::write(
+            &config_path,
+            "[creative_opportunities]\ngam_network_id = \"123456789\"\n",
+        )
+        .expect("should write config");
+        let mut page = collected_page_with_header_slot();
+        page.html = r#"<html><head><meta name="lockr-signin-app_id" content="first-app-id"><meta name="lockr-signin-app_id" content="second-app-id"></head></html>"#.to_string();
+        let collector = FakeCollector::new(page);
+        let mut err = Vec::new();
+
+        run_update_slots(
+            &UpdateSlotsRequest {
+                url: "https://publisher.example/",
+                config_path: &config_path,
+                existing_creative: None,
+                page_patterns: &[],
+                replace: false,
+                cookies: &[],
+                dry_run: true,
+                yes: false,
+                interactive: false,
+                scroll: false,
+                budget: CrawlBudget::default(),
+            },
+            &[("desktop", &collector)],
+            &mut Vec::new(),
+            &mut err,
+            &mut io::empty(),
+        )
+        .expect("should preview generated slots");
+
+        let notes = String::from_utf8(err).expect("should write UTF-8 notes");
+        assert!(
+            !notes.contains("lockr app ID"),
+            "should not report a generate-only lockr conflict during slot generation: {notes}"
         );
     }
 
