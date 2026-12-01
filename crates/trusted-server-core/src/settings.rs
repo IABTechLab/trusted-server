@@ -5633,11 +5633,14 @@ mod tests {
     fn settings_parses_us_all_states_with_false_default() {
         let defaults =
             Settings::from_toml(&crate_test_settings_str()).expect("should parse default settings");
-        let value = serde_json::to_value(defaults).expect("should serialize default settings");
-        assert_eq!(
-            value["consent"]["us_states"]["all_states"],
-            json!(false),
+        assert!(
+            !defaults.consent.us_states.all_states,
             "should default all_states to false"
+        );
+        let value = serde_json::to_value(defaults).expect("should serialize default settings");
+        assert!(
+            value["consent"]["us_states"].get("all_states").is_none(),
+            "should omit the default policy for strict legacy readers"
         );
         for enabled in [false, true] {
             let toml = format!(
@@ -5647,11 +5650,15 @@ mod tests {
             let settings = Settings::from_toml(&toml).expect("should parse all_states TOML");
             let value = serde_json::to_value(settings).expect("should serialize settings");
             assert_eq!(
-                value["consent"]["us_states"]["all_states"],
-                json!(enabled),
-                "should preserve configured all_states"
+                value["consent"]["us_states"].get("all_states"),
+                enabled.then_some(&json!(true)),
+                "should serialize only the enabled all_states policy"
             );
-            Settings::from_json_value(value).expect("should parse all_states JSON");
+            let decoded = Settings::from_json_value(value).expect("should parse all_states JSON");
+            assert_eq!(
+                decoded.consent.us_states.all_states, enabled,
+                "should preserve the configured policy through JSON"
+            );
         }
     }
 

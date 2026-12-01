@@ -917,25 +917,24 @@ TRUSTED_SERVER__EC__EC_STORE=ec_identity_store
 ## Consent Configuration
 
 `[consent]` controls request-local interpretation and forwarding of privacy
-signals. It does not create a second consent database. Set `consent_store` to a
-KV store name only when consent should persist with the EC identity graph.
+signals. Consent persistence uses the EC identity graph configured by
+`ec.ec_store`; the removed `consent_store` key is rejected.
 
 ### `[consent]`
 
-| Field                                          | Type           | Default                     | Contract                                                              |
-| ---------------------------------------------- | -------------- | --------------------------- | --------------------------------------------------------------------- |
-| `mode`                                         | String         | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings           |
-| `check_expiration`                             | Boolean        | `true`                      | Check TCF timestamps                                                  |
-| `max_consent_age_days`                         | Integer        | `395`                       | Clamped to `1..=3650`                                                 |
-| `consent_store`                                | String or null | `null`                      | Optional KV store for EC-linked consent persistence                   |
-| `gdpr.applies_in`                              | Array[String]  | EU/EEA and UK codes         | Observability only; does not synthesize consent                       |
-| `us_states.all_states`                         | Boolean        | `false`                     | Apply US state rules to every US reader, including unresolved regions |
-| `us_states.privacy_states`                     | Array[String]  | Checked built-in state list | Jurisdictions with active comprehensive privacy laws                  |
-| `us_privacy_defaults.notice_given`             | Boolean        | `true`                      | Publisher policy used for GPC-only requests                           |
-| `us_privacy_defaults.lspa_covered`             | Boolean        | `false`                     | Publisher LSPA posture                                                |
-| `us_privacy_defaults.gpc_implies_optout`       | Boolean        | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                                    |
-| `conflict_resolution.mode`                     | String         | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
-| `conflict_resolution.freshness_threshold_days` | Integer        | `30`                        | Age difference required by `newest`                                   |
+| Field                                          | Type          | Default                     | Contract                                                              |
+| ---------------------------------------------- | ------------- | --------------------------- | --------------------------------------------------------------------- |
+| `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings           |
+| `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                                  |
+| `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                                 |
+| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent                       |
+| `us_states.all_states`                         | Boolean       | `false`                     | Apply US state rules to every US reader, including unresolved regions |
+| `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws                  |
+| `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                           |
+| `us_privacy_defaults.lspa_covered`             | Boolean       | `false`                     | Publisher LSPA posture                                                |
+| `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                                    |
+| `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
+| `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                                   |
 
 In `proxy` mode Trusted Server does not decode the TC string, so it cannot
 confirm TCF Purpose 1 + 4. When a TC cookie is present, it fails closed:
@@ -958,6 +957,16 @@ EC rules, even when the region is absent or is outside `privacy_states`.
 Without a signal, those rules block EC creation. With the default `false`,
 only listed US regions use those rules; a US request without a region currently
 falls back to `NonRegulated`.
+
+The default `false` is omitted when serializing configuration, so a new CLI
+can still push the default policy to a binary that predates this option.
+Deploy supporting binaries before publishing `all_states = true`; older
+strict readers reject the enabled key. Before rolling back to an older
+binary, publish configuration with the option disabled or omitted. Allow the
+managed store's propagation window and verify availability of the compatible
+payload across the serving group before activating older binaries. Older
+tools reading TOML directly require the new key to be removed, even if it is
+set to `false`.
 
 In `NonRegulated` jurisdictions, no signal still permits EC creation. A decoded
 TCF Purpose 1 refusal (including an effective GPP EU TCF section), GPC, decoded
