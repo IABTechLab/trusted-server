@@ -26,18 +26,26 @@ and follows its head through EdgeZero's `rc/identity` integration branch, and
 `5ea8d93c`, and the 2026-11-08 revision rechecked at `5ea8d93c` only the facts
 the answers rely on.
 
-The cut now pins `1619078a` (`1619078a665188c1c282375ec9c11cd1b4f64ee7`), the
-`rc/identity` commit on 2026-11-27 (IABTechLab/edgezero#495). It is one revert
-commit on top of `459bd27d` that removes EdgeZero 522 (portable DynamoDB and
-celld record providers on Fastly) and EdgeZero 524 (outbound mTLS client
-identities). Its tree is the branch rebuilt from the heads of its other pull
-requests, and it changes only the paths those two changed. PR 275 stays at
-`0e2a58ae`. The Trusted Server build needs no code change. In `Cargo.lock` the
-ten EdgeZero package sources move, and 30 packages leave it: `aws-config`, the
-DynamoDB client, the smithy runtime and their helpers, which were recorded but
-not built.
+The cut now pins `8a73c097` (`8a73c0978806bdb60caccb17a6ddf34e14f3bd5e`), the
+`rc/identity` commit on 2026-12-01 (IABTechLab/edgezero#495). PR 275 is now at
+`afea86af`. The branch carries the review fixes made on 2026-11-30 and
+2026-12-01 to PR 275 and the pull requests stacked on it, through every one of
+those pull requests, and merges EdgeZero 464 (IABTechLab/edgezero#518), which
+lets an application finalize rendered admitted error responses. The Trusted
+Server build needs no code change, and only the ten EdgeZero package sources
+change in `Cargo.lock`.
 
-The previous pin, `459bd27d` (`459bd27d2a26bfa0eb030891978d9a5d346e8673`), was
+The previous pin, `1619078a` (`1619078a665188c1c282375ec9c11cd1b4f64ee7`), was
+the `rc/identity` commit on 2026-11-27. It was one revert commit on top of
+`459bd27d` that removes EdgeZero 522 (portable DynamoDB and celld record
+providers on Fastly) and EdgeZero 524 (outbound mTLS client identities). Its
+tree was the branch rebuilt from the heads of its other pull requests, and it
+changed only the paths those two changed. PR 275 stayed at `0e2a58ae`. The
+Trusted Server build needed no code change. In `Cargo.lock` the ten EdgeZero
+package sources moved, and 30 packages left it: `aws-config`, the DynamoDB
+client, the smithy runtime and their helpers, which were recorded but not built.
+
+The pin before that, `459bd27d` (`459bd27d2a26bfa0eb030891978d9a5d346e8673`), was
 the `rc/identity` commit later on 2026-11-25. PR 275 was then at `0e2a58ae`,
 three commits after `dbe90854`: the Viceroy readiness repair installs
 `wasm32-unknown-unknown` before it builds, the repair makes conditional KV
@@ -55,7 +63,7 @@ lost precondition, up to a caller-supplied number of attempts. The Trusted
 Server build needed no code change, and only the ten EdgeZero package sources
 changed in `Cargo.lock`.
 
-The pin before that, `d063a8e7` (`d063a8e7f83f691186ab6010ac36893c48c14212`), was
+Before that, `d063a8e7` (`d063a8e7f83f691186ab6010ac36893c48c14212`), was
 the `rc/identity` commit earlier on 2026-11-25. It took EdgeZero main's Fastly
 SDK 0.13.3 upgrade (EdgeZero 529, 531 and 534: the Fastly SDK and
 `log-fastly` at 0.13.3, Viceroy 0.22.0 and the Fastly CLI at 17.2.0) through
@@ -169,10 +177,11 @@ Citations: `crates/...:<line>` is Trusted Server at `51730bdaf`, and
 adds. `edgezero:<path>:<line>` is EdgeZero at H, and `edgezero@<rev>:` is
 EdgeZero at `<rev>`: `5ea8d93c` is PR 275's head on 2026-11-08, `14a6ca8b`,
 `737f8452`, `5c32ae61`, `10166628`, `3d92ee38`, `f84ffbbb`, `9d02d7b3`,
-`d063a8e7` and `459bd27d` are earlier pins of the cut, `1619078a` is the cut's
-pin (of the files cited at `5c32ae61`, `lifecycle.rs` differs there; of the
-files cited at `3d92ee38`, only `edgezero-core`'s `manifest.rs` differs, where
-EdgeZero 502's geo placement validator moves the cited Fastly logging check),
+`d063a8e7`, `459bd27d` and `1619078a` are earlier pins of the cut, `8a73c097` is
+the cut's pin (of the files cited at `5c32ae61`, `lifecycle.rs` differs there;
+of the files cited at `3d92ee38`, only `edgezero-core`'s `manifest.rs` differs,
+where EdgeZero 502's geo placement validator moves the cited Fastly logging
+check and the mixed geo provider error gains a message),
 and `v0.0.11` is the
 base's pin. Dates are US Pacific time
 (UTC-8). In UTC, `5c32ae61`, PR 275's head late on 2026-11-13, is dated
@@ -303,7 +312,7 @@ decision sits in the section that implements it.
 **Pin.** The six EdgeZero crates move from `tag = "v0.0.11"` to a `rev` on the
 same `IABTechLab/edgezero` git source. Features and `default-features` stay as
 they are. The rev is a commit of EdgeZero's `rc/identity` integration branch,
-which carries PR 275's head: `1619078a` at the 2026-11-27 repin. The cut repins
+which carries PR 275's head: `8a73c097` at the 2026-12-01 repin. The cut repins
 it when the branch moves. At merge, `main` pins the branch commit the cut was
 last rebased onto (D5).
 
