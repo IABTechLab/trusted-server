@@ -285,6 +285,13 @@ fn router<S: EcKvStore + Clone + Send + Sync + 'static>(
     store: S,
     geo: Option<GeoInfo>,
 ) -> RouterService {
+    router_with_settings(store, geo, settings())
+}
+fn router_with_settings<S: EcKvStore + Clone + Send + Sync + 'static>(
+    store: S,
+    geo: Option<GeoInfo>,
+    settings: Settings,
+) -> RouterService {
     let origin = NextJsAuctionOrigin::default();
     let scripted = nextjs_auction::services(&origin);
     let services = RuntimeServices::builder()
@@ -299,7 +306,7 @@ fn router<S: EcKvStore + Clone + Send + Sync + 'static>(
             ..ClientInfo::default()
         })
         .build();
-    TrustedServerApp::routes_with_settings_services_and_ec_store(settings(), services, store)
+    TrustedServerApp::routes_with_settings_services_and_ec_store(settings, services, store)
         .expect("should construct native EC fixture router")
 }
 fn allowed_router<S: EcKvStore + Clone + Send + Sync + 'static>(store: S) -> RouterService {
@@ -977,4 +984,42 @@ async fn ec_withdrawal_storage_failure_is_not_acknowledged_as_success() {
         row["consent"]["ok"], true,
         "should prove the failed store left a live authoritative row"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_operator_representation_controls_identity_cookie_eligibility() {
+    for (content_type, creates) in [("text/html", true), ("application/json", false)] {
+        let mut configured = settings();
+        configured
+            .response_headers
+            .insert("content-type".to_owned(), content_type.to_owned());
+        let app = router_with_settings(
+            Store::default(),
+            Some(GeoInfo::country_region("AU", None)),
+            configured,
+        );
+        let response = call(&app, request(Method::GET, "/article", None)).await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            content_type,
+            "should deliver configured representation"
+        );
+        assert_eq!(
+            ec_cookie(&response).is_some(),
+            creates,
+            "should authorize positive EC only for the delivered document representation"
+        );
+        let post = ec_post(None);
+        let response = call(&app, post).await;
+        assert_eq!(
+            response.status(),
+            200,
+            "should retain explicit EC POST issuance"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            content_type,
+            "should preserve configured EC POST representation precedence"
+        );
+    }
 }

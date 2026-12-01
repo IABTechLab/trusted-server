@@ -452,6 +452,10 @@ pub(crate) struct EcFinalizeState {
     pub(crate) after_response: Option<AfterResponseLookups>,
 }
 
+/// EC-route state already finalized by core, retained only for committed delivery.
+#[derive(Clone)]
+pub(crate) struct FinalizedEcRoute(pub(crate) EcFinalizeState);
+
 fn prepare_after_response_lookups(
     state: &AppState,
     services: &RuntimeServices,
@@ -579,7 +583,7 @@ enum PreRoute {
 /// Mirrors the legacy `route_request` ordering: filters run after auth
 /// (`AuthMiddleware` on this path) and before route matching. Request header
 /// mutations are applied to `req` so the routed handler observes them; response
-/// effects are returned for the entry point to apply after EC finalization. A
+/// effects are returned for the entry point to apply before EC finalization. A
 /// filter that responds (e.g. a `DataDome` challenge) short-circuits routing.
 async fn run_pre_route_filters(
     state: &AppState,
@@ -611,8 +615,8 @@ async fn run_pre_route_filters(
 
 /// Attaches the EC finalize state and any non-empty request-filter response
 /// effects to a dispatched response via extensions, so the entry point's
-/// `finalize` step can run EC finalization and apply the filter effects after it
-/// (legacy ordering).
+/// `finalize` step can settle filter effects before EC eligibility and retain
+/// their provenance through core finalization.
 fn attach_dispatch_extensions(
     mut response: Response,
     ec: EcRequestState,
@@ -922,50 +926,56 @@ async fn dispatch_fallback(
             slots,
             registry: Some(state.identity.partners().as_ref()),
         };
-        let start_identity = async {
-            match page_identity {
-                Some(dispatch) => Some(dispatch.start(&state.identity, services).await),
-                None => None,
+        let origin = async {
+            let origin = handle_publisher_request(
+                &state.settings,
+                services,
+                ec.kv_graph.as_ref(),
+                &mut ec.ec_context,
+                auction,
+                req,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SurrogateControl,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
+            )
+            .await;
+            match origin {
+                Ok((pub_response, owner)) => {
+                    // Origin start succeeded on the sole publisher-page
+                    // path. Authorize orphan recovery only for real-browser
+                    // document navigations so named routes, integration
+                    // proxies, and filter short circuits cannot rotate an
+                    // identity.
+                    ec.ec_context.set_recovery_eligible(is_publisher_navigation);
+                    // The owner keeps the auction batch and the origin body
+                    // alive until the client body ends: `EdgeZero`'s
+                    // delivery takes it from the body and holds it to the end.
+                    publisher_response_into_streaming_response(
+                        pub_response,
+                        &method,
+                        Arc::clone(&state.settings),
+                        state.registry.as_ref(),
+                        Arc::clone(&state.orchestrator),
+                        services.clone(),
+                    )
+                    .await
+                    .and_then(|response| owner.attach(response).map_err(publisher_owner_error))
+                }
+                Err(e) => Err(e),
             }
         };
-        let origin = handle_publisher_request(
-            &state.settings,
-            services,
-            ec.kv_graph.as_ref(),
-            &mut ec.ec_context,
-            auction,
-            req,
-            PublisherOriginOptions {
-                edge_header: EdgeCacheHeader::SurrogateControl,
-                input_cap: None,
-                response_decoding: ResponseDecoding::Original,
-            },
-        );
-        let (dispatched, origin) = futures::future::join(start_identity, origin).await;
-        page_lookups = dispatched;
-        match origin {
-            Ok((pub_response, owner)) => {
-                // Origin start succeeded on the sole publisher-page
-                // path. Authorize orphan recovery only for real-browser
-                // document navigations so named routes, integration
-                // proxies, and filter short circuits cannot rotate an
-                // identity.
-                ec.ec_context.set_recovery_eligible(is_publisher_navigation);
-                // The owner keeps the auction batch and the origin body
-                // alive until the client body ends: `EdgeZero`'s
-                // delivery takes it from the body and holds it to the end.
-                publisher_response_into_streaming_response(
-                    pub_response,
-                    &method,
-                    Arc::clone(&state.settings),
-                    state.registry.as_ref(),
-                    Arc::clone(&state.orchestrator),
-                    services.clone(),
-                )
-                .await
-                .and_then(|response| owner.attach(response).map_err(publisher_owner_error))
+        match state
+            .identity
+            .dispatch_with_response(services, page_identity, origin)
+            .await
+        {
+            Ok((response, lookups)) => {
+                page_lookups = lookups;
+                Ok(response)
             }
-            Err(e) => Err(e),
+            Err(error) => Err(error),
         }
     };
 
@@ -1321,10 +1331,49 @@ impl TrustedServerApp {
         // lookups. Their other methods reach the catch-all fallback, which
         // denies admin diagnostics locally.
         router = state.identity.mount(router);
-        let ec_state = Arc::clone(state);
-        router = state.identity.mount_ec_route(router, move |context| {
-            build_per_request_services(&ec_state, context)
-        });
+        for method in [
+            Method::GET,
+            Method::POST,
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::TRACE,
+            Method::CONNECT,
+        ] {
+            let ec_state = Arc::clone(state);
+            router = router.route(
+                trusted_server_core::ec::app::EC_PATH,
+                method,
+                move |context: RequestContext| {
+                    let state = Arc::clone(&ec_state);
+                    async move {
+                        let services = build_per_request_services(&state, &context)?;
+                        let request = context.into_request()?;
+                        let response = state
+                            .identity
+                            .ec_route_with_after_response(
+                                &services,
+                                request,
+                                |ec_context, after_response, response| {
+                                    response.extensions_mut().insert(FinalizedEcRoute(
+                                        EcFinalizeState {
+                                            ec_context,
+                                            use_finalize_kv: false,
+                                            eids_cookie: None,
+                                            sharedid: SharedIdRequest::default(),
+                                            after_response,
+                                        },
+                                    ));
+                                },
+                            )
+                            .await;
+                        Ok::<_, EdgeError>(response)
+                    }
+                },
+            );
+        }
 
         // matchit prefers exact path+method over a wildcard catch-all. Each
         // named route is registered from this single table, then every
@@ -3823,6 +3872,102 @@ mod tests {
         }
     }
 
+    struct CountingEcScheduler(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl edgezero_core::after_response::AfterResponseScheduler for CountingEcScheduler {
+        fn schedule(
+            &self,
+            _budget: Duration,
+            _task: futures::future::LocalBoxFuture<'static, ()>,
+        ) -> Result<(), EdgeError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ec_post_hands_finalized_followup_to_committed_delivery() {
+        for committed in [false, true] {
+            let fixture = after_response_fixture();
+            let ec_id = format!("{}.ecpost", "a".repeat(64));
+            seed_live_row(&fixture.graph, &ec_id);
+            let router = TrustedServerApp::routes_for_state(&fixture.state);
+            let mut request = consented_request(
+                browser_request(Method::POST, "/_ts/api/v1/ec", "empty"),
+                Some(&ec_id),
+            );
+            request.headers_mut().insert(
+                header::ORIGIN,
+                HeaderValue::from_static("https://test-publisher.example.com"),
+            );
+            request.extensions_mut().insert(
+                trusted_server_core::http_util::RuntimeRequestOrigin::new(
+                    edgezero_core::ingress::InboundOrigin::parse(
+                        "https",
+                        "test-publisher.example.com",
+                        edgezero_core::ingress::OriginSource::RuntimeUri,
+                    )
+                    .expect("should provide trusted EC-route origin"),
+                ),
+            );
+            *request.body_mut() = Body::from("{}");
+            let scheduled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            request.extensions_mut().insert(
+                edgezero_core::after_response::AfterResponseHandle::new(CountingEcScheduler(
+                    Arc::clone(&scheduled),
+                )),
+            );
+            let mut response = route_on_clock(&router, request, &fixture);
+            assert_eq!(
+                scheduled.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "should never register EC followup in the generic after-response queue on Fastly"
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should finalize actual EC POST"
+            );
+            assert!(
+                fixture.client.requests().is_empty(),
+                "should start no followup during EC routing"
+            );
+            let counters = crate::delivery::tests::counters();
+            let mut finalized = crate::finalize_response(
+                &mut response,
+                &crate::FinalizeInputs {
+                    state: &fixture.state,
+                    geo: None,
+                    counters: &counters,
+                },
+            )
+            .expect("should hand EC-route state to delivery without finalizing twice");
+            assert!(
+                finalized.after_response.is_some(),
+                "should carry due positive followup work"
+            );
+            let delivery = crate::delivery::tests::routed_delivery(|envelope| {
+                if committed {
+                    crate::delivery::tests::committed(envelope)
+                } else {
+                    crate::delivery::tests::not_committed(envelope)
+                }
+            });
+            if matches!(
+                crate::delivery::delivery_action(delivery, &counters),
+                crate::delivery::DeliveryAction::RunPostDelivery(_)
+            ) {
+                let lookups = finalized.after_response.take();
+                run_after_response(&fixture, &mut finalized.ec_state, lookups);
+            }
+            assert_eq!(
+                fixture.client.requests().len(),
+                usize::from(committed),
+                "should run due EC followup only after committed application delivery"
+            );
+        }
+    }
+
     /// Runs the after-response phase on the fixture's post-delivery client.
     fn run_after_response(
         fixture: &AfterResponseFixture,
@@ -4955,6 +5100,8 @@ mod tests {
             response_headers: vec![
                 HeaderMutation::set("cache-control", "public, max-age=600"),
                 HeaderMutation::set("etag", "late-filter-validator"),
+                HeaderMutation::append("set-cookie", "ts-ec=external; Path=/"),
+                HeaderMutation::append("set-cookie", "ordinary=keep; Path=/"),
             ],
         });
         let counters = crate::sandbox::SandboxCounters {
@@ -4962,8 +5109,8 @@ mod tests {
             builds: 1,
             request_id: "request-example".to_owned(),
         };
-        // The actual entry-point finalizer: EC finalization, then the late
-        // request-filter effects and the terminal privacy that must survive them.
+        // The actual entry-point finalizer settles external filter effects before
+        // EC provenance filtering, then reasserts terminal privacy.
         crate::finalize_response(
             &mut response,
             &crate::FinalizeInputs {
@@ -4973,6 +5120,23 @@ mod tests {
             },
         );
         origin.assert_no_requests();
+        assert!(
+            !response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| value.as_bytes().starts_with(b"ts-ec=external")),
+            "should filter external managed-cookie writes before core provenance ends"
+        );
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| value.as_bytes().starts_with(b"ordinary=keep")),
+            "should preserve ordinary integration cookies"
+        );
+
         let record = block_on(graph.get(&identity))
             .expect("should read withdrawn record")
             .expect("should retain a tombstone")
@@ -5715,7 +5879,7 @@ mod tests {
         // Regression guard for the EdgeZero request-filter bypass: the publisher
         // fallback must run the integration request-filter pipeline (DataDome
         // protection registers here) and thread the filter's response effects out
-        // via extensions so the entry point applies them after EC finalization.
+        // via extensions so the entry point applies them before EC finalization.
         // Without a live backend the publisher proxy errors, but the response must
         // still carry the RequestFilterEffects the filter emitted — proving the
         // filter ran on the dispatch path.
@@ -5927,6 +6091,7 @@ mod trace_dispatch_tests {
                 .expect("should build trace request");
             let response =
                 block_on(router.oneshot(request)).expect("should return local trace policy");
+
             assert_eq!(response.status(), status, "should bypass ordinary dispatch");
             assert!(
                 response

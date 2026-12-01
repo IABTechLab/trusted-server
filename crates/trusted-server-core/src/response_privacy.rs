@@ -183,6 +183,9 @@ pub fn enforce_set_cookie_cache_privacy(response: &mut Response) {
         .remove::<GeneratedInactiveAdStackBrowserCachePolicy>();
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OperatorResponseHeadersApplied;
+
 /// Applies operator-configured `settings.response_headers` with cookie-privacy
 /// hardening.
 ///
@@ -204,10 +207,19 @@ pub fn apply_response_headers_with_cache_privacy(settings: &Settings, response: 
     let response_is_uncacheable = cache_control_forbids_shared_storage(response.headers());
     enforce_uncacheable_cache_privacy(response);
 
+    // Representation and cookie provenance settle before identity finalization.
+    // Ordinary overrides still run after adapters emit standard geo/version headers.
+    let repeated = response
+        .extensions_mut()
+        .insert(OperatorResponseHeadersApplied)
+        .is_some();
     for (key, value) in &settings.response_headers {
         let Ok((name, value)) = operator_response_header(key, value) else {
             continue;
         };
+        if repeated && (name == header::CONTENT_TYPE || name == header::SET_COOKIE) {
+            continue;
+        }
         if response_is_uncacheable
             && (name == header::CACHE_CONTROL || is_edge_cache_header_name(name.as_str()))
         {
@@ -289,6 +301,42 @@ mod tests {
 
     use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
     use crate::test_support::logging::LogCapture;
+
+    #[test]
+    fn repeated_operator_pass_preserves_cookie_provenance_and_ordinary_overrides() {
+        let settings = settings_with_response_headers(&[
+            ("content-type", "application/json"),
+            ("set-cookie", "ts-ec=external"),
+            ("x-ts-version", "operator-version"),
+        ]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        assert!(
+            response.headers().contains_key(header::SET_COOKIE),
+            "should apply external cookie before core filtering"
+        );
+        response.headers_mut().remove(header::SET_COOKIE);
+        response
+            .headers_mut()
+            .insert("x-ts-version", HeaderValue::from_static("adapter-version"));
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should not reintroduce externally filtered cookie"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "should retain settled representation"
+        );
+        assert_eq!(
+            response.headers()["x-ts-version"],
+            "operator-version",
+            "should retain ordinary operator precedence after platform headers"
+        );
+    }
 
     #[test]
     fn proxy_policy_terminal_privacy_survives_operator_validators() {

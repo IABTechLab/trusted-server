@@ -72,7 +72,7 @@ use crate::creative_opportunities::{
 };
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::registry::PartnerRegistry;
-use crate::ec::sharedid::{SHAREDID_OPTOUT_COOKIE, strip_opted_out_sharedid_eids};
+use crate::ec::sharedid::{sharedid_opted_out, strip_opted_out_sharedid_eids};
 use crate::ec::{EcContext, EidSyncSource};
 use crate::error::TrustedServerError;
 use crate::html_processor::{
@@ -4549,6 +4549,7 @@ pub async fn handle_publisher_request(
         .filter(|_| ec_allowed && !ec_context.ec_generated());
     let ec_id = ec_id_owned.as_deref();
     let cookie_jar = handle_request_cookies(&req)?;
+    let sharedid_opted_out = sharedid_opted_out(&req);
     let geo = ec_context.geo_info().cloned();
 
     let parsed_origin = url::Url::parse(&settings.publisher.origin_url).change_context(
@@ -5007,6 +5008,7 @@ pub async fn handle_publisher_request(
                 &mut auction_request,
                 &AuctionEidTargeting {
                     cookie_jar: cookie_jar.as_ref(),
+                    sharedid_opted_out,
                     ec_id,
                     kv_snapshot: ec_context.kv_snapshot(),
                     partner_registry: auction.registry,
@@ -5670,6 +5672,7 @@ pub(crate) struct MatchedSlotsContext<'a> {
 /// helper within the project's 7-argument cap.
 struct AuctionEidTargeting<'a> {
     cookie_jar: Option<&'a CookieJar>,
+    sharedid_opted_out: bool,
     ec_id: Option<&'a str>,
     kv_snapshot: &'a crate::ec::EcKvSnapshot,
     partner_registry: Option<&'a PartnerRegistry>,
@@ -5709,11 +5712,10 @@ fn apply_auction_eids_and_device(
         targeting.partner_registry,
         targeting.ec_context,
     );
-    let sharedid_opted_out = targeting
-        .cookie_jar
-        .is_some_and(|jar| jar.get(SHAREDID_OPTOUT_COOKIE).is_some());
-    let merged_eids =
-        strip_opted_out_sharedid_eids(merge_auction_eids(client_eids, kv_eids), sharedid_opted_out);
+    let merged_eids = strip_opted_out_sharedid_eids(
+        merge_auction_eids(client_eids, kv_eids),
+        targeting.sharedid_opted_out,
+    );
     let had_eids = merged_eids.as_ref().is_some_and(|v| !v.is_empty());
     auction_request.user.eids =
         gate_eids_by_consent(merged_eids, auction_request.user.consent.as_ref());
@@ -7315,6 +7317,7 @@ pub async fn handle_page_bids(
     let consent_context = ec_context.consent().clone();
     let geo = ec_context.geo_info().cloned();
     let cookie_jar = handle_request_cookies(&req)?;
+    let sharedid_opted_out = sharedid_opted_out(&req);
 
     // Same fail-closed jurisdiction-aware gate the publisher navigation path
     // uses — relies on the adapter's geo-aware EC context.
@@ -7443,6 +7446,7 @@ pub async fn handle_page_bids(
                 &mut auction_request,
                 &AuctionEidTargeting {
                     cookie_jar: cookie_jar.as_ref(),
+                    sharedid_opted_out,
                     ec_id: ec_id.as_deref(),
                     kv_snapshot: &page_bids_kv_snapshot,
                     partner_registry: auction.registry,
@@ -9506,6 +9510,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn publisher_targeting_honors_sharedid_optout_from_later_cookie_field() {
+        let eids = serde_json::json!([
+            {"source":"pubcid.org","uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1}]},
+            {"source":"other.example.com","uids":[{"id":"other-uid","atype":1}]}
+        ]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(eids.to_string());
+        let mut request = http::Request::builder()
+            .header(header::COOKIE, format!("ts-eids={encoded}"))
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build split-cookie publisher request");
+        request.headers_mut().append(
+            header::COOKIE,
+            "_pubcid_optout=1".parse().expect("should add later optout"),
+        );
+        let jar = handle_request_cookies(&request).expect("should parse first-field EIDs");
+        let ec_id = format!("{}.split1", "a".repeat(64));
+        let context = EcContext::new_for_test(
+            Some(ec_id.clone()),
+            ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..ConsentContext::default()
+            },
+        );
+        let services = noop_services();
+        let mut auction = test_auction_request();
+        apply_auction_eids_and_device(
+            &mut auction,
+            &AuctionEidTargeting {
+                cookie_jar: jar.as_ref(),
+                sharedid_opted_out: sharedid_opted_out(&request),
+                ec_id: Some(&ec_id),
+                kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
+                partner_registry: None,
+                ec_context: &context,
+                services: &services,
+                geo: None,
+                path_label: "Server-side",
+            },
+        );
+        let sources: Vec<_> = auction
+            .user
+            .eids
+            .expect("should retain unrelated EID")
+            .into_iter()
+            .map(|eid| eid.source)
+            .collect();
+        assert_eq!(
+            sources,
+            ["other.example.com"],
+            "should apply the all-field optout to both publisher and page-bids targeting"
+        );
+    }
+
     fn vendor_42_denied_consent() -> ConsentContext {
         let mut purposes = vec![false; 24];
         purposes[0] = true;
@@ -9574,6 +9632,7 @@ mod tests {
             &mut auction_request,
             &AuctionEidTargeting {
                 cookie_jar: Some(&jar),
+                sharedid_opted_out: false,
                 ec_id: Some(&ec_id),
                 kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
                 partner_registry: Some(&registry),

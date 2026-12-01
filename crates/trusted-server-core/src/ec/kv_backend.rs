@@ -331,6 +331,7 @@ pub(crate) mod test_support {
     pub(crate) struct ConditionalWriteCountingEcKv {
         inner: InMemoryEcKv,
         conflict_first: bool,
+        delete_on_conflict: bool,
         writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -343,7 +344,16 @@ pub(crate) mod test_support {
             Self {
                 inner: InMemoryEcKv::new("conditional-write-count"),
                 conflict_first,
+                delete_on_conflict: false,
                 writes,
+            }
+        }
+        pub(crate) fn deleting_on_conflict(
+            writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
+            Self {
+                delete_on_conflict: true,
+                ..Self::new(writes, true)
             }
         }
     }
@@ -376,6 +386,9 @@ pub(crate) mod test_support {
                     .writes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if self.conflict_first && attempt == 0 {
+                    if self.delete_on_conflict {
+                        self.inner.delete(key).await?;
+                    }
                     return Ok(EcKvWriteOutcome::PreconditionFailed);
                 }
             }
