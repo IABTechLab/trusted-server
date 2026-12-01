@@ -12,7 +12,6 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
@@ -25,6 +24,11 @@ const configId = 'trusted_server_config'
 const secretId = 'trusted_server_secrets'
 const token = 'synthetic-agent-token'
 const keys = ['ec_key', 'proxy_key', 'admin_key']
+// The selected provider's own failure, not a launch or bindings error.
+const CONFIG_FAILURE_CAUSE =
+  'startup config: trusted_server_config: missing resource or version'
+const SECRET_FAILURE_CAUSE =
+  'startup secrets: trusted_server_secrets: missing resource or version'
 const secretValues = (phase) => ({
   ec_key: `synthetic-ec-passphrase-32-bytes-minimum-${phase}`,
   proxy_key: `synthetic-proxy-secret-32-bytes-minimum-${phase}`,
@@ -84,6 +88,16 @@ export function fixtureEnvelope(phase) {
     response_headers: { 'x-provider-snapshot': phase },
   })
 }
+// Bounded in-memory child output for failure-cause checks. Never printed.
+const MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024
+export function failureEvidence(output, expected, phase) {
+  return (
+    output.includes(expected) &&
+    !Object.values(secretValues(phase)).some((value) =>
+      output.includes(value.trim())
+    )
+  )
+}
 export function isolatedEnvironment(work, port, endpoints, bindings, phase) {
   const env = {
     HOME: work,
@@ -128,7 +142,9 @@ async function request(
   return new Promise((resolve, reject) => {
     const req = http.request(
       `${endpoint}${path}`,
-      { method, headers },
+      // agent: false skips the global agent, which NODE_USE_ENV_PROXY can route
+      // through an environment proxy.
+      { method, headers, agent: false },
       (res) => {
         const chunks = []
         let size = 0
@@ -309,24 +325,48 @@ export async function main(binary) {
       commands.delete(controller)
     }
   }
-  const launch = async (directory, endpoints, bindingPath, phase) => {
+  const launch = async (
+    directory,
+    endpoints,
+    bindingPath,
+    phase,
+    { capture = false } = {}
+  ) => {
     check()
     const port = await freePort()
+    const env = isolatedEnvironment(
+      directory,
+      port,
+      endpoints,
+      bindingPath,
+      phase
+    )
+    // Failure cases log at info so the cause can be checked in memory.
+    if (capture) env.EDGEZERO__LOGGING__LEVEL = 'info'
     const child = spawn(binary, [], {
       cwd: directory,
-      env: isolatedEnvironment(directory, port, endpoints, bindingPath, phase),
-      stdio: 'ignore',
+      env,
+      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore',
     })
     let spawnFailed = false
     child.on('error', () => {
       spawnFailed = true
     })
+    let output = ''
+    if (capture)
+      for (const stream of [child.stdout, child.stderr])
+        stream.on('data', (chunk) => {
+          if (output.length < MAX_CAPTURED_OUTPUT_BYTES)
+            output += chunk.toString('utf8')
+        })
     children.add(child)
     return {
       child,
       port,
+      phase,
       endpoint: `http://127.0.0.1:${port}`,
       spawnFailed: () => spawnFailed,
+      output: () => output,
     }
   }
   const stop = async (app) => {
@@ -400,7 +440,7 @@ export async function main(binary) {
       'TSJS route observation'
     )
   }
-  const rejected = async (app) => {
+  const rejected = async (app, expected) => {
     const until = Date.now() + 20_000
     while (Date.now() < until) {
       check()
@@ -410,6 +450,12 @@ export async function main(binary) {
         requireCheck(
           app.child.exitCode !== 0 && app.child.signalCode === null,
           'invalid startup exit'
+        )
+        // Let piped output drain after exit before checking its cause.
+        await delay(50)
+        requireCheck(
+          failureEvidence(app.output(), expected, app.phase),
+          'invalid startup cause or secret redaction'
         )
         return
       }
@@ -569,8 +615,10 @@ export async function main(binary) {
           bindingPath,
           bindingsText(mode, endpoints, 'missing', secretArns)
         )
-        const invalid = await launch(directory, endpoints, bindingPath, 'B')
-        await rejected(invalid)
+        const invalid = await launch(directory, endpoints, bindingPath, 'B', {
+          capture: true,
+        })
+        await rejected(invalid, CONFIG_FAILURE_CAUSE)
         await stop(invalid)
         console.log(
           `PASS ${mode}: selected config failure before listen, no local/legacy fallback`
@@ -582,8 +630,10 @@ export async function main(binary) {
           bindingPath,
           bindingsText(mode, endpoints, mode, secretArns, true)
         )
-        const invalid = await launch(directory, endpoints, bindingPath, 'B')
-        await rejected(invalid)
+        const invalid = await launch(directory, endpoints, bindingPath, 'B', {
+          capture: true,
+        })
+        await rejected(invalid, SECRET_FAILURE_CAUSE)
         await stop(invalid)
         console.log(
           `PASS ${mode}: selected secret failure before listen, no local/legacy fallback`
@@ -631,10 +681,8 @@ export async function main(binary) {
   )
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+// True for a direct run through any path, including a symlink; false on import.
+if (import.meta.main) {
   main(process.argv[2]).catch(() => {
     console.error(
       'Native provider acceptance failed; check binary/features, Docker availability, and bounded stage output. Raw diagnostics suppressed.'
