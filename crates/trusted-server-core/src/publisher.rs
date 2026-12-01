@@ -8157,6 +8157,10 @@ mod tests {
     use http::{Method, Request as HttpRequest, StatusCode, header};
     use std::sync::Arc;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "owner_tests.rs"]
+    mod owner_tests;
+
     /// [`EcKvStore`] that records how many origin requests the upstream had
     /// received at the moment of each identity-graph lookup. This exposes the
     /// interleaving between origin dispatch and the EC KV read, so scheduling
