@@ -779,7 +779,7 @@ Common provider fields and defaults:
 | --------------------- | --------------- | ---------------------------------------------------------------------------------- |
 | `protocol`            | Required        | `openrtb-2.6`                                                                      |
 | `profile`             | `standard`      | Typed OpenRTB behavior                                                             |
-| `endpoint`            | Required        | Fixed absolute HTTPS endpoint; see the HTTP exceptions below                       |
+| `endpoint`            | Required        | Fixed absolute HTTPS endpoint; plain HTTP only with `allow_insecure_http`          |
 | `allow_insecure_http` | `false`         | Per-provider plain HTTP opt-in for approved demo/test endpoints; see warning below |
 | `timeout_ms`          | Profile default | PBS 1000 ms, APS 800 ms, standard inherits auction timeout                         |
 | `routing`             | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                 |

@@ -161,9 +161,9 @@ routing = "all_eligible"
 profile_config = { account_id = "example-account" }
 ```
 
-Provider endpoints must be absolute HTTPS URLs. Plain HTTP is accepted for
-`127.0.0.1` and `[::1]`, which local test bidders use, and otherwise only when
-the provider sets `allow_insecure_http` for an approved demo or test endpoint. Replace all example
+Provider endpoints must be absolute HTTPS URLs. Plain HTTP is accepted only
+for `127.0.0.1` and `[::1]`, which local test bidders use, or when the provider
+sets `allow_insecure_http` for an approved demo or test endpoint. Replace all example
 values before enabling an auction.
 
 ## Code map

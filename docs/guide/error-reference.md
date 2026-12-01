@@ -84,16 +84,15 @@ TOML file.
 **Error Message:**
 
 ```
-provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], unless this provider explicitly enables allow_insecure_http; a host and no credentials or fragment are always required
+provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment
 ```
 
 **Cause:** Malformed auction provider endpoint.
 
 **Solution:** Configure an absolute HTTPS endpoint with a host and no embedded
-credentials or fragment. Plain HTTP is accepted for `127.0.0.1` and `[::1]`,
-which local test bidders use. Plain HTTP to another host is accepted only when
-that provider sets `allow_insecure_http = true`, for an approved demo or test
-endpoint:
+credentials or fragment. Plain HTTP is accepted only for `127.0.0.1` and
+`[::1]`, which local test bidders use, or when that provider sets
+`allow_insecure_http = true` for an approved demo or test endpoint:
 
 ```toml
 # ❌ Wrong

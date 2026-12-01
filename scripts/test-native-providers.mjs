@@ -24,10 +24,11 @@ const configId = 'trusted_server_config'
 const secretId = 'trusted_server_secrets'
 const token = 'synthetic-agent-token'
 const keys = ['ec_key', 'proxy_key', 'admin_key']
-// Startup diagnostics expected from each selected-provider failure below.
-const CONFIG_FAILURE_CAUSE = 'trusted_server_config: missing resource'
-const SECRET_FAILURE_CAUSE = 'trusted_server_secrets: missing resource'
-
+// The selected provider's own failure, not a launch or bindings error.
+const CONFIG_FAILURE_CAUSE =
+  'startup config: trusted_server_config: missing resource or version'
+const SECRET_FAILURE_CAUSE =
+  'startup secrets: trusted_server_secrets: missing resource or version'
 const secretValues = (phase) => ({
   ec_key: `synthetic-ec-passphrase-32-bytes-minimum-${phase}`,
   proxy_key: `synthetic-proxy-secret-32-bytes-minimum-${phase}`,
@@ -87,6 +88,16 @@ export function fixtureEnvelope(phase) {
     response_headers: { 'x-provider-snapshot': phase },
   })
 }
+// Bounded in-memory child output for failure-cause checks. Never printed.
+const MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024
+export function failureEvidence(output, expected, phase) {
+  return (
+    output.includes(expected) &&
+    !Object.values(secretValues(phase)).some((value) =>
+      output.includes(value.trim())
+    )
+  )
+}
 export function isolatedEnvironment(work, port, endpoints, bindings, phase) {
   const env = {
     HOME: work,
@@ -131,7 +142,8 @@ async function request(
   return new Promise((resolve, reject) => {
     const req = http.request(
       `${endpoint}${path}`,
-      // No shared agent: loopback requests never reuse or proxy a connection.
+      // agent: false skips the global agent, which NODE_USE_ENV_PROXY can route
+      // through an environment proxy.
       { method, headers, agent: false },
       (res) => {
         const chunks = []
@@ -244,7 +256,6 @@ export function dockerEnvironment(work, env = process.env) {
 }
 // Bounded output from a launch expected to fail. It is only searched, never
 // printed, because provider and SDK errors are not reviewed for secrets.
-const maxCapturedOutput = 64 * 1024
 export function outputHolds(output, cause, phases = ['A', 'B']) {
   if (!output.includes(cause)) return 'startup cause'
   for (const phase of phases) {
@@ -355,38 +366,32 @@ export async function main(binary) {
       bindingPath,
       phase
     )
+    // Failure cases log at info so the cause can be checked in memory.
     if (capture) env.EDGEZERO__LOGGING__LEVEL = 'info'
     const child = spawn(binary, [], {
       cwd: directory,
       env,
       stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore',
     })
-    const output = { text: '' }
-    const closed = []
-    if (capture) {
-      for (const stream of [child.stdout, child.stderr]) {
-        stream.setEncoding('utf8')
-        stream.on('data', (chunk) => {
-          if (output.text.length < maxCapturedOutput)
-            output.text = (output.text + chunk).slice(0, maxCapturedOutput)
-        })
-        closed.push(new Promise((resolve) => stream.once('close', resolve)))
-      }
-    }
     let spawnFailed = false
     child.on('error', () => {
       spawnFailed = true
     })
+    let output = ''
+    if (capture)
+      for (const stream of [child.stdout, child.stderr])
+        stream.on('data', (chunk) => {
+          if (output.length < MAX_CAPTURED_OUTPUT_BYTES)
+            output += chunk.toString('utf8')
+        })
     children.add(child)
     return {
       child,
       port,
+      phase,
       endpoint: `http://127.0.0.1:${port}`,
       spawnFailed: () => spawnFailed,
-      output: async () => {
-        await Promise.all(closed)
-        return output.text
-      },
+      output: () => output,
     }
   }
   const stop = async (app) => {
@@ -460,7 +465,7 @@ export async function main(binary) {
       'TSJS route observation'
     )
   }
-  const rejected = async (app, cause) => {
+  const rejected = async (app, expected) => {
     const until = Date.now() + 20_000
     while (Date.now() < until) {
       check()
@@ -471,8 +476,12 @@ export async function main(binary) {
           app.child.exitCode !== 0 && app.child.signalCode === null,
           'invalid startup exit'
         )
-        const problem = outputHolds(await app.output(), cause)
-        requireCheck(problem === null, problem ?? 'startup output')
+        // Let piped output drain after exit before checking its cause.
+        await delay(50)
+        requireCheck(
+          failureEvidence(app.output(), expected, app.phase),
+          'invalid startup cause or secret redaction'
+        )
         return
       }
       await delay(25)
@@ -700,7 +709,7 @@ export async function main(binary) {
   )
 }
 
-// import.meta.main also holds when the script runs through a symlink.
+// True for a direct run through any path, including a symlink; false on import.
 if (import.meta.main) {
   main(process.argv[2]).catch(() => {
     console.error(

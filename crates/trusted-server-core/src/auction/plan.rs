@@ -565,7 +565,7 @@ fn canonicalize_endpoint(
 ) -> Result<CanonicalProviderEndpoint, Report<TrustedServerError>> {
     let mut endpoint = Url::parse(value).map_err(|error| {
         configuration_error(format!(
-            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], unless this provider explicitly enables allow_insecure_http: {error}"
+            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set: {error}"
         ))
     })?;
     if !(endpoint.scheme() == "https"
@@ -577,7 +577,7 @@ fn canonicalize_endpoint(
         || endpoint.fragment().is_some()
     {
         return Err(configuration_error(format!(
-            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], unless this provider explicitly enables allow_insecure_http; a host and no credentials or fragment are always required"
+            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment"
         )));
     }
     if profile_id == "aps"
@@ -1073,6 +1073,12 @@ mod tests {
             "http://pbs.example.com:8000/openrtb2/auction",
             "should normalize the opted-in Prebid Server endpoint"
         );
+        let url = plan.providers()[0].endpoint.url();
+        assert_eq!(
+            (url.scheme(), url.port_or_known_default()),
+            ("http", Some(8000)),
+            "should dial the opted-in provider without TLS on its configured port"
+        );
         let mut secure = demo.clone();
         secure.endpoint = "https://pbs.example.com".to_string();
         let secure_plan = AuctionPlan::compile(config(BTreeMap::from([(id("demo"), secure)])))
@@ -1109,6 +1115,41 @@ mod tests {
                 admitted_by_insecure_http_opt_in(&url, allow_insecure_http),
                 expected,
                 "should warn only when the opt-in admits {endpoint} (opt-in {allow_insecure_http})"
+            );
+        }
+    }
+
+    #[test]
+    fn insecure_http_opt_in_warns_only_for_non_loopback_plain_http() {
+        let capture = crate::test_support::logging::LogCapture::start();
+        let mut demo = provider("prebid-server");
+        demo.allow_insecure_http = true;
+        demo.endpoint = "http://pbs.example.com:8000".to_string();
+        AuctionPlan::compile(config(BTreeMap::from([(id("demo"), demo)])))
+            .expect("should compile an opted-in HTTP provider");
+        let warnings = capture.take_warnings();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "should warn once for the plaintext provider"
+        );
+        assert!(
+            warnings[0]
+                .message
+                .starts_with("INSECURE: provider `demo` uses unencrypted HTTP"),
+            "should name the plaintext provider: {}",
+            warnings[0].message
+        );
+
+        for endpoint in ["https://pbs.example.com", "http://127.0.0.1:8000"] {
+            let mut quiet = provider("prebid-server");
+            quiet.allow_insecure_http = true;
+            quiet.endpoint = endpoint.to_string();
+            AuctionPlan::compile(config(BTreeMap::from([(id("quiet"), quiet)])))
+                .unwrap_or_else(|error| panic!("should compile {endpoint}: {error:?}"));
+            assert!(
+                capture.take_warnings().is_empty(),
+                "should not warn for {endpoint}"
             );
         }
     }
