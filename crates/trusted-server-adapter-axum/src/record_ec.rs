@@ -7,6 +7,9 @@ use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
 
 pub(crate) const STORE_ID: &str = "trusted_server_kv";
 
+const UNPREPARED_STORE: &str = "configured EC record store is not prepared; \
+    declare it at native boot before provider preparation";
+
 fn declared() -> Result<bool, EdgeError> {
     match trusted_server_core::runtime_env!("TRUSTED_SERVER__EC_DYNAMODB_ENABLED") {
         Err(std::env::VarError::NotPresent) => {}
@@ -49,8 +52,10 @@ pub(crate) fn acquire(
     stores: &PreparedStores,
     store_id: &str,
 ) -> Result<RecordEcKvStore, EdgeError> {
-    let handle = stores.kv().and_then(|registry| registry.named_ref(store_id))
-        .ok_or_else(|| EdgeError::validation("configured EC record store is not prepared; declare it at native boot before provider preparation"))?;
+    let handle = stores
+        .kv()
+        .and_then(|registry| registry.named_ref(store_id))
+        .ok_or_else(|| EdgeError::validation(UNPREPARED_STORE))?;
     RecordEcKvStore::new(store_id.to_owned(), handle)
         .map_err(|_| EdgeError::validation("native EC record store capability or layout mismatch"))
 }
