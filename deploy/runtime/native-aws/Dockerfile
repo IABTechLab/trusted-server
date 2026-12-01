@@ -7,6 +7,8 @@ FROM ${TS_NATIVE_RUNTIME_IMAGE} AS runtime
 
 ARG TS_NATIVE_PROVIDER_IMAGE
 ARG TS_NATIVE_RUNTIME_IMAGE
+# The apt layer follows the Debian mirror at build time, so the input labels
+# below do not fully describe the result. Review the built image digest.
 # No runtime operation needs setuid/setgid tools. Nonroot alone is insufficient.
 RUN set -eu; \
     printf '%s\n' "$TS_NATIVE_PROVIDER_IMAGE" | grep -Eq '@sha256:[a-f0-9]{64}$'; \

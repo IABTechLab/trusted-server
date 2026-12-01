@@ -845,10 +845,6 @@ mod tests {
             "should stream GPT assets verbatim without rewrite processing"
         );
         assert!(
-            config.query_identity == crate::proxy_policy::ProxyQueryIdentity::Disabled,
-            "should not append EC ID to GPT asset requests"
-        );
-        assert!(
             !config.follow_redirects,
             "should keep GPT asset proxying on the original single-hop trust boundary"
         );

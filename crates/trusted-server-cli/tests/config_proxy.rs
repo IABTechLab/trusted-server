@@ -175,6 +175,29 @@ fn blocked_fetch_has_no_effective_identity_grant() {
         actual["identity_eligibility"], "denied",
         "should deny blocked destination identity"
     );
+    assert_eq!(
+        actual["upstream_cache"], "no_dispatch",
+        "should not dispatch a blocked target"
+    );
+    assert_eq!(
+        actual["downstream_cache"], "private_no_store",
+        "should describe private blocked errors"
+    );
+    let text = explain(
+        &directory,
+        "https://measurement.example.com/events/impression",
+        true,
+        false,
+    );
+    assert!(
+        text.status.success(),
+        "should explain a blocked target without failing"
+    );
+    assert!(
+        String::from_utf8_lossy(&text.stdout)
+            .contains("upstream cache: no_dispatch; downstream cache: private_no_store"),
+        "should render the same cache decision in text"
+    );
 }
 
 #[test]
@@ -267,5 +290,39 @@ fn text_output_omits_query_and_fragment_and_escapes_terminal_content() {
     assert!(
         stdout.contains("default-deny"),
         "should state unmatched denial reason"
+    );
+}
+
+#[test]
+fn explain_accepts_ignored_legacy_tls_setting_but_deploy_validation_rejects_it() {
+    let directory = project(ENDPOINT, false);
+    let path = directory.path().join("trusted-server.toml");
+    let mut document = fs::read_to_string(&path)
+        .expect("should read fixture")
+        .parse::<DocumentMut>()
+        .expect("should parse fixture");
+    document["proxy"]["certificate_check"] = value(false);
+    fs::write(path, document.to_string()).expect("should write legacy config");
+    let actual = decision(
+        &directory,
+        "https://measurement.example.com/events/impression",
+        true,
+    );
+    assert_eq!(
+        actual["rule_id"], "event",
+        "should inspect effective runtime policy"
+    );
+    let validation = Command::new(env!("CARGO_BIN_EXE_ts"))
+        .args(["config", "validate", "--no-env"])
+        .current_dir(directory.path())
+        .output()
+        .expect("should validate config");
+    assert!(
+        !validation.status.success(),
+        "should retain stricter deployment validation"
+    );
+    assert!(
+        String::from_utf8_lossy(&validation.stderr).contains("certificate_check"),
+        "should reject the legacy TLS setting for deployment"
     );
 }
