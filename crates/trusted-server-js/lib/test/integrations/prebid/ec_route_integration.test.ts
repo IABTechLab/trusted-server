@@ -38,9 +38,26 @@ function clearCookies(): void {
 }
 
 function mockPrebid() {
+  type Request = Record<string, unknown>;
+  const hooks: Array<(next: (options: Request) => void, options: Request) => void> = [];
+  // Prebid runs `requestBids.before` hooks on the admitted request, so the
+  // identity mirror merges into the options the delegate receives.
+  const requestBids = Object.assign(
+    vi.fn(function (this: unknown, options: Request = {}) {
+      const invoke = (index: number, request: Request): void => {
+        if (hooks[index]) hooks[index]((next) => invoke(index + 1, next), request);
+      };
+      invoke(0, options);
+      return Promise.resolve();
+    }),
+    {
+      before: (hook: (next: (options: Request) => void, options: Request) => void) =>
+        hooks.push(hook),
+    }
+  );
   return {
     registerBidAdapter: vi.fn(),
-    requestBids: vi.fn((_options?: Record<string, unknown>) => Promise.resolve()),
+    requestBids,
     processQueue: vi.fn(),
     removeAdUnit: vi.fn(),
     onEvent: vi.fn(),

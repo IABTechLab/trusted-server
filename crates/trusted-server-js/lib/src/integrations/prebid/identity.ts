@@ -1,3 +1,5 @@
+import { MAX_OPENRTB_ATYPE } from './openrtb';
+
 // The mirror is request-local first-party data. Never put it in Prebid's User ID
 // getter or global config: both survive cookie replacement and can echo to ingest.
 const MIRROR_COOKIE_NAME = '__Host-ts-eids-mirror';
@@ -44,7 +46,7 @@ export function parseMirrorEnvelope(value: unknown): MirrorEid[] | undefined {
         (typeof uid.atype !== 'number' ||
           !Number.isInteger(uid.atype) ||
           uid.atype < 0 ||
-          uid.atype > 2_147_483_647)
+          uid.atype > MAX_OPENRTB_ATYPE)
       )
         return [];
       if ('exp' in uid && (typeof uid.exp !== 'number' || !Number.isInteger(uid.exp))) return [];

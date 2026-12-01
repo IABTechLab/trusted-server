@@ -1,25 +1,36 @@
-/** Samples native IDs while this document is active, including BFCache restores. */
+/** Samples native IDs while this document is visible, including BFCache restores. */
 export function installNativeIdCapture(capture: () => void): void {
   let timer: ReturnType<typeof setInterval> | undefined;
+  let active = true;
+  const stop = (): void => {
+    clearInterval(timer);
+    timer = undefined;
+  };
   const start = (): void => {
-    if (timer !== undefined) return;
+    if (!active || document.visibilityState === 'hidden' || timer !== undefined) return;
     timer = setInterval(capture, 1000);
     capture();
   };
   const onVisibilityChange = (): void => {
-    if (timer !== undefined) capture();
+    if (document.visibilityState === 'hidden') stop();
+    else if (timer !== undefined) capture();
+    else start();
+  };
+  const onPageShow = (): void => {
+    active = true;
+    start();
   };
   const onPageHide = (event: PageTransitionEvent): void => {
-    clearInterval(timer);
-    timer = undefined;
+    active = false;
+    stop();
     if (!event.persisted) {
       window.removeEventListener('pagehide', onPageHide);
-      window.removeEventListener('pageshow', start);
+      window.removeEventListener('pageshow', onPageShow);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     }
   };
   window.addEventListener('pagehide', onPageHide);
-  window.addEventListener('pageshow', start);
+  window.addEventListener('pageshow', onPageShow);
   document.addEventListener('visibilitychange', onVisibilityChange);
   start();
 }
