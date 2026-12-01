@@ -930,7 +930,10 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_pull_sync_runs_inside_the_fastly_executor_boundary() {
+    fn dispatch_pull_sync_completes_under_futures_block_on() {
+        // Fastly's post-delivery work drives pull sync with
+        // `futures::executor::block_on`, which panics if an awaited step nests
+        // a second blocking executor. Tokio tests tolerate that nesting.
         futures::executor::block_on(async {
             let settings = create_test_settings();
             let registry =
@@ -962,15 +965,20 @@ mod tests {
             )
             .await;
 
-            assert_eq!(client.requests().len(), 1);
+            assert_eq!(
+                client.requests().len(),
+                1,
+                "should dispatch the eligible partner under a blocking executor"
+            );
             let (entry, _) = graph
                 .get(&ec_id)
                 .await
                 .expect("should read row")
-                .expect("row should exist");
+                .expect("should keep the live row");
             assert_eq!(
                 entry.ids.get("alpha.example.com").map(|id| id.uid.as_str()),
                 Some("synced-uid"),
+                "should persist the pulled UID"
             );
         });
     }
