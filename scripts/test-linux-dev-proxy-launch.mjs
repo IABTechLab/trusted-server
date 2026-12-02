@@ -1,0 +1,376 @@
+#!/usr/bin/env node
+// Prove `ts dev proxy --launch chrome` with a kept user data directory and a
+// remote debugging port against a real, headed Chrome or Chromium on Linux.
+//
+// The run uses a disposable HOME, XDG directories, CA and NSS database. It never
+// reads or changes the caller's profiles, trust stores or session bus. A local
+// HTTP fixture stands in for the upstream; the browser reaches it as
+// https://example.com through the proxy with the disposable CA trusted.
+//
+// It checks, in order:
+//   1. The launched Chrome reports a DevTools endpoint on 127.0.0.1 that answers
+//      /json/version and CDP, and the fixture's persistent cookie is stored.
+//   2. A second proxy on the same directory exits non-zero with the in-use
+//      message and opens no window.
+//   3. After Browser.close the profile lock is released, and a relaunch on the
+//      same directory still has the cookie and sends it to the fixture.
+//   4. After Chrome is killed with SIGKILL, the stale lock does not block the
+//      next launch.
+//
+// Requires a built `ts` (`cargo build_cli_linux`), `certutil`, a native Chrome
+// or Chromium, and a display (DISPLAY or WAYLAND_DISPLAY). Run it with the
+// `.tool-versions` Node, which provides the global WebSocket:
+//
+//   node scripts/test-linux-dev-proxy-launch.mjs --browser chromium
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+
+const COOKIE = 'ts_launch_proof'
+const LOOPBACK = '127.0.0.1'.replaceAll('.', '\\.')
+// The proxy's endpoint line; both URLs must be on loopback.
+const ENDPOINT_LINE = new RegExp(
+  `Chrome DevTools listening on (http://${LOOPBACK}:\\d+) ` +
+    `\\((ws://${LOOPBACK}:\\d+/devtools/browser/[^)\\s]+)\\)`
+)
+const { values } = parseArgs({
+  options: {
+    help: { type: 'boolean' },
+    browser: { type: 'string' },
+    ts: { type: 'string' },
+    logs: { type: 'string' },
+  },
+})
+if (values.help) {
+  console.log(
+    'Usage: node scripts/test-linux-dev-proxy-launch.mjs --browser <executable> [--ts <path>] [--logs <directory>]'
+  )
+  process.exit(0)
+}
+assert(process.platform === 'linux', 'This proof runs on Linux only')
+assert(values.browser, 'Supply --browser with a native Chrome or Chromium')
+assert(
+  process.env.DISPLAY || process.env.WAYLAND_DISPLAY,
+  'A display is required: set DISPLAY or WAYLAND_DISPLAY'
+)
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const ts = path.resolve(
+  values.ts ?? path.join(root, 'target/x86_64-unknown-linux-gnu/debug/ts')
+)
+assert(fs.existsSync(ts), `ts not found at ${ts}; run cargo build_cli_linux`)
+const browser = which(values.browser)
+assert(browser, `${values.browser} not found on PATH`)
+assert(which('certutil'), 'certutil not found on PATH')
+const version = execFileSync(browser, ['--version'], {
+  encoding: 'utf8',
+}).trim()
+const logs = values.logs
+  ? path.resolve(values.logs)
+  : fs.mkdtempSync(path.join(os.tmpdir(), 'ts-launch-proof-logs-'))
+fs.mkdirSync(logs, { recursive: true })
+
+function which(name) {
+  for (const dir of (process.env.PATH ?? '').split(':')) {
+    const candidate = path.join(dir || '.', name)
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK)
+      return candidate
+    } catch {}
+  }
+  return null
+}
+
+async function waitFor(description, check, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await check()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error(`timed out: ${description}`)
+    await delay(100)
+  }
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error.code === 'EPERM'
+  }
+}
+
+// Disposable HOME and XDG directories. The runtime directory is disposable as
+// well so Chrome cannot reach the caller's session bus or keyring; only the
+// Wayland socket is linked in.
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-launch-proof-'))
+const profile = path.join(home, 'kept-profile')
+const lockPath = path.join(profile, 'SingletonLock')
+const runtime = path.join(home, 'runtime')
+fs.mkdirSync(runtime, { mode: 0o700 })
+fs.mkdirSync(path.join(home, 'bin'))
+fs.symlinkSync(browser, path.join(home, 'bin/google-chrome'))
+const env = {
+  ...process.env,
+  HOME: home,
+  XDG_DATA_HOME: path.join(home, 'data'),
+  XDG_CONFIG_HOME: path.join(home, 'config'),
+  XDG_CACHE_HOME: path.join(home, 'cache'),
+  XDG_RUNTIME_DIR: runtime,
+  PATH: `${path.join(home, 'bin')}:${process.env.PATH}`,
+}
+delete env.DBUS_SESSION_BUS_ADDRESS
+delete env.CHROME_CONFIG_HOME
+const wayland = process.env.WAYLAND_DISPLAY
+if (wayland && !path.isAbsolute(wayland) && process.env.XDG_RUNTIME_DIR) {
+  fs.symlinkSync(
+    path.join(process.env.XDG_RUNTIME_DIR, wayland),
+    path.join(runtime, wayland)
+  )
+}
+
+// The upstream fixture sets a persistent cookie and records Cookie headers.
+const cookieHeaders = []
+const fixture = http.createServer((request, response) => {
+  const header = request.headers.cookie ?? ''
+  cookieHeaders.push(header)
+  if (!header.includes(`${COOKIE}=`)) {
+    response.setHeader(
+      'Set-Cookie',
+      `${COOKIE}=1; Max-Age=86400; Path=/; Secure`
+    )
+  }
+  response.setHeader('Content-Type', 'text/html')
+  response.end('<h1>TS_LAUNCH_PROOF</h1>')
+})
+await new Promise((resolve) => fixture.listen(0, '127.0.0.1', resolve))
+const fixturePort = fixture.address().port
+
+const proxies = []
+function startProxy(label, extra) {
+  const log = fs.createWriteStream(path.join(logs, `${label}.log`))
+  const child = spawn(
+    ts,
+    [
+      'dev',
+      'proxy',
+      '--ca-dir',
+      path.join(home, 'ca'),
+      '--listen',
+      '127.0.0.1:0',
+      '--map',
+      `example.com=origin.example.com:${fixturePort}`,
+      '--resolve',
+      'origin.example.com:127.0.0.1',
+      '--upstream-plaintext',
+      '--launch',
+      'chrome',
+      ...extra,
+    ],
+    { env, stdio: ['ignore', 'pipe', 'pipe'] }
+  )
+  const proxy = { child, output: '', exit: null }
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on('data', (chunk) => {
+      proxy.output += chunk
+      log.write(chunk)
+    })
+  }
+  proxy.exited = new Promise((resolve) =>
+    child.on('exit', (code, signal) => {
+      proxy.exit = { code, signal }
+      log.end()
+      resolve(proxy.exit)
+    })
+  )
+  proxies.push(proxy)
+  return proxy
+}
+
+async function stopProxy(proxy) {
+  if (proxy.exit) return
+  proxy.child.kill('SIGINT')
+  await Promise.race([proxy.exited, delay(10_000)])
+  if (!proxy.exit) proxy.child.kill('SIGKILL')
+}
+
+async function waitForEndpoint(proxy) {
+  const match = await waitFor(
+    'Chrome DevTools endpoint',
+    () => {
+      if (proxy.exit) {
+        throw new Error(
+          `proxy exited early (${JSON.stringify(proxy.exit)}):\n${proxy.output}`
+        )
+      }
+      return proxy.output.match(ENDPOINT_LINE)
+    },
+    90_000
+  )
+  return { http: match[1], ws: match[2] }
+}
+
+async function connect(wsUrl) {
+  const socket = new WebSocket(wsUrl)
+  await new Promise((resolve, reject) => {
+    socket.onopen = resolve
+    socket.onerror = () => reject(new Error(`CDP connect failed: ${wsUrl}`))
+  })
+  let nextId = 0
+  const pending = new Map()
+  socket.onmessage = (event) => {
+    const message = JSON.parse(event.data)
+    const waiter = pending.get(message.id)
+    if (!waiter) return
+    pending.delete(message.id)
+    if (message.error) waiter.reject(new Error(JSON.stringify(message.error)))
+    else waiter.resolve(message.result)
+  }
+  socket.onclose = () => {
+    for (const waiter of pending.values())
+      waiter.reject(new Error('CDP closed'))
+    pending.clear()
+  }
+  return {
+    send(method, params = {}) {
+      const id = ++nextId
+      socket.send(JSON.stringify({ id, method, params }))
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject })
+        setTimeout(() => {
+          if (pending.delete(id)) reject(new Error(`CDP timeout: ${method}`))
+        }, 10_000).unref()
+      })
+    },
+    close() {
+      socket.close()
+    },
+  }
+}
+
+async function pageTargets(cdp) {
+  const { targetInfos } = await cdp.send('Target.getTargets')
+  return targetInfos.filter((target) => target.type === 'page')
+}
+
+async function proofCookie(cdp) {
+  const { cookies } = await cdp.send('Storage.getCookies')
+  return cookies.find(
+    (cookie) => cookie.name === COOKIE && cookie.domain === 'example.com'
+  )
+}
+
+// Attaches over CDP, waits for the mapped page and the stored cookie.
+async function attachAndCheck(endpoint) {
+  const versionInfo = await (
+    await fetch(`${endpoint.http}/json/version`)
+  ).json()
+  assert.match(versionInfo.Browser, /^(Headless)?Chrome\//)
+  const cdp = await connect(endpoint.ws)
+  await waitFor('page on https://example.com/', async () =>
+    (await pageTargets(cdp)).some((target) =>
+      target.url.startsWith('https://example.com/')
+    )
+  )
+  await waitFor(`${COOKIE} cookie in the profile`, () => proofCookie(cdp))
+  return { cdp, versionInfo }
+}
+
+async function closeBrowser(cdp) {
+  await cdp.send('Browser.close').catch(() => {})
+  cdp.close()
+  await waitFor(
+    'profile lock released',
+    () => {
+      try {
+        fs.lstatSync(lockPath)
+        return false
+      } catch {
+        return true
+      }
+    },
+    15_000
+  )
+}
+
+function lockPid() {
+  return Number(fs.readlinkSync(lockPath).split('-').pop())
+}
+
+const keptArgs = ['--chrome-user-data-dir', profile, '--chrome-debug-port', '0']
+try {
+  const ca = execFileSync(
+    ts,
+    ['dev', 'proxy', '--ca-dir', path.join(home, 'ca'), 'ca', 'install'],
+    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+  )
+  fs.writeFileSync(path.join(logs, 'ca-install.log'), ca)
+
+  // 1. First launch: endpoint, CDP attach, cookie stored.
+  const first = startProxy('launch-1', keptArgs)
+  const firstEndpoint = await waitForEndpoint(first)
+  assert.match(first.output, /Chrome user data dir: .* \(kept\)/)
+  const { cdp: firstCdp, versionInfo } = await attachAndCheck(firstEndpoint)
+  console.log(`launch: ${firstEndpoint.http} ${versionInfo.Browser}`)
+
+  // 2. A second proxy on the same directory must refuse, without a window.
+  const pagesBefore = (await pageTargets(firstCdp)).length
+  const second = startProxy('launch-in-use', [
+    '--chrome-user-data-dir',
+    profile,
+  ])
+  const secondExit = await Promise.race([second.exited, delay(15_000)])
+  assert(secondExit, 'second proxy should exit on its own')
+  assert.notEqual(secondExit.code, 0, 'second proxy should exit non-zero')
+  assert.match(second.output, /Chrome is already using/)
+  await delay(1_000)
+  assert.equal(
+    (await pageTargets(firstCdp)).length,
+    pagesBefore,
+    'no window or tab should open in the running Chrome'
+  )
+  console.log('in-use: refused')
+
+  // 3. Clean close, then relaunch: the cookie persists and is sent.
+  await closeBrowser(firstCdp)
+  await stopProxy(first)
+  const requestsBefore = cookieHeaders.length
+  const third = startProxy('launch-2', keptArgs)
+  const { cdp: thirdCdp } = await attachAndCheck(await waitForEndpoint(third))
+  await waitFor('fixture received the kept cookie', () =>
+    cookieHeaders
+      .slice(requestsBefore)
+      .some((header) => header.includes(`${COOKIE}=1`))
+  )
+  console.log('relaunch: cookie kept')
+
+  // 4. SIGKILL leaves a stale lock; the next launch must still start.
+  const pid = lockPid()
+  process.kill(pid, 'SIGKILL')
+  await waitFor('killed Chrome gone', () => !processAlive(pid), 15_000)
+  thirdCdp.close()
+  await stopProxy(third)
+  assert(fs.lstatSync(lockPath).isSymbolicLink(), 'stale lock should remain')
+  const fourth = startProxy('launch-after-kill', keptArgs)
+  const { cdp: fourthCdp } = await attachAndCheck(await waitForEndpoint(fourth))
+  await closeBrowser(fourthCdp)
+  await stopProxy(fourth)
+  console.log('stale lock: recovered')
+
+  console.log(`PASS: ${version}; logs in ${logs}`)
+} finally {
+  for (const proxy of proxies) await stopProxy(proxy)
+  try {
+    const pid = lockPid()
+    if (processAlive(pid)) process.kill(pid, 'SIGKILL')
+  } catch {}
+  fixture.closeAllConnections?.()
+  fixture.close()
+  fs.rmSync(home, { recursive: true, force: true })
+}
