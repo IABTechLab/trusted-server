@@ -668,8 +668,10 @@ mod tests {
         StubHttpClient, noop_services,
     };
     use crate::platform::{ClientInfo, PlatformHttpClient, PlatformHttpRequest, PlatformResponse};
+    use crate::test_support::logging::RecordCapture;
     use crate::test_support::tests::{
-        assert_endpoint_turned_off, crate_test_settings_str, create_test_settings,
+        assert_endpoint_turned_off, assert_turned_off_log, crate_test_settings_str,
+        create_test_settings,
     };
     use crate::trace::TracePreDispatchHook;
     use base64::Engine as _;
@@ -1126,6 +1128,7 @@ mod tests {
             "should retain ordinary API routing"
         );
 
+        let capture = RecordCapture::start();
         let response = handle_auction(
             &settings,
             &orchestrator,
@@ -1137,7 +1140,14 @@ mod tests {
         )
         .await
         .expect("should answer the turned-off auction locally");
+        let records = capture.take();
 
+        assert_turned_off_log(
+            &records,
+            "/auction",
+            "auction.enabled",
+            "POST /auction with the auction off",
+        );
         assert!(
             telemetry_sink
                 .batches

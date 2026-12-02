@@ -660,10 +660,12 @@ fn finalize_proxied_response(
     let meta = origin_response_metadata(req, &beresp, target_url, true);
     let ct = meta.ct_raw.to_ascii_lowercase();
     let compression = Compression::from_content_encoding(&meta.content_encoding);
-    // The creative pass writes `/first-party/proxy` and `/first-party/click`
-    // URLs, which answer only while `[auction] rewrite_creatives = true`. While
-    // it is off, HTML and CSS from proxy callers that do not stream, such as
-    // the Google Tag Manager integration, pass through unchanged.
+    // The creative pass writes `/first-party/proxy` URLs, which answer only
+    // while `[auction] rewrite_creatives = true`. While the pass runs, its click
+    // wrapping (`rewrites_proxied_clicks()`) agrees with the `/first-party/click`
+    // switch (`rewrites_auction_clicks()`). While it is off, HTML and CSS from
+    // proxy callers that do not stream, such as the Google Tag Manager
+    // integration, pass through unchanged.
     let rewrites_body =
         settings.auction.rewrite_creatives && (ct.contains("text/html") || ct.contains("text/css"));
 
@@ -2342,8 +2344,10 @@ mod tests {
         ImageOptimizerCropOffsetsConfig, ImageOptimizerProfileSet, ImageOptimizerSettings,
         OriginQueryPolicy, ProxyAssetRoute, S3SigV4AuthConfig, Settings, UnknownProfilePolicy,
     };
+    use crate::test_support::logging::RecordCapture;
     use crate::test_support::tests::{
-        assert_endpoint_turned_off, crate_test_settings_str, create_test_settings,
+        assert_endpoint_turned_off, assert_turned_off_log, crate_test_settings_str,
+        create_test_settings,
     };
     use bytes::Bytes;
     use edgezero_core::body::Body as EdgeBody;
@@ -3487,22 +3491,33 @@ mod tests {
                 let mut settings = create_test_settings();
                 settings.auction.rewrite_creatives = rewrite_creatives;
                 settings.auction.rewrite_clicks = rewrite_clicks;
+                let creatives_switch = "auction.rewrite_creatives";
+                // An unset `rewrite_clicks` follows `rewrite_creatives`, so the
+                // turned-off line names the setting that actually decided.
+                let clicks_switch = if rewrite_clicks.is_some() {
+                    "auction.rewrite_clicks"
+                } else {
+                    "auction.rewrite_creatives"
+                };
                 // None of these carries the input its handler needs, so a
                 // handler past its gate returns `Err`.
                 let requests = [
                     (
                         "GET /first-party/proxy",
                         creatives_answer,
+                        creatives_switch,
                         build_http_request(Method::GET, "https://edge.example/first-party/proxy"),
                     ),
                     (
                         "GET /first-party/sign",
                         creatives_answer,
+                        creatives_switch,
                         build_http_request(Method::GET, "https://edge.example/first-party/sign"),
                     ),
                     (
                         "POST /first-party/sign",
                         creatives_answer,
+                        creatives_switch,
                         build_http_post_json_request(
                             "https://edge.example/first-party/sign",
                             &serde_json::json!({}),
@@ -3511,11 +3526,13 @@ mod tests {
                     (
                         "GET /first-party/click",
                         clicks_answer,
+                        clicks_switch,
                         build_http_request(Method::GET, "https://edge.example/first-party/click"),
                     ),
                     (
                         "GET /first-party/proxy-rebuild",
                         clicks_answer,
+                        clicks_switch,
                         build_http_request(
                             Method::GET,
                             "https://edge.example/first-party/proxy-rebuild",
@@ -3524,6 +3541,7 @@ mod tests {
                     (
                         "POST /first-party/proxy-rebuild",
                         clicks_answer,
+                        clicks_switch,
                         build_http_post_json_request(
                             "https://edge.example/first-party/proxy-rebuild",
                             &serde_json::json!({}),
@@ -3531,21 +3549,28 @@ mod tests {
                     ),
                 ];
 
-                for (request, answers, req) in requests {
+                for (request, answers, switch, req) in requests {
                     let label = format!(
                         "{request} with rewrite_creatives={rewrite_creatives} rewrite_clicks={rewrite_clicks:?}"
                     );
-                    let result = call_creative_endpoint(&settings, req).await;
                     if answers {
+                        let result = call_creative_endpoint(&settings, req).await;
                         assert!(
                             result.is_err(),
                             "{label}: should pass the gate, got {result:?}"
                         );
                     } else {
+                        let capture = RecordCapture::start();
+                        let result = call_creative_endpoint(&settings, req).await;
+                        let records = capture.take();
                         let response = result.unwrap_or_else(|error| {
                             panic!("{label}: should answer locally: {error:?}")
                         });
                         assert_endpoint_turned_off(response, &label);
+                        let (_, path) = request
+                            .split_once(' ')
+                            .expect("should split the method from the path");
+                        assert_turned_off_log(&records, path, switch, &label);
                     }
                 }
             }

@@ -800,23 +800,32 @@ async fn turned_off_endpoints_answer_404_locally() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_switch_turns_off_only_its_own_endpoints() {
     // The first case is the default auction config: the auction off and the
-    // creative switches at their defaults.
-    for (auction_enabled, rewrite_creatives) in [(false, true), (true, false)] {
+    // creative switches at their defaults. The last two set click
+    // wrapping apart from `rewrite_creatives`.
+    for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+        (false, true, None),
+        (true, false, None),
+        (true, false, Some(true)),
+        (true, true, Some(false)),
+    ] {
         let mut settings = test_settings();
         settings.auction.enabled = auction_enabled;
         settings.auction.rewrite_creatives = rewrite_creatives;
+        settings.auction.rewrite_clicks = rewrite_clicks;
         let router = TrustedServerApp::routes_with_settings(settings)
             .expect("should build router for the switches");
 
         for (method, path) in TURNED_OFF_REQUESTS {
             let label = format!(
                 "{method} {path} with auction.enabled = {auction_enabled}, \
-                 rewrite_creatives = {rewrite_creatives}"
+                 rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
             );
-            let expected_off = if *path == "/auction" {
-                !auction_enabled
-            } else {
-                !rewrite_creatives
+            let expected_off = match *path {
+                "/auction" => !auction_enabled,
+                "/first-party/click" | "/first-party/proxy-rebuild" => {
+                    !rewrite_clicks.unwrap_or(rewrite_creatives)
+                }
+                _ => !rewrite_creatives,
             };
             let req = request_builder()
                 .method(*method)

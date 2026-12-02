@@ -922,32 +922,57 @@ async fn turned_off_endpoints_parity() {
     }
 }
 
-/// Shared test settings with the given auction and creative-rewriting switches.
-fn switch_settings(auction_enabled: bool, rewrite_creatives: bool) -> Settings {
+/// Shared test settings with the given auction, creative-rewriting and click switches.
+fn switch_settings(
+    auction_enabled: bool,
+    rewrite_creatives: bool,
+    rewrite_clicks: Option<bool>,
+) -> Settings {
     let mut settings = test_settings();
     settings.auction.enabled = auction_enabled;
     settings.auction.rewrite_creatives = rewrite_creatives;
+    settings.auction.rewrite_clicks = rewrite_clicks;
     settings
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_switch_turns_off_only_its_own_endpoints_parity() {
     // The first case is the default auction config: the auction off and the
-    // creative switches at their defaults.
-    for (auction_enabled, rewrite_creatives) in [(false, true), (true, false)] {
-        let axum = axum_router_with(switch_settings(auction_enabled, rewrite_creatives));
-        let cf = cf_router_with(switch_settings(auction_enabled, rewrite_creatives));
-        let spin = spin_router_with(switch_settings(auction_enabled, rewrite_creatives));
+    // creative switches at their defaults. The last two set click
+    // wrapping apart from `rewrite_creatives`.
+    for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+        (false, true, None),
+        (true, false, None),
+        (true, false, Some(true)),
+        (true, true, Some(false)),
+    ] {
+        let axum = axum_router_with(switch_settings(
+            auction_enabled,
+            rewrite_creatives,
+            rewrite_clicks,
+        ));
+        let cf = cf_router_with(switch_settings(
+            auction_enabled,
+            rewrite_creatives,
+            rewrite_clicks,
+        ));
+        let spin = spin_router_with(switch_settings(
+            auction_enabled,
+            rewrite_creatives,
+            rewrite_clicks,
+        ));
 
         for (method, path) in TURNED_OFF_REQUESTS {
             let label = format!(
                 "{method} {path} with auction.enabled = {auction_enabled}, \
-                 rewrite_creatives = {rewrite_creatives}"
+                 rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
             );
-            let expected_off = if *path == "/auction" {
-                !auction_enabled
-            } else {
-                !rewrite_creatives
+            let expected_off = match *path {
+                "/auction" => !auction_enabled,
+                "/first-party/click" | "/first-party/proxy-rebuild" => {
+                    !rewrite_clicks.unwrap_or(rewrite_creatives)
+                }
+                _ => !rewrite_creatives,
             };
             let (axum_status, _, axum_body) = axum_send(axum.clone(), method, path, "").await;
             let (cf_status, _, cf_body) = cf_send(cf.clone(), method, path, "").await;

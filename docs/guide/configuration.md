@@ -2374,8 +2374,10 @@ the default, turns `POST /auction` off.
 Creatives already on a page keep their rewritten URLs. Once `rewrite_creatives`
 is turned off, they stop loading proxied assets. Once click wrapping is turned
 off, their links land on the `404` instead of the advertiser. Pages cached
-before `enabled` was turned off still call `POST /auction` and get the `404`
-until they expire. Publisher code that calls `tsjs.requestAds` keeps calling
+before this upgrade, or before `enabled` was turned off, still call
+`POST /auction` and get the `404` until they expire. After `enabled` is turned
+on, pages cached while it was off send no `trustedServer` demand until they
+expire. Publisher code that calls `tsjs.requestAds` keeps calling
 `POST /auction` from fresh pages too, and gets the same `404`.
 :::
 

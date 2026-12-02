@@ -99,7 +99,7 @@ On Fastly, the adapter's `/auction` arm tags the request for EID syncing and bui
   - Snapshot-backed refresh keeps such an alias as browser demand.
 - A config without the flag means the auction is on, so a page without it behaves as today.
 - The shim selects ad units as Prebid's `requestBids` and `filterAdUnits` (`prebid.ts`) do: the explicit `adUnits`, or else the global units, narrowed by `adUnitCodes`, one code or a list, unless it is absent or empty. Today an empty `adUnitCodes` list selects none, a single code string selects every global unit, and explicit units ignore `adUnitCodes`. With the auction off, that would leave a publisher-configured `trustedServer` bid in place, and Prebid would still call `/auction`. The change also aligns the auction-on case with Prebid's selection.
-- Pages cached before the switch was turned off still call `/auction` and get the `404` until they expire.
+- Pages cached before this upgrade, or before the switch was turned off, still call `/auction` and get the `404` until they expire. After the auction is turned on, pages cached while it was off send no `trustedServer` demand until they expire.
 
 ## Approaches considered
 
@@ -115,7 +115,7 @@ For the Prebid caller, the two other options were rejected:
 ## Consequences
 
 - **Creatives already on a page** keep their rewritten URLs and stop loading proxied assets or redirecting clicks once the matching switch is turned off.
-- **`POST /auction` with auctions off** returns `404` instead of an empty bid list. Pages served after the switch-off send nothing from Prebid. The callers that still reach it are pages cached before the switch-off, where Prebid reports a bidder failure for each call, and `tsjs.requestAds`, whose `sendAuction` treats a non-OK response as no bids: it logs a warning, renders nothing and records an API failure in its own trace. What goes away is the server-side `auction_disabled` telemetry event and the server-side trace evidence for disabled auctions.
+- **`POST /auction` with auctions off** returns `404` instead of an empty bid list. Pages served after the switch-off send nothing from Prebid. The callers that still reach it are pages cached before this upgrade or the switch-off, where Prebid reports a bidder failure for each call, and `tsjs.requestAds`, whose `sendAuction` treats a non-OK response as no bids: it logs a warning, renders nothing and records an API failure in its own trace. What goes away is the server-side `auction_disabled` telemetry event and the server-side trace evidence for disabled auctions.
 - **No configuration schema change**, so there is no upgrade ordering. Rolling the binary back restores today's behavior.
 
 ## What changes besides the handlers

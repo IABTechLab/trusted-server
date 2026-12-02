@@ -5713,6 +5713,39 @@ external_bundle_sri = "sha384-AAAA"
             "should mark a disabled auction: {}",
             disabled_inserts[0]
         );
+
+        // An empty `serverSideBidders` is not the signal: an enabled auction
+        // whose providers have no browser routes stays on.
+        let routeless_plan = AuctionPlan::compile(AuctionPlanConfig {
+            timeout_ms: 2500,
+            providers: BTreeMap::from([(
+                ProviderId::from_str("pbs-primary").expect("should parse provider ID"),
+                ProviderConfig {
+                    protocol: "openrtb-2.6".to_string(),
+                    profile: "prebid-server".to_string(),
+                    endpoint: "https://primary.example.test/openrtb".to_string(),
+                    timeout_ms: Some(3000),
+                    routing: RoutingMode::Explicit,
+                    notifications: NotificationConfig::default(),
+                    profile_config: json!({"debug": true}),
+                },
+            )]),
+            bidders: BTreeMap::new(),
+            mediator: None,
+            request_signing: None,
+        })
+        .expect("should compile an enabled plan without browser routes");
+        let routeless_inserts = integration.head_inserts_for_plan(&browser_config, &routeless_plan);
+        assert!(
+            routeless_inserts[0].contains(r#""serverSideBidders":[]"#),
+            "should inject no browser route codes: {}",
+            routeless_inserts[0]
+        );
+        assert!(
+            routeless_inserts[0].contains(r#""auctionEnabled":true"#),
+            "should keep an enabled auction on without browser routes: {}",
+            routeless_inserts[0]
+        );
     }
 
     #[test]

@@ -174,7 +174,7 @@ sequenceDiagram
     TSJS->>B: document.cookie = "ts-eids=..."
 
     Note over B,TS: Next eligible EID-sync request
-    B->>TS: Document navigation, POST /auction,<br/>or admitted GET /_ts/page-bids
+    B->>TS: Document navigation, POST /auction (auction on),<br/>or admitted GET /_ts/page-bids
     TS->>TS: Base64 decode → parse OpenRTB-style EIDs<br/>match source domains to partners
     TS->>KV: Add missing partner IDs in one conditional write<br/>skip when UIDs already match<br/>(requires TCF Purpose 1 + 4 under GDPR)
 ```
@@ -183,7 +183,7 @@ Current TSJS writers preserve the full OpenRTB-style `{source, uids:[...]}` shap
 
 The `sharedId` cookie follows a similar path but is written directly by Prebid's SharedID module rather than by TSJS. The server reads it separately and maps it via the `sharedid.org` source domain.
 
-Returning-user cookie persistence runs only on publisher document navigations, `POST /auction`, and admitted `GET /_ts/page-bids` SPA navigations. Static assets, analytics, integration requests, filter short circuits, and other subresources do not decode or persist these cookies. New EC creation remains eligible regardless of route because its backing row must include the request's initial IDs.
+Returning-user cookie persistence runs only on publisher document navigations, `POST /auction` while `[auction].enabled = true`, and admitted `GET /_ts/page-bids` SPA navigations. Static assets, analytics, integration requests, filter short circuits, a turned-off `/auction`, and other subresources do not decode or persist these cookies. New EC creation remains eligible regardless of route because its backing row must include the request's initial IDs.
 
 Each eligible request attempts at most one conditional cookie update. If another writer wins, Trusted Server reads the row once and does not write again from that request. A matching value completes the sync; an absent or different value is deferred.
 

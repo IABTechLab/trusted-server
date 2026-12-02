@@ -2937,11 +2937,18 @@ mod tests {
     #[test]
     fn each_switch_turns_off_only_its_own_endpoints() {
         // The first case is the default auction config: the auction off and
-        // the creative switches at their defaults.
-        for (auction_enabled, rewrite_creatives) in [(false, true), (true, false)] {
+        // the creative switches at their defaults. The last two set click
+        // wrapping apart from `rewrite_creatives`.
+        for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+            (false, true, None),
+            (true, false, None),
+            (true, false, Some(true)),
+            (true, true, Some(false)),
+        ] {
             let mut settings = test_settings();
             settings.auction.enabled = auction_enabled;
             settings.auction.rewrite_creatives = rewrite_creatives;
+            settings.auction.rewrite_clicks = rewrite_clicks;
             let state =
                 build_state_from_settings(settings).expect("should build state for the switches");
             let router = TrustedServerApp::routes_for_state(&state);
@@ -2949,12 +2956,14 @@ mod tests {
             for (method, path) in TURNED_OFF_REQUESTS {
                 let label = format!(
                     "{method} {path} with auction.enabled = {auction_enabled}, \
-                     rewrite_creatives = {rewrite_creatives}"
+                     rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
                 );
-                let expected_off = if *path == "/auction" {
-                    !auction_enabled
-                } else {
-                    !rewrite_creatives
+                let expected_off = match *path {
+                    "/auction" => !auction_enabled,
+                    "/first-party/click" | "/first-party/proxy-rebuild" => {
+                        !rewrite_clicks.unwrap_or(rewrite_creatives)
+                    }
+                    _ => !rewrite_creatives,
                 };
                 let request_method =
                     Method::from_bytes(method.as_bytes()).expect("should parse request method");
@@ -2995,6 +3004,15 @@ mod tests {
             eid_sync_source_of(&auction),
             None,
             "a turned-off auction must not authorize EID persistence"
+        );
+        let body = auction
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "a turned-off auction should answer the turned-off body"
         );
     }
 

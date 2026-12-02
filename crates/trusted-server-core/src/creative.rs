@@ -1643,7 +1643,10 @@ impl StreamProcessor for CreativeHtmlProcessor<'_> {
 /// Stream processor for CSS that rewrites `url()` references to first-party proxy.
 ///
 /// This processor buffers input chunks and processes the complete CSS
-/// when the stream ends, using `rewrite_css_body` internally.
+/// when the stream ends, using `rewrite_css_body` internally. Proxy
+/// finalization runs it only while `[auction] rewrite_creatives = true`, for
+/// `/first-party/proxy` and for other callers that do not stream, such as the
+/// Google Tag Manager integration.
 pub struct CreativeCssProcessor<'a> {
     settings: &'a Settings,
     buffer: Vec<u8>,
