@@ -195,8 +195,8 @@ pub async fn initialize_native(app: &mut App, stores: &PreparedStores) -> Result
             // The framework no longer sees this failure, so this safe
             // application diagnostic is the only one that tells operators
             // which input to fix.
-            log::error!("Trusted Server initialization failed: {error}");
-            app.set_router(startup_error_router(&error));
+            log::error!(target: edgezero_core::BOOT_LOG_TARGET, "Trusted Server initialization failed: {error}");
+            app.set_router(startup_error_router());
         }
     }
     Ok(())

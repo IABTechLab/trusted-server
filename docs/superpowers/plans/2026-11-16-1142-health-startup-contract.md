@@ -24,7 +24,7 @@ repository signing and publication requirements for delivery.
 | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | New `crates/trusted-server-core/src/health.rs`; existing `src/lib.rs` in that crate   | Probe classification, fixed response policy, terminal response marker, and composed pre-dispatch hook |
 | `crates/trusted-server-adapter-{axum,cloudflare,spin}/src/app.rs`                     | Supply startup outcome and wrap the current trace hook; use generic failure catchalls                 |
-| `crates/trusted-server-adapter-{cloudflare,spin}/src/lib.rs`                          | Enable existing diagnostic sinks in production before startup                                         |
+| `crates/trusted-server-adapter-{cloudflare,spin}/src/lib.rs`                          | Use EdgeZero-managed production logging; install no adapter-owned logger                              |
 | `crates/trusted-server-adapter-fastly/src/{app,main}.rs`                              | Shared contract in router and native entrypoint; preserve initialization/retry/reuse                  |
 | Adapter unit/route tests; `crates/trusted-server-integration-tests/tests/parity.rs`   | Healthy/failure matrix, methods, authentication, response headers, and preservation                   |
 | `scripts/smoke-{common,fastly,axum,cloudflare,spin}.sh`                               | Real production startup/configuration and publisher controls                                          |
@@ -124,11 +124,11 @@ Cloudflare/Spin `src/lib.rs`.
       matching. Remove failure-router default-settings finalization; startup
       responses must not depend on it. Retain the diagnostic log at the existing
       startup catch boundary. Healthy middleware ordering stays unchanged.
-- [x] Make the existing Cloudflare/Spin logger types and installation callable
-      in production, before `run_app`. Rename fixture-specific names to describe
-      the adapter sink, keep installation idempotent, and preserve the current
-      warning/error filtering. Keep fixture-only panic hooks under `test-utils`.
-      Do not add a logger dependency or change the general logging format.
+- [x] Superseded: adapter-owned Cloudflare/Spin sink installation was replaced
+      by the pinned SDK's managed logger. Trusted Server installs no logger.
+      Keep fixture-only panic hooks under `test-utils`; caught initialization
+      diagnostics use the SDK boot target and remain visible with ordinary
+      logging Off. Verify the production sinks through the runtime smokes.
 - [x] Extend native parity with full response/body assertions for healthy
       probes and authentication/header controls. Exercise private failure
       routers in adapter tests rather than exposing new production test APIs.
@@ -279,7 +279,8 @@ Files: `docs/guide/api-reference.md`, `docs/guide/{fastly,axum-dev,cloudflare,sp
       make that the normative source for status, body, headers, methods, and
       disclosure policy. Update the route-availability and adapter-support tables
       to include both probes in healthy and failed-startup states.
-- [x] Explain initialization readiness, absence of dependency polling, and the
+- [x] Explain initialization readiness, absence of application probe dependency polling
+      (including the native Axum pre-hook Geo-KV exception), and the
       platform timing limits. Replace blanket claims that all startup errors
       are 500. Explain that runtime errors retain their existing mapping.
 - [x] Link adapter summaries to the canonical matrix. Fix Spin's current claim
@@ -324,12 +325,16 @@ Files: `docs/guide/api-reference.md`, `docs/guide/{fastly,axum-dev,cloudflare,sp
 - [x] GET and HEAD probes have fixed auth-independent, uncacheable responses.
 - [x] Failed ordinary startup responses are generic 503 without disclosure.
 - [x] Production failure diagnostics are observable without `test-utils`.
-- [x] Probes perform no runtime dependency polling or publisher forwarding.
+- [x] Application probe hooks perform no dependency polling or publisher forwarding.
+      Native Axum can await the optional SDK Geo-KV lookup before the hook.
 - [x] Fastly initialization retry/reuse and ordinary trace/auth/route behavior survive.
 - [x] Consumers use readiness where they require successful application startup.
 - [x] Required tests/checks and four runtime rows have evidence or explicit blockers.
 
 ## Execution record: 2026-11-16
+
+This historical record describes the original implementation. Current-revision
+verification is reported separately on the pull request.
 
 - Shared policy, four adapter integrations, production diagnostic sinks,
   initialization retry/reuse, consumer migration, and documentation are complete.

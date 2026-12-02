@@ -30,7 +30,6 @@ pub static RUNTIME_ENVIRONMENTS: &[RuntimeFactory] = &[
 pub(crate) struct ReadyCheckOptions {
     pub(crate) max_attempts: usize,
     pub(crate) interval: Duration,
-    pub(crate) fallback_to_root: bool,
     pub(crate) timeout_error: TestError,
     pub(crate) timeout_message: String,
 }
@@ -65,71 +64,163 @@ pub fn find_available_port() -> TestResult<u16> {
     Ok(port)
 }
 
-/// Poll a runtime's health endpoint until it responds with success.
-///
-/// Retries up to 30 times with 500ms delay between attempts (total ~15s).
-///
-/// # Arguments
-///
-/// * `base_url` - Runtime base URL, such as `http://127.0.0.1:7676`.
-/// * `health_path` - Path to poll; application startup uses `/ready` and requires 200.
-/// * `fallback_to_root` - Whether a successful or 404 response from `/`
-///   should also count as ready when the dedicated health endpoint is absent.
+/// Selects application startup readiness or frontend-origin availability.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadyTarget<'a> {
+    Application,
+    Origin(&'a str),
+}
+
+/// Requires a direct HTTP 200 from the application's fixed readiness endpoint.
 ///
 /// # Errors
 ///
-/// Returns [`TestError::RuntimeNotReady`] if the runtime does not respond within timeout.
-pub fn wait_for_ready(base_url: &str, health_path: &str, fallback_to_root: bool) -> TestResult<()> {
+/// Returns [`TestError::RuntimeNotReady`] after 30 attempts with 500ms intervals.
+pub fn wait_for_ready(base_url: &str) -> TestResult<()> {
     wait_for_http_ready(
         base_url,
-        health_path,
+        ReadyTarget::Application,
         ReadyCheckOptions {
             max_attempts: 30,
             interval: Duration::from_millis(500),
-            fallback_to_root,
             timeout_error: TestError::RuntimeNotReady,
             timeout_message: format!("Runtime at {base_url} not ready after 15s"),
         },
     )
 }
 
-/// Poll an HTTP endpoint until it responds successfully.
-///
-/// When `fallback_to_root` is enabled, a successful or 404 response from the
-/// base URL also counts as ready. This is useful for runtimes that proxy to an
-/// origin but do not expose a dedicated health endpoint.
+/// Polls the selected target without treating origin redirects as application readiness.
 ///
 /// # Errors
 ///
-/// Returns the configured timeout error if the endpoint does not become ready.
+/// Returns the configured error if the client cannot be built or the target never becomes ready.
 pub(crate) fn wait_for_http_ready(
     base_url: &str,
-    health_path: &str,
+    target: ReadyTarget<'_>,
     options: ReadyCheckOptions,
 ) -> TestResult<()> {
-    let health_url = format!("{}{}", base_url, health_path);
-
+    let (path, redirects) = match target {
+        ReadyTarget::Application => ("/ready", reqwest::redirect::Policy::none()),
+        ReadyTarget::Origin(path) => (path, reqwest::redirect::Policy::limited(10)),
+    };
+    let client = match reqwest::blocking::Client::builder()
+        .redirect(redirects)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return Err(Report::new(options.timeout_error).attach(error.to_string()));
+        }
+    };
+    let url = format!("{base_url}{path}");
     for _ in 0..options.max_attempts {
-        if let Ok(resp) = reqwest::blocking::get(&health_url)
-            && if health_path == "/ready" {
-                resp.status().as_u16() == 200
-            } else {
-                resp.status().is_success()
+        if let Ok(response) = client.get(&url).send()
+            && match target {
+                ReadyTarget::Application => response.status().as_u16() == 200,
+                ReadyTarget::Origin(_) => response.status().is_success(),
             }
         {
             return Ok(());
         }
-
-        if options.fallback_to_root
-            && health_path != "/"
-            && let Ok(resp) = reqwest::blocking::get(base_url)
-            && (resp.status().is_success() || resp.status().as_u16() == 404)
-        {
-            return Ok(());
-        }
-
         std::thread::sleep(options.interval);
     }
-
     Err(Report::new(options.timeout_error).attach(options.timeout_message))
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    fn check(status: u16, application: bool) -> (bool, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("should bind fixture");
+        listener
+            .set_nonblocking(true)
+            .expect("should configure listener");
+        let address = listener.local_addr().expect("should read fixture address");
+        let stopped = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_stopped = Arc::clone(&stopped);
+        let server_requests = Arc::clone(&requests);
+        let server = thread::spawn(move || {
+            while !server_stopped.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut connection, _)) => {
+                        connection
+                            .set_nonblocking(false)
+                            .expect("should configure fixture connection");
+                        connection
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .expect("should bound fixture read");
+                        let mut input = [0; 4096];
+                        let size = connection.read(&mut input).expect("should read request");
+                        let request = String::from_utf8_lossy(&input[..size]);
+                        let path = request
+                            .split_whitespace()
+                            .nth(1)
+                            .expect("should have request path");
+                        server_requests
+                            .lock()
+                            .expect("should lock requests")
+                            .push(path.to_owned());
+                        let response_status = if path == "/landing" { 200 } else { status };
+                        write!(connection, "HTTP/1.1 {response_status} Fixture\r\nLocation: /landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("should write response");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(error) => panic!("should accept fixture request: {error}"),
+                }
+            }
+        });
+        let result = wait_for_http_ready(
+            &format!("http://{address}"),
+            if application {
+                ReadyTarget::Application
+            } else {
+                ReadyTarget::Origin("/")
+            },
+            ReadyCheckOptions {
+                max_attempts: 1,
+                interval: Duration::ZERO,
+                timeout_error: TestError::RuntimeNotReady,
+                timeout_message: "fixture unavailable".to_owned(),
+            },
+        );
+        stopped.store(true, Ordering::SeqCst);
+        server.join().expect("should join fixture");
+        let paths = requests.lock().expect("should lock requests").clone();
+        (result.is_ok(), paths)
+    }
+
+    #[test]
+    fn readiness_requires_direct_application_200_but_allows_origin_redirects() {
+        assert_eq!(
+            check(200, true),
+            (true, vec!["/ready".to_owned()]),
+            "should accept direct application readiness"
+        );
+        assert_eq!(
+            check(302, true),
+            (false, vec!["/ready".to_owned()]),
+            "should reject redirect without requesting its destination"
+        );
+        assert_eq!(
+            check(302, false),
+            (true, vec!["/".to_owned(), "/landing".to_owned()]),
+            "should follow origin redirects"
+        );
+        assert!(
+            !check(204, true).0,
+            "should reject application status other than 200"
+        );
+        assert!(
+            check(204, false).0,
+            "should accept successful origin status"
+        );
+    }
 }

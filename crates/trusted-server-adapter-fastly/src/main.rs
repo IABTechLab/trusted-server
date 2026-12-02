@@ -612,10 +612,9 @@ fn initialize_dispatch(
             Probe::Readiness,
             StartupState::Ready,
         )),
-        Err(error) if readiness || app::publisher_fallback_methods().contains(method) => {
-            // The client sees only the fixed response, so the error that
-            // `EdgeZero`'s assembly-error response would have logged is logged here.
-            log::error!("application assembly failed: {error:?}");
+        Err(_) if readiness || app::publisher_fallback_methods().contains(method) => {
+            // Assembly logs the actionable cause before mapping its public error.
+            // Avoid a second, less informative diagnostic here.
             ApplicationDispatch::Operational(startup_unavailable_response(method))
         }
         assembled => ApplicationDispatch::Ordinary(assembled),

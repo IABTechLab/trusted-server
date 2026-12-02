@@ -4,12 +4,12 @@ This guide covers setting up your Fastly account and Compute service for Trusted
 
 ## Support status
 
-| Adapter  | Release status | Liveness | Startup failure | Readiness (ready/failed) | Provider fan-out | Trusted-client-IP handling     | Request normalization |
-| -------- | -------------- | -------- | --------------- | ------------------------ | ---------------- | ------------------------------ | --------------------- |
-| `fastly` | production     | `200`    | `503`           | `200` / `503`            | multiple         | entry-point resolve + sanitize | none                  |
+See the [adapter-support matrix](./api-reference#adapter-and-startup-support)
+for release status, provider fan-out, and request handling, and the
+[operational response contract](./api-reference#operational-probe-contract)
+for liveness, readiness, and startup-failure responses.
 
-The row above summarizes the
-[adapter-support contract](./api-reference#adapter-and-startup-support). A healthy
+A healthy
 response does not prove that configuration loaded: Fastly serves GET/HEAD
 `/health` before it constructs the application. GET/HEAD `/ready` follows the
 ordinary initialization path, including required configuration-store access.
@@ -447,7 +447,8 @@ echo_stdout = true
 Records go to the Fastly log endpoint named `tslog` and are echoed to stdout,
 which `fastly compute serve` prints. Each line reads
 `<timestamp> <level> <target> <message>`. EdgeZero keeps its `edgezero::boot`
-startup warnings at `warn` whatever the level.
+startup warnings at `warn` whatever the level. Caught Trusted Server initialization errors use that boot
+target too, so they remain visible with ordinary logging Off.
 
 ### Raising the level at runtime
 

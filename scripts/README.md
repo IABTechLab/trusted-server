@@ -48,7 +48,11 @@ belong in logs; public failures contain only `Service Unavailable\n`. The
 malformed-envelope case injects a literal `{` at the runtime config boundary.
 The invalid-settings case sets `publisher.domain` to the empty string and
 reconstructs a valid-integrity envelope, separating settings validation from
-envelope parsing.
+envelope parsing. A fresh malformed-envelope run with ordinary logging Off
+must still emit its actionable boot diagnostic. An otherwise valid legacy
+certificate-setting envelope supplies a separate ordinary-warning control:
+visible at Info, suppressed at Off. These inputs reach each runtime through
+its actual logging configuration channel.
 
 Probes bypass catch-all authentication and configured response headers and do
 not forward to the origin. An ordinary protected route must still challenge,
@@ -57,7 +61,9 @@ expected URL rewrite. A green probe cannot replace that publisher control.
 
 Set `SMOKE_ARTIFACT_DIR` to preserve synthetic fixture logs and HTTP response
 captures before temporary-workspace cleanup. Config envelopes, secret fixture
-files, and ambient environment files are excluded; default cleanup still runs.
+files, and ambient environment files are excluded. Retention failure is reported
+and cannot prevent workspace removal or replace an existing failure status;
+retention failure after an otherwise successful smoke still fails the run.
 The health/startup CI workflow uploads these captures on failure.
 
 ## HTML EOF runtime checks
