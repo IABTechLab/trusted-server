@@ -111,6 +111,17 @@ pub struct ProxyArgs {
     #[arg(long, value_name = "LIST")]
     pub launch: Option<String>,
 
+    /// Use DIR as Chrome's user data directory and keep it after Chrome exits.
+    /// Requires `--launch` with chrome. Must not be a default Chrome directory.
+    #[arg(long, value_name = "DIR")]
+    pub chrome_user_data_dir: Option<String>,
+
+    /// Open Chrome's remote debugging port on 127.0.0.1:PORT (0 picks a free
+    /// port). Requires `--launch` with chrome. Any local process can then control
+    /// the browser; use only with dedicated test profiles.
+    #[arg(long, value_name = "PORT")]
+    pub chrome_debug_port: Option<u16>,
+
     /// Send `Host: <TO>` upstream instead of the default `<FROM>`. The TLS SNI is
     /// always the `--to` host; to reach a specific server by address, pin it with
     /// `--resolve` rather than changing the host here.
