@@ -4,8 +4,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::process::Command;
 
+use error_stack::Report;
+
 use super::ProxyError;
-use super::config::{Browser, ResolvedConfig};
+use super::config::{Browser, ChromeLaunchOptions, ResolvedConfig};
 use super::rewrite::RuleTable;
 use crate::output;
 
@@ -64,19 +66,20 @@ fn proxy_connect_ip(listen: SocketAddr) -> IpAddr {
 /// Launches and configures each requested browser against the proxy (spec §9).
 ///
 /// A browser that cannot be launched or configured logs manual steps and is
-/// skipped — `launch` returns `Ok(())` unless something truly unrecoverable
-/// happens.
+/// skipped, except Chrome with `--chrome-user-data-dir` or
+/// `--chrome-debug-port`, whose failures are errors.
 ///
 /// # Errors
 ///
-/// Returns [`ProxyError::Browser`] only on an unrecoverable setup failure.
+/// Returns [`ProxyError::Browser`] when Chrome was requested with explicit
+/// options and could not be launched with them.
 pub fn launch(
     browsers: &[Browser],
     cfg: &ResolvedConfig,
 ) -> core::result::Result<(), error_stack::Report<ProxyError>> {
     for browser in browsers {
         match browser {
-            Browser::Chrome => launch_chrome(cfg),
+            Browser::Chrome => launch_chrome(cfg)?,
             Browser::Firefox => launch_firefox(cfg),
             #[cfg(target_os = "macos")]
             Browser::Safari => launch_safari(cfg),
@@ -171,10 +174,7 @@ pub fn restore_system_proxy_if_pending(ca_dir: &Path, interactive: bool) {
 /// on failure. The caller keeps the returned [`tempfile::TempDir`] alive until
 /// the browser exits; dropping it removes the profile.
 fn make_temp_dir(label: &str) -> Option<tempfile::TempDir> {
-    match tempfile::Builder::new()
-        .prefix(&format!("ts-dev-proxy-{label}-"))
-        .tempdir()
-    {
+    match try_make_temp_dir(label) {
         Ok(dir) => Some(dir),
         Err(err) => {
             output::warn(&format!("{label}: could not create temp dir: {err}"));
@@ -183,62 +183,456 @@ fn make_temp_dir(label: &str) -> Option<tempfile::TempDir> {
     }
 }
 
-/// Launches Chrome in a temporary profile configured for HTTPS-only proxying.
+/// [`make_temp_dir`] without the warning, for callers that report the error.
+fn try_make_temp_dir(label: &str) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(&format!("ts-dev-proxy-{label}-"))
+        .tempdir()
+}
+
+/// Launches Chrome configured for HTTPS-only proxying.
 ///
 /// Uses `--proxy-server="https=<addr>"` so only HTTPS traffic goes through the
-/// proxy; HTTP and other schemes bypass it (spec §9).
-fn launch_chrome(cfg: &ResolvedConfig) {
+/// proxy; HTTP and other schemes bypass it (spec §9). The profile is a
+/// temporary directory unless `--chrome-user-data-dir` names a kept one.
+///
+/// Without explicit Chrome options a failure prints manual steps and returns
+/// `Ok(())`. With `--chrome-user-data-dir` or `--chrome-debug-port` the caller
+/// depends on this exact browser, so every failure is an error.
+fn launch_chrome(cfg: &ResolvedConfig) -> Result<(), Report<ProxyError>> {
+    let strict = cfg.chrome.is_strict();
+    let fail = |fatal: String, warnings: &[String]| {
+        if strict {
+            return Err(browser_error(fatal));
+        }
+        for warning in warnings {
+            output::warn(warning);
+        }
+        Ok(())
+    };
     let addr = proxy_connect_addr(cfg.listen);
     let proxy_arg = format!("https={addr}");
 
-    let Some(tmpdir) = make_temp_dir("chrome") else {
-        output::warn(&format!(
-            "Chrome: launch Chrome manually with --proxy-server=\"https={addr}\""
-        ));
-        return;
+    // The kept directory, or a temporary one that is removed after Chrome exits.
+    let (profile, tmpdir) = match &cfg.chrome.user_data_dir {
+        Some(dir) => (dir.clone(), None),
+        None => match try_make_temp_dir("chrome") {
+            Ok(dir) => (dir.path().to_path_buf(), Some(dir)),
+            Err(err) => {
+                return fail(
+                    format!("could not create a temporary Chrome profile: {err}"),
+                    &[
+                        format!("chrome: could not create temp dir: {err}"),
+                        format!(
+                            "Chrome: launch Chrome manually with --proxy-server=\"https={addr}\""
+                        ),
+                    ],
+                );
+            }
+        },
     };
 
     let Some(mut cmd) = chrome_command() else {
-        output::warn(
-            "Chrome: no native launcher found; tried google-chrome, google-chrome-stable, chromium, chromium-browser. Snap/Flatpak automation is unsupported.",
+        return fail(
+            "no native Chrome launcher found; tried google-chrome, google-chrome-stable, \
+             chromium, chromium-browser"
+                .to_string(),
+            &["Chrome: no native launcher found; tried google-chrome, google-chrome-stable, chromium, chromium-browser. Snap/Flatpak automation is unsupported.".to_string()],
         );
-        return;
     };
     configure_chrome(
         &mut cmd,
-        tmpdir.path(),
+        &profile,
         &proxy_arg,
+        cfg.chrome.debug_port,
         cfg.rules.0.first().map(|rule| rule.from.as_str()),
     );
 
-    match cmd.spawn() {
-        Ok(mut child) => {
-            // Keep the profile dir alive until the browser exits; dropping the
-            // TempDir then removes it.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-                drop(tmpdir);
-            });
-        }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
         Err(err) => {
-            output::warn(&format!(
-                "Chrome: could not launch: {err}; \
-                 start Chrome manually with --proxy-server=\"https={addr}\""
-            ));
-            // `tmpdir` drops here, removing the profile.
+            // `tmpdir` drops on return, removing the profile.
+            return fail(
+                format!("could not launch Chrome: {err}"),
+                &[format!(
+                    "Chrome: could not launch: {err}; \
+                     start Chrome manually with --proxy-server=\"https={addr}\""
+                )],
+            );
+        }
+    };
+
+    if let Some(dir) = &cfg.chrome.user_data_dir {
+        output::info(&format!("Chrome user data dir: {} (kept)", dir.display()));
+    }
+
+    if cfg.chrome.debug_port.is_some() {
+        let started = std::time::Instant::now();
+        let endpoint_file = profile.join(DEVTOOLS_ACTIVE_PORT);
+        let outcome = wait_for_endpoint(
+            || {
+                std::fs::read_to_string(&endpoint_file)
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_devtools_active_port)
+            },
+            || match child.try_wait() {
+                Ok(None) => None,
+                Ok(Some(status)) => Some(status.to_string()),
+                Err(err) => Some(format!("status unavailable: {err}")),
+            },
+            || started.elapsed(),
+            std::thread::sleep,
+            DEVTOOLS_ENDPOINT_TIMEOUT,
+            DEVTOOLS_ENDPOINT_POLL,
+        );
+        let failure = match outcome {
+            EndpointWait::Ready(endpoint) => {
+                output::info(&format!(
+                    "Chrome DevTools listening on {} ({})",
+                    endpoint.http_url(),
+                    endpoint.ws_url()
+                ));
+                None
+            }
+            EndpointWait::Exited(status) => Some(format!(
+                "Chrome exited ({status}) before reporting a DevTools endpoint"
+            )),
+            EndpointWait::TimedOut => Some(format!(
+                "Chrome did not report a DevTools endpoint within {} s",
+                DEVTOOLS_ENDPOINT_TIMEOUT.as_secs()
+            )),
+        };
+        if let Some(message) = failure {
+            // The proxy is about to exit; do not leave a Chrome pointed at it.
+            let _ = child.kill();
+            let _ = child.wait();
+            // `tmpdir` drops on return, removing the profile.
+            return Err(browser_error(message));
         }
     }
+
+    // Reap the browser in the background. With a temporary profile, dropping
+    // the TempDir after exit removes it; a kept directory is never touched.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        drop(tmpdir);
+    });
+    Ok(())
 }
 
-fn configure_chrome(cmd: &mut Command, profile: &Path, proxy: &str, first_host: Option<&str>) {
+fn configure_chrome(
+    cmd: &mut Command,
+    profile: &Path,
+    proxy: &str,
+    debug_port: Option<u16>,
+    first_host: Option<&str>,
+) {
     cmd.args([
         "--no-first-run",
         "--no-default-browser-check",
         &format!("--user-data-dir={}", profile.display()),
         &format!("--proxy-server={proxy}"),
     ]);
+    // Never add `--remote-debugging-address` or `--remote-allow-origins`:
+    // Chrome's defaults keep the port on loopback and refuse WebSocket
+    // connections from web pages.
+    if let Some(port) = debug_port {
+        cmd.arg(format!("--remote-debugging-port={port}"));
+    }
     if let Some(host) = first_host {
         cmd.arg(format!("https://{host}"));
+    }
+}
+
+/// Chrome's profile lock, a symlink to `<hostname>-<pid>` on Linux and macOS.
+const SINGLETON_LOCK: &str = "SingletonLock";
+
+/// File Chrome writes into the user data directory once its remote debugging
+/// server listens: the port on line 1, the browser WebSocket path on line 2.
+const DEVTOOLS_ACTIVE_PORT: &str = "DevToolsActivePort";
+
+/// How long to wait for `DevToolsActivePort`. Matches the audit's Chrome
+/// launch timeout, which cold starts on slow machines needed.
+const DEVTOOLS_ENDPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Poll interval while waiting for `DevToolsActivePort`.
+const DEVTOOLS_ENDPOINT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The process recorded in a `SingletonLock` target.
+#[derive(Debug, PartialEq, Eq)]
+struct LockOwner {
+    host: String,
+    pid: i32,
+}
+
+/// Parses a `SingletonLock` target of the form `<hostname>-<pid>`.
+///
+/// Hostnames may contain `-`, so the pid follows the last one.
+fn parse_singleton_lock(target: &str) -> Option<LockOwner> {
+    let (host, pid) = target.rsplit_once('-')?;
+    if host.is_empty() || pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let pid: i32 = pid.parse().ok().filter(|pid| *pid > 0)?;
+    Some(LockOwner {
+        host: host.to_string(),
+        pid,
+    })
+}
+
+/// Who holds a Chrome user data directory.
+#[derive(Debug, PartialEq, Eq)]
+enum LockState {
+    /// No lock file.
+    Free,
+    /// The recorded process on this host is gone; Chrome clears the lock.
+    Stale,
+    /// A live process on this host holds the directory.
+    InUseHere { pid: i32 },
+    /// Chrome on another host holds the directory.
+    InUseElsewhere { host: String },
+    /// The lock exists but its target could not be understood.
+    Unreadable { target: String },
+}
+
+/// Decides who holds the profile from the lock target (`None` when there is no
+/// lock), this machine's hostname, and a liveness check for local pids.
+fn lock_state(target: Option<&str>, this_host: &str, is_alive: impl Fn(i32) -> bool) -> LockState {
+    let Some(target) = target else {
+        return LockState::Free;
+    };
+    match parse_singleton_lock(target) {
+        None => LockState::Unreadable {
+            target: target.to_string(),
+        },
+        Some(owner) if owner.host != this_host => LockState::InUseElsewhere { host: owner.host },
+        Some(owner) if is_alive(owner.pid) => LockState::InUseHere { pid: owner.pid },
+        Some(_) => LockState::Stale,
+    }
+}
+
+/// A Chrome remote debugging endpoint read from `DevToolsActivePort`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DevToolsEndpoint {
+    port: u16,
+    /// `/devtools/browser/<id>`.
+    browser_path: String,
+}
+
+impl DevToolsEndpoint {
+    fn http_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn ws_url(&self) -> String {
+        format!("ws://127.0.0.1:{}{}", self.port, self.browser_path)
+    }
+}
+
+/// Parses `DevToolsActivePort`. Returns `None` for an incomplete or invalid file
+/// so the caller keeps polling while Chrome writes it.
+fn parse_devtools_active_port(contents: &str) -> Option<DevToolsEndpoint> {
+    const BROWSER_PREFIX: &str = "/devtools/browser/";
+    let mut lines = contents.lines();
+    let port: u16 = lines
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|port| *port != 0)?;
+    let browser_path = lines.next()?.trim();
+    if !browser_path.starts_with(BROWSER_PREFIX) || browser_path.len() == BROWSER_PREFIX.len() {
+        return None;
+    }
+    Some(DevToolsEndpoint {
+        port,
+        browser_path: browser_path.to_string(),
+    })
+}
+
+/// Result of waiting for Chrome's remote debugging endpoint.
+#[derive(Debug, PartialEq, Eq)]
+enum EndpointWait {
+    Ready(DevToolsEndpoint),
+    /// Chrome exited first; carries its exit status.
+    Exited(String),
+    TimedOut,
+}
+
+/// Polls until Chrome reports its endpoint, exits, or `timeout` elapses.
+///
+/// The child status is checked before the file on each poll, so a Chrome that
+/// handed its URL to another process and exited is reported as exited.
+fn wait_for_endpoint(
+    mut read_endpoint: impl FnMut() -> Option<DevToolsEndpoint>,
+    mut child_exit: impl FnMut() -> Option<String>,
+    mut elapsed: impl FnMut() -> std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+) -> EndpointWait {
+    loop {
+        if let Some(status) = child_exit() {
+            return EndpointWait::Exited(status);
+        }
+        if let Some(endpoint) = read_endpoint() {
+            return EndpointWait::Ready(endpoint);
+        }
+        if elapsed() >= timeout {
+            return EndpointWait::TimedOut;
+        }
+        sleep(poll);
+    }
+}
+
+/// A fatal Chrome launch failure with one explanatory message.
+fn browser_error(message: String) -> Report<ProxyError> {
+    Report::new(ProxyError::Browser).attach(message)
+}
+
+/// Checks and prepares the explicit Chrome options before the proxy starts.
+///
+/// Runs before CA loading, the proxy bind and any browser launch, so a bad
+/// profile or port fails without side effects elsewhere. Does nothing unless
+/// `--chrome-user-data-dir` or `--chrome-debug-port` was given.
+///
+/// # Errors
+///
+/// Returns [`ProxyError::Browser`] when the user data directory cannot be
+/// created, another Chrome holds it, its stale endpoint file cannot be removed,
+/// or the requested debug port is unavailable.
+pub fn chrome_preflight(opts: &ChromeLaunchOptions) -> Result<(), Report<ProxyError>> {
+    chrome_preflight_with(opts, &this_hostname(), process_is_alive)
+}
+
+fn chrome_preflight_with(
+    opts: &ChromeLaunchOptions,
+    this_host: &str,
+    is_alive: impl Fn(i32) -> bool,
+) -> Result<(), Report<ProxyError>> {
+    if let Some(dir) = &opts.user_data_dir {
+        prepare_user_data_dir(dir)?;
+        check_profile_lock(dir, this_host, is_alive)?;
+        if opts.debug_port.is_some() {
+            remove_stale_devtools_file(dir)?;
+        }
+    }
+    if let Some(port) = opts.debug_port.filter(|port| *port != 0) {
+        // Chrome still opens a window when its debug port is taken and only
+        // logs the bind failure, so check here for an immediate, clear error.
+        // The port can still be taken between this check and Chrome's bind.
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|err| {
+            browser_error(format!(
+                "--chrome-debug-port {port} is not available on 127.0.0.1 ({err}); \
+                 choose another port or pass 0"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Creates a missing user data directory with mode `0700`. Leaves the mode of
+/// an existing directory alone.
+fn prepare_user_data_dir(dir: &Path) -> Result<(), Report<ProxyError>> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    match std::fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(browser_error(format!(
+            "--chrome-user-data-dir {} exists and is not a directory",
+            dir.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|err| {
+                browser_error(format!(
+                    "could not create --chrome-user-data-dir {}: {err}",
+                    dir.display()
+                ))
+            }),
+        Err(err) => Err(browser_error(format!(
+            "could not create --chrome-user-data-dir {}: {err}",
+            dir.display()
+        ))),
+    }
+}
+
+/// Fails when another Chrome holds the profile. A second Chrome on a held
+/// profile hands its URL to the running one and ignores every flag, including
+/// `--proxy-server`, so the user would get an unproxied window.
+fn check_profile_lock(
+    dir: &Path,
+    this_host: &str,
+    is_alive: impl Fn(i32) -> bool,
+) -> Result<(), Report<ProxyError>> {
+    let lock = dir.join(SINGLETON_LOCK);
+    let unreadable = |detail: &str| {
+        browser_error(format!(
+            "cannot read Chrome profile lock {} ({detail}); if no Chrome is using this \
+             directory, delete the lock file and retry",
+            lock.display()
+        ))
+    };
+    let target = match std::fs::read_link(&lock) {
+        Ok(target) => Some(
+            target
+                .into_os_string()
+                .into_string()
+                .map_err(|raw| unreadable(&format!("non-UTF-8 target {raw:?}")))?,
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(unreadable(&err.to_string())),
+    };
+    match lock_state(target.as_deref(), this_host, is_alive) {
+        LockState::Free | LockState::Stale => Ok(()),
+        LockState::InUseHere { pid } => Err(browser_error(format!(
+            "Chrome is already using {} (pid {pid}); close that Chrome window or choose \
+             another --chrome-user-data-dir",
+            dir.display()
+        ))),
+        LockState::InUseElsewhere { host } => Err(browser_error(format!(
+            "{} is locked by Chrome on host {host}; close it there or choose another \
+             --chrome-user-data-dir",
+            dir.display()
+        ))),
+        LockState::Unreadable { target } => Err(unreadable(&format!("target `{target}`"))),
+    }
+}
+
+/// Removes a `DevToolsActivePort` left by an earlier run, so the endpoint wait
+/// only ever reads the file this launch writes.
+fn remove_stale_devtools_file(dir: &Path) -> Result<(), Report<ProxyError>> {
+    let file = dir.join(DEVTOOLS_ACTIVE_PORT);
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(browser_error(format!(
+            "could not remove stale {}: {err}",
+            file.display()
+        ))),
+    }
+}
+
+/// This machine's hostname as Chrome records it in `SingletonLock`.
+fn this_hostname() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whether `pid` names a running process. Errors other than "no such process"
+/// count as alive, so an unexpected failure never reuses a live profile.
+fn process_is_alive(pid: i32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(err) => err != rustix::io::Errno::SRCH,
     }
 }
 
@@ -701,6 +1095,7 @@ mod tests {
             &mut command,
             Path::new("/tmp/profile"),
             "https=[::1]:19000",
+            None,
             Some("www.example.com"),
         );
         let args: Vec<_> = command
@@ -717,6 +1112,360 @@ mod tests {
                 "https://www.example.com"
             ]
         );
+    }
+
+    fn chrome_args(profile: &str, debug_port: Option<u16>) -> Vec<String> {
+        let mut command = Command::new("test-browser");
+        configure_chrome(
+            &mut command,
+            Path::new(profile),
+            "https=127.0.0.1:18080",
+            debug_port,
+            Some("www.example.com"),
+        );
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn chrome_arguments_add_the_debug_port_before_navigation() {
+        assert_eq!(
+            chrome_args("/tmp/profile", Some(9222)),
+            [
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--user-data-dir=/tmp/profile",
+                "--proxy-server=https=127.0.0.1:18080",
+                "--remote-debugging-port=9222",
+                "https://www.example.com"
+            ]
+        );
+        assert!(
+            chrome_args("/tmp/profile", Some(0)).contains(&"--remote-debugging-port=0".to_string()),
+            "port 0 should pass through for Chrome to choose"
+        );
+    }
+
+    #[test]
+    fn chrome_arguments_pass_a_kept_user_data_dir_verbatim() {
+        let args = chrome_args("/home/tester/ts chrome/example", None);
+        assert_eq!(args[2], "--user-data-dir=/home/tester/ts chrome/example");
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--remote-debugging")),
+            "no debug port without the option"
+        );
+    }
+
+    #[test]
+    fn chrome_arguments_never_widen_debugging_access() {
+        let args = chrome_args("/tmp/profile", Some(9222));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("--remote-debugging-address")
+                    || arg.starts_with("--remote-allow-origins")),
+            "should keep Chrome's loopback and origin defaults, got {args:?}"
+        );
+    }
+
+    #[test]
+    fn singleton_lock_parses_host_and_pid_after_the_last_dash() {
+        assert_eq!(
+            parse_singleton_lock("my-host-name-4242"),
+            Some(LockOwner {
+                host: "my-host-name".to_string(),
+                pid: 4242
+            })
+        );
+        for invalid in ["", "host", "host-", "-42", "host-0", "host-abc", "host-+42"] {
+            assert_eq!(
+                parse_singleton_lock(invalid),
+                None,
+                "should reject `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_state_distinguishes_free_stale_and_in_use() {
+        let alive = |pid: i32| pid == 100;
+        assert_eq!(lock_state(None, "box", alive), LockState::Free);
+        assert_eq!(
+            lock_state(Some("box-100"), "box", alive),
+            LockState::InUseHere { pid: 100 }
+        );
+        assert_eq!(lock_state(Some("box-200"), "box", alive), LockState::Stale);
+        assert_eq!(
+            lock_state(Some("other-box-100"), "box", alive),
+            LockState::InUseElsewhere {
+                host: "other-box".to_string()
+            }
+        );
+        assert_eq!(
+            lock_state(Some("garbage"), "box", alive),
+            LockState::Unreadable {
+                target: "garbage".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn devtools_active_port_parses_port_and_browser_path() {
+        let endpoint = parse_devtools_active_port("9222\n/devtools/browser/abc-123\n")
+            .expect("should parse a complete file");
+        assert_eq!(
+            endpoint,
+            DevToolsEndpoint {
+                port: 9222,
+                browser_path: "/devtools/browser/abc-123".to_string()
+            }
+        );
+        assert_eq!(endpoint.http_url(), "http://127.0.0.1:9222");
+        assert_eq!(
+            endpoint.ws_url(),
+            "ws://127.0.0.1:9222/devtools/browser/abc-123"
+        );
+        assert!(
+            parse_devtools_active_port("9222\n/devtools/browser/abc").is_some(),
+            "a missing trailing newline is fine"
+        );
+    }
+
+    #[test]
+    fn devtools_active_port_rejects_incomplete_or_invalid_files() {
+        for invalid in [
+            "",
+            "9222",
+            "9222\n",
+            "port\n/devtools/browser/abc",
+            "0\n/devtools/browser/abc",
+            "70000\n/devtools/browser/abc",
+            "9222\n/devtools/page/abc",
+            "9222\n/devtools/browser/",
+        ] {
+            assert_eq!(
+                parse_devtools_active_port(invalid),
+                None,
+                "should reject {invalid:?}"
+            );
+        }
+    }
+
+    /// Drives `wait_for_endpoint` with a fake clock that advances on sleep.
+    fn run_wait(
+        mut endpoint_on_poll: impl FnMut(u32) -> Option<DevToolsEndpoint>,
+        mut exit_on_poll: impl FnMut(u32) -> Option<String>,
+    ) -> (EndpointWait, u32) {
+        let clock = std::cell::Cell::new(std::time::Duration::ZERO);
+        let polls = std::cell::Cell::new(0_u32);
+        let outcome = wait_for_endpoint(
+            || endpoint_on_poll(polls.get()),
+            || {
+                polls.set(polls.get() + 1);
+                exit_on_poll(polls.get())
+            },
+            || clock.get(),
+            |step| clock.set(clock.get() + step),
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(100),
+        );
+        (outcome, polls.get())
+    }
+
+    fn endpoint() -> DevToolsEndpoint {
+        DevToolsEndpoint {
+            port: 41234,
+            browser_path: "/devtools/browser/abc".to_string(),
+        }
+    }
+
+    #[test]
+    fn endpoint_wait_returns_once_the_file_appears() {
+        let (outcome, polls) = run_wait(|poll| (poll == 3).then(endpoint), |_| None);
+        assert_eq!(outcome, EndpointWait::Ready(endpoint()));
+        assert_eq!(polls, 3, "should stop polling once ready");
+    }
+
+    #[test]
+    fn endpoint_wait_reports_an_early_exit_before_reading_the_file() {
+        let (outcome, polls) = run_wait(
+            |_| Some(endpoint()),
+            |poll| (poll == 1).then(|| "exit status: 0".to_string()),
+        );
+        assert_eq!(outcome, EndpointWait::Exited("exit status: 0".to_string()));
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn endpoint_wait_times_out_after_the_deadline() {
+        let (outcome, polls) = run_wait(|_| None, |_| None);
+        assert_eq!(outcome, EndpointWait::TimedOut);
+        assert_eq!(polls, 601, "60 s at 100 ms polls, plus the final check");
+    }
+
+    fn strict(dir: Option<&Path>, debug_port: Option<u16>) -> ChromeLaunchOptions {
+        ChromeLaunchOptions {
+            user_data_dir: dir.map(Path::to_path_buf),
+            debug_port,
+        }
+    }
+
+    fn preflight_message(
+        opts: &ChromeLaunchOptions,
+        this_host: &str,
+        is_alive: impl Fn(i32) -> bool,
+    ) -> String {
+        let report =
+            chrome_preflight_with(opts, this_host, is_alive).expect_err("preflight should fail");
+        assert!(matches!(report.current_context(), ProxyError::Browser));
+        format!("{report:?}")
+    }
+
+    /// The pid of a child that has already been reaped, so it names no process.
+    fn reaped_pid() -> i32 {
+        let mut child = Command::new("true").spawn().expect("should spawn `true`");
+        let pid = i32::try_from(child.id()).expect("pid should fit in i32");
+        child.wait().expect("should reap `true`");
+        pid
+    }
+
+    #[test]
+    fn preflight_without_chrome_options_does_nothing() {
+        chrome_preflight_with(&ChromeLaunchOptions::default(), "box", |_| true)
+            .expect("no options should be a no-op");
+    }
+
+    #[test]
+    fn preflight_creates_a_missing_user_data_dir_privately() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("should create temp dir");
+        let dir = root.path().join("profiles/example");
+        chrome_preflight_with(&strict(Some(&dir), None), "box", |_| false)
+            .expect("should create the directory");
+        let mode = std::fs::metadata(&dir)
+            .expect("directory should exist")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "should be private to the user");
+    }
+
+    #[test]
+    fn preflight_keeps_an_existing_user_data_dir_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("should create temp dir");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o750))
+            .expect("should set mode");
+        chrome_preflight_with(&strict(Some(root.path()), None), "box", |_| false)
+            .expect("should accept an existing directory");
+        let mode = std::fs::metadata(root.path())
+            .expect("should stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o750, "should leave the mode alone");
+    }
+
+    #[test]
+    fn preflight_rejects_a_user_data_dir_that_is_a_file() {
+        let root = tempfile::tempdir().expect("should create temp dir");
+        let file = root.path().join("profile");
+        std::fs::write(&file, "").expect("should write file");
+        let message = preflight_message(&strict(Some(&file), None), "box", |_| false);
+        assert!(
+            message.contains("exists and is not a directory"),
+            "got {message}"
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_a_profile_held_by_a_live_local_chrome() {
+        let root = tempfile::tempdir().expect("should create temp dir");
+        let host = this_hostname();
+        let pid = std::process::id();
+        std::os::unix::fs::symlink(format!("{host}-{pid}"), root.path().join(SINGLETON_LOCK))
+            .expect("should create lock");
+        let message = preflight_message(&strict(Some(root.path()), None), &host, process_is_alive);
+        assert!(
+            message.contains("Chrome is already using")
+                && message.contains(&format!("(pid {pid})")),
+            "got {message}"
+        );
+    }
+
+    #[test]
+    fn preflight_accepts_a_stale_lock_from_a_dead_local_chrome() {
+        let root = tempfile::tempdir().expect("should create temp dir");
+        let host = this_hostname();
+        std::os::unix::fs::symlink(
+            format!("{host}-{}", reaped_pid()),
+            root.path().join(SINGLETON_LOCK),
+        )
+        .expect("should create lock");
+        chrome_preflight_with(&strict(Some(root.path()), None), &host, process_is_alive)
+            .expect("a stale lock should not block launch");
+    }
+
+    #[test]
+    fn preflight_rejects_a_profile_locked_by_another_host() {
+        let root = tempfile::tempdir().expect("should create temp dir");
+        std::os::unix::fs::symlink("other-host-1", root.path().join(SINGLETON_LOCK))
+            .expect("should create lock");
+        let message = preflight_message(&strict(Some(root.path()), None), "box", |_| false);
+        assert!(
+            message.contains("is locked by Chrome on host other-host"),
+            "got {message}"
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_an_unreadable_lock() {
+        let root = tempfile::tempdir().expect("should create temp dir");
+        std::fs::write(root.path().join(SINGLETON_LOCK), "").expect("should write lock file");
+        let message = preflight_message(&strict(Some(root.path()), None), "box", |_| false);
+        assert!(
+            message.contains("cannot read Chrome profile lock")
+                && message.contains("delete the lock file"),
+            "got {message}"
+        );
+    }
+
+    #[test]
+    fn preflight_removes_a_stale_endpoint_file_only_with_a_debug_port() {
+        let root = tempfile::tempdir().expect("should create temp dir");
+        let file = root.path().join(DEVTOOLS_ACTIVE_PORT);
+        std::fs::write(&file, "9222\n/devtools/browser/old").expect("should write file");
+
+        chrome_preflight_with(&strict(Some(root.path()), None), "box", |_| false)
+            .expect("should pass");
+        assert!(file.exists(), "should keep the file without a debug port");
+
+        chrome_preflight_with(&strict(Some(root.path()), Some(0)), "box", |_| false)
+            .expect("should pass");
+        assert!(!file.exists(), "should remove the stale file");
+    }
+
+    #[test]
+    fn preflight_rejects_a_debug_port_that_is_in_use() {
+        let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("should bind");
+        let port = held.local_addr().expect("should read port").port();
+        let message = preflight_message(&strict(None, Some(port)), "box", |_| false);
+        assert!(
+            message.contains(&format!(
+                "--chrome-debug-port {port} is not available on 127.0.0.1"
+            )),
+            "got {message}"
+        );
+        chrome_preflight_with(&strict(None, Some(0)), "box", |_| false)
+            .expect("port 0 should skip the check");
+    }
+
+    #[test]
+    fn process_liveness_matches_running_and_reaped_processes() {
+        let own = i32::try_from(std::process::id()).expect("pid should fit in i32");
+        assert!(process_is_alive(own), "this process is alive");
+        assert!(!process_is_alive(reaped_pid()), "a reaped child is gone");
+        assert!(!process_is_alive(0), "pid 0 is never a Chrome");
     }
 
     #[test]

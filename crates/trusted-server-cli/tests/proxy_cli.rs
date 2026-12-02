@@ -18,7 +18,132 @@ fn linux_dev_proxy_help_is_available() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("--map"));
+    let help = String::from_utf8_lossy(&output.stdout);
+    for option in ["--map", "--chrome-user-data-dir", "--chrome-debug-port"] {
+        assert!(help.contains(option), "help should list {option}");
+    }
+}
+
+/// Runs `ts dev proxy` with `args` and an isolated CA directory, waiting up to
+/// `timeout` for it to exit. Returns the exit status (`None` if it was still
+/// running and got killed) and the combined output.
+fn run_proxy(
+    args: &[&str],
+    ca_dir: &std::path::Path,
+    path_env: Option<&std::path::Path>,
+    timeout: Duration,
+) -> (Option<std::process::ExitStatus>, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ts"));
+    command
+        .args(["dev", "proxy", "--listen", "127.0.0.1:0", "--ca-dir"])
+        .arg(ca_dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(path) = path_env {
+        command.env("PATH", path);
+    }
+    let mut child = command.spawn().expect("should run the proxy command");
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    while Instant::now() < deadline {
+        if let Some(exited) = child.try_wait().expect("should inspect the proxy") {
+            status = Some(exited);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let output = child
+        .wait_with_output()
+        .expect("should reap the proxy process");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (status, text)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn explicit_chrome_options_make_a_missing_launcher_fatal() {
+    let ca_dir = tempfile::tempdir().expect("should create an isolated CA directory");
+    let empty_path = tempfile::tempdir().expect("should create an empty PATH");
+    let (status, output) = run_proxy(
+        &[
+            "--map",
+            "www.example.com=127.0.0.1:9",
+            "--launch",
+            "chrome",
+            "--chrome-debug-port",
+            "0",
+        ],
+        ca_dir.path(),
+        Some(empty_path.path()),
+        Duration::from_secs(20),
+    );
+    let status = status.unwrap_or_else(|| panic!("proxy should exit, got: {output}"));
+    assert!(!status.success(), "should exit non-zero: {output}");
+    assert!(
+        output.contains("no native Chrome launcher found"),
+        "should explain the failure: {output}"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn plain_chrome_launch_keeps_warning_and_running_without_a_launcher() {
+    let ca_dir = tempfile::tempdir().expect("should create an isolated CA directory");
+    let empty_path = tempfile::tempdir().expect("should create an empty PATH");
+    let (status, output) = run_proxy(
+        &["--map", "www.example.com=127.0.0.1:9", "--launch", "chrome"],
+        ca_dir.path(),
+        Some(empty_path.path()),
+        Duration::from_secs(3),
+    );
+    assert!(
+        status.is_none(),
+        "proxy should keep running after the warning: {output}"
+    );
+    assert!(
+        output.contains("Chrome: no native launcher found"),
+        "should print the existing warning: {output}"
+    );
+}
+
+#[test]
+fn chrome_preflight_fails_before_the_ca_is_created() {
+    let ca_dir = tempfile::tempdir().expect("should create an isolated CA directory");
+    let profile = tempfile::NamedTempFile::new().expect("should create a file");
+    let (status, output) = run_proxy(
+        &[
+            "--map",
+            "www.example.com=127.0.0.1:9",
+            "--launch",
+            "chrome",
+            "--chrome-user-data-dir",
+            profile.path().to_str().expect("should encode path"),
+        ],
+        ca_dir.path(),
+        None,
+        Duration::from_secs(20),
+    );
+    let status = status.unwrap_or_else(|| panic!("proxy should exit, got: {output}"));
+    assert!(!status.success(), "should exit non-zero: {output}");
+    assert!(
+        output.contains("exists and is not a directory"),
+        "should explain the failure: {output}"
+    );
+    assert_eq!(
+        std::fs::read_dir(ca_dir.path())
+            .expect("should list the CA directory")
+            .count(),
+        0,
+        "preflight should run before the CA is generated"
+    );
 }
 
 #[test]

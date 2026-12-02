@@ -266,6 +266,10 @@ pub fn run(args: &ProxyArgs) -> core::result::Result<(), error_stack::Report<Pro
     // nor changes system proxy state, so it is safe to run first.
     let mut cfg = config::resolve(args).change_context(ProxyError::Config)?;
 
+    // Explicit Chrome options fail here, before system proxy recovery, CA
+    // loading and the bind, so a bad profile or port has no side effects.
+    browser::chrome_preflight(&cfg.chrome)?;
+
     crate::tls::install_crypto_provider();
 
     // Non-interactive so an unrelated startup never blocks on a sudo password
@@ -319,9 +323,22 @@ pub fn run(args: &ProxyArgs) -> core::result::Result<(), error_stack::Report<Pro
         if !cfg.launch.is_empty() {
             // Browser launch spawns processes (blocking) — keep it off the reactor thread.
             let launch_cfg = Arc::clone(&cfg);
-            tokio::task::spawn_blocking(move || browser::launch(&launch_cfg.launch, &launch_cfg))
-                .await
-                .change_context(ProxyError::Browser)??;
+            let launched = tokio::task::spawn_blocking(move || {
+                browser::launch(&launch_cfg.launch, &launch_cfg)
+            })
+            .await
+            .change_context(ProxyError::Browser)?;
+            if let Err(report) = launched {
+                // A fatal Chrome failure can follow a Safari launch in the same
+                // `--launch` list; restore the system proxy before exiting.
+                finish_interrupted_run(
+                    || browser::restore_system_proxy_if_pending(&cfg.ca_dir, true),
+                    || server.abort(),
+                    state.upstream.shutdown(),
+                )
+                .await;
+                return Err(report);
+            }
         }
 
         // Race the server against Ctrl-C.  On clean interrupt, restore any
