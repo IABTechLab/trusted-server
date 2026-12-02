@@ -337,6 +337,39 @@ Task 6 results on this machine:
 - Pointed at an older `ts` without the options, the script fails with
   `unexpected argument '--chrome-user-data-dir'`.
 
+## Review fixes
+
+An independent review of `ab5c24f73..5e6c60619` found these. Each was checked
+against the code before fixing.
+
+- [x] R1: a fixed `--chrome-debug-port` never finished startup, because Chrome
+      writes `DevToolsActivePort` only for port `0`. Readiness now comes from the
+      spawned Chrome's `DevTools listening on` stderr line, copied through to
+      the proxy's stderr. The stale-file deletion is gone.
+- [x] R2: `$HOME/not-yet/../.config/google-chrome` passed the default check, and
+      preflight then worked inside the real profile. Preflight now canonicalizes
+      after creating the directory, checks again, and launches with that path.
+- [x] R3: with only `--chrome-user-data-dir`, a Chrome that exited at startup
+      went unnoticed. The launch now waits for `SingletonLock` to name the
+      spawned pid.
+- [x] R4: two launches on one directory could report the other Chrome's
+      endpoint. Readiness from the spawned process covers this.
+- [x] R5: Ctrl-C during the readiness wait skipped cleanup. `proxy::run` now
+      watches for Ctrl-C during launch and cancels the wait through a shared
+      flag.
+- [x] R6: the proof fixture reissued its cookie on relaunch. It now issues it
+      only during the first launch, and the first request after relaunch must
+      send it. The proof also covers a fixed port and Chrome outliving the
+      proxy.
+- [x] R7: the missing-launcher messages are built from `CHROME_LAUNCHERS`.
+- [x] R8: no function-local imports.
+- [x] R9: test messages follow the repository's `should ...` and descriptive
+      assertion conventions.
+
+After the fixes, the updated proof script passed on Chromium 155.0.8059.84 and
+Google Chrome 158.0.8127.36, including the fixed-port relaunch and Chrome
+outliving the proxy.
+
 ## Acceptance mapping
 
 | Issue criterion                                          | Covered by                                                                   |
