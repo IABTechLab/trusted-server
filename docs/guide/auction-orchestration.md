@@ -866,9 +866,12 @@ start when any provider sets `mtls`, even with the auction disabled, and
 The party that verifies the certificate owns the CA that issues it: the
 publisher for a self-hosted Prebid Server, or the host of a third-party one.
 Public CAs are ending client-authentication certificates, so use a private CA.
+For commands to issue and install certificates for a self-hosted Prebid Server,
+see [Provision auction provider mTLS with OpenSSL](auction-provider-mtls.md).
+
 The recommended flow uses an offline CA:
 
-1. The CA owner keeps the CA certificate and key offline.
+1. The CA owner keeps the CA private key offline.
 2. The Trusted Server operator generates a client key and a certificate signing
    request locally.
 3. The CA signs a certificate with the `clientAuth` extended key usage and
@@ -972,11 +975,12 @@ Versions of Trusted Server without this setting reject a config that has
 3. Push the config with `mtls = true`. With `reusable-sandbox`, a running
    sandbox keeps its old settings until it is recycled, so allow for that
    before the next step.
+4. Turn on client verification at the provider and confirm auctions succeed.
+   The PBS AWS example does this one region at a time.
 
 `mtls_slot = "green"` follows the same rule: versions without the field reject
 it, so deploy a version that supports it before the first push that sets it.
-The default `blue` is omitted from the stored config. 4. Turn on client verification at the provider, and confirm auctions succeed.
-The PBS AWS example does this one region at a time.
+The default `blue` is omitted from the stored config.
 
 To roll back, reverse the order: turn client verification off at the provider,
 then push a config without `mtls`, and only then deploy an older Trusted Server
