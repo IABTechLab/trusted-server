@@ -129,11 +129,11 @@ see the [adapter matrix](./api-reference#adapter-and-startup-support).
 
 The generic runtime KV store is unsupported: reads and writes return
 `KvError::Unavailable`, a warning is logged once per process, and publisher
-pages continue to be served. Identity records are a separate concern: they
-will use the declared logical store `trusted_server_kv` through EdgeZero in
-#1587 (shared record backend), then #1574 (Axum identity); there is no
-adapter-local file store. Config and required
-secrets are loaded once at startup from prepared stores, independently of KV.
+pages continue to be served. Identity records are a separate concern: their
+planned logical store `trusted_server_kv` is not declared here. It will use
+EdgeZero in #1587 (shared record backend), then #1574 (Axum identity); there is
+no adapter-local file store. Config and required secrets are loaded once at
+startup from prepared stores, independently of KV.
 See the [store inventory](./edgezero#store-inventory).
 
 For an edge deployment, use the [Fastly](./fastly),

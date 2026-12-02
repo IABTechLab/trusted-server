@@ -79,10 +79,11 @@ the feature that depends on it reports its own error.
 Axum declares config and secrets in `Hooks::stores()`; it does not register
 runtime KV. Its `axum.toml` contains application and logging metadata, with no
 store declarations. Identity records will use a separate logical store,
-`trusted_server_kv`, with Axum support deferred to #1587 (shared backend over
-EdgeZero `KvStore`) then #1574 (Axum identity). This generic KV wiring does not migrate the
-existing Fastly identity record backend. Axum snapshot writes fail; publish
-prepared inputs and restart to change config or secrets.
+`trusted_server_kv`, which is not declared here. Axum support is deferred to
+#1587 (shared backend over EdgeZero `KvStore`) then #1574 (Axum identity).
+This generic KV wiring does not migrate the existing Fastly identity record
+backend. Axum snapshot writes fail; publish prepared inputs and restart to
+change config or secrets.
 
 `cloudflare.toml` is a reference manifest: the Worker runtime does not read
 it. The integration Viceroy template

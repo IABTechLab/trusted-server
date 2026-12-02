@@ -64,6 +64,27 @@ for the shared assertions.
 
 ## Configure a deployed Worker
 
+From the repository root, preview namespace provisioning with the selector for
+the binding the Worker opens:
+
+```bash
+export EDGEZERO__STORES__KV__TRUSTED_SERVER_RUNTIME_KV__NAME=TRUSTED_SERVER_RUNTIME_KV
+ts provision --adapter cloudflare --dry-run
+```
+
+After inspecting the preview, repeat the command without `--dry-run` to
+provision. Keep the selector when provisioning this runtime KV store. The
+unified `edgezero.toml` declares its logical ID as
+`trusted_server_runtime_kv`; without the selector the CLI provisions that
+lowercase binding, which the Worker does not open. The adapter's reference
+`cloudflare.toml` is not the manifest that `ts provision` loads, so its
+uppercase mapping does not set this CLI default.
+
+App-config staging remains in the separate `trusted_server_config` namespace.
+It is neither the runtime KV binding nor the startup variable described below.
+Do not map both logical stores to `TRUSTED_SERVER_RUNTIME_KV` when provisioning
+a deployed Worker.
+
 Local `[vars]` are only for the isolated smoke. For a deployed Worker, obtain
 the validated envelope from the target KV namespace, construct the same nested
 `TRUSTED_SERVER_CONFIG` JSON, and configure it in the deployment environment.
