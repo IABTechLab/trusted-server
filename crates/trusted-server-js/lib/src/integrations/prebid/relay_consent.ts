@@ -55,7 +55,9 @@ export function createRelayConsentGuard(
       });
 
       if (!foundBasicAds && !mapped) {
-        // Custom rules replace Prebid's defaults, so retain both default gates.
+        // tcfControl falls back to each purpose's default rule when an explicit
+        // rule set omits it, so this entry matches the default basic-ads gate
+        // and only adds the relay exception.
         nextRules.push({
           purpose: 'basicAds',
           enforcePurpose: true,
