@@ -97,7 +97,9 @@ These rules hold on Fastly, Axum, Cloudflare, and Spin.
   60 s for a streamed one. A redirect chain also has a 60 s deadline. EdgeZero
   enforces the connect timeout natively on Fastly only. On Axum, Cloudflare,
   and Spin it is best effort, and the total timeout still bounds the request.
-- TLS is always verified on every outbound HTTPS request.
+- Outbound certificate verification follows the selected adapter and platform
+  policy. `proxy.certificate_check` does not control it; the
+  [configuration guide](/guide/configuration) documents the platform limits.
 - A request that sets no `Accept-Encoding` carries `Accept-Encoding: identity`.
 - Hop-by-hop fields, and fields that `Connection` names, never reach an
   upstream or come back from one. A request or response header whose value is
