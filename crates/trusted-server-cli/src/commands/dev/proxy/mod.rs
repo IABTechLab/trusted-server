@@ -9,6 +9,7 @@ mod trust;
 pub mod upstream;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use error_stack::ResultExt as _;
 
@@ -268,7 +269,7 @@ pub fn run(args: &ProxyArgs) -> core::result::Result<(), error_stack::Report<Pro
 
     // Explicit Chrome options fail here, before system proxy recovery, CA
     // loading and the bind, so a bad profile or port has no side effects.
-    browser::chrome_preflight(&cfg.chrome)?;
+    cfg.chrome = browser::chrome_preflight(&cfg.chrome)?;
 
     crate::tls::install_crypto_provider();
 
@@ -323,11 +324,31 @@ pub fn run(args: &ProxyArgs) -> core::result::Result<(), error_stack::Report<Pro
         if !cfg.launch.is_empty() {
             // Browser launch spawns processes (blocking) — keep it off the reactor thread.
             let launch_cfg = Arc::clone(&cfg);
-            let launched = tokio::task::spawn_blocking(move || {
-                browser::launch(&launch_cfg.launch, &launch_cfg)
-            })
-            .await
-            .change_context(ProxyError::Browser)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let launch_cancel = Arc::clone(&cancel);
+            let mut launch = tokio::task::spawn_blocking(move || {
+                browser::launch(&launch_cfg.launch, &launch_cfg, &launch_cancel)
+            });
+            // A strict Chrome launch can wait up to a minute for the browser, so
+            // handle Ctrl-C here too, not only once the launch is done.
+            let launched = tokio::select! {
+                result = &mut launch => result.change_context(ProxyError::Browser)?,
+                _ = tokio::signal::ctrl_c() => {
+                    // Let the launch stop waiting and kill the Chrome it was
+                    // waiting on, and let any browser it is configuring finish,
+                    // before restoring the system proxy.
+                    cancel.store(true, Ordering::SeqCst);
+                    let _ = launch.await;
+                    finish_interrupted_run(
+                        || browser::restore_system_proxy_if_pending(&cfg.ca_dir, true),
+                        || server.abort(),
+                        state.upstream.shutdown(),
+                    )
+                    .await;
+                    log::debug!("{}", state.metrics.debug_summary());
+                    return Ok(());
+                }
+            };
             if let Err(report) = launched {
                 // A fatal Chrome failure can follow a Safari launch in the same
                 // `--launch` list; restore the system proxy before exiting.

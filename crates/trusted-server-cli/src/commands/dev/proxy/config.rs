@@ -549,14 +549,14 @@ fn default_chrome_user_data_dirs(
 }
 
 /// The default directories for the current user and environment.
-fn default_chrome_user_data_dirs_from_env() -> Vec<PathBuf> {
+pub(super) fn default_chrome_user_data_dirs_from_env() -> Vec<PathBuf> {
     directories::BaseDirs::new()
         .map(|dirs| default_chrome_user_data_dirs(|name| std::env::var_os(name), dirs.home_dir()))
         .unwrap_or_default()
 }
 
 /// Whether `path` names one of `defaults` after normalization.
-fn is_default_chrome_user_data_dir(path: &Path, defaults: &[PathBuf]) -> bool {
+pub(super) fn is_default_chrome_user_data_dir(path: &Path, defaults: &[PathBuf]) -> bool {
     let target = normalize_for_compare(path);
     defaults
         .iter()
@@ -1244,7 +1244,11 @@ mod tests {
     #[test]
     fn chrome_options_default_to_temporary_warn_only_launch() {
         let cfg = resolve_chrome_argv(&["--launch", "chrome"]).expect("should resolve");
-        assert_eq!(cfg.chrome, ChromeLaunchOptions::default());
+        assert_eq!(
+            cfg.chrome,
+            ChromeLaunchOptions::default(),
+            "should leave Chrome options empty"
+        );
         assert!(
             !cfg.chrome.is_strict(),
             "no Chrome options should keep warn-only launch"
@@ -1263,7 +1267,11 @@ mod tests {
         let expected = std::env::current_dir()
             .expect("should read working directory")
             .join("ts-chrome-profiles/example");
-        assert_eq!(cfg.chrome.user_data_dir, Some(expected));
+        assert_eq!(
+            cfg.chrome.user_data_dir,
+            Some(expected),
+            "should resolve against the working directory"
+        );
     }
 
     #[test]
@@ -1298,8 +1306,8 @@ mod tests {
             "--chrome-debug-port",
             "0",
         ])
-        .expect("port 0 for both should be accepted");
-        assert_eq!(cfg.chrome.debug_port, Some(0));
+        .expect("should accept port 0 for both");
+        assert_eq!(cfg.chrome.debug_port, Some(0), "should keep port 0");
     }
 
     #[test]
@@ -1322,7 +1330,7 @@ mod tests {
         let defaults = default_chrome_user_data_dirs_from_env();
         let default = defaults
             .first()
-            .expect("platform should list default directories");
+            .expect("should list platform default directories");
         let err = resolve_chrome_argv(&[
             "--launch",
             "chrome",
