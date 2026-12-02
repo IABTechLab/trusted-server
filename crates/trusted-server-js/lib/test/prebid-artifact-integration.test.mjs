@@ -333,8 +333,8 @@ describe('tsjs-prebid production artifacts', () => {
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
     // Trace lifecycle, identity capture, admitted request hooks, EC route
     // consent reporting and merging `ortb2.user.ext.eids` into the auction EIDs
-    // keep the shim below 68 KB: it measures 67,471 characters, 529 below the
-    // guard. Importing the separate Prebid runtime (above 200 KB) must fail this
+    // keep the shim below 68 KB. Importing the separate Prebid runtime
+    // (above 200 KB) must fail this
     // guard.
     expect(shimCode.length).toBeLessThan(68_000);
     expect(shimCode).toContain('markWinningBidAsUsed');

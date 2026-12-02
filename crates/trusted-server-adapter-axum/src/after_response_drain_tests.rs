@@ -13,7 +13,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -427,6 +427,73 @@ impl Drop for Running {
     }
 }
 
+fn read_probe_headers(socket: &mut TcpStream) {
+    socket
+        .set_nonblocking(false)
+        .expect("should receive probe headers on a blocking stream");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("should bound probe read");
+    let mut request = [0; 4096];
+    let mut received = 0;
+    loop {
+        assert!(
+            received < request.len(),
+            "should receive bounded probe headers"
+        );
+        let count = socket
+            .read(&mut request[received..])
+            .expect("should read probe headers");
+        assert!(
+            count > 0,
+            "should receive complete probe headers before EOF"
+        );
+        received += count;
+        if request[..received]
+            .windows(4)
+            .any(|part| part == b"\r\n\r\n")
+        {
+            break;
+        }
+    }
+}
+
+#[test]
+fn probe_waits_for_complete_fragmented_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("should bind probe control");
+    let mut client = TcpStream::connect(listener.local_addr().expect("should read probe address"))
+        .expect("should connect probe control");
+    let (mut accepted, _) = listener.accept().expect("should accept probe control");
+    // BSD inherits this mode from the fixture listener. Force it on every host.
+    accepted
+        .set_nonblocking(true)
+        .expect("should model inherited nonblocking mode");
+    let (finished, completion) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        read_probe_headers(&mut accepted);
+        finished
+            .send(())
+            .expect("should report complete probe headers");
+    });
+    client
+        .write_all(b"GET /scope HTTP/1.1\r\nHost: publisher.example.com")
+        .expect("should send initial header fragment");
+    assert!(
+        matches!(
+            completion.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "should wait for the complete HTTP request before responding"
+    );
+    client
+        .write_all(b"\r\n\r\n")
+        .expect("should complete probe headers");
+    completion
+        .recv_timeout(Duration::from_secs(1))
+        .expect("should receive the completed header signal");
+    worker.join().expect("should join probe control");
+}
+
 impl Running {
     fn start(delay: u64, budget: u64, enabled: bool, grace: u64) -> Self {
         let root = tempfile::tempdir().expect("should create runtime root");
@@ -443,11 +510,7 @@ impl Running {
         let worker = thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
                 if let Ok((mut socket, _)) = upstream.accept() {
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .expect("should bound probe read");
-                    let mut request = [0; 4096];
-                    let _ = socket.read(&mut request);
+                    read_probe_headers(&mut socket);
                     socket
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",

@@ -144,7 +144,7 @@ export class EcRouteClient {
       .then((response) => {
         // These statuses reject the request before consent reconciliation.
         // Retrying the same invalid barrier would strand every later choice.
-        rejected = [400, 413, 422].includes(response.status);
+        rejected = [400, 413].includes(response.status);
         return readResult(response);
       })
       .catch(() => undefined)
@@ -218,17 +218,21 @@ export function installEcRouteClient(
     () => {}
   );
   const discover = (): void => {
-    tcf.refresh();
+    tcf.discover();
     gpp.discover();
   };
+  const recover = (): void => {
+    tcf.refresh();
+    gpp.discover(true);
+  };
   const onLifecycle = (): void => {
-    discover();
+    recover();
     client.pump();
   };
   gpp.start();
   tcf.refresh();
   document.addEventListener('DOMContentLoaded', onLifecycle);
-  document.addEventListener('load', discover, true);
+  document.addEventListener('load', recover, true);
   document.addEventListener('visibilitychange', onLifecycle);
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) onLifecycle();

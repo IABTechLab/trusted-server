@@ -26,6 +26,7 @@ function record(value: unknown): value is Record<string, unknown> {
 /** Observes the existing CMP API. It does not install a CMP or synthesize consent. */
 export class GppConsentCapture {
   private api?: GppApi;
+  private readonly warnedApis = new WeakSet<GppApi>();
   private listenerId?: number;
   private registrationPending = false;
   private generation = 0;
@@ -33,7 +34,7 @@ export class GppConsentCapture {
   private stopped = false;
   private restoreProperty?: () => void;
   private readonly onScriptLoaded = () => {
-    this.discover();
+    this.discover(true);
   };
 
   /**
@@ -90,11 +91,11 @@ export class GppConsentCapture {
     return typeof this.target.__gpp === 'function';
   }
 
-  /** Discovers a replacement API or retries capture that never became active. */
-  discover(): void {
+  /** Discovers replacement APIs; lifecycle callers may retry an inactive capture. */
+  discover(retryInactive = false): void {
     if (
       this.target.__gpp !== this.api ||
-      (this.listenerId === undefined && !this.registrationPending)
+      (retryInactive && this.listenerId === undefined && !this.registrationPending)
     ) {
       this.refresh();
     }
@@ -170,9 +171,17 @@ export class GppConsentCapture {
         onEvent(returned, true);
       }
     } catch {
+      // A replacement can accept a forwarded registration without changing the
+      // generation. The retired caller then no longer owns its teardown.
+      if (
+        this.stopped ||
+        generation !== this.generation ||
+        (api !== this.api && this.listenerId !== undefined)
+      )
+        return;
       this.unsubscribe();
       this.onUnavailable();
-      log.warn('consent: GPP event subscription failed');
+      this.warn(api, 'consent: GPP event subscription failed');
     }
   }
 
@@ -214,9 +223,16 @@ export class GppConsentCapture {
         }
       }
     } catch {
+      if (this.stopped || api !== this.api || epoch !== this.snapshotEpoch) return;
       this.onUnavailable();
-      log.warn('consent: GPP state read failed');
+      this.warn(api, 'consent: GPP state read failed');
     }
+  }
+
+  private warn(api: GppApi, message: string): void {
+    if (this.warnedApis.has(api)) return;
+    this.warnedApis.add(api);
+    log.warn(message);
   }
 
   private consume(data: Record<string, unknown>): void {

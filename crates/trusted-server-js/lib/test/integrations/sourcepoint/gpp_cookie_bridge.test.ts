@@ -50,6 +50,27 @@ describe('Sourcepoint GPP cookie bridge', () => {
     vi.useRealTimers();
   });
 
+  it('recovers the same custom-accessor API on resource load without replacing the publisher getter', async () => {
+    let available = false;
+    const vendor = cmp(ready('synthetic-recovered-gpp'));
+    const api: typeof vendor.api = (...args) => {
+      if (!available) throw new Error('synthetic CMP not initialized');
+      return vendor.api(...args);
+    };
+    const getter = () => api;
+    Object.defineProperty(target, '__gpp', { configurable: true, get: getter });
+    module = await import('../../../src/integrations/sourcepoint');
+    expect(cookie('__gpp')).toBeUndefined();
+    available = true;
+    document.dispatchEvent(new Event('load'));
+    expect(Object.getOwnPropertyDescriptor(target, '__gpp')?.get).toBe(getter);
+    expect(cookie('__gpp')).toBe('synthetic-recovered-gpp');
+    expect(postedSnapshots()).toEqual([
+      { gppString: 'synthetic-recovered-gpp', applicableSections: [7] },
+    ]);
+    expect(vendor.listeners.size).toBe(1);
+  });
+
   it('uses the ready API rather than another property’s stale localStorage record', async () => {
     localStorage.setItem(
       '_sp_user_consent_old',

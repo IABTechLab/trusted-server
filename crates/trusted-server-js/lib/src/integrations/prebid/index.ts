@@ -32,12 +32,12 @@ import type { AuctionSlot, TsjsApi } from '../../core/types';
 import { getActiveTraceCollector, prepareTraceAuctionRequest } from '../../trace/runtime';
 import { createTracePending, type TracePendingHandle } from '../../trace/pending';
 
-import { TcfListener } from './tcf_listener';
 import { installEcRouteClient, validEcRoute } from './ec_route';
 import { mergeIdentityMirror, readMirror, type MirrorEid } from './identity';
 import { installNativeIdCapture } from './native_capture';
 import { MAX_OPENRTB_ATYPE } from './openrtb';
 import { isPubcidOptedOut, syncPubcidOptOut } from './pubcid_optout';
+import { TcfListener } from './tcf_listener';
 import {
   PREBID_USER_ID_MODULE_REGISTRY,
   userIdConfigNameAliases,

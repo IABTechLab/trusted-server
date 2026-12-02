@@ -94,13 +94,15 @@ navigation. A future migration must move both reporters onto one queue and
 define identity minting and null-clear behavior together.
 
 Each report is a `POST` with the CMP's TC string (when GDPR applies) and GPP
-string, with at most 32 applicable GPP section IDs. Reports are sent in order, one at a time. A newer grant replaces a
-grant still waiting to be sent, but a possible withdrawal is never replaced:
+string, with at most 32 applicable GPP section IDs. Reports are sent in order,
+one at a time. A newer grant replaces a grant still waiting to be sent, but a
+possible withdrawal is never replaced:
 it is sent after the call in flight and before any later change. A failed
 withdrawal is resent on the next consent change, focus or visibility change;
 a failed grant is dropped until the CMP reports again. Validation rejections
-(400, 413 or 422) discard the rejected report while keeping IDs suppressed, so
-a later valid decision can reach the route. The browser also rejects reports
+(400 or 413) discard the rejected report while keeping IDs suppressed, so
+a later valid decision can reach the route. Other statuses, including 422,
+leave delivery uncertain. The browser also rejects reports
 over the route's 8 KiB per-signal or 16 KiB total-body limits before fetch, so a
 local keepalive quota failure cannot strand a later decision.
 

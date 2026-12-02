@@ -278,67 +278,132 @@ describe('EC route consent reporting through the Prebid integration', () => {
     ).toBeUndefined();
   });
 
-  it.each(['tcf', 'gpp'])(
-    'recovers an unchanged %s API after startup failure on a lifecycle event',
-    async (kind) => {
+  it.each([
+    { kind: 'tcf', failure: 'refuse' },
+    { kind: 'tcf', failure: 'throw' },
+    { kind: 'gpp', failure: 'refuse' },
+    { kind: 'gpp', failure: 'throw' },
+  ])(
+    'bounds discovery after $kind $failure and preserves lifecycle recovery',
+    async ({ kind, failure }) => {
       let ready = false;
-      let gppString = contract.cases[6].body.gppString!;
-      let applicableSections = contract.cases[6].body.applicableSections!;
       const listeners = new Set<TcfCallback>();
+      const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const api = vi.fn((command: string, versionOrCallback: unknown, callback?: TcfCallback) => {
-        if (!ready) throw new Error('CMP not initialized');
-        if (kind === 'tcf') {
-          if (command === 'addEventListener') listeners.add(callback!);
-        } else {
-          const cb = versionOrCallback as (data: unknown, success: boolean) => void;
-          if (command === 'ping')
-            cb(
-              {
-                gppVersion: '1.1',
-                signalStatus: 'ready',
-                gppString,
-                applicableSections,
-              },
-              true
-            );
-          if (command === 'addEventListener') {
-            listeners.add(cb);
+        if (command === 'removeEventListener') return;
+        const cb = kind === 'tcf' ? callback! : (versionOrCallback as TcfCallback);
+        if (!ready) {
+          if (failure === 'throw') throw new Error('synthetic CMP unavailable');
+          cb(kind === 'tcf' ? { listenerId: 1 } : undefined, false);
+          return;
+        }
+        if (command === 'addEventListener') {
+          listeners.add(cb);
+          if (kind === 'gpp')
             cb({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
-          }
+        } else if (command === 'ping') {
+          cb(
+            {
+              gppVersion: '1.1',
+              signalStatus: 'ready',
+              gppString: contract.cases[6].body.gppString,
+              applicableSections: contract.cases[6].body.applicableSections,
+            },
+            true
+          );
         }
       });
       page[kind === 'tcf' ? '__tcfapi' : '__gpp'] = api;
       await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });
-      expect(calls).toHaveLength(0);
+      const attempts = api.mock.calls.length;
+      expect(attempts, 'should attempt capture at installation').toBeGreaterThan(0);
+      const warningCount = warnings.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(api, 'capture ticks must only discover a different API').toHaveBeenCalledTimes(
+        attempts
+      );
+      expect(warnings).toHaveBeenCalledTimes(warningCount);
       ready = true;
       document.dispatchEvent(new Event('visibilitychange'));
       if (kind === 'tcf') for (const cb of listeners) cb({ ...granted, listenerId: 1 }, true);
-      expect(calls).toHaveLength(1);
-      document.dispatchEvent(new Event('visibilitychange'));
-      expect(listeners.size).toBe(1);
+      expect(calls, 'same-function recovery must reach the actual route POST').toHaveLength(1);
       calls[0].resolve(Response.json({ v: 1, eids: [routeId] }));
       await settle();
-      if (kind === 'tcf')
-        for (const cb of listeners)
-          cb(
-            { ...granted, tcString: 'CPwithdraw.AA', purpose: { consents: {} }, listenerId: 1 },
-            true
-          );
-      else {
-        gppString = contract.cases[7].body.gppString!;
-        applicableSections = contract.cases[7].body.applicableSections!;
-        for (const cb of listeners) cb({ eventName: 'sectionChange' }, true);
-      }
-      expect(calls).toHaveLength(2);
-      expect(JSON.parse(calls[1].body)).toEqual(
-        kind === 'tcf' ? { tcString: 'CPwithdraw.AA' } : { gppString, applicableSections }
-      );
-      const wrapped = (window as unknown as { pbjs: { requestBids: (o: unknown) => unknown } })
-        .pbjs;
-      wrapped.requestBids({});
-      expect(lastAuctionEids()).toBeUndefined();
+      expect(listeners.size, 'recovery must install exactly one listener').toBe(1);
     }
   );
+
+  it.each(
+    ['tcf', 'gpp'].flatMap((kind) =>
+      ['load', 'DOMContentLoaded', 'visibilitychange', 'pageshow'].map((event) => ({ kind, event }))
+    )
+  )('recovers an unchanged $kind API after startup failure on $event', async ({ kind, event }) => {
+    let ready = false;
+    let gppString = contract.cases[6].body.gppString!;
+    let applicableSections = contract.cases[6].body.applicableSections!;
+    const listeners = new Set<TcfCallback>();
+    const api = vi.fn((command: string, versionOrCallback: unknown, callback?: TcfCallback) => {
+      if (!ready) throw new Error('CMP not initialized');
+      if (kind === 'tcf') {
+        if (command === 'addEventListener') listeners.add(callback!);
+      } else {
+        const cb = versionOrCallback as (data: unknown, success: boolean) => void;
+        if (command === 'ping')
+          cb(
+            {
+              gppVersion: '1.1',
+              signalStatus: 'ready',
+              gppString,
+              applicableSections,
+            },
+            true
+          );
+        if (command === 'addEventListener') {
+          listeners.add(cb);
+          cb({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+        }
+      }
+    });
+    page[kind === 'tcf' ? '__tcfapi' : '__gpp'] = api;
+    await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });
+    expect(calls).toHaveLength(0);
+    const attempts = api.mock.calls.length;
+    ready = true;
+    window.dispatchEvent(new Event('focus'));
+    expect(api, 'focus pumps queued reports without retrying CMP capture').toHaveBeenCalledTimes(
+      attempts
+    );
+    const recover = (): void => {
+      if (event === 'pageshow')
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      else document.dispatchEvent(new Event(event));
+    };
+    recover();
+    if (kind === 'tcf') for (const cb of listeners) cb({ ...granted, listenerId: 1 }, true);
+    expect(calls).toHaveLength(1);
+    recover();
+    expect(listeners.size).toBe(1);
+    calls[0].resolve(Response.json({ v: 1, eids: [routeId] }));
+    await settle();
+    if (kind === 'tcf')
+      for (const cb of listeners)
+        cb(
+          { ...granted, tcString: 'CPwithdraw.AA', purpose: { consents: {} }, listenerId: 1 },
+          true
+        );
+    else {
+      gppString = contract.cases[7].body.gppString!;
+      applicableSections = contract.cases[7].body.applicableSections!;
+      for (const cb of listeners) cb({ eventName: 'sectionChange' }, true);
+    }
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(calls[1].body)).toEqual(
+      kind === 'tcf' ? { tcString: 'CPwithdraw.AA' } : { gppString, applicableSections }
+    );
+    const wrapped = (window as unknown as { pbjs: { requestBids: (o: unknown) => unknown } }).pbjs;
+    wrapped.requestBids({});
+    expect(lastAuctionEids()).toBeUndefined();
+  });
 
   it('discovers a CMP that appears after install on the capture tick', async () => {
     await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });
