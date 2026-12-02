@@ -73,7 +73,7 @@ Scope writes to installation resource ARNs, DNS names, prefixes and supported ta
 
 The workload creates separate task and execution roles with the policies in `iam.tf`. In publisher-preserving CloudFront mode, the deployment principal needs `secretsmanager:GetSecretValue` for the exact configured forwarder ARN/version and any required KMS decryption. Other application values and the Agent token remain runtime-only reads; they do not enter Terraform. Secret seeding, browser credential retrieval, certificates, state infrastructure and permission-boundary ownership can remain with separate owners. Existing SCP, boundary, resource and endpoint-policy denies still apply.
 
-See [S3 backend permissions](https://developer.hashicorp.com/terraform/language/backend/s3#s3-bucket-permissions) and [IAM PassRole](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html).
+See [S3 backend permissions](https://developer.hashicorp.com/terraform/language/backend/s3#s3-bucket-permissions) and [IAM PassRole](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html). <!-- allow-domain: developer.hashicorp.com, docs.aws.amazon.com -->
 
 ## Ordered configuration handoff
 
