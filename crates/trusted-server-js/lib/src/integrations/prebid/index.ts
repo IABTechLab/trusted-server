@@ -3190,17 +3190,17 @@ let nativeCaptureFailureWarned = false;
  * backend ingestion and auction fallback on later requests. Identity capture
  * excludes configured EIDs and writes only changed native values.
  */
-function syncPrebidEidsCookie(nativeOnly = false): void {
+function syncPrebidEidsCookie(identityCapture = false): void {
   const currentValue = (): string | undefined =>
     document.cookie
       .split('; ')
       .find((part) => part.startsWith(`${EID_COOKIE_NAME}=`))
       ?.slice(EID_COOKIE_NAME.length + 1);
   const clearStale = (): void => {
-    if (!nativeOnly || currentValue() !== undefined) clearPrebidEidsCookie();
+    if (!identityCapture || currentValue() !== undefined) clearPrebidEidsCookie();
   };
   try {
-    const eids = collectAuctionEids(nativeOnly);
+    const eids = collectAuctionEids(identityCapture);
     const payload = eids ? fitAuctionEidsToCookie(eids) : undefined;
     if (!payload) {
       clearStale();
@@ -3208,16 +3208,16 @@ function syncPrebidEidsCookie(nativeOnly = false): void {
       return;
     }
     const encoded = btoa(JSON.stringify(payload));
-    if (!nativeOnly || encoded !== currentValue()) {
+    if (!identityCapture || encoded !== currentValue()) {
       document.cookie = `${EID_COOKIE_NAME}=${encoded}; Path=/; Secure; SameSite=Lax; Max-Age=${EID_COOKIE_MAX_AGE}`;
       log.debug(`[tsjs-prebid] synced ${payload.length} EID sources to cookie`);
     }
     nativeCaptureFailureWarned = false;
   } catch (err) {
-    if (!nativeOnly || !nativeCaptureFailureWarned) {
+    if (!identityCapture || !nativeCaptureFailureWarned) {
       log.warn('[tsjs-prebid] failed to sync EIDs cookie', err);
     }
-    if (nativeOnly) {
+    if (identityCapture) {
       nativeCaptureFailureWarned = true;
       try {
         clearStale();
