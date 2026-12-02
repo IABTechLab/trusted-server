@@ -97,12 +97,13 @@ describe('GPP API capture', () => {
     target.__gpp = vendor.api;
     capture.start();
     expect(onConsent).not.toHaveBeenCalled();
-    expect(onUnavailable).toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
     vendor.change(ready(), 'signalStatus');
     expect(onConsent).toHaveBeenCalledWith({
       gppString: 'synthetic-gpp-allow',
       applicableSections: [7],
     });
+    expect(onUnavailable).not.toHaveBeenCalled();
   });
 
   it('captures same-tab restrictive changes without focus or reload', () => {
@@ -122,9 +123,20 @@ describe('GPP API capture', () => {
     capture.start();
     onConsent.mockClear();
     onUnavailable.mockClear();
-    vendor.change({ ...ready(), signalStatus: 'not ready' });
+    vendor.change(ready('', []));
     expect(onUnavailable).toHaveBeenCalledOnce();
     expect(onConsent).not.toHaveBeenCalled();
+  });
+
+  it('keeps the last decision when a ready CMP transitions to not ready', () => {
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    capture.start();
+    onConsent.mockClear();
+    onUnavailable.mockClear();
+    vendor.change({ ...ready(), signalStatus: 'not ready' });
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -166,10 +178,83 @@ describe('GPP API capture', () => {
     };
     capture.start();
     expect(onConsent).not.toHaveBeenCalled();
-    expect(onUnavailable).toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
     target.__gpp = cmp().api;
     expect(onConsent).toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
   });
+
+  it('waits without reporting unavailable while listener registration is pending', () => {
+    let listener: Callback | undefined;
+    target.__gpp = (command, callback) => {
+      if (command === 'ping') callback(ready(), true);
+      if (command === 'addEventListener') listener = callback;
+    };
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
+    listener!({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+    expect(onConsent).toHaveBeenCalledOnce();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+    expect(onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it('hands off a pending stub subscription to the real CMP without reporting unavailable', () => {
+    const queued: Array<[string, Callback, number | undefined]> = [];
+    target.__gpp = (command, callback, parameter) => {
+      if (command === 'ping') {
+        callback({ ...ready(), cmpStatus: 'stub', signalStatus: 'not ready' }, true);
+      } else {
+        queued.push([command, callback, parameter]);
+      }
+    };
+    capture.start();
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    for (const [command, callback, parameter] of queued) vendor.api(command, callback, parameter);
+    expect(onUnavailable).not.toHaveBeenCalled();
+    expect(vendor.listeners.size).toBe(1);
+    expect(onConsent).toHaveBeenCalledOnce();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+  });
+
+  it.each(['stub', 'loading', 'error'] as const)(
+    'waits without reporting unavailable when GPP 1.0 cmpStatus is %s',
+    (initialStatus) => {
+      let cmpStatus: string = initialStatus;
+      let listener: Callback | undefined;
+      const getGppData = vi.fn(() => ({
+        gppString: 'synthetic-legacy-gpp',
+        applicableSections: [7],
+      }));
+      target.__gpp = (command, callback) => {
+        if (command === 'ping') return { gppVersion: '1.0', cmpStatus };
+        if (command === 'getGPPData') return getGppData();
+        if (command === 'addEventListener') {
+          listener = callback;
+          return { eventName: 'listenerRegistered', listenerId: 1, data: true };
+        }
+      };
+      capture.start();
+      expect(onConsent).not.toHaveBeenCalled();
+      expect(onUnavailable).not.toHaveBeenCalled();
+      expect(getGppData).not.toHaveBeenCalled();
+      cmpStatus = 'loaded';
+      listener!({ eventName: 'cmpStatus' });
+      expect(onConsent).toHaveBeenCalledOnce();
+      expect(onConsent).toHaveBeenLastCalledWith({
+        gppString: 'synthetic-legacy-gpp',
+        applicableSections: [7],
+      });
+      expect(onUnavailable).not.toHaveBeenCalled();
+    }
+  );
 
   it('uses synchronous API 1.0 getGPPData only after discovering that version', () => {
     let state = { gppString: 'synthetic-legacy-gpp', applicableSections: [7] };

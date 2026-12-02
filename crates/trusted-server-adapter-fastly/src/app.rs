@@ -5414,8 +5414,8 @@ mod tests {
     fn consent_update_request(origin: &str) -> edgezero_core::http::Request {
         let mut request = request_builder()
             .method(Method::POST)
-            .uri("https://test-publisher.com/_ts/consent")
-            .header(header::HOST, "test-publisher.com")
+            .uri("https://publisher.example.com/_ts/consent")
+            .header(header::HOST, "publisher.example.com")
             .header(header::ORIGIN, origin)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"gppString":null,"applicableSections":[]}"#))
@@ -5501,7 +5501,7 @@ mod tests {
 
             let response = route_through(
                 &router,
-                consent_update_request("https://test-publisher.com"),
+                consent_update_request("https://publisher.example.com"),
                 &origin,
             );
 

@@ -36,6 +36,12 @@ export class GppConsentCapture {
     this.discover();
   };
 
+  /**
+   * @param target Window carrying `__gpp`.
+   * @param onConsent Called with each valid snapshot from a ready CMP.
+   * @param onUnavailable Called only when a ready or loaded CMP holds no valid
+   *   GPP data, a GPP command fails or throws, or the API is removed.
+   */
   constructor(
     private readonly target: GppWindow,
     private readonly onConsent: (consent: GppConsent) => void,
@@ -181,28 +187,28 @@ export class GppConsentCapture {
         return;
       }
       if (this.listenerId === undefined) {
+        // Pending registration carries no newer decision; keep the existing mirror.
         if (!this.registrationPending) this.subscribe(api, data.gppVersion);
-        if (this.listenerId === undefined) this.onUnavailable();
         return;
       }
       if (data.gppVersion === '1.0') {
         // API 1.0 has synchronous getGPPData, not the 1.1 ready ping snapshot.
-        if (data.cmpStatus !== 'loaded') {
-          this.onUnavailable();
-          return;
-        }
+        // Non-loaded states (stub, loading, error) keep the existing mirror.
+        if (data.cmpStatus !== 'loaded') return;
         const legacy = api.call(this.target, 'getGPPData', () => {});
         if (record(legacy)) this.consume(legacy);
         else this.onUnavailable();
-      } else if (data.signalStatus === 'ready') this.consume(data);
-      else this.onUnavailable();
+      } else if (data.signalStatus === 'ready') {
+        this.consume(data);
+      }
     };
     try {
       const returned = api.call(this.target, 'ping', onPing);
       if (!callbackCalled && record(returned)) {
         if (returned.gppVersion === '1.0') onPing(returned, true);
         else if (returned.gppVersion === '1.1' && epoch === this.snapshotEpoch) {
-          this.onUnavailable();
+          // A synchronous 1.1 stub return carries no ready decision; subscribe
+          // without granting or clearing the existing mirror.
           if (this.listenerId === undefined && !this.registrationPending)
             this.subscribe(api, '1.1');
         }
