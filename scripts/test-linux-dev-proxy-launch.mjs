@@ -12,9 +12,11 @@
 //      /json/version and CDP, and the fixture's persistent cookie is stored.
 //   2. A second proxy on the same directory exits non-zero with the in-use
 //      message and opens no window.
-//   3. After Browser.close the profile lock is released, and a relaunch on the
-//      same directory still has the cookie and sends it to the fixture.
-//   4. After Chrome is killed with SIGKILL, the stale lock does not block the
+//   3. After Browser.close the profile lock is released. A relaunch on the same
+//      directory with a fixed debug port reports that port, and its first
+//      request already sends the cookie the fixture issued only to launch 1.
+//   4. Chrome outlives the proxy and still answers CDP.
+//   5. After Chrome is killed with SIGKILL, the stale lock does not block the
 //      next launch.
 //
 // Requires a built `ts` (`cargo build_cli_linux`), `certutil`, a native Chrome
@@ -26,6 +28,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -137,10 +140,13 @@ if (wayland && !path.isAbsolute(wayland) && process.env.XDG_RUNTIME_DIR) {
 
 // The upstream fixture sets a persistent cookie and records Cookie headers.
 const cookieHeaders = []
+// Only the first launch may receive the cookie, so a relaunch can only send it
+// back if the kept profile stored it.
+let issueCookie = true
 const fixture = http.createServer((request, response) => {
   const header = request.headers.cookie ?? ''
   cookieHeaders.push(header)
-  if (!header.includes(`${COOKIE}=`)) {
+  if (issueCookie && !header.includes(`${COOKIE}=`)) {
     response.setHeader(
       'Set-Cookie',
       `${COOKIE}=1; Max-Age=86400; Path=/; Secure`
@@ -299,6 +305,14 @@ async function closeBrowser(cdp) {
   )
 }
 
+async function freePort() {
+  const server = net.createServer()
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  await new Promise((resolve) => server.close(resolve))
+  return port
+}
+
 function lockPid() {
   return Number(fs.readlinkSync(lockPath).split('-').pop())
 }
@@ -337,25 +351,50 @@ try {
   )
   console.log('in-use: refused')
 
-  // 3. Clean close, then relaunch: the cookie persists and is sent.
+  // 3. Clean close, then relaunch on a fixed debug port: the cookie persists
+  // and the first request already sends it.
   await closeBrowser(firstCdp)
   await stopProxy(first)
+  issueCookie = false
   const requestsBefore = cookieHeaders.length
-  const third = startProxy('launch-2', keptArgs)
-  const { cdp: thirdCdp } = await attachAndCheck(await waitForEndpoint(third))
-  await waitFor('fixture received the kept cookie', () =>
-    cookieHeaders
-      .slice(requestsBefore)
-      .some((header) => header.includes(`${COOKIE}=1`))
+  const fixedPort = await freePort()
+  const third = startProxy('launch-2', [
+    '--chrome-user-data-dir',
+    profile,
+    '--chrome-debug-port',
+    String(fixedPort),
+  ])
+  const thirdEndpoint = await waitForEndpoint(third)
+  assert.equal(
+    thirdEndpoint.http,
+    `http://127.0.0.1:${fixedPort}`,
+    'should report the requested fixed port'
   )
-  console.log('relaunch: cookie kept')
+  const { cdp: thirdCdp } = await attachAndCheck(thirdEndpoint)
+  await waitFor(
+    'first request after relaunch',
+    () => cookieHeaders.length > requestsBefore
+  )
+  assert(
+    cookieHeaders[requestsBefore].includes(`${COOKIE}=1`),
+    `first request after relaunch should send the kept cookie, got ${JSON.stringify(cookieHeaders.slice(requestsBefore))}`
+  )
+  console.log(`relaunch: cookie kept, fixed port ${fixedPort}`)
 
-  // 4. SIGKILL leaves a stale lock; the next launch must still start.
+  // 4. Chrome outlives the proxy and still answers CDP, even though its stderr
+  // went through the proxy.
   const pid = lockPid()
+  await stopProxy(third)
+  await delay(1_000)
+  assert(processAlive(pid), 'Chrome should outlive the proxy')
+  const { product } = await thirdCdp.send('Browser.getVersion')
+  assert.match(product, /Chrome\//)
+  console.log('proxy stopped: Chrome still running')
+
+  // 5. SIGKILL leaves a stale lock; the next launch must still start.
   process.kill(pid, 'SIGKILL')
   await waitFor('killed Chrome gone', () => !processAlive(pid), 15_000)
   thirdCdp.close()
-  await stopProxy(third)
   assert(fs.lstatSync(lockPath).isSymbolicLink(), 'stale lock should remain')
   const fourth = startProxy('launch-after-kill', keptArgs)
   const { cdp: fourthCdp } = await attachAndCheck(await waitForEndpoint(fourth))
