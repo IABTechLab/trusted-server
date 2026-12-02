@@ -137,7 +137,7 @@ These checks use synthetic inputs, not an AWS account. They do not establish
 cloud, publisher, auction, fleet, production security or image acceptance.
 Historical qualification reports are not packaged as current approval.
 
-Keep `RUST_LOG` at `info` or quieter around operator inputs. AWS dependency
+Keep `EDGEZERO__LOGGING__LEVEL` at `info` or quieter around operator inputs. AWS dependency
 DEBUG/TRACE events can expose credential-source metadata, ARNs or response
 bodies; AppConfig Agent diagnostics can include the request URL. This adapter
 does not suppress those dependency events. No deployment or live input switch is
