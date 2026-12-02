@@ -55,9 +55,6 @@ use crate::geo::GeoInfo;
 /// Number of deciseconds in one day (86 400 seconds × 10).
 const DECISECONDS_PER_DAY: u64 = 86_400 * 10;
 
-/// GPP section ID for EU TCF v2.
-const GPP_SECTION_ID_TCF_EU_V2: u16 = 2;
-
 static MISSING_GEO_WARNING_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Inputs to the consent processing pipeline.
@@ -107,7 +104,11 @@ pub fn build_consent_context(input: &ConsentPipelineInput<'_>) -> ConsentContext
             .raw_gpp_sid
             .as_deref()
             .and_then(gpp::parse_gpp_sid_cookie);
-        let gpp_section_ids = applicable_sections.clone();
+        // Proxy mode never decodes `__gpp`, so there is no header to fall back
+        // to; normalize the CMP list the same way decode mode does.
+        let applicability = gpp::classify_applicable_sections(applicable_sections.as_deref());
+        let gpp_section_ids =
+            gpp::resolve_gpp_section_ids(&applicability, applicable_sections.as_deref(), None);
         let gdpr_applies =
             has_eu_tcf_signal(signals.raw_tc_string.is_some(), gpp_section_ids.as_deref());
         log::debug!("Consent proxy mode: jurisdiction={jur}, skipping decode");
@@ -243,19 +244,11 @@ pub fn build_context_from_signals(signals: &RawConsentSignals) -> ConsentContext
 
     // Resolve governing GPP section IDs from `__gpp_sid`, falling back to the
     // decoded GPP header when `__gpp_sid` is absent or `[0]`.
-    let gpp_section_ids = match &applicability {
-        gpp::GppApplicability::NoneApplicable => Some(vec![-1]),
-        gpp::GppApplicability::Explicit(ids) => Some(ids.iter().copied().map(i32::from).collect()),
-        gpp::GppApplicability::FallbackToHeader => decoded_gpp
-            .as_ref()
-            .map(|g| g.section_ids.iter().copied().map(i32::from).collect())
-            .or_else(|| {
-                applicable_sections
-                    .as_ref()
-                    .filter(|ids| ids.iter().all(|&id| id == 0))
-                    .cloned()
-            }),
-    };
+    let gpp_section_ids = gpp::resolve_gpp_section_ids(
+        &applicability,
+        applicable_sections.as_deref(),
+        decoded_gpp.as_ref().map(|g| g.section_ids.as_slice()),
+    );
 
     // GDPR applies when an EU TCF signal is present via standalone TC string
     // or via governing GPP section ID 2.
@@ -290,7 +283,39 @@ pub fn build_context_from_signals(signals: &RawConsentSignals) -> ConsentContext
 #[must_use]
 fn has_eu_tcf_signal(raw_tc_present: bool, gpp_section_ids: Option<&[i32]>) -> bool {
     raw_tc_present
-        || gpp_section_ids.is_some_and(|ids| ids.contains(&i32::from(GPP_SECTION_ID_TCF_EU_V2)))
+        || gpp_section_ids
+            .is_some_and(|ids| ids.contains(&i32::from(gpp::GPP_SECTION_ID_TCF_EU_V2)))
+}
+
+/// Returns the `(regs.gpp, regs.gpp_sid)` values to forward in `OpenRTB` regs.
+///
+/// When the outgoing `regs.gdpr` signal is `1` outside a US-state jurisdiction
+/// but the governing GPP sections exclude EU TCF (for example `[7]`, `[-1]`, or
+/// `[0]`), both GPP fields are omitted. Prebid Server (PBS-Go `gdpr.GetGDPR`)
+/// treats a non-empty `regs.gpp_sid` as authoritative and would otherwise
+/// report "GDPR does not apply", skipping per-vendor TCF enforcement. Dropping
+/// `regs.gpp` as well prevents PBS from substituting a GPP-embedded TCF section
+/// for `user.consent`.
+///
+/// US-state requests keep their GPP fields: there `regs.gdpr = 1` only reflects
+/// a standalone TC cookie from a CMP that uses TCF in the US, and the CMP's
+/// declared US section is the governing signal PBS should apply.
+#[must_use]
+pub(crate) fn regs_gpp_fields(
+    ctx: &ConsentContext,
+    gdpr: Option<bool>,
+) -> (Option<String>, Option<Vec<i32>>) {
+    if gdpr == Some(true)
+        && !matches!(ctx.jurisdiction, jurisdiction::Jurisdiction::UsState(_))
+        && gpp::gpp_sid_excludes_tcf_eu(ctx.gpp_section_ids.as_deref())
+    {
+        log::debug!(
+            "Omitting regs.gpp and regs.gpp_sid: governing GPP sections {:?} exclude TCF EU while GDPR applies",
+            ctx.gpp_section_ids
+        );
+        return (None, None);
+    }
+    (ctx.raw_gpp_string.clone(), ctx.gpp_section_ids.clone())
 }
 
 /// Returns the effective decoded TCF consent for enforcement decisions.
@@ -1821,20 +1846,24 @@ mod tests {
     }
 
     #[test]
-    fn proxy_mode_preserves_gpp_sid_sentinels_and_standalone_tc_gdpr() {
+    fn proxy_mode_normalizes_gpp_sid_like_decode_mode() {
         let req = build_request();
         let config = ConsentConfig {
             mode: ConsentMode::Proxy,
             ..ConsentConfig::default()
         };
 
-        for (cookie, expected_sids, expected_gdpr) in [
-            ("__gpp_sid=-1", Some(vec![-1]), false),
-            ("__gpp_sid=0", Some(vec![0]), false),
-            ("__gpp_sid=7", Some(vec![7]), false),
-            ("__gpp_sid=2,6", Some(vec![2, 6]), true),
+        for (cookie, expected_applicable, expected_sids, expected_gdpr) in [
+            ("__gpp_sid=-1", Some(vec![-1]), Some(vec![-1]), false),
+            ("__gpp_sid=0", Some(vec![0]), Some(vec![0]), false),
+            ("__gpp_sid=7", Some(vec![7]), Some(vec![7]), false),
+            ("__gpp_sid=2,6", Some(vec![2, 6]), Some(vec![2, 6]), true),
+            ("__gpp_sid=-1,7", Some(vec![-1, 7]), Some(vec![7]), false),
+            ("__gpp_sid=-1,2", Some(vec![-1, 2]), Some(vec![2]), true),
+            ("__gpp_sid=-1,0", Some(vec![-1, 0]), None, false),
             (
                 "euconsent-v2=CPXxGfAPXxGfA; __gpp_sid=7",
+                Some(vec![7]),
                 Some(vec![7]),
                 true,
             ),
@@ -1847,12 +1876,12 @@ mod tests {
                 geo: None,
             });
             assert_eq!(
-                ctx.applicable_sections, expected_sids,
-                "proxy mode should store applicable_sections for {cookie:?}"
+                ctx.applicable_sections, expected_applicable,
+                "proxy mode should store raw applicable_sections for {cookie:?}"
             );
             assert_eq!(
                 ctx.gpp_section_ids, expected_sids,
-                "proxy mode should forward gpp_section_ids for {cookie:?}"
+                "proxy mode should normalize gpp_section_ids for {cookie:?}"
             );
             assert_eq!(
                 ctx.gdpr_applies, expected_gdpr,
@@ -1922,6 +1951,34 @@ mod tests {
         assert!(
             !allows_eid_persistence(&ctx),
             "applicable section 2 with no decoded TCF should fail closed on EIDs"
+        );
+    }
+
+    #[test]
+    fn stale_gpp_sid_disjoint_from_header_governs_and_fails_closed_under_gdpr_geo() {
+        // A stale `__gpp_sid=7` left behind after a CMP migration overrides a
+        // fresh TCF-only GPP header. The mismatch is logged; EU traffic fails
+        // closed rather than silently using the inapplicable header section.
+        let gpp_string = super::gpp::tests::gpp_with_sections(&[(
+            2,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )]);
+        let mut ctx = build_context_from_signals(&RawConsentSignals {
+            raw_gpp_string: Some(gpp_string),
+            raw_gpp_sid: Some("7".to_owned()),
+            ..RawConsentSignals::default()
+        });
+        ctx.jurisdiction = Jurisdiction::Gdpr;
+
+        assert_eq!(ctx.gpp_section_ids, Some(vec![7]));
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|g| g.eu_tcf.is_none()),
+            "disjoint __gpp_sid should skip header TCF section"
+        );
+        assert!(!ctx.gdpr_applies);
+        assert!(
+            !consent_allows_server_side_auction(&ctx),
+            "Gdpr geo with no applicable TCF should block auction"
         );
     }
 }

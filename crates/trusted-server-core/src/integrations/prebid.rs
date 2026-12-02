@@ -3124,8 +3124,7 @@ impl PrebidAuctionProvider {
         // backward compatibility with older exchanges. Extract top-level
         // values first, then clone once into the ext to avoid extra copies.
         let us_privacy = ctx.raw_us_privacy.clone();
-        let gpp = ctx.raw_gpp_string.clone();
-        let gpp_sid = ctx.gpp_section_ids.clone();
+        let (gpp, gpp_sid) = crate::consent::regs_gpp_fields(ctx, gdpr);
 
         // RegsExt uses u8 for GDPR (Prebid convention) while the top-level
         // Regs uses bool (OpenRTB proto). Map accordingly.
@@ -6553,6 +6552,122 @@ external_bundle_sri = "sha384-AAAA"
     }
 
     #[test]
+    fn build_regs_omits_gpp_fields_when_gdpr_applies_but_gpp_sid_excludes_tcf() {
+        // PBS-Go treats a non-empty regs.gpp_sid without section 2 as "GDPR
+        // does not apply" and ignores regs.gdpr = 1, which would disable its
+        // per-vendor TCF enforcement. Omit both GPP fields in that case.
+        for (sids, jurisdiction, gdpr_applies) in [
+            (
+                vec![-1],
+                crate::consent::jurisdiction::Jurisdiction::Gdpr,
+                true,
+            ),
+            (
+                vec![7],
+                crate::consent::jurisdiction::Jurisdiction::Gdpr,
+                true,
+            ),
+            (
+                vec![0],
+                crate::consent::jurisdiction::Jurisdiction::Gdpr,
+                true,
+            ),
+            (
+                vec![7],
+                crate::consent::jurisdiction::Jurisdiction::Gdpr,
+                false,
+            ),
+            (
+                vec![7],
+                crate::consent::jurisdiction::Jurisdiction::Unknown,
+                true,
+            ),
+            (
+                vec![-1],
+                crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                true,
+            ),
+        ] {
+            let ctx = ConsentContext {
+                raw_tc_string: gdpr_applies.then(|| "CPXxRfA".to_string()),
+                raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
+                gpp_section_ids: Some(sids.clone()),
+                gdpr_applies,
+                jurisdiction: jurisdiction.clone(),
+                ..Default::default()
+            };
+
+            let regs = PrebidAuctionProvider::build_regs(Some(&ctx))
+                .expect("should produce regs for GDPR context");
+
+            assert_eq!(
+                regs.gdpr,
+                Some(true),
+                "should keep gdpr=1 for {sids:?} {jurisdiction:?}"
+            );
+            assert!(
+                regs.gpp.is_none(),
+                "should omit regs.gpp for {sids:?} {jurisdiction:?}"
+            );
+            assert!(
+                regs.gpp_sid.is_empty(),
+                "should omit regs.gpp_sid for {sids:?} {jurisdiction:?}"
+            );
+            let ext = regs
+                .ext
+                .as_ref()
+                .expect("should mirror fields into regs.ext");
+            assert_eq!(ext.get("gdpr"), Some(&serde_json::json!(1)));
+            assert!(
+                ext.get("gpp").is_none() && ext.get("gpp_sid").is_none(),
+                "should omit regs.ext GPP fields for {sids:?} {jurisdiction:?}"
+            );
+        }
+
+        // US-state requests with a standalone TC cookie (CMPs using TCF in the
+        // US) keep the CMP-declared US section so PBS applies US rules.
+        for sids in [vec![7], vec![-1]] {
+            let us_tcf = ConsentContext {
+                raw_tc_string: Some("CPXxRfA".to_string()),
+                raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
+                gpp_section_ids: Some(sids.clone()),
+                gdpr_applies: true,
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::UsState("CA".to_owned()),
+                ..Default::default()
+            };
+            let regs = PrebidAuctionProvider::build_regs(Some(&us_tcf))
+                .expect("should produce regs for US TCF context");
+            assert_eq!(regs.gdpr, Some(true));
+            assert_eq!(
+                regs.gpp.as_deref(),
+                Some("DBACNYA~CPXxRfA"),
+                "US-state request should keep regs.gpp for {sids:?}"
+            );
+            assert_eq!(
+                regs.gpp_sid, sids,
+                "US-state request should keep regs.gpp_sid for {sids:?}"
+            );
+        }
+
+        let tcf_applicable = ConsentContext {
+            raw_tc_string: Some("CPXxRfA".to_string()),
+            raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
+            gpp_section_ids: Some(vec![2, 7]),
+            gdpr_applies: true,
+            jurisdiction: crate::consent::jurisdiction::Jurisdiction::Gdpr,
+            ..Default::default()
+        };
+        let regs = PrebidAuctionProvider::build_regs(Some(&tcf_applicable))
+            .expect("should produce regs for TCF-applicable GPP");
+        assert_eq!(regs.gpp.as_deref(), Some("DBACNYA~CPXxRfA"));
+        assert_eq!(
+            regs.gpp_sid,
+            vec![2, 7],
+            "should forward gpp_sid that includes section 2"
+        );
+    }
+
+    #[test]
     fn build_regs_sets_gdpr_true_from_jurisdiction() {
         // EU user with GPC but no TCF string — GDPR should still be flagged
         // based on jurisdiction alone.
@@ -6618,7 +6733,7 @@ external_bundle_sri = "sha384-AAAA"
             gdpr_applies: true,
             raw_us_privacy: Some("1YNN".to_string()),
             raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
-            gpp_section_ids: Some(vec![7]),
+            gpp_section_ids: Some(vec![2, 7]),
             jurisdiction: crate::consent::jurisdiction::Jurisdiction::Gdpr,
             ..Default::default()
         };
@@ -6654,10 +6769,10 @@ external_bundle_sri = "sha384-AAAA"
             "ext.gpp should mirror top-level"
         );
 
-        assert_eq!(regs.gpp_sid, vec![7i32]);
+        assert_eq!(regs.gpp_sid, vec![2i32, 7i32]);
         assert_eq!(
             ext.get("gpp_sid"),
-            Some(&serde_json::json!([7])),
+            Some(&serde_json::json!([2, 7])),
             "ext.gpp_sid should mirror top-level"
         );
     }

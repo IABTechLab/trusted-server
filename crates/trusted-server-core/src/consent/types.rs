@@ -119,9 +119,16 @@ pub struct ConsentContext {
     pub applicable_sections: Option<Vec<i32>>,
     /// Effective GPP section IDs forwarded in `regs.gpp_sid` and `regs.ext.gpp_sid`.
     ///
-    /// Derived authoritatively from [`applicable_sections`](Self::applicable_sections)
-    /// when explicit (`[-1]` or positive section IDs), falling back to decoded
-    /// `__gpp` header section IDs when absent or `[0]`.
+    /// Derived from [`applicable_sections`](Self::applicable_sections) when
+    /// explicit (`[-1]` or positive section IDs, with stray sentinels dropped),
+    /// falling back to decoded `__gpp` header section IDs when absent or `[0]`.
+    /// When no header is available (`__gpp` absent or undecodable, or proxy
+    /// mode), an all-`0` list is kept as received and other sentinel-only
+    /// lists resolve to `None`.
+    ///
+    /// Non-APS `OpenRTB` builders omit this list (and `regs.gpp`) when
+    /// `regs.gdpr = 1` outside a US-state jurisdiction but the list excludes
+    /// EU TCF section 2.
     pub gpp_section_ids: Option<Vec<i32>>,
     /// Raw US Privacy string from `us_privacy` cookie.
     pub raw_us_privacy: Option<String>,

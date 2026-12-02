@@ -140,6 +140,12 @@ Note: `gdpr_applies` is always `raw_tc_string.is_some() || gpp_section_ids.conta
 | invalid / absent | `"0"`                            | `Some([0])`           | `Some([0])`                        | `false`                                         | `None`                | `None`                     |
 | invalid / absent | `"-1,0"`                         | `Some([-1, 0])`       | `None`                             | `false`                                         | `None`                | `None`                     |
 | Proxy mode       | `"7"` / `"-1"` / `"0"` / `"2,6"` | `Some(...)`           | `Some(...)`                        | `raw_tc_string.is_some() \|\| ids.contains(&2)` | `None`                | `None`                     |
+| Proxy mode       | `"-1,7"` / `"-1,0"`              | `Some(...)`           | `Some([7])` / `None`               | `raw_tc_string.is_some() \|\| ids.contains(&2)` | `None`                | `None`                     |
+
+Proxy mode never decodes `__gpp`, so it resolves `gpp_section_ids` with the
+same `gpp::resolve_gpp_section_ids` helper as decode mode, with no header to
+fall back to (stray sentinels in mixed lists are dropped; `[0]` is kept as
+received; other sentinel-only lists resolve to `None`).
 
 ### Scoped GPP decoding
 
@@ -171,6 +177,11 @@ In `crates/trusted-server-core/src/consent/mod.rs`:
 - `integrations/prebid.rs`, `auction/openrtb.rs`, `integrations/aps.rs`, and
   `integrations/adserver_mock.rs` forward `ctx.gpp_section_ids` (`Option<Vec<i32>>`)
   as `regs.gpp_sid` and `regs.ext.gpp_sid`.
+- The Prebid Server and Standard profiles (`integrations/prebid.rs` and the
+  non-APS branch of `auction/openrtb.rs`) obtain `regs.gpp` and `regs.gpp_sid`
+  from `consent::regs_gpp_fields`, which omits both when `regs.gdpr = 1`
+  outside a US-state jurisdiction and `gpp_section_ids` excludes section 2
+  (see the PBS-Go section below). APS forwards GPP verbatim.
 - `ConsentCookieForwarding::body_consent` in `prebid.rs` stays unchanged for
   `applicable_sections` because its output only feeds `build_regs`, which reads
   `gpp_section_ids`.
@@ -225,10 +236,10 @@ In `crates/trusted-server-core/src/consent/mod.rs`:
 
 ### Prebid Server (PBS-Go) `validateRegs` conflict on GDPR + non-TCF `gpp_sid`
 
-PBS-Go's `validateRegs` treats `regs.gpp_sid` as authoritative for GDPR: it
-enables GDPR only when `regs.gpp_sid` contains `2`, and otherwise warns
-`"regs.gdpr signal conflicts with GPP (regs.gpp_sid) and will be ignored"` and
-skips per-vendor TCF enforcement.
+PBS-Go treats `regs.gpp_sid` as authoritative for GDPR: `validateRegs` warns
+`"regs.gdpr signal conflicts with GPP (regs.gpp_sid) and will be ignored"`, and
+`gdpr.GetGDPR` enables GDPR only when a non-empty `regs.gpp_sid` contains `2`,
+skipping per-vendor TCF enforcement otherwise.
 
 - In decode mode, GDPR-jurisdiction requests **without** a standalone
   `euconsent-v2` cookie are already blocked pre-auction by
@@ -240,13 +251,24 @@ skips per-vendor TCF enforcement.
   already occurs today on `main` when a GDPR user carries a US-only GPP header
   `[7]`, and becomes more common once `[-1]` and explicit `[7]` override a
   multi-section header.
-- **Decision (Option A default; open question for PR review):** This PR accepts
-  and documents the interaction, forwarding `regs.gpp_sid` verbatim per OpenRTB
-  2.6 rather than stripping `regs.gpp` / `regs.gpp_sid` in `build_regs`.
-  **Open question for reviewers:** should `build_regs` instead adopt Option B
-  and omit `regs.gpp` and `regs.gpp_sid` whenever `gdpr == Some(true)` and
-  `gpp_sid` does not include `2` in order to preserve PBS-Go per-vendor TCF
-  enforcement on conflicting requests?
+- PBS-Go `gdpr.GetGDPR` returns "GDPR does not apply" whenever `regs.gpp_sid`
+  is non-empty and lacks `2`, never reading `regs.gdpr`. Trusted Server's own
+  pre-auction gate checks only Purpose 1 (and Purposes 1 + 4 for EIDs), so
+  per-vendor TCF enforcement lives exclusively in PBS. The Osano mirror now
+  writing `__gpp_sid=-1` (for example for EU visitors whose CMP serves TCF only
+  via `__tcfapi`) makes this fail-open path reachable in practice.
+- **Decision (Option B, scoped to non-US jurisdictions):** `build_regs` for
+  the Prebid Server and Standard profiles omits **both** `regs.gpp` and
+  `regs.gpp_sid` (top-level and `regs.ext`) when `regs.gdpr = 1`, the
+  jurisdiction is not `UsState`, and `gpp_section_ids` is non-empty without
+  `2` (for example `[7]`, `[-1]`, or `[0]`). `regs.gpp` is dropped too because
+  PBS-Go `GetConsent` prefers a GPP-embedded TCF section over `user.consent`.
+- **US-state exemption:** in decode mode a standalone `euconsent-v2` sets
+  `gdpr_applies` even for US visitors whose CMP uses TCF in the US. For those
+  requests the CMP-declared US section (for example `[7]`) is the governing
+  signal, and PBS-Go correctly applies US rules; dropping GPP there would
+  remove the US opt-out signal. `UsState` requests therefore keep GPP as-is.
+- APS is not Prebid Server and keeps forwarding GPP verbatim.
 
 ### Trust boundary change for `__gpp_sid` and stale cookies
 
@@ -260,7 +282,9 @@ owns `__gpp` and leaves any existing `__gpp_sid` untouched; a CMP migration that
 replaces `__gpp` without clearing `__gpp_sid` will similarly retain the old
 `__gpp_sid`). Both Osano and Sourcepoint mirrors clear `__gpp_sid` when they
 own the marker cookie and their payload reports empty or missing
-`applicableSections`.
+`applicableSections`. When an explicit `__gpp_sid` shares no section with the
+decoded `__gpp` header, `resolve_gpp_section_ids` logs the mismatch at `info`
+so stale cookies are diagnosable.
 
 ### Coexistence with open PRs #1714 and #1717
 
@@ -291,6 +315,9 @@ own the marker cookie and their payload reports empty or missing
 - `__gpp_sid=-1` disables GPP TCF and US evaluation so geolocation decides with
   no GPP signal, while forwarding `regs.gpp_sid = [-1]`.
 - `__gpp_sid=0` and absent `__gpp_sid` fall back to the decoded GPP header.
+- Prebid Server and Standard profiles omit `regs.gpp` and `regs.gpp_sid` when
+  `regs.gdpr = 1` outside `UsState` and the governing sections exclude `2`;
+  `UsState` requests and APS keep forwarding GPP.
 - Osano and Sourcepoint JS mirrors write `__gpp_sid=-1` and `__gpp_sid=0` and
   clear `__gpp_sid` when `applicableSections` is absent or empty (Sourcepoint no
   longer synthesizes `__gpp_sid` from `consentStrings`).

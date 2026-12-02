@@ -39,7 +39,7 @@ const MIN_GPP_SID: i32 = -1;
 const MAX_GPP_SID: i32 = u16::MAX as i32;
 
 /// GPP section ID for EU TCF v2.2.
-const GPP_SECTION_ID_TCF_EU_V2: u16 = 2;
+pub(crate) const GPP_SECTION_ID_TCF_EU_V2: u16 = 2;
 
 /// Classification of a CMP's `applicableSections` list (`__gpp_sid` cookie).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +80,56 @@ pub(crate) fn classify_applicable_sections(sections: Option<&[i32]>) -> GppAppli
     } else {
         GppApplicability::Explicit(positive)
     }
+}
+
+/// Resolves the effective GPP section IDs forwarded in `regs.gpp_sid`.
+///
+/// - [`GppApplicability::NoneApplicable`] resolves to `[-1]`.
+/// - [`GppApplicability::Explicit`] resolves to the positive CMP section IDs
+///   (stray sentinels already dropped by classification).
+/// - [`GppApplicability::FallbackToHeader`] resolves to the decoded header
+///   section IDs when available, otherwise to an all-`0` CMP list as received,
+///   otherwise `None`.
+///
+/// `header_section_ids` is `None` when `__gpp` is absent, undecodable, or not
+/// decoded (proxy mode).
+#[must_use]
+pub(crate) fn resolve_gpp_section_ids(
+    applicability: &GppApplicability,
+    applicable_sections: Option<&[i32]>,
+    header_section_ids: Option<&[u16]>,
+) -> Option<Vec<i32>> {
+    match applicability {
+        GppApplicability::NoneApplicable => Some(vec![-1]),
+        GppApplicability::Explicit(ids) => {
+            if let Some(header) = header_section_ids
+                && !ids.iter().any(|id| header.contains(id))
+            {
+                log::info!(
+                    "__gpp_sid {ids:?} shares no section with __gpp header {header:?}; header GPP signals ignored"
+                );
+            }
+            Some(ids.iter().copied().map(i32::from).collect())
+        }
+        GppApplicability::FallbackToHeader => header_section_ids
+            .map(|header| header.iter().copied().map(i32::from).collect())
+            .or_else(|| {
+                applicable_sections
+                    .filter(|ids| ids.iter().all(|&id| id == 0))
+                    .map(<[i32]>::to_vec)
+            }),
+    }
+}
+
+/// Returns whether a non-empty `regs.gpp_sid` list excludes EU TCF (section 2).
+///
+/// Prebid Server (PBS-Go `gdpr.GetGDPR`) treats a non-empty `regs.gpp_sid` as
+/// authoritative for GDPR applicability and ignores `regs.gdpr` when it lacks
+/// section 2, so such a list conflicts with a `regs.gdpr = 1` signal.
+#[must_use]
+pub(crate) fn gpp_sid_excludes_tcf_eu(gpp_section_ids: Option<&[i32]>) -> bool {
+    gpp_section_ids
+        .is_some_and(|ids| !ids.is_empty() && !ids.contains(&i32::from(GPP_SECTION_ID_TCF_EU_V2)))
 }
 
 /// Decodes a GPP string into a [`GppConsent`] struct using all header sections.
@@ -759,6 +809,66 @@ pub(crate) mod tests {
         assert_eq!(
             result.us_sale_opt_out, None,
             "should return None when the applicable US section is not in the string"
+        );
+    }
+
+    #[test]
+    fn resolve_gpp_section_ids_without_header_normalizes_cmp_list() {
+        for (raw, expected) in [
+            (Some(vec![-1]), Some(vec![-1])),
+            (Some(vec![0]), Some(vec![0])),
+            (Some(vec![7]), Some(vec![7])),
+            (Some(vec![2, 6]), Some(vec![2, 6])),
+            (Some(vec![-1, 7]), Some(vec![7])),
+            (Some(vec![0, 7]), Some(vec![7])),
+            (Some(vec![-1, 0]), None),
+            (None, None),
+        ] {
+            let applicability = classify_applicable_sections(raw.as_deref());
+            assert_eq!(
+                resolve_gpp_section_ids(&applicability, raw.as_deref(), None),
+                expected,
+                "should resolve {raw:?} without a decoded header"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_gpp_section_ids_with_header_prefers_explicit_cmp_list() {
+        let header: &[u16] = &[2, 7];
+        for (raw, expected) in [
+            (Some(vec![-1]), Some(vec![-1])),
+            (Some(vec![0]), Some(vec![2, 7])),
+            (None, Some(vec![2, 7])),
+            (Some(vec![-1, 0]), Some(vec![2, 7])),
+            (Some(vec![7]), Some(vec![7])),
+            (Some(vec![9]), Some(vec![9])),
+        ] {
+            let applicability = classify_applicable_sections(raw.as_deref());
+            assert_eq!(
+                resolve_gpp_section_ids(&applicability, raw.as_deref(), Some(header)),
+                expected,
+                "should resolve {raw:?} against header {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpp_sid_excludes_tcf_eu_only_for_non_empty_lists_without_section_2() {
+        assert!(gpp_sid_excludes_tcf_eu(Some(&[7])), "[7] excludes TCF EU");
+        assert!(gpp_sid_excludes_tcf_eu(Some(&[-1])), "[-1] excludes TCF EU");
+        assert!(gpp_sid_excludes_tcf_eu(Some(&[0])), "[0] excludes TCF EU");
+        assert!(
+            !gpp_sid_excludes_tcf_eu(Some(&[2, 7])),
+            "[2, 7] includes TCF EU"
+        );
+        assert!(
+            !gpp_sid_excludes_tcf_eu(Some(&[])),
+            "empty list is not forwarded as a GPP SID signal"
+        );
+        assert!(
+            !gpp_sid_excludes_tcf_eu(None),
+            "absent list has no conflict"
         );
     }
 }

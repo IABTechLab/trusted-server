@@ -660,8 +660,7 @@ fn build_regs(
         Some(false)
     };
     let us_privacy = consent.raw_us_privacy.clone();
-    let gpp = consent.raw_gpp_string.clone();
-    let gpp_sid = consent.gpp_section_ids.clone();
+    let (gpp, gpp_sid) = crate::consent::regs_gpp_fields(consent, gdpr);
     let ext = RegsExt {
         gdpr: gdpr.map(u8::from),
         us_privacy: us_privacy.clone(),

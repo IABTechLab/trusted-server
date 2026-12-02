@@ -80,6 +80,11 @@ Steps:
       `i32::from(GPP_SECTION_ID_TCF_EU_V2)`.
 - [x] Update `build_consent_context` (proxy mode) to populate both
       `applicable_sections` and `gpp_section_ids` from `parse_gpp_sid_cookie`.
+- [x] Review follow-up: share `gpp::resolve_gpp_section_ids` between proxy and
+      decode mode (proxy drops stray sentinels such as `[-1, 7]` → `[7]`),
+      log at `info` when an explicit `__gpp_sid` shares no section with the
+      decoded header, and keep a single `GPP_SECTION_ID_TCF_EU_V2` constant in
+      `gpp.rs`.
 - [x] Update `build_context_from_signals`:
   - Parse `applicable_sections` first from `signals.raw_gpp_sid` and classify
     once with `gpp::classify_applicable_sections(applicable_sections.as_deref())`.
@@ -126,9 +131,11 @@ Steps:
 
 - [x] Update `build_regs` in `prebid.rs`, `auction/openrtb.rs` (Prebid,
       Standard, APS profiles), and `aps.rs` (test parity) to pass
-      `Option<Vec<i32>>` directly to `Regs.gpp_sid` and `RegsExt.gpp_sid`
-      (Option A default; Option B noted as an open question in the spec and PR
-      description).
+      `Option<Vec<i32>>` directly to `Regs.gpp_sid` and `RegsExt.gpp_sid`.
+- [x] Review follow-up: adopt Option B for the Prebid Server and Standard
+      profiles via `consent::regs_gpp_fields`, omitting `regs.gpp` and
+      `regs.gpp_sid` when `regs.gdpr = 1` outside `UsState` and the governing
+      sections exclude `2`; APS and `UsState` requests keep GPP.
 - [x] Leave `ConsentCookieForwarding::body_consent` untouched for
       `applicable_sections` (its output only feeds `build_regs`).
 - [x] Update `prebid_cookie_value` and `valid_prebid_cookie_value` in
