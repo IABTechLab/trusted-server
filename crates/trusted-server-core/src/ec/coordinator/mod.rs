@@ -1304,7 +1304,8 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
     }
 }
 
-/// The most bytes a pull-sync partner's record for `source` adds to a row.
+/// Bytes a pull-sync partner's record for `source` adds to a row when it
+/// holds the longest UID pull sync accepts and that UID needs no escaping.
 ///
 /// Measures the record pull sync stores for the longest UID it accepts
 /// ([`MAX_UID_LENGTH`] bytes needing no JSON escaping), with the widest agent
