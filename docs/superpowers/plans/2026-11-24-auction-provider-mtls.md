@@ -37,7 +37,7 @@ Collected while writing the spec and from a review by a second agent, against Ed
 - [x] **Opaque log.** `outbound_error` (`crates/trusted-server-core/src/outbound.rs:253-282`) attaches the `EdgeError` with `attach_opaque`, so `{report:?}` shows only the generic status and kind. `ClientIdentityError`'s `Display` names the origin or the material slot and never key bytes or PEM.
 - [x] **Secret Store reads.** EdgeZero Fastly reads the key once per cold backend registration (`outbound.rs:697-709,1123-1144,1185-1214`). The backend registry is sandbox-wide and keeps old chain fingerprints. Trusted Server reads its own signing keys from the Secret Store (`request_signing/signing.rs:145`, `rotation.rs`).
 - [x] **CLI capability gate.** `ensure_capabilities` warns `optional capability 'outbound-client-identity' unavailable` for Axum, Cloudflare and Spin, then calls `validate_client_identities`, which is the default `Ok(())` for those adapters. Fastly's validation requires both identity stores to resolve; Trusted Server declares defaults for both.
-- [x] **TS CLI per-adapter validation.** `ts config push` and `diff` use `ProviderlessAppConfig` for non-Fastly adapters (`crates/trusted-server-cli/src/run.rs:147-169`, `checked_app_config.rs:60-90`), which rejects enabled identity providers. The `mtls` check joins it.
+- [x] **TS CLI per-adapter validation.** `ts config push` and `diff` use `ProviderlessAppConfig` for Cloudflare and Spin (`crates/trusted-server-cli/src/run.rs:147-169`, `checked_app_config.rs:60-90`), which rejects enabled identity providers. The `mtls` check goes in `NoMtlsAppConfig`, which Axum's push and diff use, and `ProviderlessAppConfig` builds on it.
 - [x] **Store safety.** The Trusted Server CLI deletes no Config Store keys; pushes go through EdgeZero, whose garbage collection removes only orphaned chunk entries.
 - [x] **Disabled plans.** `compile_auction_plan` (`auction/mod.rs:58-69`) compiles every provider before applying `enabled`.
 - [x] **Test support.** `ScriptedHttpClient`'s `RecordedRequest` does not record the identity. `HttpClient::with_client_identity_policy` is public, so tests can attach a policy. `ScriptedReply::error` scripts a per-URI error.
@@ -64,7 +64,7 @@ Files: `crates/trusted-server-core/src/auction/plan.rs`, the adapters' `src/app.
 - [ ] Add `provider.client_identity.is_some()` to the tuple in `validate_fastly_backend_bound`, and update its doc comment.
 - [ ] Add `pub fn reject_auction_mtls(plan: &AuctionPlan, adapter: &str) -> Result<(), Report<TrustedServerError>>`. It checks every compiled provider, whether or not the plan is enabled, and fails listing the `mtls` provider IDs in plan order: ``auction providers `a`, `b` set mtls, but the <adapter> adapter cannot present client certificates``.
 - [ ] Call it in `trusted-server-adapter-axum/src/app.rs`, `-cloudflare/src/app.rs` and `-spin/src/app.rs`, right after `compile_auction_plan`. Fastly does not call it.
-- [ ] In `ProviderlessAppConfig::validate`, compile the auction plan from the checked settings and call `reject_auction_mtls(&plan, "target")`, adding a validation error beside the identity-provider one. Fastly's `CheckedAppConfig` path is unchanged.
+- [ ] In `NoMtlsAppConfig::validate`, a wrapper over `CheckedAppConfig` that Axum's push and diff use, compile the auction plan from the checked settings and call `reject_auction_mtls(&plan, "target")`. `ProviderlessAppConfig` wraps it for Cloudflare and Spin and adds the identity-provider error beside it. Fastly's `CheckedAppConfig` path is unchanged.
 - [ ] Add `mtls: false` to each auction `ProviderConfig` struct literal the compiler reports. Literals of other `*ProviderConfig` types are untouched.
 - [ ] Tests in `plan.rs`:
   - `mtls` absent parses as false; `true` parses.
@@ -74,7 +74,7 @@ Files: `crates/trusted-server-core/src/auction/plan.rs`, the adapters' `src/app.
   - The Fastly bound counts two providers that differ only in `mtls` as two.
   - `reject_auction_mtls` passes a plan without `mtls`, fails a disabled plan that has an `mtls` provider, and fails naming every `mtls` provider.
 - [ ] Adapter tests, beside each adapter's `enabled_identity_provider_fails_startup` in `src/app.rs`: Axum, Cloudflare and Spin each fail assembly for settings with one `mtls` provider and name it; Fastly's `startup_state` accepts the same settings.
-- [ ] CLI tests: `ProviderlessAppConfig` rejects a config with an `mtls` provider; `CheckedAppConfig` accepts it.
+- [ ] CLI tests: `NoMtlsAppConfig` (Axum) and `ProviderlessAppConfig` (Cloudflare and Spin) reject a config with an `mtls` provider; `CheckedAppConfig` (Fastly) accepts it.
 
 ## 3. Manifest and baked hook
 
