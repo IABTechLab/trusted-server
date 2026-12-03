@@ -1,72 +1,82 @@
 # Drain after-response tasks implementation plan
 
-**Goal:** Wire bounded Axum after-response work and prove shared SIGTERM grace.
+**Goal:** Prove bounded Axum after-response execution and one shared SIGTERM
+shutdown grace through the real SDK callback path.
 
-**Architecture:** Share the existing Fastly lookup runner in core; Axum retains
-the request scheduler and registers owned work after successful response assembly.
-Normal Axum activation remains blocked on A2 #1574; A8 #1579 owns record CI proof.
+**Architecture:** Keep the shared `IdentityApp::run_after_response_lookups`
+runner and production record/permit path supplied by #1646. Axum retains the
+request scheduler and transfers the original finalized context into eligible
+work. Real record-provider shutdown CI remains #1579 / #1654.
 
-**Stack:** #1635, above #1531. EdgeZero uses R2 on `rc/identity`
-(`9d02d7b3185b49e81d9ac972ca3feef932ed848a`, edgezero#490), matching the base.
-No other EdgeZero implementation work is included.
+**Stack:** #1646 (`feat/1574-axum-shared-identity`). Use the
+[workspace EdgeZero pin](../../guide/edgezero.md#pinned-version); the existing
+SDK owns body release, callback scope and shutdown tracking.
 
-## Task 1: R2 dependency
+## Task 1: Preserve the shared execution path
 
-- [x] Verify R2 already contains #509's bounded Fastly/Axum after-response API.
-- [x] Match every workspace EdgeZero dependency and lockfile entry to #1635.
-- [x] Keep only this PR's identity-provider test dependency in the Cargo diff.
+- Keep core `ec/app/lookups.rs`, its `AfterResponseLookups` and
+  `IdentityApp::run_after_response_lookups`; keep removed adapter-local runners
+  removed.
+- Preserve identity, consent, live-row, due-work and conditional-write guards,
+  plus Fastly's existing committed-delivery decision.
+- Register through `IdentityApp::schedule_after_response` only with work and a
+  finalized permit. Retain its synchronous outcome and unpolled rejection.
 
-## Task 2: Shared execution, test first
+## Task 2: Exercise returned-body lifetime
 
-Files: `crates/trusted-server-core/src/ec/after_response.rs`,
-`crates/trusted-server-adapter-fastly/src/app.rs`,
-`crates/trusted-server-adapter-fastly/src/post_delivery.rs`.
+- Return a fixed-length stream with a visible prefix and separately held final
+  frame/EOF. Observe the first frame and pending body after handler return.
+- While pending, require no task entry, SDK probe, lookup or write. After body
+  release require the real callback, fresh SDK request and guarded fixture
+  update; keep disabled registration and client-disconnect controls.
+- Reject premature SDK release at handler return through the actual runtime.
+  Keep production dependencies unchanged after isolated controls.
+- Read the probe's complete bounded headers and cover a fragmented request on a
+  nonblocking accepted socket.
 
-- [x] Add a failing positive shared-work test plus permit/identity gates.
-      Run `cargo test -p trusted-server-core ec::after_response` and retain red.
-- [x] Move captured lookup type and runner into core, retaining all guards.
-      Fastly wrapper passes its EcContext to that runner; preserve delivery gate.
-- [x] Run native core tests and Fastly filtered after-response/post-delivery tests.
+## Task 3: Separate cancellation causes
 
-## Task 3: Axum registration, test first
+- Observe the exact configured `100ms` SDK budget warning while the child is
+  alive, then obtain health `200`, before the first SIGTERM. A wrong `500ms`
+  configuration must fail before shutdown.
+- Use held-write gates and named durations. Consume a deliberate part of the
+  shutdown grace with the response pending, then enter the held write.
+- Return and check `ExitStatus`; require `grace_exhausted` and exclude
+  `forced_stop`. Keep the observation bound anchored to the original signal,
+  below the broken second-grace deadline. Test both incorrect outcomes.
+- Preserve the known port reservation/release limitation with bounded startup
+  diagnostics; avoid retries that could hide an unrelated startup failure.
 
-Files: `crates/trusted-server-adapter-axum/src/after_response.rs`,
-`src/lib.rs`, `src/app.rs`, and scoped tests.
+## Task 4: Isolate registration guards
 
-- [x] Test that eligible work registers once, is not polled at registration,
-      and needs a permit; add absent-scheduler and no-work cases.
-- [x] Retain handle from request extensions and prepare work at publisher route.
-      Schedule only after owner attachment; move the permit-bearing context, app
-      and client. Never clone the context (Clone drops permits).
-- [x] Bound entire task by `identity_after_response_budget_ms`; preserve response
-      and log registration failure. No production permits/store are introduced.
-- [x] Run `cargo test-axum` and `cargo clippy-axum`.
+- Reuse `registration_case(true)` for no-work with the original permit intact
+  and a counting rejecting scheduler. Assert zero calls and zero effects.
+- Removing only the work guard must cause a scheduler-count failure, even
+  though the rejecting scheduler still returns a false registration outcome.
+- Preserve separate missing-permit, missing-scheduler, rejected-future and
+  clone-does-not-duplicate-permit controls.
 
-## Task 4: Runtime and documentation
+## Task 5: Documentation and qualification
 
-Files: scoped native subprocess test fixture, crate Cargo manifest if needed,
-`crates/trusted-server-core/src/settings.rs`, and
-`docs/guide/native-rc-demo.md`.
+- Describe lookup dispatch time separately from the Axum whole-task clock,
+  which starts at SDK body release before the live-row read and includes write.
+- Keep fixture proof distinct from actual application/provider qualification.
+  Use the current base and canonical dependency pin in the PR description.
+- Run target tests after changes, then the complete applicable
+  [repository gates](https://github.com/IABTechLab/trusted-server/blob/main/AGENTS.md#ci-gates), including documentation and
+  changed-line domain checks against the actual base.
+- Preserve original runtime failures and identify control failures by their
+  intended assertion. Hosted checks on an older head remain historical.
+- Keep temporary controls out of published source and clean only owned
+  processes and disposable test data.
 
-- [x] Add subprocess tests for response-before-task, SIGTERM completion,
-      shared grace and grace exhaustion, using the same scheduling function.
-      Exercise the real shared runner with a scripted provider response and fixture
-      row, asserting its guarded update; separately probe actual SDK HTTP scope. First run fails without registration;
-      compare an explicit disabled control. Also cover disconnect release and
-      task-budget cancellation.
-- [x] Exercise operator task/proxy with backed-up local inputs, preserve artifact
-      identity, and restore exact files. Separate production smoke from controlled
-      fixture proof and unavailable A2 record-write consumer.
-- [x] Record EdgeZero observations with paths and evidence; do not fix its code.
-- [x] Run targeted tests, lint, format and changed-line domain lint as applicable.
+## Historical stack transition
 
-## Task 5: Rollout and handoff
-
-- [x] Review the combined implementation and resolve source/test findings.
-- [x] Document targeted verification separately from production activation.
-- [x] Keep the PR stacked on #1635 and state the narrowed A2/A8 acceptance.
-- [x] Use the R2 dependency already shared by the stack.
-- [x] Document #1646 overlap: whichever change lands second must merge the other.
+The original plan shared a Fastly-local runner and targeted #1635. #1646 later
+supplied the production record store, permits and shared identity runner first,
+so those earlier module moves and activation limits were superseded. The steps
+above use that current implementation. The following entries record the
+original design reviews.
 
 ## Review log
 
@@ -75,24 +85,3 @@ Files: scoped native subprocess test fixture, crate Cargo manifest if needed,
 
 - Round 2 (fresh independent agent): no blocking findings. Added settings
   documentation for the Axum whole-task budget; all optional feedback resolved.
-
-## Reconciliation with #1646 (2026-11-25)
-
-#1646 landed its own shared runner first, so this PR keeps that one and drops
-its own: core `ec/app/lookups.rs` `AfterResponseLookups` with
-`IdentityApp::run_after_response_lookups`, scheduled by
-`IdentityApp::schedule_after_response` from Axum `dispatch_ec_route` and the
-shared EC route. The `ec::after_response` runner, `AfterResponseLookups::capture`
-and Axum's `after_response::schedule_lookups` described above were removed.
-`schedule_after_response` now checks `EcContext::has_after_response_permit()`
-before registering and returns whether it registered; a missing scheduler or a
-rejected registration is logged, not returned as an error. This PR's drain and
-registration tests now exercise that runner from
-`crates/trusted-server-adapter-axum/src/after_response_drain_tests.rs`.
-
-The base is now #1646 (A2), which supplies the Axum record store and issues
-production follow-up permits, so the "no EC record store" and "activation
-remains A2 #1574" statements above describe the earlier #1635 base. This PR's
-Cargo dev-dependency change was absorbed: #1646 already depends on
-`trusted-server-identity-providers` directly. CI proof of a pending record write
-is #1579, implemented in #1654.
