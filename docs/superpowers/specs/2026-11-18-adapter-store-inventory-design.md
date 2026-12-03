@@ -2,7 +2,8 @@
 
 Current rework: [production Axum startup and unsupported KV](./2026-11-19-adapter-store-inventory-rework-design.md).
 The baseline investigation below describes the original cutover; decisions and
-acceptance now account for #1635. Historical review entries retain their context.
+acceptance retain #1635's startup contract on the #1637 base and the current
+retained runtime fixtures. Historical review entries retain their context.
 
 ## Problem
 
@@ -125,26 +126,34 @@ D5 to D8 resolve design review findings within those decisions.
   pointed at `ec_identity_store` or any other store. The Spin label override
   `EDGEZERO__STORES__KV__TRUSTED_SERVER_RUNTIME_KV__NAME` must likewise never name
   `default`. Both guides say so.
-- **D8: Real-binding evidence for KV is limited, because no consumer exists
-  yet.**
+- **D8: Retain runtime evidence without adding a production KV consumer.**
   - Automated real-binding tests: the Fastly KV round trip under Viceroy, the
     Axum context-path unavailable contract and production prepared startup,
     and Spin discovery under
     `spin up`, which proves the `default` config path.
-  - The Cloudflare and Spin KV bindings, the Spin signing private key, and the
-    missing-binding cases are covered by runtime verification with a
-    temporary probe build that is never committed.
+  - Cloudflare and Spin now retain `store-runtime` examples and the
+    `scripts/test-runtime-stores.mjs` runner. The examples compile the actual
+    platform/app modules and use real EdgeZero request contexts. Separate
+    requests prove persistence, config separation, missing-binding errors and
+    ordinary publisher/readiness preservation. The worker-runtime CI matrix
+    builds, lints and runs them.
+  - Spin's retained fixture also discriminates a suspended config read from an
+    immediately ready read and verifies actual signing with an ephemeral key.
+    The original generic executor fails the suspended-read control; an
+    unavailable request-store substitute fails each adapter's positive KV
+    sequence. These local runtime checks are not identity or deployed-store
+    qualification. The earlier temporary probes remain historical evidence.
 
 ## Design
 
 ### KV per adapter
 
-| Adapter    | Binding source                                                                                                                                                                                                                                                                                       | Absent binding                                      |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| Fastly     | `ctx.kv_store_default()`. EdgeZero registers it from the existing `Hooks::stores()` declaration and opens the store linked under `trusted_server_runtime_kv` on first use.                                                                                                                           | `KvError::OpenFailed`; requests are served.         |
-| Cloudflare | `CloudflareKvStore::from_env(env, CLOUDFLARE_KV_BINDING)`, opened per request. The constant equals `wrangler.toml`'s `[[kv_namespaces]].binding`, and a test pins that. No `Hooks::stores()` is added, so no new `EDGEZERO__*` variable is needed.                                                   | `UnavailableKvStore`, with one warning per isolate. |
-| Spin       | `Hooks::stores()` declares only `kv: trusted_server_runtime_kv`. EdgeZero opens the label `trusted_server_runtime_kv` lazily and never opens `default`. `spin.toml` does not list the label; operators opt in through `key_value_stores` and runtime config. `ts provision` adds the label for them. | `KvError::OpenFailed`; requests are served.         |
-| Axum       | No generic KV provider; prepared config and secrets are independent startup snapshots                                                                                                                                                                                                                | `KvError::Unavailable`; requests are served         |
+| Adapter    | Binding source                                                                                                                                                                                                                                                                                                                                    | Absent binding                                      |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| Fastly     | `ctx.kv_store(RUNTIME_KV_STORE_ID)`, never the registry default. EdgeZero registers it from the existing `Hooks::stores()` declaration and opens the store linked under `trusted_server_runtime_kv` on first use.                                                                                                                                 | `KvError::OpenFailed`; requests are served.         |
+| Cloudflare | `CloudflareKvStore::from_env(env, CLOUDFLARE_KV_BINDING)`, opened per request. The constant equals `wrangler.toml`'s `[[kv_namespaces]].binding`, and a test pins that. The runtime opens the binding directly, without a store selector. CLI provisioning separately requires the uppercase-binding selector documented in the Cloudflare guide. | `UnavailableKvStore`, with one warning per isolate. |
+| Spin       | `Hooks::stores()` declares only `kv: trusted_server_runtime_kv`. EdgeZero opens the label `trusted_server_runtime_kv` lazily and never opens `default`. `spin.toml` does not list the label; operators opt in through `key_value_stores` and runtime config. `ts provision` adds the label for them.                                              | `KvError::OpenFailed`; requests are served.         |
+| Axum       | No generic KV provider; prepared config and secrets are independent startup snapshots                                                                                                                                                                                                                                                             | `KvError::Unavailable`; requests are served         |
 
 Axum declares config and secrets through `Hooks::stores()`, but no KV provider.
 It loads these prepared stores once before listening; requests use immutable
