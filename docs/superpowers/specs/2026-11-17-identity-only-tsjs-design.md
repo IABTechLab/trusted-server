@@ -33,9 +33,21 @@ normal request path. This mode does not grant consent or contact the EC route.
 Merge mirror values into request-local `ortb2.user.ext.eids`, preserving other
 first-party data and publisher EIDs. Let Prebid merge configured global first-party data through its existing
 array-union behavior; consult global EIDs only to avoid duplicate mirror UIDs. Deduplicate mirror additions by source, UID `id` and `atype`, retaining
-publisher metadata on conflict and leaving existing publisher duplicates alone.
+publisher metadata on conflict. This initial merge leaves existing publisher
+duplicates alone; final outgoing normalization below removes exact duplicates
+from the delivered copy.
 Preserve multiple different IDs for a source. Native User ID
 modules continue to contribute through Prebid's normal enrichment path.
+
+After native enrichment, normalize exact repeated UID data at the public
+`bidRequested` client boundary and the public `beforePBSHttp` serialized server
+boundary. PBS normalization includes per-bidder OpenRTB configuration and runs
+before optional compression. Compare all EID metadata and UID fields, ignoring
+only JSON property order; retain different IDs, `atype` values and metadata
+associations. Normalize outgoing copies even without a mirror, without changing
+publisher inputs, global configuration or native getters. Preserve serialization
+when nothing changes and leave malformed or immutable event data to Prebid's
+existing handling.
 
 Recognize both publisher `user.eids` and `user.ext.eids`, which Prebid normalizes
 into `user.ext.eids`, when avoiding duplicate mirror additions.

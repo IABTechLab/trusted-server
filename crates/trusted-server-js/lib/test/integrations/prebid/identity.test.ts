@@ -270,7 +270,10 @@ describe('identity-only Prebid integration', () => {
     install();
     expect(prebid.requestBids).toBe(wrapped);
     expect(prebid.registerBidAdapter).not.toHaveBeenCalled();
-    expect(prebid.onEvent).not.toHaveBeenCalled();
+    expect(prebid.onEvent.mock.calls.map(([event]) => event)).toEqual([
+      'bidRequested',
+      'beforePBSHttp',
+    ]);
     expect(prebid.removeAdUnit).toBe(remove);
     expect((page.googletag as { pubads(): { refresh: unknown } }).pubads().refresh).toBe(refresh);
     expect(prebid.adUnits[0].bids).toEqual([{ bidder: 'publisher' }]);

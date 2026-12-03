@@ -48,7 +48,13 @@ preserved, and Prebid's normal activity controls apply before bidder delivery.
 The server writes this mirror only for eligible provider-owned IDs from partners
 with `bidstream_enabled` and `mirror_enabled`. Malformed mirrors and expired IDs
 are ignored. Removing or replacing the cookie takes effect on the next auction;
-mirror IDs are never stored in global Prebid configuration.
+mirror IDs are never stored in global Prebid configuration. After native User ID
+modules enrich the request, identity mode removes exact duplicate UID data at
+client bidder delivery and in the final Prebid Server HTTP payload, including
+compressed requests. Different IDs, `atype` values and EID/UID metadata remain
+separate. This also normalizes exact duplicates supplied by the publisher in the
+outgoing copy; publisher input objects, global configuration and the native ID
+getter remain unchanged.
 
 Native Prebid User ID module IDs are captured into the existing one-day
 `ts-eids` cookie for server ingestion, including pages that never run an auction.
