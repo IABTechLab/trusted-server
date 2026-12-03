@@ -27,6 +27,42 @@ pub const CONSENT_COOKIE_NAMES: &[&str] = &[
     COOKIE_US_PRIVACY,
 ];
 
+/// Removes every cookie named exactly `name` from all `Cookie` fields in `headers`.
+///
+/// The remaining pairs are written back as one field, and the header is
+/// removed when nothing is left. A field that is not valid UTF-8 is forwarded
+/// unchanged, since it cannot be parsed.
+pub fn strip_cookie_by_name(headers: &mut http::HeaderMap, name: &str) {
+    let fields: Vec<http::HeaderValue> = headers.get_all(header::COOKIE).iter().cloned().collect();
+    if fields.is_empty() {
+        return;
+    }
+    let mut retained_pairs: Vec<&str> = Vec::new();
+    let mut opaque_fields: Vec<http::HeaderValue> = Vec::new();
+    for field in &fields {
+        match field.to_str() {
+            Ok(text) => retained_pairs.extend(
+                text.split(';')
+                    .map(str::trim)
+                    .filter(|pair| !pair.is_empty())
+                    .filter(|pair| pair.split('=').next().unwrap_or_default().trim() != name),
+            ),
+            Err(_) => opaque_fields.push(field.clone()),
+        }
+    }
+    headers.remove(header::COOKIE);
+    if !retained_pairs.is_empty() {
+        if let Ok(value) = http::HeaderValue::from_str(&retained_pairs.join("; ")) {
+            headers.append(header::COOKIE, value);
+        } else {
+            log::debug!("Dropping Cookie pairs that are invalid after stripping `{name}`");
+        }
+    }
+    for field in opaque_fields {
+        headers.append(header::COOKIE, field);
+    }
+}
+
 /// Prefers the CMP's own TCF cookie over the Sourcepoint bridge's fallback.
 pub(crate) fn tcf_consent_cookie(jar: &CookieJar) -> Option<&Cookie<'static>> {
     jar.get(COOKIE_EUCONSENT_V2)
@@ -91,6 +127,8 @@ pub fn extract_cookie_value<B>(req: &Request<B>, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use http::HeaderValue;
+
+    use crate::constants::COOKIE_TS_EIDS;
 
     use crate::error::TrustedServerError;
 
@@ -232,5 +270,43 @@ mod tests {
         );
 
         assert_eq!(extract_cookie_value(&req, "session"), None);
+    }
+
+    #[test]
+    fn strip_cookie_by_name_removes_exact_name_from_every_field() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            header::COOKIE,
+            http::HeaderValue::from_static("ts-ec=abc; ts-eids=W10; session=1"),
+        );
+        headers.append(
+            header::COOKIE,
+            http::HeaderValue::from_static("ts-eids=W11; ts-eids-extra=keep"),
+        );
+
+        strip_cookie_by_name(&mut headers, COOKIE_TS_EIDS);
+
+        let values: Vec<_> = headers.get_all(header::COOKIE).iter().collect();
+        assert_eq!(
+            values,
+            vec!["ts-ec=abc; session=1; ts-eids-extra=keep"],
+            "should drop every ts-eids pair and keep cookies that only share a prefix"
+        );
+    }
+
+    #[test]
+    fn strip_cookie_by_name_removes_header_when_nothing_is_left() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            http::HeaderValue::from_static("ts-eids=W10"),
+        );
+
+        strip_cookie_by_name(&mut headers, COOKIE_TS_EIDS);
+
+        assert!(
+            headers.get(header::COOKIE).is_none(),
+            "should remove the empty Cookie header"
+        );
     }
 }
