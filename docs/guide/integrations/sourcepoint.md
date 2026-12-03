@@ -97,6 +97,8 @@ The browser module observes the publisher's existing `__gpp` API. With API 1.1 i
 
 Actual applicable GPP signals become host-scoped, Secure, SameSite=Lax session cookies named `__gpp` and `__gpp_sid`. The `_ts_gpp_src=sp` marker identifies cookies maintained by this integration. A ready CMP with no usable GPP data, a failed GPP command or a removed API clears only Sourcepoint-owned mirrors. While the CMP is a stub, loading or not ready, the last mirrored decision stays in place. Cookies owned by another writer are not overwritten or cleared. The older localStorage formats remain a compatibility fallback only when no GPP API exists.
 
+`__gpp_sid` mirrors `applicableSections` when every value is an integer in `-1..=65535`, including `-1` (no section applies) and `0` (not yet determined). When `applicableSections` is absent, empty, or contains invalid values, `__gpp_sid` is cleared rather than synthesized from `consentStrings`, so Trusted Server falls back to the decoded GPP header.
+
 ```mermaid
 flowchart TD
     CMP[Publisher CMP readiness or choice event] --> Read[Read current GPP snapshot]
@@ -106,7 +108,7 @@ flowchart TD
     Policy --> Finalize[Finalize EC and persist authoritative withdrawal]
 ```
 
-`POST /_ts/consent` requires a matching same-origin `Origin`. It accepts a bounded JSON snapshot containing `gppString` and `applicableSections`, not identity or partner credentials. Each request carries its own decision so a later cookie update cannot replace an intervening opt-out. It preserves other privacy inputs, including GPC. Missing GPP state is not fabricated into an opt-out or permission grant.
+`POST /_ts/consent` requires a matching same-origin `Origin`. It accepts a bounded JSON snapshot containing `gppString` and `applicableSections` (each section ID in `-1..=65535`), not identity or partner credentials. Each request carries its own decision so a later cookie update cannot replace an intervening opt-out. It preserves other privacy inputs, including GPC. Missing GPP state is not fabricated into an opt-out or permission grant.
 
 The endpoint never creates or recovers identities, ingests EIDs, or restores a revoked row. Creation occurs on eligible publisher navigation or an admitted EC POST after consent is available. This keeps an older grant response from recreating identity after withdrawal. Explicit withdrawal follows the existing server jurisdiction/consent policy and tombstones its stored identity. This compatibility endpoint does not issue identities. Explicit withdrawal expires the HttpOnly EC cookie on the same response as reconciliation, including when the tombstone write fails; it does not wait for a later document response.
 

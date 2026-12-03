@@ -4,7 +4,8 @@
 
 Implement the proposed configurable lifetime and opt-in every-visit renewal in
 [the spec](../specs/2026-11-23-ec-sliding-expiration-proposal-design.md). Preserve
-the live #1661 baseline behavior, record operations and platform capabilities.
+the live #1661 baseline record operations and platform capabilities, with the
+shared response-hardening exceptions documented in the spec.
 Do not merge until DEC-13 is recorded and #1595's WB-2/WB-5 wording is updated.
 
 ## Tasks
@@ -25,7 +26,8 @@ Do not merge until DEC-13 is recorded and #1595's WB-2/WB-5 wording is updated.
       separately with observed record operations; implement the proposed no-read
       rule using existing write outcomes and request-local state.
 - [ ] Gate renewal only with the existing publisher document authorization.
-      Keep the public API finalization contract and disabled path unchanged.
+      Keep the public API finalization contract and disabled renewal behavior;
+      shared response hardening also applies when renewal is disabled.
 - [ ] Test actual Axum/Fastly routed responses and Fastly's final privacy guard.
       Test Cloudflare/Spin status/header/body parity across default and enabled
       configuration, including unsupported EC/API routes. Add no issuer there.

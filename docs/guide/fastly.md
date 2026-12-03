@@ -271,10 +271,11 @@ publisher-origin request, replacing any client-supplied copy. With
 it, the value is the immediate peer, which behind a front door is the fronting
 POP. Behind a front door, enable `origin_client_ip_header` only after the
 verification steps above pass; otherwise the origin receives one POP address for
-every reader, which can trip origin rate limits. If the request to `origin_url` passes back through a Fastly VCL service
-that overwrites `Fastly-Client-IP` with `client.ip`, that service replaces the
-value with Trusted Server's egress address, so point `origin_url` at the origin
-directly or exempt that route from the overwrite.
+every reader, which can trip origin rate limits. If the request to `origin_url`
+passes back through a Fastly VCL service that overwrites `Fastly-Client-IP` with
+`client.ip`, that service replaces the value with Trusted Server's egress
+address, so point `origin_url` at the origin directly or exempt that route from
+the overwrite.
 
 ## Create Config and Secret Stores
 

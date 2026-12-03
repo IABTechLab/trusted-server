@@ -11,10 +11,11 @@ use futures::executor::block_on;
 use http::{HeaderMap, Method, StatusCode};
 use serde_json::{Value, json};
 
-use super::identity_conformance::tcf_consent_cookie;
+use super::identity_conformance::{IdentityJar, tcf_consent_cookie, tcf_purposes_cookie};
 use crate::settings::Settings;
 
-static GRANTED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| tcf_consent_cookie(true));
+static GRANTED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| tcf_purposes_cookie(true, false));
 static DENIED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| tcf_consent_cookie(false));
 
 /// Local geo producer state to exercise through the adapter.
@@ -187,6 +188,23 @@ impl Exchange<'_> {
             headers.push(("sec-gpc", "1".to_owned()));
         }
         headers
+    }
+
+    /// Independent expectation for actual bidder dispatch by this request.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// if exchange.expects_dispatch() {
+    ///     bids.push(local_bidder.receive());
+    /// }
+    /// ```
+    #[must_use]
+    pub fn expects_dispatch(&self) -> bool {
+        self.signal != Signal::Denied
+            && (self.signal.grants_storage()
+                || !matches!(self.location.policy, Policy::Gdpr | Policy::Unknown))
+            && matches!(self.kind, Kind::Auction | Kind::Document)
     }
 
     /// Wire body for the selected route.
@@ -398,22 +416,24 @@ fn verify_identity(
         Policy::Unknown => false,
     };
     let ec = cookies(observed);
-    let expired = ec.iter().any(|cookie| cookie.contains("Max-Age=0"));
-    assert_eq!(
-        expired, withdrawal,
-        "should apply jurisdiction-specific withdrawal: {context}; cookies={ec:?}"
-    );
-    if !returning {
+    let mut jar = IdentityJar(identity.map(str::to_owned));
+    jar.apply_cookies(&ec);
+    if withdrawal {
+        assert!(
+            !ec.is_empty() && jar.0.is_none(),
+            "should apply jurisdiction-specific withdrawal: {context}; cookies={ec:?}"
+        );
+    } else if returning {
         assert_eq!(
-            ec.iter().any(|cookie| !cookie.contains("Max-Age=0")),
+            jar.0.as_deref(),
+            identity,
+            "should retain the reader's cookie: {context}; cookies={ec:?}"
+        );
+    } else {
+        assert_eq!(
+            jar.0.is_some(),
             allowed && matches!(kind, Kind::Document | Kind::EcPost),
             "should gate EC creation: {context}; cookies={ec:?}"
-        );
-    } else if !withdrawal {
-        assert!(
-            ec.iter().all(|cookie| cookie.split(';').next()
-                == Some(format!("ts-ec={}", identity.expect("should replay seed")).as_str())),
-            "should retain existing EC: {context}; cookies={ec:?}"
         );
     }
     if let Some(identity) = identity {
@@ -425,15 +445,43 @@ fn verify_identity(
     }
 }
 
+/// Checks the shared auction admission, geo and privacy expectations.
+///
+/// The caller supplies finalized response headers and bidder bodies captured
+/// from its actual transport. Process runners can share the matrix's oracle
+/// while retaining independent runtime and bidder observation.
+///
+/// # Panics
+/// Panics unless this is an auction exchange or an expectation is violated.
+///
+/// # Examples
+///
+/// ```ignore
+/// verify_auction(&exchange, &captured_response, true);
+/// ```
+pub fn verify_auction(request: &Exchange<'_>, observed: &Observed, canonical: bool) {
+    assert_eq!(
+        request.kind,
+        Kind::Auction,
+        "should verify an auction exchange"
+    );
+    let context = format!(
+        "process {} {:?} {:?}",
+        request.location.name, request.signal, request.kind
+    );
+    assert_eq!(
+        observed.status,
+        StatusCode::OK,
+        "should accept auction: {context}"
+    );
+    verify_dispatch(request, observed, &context);
+    verify_geo(request, observed, canonical, &context);
+}
+
 fn verify_dispatch(request: &Exchange<'_>, observed: &Observed, context: &str) {
-    let location = request.location;
-    let signal = request.signal;
-    let kind = request.kind;
-    let auction = signal != Signal::Denied
-        && (signal.grants_storage() || !matches!(location.policy, Policy::Gdpr | Policy::Unknown));
     assert_eq!(
         observed.bids.len(),
-        usize::from(auction && matches!(kind, Kind::Auction | Kind::Document)),
+        usize::from(request.expects_dispatch()),
         "should gate actual bidder dispatch: {context}"
     );
 }
@@ -555,5 +603,165 @@ fn verify_privacy_fields(bid: &Value, location: Location, signal: Signal, contex
             json!("1YNN"),
             "should forward US Privacy: {context}"
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::consent::{RawConsentSignals, build_context_from_signals};
+    use std::panic::catch_unwind;
+
+    const IDENTITY: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Ab1234";
+
+    struct LiveRecord;
+
+    impl Adapter for LiveRecord {
+        fn exchange(&mut self, _: &Exchange<'_>) -> Observed {
+            unreachable!("should inspect supplied observations only")
+        }
+
+        fn record_is_live(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    fn request(returning: bool) -> Exchange<'static> {
+        Exchange {
+            location: *LOCATIONS
+                .iter()
+                .find(|row| row.name == "jp")
+                .expect("should find non-regulated location"),
+            signal: Signal::None,
+            kind: Kind::Document,
+            ec: returning.then_some(IDENTITY),
+        }
+    }
+
+    fn observed(cookies: &[String]) -> Observed {
+        let mut headers = HeaderMap::new();
+        for cookie in cookies {
+            headers.append("set-cookie", cookie.parse().expect("should encode cookie"));
+        }
+        Observed {
+            status: StatusCode::OK,
+            headers,
+            bids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn geo_grants_only_purpose_one_in_standalone_and_gpp() {
+        for signal in [Signal::Purpose1, Signal::GppTcf] {
+            let cookie = signal.cookie();
+            let signals = if signal == Signal::Purpose1 {
+                RawConsentSignals {
+                    raw_tc_string: Some(cookie.trim_start_matches("euconsent-v2=").to_owned()),
+                    ..RawConsentSignals::default()
+                }
+            } else {
+                RawConsentSignals {
+                    raw_gpp_string: Some(
+                        cookie
+                            .trim_start_matches("__gpp=")
+                            .split(';')
+                            .next()
+                            .expect("should have GPP")
+                            .to_owned(),
+                    ),
+                    raw_gpp_sid: Some("2,6".to_owned()),
+                    ..RawConsentSignals::default()
+                }
+            };
+            let context = build_context_from_signals(&signals);
+            let tcf = context
+                .tcf
+                .as_ref()
+                .or_else(|| context.gpp.as_ref().and_then(|gpp| gpp.eu_tcf.as_ref()))
+                .expect("should deliver effective TCF through the production decoder");
+            assert!(
+                tcf.has_purpose_consent(1),
+                "should grant storage for {signal:?}"
+            );
+            assert!(
+                !tcf.has_purpose_consent(4),
+                "should exercise Purpose 1 alone for {signal:?}"
+            );
+        }
+        let identity_cookie = tcf_consent_cookie(true);
+        let identity_tcf = crate::consent::tcf::decode_tc_string(
+            identity_cookie.trim_start_matches("euconsent-v2="),
+        )
+        .expect("should decode identity fixture");
+        assert!(
+            identity_tcf.has_purpose_consent(4),
+            "should preserve identity suite EID consent"
+        );
+    }
+
+    #[test]
+    fn geo_identity_rejects_expired_cookie_with_live_record() {
+        for returning in [false, true] {
+            for expiry in [
+                "Max-Age=-1",
+                "Max-Age=0",
+                "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            ] {
+                let observation = observed(&[format!("ts-ec={IDENTITY}; {expiry}")]);
+                let rejected = catch_unwind(|| {
+                    verify_identity(
+                        &LiveRecord,
+                        &request(returning),
+                        &observation,
+                        "expiry control",
+                    )
+                });
+                let panic =
+                    rejected.expect_err("should reject browser deletion despite live record");
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .expect("should explain the rejected observation");
+                assert!(
+                    message.contains(if returning {
+                        "should retain the reader's cookie"
+                    } else {
+                        "should gate EC creation"
+                    }),
+                    "should reject the cookie state rather than an unrelated failure: returning={returning} {expiry}: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn geo_identity_accepts_browser_retention_and_max_age_precedence() {
+        verify_identity(
+            &LiveRecord,
+            &request(true),
+            &observed(&[]),
+            "unchanged cookie",
+        );
+        for returning in [false, true] {
+            verify_identity(
+                &LiveRecord,
+                &request(returning),
+                &observed(&[format!(
+                    "ts-ec={IDENTITY}; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                )]),
+                "Max-Age precedence",
+            );
+            verify_identity(
+                &LiveRecord,
+                &request(returning),
+                &observed(&[
+                    "ts-ec=; Max-Age=0".to_owned(),
+                    format!("ts-ec={IDENTITY}; Max-Age=3600"),
+                ]),
+                "replacement after expiry",
+            );
+        }
     }
 }

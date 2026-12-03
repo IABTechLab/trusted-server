@@ -34,13 +34,15 @@ Both defaults are omitted when serializing configuration. With no new settings,
 renewal remains disabled, and storage operations and cookie lifetime attributes
 match the live #1661 base at `5d951a783ec15a94ae88253b1f49e906220580b9`,
 including its trusted JA4 contradiction and configured browser-gate checks.
+That includes WB-1's core-generated identity expiries on any finalized response
+and their private, non-storable cache policy.
 Shared response hardening also corrects field-qualified cache privacy and
 preserves unrelated configured cookies with renewal disabled; exact response
-parity is not claimed for those previously unsafe cases. That includes WB-1's core-generated identity expiries on any finalized
-response and their private, non-storable cache policy. The switch defaults to false. Explicitly
-configuring another lifetime changes positive issuance even with renewal disabled;
-it does not cause returning cookies to be reissued. No runtime environment reads,
-extra secret, storage schema, dependency or EdgeZero change is introduced.
+parity is not claimed for these shared corrections. The switch defaults to
+false. Explicitly configuring another lifetime changes positive issuance even
+with renewal disabled; it does not cause returning cookies to be reissued. No
+runtime environment reads, extra secret, storage schema, dependency or EdgeZero
+change is introduced.
 Older binaries reject unknown EC fields, so deploy the new binary to every
 service version that reads a config store before pushing config that sets either
 field, and remove the new settings and republish before rolling back. The pinned
@@ -54,9 +56,18 @@ a browser; a changed lifetime applies on the next positive issuance or renewal.
 Fastly and Axum already issue EC cookies through the shared identity lifecycle.
 They gain optional same-value renewal. Cloudflare and Spin do not issue EC
 cookies in #1646: they bind no identity record store, and their publisher paths
-only read incoming identity. Their responses remain identical to the live #1661 base for both
-switch values. Adding issuance or renewal to those platforms is a separate
-follow-up and may require platform storage work outside this repository.
+only read incoming identity. Both switch values retain that capability boundary.
+The shared egress fixes apply to all four adapters regardless of the switch:
+cookie-bearing responses require whole-response cache privacy, and configured
+cookies no longer replace existing cookies. Cookieless origin field-qualified
+`private` policies also remain protected against operator cache overrides.
+Cloudflare/Spin tests compare switch values within this revision; they do not
+establish response parity with the base for those shared corrections. The same
+whole-response check applies the existing inactive-template browser policy to
+responses carrying only field-qualified `private`; their browser freshness can
+therefore change with renewal disabled. Adding issuance or renewal to those
+platforms is a separate follow-up and may require platform storage work outside
+this repository.
 
 Their unsupported EC endpoint remains a private empty 501 for GET/POST and 405
 for unsupported methods, with no identity work beyond #1646's existing request
@@ -173,7 +184,8 @@ Test lifetime defaults, omission, custom values, invalid bounds and all positive
 issuance entry points. Test every observed record state separately, the exact
 method/status/document matrix, API/asset exclusions, withdrawal, no extra record
 operations and private renewal responses. With renewal disabled, check that
-origin headers and cookies match the expected live-baseline matrix, and run #1646's own
+origin headers and cookies match the expected live-baseline matrix except for
+the shared response hardening described above, and run #1646's own
 lifecycle and WB-1 tests unchanged against this branch. Verify routed Fastly
 behavior through the router plus the entry point's finalization and terminal
 helpers, and Axum through its native routes. Verify Cloudflare/Spin unchanged for

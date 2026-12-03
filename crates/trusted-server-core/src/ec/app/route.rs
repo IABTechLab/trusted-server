@@ -22,6 +22,23 @@ use crate::response_privacy::enforce_terminal_private_cache_privacy;
 
 /// The first-party identity endpoint.
 pub const EC_PATH: &str = "/_ts/api/v1/ec";
+
+/// Standard HTTP methods claimed locally for [`EC_PATH`].
+///
+/// Unsupported methods reach the EC contract's `405` response instead of a
+/// publisher fallback. All adapters use this catalog with their own delivery handoff.
+pub const EC_ROUTE_METHODS: [Method; 9] = [
+    Method::GET,
+    Method::POST,
+    Method::HEAD,
+    Method::OPTIONS,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::TRACE,
+    Method::CONNECT,
+];
+
 const MAX_BODY: usize = 16 * 1024;
 const MAX_SIGNAL: usize = 8 * 1024;
 /// The EC POST body when the response carries no mirror.
@@ -63,17 +80,7 @@ impl IdentityApp {
         F: Fn(&RequestContext) -> Result<RuntimeServices, EdgeError> + Send + Sync + 'static,
     {
         let services = Arc::new(services);
-        for method in [
-            Method::GET,
-            Method::POST,
-            Method::HEAD,
-            Method::OPTIONS,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-            Method::TRACE,
-            Method::CONNECT,
-        ] {
+        for method in EC_ROUTE_METHODS {
             let app = Arc::clone(self);
             let services = Arc::clone(&services);
             router = router.route(EC_PATH, method, move |context: RequestContext| {
@@ -287,7 +294,7 @@ async fn prepare_snapshot(
         .applicable_sections
         .as_ref()
         .is_some_and(|sections| {
-            sections.len() > 32 || sections.iter().any(|id| !(1..=65535).contains(id))
+            sections.len() > 32 || sections.iter().any(|id| !(-1..=65535).contains(id))
         })
     {
         return Err(Box::new(response(StatusCode::BAD_REQUEST)));
@@ -439,6 +446,14 @@ mod tests {
                 "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=1,65535",
             ),
             (
+                json!({"applicableSections": [-1]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=-1",
+            ),
+            (
+                json!({"applicableSections": [0]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=0",
+            ),
+            (
                 json!({"gppString": "DBABLA~BVQqAAAAAgA.QA"}),
                 "euconsent-v2=old-tcf; __gpp_sid=7; unrelated=keep; other=keep-too; __gpp=DBABLA~BVQqAAAAAgA.QA",
             ),
@@ -477,9 +492,8 @@ mod tests {
             json!({"tcString": null}),
             json!({"gppString": null}),
             json!({"applicableSections": null}),
-            json!({"applicableSections": [0]}),
             json!({"applicableSections": [65536]}),
-            json!({"applicableSections": [-1]}),
+            json!({"applicableSections": [-2]}),
             json!({"applicableSections": [1.5]}),
             json!({"applicableSections": vec![7; 33]}),
         ] {

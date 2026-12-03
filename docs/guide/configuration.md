@@ -545,11 +545,11 @@ the override is unqualified.
 **Purpose**: Optional request header that carries the client IP to the publisher
 origin.
 
-Trusted Server strips client-spoofable forwarding headers such as
-`Fastly-Client-IP` before routing, so by default the publisher origin receives no
-client address and sees Trusted Server's own egress address as the peer. Set
-this when the origin's WAF rules, logging, rate limits, or geolocation read a
-client-IP header.
+The Fastly and Spin adapters strip client-spoofable forwarding headers such as
+`Fastly-Client-IP` at request entry, so on those adapters the publisher origin
+gets no client address in that header and sees Trusted Server's own egress
+address as the peer. Set this when the origin's WAF rules, logging, rate limits,
+or geolocation read a client-IP header.
 
 **Usage**:
 
@@ -558,17 +558,28 @@ client-IP header.
 - Removes any client-supplied copy first, so the origin receives exactly one
   value that the client cannot choose
 - Omits the header when no client IP was resolved
-- Behind a fronting CDN, configure [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well;
-  without it the resolved address is the CDN node, not the reader
+- Reaches the origin on template cache misses only: a template cache hit never
+  contacts the origin
+- On Fastly behind a fronting CDN, configure
+  [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well; without
+  it the resolved address is the CDN node, not the reader. Axum, Cloudflare and
+  Spin send the address their runtime reports, which `[trusted_client_ip]` does
+  not change. Behind a load balancer or another CDN that is the proxy address.
+  On Axum, set `EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS` to the proxy's address
+  and `EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY` to the header family it
+  sends (`forwarded` or `x-forwarded`) to send the reader's address instead
 
 **Format**: `fastly-client-ip`, `true-client-ip`, `x-forwarded-for`, or another
-`x-` header that Trusted Server does not reserve. Names starting with `x-ts-`
-and internal headers such as `x-geo-country` are rejected.
+`x-` header that Trusted Server does not reserve. Names starting with `x-ts-`,
+the forwarding headers `x-forwarded-host` and `x-forwarded-proto`, and internal
+headers such as `x-geo-country` are rejected.
 
 - Accepted: `fastly-client-ip`, `x-real-ip`
-- Rejected: `forwarded`, `x-ts-client-ip-auth`
+- Rejected: `forwarded`, `x-forwarded-host`, `x-ts-client-ip-auth`
 
-**Default**: When omitted, no client-IP header is sent to the origin.
+**Default**: When omitted, Trusted Server adds no client-IP header, and a
+client-supplied copy of a name the adapter does not strip at request entry (for
+example `X-Real-IP`) reaches the origin unchanged.
 
 #### `proxy_secret`
 
@@ -1023,8 +1034,13 @@ cookie-free raw template may still be cached independently. EC renewal does not
 extend backing-record retention. SharedID, its consent companion and the EID
 mirror keep their independent lifetimes and unchanged-value suppression.
 
-Cloudflare and Spin do not issue EC cookies today and remain unchanged for both
-switch values; enabling renewal there is follow-up work. With no new setting,
+Cloudflare and Spin do not issue EC cookies today; neither switch value enables
+issuance or renewal there. Shared egress hardening applies to all four adapters
+with renewal on or off: cookie-bearing responses require whole-response cache
+privacy, unrelated configured cookies preserve existing cookies, and operator
+cache headers cannot weaken origin field-qualified `private` policies. These
+shared corrections can change responses independently of the renewal setting.
+Enabling renewal on Cloudflare or Spin is follow-up work. With no new setting,
 renewal stays disabled and cookie lifetime attributes preserve the live #1661
 baseline, including its trusted JA4 contradiction checks. Shared cookie-privacy
 and response-cookie preservation fixes also protect responses when renewal is
@@ -3291,9 +3307,9 @@ restore the origin freshness policy. This includes an absent
 `[creative_opportunities]` section, `enabled = false`, no slot matching the
 path, or a disabled auction. The `private` directive prevents shared caches
 that use `Cache-Control` from storing the document. The policy replaces the
-origin browser cache policy except when the origin sends `private` or
-`no-store`, which are preserved. Bot, prefetch, and consent-denied requests
-also retain the origin policy because they can produce a request-specific
+origin browser cache policy except when the origin sends whole-response
+`private` or `no-store`, which are preserved. Bot, prefetch, and consent-denied
+requests also retain the origin policy because they can produce a request-specific
 representation for the same URL. Error responses and non-document requests
 retain the origin policy.
 

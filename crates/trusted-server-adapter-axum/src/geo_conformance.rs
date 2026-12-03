@@ -29,6 +29,10 @@ use trusted_server_core::test_support::scripted_client::{
 use crate::app::{build_state_with_settings, router_builder};
 use crate::identity_conformance::settings;
 
+// EdgeZero's pinned Axum dev_server.rs maps AddrInUse to this diagnostic.
+// Check the fixture retry contract when updating that dependency.
+const BIND_IN_USE: &str = "startup bind: listener: address in use";
+
 struct FixtureHooks;
 
 impl Hooks for FixtureHooks {
@@ -214,11 +218,7 @@ impl Server {
                         .expect("should own finished worker")
                         .join()
                         .expect("should join native startup worker");
-                    if result
-                        .as_ref()
-                        .is_err_and(|error| error == "startup bind: listener: address in use")
-                        && attempt < 4
-                    {
+                    if result.as_ref().is_err_and(|error| error == BIND_IN_USE) && attempt < 4 {
                         break;
                     }
                     result.expect("should run managed native fixture");

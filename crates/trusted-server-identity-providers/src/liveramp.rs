@@ -381,7 +381,7 @@ impl IdentityProvider for LiveRampProvider {
             }
             // `gpp_sid` is a single section ID; Prebid also sends only the
             // first applicable section.
-            if let Some(section_id) = consent.gpp_section_ids.as_deref().and_then(<[u16]>::first) {
+            if let Some(section_id) = consent.gpp_section_ids.as_deref().and_then(<[i32]>::first) {
                 query.append_pair("gpp_sid", &section_id.to_string());
             }
         }

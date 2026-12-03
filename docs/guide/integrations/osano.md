@@ -16,13 +16,15 @@ The browser module reads:
 
 It writes the corresponding first-party cookies when Osano reports ready consent data:
 
-| Cookie            | Source signal                   |
-| ----------------- | ------------------------------- |
-| `us_privacy`      | USP string from `__uspapi`      |
-| `__gpp`           | GPP string from `__gpp`         |
-| `__gpp_sid`       | GPP applicable section IDs      |
-| `euconsent-v2`    | TCF string from `__tcfapi`      |
-| `_ts_consent_src` | Ownership marker set to `osano` |
+| Cookie            | Source signal                                                         |
+| ----------------- | --------------------------------------------------------------------- |
+| `us_privacy`      | USP string from `__uspapi`                                            |
+| `__gpp`           | GPP string from `__gpp`                                               |
+| `__gpp_sid`       | GPP `applicableSections` IDs (including `-1` and `0` sentinel values) |
+| `euconsent-v2`    | TCF string from `__tcfapi`                                            |
+| `_ts_consent_src` | Ownership marker set to `osano`                                       |
+
+When Osano reports `applicableSections` as `[-1]` (no section applies) or `[0]` (undetermined), the mirror writes `__gpp_sid=-1` or `__gpp_sid=0` so Trusted Server can apply the CMP's governing-section decision rather than falling back to the GPP header. When `applicableSections` is empty or absent, `__gpp_sid` is cleared.
 
 ## Configuration
 

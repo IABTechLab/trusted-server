@@ -112,8 +112,8 @@ pub(crate) fn bounded_expiry(ttl: Option<Duration>) -> ProviderExpiry {
 
 /// Joins GPP section IDs with commas, as vendors expect them.
 #[must_use]
-pub(crate) fn join_section_ids(ids: &[u16]) -> String {
-    ids.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
+pub(crate) fn join_section_ids(ids: &[i32]) -> String {
+    ids.iter().map(i32::to_string).collect::<Vec<_>>().join(",")
 }
 
 /// Agent type of the person-based IDs read from vendor cookies.

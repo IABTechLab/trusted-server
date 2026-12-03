@@ -71,9 +71,10 @@ public_origin = "https://ads.example.com"
 proxy_secret = "publisher_proxy_secret"
 # Optional: override the outbound Host header sent to origin_url.
 # origin_host_header_override = "www.example.com"
-# Optional: send the resolved client IP to origin_url in this header. Trusted
-# Server strips client-supplied Fastly-Client-IP, so set this when the origin's
-# WAF, logs, or geolocation read it. Pair with [trusted_client_ip] behind a CDN.
+# Optional: send the resolved client IP to origin_url in this header. The Fastly
+# and Spin adapters strip client-supplied Fastly-Client-IP, so set this when the
+# origin's WAF, logs, or geolocation read it. On Fastly behind a CDN, pair it
+# with [trusted_client_ip].
 # origin_client_ip_header = "fastly-client-ip"
 # Optional: max bytes buffered when a response is post-processed in full (HTML
 # rewriting/injection) instead of streamed. Default 16 MiB; larger responses
@@ -108,6 +109,10 @@ pull_sync_concurrency = 3
 # Optional cluster-heuristic tuning (defaults shown):
 # cluster_trust_threshold = 10    # entries with cluster_size <= this are individual users
 # cluster_recheck_secs = 3600     # re-evaluate cluster_size after this many seconds
+# Forward the ts-eids cookie to the publisher origin. Off by default: Trusted
+# Server still reads it, but strips it from origin requests so it cannot push
+# the Cookie header past the origin's header size limit.
+# forward_eids_cookie_to_origin = false
 # Device-signal rule for EC creation. "lenient" (default) blocks only known
 # non-browsers, such as a trusted JA4 whose TLS client family contradicts the
 # User-Agent's browser family; "strict" also requires trusted JA4 and a
@@ -681,8 +686,9 @@ provider = "pbs-main"
 # Set false to disable server-side ad templates while keeping slot definitions
 # and direct POST /auction callers. Structurally inactive templates fall back to
 # the browser-only `Cache-Control: private, max-age=60` policy (this is one
-# cause of it). Origin private/no-store policies, and bot/prefetch/consent-denied
-# requests, retain their origin policy; CDN-specific cache headers are unchanged.
+# cause of it). Whole-response origin private/no-store policies, and
+# bot/prefetch/consent-denied requests, retain their origin policy;
+# CDN-specific cache headers are unchanged.
 # Restore true, re-push, and finalize before rolling back to a binary that
 # predates this setting.
 enabled = true

@@ -23,7 +23,7 @@ mod route_tests;
 #[cfg(test)]
 mod sliding_tests;
 pub use lifecycle::IdentityRequest;
-pub use route::EC_PATH;
+pub use route::{EC_PATH, EC_ROUTE_METHODS};
 
 use std::sync::Arc;
 

@@ -548,11 +548,16 @@ fn assert_created(response: &Observation, store: &RecordingStore) -> String {
 }
 
 /// The reader's EC cookie state after applying each response's expiry directives.
-struct IdentityJar(Option<String>);
+pub(super) struct IdentityJar(pub(super) Option<String>);
 
 impl IdentityJar {
     fn apply(&mut self, response: &Observation) {
-        for raw in ec_cookies(response) {
+        self.apply_cookies(&response.cookies);
+    }
+
+    /// Applies response EC cookies in order, using browser expiry precedence.
+    pub(super) fn apply_cookies(&mut self, cookies: &[String]) {
+        for raw in cookies.iter().filter(|raw| raw.starts_with("ts-ec=")) {
             let cookie = Cookie::parse(raw).expect("should parse the response EC cookie");
             // Max-Age takes precedence over Expires, as in a browser cookie jar.
             let expired = cookie.max_age().map_or_else(
@@ -796,10 +801,6 @@ impl ApiRequest {
 
 /// Final response and the capturing publisher's observed request count.
 pub struct ApiObservation {
-    /// Finalized response headers for geo conformance.
-    pub headers: http::HeaderMap,
-    /// Actual outbound bidder payloads for geo conformance.
-    pub bids: Vec<serde_json::Value>,
     /// Fully consumed response.
     pub response: Observation,
     /// Response cache policy.

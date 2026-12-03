@@ -73,13 +73,15 @@ pub struct Publisher {
     pub origin_host_header_override: Option<String>,
     /// Optional request header that carries the client IP to `origin_url`.
     ///
-    /// Trusted Server strips client-spoofable forwarding headers such as
-    /// `Fastly-Client-IP` before routing, so an origin whose WAF rules, logging,
-    /// or geolocation read one of them would otherwise receive no client
+    /// The Fastly and Spin adapters strip client-spoofable forwarding headers
+    /// such as `Fastly-Client-IP` at request entry, so an origin whose WAF rules,
+    /// logging, or geolocation read one of them would otherwise receive no client
     /// address. When set, every publisher-origin request carries this header
     /// with the client IP Trusted Server resolved, replacing any client-supplied
-    /// copy. Behind a fronting CDN, configure [`TrustedClientIpConfig`] as well;
-    /// without it the resolved address is the CDN node, not the reader.
+    /// copy. On Fastly behind a fronting CDN, configure [`TrustedClientIpConfig`]
+    /// as well; without it the resolved address is the CDN node, not the reader.
+    /// Axum, Cloudflare and Spin send the address their runtime reports, which
+    /// [`TrustedClientIpConfig`] does not change.
     ///
     /// Skipped from serialization while unset for the same rollback reason as
     /// [`Self::allow_async_html_finish`].
@@ -1210,6 +1212,15 @@ pub struct Ec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub hashed_email: Option<HashedEmailSource>,
+
+    /// Forwards the `ts-eids` cookie to the publisher origin.
+    ///
+    /// Off by default: Trusted Server still reads `ts-eids`, but strips it
+    /// from the origin request so it cannot push the `Cookie` header past
+    /// the origin's header size limit. Turn it on only for an origin that
+    /// reads `ts-eids` itself.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub forward_eids_cookie_to_origin: bool,
 }
 
 // Not derived: the identity budgets default to their serde defaults so a
@@ -1232,6 +1243,7 @@ impl Default for Ec {
             browser_gate: BrowserGate::default(),
             ja4_contradiction_exempt: Ja4ContradictionExempt::default(),
             hashed_email: None,
+            forward_eids_cookie_to_origin: false,
         }
     }
 }
@@ -4698,6 +4710,10 @@ fn parse_public_origin(value: &str) -> Result<Url, ValidationError> {
 
 /// Accepts the standard CDN client-IP headers, `x-forwarded-for`, or another
 /// `x-` header that Trusted Server does not reserve for its own use.
+///
+/// The spoofable forwarding names `x-forwarded-host` and `x-forwarded-proto`
+/// are rejected like `forwarded`, because an origin reads them as the request's
+/// host and scheme, not as a client address.
 fn validate_origin_client_ip_header(value: &str) -> Result<(), ValidationError> {
     let header = http::HeaderName::from_bytes(value.as_bytes())
         .map_err(|_| ValidationError::new("invalid_origin_client_ip_header"))?;
@@ -4707,6 +4723,7 @@ fn validate_origin_client_ip_header(value: &str) -> Result<(), ValidationError> 
         "fastly-client-ip" | "true-client-ip" | "x-forwarded-for"
     ) || (name.starts_with("x-")
         && !name.starts_with("x-ts-")
+        && !SPOOFABLE_FORWARDED_HEADERS.contains(&name)
         && !INTERNAL_HEADERS.contains(&name));
     if !allowed {
         let mut err = ValidationError::new("unsafe_origin_client_ip_header");
@@ -7858,6 +7875,8 @@ origin_host_header_overide = "www.example.com""#,
             "forwarded",
             "x-ts-ec",
             "x-ts-client-ip-auth",
+            "x-forwarded-host",
+            "x-forwarded-proto",
             "x-geo-country",
         ] {
             assert!(

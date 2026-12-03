@@ -135,7 +135,7 @@ pub async fn prepare_consent_update(
             || snapshot
                 .applicable_sections
                 .iter()
-                .any(|id| !(1..=65535).contains(id))
+                .any(|id| !(-1..=65535).contains(id))
             || crate::consent::gpp::decode_gpp_string(gpp).is_err()
         {
             return Err(Box::new(response(StatusCode::BAD_REQUEST)));
@@ -435,7 +435,7 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({"gppString": "invalid", "applicableSections": [7]}),
             serde_json::json!({"gppString": null, "applicableSections": [7]}),
-            serde_json::json!({"gppString": GPP, "applicableSections": [-1]}),
+            serde_json::json!({"gppString": GPP, "applicableSections": [-2]}),
             serde_json::json!({"gppString": GPP, "applicableSections": [70000]}),
             serde_json::json!({"gppString": GPP, "applicableSections": [7], "identity": "not-accepted"}),
         ] {
@@ -449,6 +449,33 @@ mod tests {
                 response.status(),
                 StatusCode::BAD_REQUEST,
                 "should reject a malformed or inconsistent snapshot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_gpp_sentinel_sections() {
+        for (sections, expected) in [(-1, "-1"), (0, "0")] {
+            let req = prepare_consent_update(
+                &noop_services(),
+                request(
+                    Method::POST,
+                    Some("https://publisher.example"),
+                    serde_json::json!({ "gppString": GPP, "applicableSections": [sections] }),
+                ),
+            )
+            .await
+            .expect("should accept a GPP sentinel section");
+            let cookies = crate::cookies::handle_request_cookies(&req)
+                .expect("should parse the request cookies")
+                .expect("should carry a cookie jar");
+            assert_eq!(
+                cookies
+                    .get("__gpp_sid")
+                    .expect("should carry the GPP section cookie")
+                    .value(),
+                expected,
+                "should mirror the CMP sentinel into __gpp_sid"
             );
         }
     }
