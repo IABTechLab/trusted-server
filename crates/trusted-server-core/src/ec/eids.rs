@@ -101,6 +101,37 @@ pub fn source_views<'row>(
     single.into_iter().chain(full)
 }
 
+/// Eligibility of one stored record under the enabled providers' read policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoredRecordPolicy {
+    /// The record remains eligible for caller-specific consent and liveness checks.
+    Eligible,
+    /// An enabled owner of the emitted source has an active remembered opt-out.
+    ProviderOptedOut,
+    /// An enabled provider owns a legacy single that can no longer be served.
+    ExpiredLegacy,
+}
+
+/// Applies the shared owner opt-out and legacy expiry rules to a stored record.
+///
+/// Bidstream, mirror and consent permissions remain with each caller. This
+/// rule neither reads nor changes the row and also checks `SharedID` aliases.
+pub(crate) fn stored_record_policy(
+    source: &str,
+    record: &KvPartnerId,
+    entry: &KvEntry,
+    registry: &PartnerRegistry,
+    now: UnixSeconds,
+) -> StoredRecordPolicy {
+    if registry.source_owner_opted_out(source, entry, now) {
+        StoredRecordPolicy::ProviderOptedOut
+    } else if registry.source_has_enabled_provider_owner(source) && !record.is_provider_written() {
+        StoredRecordPolicy::ExpiredLegacy
+    } else {
+        StoredRecordPolicy::Eligible
+    }
+}
+
 impl KvEntry {
     /// Iterates live entries for registered, `bidstream_enabled` sources in
     /// source order, borrowing from the row.
@@ -122,9 +153,8 @@ impl KvEntry {
                 partner.bidstream_enabled
                     && !partner.owner_vendor_consent_denied(consent)
                     && !partner.excluded_for(consent)
-                    && !registry.source_owner_opted_out(source, self, now)
-                    && (!registry.source_has_enabled_provider_owner(source)
-                        || record.is_provider_written())
+                    && stored_record_policy(source, record, self, registry, now)
+                        == StoredRecordPolicy::Eligible
             });
             partner.into_iter().flat_map(move |partner| {
                 // A stored SharedID is sent as `pubcid.org` with atype 1,
@@ -321,7 +351,11 @@ mod tests {
     fn live_eids_withhold_a_source_whose_owner_lacks_vendor_consent() {
         let mut registry = registry_with("ids.example.com", true);
         assert!(
-            registry.mark_provider_owned("ids.example.com", NonZeroU16::new(9999)),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                NonZeroU16::new(9999)
+            ),
             "should mark the source"
         );
         let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1);
@@ -394,7 +428,11 @@ mod tests {
             "should retain legacy IDs without providers"
         );
         assert!(
-            registry.mark_provider_owned("ids.example.com", None),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
             "should mark source"
         );
 

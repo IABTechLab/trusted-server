@@ -128,7 +128,7 @@ Each secret variable is `EDGEZERO__SECRETS__` followed by the uppercased secret
 reference name from `trusted-server.toml`: `handler_password`,
 `publisher_proxy_secret` and `ec_passphrase` in the starter config. Startup
 reads only the references the config uses. If one is missing, the process
-listens with the failure router, answers `/ready` and every route with `503`,
+listens with the failure router, answers `/ready` and ordinary supported routes with `503`,
 and logs the config field of the missing secret. Restart the process to pick
 up a changed config or secret.
 
@@ -137,8 +137,11 @@ up a changed config or secret.
 | Config directory   | `EDGEZERO__ADAPTER__CONFIG_DIR` | `EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero"` |
 | Secret store value | `EDGEZERO__SECRETS__{KEY}`      | `EDGEZERO__SECRETS__EC_PASSPHRASE=…`             |
 
-`TRUSTED_SERVER__*` variables are applied by `ts config push` when it builds
-the envelope; the running server does not read them.
+`TRUSTED_SERVER__*` app-setting overrides are applied by `ts config push` when
+it builds the envelope. The running server does not apply these overrides.
+The separate native Geo boot input,
+`TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE`, selects a protected source profile;
+see [Optional protected native Geo](./native-rc-demo#optional-protected-native-geo).
 
 `EDGEZERO__ADAPTER__CONFIG_DIR` must be an existing absolute directory. The
 server reads `local-config-trusted_server_config.json` from it, the file
@@ -160,8 +163,10 @@ file.
 
 > **Axum capabilities:** The shared identity app uses EdgeZero's prepared record
 > service; the local provider stores records in `EDGEZERO__ADAPTER__DATA_DIR`.
-> Protected geo is optional and off by default. Generic platform KV operations,
-> config/secret-store writes and admin key-management mutations remain unavailable.
+> Native Geo is Off by default; protected CloudFront Geo requires an explicit
+> feature and trusted boot configuration as described in the native startup
+> guide. Generic platform KV operations, config/secret-store writes and admin
+> key-management mutations remain unavailable.
 > See [Architecture](/guide/architecture) for the full list, and
 > [Axum production startup](/guide/native-rc-demo) for AWS-backed stores.
 

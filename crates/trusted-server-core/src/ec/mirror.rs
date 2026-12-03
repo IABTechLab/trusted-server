@@ -780,7 +780,11 @@ mod tests {
         let entry = row(vec![uid("live", Expiry::Never)]);
         let mut registry = partners(true);
         assert!(
-            registry.mark_provider_owned("ids.example.com", NonZeroU16::new(9999)),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                NonZeroU16::new(9999)
+            ),
             "should mark the source"
         );
         let now = UnixSeconds::new(1000);
@@ -893,21 +897,23 @@ mod tests {
 
     #[test]
     fn withholds_uids_while_another_owner_remembers_an_opt_out() {
-        // Arrange: providers `a` and `b` both own the source. `a` has a
-        // remembered opt-out until 2000, then `b` wrote a UID.
+        // Distinct owners of the SharedID aliases share one emitted namespace.
+        // Owner `a` opted out until 2000, then owner `b` wrote its alias's UID.
         let mut ec = crate::test_support::tests::create_test_settings().ec;
-        ec.partners = vec![
-            serde_json::from_value(json!({
-                "name": "ids", "source_domain": "ids.example.com",
-                "bidstream_enabled": true, "mirror_enabled": true
-            }))
-            .expect("should build partner"),
-        ];
-        ec.identity_providers = ["a", "b"]
-            .map(|id| {
-                toml::from_str(&format!(
-                    "id = \"{id}\"\nkind = \"k\"\nendpoint = \"https://ids.example.com/\"\nsources = [\"ids.example.com\"]"
-                ))
+        ec.partners = ["pubcid.org", "sharedid.org"]
+            .map(|source| {
+                serde_json::from_value(json!({
+                    "name": source, "source_domain": source,
+                    "bidstream_enabled": true, "mirror_enabled": true
+                }))
+                .expect("should build partner")
+            })
+            .to_vec();
+        ec.identity_providers = [("a", "pubcid.org"), ("b", "sharedid.org")]
+            .map(|(id, source)| {
+                serde_json::from_value(json!({
+                    "id": id, "kind": "k", "sources": [source]
+                }))
                 .expect("should parse provider")
             })
             .to_vec();
@@ -920,6 +926,13 @@ mod tests {
             Some(ProviderId::new("b")),
             Expiry::Never,
         )]);
+        let record = entry
+            .ids
+            .remove("ids.example.com")
+            .expect("should hold the fixture UID");
+        entry.ids.insert("sharedid.org".to_owned(), record);
+        crate::ec::provider::validate_enabled_configs(&ec.identity_providers, &registry)
+            .expect("should admit distinct alias owners through startup validation");
         entry.opt_outs.insert(ProviderId::new("a"), 2000);
         let consent = granting();
         let ec_context = context(granting());
