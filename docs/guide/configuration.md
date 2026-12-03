@@ -564,7 +564,10 @@ or geolocation read a client-IP header.
   [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well; without
   it the resolved address is the CDN node, not the reader. Axum, Cloudflare and
   Spin send the address their runtime reports, which `[trusted_client_ip]` does
-  not change, so behind a load balancer or another CDN it is the proxy address
+  not change. Behind a load balancer or another CDN that is the proxy address.
+  On Axum, set `EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS` to the proxy's address
+  and `EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY` to the header family it
+  sends (`forwarded` or `x-forwarded`) to send the reader's address instead
 
 **Format**: `fastly-client-ip`, `true-client-ip`, `x-forwarded-for`, or another
 `x-` header that Trusted Server does not reserve. Names starting with `x-ts-`,
