@@ -106,11 +106,10 @@ fn test_combination(
     // Wait for container to be ready
     wait_for_http_ready(
         &origin_url,
-        framework.health_check_path(),
+        environments::ReadyTarget::Origin(framework.health_check_path()),
         ReadyCheckOptions {
             max_attempts: 60,
             interval: Duration::from_millis(500),
-            fallback_to_root: false,
             timeout_error: TestError::ContainerTimeout,
             timeout_message: format!("Container at {origin_url} not ready after 30s"),
         },

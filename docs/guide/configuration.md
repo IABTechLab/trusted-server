@@ -965,7 +965,7 @@ for Cloudflare and Spin, whose adapters refuse to start with one configured.
 On Fastly and Axum, invalid enabled provider configuration, such as a `kind`
 this build does not include or `settings` its kind rejects, prevents
 application startup; providers are not silently disabled for individual
-requests. Lookups always verify the provider's TLS
+requests. On Fastly, lookups verify the provider's TLS
 certificate, whatever `proxy.certificate_check` says.
 
 A provider owns its `sources`: its results replace whatever the row holds for
@@ -1792,7 +1792,7 @@ Controls first-party proxy security settings and path-based asset routes.
 | Field                | Type          | Required             | Description                                                           |
 | -------------------- | ------------- | -------------------- | --------------------------------------------------------------------- |
 | `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects           |
-| `certificate_check`  | Boolean       | No (default: `true`) | Must be `true`; outbound TLS is always verified                       |
+| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy          |
 | `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit creative-proxy HTTPS origin/path EC grants; empty denies all |
 | `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                  |
 
@@ -1851,19 +1851,26 @@ See [First-Party Proxy](/guide/first-party-proxy#proxy-allowlist) for usage deta
 
 #### `certificate_check`
 
-**Purpose**: None to configure. Every adapter always verifies TLS on every
-outbound HTTPS request: the publisher origin, asset routes and redirects,
-integrations, auction providers, and identity providers, EC pull sync among
-them.
+**Purpose**: Legacy compatibility setting. It does not control certificate
+verification for outbound HTTPS requests, including the publisher origin,
+asset routes and redirects, integrations, auction providers, and identity
+providers such as EC pull sync. The selected adapter and platform determine
+verification.
 
 **Default**: `true`
 
 `ts config validate` and `ts config push` reject `certificate_check = false`. A
-live config that still sets it keeps loading: settings load logs a warning,
-ignores the setting, and TLS stays verified. Remove the setting before
-the next push. An origin whose certificate fails verification fails the
-request with the route's 502. For local development, serve the origin over
-plain HTTP instead of with a self-signed certificate.
+live config that still sets it keeps loading: settings load logs a warning
+and ignores the setting without changing the adapter or platform's TLS
+policy. Remove the setting before the next push.
+
+On Fastly, the outbound adapter checks the provider or origin certificate;
+this setting cannot disable that check. Other platforms retain their own
+verification policy. In particular, Cloudflare documents that
+[same-zone Worker subrequests respect zone SSL rules](https://developers.cloudflare.com/workers/configuration/workers-with-page-rules/#ssl),
+and [Full mode does not validate the origin certificate](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full/#limitations).
+The Trusted Server setting does not override or strengthen that platform
+policy. For local development, plain-HTTP origins remain supported.
 
 ### `[[proxy.identity_endpoints]]`
 
