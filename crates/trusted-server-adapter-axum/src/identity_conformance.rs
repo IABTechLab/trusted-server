@@ -840,8 +840,6 @@ fn redirect_cancels_delayed_hashed_email_status_without_waiting() {
         ORIGIN,
         ScriptedReply::status(StatusCode::FOUND).header("content-type", "text/html"),
     );
-    client.respond_to(Method::POST, "https://id5.example.com/gs/v2/1234.json",
-        ScriptedReply::status(StatusCode::OK).body(serde_json::json!({"universal_uid":"example-id", "signature":"", "cache_control":{"max_age_sec":3600}}).to_string()).after(std::time::Duration::from_secs(1)));
     let services = RuntimeServices::builder()
         .config_store(Arc::new(UnusedStores))
         .secret_store(Arc::new(UnusedStores))
@@ -856,26 +854,34 @@ fn redirect_cancels_delayed_hashed_email_status_without_waiting() {
         .build();
     let mut configured = settings();
     configured.ec.identity_budget_ms = 200;
-    configured.ec.identity_providers = vec![serde_json::from_value(serde_json::json!({
-        "id":"id5", "kind":"id5", "endpoint":"https://id5.example.com/gs/v2",
-        "allowed_domains":["id5.example.com"], "sources":["id5.example.com"], "settings":{"partner_id":1234}
-    })).expect("should configure ID5")];
-    configured.ec.partners = serde_json::from_value(serde_json::json!([{"name":"Example identity", "source_domain":"id5.example.com", "bidstream_enabled":true}])).expect("should configure partner");
     configured.ec.hashed_email = Some(
         serde_json::from_value(serde_json::json!({
             "endpoint":"https://status.example.com/status", "timeout_ms":100
         }))
         .expect("should configure bounded status lookup"),
     );
-    configured.ec.identity_providers =
-        vec![serde_json::from_value(serde_json::json!({
-        "id":"liveramp", "kind":"liveramp", "endpoint":"https://envelope.example.com/lookup",
-        "allowed_domains":["envelope.example.com"], "sources":["liveramp.example.com"],
-        "settings":{"placement_id":14,"hashed_email":{"enabled":true,"path":".liveramp"}}
-    })).expect("should configure status-dependent provider")];
+    configured.ec.identity_providers = vec![
+        serde_json::from_value(serde_json::json!({
+            "id": "liveramp",
+            "kind": "liveramp",
+            "endpoint": "https://envelope.example.com/lookup",
+            "allowed_domains": ["envelope.example.com"],
+            "sources": ["liveramp.example.com"],
+            "settings": {
+                "placement_id": 14,
+                "hashed_email": {"enabled": true, "path": ".liveramp"}
+            }
+        }))
+        .expect("should configure status-dependent provider"),
+    ];
     configured.ec.partners = serde_json::from_value(serde_json::json!([
-        {"name":"Example envelope", "source_domain":"liveramp.example.com", "bidstream_enabled":true}
-    ])).expect("should configure envelope source");
+        {
+            "name": "Example envelope",
+            "source_domain": "liveramp.example.com",
+            "bidstream_enabled": true
+        }
+    ]))
+    .expect("should configure envelope source");
     client.respond_to(
         Method::GET,
         "https://status.example.com/status",
@@ -930,4 +936,149 @@ fn redirect_cancels_delayed_hashed_email_status_without_waiting() {
         store.events().is_empty(),
         "should write no identity record on redirect"
     );
+}
+
+#[test]
+fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
+    for (cookie, retained) in [
+        ("ts-ec=operator; Path=/", false),
+        ("ordinary=operator; Path=/", true),
+    ] {
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            ORIGIN,
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "image/png")
+                .header("cache-control", "public, max-age=600")
+                .header("cdn-cache-control", "public, max-age=600")
+                .body("example-image"),
+        );
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(FixtureGeo(Geo::Missing)))
+            .client_info(ClientInfo::default())
+            .build();
+        let mut configured = settings();
+        configured
+            .response_headers
+            .insert("Set-Cookie".to_owned(), cookie.to_owned());
+        configured.response_headers.insert(
+            "x-ts-version".to_owned(),
+            "example-operator-version".to_owned(),
+        );
+        let router = TrustedServerApp::routes_with_settings_and_services(configured, services)
+            .expect("should build the actual Axum router");
+        let mut request = request_builder()
+            .method(Method::GET)
+            .uri("https://publisher.example.com/article")
+            .header("sec-fetch-dest", "image")
+            .header("sec-fetch-mode", "no-cors")
+            .header(header::ACCEPT, "image/*")
+            .header(header::USER_AGENT, CHROME_USER_AGENT)
+            .body(Body::empty())
+            .expect("should request a non-document response");
+        request.extensions_mut().insert(RuntimeRequestOrigin::new(
+            InboundOrigin::parse("https", "publisher.example.com", OriginSource::RuntimeUri)
+                .expect("should establish the trusted public origin"),
+        ));
+
+        let response = block_on(router.oneshot(request))
+            .expect("should run identity and adapter response finalization");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should serve the actual origin response"
+        );
+        assert_eq!(
+            origin.requests().len(),
+            1,
+            "should reach the actual configured origin once"
+        );
+        let cookies = response.headers().get_all(header::SET_COOKIE);
+        assert!(
+            !cookies
+                .iter()
+                .any(|value| value.as_bytes().starts_with(b"ts-ec=operator")),
+            "should not reintroduce the operator's managed cookie after core filtering"
+        );
+        assert_eq!(
+            cookies
+                .iter()
+                .any(|value| value.as_bytes().starts_with(b"ordinary=operator")),
+            retained,
+            "should preserve an ordinary operator cookie through the same route"
+        );
+        assert_eq!(
+            response.headers()["x-ts-version"],
+            "example-operator-version",
+            "should apply ordinary operator overrides after adapter version headers"
+        );
+        assert!(
+            response.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .expect("should decode cache privacy")
+                .contains("private"),
+            "should preserve the cookie privacy downgrade"
+        );
+        assert!(
+            !response.headers().contains_key("cdn-cache-control"),
+            "should not restore edge caching after cookie privacy is established"
+        );
+    }
+}
+
+#[test]
+fn ec_route_claims_every_unsupported_standard_method_locally() {
+    let clock = TestClock::new();
+    let origin = ScriptedHttpClient::new(&clock);
+    let configured = settings();
+    let origin_uri = format!("{}/_ts/api/v1/ec", configured.publisher.origin_url);
+    let router = TrustedServerApp::routes_with_settings_and_outbound_client(
+        configured,
+        origin.http_client(),
+    )
+    .expect("should build the actual Axum router");
+    for method in [
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+        Method::TRACE,
+        Method::CONNECT,
+    ] {
+        origin.respond_to(
+            method.clone(),
+            &origin_uri,
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "application/octet-stream")
+                .body("forgiving-publisher"),
+        );
+        let request = request_builder()
+            .method(method.clone())
+            .uri("https://publisher.example.com/_ts/api/v1/ec")
+            .body(Body::empty())
+            .expect("should build an unsupported EC method request");
+        let response =
+            block_on(router.oneshot(request)).expect("should dispatch through the actual router");
+        assert_eq!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "should reject {method} through the local EC contract; publisher requests={}",
+            origin.requests().len()
+        );
+        assert_eq!(
+            response.headers()[header::ALLOW],
+            "GET, POST",
+            "should preserve the EC method contract for {method}"
+        );
+    }
+    origin.assert_no_requests();
 }
