@@ -120,18 +120,24 @@ mod tests {
     use std::os::unix::ffi::OsStrExt as _;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt as _;
+    #[cfg(target_os = "linux")]
+    use std::path::{Path, PathBuf};
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn readable_non_unicode_off_profile(directory: &Path) -> PathBuf {
+        let path = directory.join(std::ffi::OsStr::from_bytes(b"profile-\xff.toml"));
+        fs::write(&path, "version = 1\n[geo]\nprovider = 'off'\n")
+            .expect("should write a readable valid non-Unicode profile");
+        path
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn non_unicode_profile_path_is_unavailable() {
         let directory = tempfile::tempdir().expect("should create profile directory");
-        let path = directory
-            .path()
-            .join(std::ffi::OsStr::from_bytes(b"profile-\xff.toml"));
-        fs::write(&path, "version = 1\n[geo]\nprovider = 'off'\n")
-            .expect("should write a valid profile at the non-Unicode path");
+        let path = readable_non_unicode_off_profile(directory.path());
         temp_env::with_var(PROFILE_FILE_ENV, Some(path.as_os_str()), || {
             // Control: the old loader reads this same valid file through var_os.
             let old_path =
@@ -160,11 +166,7 @@ mod tests {
     #[test]
     fn geo_kv_store_declaration_distinguishes_absent_and_non_unicode_profiles() {
         let directory = tempfile::tempdir().expect("should create Geo profile directory");
-        let path = directory
-            .path()
-            .join(std::ffi::OsStr::from_bytes(b"profile-\xff.toml"));
-        fs::write(&path, "version = 1\n[geo]\nprovider = 'off'\n")
-            .expect("should write readable non-Unicode profile");
+        let path = readable_non_unicode_off_profile(directory.path());
         let mut selected = vec![(PROFILE_FILE_ENV, None)];
         selected.extend(native_kv_selection());
         temp_env::with_vars(selected, || {
