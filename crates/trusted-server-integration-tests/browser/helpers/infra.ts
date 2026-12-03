@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { resolve } from "node:path";
-import { waitForReady } from "./wait-for-ready.js";
+import { waitForOrigin, waitForReady } from "./wait-for-ready.js";
 
 const ORIGIN_PORT = process.env.INTEGRATION_ORIGIN_PORT || "8888";
 
@@ -67,7 +67,7 @@ export async function startContainer(framework: string): Promise<string> {
   ).trim();
 
   try {
-    await waitForReady(`http://127.0.0.1:${ORIGIN_PORT}`, "/");
+    await waitForOrigin(`http://127.0.0.1:${ORIGIN_PORT}`, "/");
   } catch (err) {
     // Container started but never became ready — stop it before propagating.
     stopContainer(containerId);
@@ -149,7 +149,7 @@ export async function startViceroy(
     });
 
     try {
-      await waitForReady(baseUrl, "/ready");
+      await waitForReady(baseUrl);
     } catch (err) {
       // Viceroy spawned but never became ready, kill it before propagating.
       if (child.pid) await stopViceroy(child.pid);

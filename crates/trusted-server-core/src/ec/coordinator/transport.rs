@@ -109,9 +109,10 @@ impl core::error::Error for TransportError {}
 
 /// [`LookupTransport`] over `EdgeZero`'s outbound client.
 ///
-/// Every lookup always verifies the provider's certificate: `EdgeZero` has no
-/// way to turn verification off, and lookups carry the EC ID and the
-/// provider's credential. Lookups bypass the cache and decode the response.
+/// Lookups carry the EC ID and the provider's credential. The selected client,
+/// adapter and platform determine certificate verification; the legacy
+/// `proxy.certificate_check` setting has no effect. Lookups bypass the cache
+/// and decode the response.
 /// The cutoff is taken on the client's own clock, the clock its batch
 /// records arrivals on.
 pub struct OutboundLookupTransport {
