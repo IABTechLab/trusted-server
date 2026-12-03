@@ -1,4 +1,4 @@
-import { log } from '../../core/log';
+import { log } from '../core/log';
 
 export interface GppConsent {
   gppString: string;
@@ -14,6 +14,15 @@ export function isCookieSafeGppString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && !/[^A-Za-z0-9._~=-]/.test(value);
 }
 
+/**
+ * Whether a value is a valid GPP `applicableSections` entry: a section ID up
+ * to 65535, `-1` when the CMP determined that no section applies, or `0`
+ * while the CMP is a stub or still loading.
+ */
+export function isApplicableGppSection(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= -1 && value <= 65535;
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -21,6 +30,7 @@ function record(value: unknown): value is Record<string, unknown> {
 /** Observes the existing CMP API. It does not install a CMP or synthesize consent. */
 export class GppConsentCapture {
   private api?: GppApi;
+  private readonly warnedApis = new WeakSet<GppApi>();
   private listenerId?: number;
   private registrationPending = false;
   private generation = 0;
@@ -28,7 +38,7 @@ export class GppConsentCapture {
   private stopped = false;
   private restoreProperty?: () => void;
   private readonly onScriptLoaded = () => {
-    if (this.target.__gpp !== this.api) this.refresh();
+    this.discover(true);
   };
 
   /**
@@ -83,6 +93,16 @@ export class GppConsentCapture {
 
   hasApi(): boolean {
     return typeof this.target.__gpp === 'function';
+  }
+
+  /** Discovers replacement APIs; lifecycle callers may retry an inactive capture. */
+  discover(retryInactive = false): void {
+    if (
+      this.target.__gpp !== this.api ||
+      (retryInactive && this.listenerId === undefined && !this.registrationPending)
+    ) {
+      this.refresh();
+    }
   }
 
   refresh(): void {
@@ -155,9 +175,17 @@ export class GppConsentCapture {
         onEvent(returned, true);
       }
     } catch {
+      // A replacement can accept a forwarded registration without changing the
+      // generation. The retired caller then no longer owns its teardown.
+      if (
+        this.stopped ||
+        generation !== this.generation ||
+        (api !== this.api && this.listenerId !== undefined)
+      )
+        return;
       this.unsubscribe();
       this.onUnavailable();
-      log.warn('sourcepoint: GPP event subscription failed');
+      this.warn(api, 'consent: GPP event subscription failed');
     }
   }
 
@@ -199,9 +227,16 @@ export class GppConsentCapture {
         }
       }
     } catch {
+      if (this.stopped || api !== this.api || epoch !== this.snapshotEpoch) return;
       this.onUnavailable();
-      log.warn('sourcepoint: GPP state read failed');
+      this.warn(api, 'consent: GPP state read failed');
     }
+  }
+
+  private warn(api: GppApi, message: string): void {
+    if (this.warnedApis.has(api)) return;
+    this.warnedApis.add(api);
+    log.warn(message);
   }
 
   private consume(data: Record<string, unknown>): void {
@@ -209,7 +244,7 @@ export class GppConsentCapture {
       !isCookieSafeGppString(data.gppString) ||
       !Array.isArray(data.applicableSections) ||
       data.applicableSections.length === 0 ||
-      !data.applicableSections.every((id) => Number.isInteger(id) && id >= -1 && id <= 65535)
+      !data.applicableSections.every(isApplicableGppSection)
     ) {
       this.onUnavailable();
       return;
@@ -227,7 +262,7 @@ export class GppConsentCapture {
       try {
         this.api.call(this.target, 'removeEventListener', () => {}, this.listenerId);
       } catch {
-        log.warn('sourcepoint: GPP listener cleanup failed');
+        log.warn('consent: GPP listener cleanup failed');
       }
     }
     this.listenerId = undefined;

@@ -1,7 +1,12 @@
 import { log } from '../../core/log';
+import {
+  GppConsentCapture,
+  isApplicableGppSection,
+  isCookieSafeGppString,
+  type GppWindow,
+} from '../../shared/gpp_capture';
 
 import { ConsentSync } from './consent_sync';
-import { GppConsentCapture, isCookieSafeGppString, type GppWindow } from './gpp_capture';
 import { installSourcepointGuard } from './script_guard';
 import { installSourcepointTcfMirror } from './tcf_mirror';
 
@@ -41,8 +46,6 @@ const GPP_SID_COOKIE_NAME = '__gpp_sid';
 const GPP_SOURCE_COOKIE_NAME = '_ts_gpp_src';
 const GPP_SOURCE_SOURCEPOINT = 'sp';
 const INITIAL_RETRY_DELAY_MS = 500;
-const MIN_GPP_SECTION_ID = -1;
-const MAX_GPP_SECTION_ID = 65535;
 
 interface SourcepointGppData {
   gppString?: string;
@@ -76,17 +79,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isValidGppSectionId(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= MIN_GPP_SECTION_ID &&
-    value <= MAX_GPP_SECTION_ID
-  );
-}
-
 function isValidGppSectionIdArray(value: unknown): value is number[] {
-  return Array.isArray(value) && value.every(isValidGppSectionId);
+  return Array.isArray(value) && value.every(isApplicableGppSection);
 }
 
 function normalizeSectionPayload(value: unknown): SourcepointSectionPayload | null {
@@ -196,7 +190,7 @@ function seedConsentSyncFromMirror(sync: ConsentSync): void {
     if (!isCookieSafeGppString(gppString)) return;
     const sid = readCookie(GPP_SID_COOKIE_NAME);
     const applicableSections = sid ? sid.split(',').map(Number) : [];
-    if (!applicableSections.every(isValidGppSectionId)) return;
+    if (!applicableSections.every(isApplicableGppSection)) return;
     sync.seed({ gppString, applicableSections });
   } catch {
     log.warn('sourcepoint: consent cookie storage is unavailable');
@@ -282,7 +276,7 @@ function writeMirroredConsent(consent: MirroredSourcepointConsent): boolean {
   const { gppString, applicableSections } = consent;
   if (
     !isCookieSafeGppString(gppString) ||
-    applicableSections?.some((id) => !isValidGppSectionId(id))
+    applicableSections?.some((id) => !isApplicableGppSection(id))
   ) {
     clearSourcepointCookies();
     log.debug('sourcepoint: GPP snapshot cannot be represented as consent cookies');

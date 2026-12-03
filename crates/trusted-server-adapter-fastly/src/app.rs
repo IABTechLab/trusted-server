@@ -229,11 +229,12 @@ pub(crate) fn build_state_from_settings(
     // they warn here, once per sandbox.
     warn_unsynthesizable_operator_response_headers(&settings);
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
-    let registry = IntegrationRegistry::with_plan(&settings, plan)?;
+    let mut registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
     let default_kv_store = Arc::new(UnavailableKvStore) as Arc<dyn PlatformKvStore>;
     let settings = Arc::new(settings);
     let identity = build_identity_app(Arc::clone(&settings))?;
+    registry.update_ec_route_availability(&identity);
     let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
@@ -709,13 +710,16 @@ async fn run_named_route(
         NamedRouteHandler::SetTester => handle_set_tester(&state.settings),
         NamedRouteHandler::ClearTester => handle_clear_tester(&state.settings),
         NamedRouteHandler::Auction => {
-            ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
-            let partner_registry = state.identity.partners().as_ref();
-            let registry_ref = if partner_registry.is_empty() {
-                None
+            // A turned-off `/auction` serves no auction: `handle_auction` answers
+            // it with the turned-off `404`, so the request must not authorize EID
+            // persistence and needs no partner registry.
+            let registry_ref = if state.orchestrator.is_enabled() {
+                ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
+                Some(state.identity.partners().as_ref())
             } else {
-                Some(partner_registry)
-            };
+                None
+            }
+            .filter(|registry| !registry.is_empty());
             // A refused client keeps the record service, so bidders still
             // receive only an EC with a consented row, but never writes.
             handle_auction(
@@ -1547,6 +1551,7 @@ mod tests {
         TemplateCacheLookup, TemplateCacheMiss, TemplateCacheReservation, TemplateEntry,
         TemplateMetadata,
     };
+    use trusted_server_core::response_privacy::TerminalPrivateResponse;
     use trusted_server_core::settings::{EcPartner, IdentityProviderConfig, Settings};
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::ja4::{
@@ -2080,7 +2085,15 @@ mod tests {
     fn router_with_request_filters(
         filters: Vec<Arc<dyn IntegrationRequestFilter>>,
     ) -> RouterService {
-        let settings = test_settings();
+        router_with_settings_and_request_filters(test_settings(), filters)
+    }
+
+    /// Builds the same router as [`router_with_request_filters`] from the
+    /// given settings, so a test can turn endpoints off.
+    fn router_with_settings_and_request_filters(
+        settings: Settings,
+        filters: Vec<Arc<dyn IntegrationRequestFilter>>,
+    ) -> RouterService {
         let plan = Arc::new(
             trusted_server_core::auction::compile_auction_plan(&settings)
                 .expect("should compile auction plan"),
@@ -5673,6 +5686,154 @@ mod tests {
         );
     }
 
+    const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+        ("GET", "/first-party/proxy"),
+        ("GET", "/first-party/sign"),
+        ("POST", "/first-party/sign"),
+        ("GET", "/first-party/click"),
+        ("GET", "/first-party/proxy-rebuild"),
+        ("POST", "/first-party/proxy-rebuild"),
+        ("POST", "/auction"),
+    ];
+
+    #[test]
+    fn turned_off_endpoints_answer_404_locally() {
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        settings.auction.rewrite_creatives = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the endpoints turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!("{method} {path}");
+            let request_method =
+                Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+            let response = route(&router, empty_request(request_method, path));
+
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{label}: should answer 404 while turned off"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store, private"),
+                "{label}: should keep the turned-off answer out of every cache"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{label}: should answer the turned-off body as plain text"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<TerminalPrivateResponse>()
+                    .is_some(),
+                "{label}: should leave the router marked terminal-private"
+            );
+            let body = response
+                .into_body()
+                .into_bytes()
+                .unwrap_or_else(|| panic!("{label}: should buffer the turned-off body"));
+            assert_eq!(
+                body.as_ref(),
+                trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+                "{label}: should answer the turned-off body"
+            );
+        }
+    }
+
+    #[test]
+    fn each_switch_turns_off_only_its_own_endpoints() {
+        // The first case is the default auction config: the auction off and
+        // the creative switches at their defaults. The last two set click
+        // wrapping apart from `rewrite_creatives`.
+        for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+            (false, true, None),
+            (true, false, None),
+            (true, false, Some(true)),
+            (true, true, Some(false)),
+        ] {
+            let mut settings = test_settings();
+            settings.auction.enabled = auction_enabled;
+            settings.auction.rewrite_creatives = rewrite_creatives;
+            settings.auction.rewrite_clicks = rewrite_clicks;
+            let state =
+                build_state_from_settings(settings).expect("should build state for the switches");
+            let router = TrustedServerApp::routes_for_state(&state);
+
+            for (method, path) in TURNED_OFF_REQUESTS {
+                let label = format!(
+                    "{method} {path} with auction.enabled = {auction_enabled}, \
+                     rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+                );
+                let expected_off = match *path {
+                    "/auction" => !auction_enabled,
+                    "/first-party/click" | "/first-party/proxy-rebuild" => {
+                        !rewrite_clicks.unwrap_or(rewrite_creatives)
+                    }
+                    _ => !rewrite_creatives,
+                };
+                let request_method =
+                    Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+                let response = route(&router, empty_request(request_method, path));
+
+                let turned_off = response.status() == StatusCode::NOT_FOUND
+                    && response.into_body().into_bytes().is_some_and(|body| {
+                        body.as_ref()
+                            == trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes()
+                    });
+                assert_eq!(
+                    turned_off, expected_off,
+                    "{label}: should follow only its own switch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turned_off_auction_is_not_eligible_for_eid_persistence() {
+        // A turned-off `/auction` serves no auction, so, like a challenged
+        // request, it must not authorize EID persistence.
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the auction turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
+
+        assert_eq!(
+            auction.status(),
+            StatusCode::NOT_FOUND,
+            "a turned-off auction should answer 404"
+        );
+        assert_eq!(
+            eid_sync_source_of(&auction),
+            None,
+            "a turned-off auction must not authorize EID persistence"
+        );
+        let body = auction
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "a turned-off auction should answer the turned-off body"
+        );
+    }
+
     #[test]
     fn dispatch_unregistered_method_returns_405_at_router_level() {
         // Documents the known router-level behavior for verbs outside the
@@ -6297,6 +6458,52 @@ mod tests {
                 .iter()
                 .any(|m| m.name == "x-challenge"),
             "the filter's response-header effect must be threaded out"
+        );
+    }
+
+    #[test]
+    fn request_filter_answer_wins_over_a_turned_off_auction() {
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let challenged = router_with_settings_and_request_filters(
+            settings.clone(),
+            vec![Arc::new(ChallengeRequestFilter)],
+        );
+        let allowed = router_with_settings_and_request_filters(
+            settings,
+            vec![Arc::new(RecordingRequestFilter)],
+        );
+
+        let challenge = route(&challenged, empty_request(Method::POST, "/auction"));
+        let turned_off = route(&allowed, empty_request(Method::POST, "/auction"));
+
+        assert_eq!(
+            challenge.status(),
+            StatusCode::FORBIDDEN,
+            "should keep the request filter's answer while the auction is off"
+        );
+        let challenge_body = challenge
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the challenge body");
+        assert_eq!(
+            challenge_body.as_ref(),
+            b"blocked",
+            "should answer the request filter's body, not the turned-off body"
+        );
+        assert_eq!(
+            turned_off.status(),
+            StatusCode::NOT_FOUND,
+            "should answer the turned-off 404 when the request filter continues"
+        );
+        let turned_off_body = turned_off
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            turned_off_body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "should answer the turned-off body when the request filter continues"
         );
     }
 

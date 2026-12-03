@@ -1,4 +1,5 @@
-// Prebid.js bundle with a custom "trustedServer" bid adapter that routes all
+// Prebid.js integration with auction (default) and identity-only modes.
+// Auction mode registers a custom "trustedServer" bid adapter that routes
 // bid requests through the Trusted Server /auction orchestrator endpoint.
 //
 // Instead of using prebidServerBidAdapter (which sends OpenRTB directly to PBS),
@@ -8,8 +9,12 @@
 //   3. Parses the OpenRTB seatbid response via core/auction
 //   4. Maps parsed AuctionBids into Prebid bid response objects
 //
-// The shim on requestBids injects "trustedServer" into every ad unit so all
-// bids flow through the orchestrator.
+// In auction mode, the requestBids shim adds "trustedServer" to every ad unit
+// so all bids flow through the orchestrator. While the injected config turns the
+// auction off, it removes "trustedServer" instead and sends no /auction request.
+// Identity mode instead merges the server EID mirror into publisher auctions
+// and captures native IDs without changing bidders or GPT refresh, whatever
+// the auction switch says.
 
 import type _pbjsDefault from 'prebid.js';
 
@@ -30,6 +35,13 @@ import type { AuctionSlot, TsjsApi } from '../../core/types';
 import { getActiveTraceCollector, prepareTraceAuctionRequest } from '../../trace/runtime';
 import { createTracePending, type TracePendingHandle } from '../../trace/pending';
 
+import { installEcRouteClient, validEcRoute } from './ec_route';
+import { mergeIdentityMirror, readMirror, type MirrorEid } from './identity';
+import { deduplicateBidderEids, deduplicatePbsEids } from './identity_dedup';
+import { installNativeIdCapture } from './native_capture';
+import { MAX_OPENRTB_ATYPE } from './openrtb';
+import { isPubcidOptedOut, syncPubcidOptOut } from './pubcid_optout';
+import { TcfListener } from './tcf_listener';
 import {
   PREBID_USER_ID_MODULE_REGISTRY,
   userIdConfigNameAliases,
@@ -150,9 +162,6 @@ const APS_BIDDER_CODE = 'aps';
 // both after the registration attempt.
 const APS_RENDERER_FIELD = 'trustedServerRenderer';
 const APS_BID_RESPONSE_LISTENER_SENTINEL = '__tsApsBidResponseListenerInstalled';
-// OpenRTB permits vendor-specific agent types; PAIR uses 571187.
-// Keep this range aligned with the signed 32-bit Rust/OpenRTB representation.
-const MAX_OPENRTB_ATYPE = 2_147_483_647;
 const BIDDER_PARAMS_KEY = 'bidderParams';
 const STORED_REQUEST_KEY = 'storedRequest';
 const ZONE_KEY = 'zone';
@@ -184,6 +193,11 @@ export interface PrebidNpmConfig {
  * Set by the Rust IntegrationHeadInjector from trusted-server.toml values.
  */
 interface InjectedPrebidConfig {
+  /**
+   * Integration behavior. Defaults to auction. Server-owned: the self-install
+   * and the GPT refresh handler both read it here, so it is not a JS override.
+   */
+  mode?: 'auction' | 'identity';
   accountId?: string;
   timeout?: number;
   debug?: boolean;
@@ -195,6 +209,20 @@ interface InjectedPrebidConfig {
   excludedGamAdUnitPathSuffixes?: string[];
   /** Operator-owned Prebid User ID module entries, forwarded verbatim. */
   managedUserIds?: InjectedManagedUserId[];
+  /** Same-origin EC route path; consent reporting stays off without it. */
+  ecRoute?: string;
+  /** False when `[auction].enabled` is off. Absent means on. */
+  auctionEnabled?: boolean;
+}
+
+/** SharedID's canonical EID source (SID-3). */
+const SHARED_ID_SOURCE = 'pubcid.org';
+
+/** Drops SharedID from mirrored IDs while the reader has opted out of it (SID-2). */
+function withoutOptedOutSharedId(eids: MirrorEid[]): MirrorEid[] {
+  return eids.length && isPubcidOptedOut()
+    ? eids.filter((eid) => ![SHARED_ID_SOURCE, 'sharedid.org'].includes(eid.source.toLowerCase()))
+    : eids;
 }
 
 /**
@@ -236,6 +264,14 @@ export function getInjectedConfig(): InjectedPrebidConfig | undefined {
 
 function injectedServerSideBidderCodes(config = getInjectedConfig()): string[] {
   return config?.serverSideBidders ?? [];
+}
+
+/**
+ * Whether the server auction is on. While it is off, the server answers
+ * `POST /auction` with a 404, so the shim sends no `trustedServer` demand.
+ */
+function injectedAuctionEnabled(config = getInjectedConfig()): boolean {
+  return config?.auctionEnabled !== false;
 }
 
 /** Collect all unique bidder codes from the provided ad units. */
@@ -713,38 +749,14 @@ function awaitTerminalTcfConsent(
   if (typeof tcfApi !== 'function') return undefined;
 
   let settled = false;
-  let retired = false;
   let answered = false;
-  let listenerId: unknown;
-
-  const removeListener = () => {
-    if (listenerId === undefined || listenerId === null) return;
-    const pendingId = listenerId;
-    listenerId = undefined;
-    try {
-      // Listener ids belong to the API that accepted the subscription. A
-      // replacement may use the same id for an unrelated consumer. Keep using
-      // the original API, including when a retired listener answers late;
-      // bootstrap stubs must forward cleanup to their own backing CMP.
-      (tcfApi as TcfApi).call(window, 'removeEventListener', 2, () => {}, pendingId);
-    } catch (error) {
-      log.error('[tsjs-prebid] terminal TCF consent listener could not be removed', error);
-    }
-  };
+  const listener = new TcfListener(window, tcfApi as TcfApi);
 
   const onCmpEvent = (result: unknown, success: boolean) => {
     // Any callback at all, terminal or not, proves this CMP is reachable and
     // still answering on this subscription.
     answered = true;
-    // Capture the id before any early return. It only ever arrives with a
-    // callback, and without it the subscription can never be removed — so a
-    // retirement that happened before the CMP first answered has to wait for
-    // this moment to do the real removal.
-    if (isRecord(result)) listenerId = result.listenerId;
-    if (retired) {
-      removeListener();
-      return;
-    }
+    if (!listener.capture(result)) return;
     if (settled) return;
     if (success === false) {
       // A refusal is not an absence of GDPR, so managed IDs stay deferred. It
@@ -755,13 +767,14 @@ function awaitTerminalTcfConsent(
     }
     if (!isTerminalTcfResult(result)) return;
     settled = true;
-    removeListener();
+    listener.retire();
     onSettled();
   };
 
   try {
     (tcfApi as TcfApi).call(window, 'addEventListener', 2, onCmpEvent);
   } catch (error) {
+    listener.retire();
     log.error('[tsjs-prebid] CMP consent result could not be awaited', error);
     return undefined;
   }
@@ -770,9 +783,8 @@ function awaitTerminalTcfConsent(
     tcfApi,
     hasAnswered: () => answered,
     retire: () => {
-      retired = true;
       settled = true;
-      removeListener();
+      listener.retire();
     },
   };
 }
@@ -1923,15 +1935,17 @@ function readConfiguredOrtb2Eids(): unknown {
  * `ortb2.user.ext.eids` follow, so the cookie's tail trim drops those
  * config-only sources first. A source present in both is emitted once at its
  * User ID Module position with the configured uids appended, and a uid id
- * already seen for that source is skipped.
+ * already seen for that source is skipped. Identity capture selects only the
+ * native getter, leaving publisher-configured EIDs out of server ingestion.
  */
-function collectAuctionEids(): AuctionEid[] | undefined {
+function collectAuctionEids(nativeOnly = false): AuctionEid[] | undefined {
   const eids: AuctionEid[] = [];
   const eidsBySource = new Map<string, AuctionEid>();
   const userIdModuleEids =
     typeof pbjs.getUserIdsAsEids === 'function' ? pbjs.getUserIdsAsEids() : undefined;
 
-  for (const rawEids of [userIdModuleEids, readConfiguredOrtb2Eids()]) {
+  const configuredEids = nativeOnly ? undefined : readConfiguredOrtb2Eids();
+  for (const rawEids of [userIdModuleEids, configuredEids]) {
     if (!Array.isArray(rawEids)) {
       continue;
     }
@@ -1965,20 +1979,6 @@ function collectAuctionEids(): AuctionEid[] | undefined {
   return eids.length > 0 ? eids : undefined;
 }
 
-/**
- * Install the Prebid integration.
- *
- * Registers the "trustedServer" bid adapter and shims `requestBids` so every
- * ad unit is also bid on by that adapter, routing through /auction.
- *
- * Config resolution (values from later sources override earlier ones):
- * 1. `window.__tsjs_prebid` — injected by the server from trusted-server.toml
- * 2. `config` argument — explicit overrides from the publisher's JS
- *
- * Idempotent per page: a `window.__tsjsPrebidShimInstalled` sentinel makes
- * repeat calls (double script inclusion, a bundle that still carries a
- * baked-in shim) a no-op instead of a double adapter registration.
- */
 function apsRendererCarrier(bid: Record<string, unknown>): unknown {
   const renderer = bid[APS_RENDERER_FIELD];
   if (renderer != null) return renderer;
@@ -2038,11 +2038,29 @@ function installApsBidResponseRegistry(): void {
   prebid[APS_BID_RESPONSE_LISTENER_SENTINEL] = true;
 }
 
+/**
+ * Install the Prebid integration.
+ *
+ * Auction mode registers the "trustedServer" bid adapter and adds it to
+ * publisher auctions. Identity mode merges mirrored EIDs into request-local
+ * first-party data and captures native IDs without installing auction hooks.
+ *
+ * Config resolution (values from later sources override earlier ones):
+ * 1. `window.__tsjs_prebid` — injected by the server from trusted-server.toml
+ * 2. `config` argument — explicit overrides from the publisher's JS
+ *
+ * The mode comes only from `window.__tsjs_prebid`. The module-load refresh
+ * handler decision reads the same value, so the two cannot disagree.
+ *
+ * Idempotent per page: a `window.__tsjsPrebidShimInstalled` sentinel makes
+ * repeat calls (double script inclusion, a bundle that still carries a
+ * baked-in shim) a no-op instead of installing either mode twice.
+ */
 export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs {
   // The prebid integration requires the external Prebid.js bundle
   // (integrations.prebid.external_bundle_url). When it failed to load (network
   // error, SRI mismatch) window.pbjs is still the head-injected stub with no
-  // API — installing the adapter is impossible, so bail out loudly.
+  // API — installing the integration is impossible, so bail out loudly.
   if (!hasPrebidJsApi()) {
     log.error(
       '[tsjs-prebid] window.pbjs is missing the required Prebid.js API — the external ' +
@@ -2061,28 +2079,6 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   }
 
   warnedMissingUserIdManifest = false;
-  publisherAdUnitSnapshots = new Map();
-  pendingPublisherBids = new Map();
-  pendingPublisherCodes = new Map();
-  pendingPublisherRegistrationId = 0;
-  activePublisherRegistrationId = undefined;
-  activePublisherFirstImpressionTokens = undefined;
-  publisherFirstImpressionTokens = new Map();
-  syntheticRefreshAdUnits = new WeakSet();
-
-  const prebidWithRemoveAdUnit = pbjs as unknown as PrebidWithRemoveAdUnit;
-  if (!prebidWithRemoveAdUnit.__tsRemoveAdUnitWrapped) {
-    const originalRemoveAdUnit = prebidWithRemoveAdUnit.removeAdUnit;
-    if (typeof originalRemoveAdUnit === 'function') {
-      prebidWithRemoveAdUnit.removeAdUnit = function (adUnitCode?: string | string[]) {
-        const result = originalRemoveAdUnit.call(this, adUnitCode);
-        removePublisherState(adUnitCode);
-        return result;
-      };
-      prebidWithRemoveAdUnit.__tsRemoveAdUnitWrapped = true;
-    }
-  }
-
   const injected = getInjectedConfig();
   const merged: PrebidNpmConfig = {
     endpoint: config?.endpoint,
@@ -2388,6 +2384,107 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
     }
   }
 
+  // Prebid also honors a localStorage SharedID opt-out the server cannot see;
+  // copy it into the cookie in both modes (SID-2).
+  syncPubcidOptOut();
+  document.addEventListener('visibilitychange', syncPubcidOptOut);
+  const ecRoutePath = validEcRoute(injected?.ecRoute, window.location);
+  const ecRoute =
+    ecRoutePath && typeof window.fetch === 'function'
+      ? installEcRouteClient(ecRoutePath, syncPubcidOptOut)
+      : undefined;
+
+  if (injected?.mode === 'identity') {
+    // Native User ID modules enrich after the request hook. Normalize the
+    // actual consumers, including PBS's separately serialized FPD fragments.
+    pbjs.onEvent('bidRequested', deduplicateBidderEids);
+    pbjs.onEvent('beforePBSHttp', deduplicatePbsEids);
+    type RequestOptions = NonNullable<Parameters<typeof pbjs.requestBids>[0]>;
+    const originalRequestBids = pbjs.requestBids as typeof pbjs.requestBids & {
+      before: (
+        hook: (next: (options: RequestOptions) => void, options: RequestOptions) => void,
+        priority: number
+      ) => void;
+    };
+    // Native request hooks run after prerender admission and before Prebid
+    // constructs first-party data. Read the mirror then, rather than retaining
+    // a snapshot from a request made while the page was still prerendering.
+    originalRequestBids.before((next, opts) => {
+      const mirror = withoutOptedOutSharedId(
+        ecRoute ? ecRoute.client.mirrorSource() : readMirror()
+      );
+      const ortb2 = mergeIdentityMirror(opts.ortb2, () => pbjs.getConfig('ortb2'), mirror);
+      if (ortb2 !== opts.ortb2) opts.ortb2 = ortb2 as typeof opts.ortb2;
+      next(opts);
+    }, 5);
+    pbjs.requestBids = function (requestObj?: Parameters<typeof originalRequestBids>[0]) {
+      trySeedManagedUserIds?.();
+      recordUserIdModuleDiagnostics();
+      const opts = { ...(requestObj ?? {}) };
+      const originalBidsBack = opts.bidsBackHandler;
+      opts.bidsBackHandler = function (...args: unknown[]) {
+        syncPrebidEidsCookie(true);
+        if (typeof originalBidsBack === 'function') {
+          return originalBidsBack.apply(this, args as Parameters<typeof originalBidsBack>);
+        }
+      };
+      return originalRequestBids.call(this, opts);
+    };
+    // Keep Prebid's public hook methods connected to the original delegate.
+    Object.defineProperties(
+      pbjs.requestBids,
+      Object.fromEntries(
+        ['before', 'after', 'getHooks', 'removeAll'].map((method) => [
+          method,
+          { get: () => Reflect.get(originalRequestBids, method) },
+        ])
+      )
+    );
+    let sampledTcfApi = (window as { __tcfapi?: unknown }).__tcfapi;
+    pbjs.processQueue();
+    // Retry managed consent at load without changing publisher User Sync
+    // policy. Auction mode's preset formerly provided this retry implicitly.
+    const retryManagedConsent = (): void => trySeedManagedUserIds?.();
+    if (document.readyState === 'complete') retryManagedConsent();
+    else window.addEventListener('load', retryManagedConsent, { once: true });
+    installNativeIdCapture(() => {
+      const currentTcfApi = (window as { __tcfapi?: unknown }).__tcfapi;
+      // A refused, unchanged CMP must not receive a new subscription per tick.
+      // Publisher configuration and load retain their own explicit retries.
+      if (currentTcfApi !== sampledTcfApi) {
+        sampledTcfApi = currentTcfApi;
+        trySeedManagedUserIds?.();
+      }
+      syncPrebidEidsCookie(true);
+      syncPubcidOptOut();
+      ecRoute?.discover();
+    });
+    recordUserIdModuleDiagnostics();
+    return pbjs;
+  }
+
+  publisherAdUnitSnapshots = new Map();
+  pendingPublisherBids = new Map();
+  pendingPublisherCodes = new Map();
+  pendingPublisherRegistrationId = 0;
+  activePublisherRegistrationId = undefined;
+  activePublisherFirstImpressionTokens = undefined;
+  publisherFirstImpressionTokens = new Map();
+  syntheticRefreshAdUnits = new WeakSet();
+
+  const prebidWithRemoveAdUnit = pbjs as unknown as PrebidWithRemoveAdUnit;
+  if (!prebidWithRemoveAdUnit.__tsRemoveAdUnitWrapped) {
+    const originalRemoveAdUnit = prebidWithRemoveAdUnit.removeAdUnit;
+    if (typeof originalRemoveAdUnit === 'function') {
+      prebidWithRemoveAdUnit.removeAdUnit = function (adUnitCode?: string | string[]) {
+        const result = originalRemoveAdUnit.call(this, adUnitCode);
+        removePublisherState(adUnitCode);
+        return result;
+      };
+      prebidWithRemoveAdUnit.__tsRemoveAdUnitWrapped = true;
+    }
+  }
+
   auctionEndpoint = merged.endpoint ?? '/auction';
   const apsRendererSupported = hasApsRendererApi();
   if (apsRendererSupported) {
@@ -2455,7 +2552,11 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       return true; // All requests are valid — orchestrator handles filtering
     },
 
-    buildRequests(validBidRequests: TrustedServerBidRequest[]): TrustedServerRequest {
+    buildRequests(validBidRequests: TrustedServerBidRequest[]): TrustedServerRequest | [] {
+      // Prebid copies this spec for a publisher alias of trustedServer, and
+      // refresh keeps alias bids as browser demand, so removing trustedServer
+      // bids alone cannot stop /auction calls while the auction is off.
+      if (!injectedAuctionEnabled()) return [];
       log.debug('[tsjs-prebid] buildRequests', { count: validBidRequests.length });
       const requestScopedBidRequests = [...validBidRequests];
       const hasUserIdApi = typeof pbjs.getUserIdsAsEids === 'function';
@@ -2537,30 +2638,32 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
 
   // Shim requestBids to inject the trustedServer bidder into every ad unit
   // so plan-owned server-side bids flow through the /auction orchestrator while
-  // every unowned bidder is left untouched.
+  // every unowned bidder is left untouched. While the auction is off it injects
+  // none and removes any present.
   pbjs.requestBids = function (requestObj?: Parameters<typeof originalRequestBids>[0]) {
     log.debug('[tsjs-prebid] requestBids called');
+    syncPubcidOptOut();
     trySeedManagedUserIds?.();
     recordUserIdModuleDiagnostics();
 
     const opts = { ...(requestObj ?? {}) };
+    // Select ad units the way Prebid's requestBids and filterAdUnits do: the
+    // explicit adUnits, else the global units, narrowed by adUnitCodes (one code
+    // or a list) unless it is absent or empty.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const explicitAdUnits = (opts as any).adUnits as TrustedServerAdUnit[] | undefined;
+    const candidateAdUnits: TrustedServerAdUnit[] = (opts as any).adUnits || pbjs.adUnits || [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const requestedAdUnitCodes = Array.isArray((opts as any).adUnitCodes)
-      ? new Set(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          ((opts as any).adUnitCodes as unknown[]).filter(
-            (code): code is string => typeof code === 'string'
-          )
-        )
-      : undefined;
-    const adUnits = (explicitAdUnits ?? (pbjs.adUnits as TrustedServerAdUnit[]) ?? []).filter(
-      (unit) =>
-        explicitAdUnits !== undefined ||
-        requestedAdUnitCodes === undefined ||
-        requestedAdUnitCodes.has(unit.code ?? '')
-    );
+    const rawAdUnitCodes = (opts as any).adUnitCodes as unknown;
+    const requestedAdUnitCodes: unknown[] =
+      rawAdUnitCodes == null
+        ? []
+        : Array.isArray(rawAdUnitCodes)
+          ? rawAdUnitCodes
+          : [rawAdUnitCodes];
+    const adUnits =
+      requestedAdUnitCodes.length === 0
+        ? candidateAdUnits
+        : candidateAdUnits.filter((unit) => requestedAdUnitCodes.includes(unit.code));
     const isSyntheticRefresh =
       adUnits.length > 0 && adUnits.every((unit) => syntheticRefreshAdUnits.has(unit));
     const publisherAdUnitCodes = new Set(
@@ -2586,7 +2689,10 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       );
     }
 
-    // Ensure every ad unit has a trustedServer bid entry
+    const auctionEnabled = injectedAuctionEnabled();
+
+    // Ensure every ad unit has a trustedServer bid entry, or none while the
+    // auction is off
     for (const unit of adUnits) {
       if (!syntheticRefreshAdUnits.has(unit)) {
         const snapshot = capturePublisherAdUnitSnapshot(unit, serverSideBidders);
@@ -2597,6 +2703,14 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
 
       if (!Array.isArray(unit.bids)) {
         unit.bids = [];
+      }
+
+      // While the auction is off, /auction answers 404, so the unit keeps only
+      // its browser demand: no trustedServer bid is added and any present one,
+      // including a refresh unit's, is dropped.
+      if (!auctionEnabled) {
+        unit.bids = unit.bids.filter((bid) => bid?.bidder !== ADAPTER_CODE);
+        continue;
       }
 
       // Preserve params only for bidder codes owned by the validated auction
@@ -3013,6 +3127,7 @@ export function installRefreshHandler(timeoutMs = 1500): void {
  * those modules synchronize identities; it does not select or register modules.
  */
 export function installUserIdModules(): void {
+  if (getInjectedConfig()?.mode === 'identity') return;
   try {
     pbjs.setConfig({
       userSync: {
@@ -3108,32 +3223,49 @@ function logTrimmedEidSources(droppedSources: Set<string>, trimmedSources: Set<s
   );
 }
 
+let nativeCaptureFailureWarned = false;
+
 /**
  * Collects EIDs from Prebid's User ID Module and `ortb2.user.ext.eids` config
  * and writes them as a base64-encoded OpenRTB-style JSON cookie (`ts-eids`) for
- * backend ingestion and auction fallback on later requests.
+ * backend ingestion and auction fallback on later requests. Identity capture
+ * excludes configured EIDs and writes only changed native values.
  */
-function syncPrebidEidsCookie(): void {
+function syncPrebidEidsCookie(identityCapture = false): void {
+  const currentValue = (): string | undefined =>
+    document.cookie
+      .split('; ')
+      .find((part) => part.startsWith(`${EID_COOKIE_NAME}=`))
+      ?.slice(EID_COOKIE_NAME.length + 1);
+  const clearStale = (): void => {
+    if (!identityCapture || currentValue() !== undefined) clearPrebidEidsCookie();
+  };
   try {
-    const eids = collectAuctionEids();
-    if (!eids) {
-      // Without Prebid EIDs to forward, stale auction fallback IDs must not persist.
-      clearPrebidEidsCookie();
-      return;
-    }
-
-    const payload = fitAuctionEidsToCookie(eids);
+    const eids = collectAuctionEids(identityCapture);
+    const payload = eids ? fitAuctionEidsToCookie(eids) : undefined;
     if (!payload) {
-      clearPrebidEidsCookie();
+      clearStale();
+      nativeCaptureFailureWarned = false;
       return;
     }
-
     const encoded = btoa(JSON.stringify(payload));
-    document.cookie = `${EID_COOKIE_NAME}=${encoded}; Path=/; Secure; SameSite=Lax; Max-Age=${EID_COOKIE_MAX_AGE}`;
-
-    log.debug(`[tsjs-prebid] synced ${payload.length} EID sources to cookie`);
+    if (!identityCapture || encoded !== currentValue()) {
+      document.cookie = `${EID_COOKIE_NAME}=${encoded}; Path=/; Secure; SameSite=Lax; Max-Age=${EID_COOKIE_MAX_AGE}`;
+      log.debug(`[tsjs-prebid] synced ${payload.length} EID sources to cookie`);
+    }
+    nativeCaptureFailureWarned = false;
   } catch (err) {
-    log.warn('[tsjs-prebid] failed to sync EIDs cookie', err);
+    if (!identityCapture || !nativeCaptureFailureWarned) {
+      log.warn('[tsjs-prebid] failed to sync EIDs cookie', err);
+    }
+    if (identityCapture) {
+      nativeCaptureFailureWarned = true;
+      try {
+        clearStale();
+      } catch {
+        // Browsers that block cookie access may also reject stale-cookie cleanup.
+      }
+    }
   }
 }
 
@@ -3144,7 +3276,7 @@ if (typeof window !== 'undefined') {
   // pbjs.requestBids is undefined. Installing the refresh handler anyway
   // would clear TS-applied GPT targeting on every publisher refresh and then
   // fail to run the replacement auction — leave GPT untouched instead.
-  if (hasPrebidJsApi()) {
+  if (hasPrebidJsApi() && getInjectedConfig()?.mode !== 'identity') {
     installRefreshHandler();
     // The slim-Prebid lazy loader appends this bundle from a window.load
     // handler, so `load` may already have fired by the time this code runs —

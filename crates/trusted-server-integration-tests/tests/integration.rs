@@ -443,6 +443,15 @@ enum IngressRuntime {
 }
 
 impl IngressRuntime {
+    /// The [`OriginRuntime`] that serves an isolated app config on this runtime.
+    fn origin_runtime(self) -> OriginRuntime {
+        match self {
+            Self::Axum => OriginRuntime::Axum,
+            Self::Cloudflare => OriginRuntime::Cloudflare,
+            Self::Fastly => OriginRuntime::Fastly,
+        }
+    }
+
     /// Starts the runtime with the shared integration app config.
     ///
     /// # Panics
@@ -821,34 +830,35 @@ fn post_auction_with_json_body_reaches_handler(runtime: IngressRuntime) {
     init_logger();
     let _port = lock_origin_port();
     let _origin = RecordingOrigin::start(origin_port(), 200);
-    let process = runtime.spawn();
-    let request_body = serde_json::json!({
-        "adUnits": [{
-            "code": "ingress-slot",
-            "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-        }]
+    runtime.origin_runtime().serve_with_auction(|base_url| {
+        let request_body = serde_json::json!({
+            "adUnits": [{
+                "code": "ingress-slot",
+                "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+            }]
+        });
+
+        let response = reqwest::blocking::Client::new()
+            .post(format!("{base_url}/auction"))
+            .json(&request_body)
+            .send()
+            .expect("should send the auction request");
+
+        let status = response.status().as_u16();
+        let body = response.text().expect("should read the auction response");
+        assert_eq!(
+            status, 200,
+            "{runtime:?} should hand the JSON body to the auction handler: {body}"
+        );
+        let auction_response: serde_json::Value =
+            serde_json::from_str(&body).expect("should return an OpenRTB JSON response");
+        assert!(
+            auction_response["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "{runtime:?} auction response should carry the auction id: {body}"
+        );
     });
-
-    let response = reqwest::blocking::Client::new()
-        .post(format!("{}/auction", process.base_url))
-        .json(&request_body)
-        .send()
-        .expect("should send the auction request");
-
-    let status = response.status().as_u16();
-    let body = response.text().expect("should read the auction response");
-    assert_eq!(
-        status, 200,
-        "{runtime:?} should hand the JSON body to the auction handler: {body}"
-    );
-    let auction_response: serde_json::Value =
-        serde_json::from_str(&body).expect("should return an OpenRTB JSON response");
-    assert!(
-        auction_response["id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty()),
-        "{runtime:?} auction response should carry the auction id: {body}"
-    );
 }
 
 /// A publisher `POST` body reaches the origin unchanged, every byte value
@@ -914,40 +924,40 @@ fn chunked_post_auction_over_cap_returns_413(runtime: IngressRuntime) {
     init_logger();
     let _port = lock_origin_port();
     let _origin = RecordingOrigin::start(origin_port(), 200);
-    let process = runtime.spawn();
+    runtime.origin_runtime().serve_with_auction(|base_url| {
+        // A reader body has no known length, so reqwest frames it as chunked and
+        // sends no `Content-Length`. The declared-length check cannot reject it;
+        // only reading the body can.
+        let response = reqwest::blocking::Client::new()
+            .post(format!("{base_url}/auction"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(reqwest::blocking::Body::new(std::io::Cursor::new(
+                over_cap_auction_body(),
+            )))
+            .send()
+            .expect("should send the chunked auction request");
 
-    // A reader body has no known length, so reqwest frames it as chunked and
-    // sends no `Content-Length`. The declared-length check cannot reject it;
-    // only reading the body can.
-    let response = reqwest::blocking::Client::new()
-        .post(format!("{}/auction", process.base_url))
-        .header(CONTENT_TYPE, "application/json")
-        .body(reqwest::blocking::Body::new(std::io::Cursor::new(
-            over_cap_auction_body(),
-        )))
-        .send()
-        .expect("should send the chunked auction request");
-
-    let status = response.status().as_u16();
-    let content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let body = response.text().expect("should read the rejection body");
-    assert_eq!(
-        status, 413,
-        "{runtime:?} should reject a chunked auction body over the cap: {body}"
-    );
-    assert!(
-        content_type.starts_with("text/plain"),
-        "{runtime:?} should answer the over-cap body with text/plain, got `{content_type}`"
-    );
-    assert!(
-        !body.is_empty(),
-        "{runtime:?} should explain the over-cap rejection in the body"
-    );
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let body = response.text().expect("should read the rejection body");
+        assert_eq!(
+            status, 413,
+            "{runtime:?} should reject a chunked auction body over the cap: {body}"
+        );
+        assert!(
+            content_type.starts_with("text/plain"),
+            "{runtime:?} should answer the over-cap body with text/plain, got `{content_type}`"
+        );
+        assert!(
+            !body.is_empty(),
+            "{runtime:?} should explain the over-cap rejection in the body"
+        );
+    });
 }
 
 #[test]
@@ -1866,6 +1876,21 @@ enum OriginRuntime {
 }
 
 impl OriginRuntime {
+    /// Serves the integration app config with the auction on and no providers.
+    ///
+    /// A turned-off `/auction` answers `404` before it reads the body, so the
+    /// `/auction` body cases need the auction on. Without providers, an admitted
+    /// auction answers a no-bid without outbound calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the config cannot be built, or as [`Self::serve`] does.
+    fn serve_with_auction(self, check: impl FnOnce(&str)) {
+        let envelope = common::config::auction_app_config_envelope(origin_port(), &[], 2000)
+            .expect("should build the auction-enabled app config");
+        self.serve(&envelope, check);
+    }
+
     /// Serves `envelope` on this runtime and runs `check` against its base URL.
     ///
     /// Spin may reach any loopback port, so loopback origins and bidders work there.
@@ -2224,7 +2249,10 @@ fn spin_runtime_signs_auction_requests_with_an_encoded_private_key() {
 #[test]
 #[ignore = "requires Spin and the current production Spin WASM artifact"]
 fn spin_runtime_post_auction_with_json_body() {
-    with_spin_ingress(200, |base_url, _origin| {
+    init_logger();
+    let _port = lock_origin_port();
+    let _origin = RecordingOrigin::start(origin_port(), 200);
+    OriginRuntime::Spin.serve_with_auction(|base_url| {
         let response = reqwest::blocking::Client::new()
             .post(format!("{base_url}/auction"))
             .json(&serde_json::json!({
