@@ -88,13 +88,16 @@ export function fixtureEnvelope(phase) {
     response_headers: { 'x-provider-snapshot': phase },
   })
 }
-// Bounded in-memory child output for failure-cause checks. Never printed.
+// Per-stream byte budget for private failure evidence. Never printed.
 const MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024
 export function failureEvidence(output, expected, phase) {
+  const streams = Array.isArray(output) ? output : [output]
   return (
-    output.includes(expected) &&
-    !Object.values(secretValues(phase)).some((value) =>
-      output.includes(value.trim())
+    streams.some((stream) => stream.includes(expected)) &&
+    [...new Set(['A', 'B', phase])].every((knownPhase) =>
+      Object.values(secretValues(knownPhase)).every((value) =>
+        streams.every((stream) => !stream.includes(value.trim()))
+      )
     )
   )
 }
@@ -246,12 +249,168 @@ export async function stopChild(child) {
     'child teardown deadline'
   )
 }
+
+function captureFailureOutput(child) {
+  let overflowed = false
+  let forcedClosed = false
+  let childClosed = false
+  let childError = false
+  const states = [child.stdout, child.stderr].map((stream) => {
+    const state = {
+      stream,
+      chunks: [],
+      bytes: 0,
+      ended: false,
+      failed: !stream,
+    }
+    stream?.on('data', (chunk) => {
+      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      const remaining = MAX_CAPTURED_OUTPUT_BYTES - state.bytes
+      if (data.length > remaining) overflowed = true
+      const retained = Math.min(data.length, remaining)
+      if (retained > 0) {
+        // Copy the bounded slice rather than retaining an oversized backing buffer.
+        state.chunks.push(Buffer.from(data.subarray(0, retained)))
+        state.bytes += retained
+      }
+    })
+    stream?.on('end', () => {
+      state.ended = true
+    })
+    stream?.on('error', () => {
+      state.failed = true
+    })
+    stream?.on('close', () => {
+      if (!state.ended) state.failed = true
+    })
+    return state
+  })
+  child.on('error', () => {
+    childError = true
+  })
+  const closed = new Promise((resolve) =>
+    child.once('close', () => {
+      childClosed = true
+      resolve()
+    })
+  )
+  return async (expected, phase, timeoutMs) => {
+    let timer
+    const drained = await Promise.race([
+      closed.then(() => true),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs))
+      }),
+    ])
+    clearTimeout(timer)
+    if (!drained) {
+      forcedClosed = true
+      for (const { stream } of states) stream?.destroy()
+    }
+    return Boolean(
+      drained &&
+      childClosed &&
+      !childError &&
+      !overflowed &&
+      !forcedClosed &&
+      states.every((state) => state.ended && !state.failed) &&
+      failureEvidence(
+        states.map((state) => Buffer.concat(state.chunks)),
+        expected,
+        phase
+      )
+    )
+  }
+}
+
+// Shared with real-child controls so they exercise the actual failure launcher.
+export function launchNative({
+  binary,
+  args = [],
+  cwd,
+  env,
+  port,
+  phase,
+  capture = false,
+  detached = false,
+}) {
+  const child = spawn(binary, args, {
+    cwd,
+    env,
+    detached,
+    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore',
+  })
+  let spawnFailed = false
+  child.on('error', () => {
+    spawnFailed = true
+  })
+  const evidence = capture ? captureFailureOutput(child) : undefined
+  return {
+    child,
+    port,
+    phase,
+    endpoint: `http://127.0.0.1:${port}`,
+    spawnFailed: () => spawnFailed,
+    failureEvidence: (expected, timeoutMs) =>
+      evidence?.(expected, phase, timeoutMs) ?? false,
+  }
+}
+
+export async function assertRejectedStartup(app, expected, check = () => {}) {
+  const until = Date.now() + 20_000
+  while (Date.now() < until) {
+    check()
+    requireCheck(!(await listening(app.port)), 'invalid startup listened')
+    requireCheck(!app.spawnFailed(), 'binary launch')
+    if (app.child.exitCode !== null || app.child.signalCode !== null) {
+      requireCheck(
+        app.child.exitCode !== 0 && app.child.signalCode === null,
+        'invalid startup exit'
+      )
+      requireCheck(
+        await app.failureEvidence(expected, Math.min(1000, until - Date.now())),
+        'invalid startup cause or secret redaction'
+      )
+      return
+    }
+    await delay(25)
+  }
+  throw new Error('invalid startup deadline')
+}
 // Do not inherit AWS, proxies, Docker config credentials, or arbitrary
 // endpoints. HOME is isolated, so a Docker context cannot be selected; an
 // explicit DOCKER_HOST endpoint is the only daemon selection passed through.
+function localDockerEndpoint(value) {
+  if (value === undefined || value === '') return undefined
+  let supported = false
+  if (
+    typeof value === 'string' &&
+    value.startsWith('unix:///') &&
+    value.trim() === value
+  ) {
+    try {
+      const endpoint = new URL(value)
+      supported =
+        endpoint.protocol === 'unix:' &&
+        endpoint.href === value &&
+        endpoint.host === '' &&
+        endpoint.username === '' &&
+        endpoint.password === '' &&
+        endpoint.search === '' &&
+        endpoint.hash === '' &&
+        endpoint.pathname !== '/'
+    } catch {
+      // Never include parser errors or endpoint bytes in a diagnostic.
+    }
+  }
+  requireCheck(supported, 'unsupported Docker endpoint')
+  return value
+}
+
 export function dockerEnvironment(work, env = process.env) {
   const docker = { PATH: env.PATH, HOME: work }
-  if (env.DOCKER_HOST) docker.DOCKER_HOST = env.DOCKER_HOST
+  const endpoint = localDockerEndpoint(env.DOCKER_HOST)
+  if (endpoint) docker.DOCKER_HOST = endpoint
   return docker
 }
 // Bounded output from a launch expected to fail. It is only searched, never
@@ -299,6 +458,8 @@ async function publish(path, contents) {
 }
 
 export async function main(binary) {
+  // Validate before allocating scratch resources or registering signal hooks.
+  localDockerEndpoint(process.env.DOCKER_HOST)
   requireCheck(
     typeof binary === 'string' && isAbsolute(binary),
     'supply absolute prebuilt binary path'
@@ -368,31 +529,16 @@ export async function main(binary) {
     )
     // Failure cases log at info so the cause can be checked in memory.
     if (capture) env.EDGEZERO__LOGGING__LEVEL = 'info'
-    const child = spawn(binary, [], {
+    const app = launchNative({
+      binary,
       cwd: directory,
       env,
-      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore',
-    })
-    let spawnFailed = false
-    child.on('error', () => {
-      spawnFailed = true
-    })
-    let output = ''
-    if (capture)
-      for (const stream of [child.stdout, child.stderr])
-        stream.on('data', (chunk) => {
-          if (output.length < MAX_CAPTURED_OUTPUT_BYTES)
-            output += chunk.toString('utf8')
-        })
-    children.add(child)
-    return {
-      child,
       port,
       phase,
-      endpoint: `http://127.0.0.1:${port}`,
-      spawnFailed: () => spawnFailed,
-      output: () => output,
-    }
+      capture,
+    })
+    children.add(app.child)
+    return app
   }
   const stop = async (app) => {
     await stopChild(app.child)
@@ -465,29 +611,8 @@ export async function main(binary) {
       'TSJS route observation'
     )
   }
-  const rejected = async (app, expected) => {
-    const until = Date.now() + 20_000
-    while (Date.now() < until) {
-      check()
-      requireCheck(!(await listening(app.port)), 'invalid startup listened')
-      requireCheck(!app.spawnFailed(), 'binary launch')
-      if (app.child.exitCode !== null || app.child.signalCode !== null) {
-        requireCheck(
-          app.child.exitCode !== 0 && app.child.signalCode === null,
-          'invalid startup exit'
-        )
-        // Let piped output drain after exit before checking its cause.
-        await delay(50)
-        requireCheck(
-          failureEvidence(app.output(), expected, app.phase),
-          'invalid startup cause or secret redaction'
-        )
-        return
-      }
-      await delay(25)
-    }
-    throw new Error('invalid startup deadline')
-  }
+  const rejected = (app, expected) =>
+    assertRejectedStartup(app, expected, check)
   try {
     await mkdir(configs)
     await writeFile(join(work, 'aws-config'), '')
