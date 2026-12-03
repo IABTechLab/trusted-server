@@ -10,11 +10,8 @@ use matchit::Router;
 
 use crate::auction::AuctionPlan;
 use crate::constants::HEADER_X_TS_EC;
-use crate::ec::EcContext;
-use crate::ec::kv::KvIdentityGraph;
 use crate::error::TrustedServerError;
 use crate::geo::GeoInfo;
-use crate::http_util::is_navigation_request;
 use crate::platform::RuntimeServices;
 use crate::settings::Settings;
 use crate::streaming_processor::StreamProcessor;
@@ -260,9 +257,10 @@ impl IntegrationEndpoint {
 ///
 /// `Send + Sync` bounds are required so trait objects can be stored in
 /// `Arc<dyn IntegrationProxy>` and shared across the single-threaded WASM
-/// request context. The `?Send` on the async methods is intentional — see the
-/// `!Send` design rationale on [`crate::platform::PlatformPendingRequest`] for
-/// the full explanation. On wasm32 these bounds are compatible because the runtime is
+/// request context. The `?Send` on the async methods is intentional:
+/// [`edgezero_core::body::Body`] wraps a `LocalBoxStream`, which is `!Send` for
+/// wasm32 compatibility, so the futures that carry request bodies cannot be
+/// `Send`. On wasm32 these bounds are compatible because the runtime is
 /// single-threaded.
 #[async_trait(?Send)]
 pub trait IntegrationProxy: Send + Sync {
@@ -786,15 +784,11 @@ impl IntegrationMetadata {
 
 /// Inputs to [`IntegrationRegistry::handle_proxy`].
 ///
-/// Bundled into a struct so the dispatch surface stays within the project's
-/// 7-argument cap; `ec_context` and `req` participate in the borrow so the
-/// whole thing shares one lifetime.
+/// Bundled into a struct so the dispatch surface shares one lifetime.
 pub struct ProxyDispatchInput<'a> {
     pub method: &'a Method,
     pub path: &'a str,
     pub settings: &'a Settings,
-    pub kv: Option<&'a KvIdentityGraph>,
-    pub ec_context: &'a mut EcContext,
     pub services: &'a RuntimeServices,
     pub req: Request<EdgeBody>,
 }
@@ -804,9 +798,31 @@ pub struct ProxyDispatchInput<'a> {
 pub struct IntegrationRegistry {
     inner: Arc<IntegrationRegistryInner>,
     plan: Option<Arc<AuctionPlan>>,
+    /// Whether this deployment has an EC identity graph (record store).
+    ///
+    /// A deployment capability, not a per-request signal, so documents stored
+    /// as shared templates carry the same answer for every reader.
+    identity_graph_available: bool,
 }
 
 impl IntegrationRegistry {
+    /// Records whether the adapter supplied an EC identity graph.
+    ///
+    /// Integrations that depend on server-side identity persistence read this
+    /// instead of an operator setting. Adapters set it from their identity
+    /// app, so it follows the record store wherever one is wired.
+    #[must_use]
+    pub fn with_identity_graph_available(mut self, available: bool) -> Self {
+        self.identity_graph_available = available;
+        self
+    }
+
+    /// Returns whether this deployment has an EC identity graph.
+    #[must_use]
+    pub fn identity_graph_available(&self) -> bool {
+        self.identity_graph_available
+    }
+
     /// Build a registry and auction plan from the provided settings for tests.
     ///
     /// Runtime adapters should compile one plan and pass it to [`Self::with_plan`].
@@ -921,9 +937,20 @@ impl IntegrationRegistry {
             }
         }
 
+        // `js_asset_proxy` is the operator's per-URL override, so it runs before
+        // every native attribute rewriter regardless of registration order, and
+        // `rewrite_attribute` treats its replacement as terminal. Other
+        // replacements chain and removals short-circuit. The sort is stable, so
+        // the other rewriters keep registration order.
+        inner.html_rewriters.sort_by_key(|rewriter| {
+            rewriter.integration_id()
+                != crate::integrations::js_asset_proxy::JS_ASSET_PROXY_INTEGRATION_ID
+        });
+
         let registry = Self {
             inner: Arc::new(inner),
             plan: Some(plan),
+            identity_graph_available: false,
         };
         registry.ensure_async_html_finish_allowed(settings)?;
         Ok(registry)
@@ -1018,7 +1045,8 @@ impl IntegrationRegistry {
     /// Dispatch a proxy request when an integration handles the path.
     ///
     /// This method removes any caller-supplied `x-ts-ec` before proxying.
-    /// Response-side cookie mutation is centralized in EC finalize.
+    /// Response-side cookie mutation is centralized in EC finalize. It never
+    /// mints an EC: only a publisher navigation may create the EC row.
     #[must_use]
     pub async fn handle_proxy(
         &self,
@@ -1028,24 +1056,12 @@ impl IntegrationRegistry {
             method,
             path,
             settings,
-            kv,
-            ec_context,
             services,
             mut req,
         } = input;
         if let Some((proxy, _)) = self.find_route(method, path) {
-            // Organic proxy handler: generate if needed (best effort).
-            // Only generate for document navigations — subresource requests
-            // may lack consent signals such as the Sec-GPC header.
-            if is_navigation_request(&req) {
-                if let Err(err) = ec_context.generate_if_needed(settings, kv) {
-                    log::warn!("EC generation failed for integration proxy: {err:?}");
-                }
-            } else {
-                log::debug!(
-                    "EC generation skipped for integration proxy: non-document request (path={path})",
-                );
-            }
+            // Integration proxies never mint an EC: only the publisher
+            // navigation may create the row (one write per page load).
 
             // Remove any caller-supplied EC header rather than forwarding it.
             req.headers_mut().remove(HEADER_X_TS_EC.clone());
@@ -1057,6 +1073,9 @@ impl IntegrationRegistry {
     }
 
     /// Give integrations a chance to rewrite HTML attributes.
+    ///
+    /// Replacements chain through later rewriters, except a `js_asset_proxy`
+    /// replacement, which is returned as is. A removal ends the chain.
     #[must_use]
     pub fn rewrite_attribute(
         &self,
@@ -1073,6 +1092,13 @@ impl IntegrationRegistry {
             match rewriter.rewrite(attr_name, &current, ctx) {
                 AttributeRewriteAction::Keep => {}
                 AttributeRewriteAction::Replace(next_value) => {
+                    // A `js_asset_proxy` replacement is the operator's explicit
+                    // per-URL decision, so no later rewriter sees or changes it.
+                    if rewriter.integration_id()
+                        == crate::integrations::js_asset_proxy::JS_ASSET_PROXY_INTEGRATION_ID
+                    {
+                        return AttributeRewriteOutcome::Replaced(next_value);
+                    }
                     current = next_value;
                     changed = true;
                 }
@@ -1155,6 +1181,7 @@ impl IntegrationRegistry {
                 ..Default::default()
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1246,6 +1273,16 @@ impl IntegrationRegistry {
         map.into_values().collect()
     }
 
+    /// Return attribute rewriter integration IDs in execution order.
+    #[cfg(test)]
+    pub(crate) fn attribute_rewriter_ids(&self) -> Vec<&'static str> {
+        self.inner
+            .html_rewriters
+            .iter()
+            .map(|rewriter| rewriter.integration_id())
+            .collect()
+    }
+
     /// Return whether an integration is enabled in this registry.
     #[must_use]
     pub fn integration_enabled(&self, integration_id: &str) -> bool {
@@ -1306,6 +1343,7 @@ impl IntegrationRegistry {
         Self {
             inner: Arc::new(IntegrationRegistryInner::default()),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1335,6 +1373,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1365,6 +1404,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1391,6 +1431,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1457,6 +1498,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 }
@@ -1835,14 +1877,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let mut ec_context =
-            EcContext::new_for_test(None, crate::consent::ConsentContext::default());
         let response = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
             method: &http::Method::GET,
             path: "/integrations/test/echo",
             settings: &settings,
-            kv: None,
-            ec_context: &mut ec_context,
             services: &noop_services(),
             req,
         }))
@@ -2189,8 +2227,6 @@ mod tests {
             HEADER_X_TS_EC.clone(),
             HeaderValue::from_static("some-ec-value"),
         );
-        let mut ec_context =
-            EcContext::new_for_test(None, crate::consent::ConsentContext::default());
         let services = noop_services();
 
         // Call handle_proxy (uses futures executor in test environment)
@@ -2198,8 +2234,6 @@ mod tests {
             method: &Method::GET,
             path: "/integrations/test/ec",
             settings: &settings,
-            kv: None,
-            ec_context: &mut ec_context,
             services: &services,
             req,
         }));
@@ -2239,8 +2273,6 @@ mod tests {
             HEADER_X_TS_EC.clone(),
             HeaderValue::from_static("evil;injected"),
         );
-        let mut ec_context =
-            EcContext::new_for_test(None, crate::consent::ConsentContext::default());
 
         let services = crate::platform::test_support::noop_services();
 
@@ -2248,8 +2280,6 @@ mod tests {
             method: &Method::GET,
             path: "/integrations/test/ec",
             settings: &settings,
-            kv: None,
-            ec_context: &mut ec_context,
             services: &services,
             req,
         }))
@@ -2288,8 +2318,6 @@ mod tests {
             ))
             .expect("should build Cookie header"),
         );
-        let mut ec_context =
-            EcContext::new_for_test(None, crate::consent::ConsentContext::default());
 
         let services = crate::platform::test_support::noop_services();
 
@@ -2297,8 +2325,6 @@ mod tests {
             method: &Method::GET,
             path: "/integrations/test/ec",
             settings: &settings,
-            kv: None,
-            ec_context: &mut ec_context,
             services: &services,
             req,
         }))
@@ -2334,8 +2360,6 @@ mod tests {
             HEADER_X_TS_EC.clone(),
             HeaderValue::from_static("some-ec-value"),
         );
-        let mut ec_context =
-            EcContext::new_for_test(None, crate::consent::ConsentContext::default());
 
         let services = crate::platform::test_support::noop_services();
 
@@ -2343,8 +2367,6 @@ mod tests {
             method: &Method::POST,
             path: "/integrations/test/ec",
             settings: &settings,
-            kv: None,
-            ec_context: &mut ec_context,
             services: &services,
             req,
         }));
