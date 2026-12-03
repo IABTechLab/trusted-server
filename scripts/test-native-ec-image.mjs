@@ -19,6 +19,11 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import {
+  containsIdentityUid,
+  observationTimeout,
+  verifyAfterExit,
+} from './native-record-verification.mjs'
 
 const usage = `Usage:
   node scripts/test-native-ec-image.mjs --binary /absolute/trusted-server-axum --dynamodb http://127.0.0.1:8000
@@ -201,13 +206,7 @@ function remaining(deadline, message) {
 const dockerWithin = async (deadline, ...args) =>
   (
     await exec('docker', args, {
-      timeout:
-        deadline === undefined
-          ? 20000
-          : Math.min(
-              20000,
-              remaining(deadline, 'SIGTERM observation deadline')
-            ),
+      timeout: observationTimeout(deadline, 20000, 'SIGTERM observation deadline'),
       maxBuffer: 1024 * 1024,
     })
   ).stdout.trim()
@@ -312,6 +311,8 @@ const logicalKeyMatches = (nativeSortKey, logicalKey) =>
   nativeSortKey.endsWith(logicalKey)
 const decode = (item) =>
   JSON.parse(Buffer.from(item.v.B, 'base64').toString('utf8'))
+const selectsAfterResponse = (item) =>
+  containsIdentityUid(decode(item), afterResponseSource, afterResponseUid)
 let fault = 'normal'
 let pauseAfterResponse = false
 const pending = new Set()
@@ -369,7 +370,7 @@ async function proxyRequest(req, res) {
       write &&
       pauseAfterResponse &&
       payload.ConditionExpression?.includes(':expected') &&
-      decode(payload.Item).ids?.[afterResponseSource]?.uid === afterResponseUid
+      selectsAfterResponse(payload.Item)
     if (
       write &&
       (selectedFault === 'pause' ||
@@ -457,10 +458,7 @@ async function state(app, deadline) {
 async function logs(app, deadline) {
   if (app.child) return app.log
   const result = await exec('docker', ['logs', app.name], {
-    timeout:
-      deadline === undefined
-        ? 5000
-        : Math.min(5000, remaining(deadline, 'SIGTERM log deadline')),
+    timeout: observationTimeout(deadline, 5000, 'SIGTERM log deadline'),
     maxBuffer: 1024 * 1024,
   })
   return result.stdout + result.stderr
@@ -515,6 +513,8 @@ async function drain(app, held, completeResponse = async () => {}) {
     remaining(deadline, message),
     message
   )
+  if (app.captureComplete)
+    await beforeDeadline(app.captureComplete, deadline, message)
   const elapsed = performance.now() - started
   assert(elapsed <= shutdownBoundMs, message)
   event('shutdown-exited', { label: app.label, elapsedMs: elapsed })
@@ -522,22 +522,8 @@ async function drain(app, held, completeResponse = async () => {}) {
   assert.match(await logs(app), /phase=stopped/)
   return elapsed
 }
-async function verifyAfterExit(app, put) {
-  assert(!(await state(app)).Running, 'record proof must follow process exit')
-  const row = await getNative(nativeKey(put.item))
-  assert.deepEqual(
-    row,
-    put.item,
-    'post-exit record must match the acknowledged write and generation'
-  )
-  event('record-verified-after-exit', {
-    label: app.label,
-    key: put.key,
-    generation: row.generation.N,
-    item: structuredClone(row),
-  })
-  return row
-}
+const recordVerification = { state, getNative, nativeKey, logs, event }
+
 async function stop(app, graceful = true) {
   if (!(await state(app)).Running) return
   await signal(app, graceful ? 'SIGTERM' : 'SIGKILL')
@@ -653,7 +639,7 @@ async function launch(
     EDGEZERO__SECRETS__EC_KEY: 'synthetic-ec-passphrase-32-bytes-minimum',
     EDGEZERO__SECRETS__PROXY_KEY: 'synthetic-proxy-secret-32-bytes-minimum',
     EDGEZERO__SECRETS__ADMIN_KEY: 'synthetic-admin-password-32-bytes-minimum',
-    RUST_LOG: 'info',
+    EDGEZERO__LOGGING__LEVEL: 'info',
   }
   const app = { label, endpoint: `http://127.0.0.1:${port}`, log: '' }
   ownedApps.push(app)
@@ -666,6 +652,8 @@ async function launch(
     app.child.on('error', (error) => {
       app.spawnError = error.message
     })
+    // ExitCode can become visible before the final INFO bytes reach Node.
+    app.captureComplete = new Promise((resolve) => app.child.once('close', resolve))
     const capture = (chunk) => {
       app.log = (app.log + chunk.toString('utf8')).slice(-256 * 1024)
     }
@@ -1096,12 +1084,7 @@ try {
     delayedPut,
     'response cookie must follow the acknowledged request write'
   )
-  assert.deepEqual(
-    delayedPut.item,
-    heldRequest.item,
-    'drain must commit the selected request write'
-  )
-  await verifyAfterExit(app, delayedPut)
+  await verifyAfterExit(app, heldRequest, delayedPut, recordVerification)
   record(
     'actual runner serves health and starts shutdown while storage waits, then drains normally'
   )
@@ -1163,15 +1146,10 @@ try {
   const followup = verifiedPuts.find(
     (put) =>
       logicalKeyMatches(put.key, afterEc) &&
-      decode(put.item).ids?.[afterResponseSource]?.uid === afterResponseUid
+      selectsAfterResponse(put.item)
   )
   assert(followup, 'after-response UID must reach an acknowledged write')
-  assert.deepEqual(
-    followup.item,
-    heldAfter.item,
-    'drain must commit the selected follow-up write'
-  )
-  const afterRow = await verifyAfterExit(app, followup)
+  const afterRow = await verifyAfterExit(app, heldAfter, followup, recordVerification)
   assert.equal(
     decode(afterRow).ids[afterResponseSource].uid,
     afterResponseUid,
@@ -1182,7 +1160,7 @@ try {
     'follow-up write must advance the record generation'
   )
   record(
-    'full response precedes SIGTERM with a pending after-response SharedID write, then durable drain within grace'
+    `full response precedes SIGTERM with a pending after-response SharedID write; exit observed within ${shutdownBoundMs} ms`
   )
   assert(!proof.proxyFailure, `fixture proxy error: ${proof.proxyFailure}`)
   assert(!proof.originFailure, proof.originFailure)
