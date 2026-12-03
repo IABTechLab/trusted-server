@@ -4834,6 +4834,16 @@ pub async fn handle_publisher_request(
     // legacy path never sets it. Either way it is an internal edge signal that
     // must not leak to publisher backends.
     req.headers_mut().remove("fastly-ssl");
+    // Write the configured client-IP header before the template cache key reads
+    // `req.headers()` below. A key built from the client's copy, or from its absence,
+    // would let readers with different resolved addresses share a template whose
+    // origin response varies on this header. This stays after `request_head_snapshot`,
+    // so the auction request never carries it.
+    set_origin_client_ip_header(
+        &mut req,
+        settings.publisher.origin_client_ip_header.as_deref(),
+        services.client_info().client_ip,
+    );
     // The template cache key is built here, before the request is consumed, because every field
     // is request-derived and this is the last point where the request is in hand.
     //
@@ -4881,11 +4891,6 @@ pub async fn handle_publisher_request(
         });
     let mut template_cache_response_state = matches!(assembly_mode, AssemblyMode::Esi)
         .then_some(TemplateCacheResponseState::BypassRequest);
-    set_origin_client_ip_header(
-        &mut req,
-        settings.publisher.origin_client_ip_header.as_deref(),
-        services.client_info().client_ip,
-    );
 
     let request_method = req.method().clone();
     // Ad-serving documents bypass the platform cache. Every other publisher
@@ -12619,6 +12624,68 @@ mod tests {
                         "x-ts-forwarder-auth" | "x-forwarded-host" | "x-forwarded-proto"
                     )),
                     "should not forward public-origin inputs"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn origin_client_ip_header_keys_shared_templates_by_resolved_ip() {
+            for name in ["fastly-client-ip", "x-real-ip"] {
+                let upstream = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let mut settings = settings_with_mode("esi");
+                settings.publisher.origin_client_ip_header = Some(name.to_owned());
+                settings
+                    .creative_opportunities
+                    .as_mut()
+                    .expect("should configure creative opportunities")
+                    .template_cache_vary = Some(vec![name.to_owned()]);
+                let settings = Arc::new(settings);
+                for marker in ["page-for-reader-a", "page-for-reader-b"] {
+                    upstream.queue_origin(
+                        200,
+                        format!("<html><head></head><body>{marker}</body></html>").into_bytes(),
+                        vec![
+                            ("content-type", "text/html; charset=utf-8"),
+                            ("cache-control", "public, max-age=300"),
+                            ("vary", name),
+                        ],
+                    );
+                }
+
+                // Both readers send the same client-supplied copy, so a key read
+                // before replacement would match and serve reader A's page to B.
+                for (client_ip, marker) in [
+                    (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), "page-for-reader-a"),
+                    (
+                        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+                        "page-for-reader-b",
+                    ),
+                ] {
+                    let reader_services = RuntimeServices {
+                        client_info: ClientInfo {
+                            client_ip: Some(client_ip),
+                            ..ClientInfo::default()
+                        },
+                        ..services(&upstream, Arc::clone(&cache))
+                    };
+                    let mut request = navigation_request();
+                    request.headers_mut().insert(
+                        header::HeaderName::from_static(name),
+                        HeaderValue::from_static("203.0.113.50"),
+                    );
+
+                    let body = body_of(run(&settings, &reader_services, request).await).await;
+
+                    assert!(
+                        String::from_utf8_lossy(&body).contains(marker),
+                        "should serve {marker} when {name} carries the resolved IP"
+                    );
+                }
+                assert_eq!(
+                    upstream.origin_uris().len(),
+                    2,
+                    "should fetch the origin once per resolved IP for {name}"
                 );
             }
         }
