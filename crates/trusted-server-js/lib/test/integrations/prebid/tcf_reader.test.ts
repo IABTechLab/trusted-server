@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { log } from '../../../src/core/log';
 import { TcfReader, type TcfReading } from '../../../src/integrations/prebid/tcf_reader';
 
 type Callback = (data: unknown, success: boolean) => void;
@@ -202,6 +203,40 @@ describe('TcfReader', () => {
     reader.refresh();
     expect(api.mock.calls.filter(([command]) => command === 'addEventListener')).toHaveLength(2);
   });
+
+  it.each(['refuse', 'throw'])(
+    'warns once per API across failed lifecycle retries and replacements (%s)',
+    (failure) => {
+      const { target, reader } = setup();
+      const warning = vi.spyOn(log, 'warn').mockImplementation(() => {});
+      const makeApi = () =>
+        vi.fn((command: string, _version: number, callback: Callback) => {
+          if (command !== 'addEventListener') return;
+          if (failure === 'throw') throw new Error('synthetic failed CMP');
+          callback(undefined, false);
+        });
+      const first = makeApi();
+      const second = makeApi();
+      try {
+        target.__tcfapi = first;
+        reader.refresh();
+        reader.refresh();
+        target.__tcfapi = second;
+        reader.discover();
+        target.__tcfapi = first;
+        reader.discover();
+        reader.refresh();
+        expect(first).toHaveBeenCalledTimes(4);
+        expect(second).toHaveBeenCalledOnce();
+        expect(
+          warning,
+          'returning to an already observed function must not reset its warning budget'
+        ).toHaveBeenCalledTimes(2);
+      } finally {
+        warning.mockRestore();
+      }
+    }
+  );
 
   it('does nothing without a CMP', () => {
     const { readings, reader } = setup();

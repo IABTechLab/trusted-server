@@ -34,14 +34,17 @@ identity app has a bound record store and Sourcepoint is disabled. Auction mode,
       API; replacement resubscribes; unchanged API is not resubscribed; a throw
       from the CMP is contained.
 - [x] **Ordering queue** (`src/integrations/prebid/consent_queue.ts`, pure,
-      no DOM; every first applicable reading is unverified and forms a barrier). Tests first:
+      no DOM; every first applicable reading is unverified and forms a barrier).
+      Tests first:
       classification (known withdrawal, barrier rules incl. partial
       revocation, `gdprApplies` false→true, GPP change after first,
-      first-snapshot rule regardless of current cookies, out-of-scope TCF sending
+      first-snapshot rule regardless of current cookies, out-of-scope TCF
+      sending
       nothing); dedupe against the tail (A, B, A sends three); grant
       replacement; barrier retention; A, B, C order; failed barrier retained
       at the head on uncertain delivery; definitive validation rejection dropped
-      without lifting suppression; failed grant dropped and a new identical reading resent.
+      without lifting suppression; failed grant dropped and a new identical
+      reading resent.
 - [x] **Route client** (`src/integrations/prebid/ec_route.ts`). Tests first
       with a mocked `fetch`: path validation (relative, `//host`, absolute
       other origin, non-string); exact shared server fixture bodies and fetch

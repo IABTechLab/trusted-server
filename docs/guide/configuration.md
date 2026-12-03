@@ -342,6 +342,7 @@ Core publisher settings for domain, origin, and proxy configuration.
 | `origin_url`                   | String  | Yes      | Full URL of publisher origin server                                                  |
 | `public_origin`                | String  | No       | Browser-facing Trusted Server origin used in rewritten creative URLs                 |
 | `origin_host_header_override`  | String  | No       | Outbound Host header to send while connecting to `origin_url`                        |
+| `origin_client_ip_header`      | String  | No       | Header that carries the resolved client IP to `origin_url`                           |
 | `proxy_secret`                 | String  | Yes      | Secret-store key name for the proxy URL secret                                       |
 | `max_buffered_body_bytes`      | Integer | No       | Buffered-body cap / Fastly stream raw+decoded byte ceiling (default 16 MiB)          |
 | `allow_async_html_finish`      | Boolean | No       | Explicit permission for async HTML EOF work and its delivery cost (default false)    |
@@ -538,6 +539,36 @@ connection target, so Spin ignores this setting and logs a warning at settings
 load. Fastly and Axum send it. Cloudflare
 sends it too, which EdgeZero rates best effort because Cloudflare's routing of
 the override is unqualified.
+
+#### `origin_client_ip_header`
+
+**Purpose**: Optional request header that carries the client IP to the publisher
+origin.
+
+Trusted Server strips client-spoofable forwarding headers such as
+`Fastly-Client-IP` before routing, so by default the publisher origin receives no
+client address and sees Trusted Server's own egress address as the peer. Set
+this when the origin's WAF rules, logging, rate limits, or geolocation read a
+client-IP header.
+
+**Usage**:
+
+- Writes the client IP Trusted Server resolved into this header on every
+  publisher-origin request
+- Removes any client-supplied copy first, so the origin receives exactly one
+  value that the client cannot choose
+- Omits the header when no client IP was resolved
+- Behind a fronting CDN, configure [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well;
+  without it the resolved address is the CDN node, not the reader
+
+**Format**: `fastly-client-ip`, `true-client-ip`, `x-forwarded-for`, or another
+`x-` header that Trusted Server does not reserve. Names starting with `x-ts-`
+and internal headers such as `x-geo-country` are rejected.
+
+- Accepted: `fastly-client-ip`, `x-real-ip`
+- Rejected: `forwarded`, `x-ts-client-ip-auth`
+
+**Default**: When omitted, no client-IP header is sent to the origin.
 
 #### `proxy_secret`
 
@@ -790,10 +821,12 @@ least 32 ASCII graphic bytes (`!` through `~`) with no whitespace, controls, DEL
 or non-ASCII bytes.
 
 Independently of this section, the Fastly adapter treats `fastly-client-ip` as
-client-spoofable and strips it at request entry, so Trusted Server no longer
-forwards an inbound `Fastly-Client-IP` to the publisher origin. This applies
-even when `[trusted_client_ip]` is absent. Check whether the origin reads that
-header before deploying.
+client-spoofable and strips it at request entry, so Trusted Server does not
+forward an inbound `Fastly-Client-IP` to the publisher origin. This applies
+even when `[trusted_client_ip]` is absent. If the origin reads that header, set
+[`publisher.origin_client_ip_header`](#origin-client-ip-header) so Trusted
+Server sends the address it resolved instead. Enable it only after this section
+is verified; until then the resolved address is the fronting POP.
 
 Startup fails closed if the configured key is missing, empty, invalid UTF-8, or
 resolves to an invalid shared-secret value. Every adapter removes the configured
@@ -1047,13 +1080,15 @@ for Cloudflare and Spin, whose adapters refuse to start with one configured.
 On Fastly and Axum, invalid enabled provider configuration, such as a `kind`
 this build does not include or `settings` its kind rejects, prevents
 application startup; providers are not silently disabled for individual
-requests. Lookups always verify the provider's TLS
+requests. On Fastly, lookups verify the provider's TLS
 certificate, whatever `proxy.certificate_check` says.
 
 A provider owns its `sources`: its results replace whatever the row holds for
-them, and batch sync rejects them. Browser-resolved IDs
-(`ts-eids` and the SharedID cookie) are never stored for an owned source, so a source a
-provider cleared on an opt-out is not refilled from the browser. Legacy single-UID
+them, and batch sync rejects them. Generic browser EID ingestion from
+`ts-eids` and auction bodies cannot fill an owned source, so a source a provider
+cleared on an opt-out is not refilled by those client copies. IDs accepted by a
+configured provider's own cookie parser follow provider update rules; a genuinely
+new valid provider cookie may clear remembered memory at an eligible commit. Legacy single-UID
 records in provider-owned sources expire immediately on reads. Provider-written
 IDs retain their per-UID expiry, and unowned records retain their existing
 behavior. Active remembered provider opt-outs also suppress client copies from
@@ -1322,8 +1357,10 @@ Prebid's `_sharedid`, falling back to `_pubcid`; when Prebid's SharedID uses
 cookie storage, it reads the cookie Prebid's SharedID module is configured to
 use (its `managed_user_ids` `storage.name`) instead and `generate` defaults to
 `true`. With `generate = true` and no cookie or stored ID it stores a random
-UUID in the row, and a navigation writes it back to Prebid's cookie. A stored
-ID wins over a different cookie value. When Prebid keeps the SharedID in local
+UUID in the row, and a navigation writes it back to Prebid's cookie. For
+SharedID, a live provider-written stored UID wins over a different cookie value.
+An immediately ineligible legacy single does not block a valid new provider
+cookie, including when `generate = false`. When Prebid keeps the SharedID in local
 storage only, `generate` is forced off. `criteo` reads Prebid's `cto_bidid`,
 percent-decoded. `unifiedid` reads the `TDID` field of Prebid's
 `pbjs-unifiedid` cookie and stores it with UID `ext` `{"rtiPartner":"TDID"}`.
@@ -1905,7 +1942,7 @@ Controls first-party proxy security settings and path-based asset routes.
 | Field                | Type          | Required             | Description                                                           |
 | -------------------- | ------------- | -------------------- | --------------------------------------------------------------------- |
 | `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects           |
-| `certificate_check`  | Boolean       | No (default: `true`) | Must be `true`; outbound TLS is always verified                       |
+| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy          |
 | `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit creative-proxy HTTPS origin/path EC grants; empty denies all |
 | `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                  |
 
@@ -1964,19 +2001,26 @@ See [First-Party Proxy](/guide/first-party-proxy#proxy-allowlist) for usage deta
 
 #### `certificate_check`
 
-**Purpose**: None to configure. Every adapter always verifies TLS on every
-outbound HTTPS request: the publisher origin, asset routes and redirects,
-integrations, auction providers, and identity providers, EC pull sync among
-them.
+**Purpose**: Legacy compatibility setting. It does not control certificate
+verification for outbound HTTPS requests, including the publisher origin,
+asset routes and redirects, integrations, auction providers, and identity
+providers such as EC pull sync. The selected adapter and platform determine
+verification.
 
 **Default**: `true`
 
 `ts config validate` and `ts config push` reject `certificate_check = false`. A
-live config that still sets it keeps loading: settings load logs a warning,
-ignores the setting, and TLS stays verified. Remove the setting before
-the next push. An origin whose certificate fails verification fails the
-request with the route's 502. For local development, serve the origin over
-plain HTTP instead of with a self-signed certificate.
+live config that still sets it keeps loading: settings load logs a warning
+and ignores the setting without changing the adapter or platform's TLS
+policy. Remove the setting before the next push.
+
+On Fastly, the outbound adapter checks the provider or origin certificate;
+this setting cannot disable that check. Other platforms retain their own
+verification policy. In particular, Cloudflare documents that
+[same-zone Worker subrequests respect zone SSL rules](https://developers.cloudflare.com/workers/configuration/workers-with-page-rules/#ssl),
+and [Full mode does not validate the origin certificate](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full/#limitations).
+The Trusted Server setting does not override or strengthen that platform
+policy. For local development, plain-HTTP origins remain supported.
 
 ### `[[proxy.identity_endpoints]]`
 
@@ -2901,16 +2945,17 @@ provider or bidder route.
 
 ### `[auction]`
 
-| Field                  | Type    | Default            | Description                                                                                                  |
-| ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `enabled`              | Boolean | `false`            | Enable the auction orchestrator                                                                              |
-| `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                               |
-| `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                 |
-| `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping) |
-| `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                      |
-| `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                   |
-| `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                   |
-| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                               |
+| Field                  | Type    | Default            | Description                                                                                                                     |
+| ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`              | Boolean | `false`            | Enable the auction orchestrator and `POST /auction`                                                                             |
+| `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                                                  |
+| `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                                    |
+| `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping)                    |
+| `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                                         |
+| `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                                      |
+| `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                                      |
+| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                                                  |
+| `mtls_slot`            | String  | `"blue"`           | Client identity slot that `mtls` providers present, `blue` or `green`; see [Provider mTLS](./auction-orchestration.md#rotation) |
 
 Creative markup delivered by `POST /auction` and the publisher SSAT/page-bids
 path is processed by two independent passes. With `sanitize_creatives = true`
@@ -2936,10 +2981,38 @@ bundle. With all three disabled,
 `adm` ships exactly as the bidder returned it, except that a creative larger than the
 1 MiB per-creative cap is rejected in every mode and its `adm` is dropped.
 Accepted external URLs are not host allowlisted by the sanitizer.
-`rewrite_creatives` and `sanitize_creatives` do not affect HTML or CSS fetched
-through `/first-party/proxy`. An explicitly set `rewrite_clicks` does apply to
-links in proxied HTML; unset, proxied HTML keeps wrapping links. See
+HTML and CSS fetched through `/first-party/proxy` are rewritten only while that
+endpoint is on, which needs `rewrite_creatives = true`; `sanitize_creatives`
+does not affect them. An explicitly set `rewrite_clicks` does apply to links in
+proxied HTML; unset, proxied HTML keeps wrapping links. See
 [Creative Processing](/guide/creative-processing#auction-rewrite-control).
+
+These switches also decide which endpoints answer:
+
+| Endpoint                                 | Answers while                                                                      |
+| ---------------------------------------- | ---------------------------------------------------------------------------------- |
+| `POST /auction`                          | `enabled = true`                                                                   |
+| `GET /first-party/proxy`                 | `rewrite_creatives = true`                                                         |
+| `GET`, `POST /first-party/sign`          | `rewrite_creatives = true`                                                         |
+| `GET /first-party/click`                 | `rewrite_clicks = true`, or `rewrite_creatives = true` with `rewrite_clicks` unset |
+| `GET`, `POST /first-party/proxy-rebuild` | same as `/first-party/click`                                                       |
+
+A turned-off endpoint returns `404` with `Cache-Control: no-store, private`;
+see [Route availability](/guide/api-reference#route-availability). The default
+creative switches keep all four creative endpoints on, and `enabled = false`,
+the default, turns `POST /auction` off.
+
+::: warning Turning a switch off breaks creatives already on a page
+Creatives already on a page keep their rewritten URLs. Once `rewrite_creatives`
+is turned off, they stop loading proxied assets. Once click wrapping is turned
+off, their links land on the `404` instead of the advertiser. Open tabs and
+cached copies of pages served before this upgrade, or before `enabled` was
+turned off, still call `POST /auction` and get the `404` until they are
+reloaded or the cache expires. After `enabled` is turned on, open tabs and
+cached copies of pages served while it was off send no `trustedServer` demand
+until they are reloaded or the cache expires. Publisher code that calls `tsjs.requestAds` keeps calling
+`POST /auction` from fresh pages too, and gets the same `404`.
+:::
 
 ::: warning Existing configs, upgrade sequencing, and rollback
 Default values are omitted from stored JSON; non-default values
@@ -2964,7 +3037,9 @@ in both directions: rolling back from `rewrite_creatives = true` with
 `rewrite_clicks = false` turns click wrapping back on, and rolling back from
 `rewrite_creatives = false` with `rewrite_clicks = true` turns it off. Rolling
 back from any `rewrite_clicks = false` also turns click wrapping back on in HTML
-fetched through `/first-party/proxy`.
+fetched through `/first-party/proxy`. Binaries that predate the endpoint
+switches keep every creative endpoint on whatever the switches say, and answer
+`POST /auction` with a `200` no-bid response while `enabled = false`.
 
 **Environment overlays:** The pinned EdgeZero loader cannot create missing TOML
 leaves. Existing configs must add **both** leaves under `[auction]`
@@ -2975,10 +3050,8 @@ missing leaf is silently ignored. `rewrite_clicks` is unset by default and so
 cannot appear as a TOML leaf until you set it; add `rewrite_clicks = true` or
 `false` under `[auction]` before relying on
 `TRUSTED_SERVER__AUCTION__REWRITE_CLICKS`. The leaf only preserves today's
-behavior when it matches what unset resolves to: with `rewrite_creatives =
-true`, `rewrite_clicks = true` does, but with `rewrite_creatives = false` no
-value does (`true` wraps auction links, `false` stops wrapping links in HTML
-fetched through `/first-party/proxy`).
+behavior when it matches what unset resolves to, which is the value of
+`rewrite_creatives`.
 :::
 
 ### Provider map
@@ -3076,12 +3149,15 @@ timeout_ms = 500
 | `routing`             | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                                      |
 | `profile_config`      | No       | `{}`            | Typed object owned by the selected profile                                                              |
 | `notifications`       | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization                                           |
+| `mtls`                | No       | `false`         | Present the active `mtls_slot` client certificate (Fastly only)                                         |
 
 A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
 `[::1]`. Plain HTTP to any other host requires that provider's
 `allow_insecure_http = true` and is for approved demo or test endpoints only:
 its requests carry client IP, geo, consent signals and identifiers in
-cleartext, and its responses can be altered in transit.
+cleartext, and its responses can be altered in transit. A provider with
+`mtls = true` needs an `https` endpoint; see
+[Provider mTLS](./auction-orchestration.md#provider-mtls).
 
 ### Profile configuration
 

@@ -1159,6 +1159,7 @@ impl PrebidIntegration {
             } else {
                 Vec::new()
             }),
+            auction_enabled: plan.enabled(),
             ..InjectedPrebidClientConfig::from(browser_config)
         };
         let config_json = serialize_injected_prebid_config(&payload);
@@ -1637,6 +1638,8 @@ struct InjectedPrebidClientConfig<'a> {
     client_side_bidders: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     excluded_gam_ad_unit_path_suffixes: &'a [String],
+    /// Whether the server auction is on. Declared last so it serializes last.
+    auction_enabled: bool,
 }
 
 impl<'a> From<&'a PrebidIntegrationConfig> for InjectedPrebidClientConfig<'a> {
@@ -1655,6 +1658,7 @@ impl<'a> From<&'a PrebidIntegrationConfig> for InjectedPrebidClientConfig<'a> {
             server_side_bidders: None,
             client_side_bidders: &config.client_side_bidders,
             excluded_gam_ad_unit_path_suffixes: &config.excluded_gam_ad_unit_path_suffixes,
+            auction_enabled: true,
         }
     }
 }
@@ -5761,6 +5765,7 @@ external_bundle_sri = "sha384-AAAA"
                     ProviderId::from_str("pbs-primary").expect("should parse provider ID"),
                     ProviderConfig {
                         allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "prebid-server".to_string(),
                         endpoint: "https://primary.example.test/openrtb".to_string(),
@@ -5774,6 +5779,7 @@ external_bundle_sri = "sha384-AAAA"
                     ProviderId::from_str("pbs-secondary").expect("should parse provider ID"),
                     ProviderConfig {
                         allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "prebid-server".to_string(),
                         endpoint: "https://secondary.example.test/openrtb".to_string(),
@@ -5802,6 +5808,7 @@ external_bundle_sri = "sha384-AAAA"
             ]),
             mediator: None,
             request_signing: None,
+            mtls_slot: Default::default(),
         })
         .expect("should compile plan while browser integration is not part of compilation");
 
@@ -5821,6 +5828,10 @@ external_bundle_sri = "sha384-AAAA"
         assert!(!script.contains("pbs-secondary"));
         assert!(!script.contains("3000"));
         assert!(!script.contains("4000"));
+        assert!(
+            script.contains(r#""auctionEnabled":true"#),
+            "should mark an enabled auction: {script}"
+        );
 
         let disabled_plan = plan.clone().with_enabled(false);
         let disabled_inserts = integration.head_inserts_for_plan(&browser_config, &disabled_plan);
@@ -5828,6 +5839,47 @@ external_bundle_sri = "sha384-AAAA"
             disabled_inserts[0].contains(r#""serverSideBidders":[]"#),
             "auction kill switch should suppress browser server-side bidders: {}",
             disabled_inserts[0]
+        );
+        assert!(
+            disabled_inserts[0].contains(r#""auctionEnabled":false"#),
+            "should mark a disabled auction: {}",
+            disabled_inserts[0]
+        );
+
+        // An empty `serverSideBidders` is not the signal: an enabled auction
+        // whose providers have no browser routes stays on.
+        let routeless_plan = AuctionPlan::compile(AuctionPlanConfig {
+            timeout_ms: 2500,
+            providers: BTreeMap::from([(
+                ProviderId::from_str("pbs-primary").expect("should parse provider ID"),
+                ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
+                    protocol: "openrtb-2.6".to_string(),
+                    profile: "prebid-server".to_string(),
+                    endpoint: "https://primary.example.test/openrtb".to_string(),
+                    timeout_ms: Some(3000),
+                    routing: RoutingMode::Explicit,
+                    notifications: NotificationConfig::default(),
+                    profile_config: json!({"debug": true}),
+                },
+            )]),
+            bidders: BTreeMap::new(),
+            mediator: None,
+            request_signing: None,
+            mtls_slot: Default::default(),
+        })
+        .expect("should compile an enabled plan without browser routes");
+        let routeless_inserts = integration.head_inserts_for_plan(&browser_config, &routeless_plan);
+        assert!(
+            routeless_inserts[0].contains(r#""serverSideBidders":[]"#),
+            "should inject no browser route codes: {}",
+            routeless_inserts[0]
+        );
+        assert!(
+            routeless_inserts[0].contains(r#""auctionEnabled":true"#),
+            "should keep an enabled auction on without browser routes: {}",
+            routeless_inserts[0]
         );
     }
 
@@ -9293,6 +9345,7 @@ set = { networkId = 42 }
                 provider_id.clone(),
                 ProviderConfig {
                     allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "prebid-server".to_string(),
                     endpoint: "https://pbs.example/openrtb2/auction".to_string(),
@@ -9310,6 +9363,7 @@ set = { networkId = 42 }
             )]),
             mediator: None,
             request_signing: None,
+            mtls_slot: Default::default(),
         })
         .expect("should compile planned PBS test plan");
         let inbound = http::Request::new(EdgeBody::empty());
@@ -10037,6 +10091,7 @@ set = { networkId = 42 }
                 bidders: std::collections::BTreeMap::new(),
                 mediator: None,
                 request_signing: None,
+                mtls_slot: Default::default(),
             })
             .expect("should compile empty plan");
         let routed = crate::auction::routing::route_auction(

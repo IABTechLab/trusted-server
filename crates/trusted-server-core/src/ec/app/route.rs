@@ -14,7 +14,7 @@ use crate::ec::EcContext;
 use crate::ec::EidSyncSource;
 use crate::ec::mirror::MirrorCookie;
 use crate::ec::page_load::NavigationPermit;
-use crate::ec::sharedid::apply_sharedid_write_back;
+use crate::ec::sharedid::{SharedIdWriteBackTime, apply_sharedid_write_back};
 use crate::error::{IntoHttpResponse as _, http_error};
 use crate::http_util::read_request_body;
 use crate::platform::RuntimeServices;
@@ -153,6 +153,7 @@ impl IdentityApp {
                         graph,
                         &self.partners,
                         &identity.sharedid,
+                        SharedIdWriteBackTime::EcGet,
                         &mut response,
                     )
                     .await;
@@ -377,6 +378,24 @@ mod tests {
     use edgezero_core::body::Body;
     use edgezero_core::ingress::{InboundOrigin, OriginSource};
     use serde_json::json;
+
+    #[test]
+    fn shared_browser_contract_matches_ec_route_limits() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../trusted-server-js/lib/test/fixtures/ec-route-contract.json"
+        ))
+        .expect("should parse the shared browser/server contract");
+        assert_eq!(
+            fixture["limits"]["requestBodyBytes"],
+            json!(MAX_BODY),
+            "should match the browser request-body boundary"
+        );
+        assert_eq!(
+            fixture["limits"]["signalBytes"],
+            json!(MAX_SIGNAL),
+            "should match the browser signal boundary"
+        );
+    }
 
     async fn snapshot(body: serde_json::Value) -> Result<Request, Box<Response>> {
         let mut request = edgezero_core::http::request_builder()

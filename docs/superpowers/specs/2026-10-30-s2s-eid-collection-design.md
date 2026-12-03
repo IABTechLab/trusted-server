@@ -295,6 +295,10 @@ writes the record once": `/auction` is not a page load, holds no page-load
 permit, and the navigation's own write is unchanged. The `/auction` request's
 `ts-eids` and `sharedId` cookies are still left to the next navigation.
 
+> **Update (2026-12-02):** Since PR #1675, `/auction` checks
+> `[auction].enabled` first. While the auction is off it answers `404` before
+> it reads the body, so it saves no body EIDs.
+
 ### 5.5 Lifecycle per ID origin
 
 | ID origin             | Collected                      | Persisted                     | Mirrored               | Served from KV to `/auction`            |

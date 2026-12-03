@@ -78,18 +78,26 @@ export function hasPurposeConsent(reading: TcfReading, purposeId: number): boole
 export class TcfReader {
   private api?: TcfApi;
   private listener?: TcfListener;
+  private readonly warnedApis = new WeakSet<TcfApi>();
 
   constructor(
     private readonly target: TcfWindow,
     private readonly onReading: (reading: TcfReading) => void
   ) {}
 
-  /** Subscribes to a new/replaced CMP or retries a failed subscription. */
-  refresh(): void {
+  /** Discovers only a new/replaced API; inactive APIs wait for lifecycle recovery. */
+  discover(): void {
     const next = this.target.__tcfapi;
-    if (next === this.api) return;
+    if ((typeof next === 'function' ? next : undefined) !== this.api) this.refresh();
+  }
+
+  /** Subscribes to a new/replaced CMP or retries an inactive subscription. */
+  refresh(): void {
+    const candidate = this.target.__tcfapi;
+    const next = typeof candidate === 'function' ? (candidate as TcfApi) : undefined;
+    if (next === this.api && this.listener) return;
     this.unsubscribe();
-    this.api = typeof next === 'function' ? (next as TcfApi) : undefined;
+    this.api = next;
     if (!this.api) return;
     const api = this.api;
     const listener = new TcfListener(this.target, api);
@@ -97,11 +105,8 @@ export class TcfReader {
     const onEvent: TcfCallback = (data, success) => {
       if (!listener.capture(data)) return;
       if (success !== true) {
-        listener.retire();
-        if (this.listener === listener) {
-          this.listener = undefined;
-          this.api = undefined;
-        }
+        this.abandon(listener);
+        this.warn(api);
         return;
       }
       const reading = toReading(data);
@@ -110,13 +115,20 @@ export class TcfReader {
     try {
       api.call(this.target, 'addEventListener', 2, onEvent);
     } catch (error) {
-      listener.retire();
-      if (this.listener === listener) {
-        this.listener = undefined;
-        this.api = undefined;
-      }
-      log.warn('[tsjs-prebid] TCF consent subscription failed', error);
+      this.abandon(listener);
+      this.warn(api, error);
     }
+  }
+
+  private abandon(listener: TcfListener): void {
+    listener.retire();
+    if (this.listener === listener) this.listener = undefined;
+  }
+
+  private warn(api: TcfApi, error?: unknown): void {
+    if (this.warnedApis.has(api)) return;
+    this.warnedApis.add(api);
+    log.warn('[tsjs-prebid] TCF consent subscription failed', error);
   }
 
   private unsubscribe(): void {

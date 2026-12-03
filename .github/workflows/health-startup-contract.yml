@@ -46,6 +46,9 @@ jobs:
         run: |
           shellcheck scripts/smoke-{common,fastly,axum,cloudflare,spin}.sh
           for script in scripts/smoke-{common,fastly,axum,cloudflare,spin}.sh; do bash -n "$script"; done
+      - name: Check Axum fixture selection and cleanup
+        if: matrix.adapter == 'axum'
+        run: node --test scripts/smoke-axum.test.mjs
       - name: Build current operator CLI
         run: cargo build --locked -p trusted-server-cli --bin ts
       - name: Install pinned Fastly tools
@@ -84,6 +87,9 @@ jobs:
           echo "aeeb892f94cf861f5302546faa0bdaa82cc4be30539621299746a6dc011f3b5a  $archive" | sha256sum --check
           tar -xz -C "$RUNNER_TEMP/spin" -f "$archive"
           echo "$RUNNER_TEMP/spin" >> "$GITHUB_PATH"
+      - name: Check smoke cleanup and caller contracts
+        if: matrix.adapter == 'axum'
+        run: node --test scripts/smoke-cleanup.test.mjs scripts/smoke-runners.test.mjs
       - name: Build current production adapter
         shell: bash
         run: |

@@ -71,6 +71,10 @@ public_origin = "https://ads.example.com"
 proxy_secret = "publisher_proxy_secret"
 # Optional: override the outbound Host header sent to origin_url.
 # origin_host_header_override = "www.example.com"
+# Optional: send the resolved client IP to origin_url in this header. Trusted
+# Server strips client-supplied Fastly-Client-IP, so set this when the origin's
+# WAF, logs, or geolocation read it. Pair with [trusted_client_ip] behind a CDN.
+# origin_client_ip_header = "fastly-client-ip"
 # Optional: max bytes buffered when a response is post-processed in full (HTML
 # rewriting/injection) instead of streamed. Default 16 MiB; larger responses
 # return 502. Raise for deployments serving very large publisher pages.
@@ -488,8 +492,8 @@ proxy = "enabled"
 
 # Proxy behavior and first-party asset routing. Kept active with defaults.
 [proxy]
-# Must be true. TLS is always verified on every outbound HTTPS request, and
-# validation rejects false.
+# Legacy setting; validation requires true. Outbound certificate verification
+# follows adapter and platform policy, including partner and identity requests.
 # certificate_check = true
 # Allowlist for first-party proxy signing, initial fetch targets, and redirect
 # targets. Supports exact ("example.com") and wildcard ("*.example.com", also
@@ -587,13 +591,16 @@ proxy = "enabled"
 # Keep disabled until provider endpoints, routes, and profile values below are
 # replaced with deployment-specific settings.
 enabled = false
+# While disabled, POST /auction is turned off and answers a 404.
+
 # Rewrite winning-bid creative asset URLs (images, scripts, styles, media,
 # iframes, CSS url()) to first-party /first-party/proxy endpoints (default
 # true). Set false to leave asset URLs direct. When this or rewrite_clicks is
 # on, a bidder <base> loses its href (a target is kept), and POST /auction
 # creatives get the TSJS runtime. Sanitization
 # is controlled separately by `sanitize_creatives` below. Restore true before
-# rolling back to an older binary that rejects unknown fields.
+# rolling back to an older binary that rejects unknown fields. While false,
+# /first-party/proxy and /first-party/sign are turned off and answer a 404.
 rewrite_creatives = true
 # Wrap creative click-through links (<a href>, <area href>) in signed
 # /first-party/click redirects. Unset (the default) follows rewrite_creatives
@@ -602,6 +609,9 @@ rewrite_creatives = true
 # keep that behavior: any explicit value is stored in the pushed config, and
 # binaries older than this setting reject it. Uncomment it before relying on
 # TRUSTED_SERVER__AUCTION__REWRITE_CLICKS, which cannot create a missing leaf.
+# While this is false, or unset with rewrite_creatives false,
+# /first-party/click and /first-party/proxy-rebuild are turned off and answer
+# a 404.
 # rewrite_clicks = true
 # Strip executable markup (script/object/embed/form/...) from winning-bid adm,
 # removing those elements together with their inner content. Defaults to false
@@ -615,6 +625,11 @@ rewrite_creatives = true
 # server's iframe), since it removes script-based creatives entirely and would
 # blank slots on a script-heavy demand stack.
 sanitize_creatives = false
+# Client identity slot that providers with `mtls = true` present: "blue"
+# (default) or "green". Rotate by provisioning the idle slot's
+# auction-providers-<slot>.* entries, waiting for them to propagate, then
+# switching this. Binaries older than this setting reject "green".
+# mtls_slot = "blue"
 timeout_ms = 2000
 # mediator = "adserver_mock"       # optional mediator integration
 # Context keys the JS client may forward into auction requests (allowlist;
@@ -628,6 +643,10 @@ profile = "prebid-server"
 endpoint = "https://prebid.example.com/openrtb2/auction"
 # `prebid-server` defaults to 1000 ms when omitted.
 routing = "explicit"
+# Present the active `auction.mtls_slot` client certificate from the Fastly
+# config and secret stores, for a provider that requires mTLS. Fastly only;
+# requires https.
+# mtls = true
 
 [auction.providers.pbs-main.profile_config]
 debug = false

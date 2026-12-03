@@ -94,13 +94,15 @@ navigation. A future migration must move both reporters onto one queue and
 define identity minting and null-clear behavior together.
 
 Each report is a `POST` with the CMP's TC string (when GDPR applies) and GPP
-string, with at most 32 applicable GPP section IDs. Reports are sent in order, one at a time. A newer grant replaces a
-grant still waiting to be sent, but a possible withdrawal is never replaced:
+string, with at most 32 applicable GPP section IDs. Reports are sent in order,
+one at a time. A newer grant replaces a grant still waiting to be sent, but a
+possible withdrawal is never replaced:
 it is sent after the call in flight and before any later change. A failed
 withdrawal is resent on the next consent change, focus or visibility change;
 a failed grant is dropped until the CMP reports again. Validation rejections
-(400, 413 or 422) discard the rejected report while keeping IDs suppressed, so
-a later valid decision can reach the route. The browser also rejects reports
+(400 or 413) discard the rejected report while keeping IDs suppressed, so
+a later valid decision can reach the route. Other statuses, including 422,
+leave delivery uncertain. The browser also rejects reports
 over the route's 8 KiB per-signal or 16 KiB total-body limits before fetch, so a
 local keepalive quota failure cannot strand a later decision.
 
@@ -147,6 +149,10 @@ Prebid configuration has two independent owners:
   client-side bidders, and refresh exclusions.
 - `[auction.providers.<id>]`, its `profile_config`, `notifications`, and
   `[auction.bidders]` own every Prebid Server request.
+
+A Prebid Server that requires a TLS client certificate, such as the AWS example
+with verification on, needs `mtls = true` on its provider. See
+[Provider mTLS](../auction-orchestration.md#provider-mtls).
 
 ```toml
 [integrations.prebid]
@@ -294,6 +300,23 @@ integration has no server bidder list. The validated route keys are injected as
 bids are folded into the `trustedServer.params.bidderParams` envelope. Configured
 `client_side_bidders` and other unowned demand remain native browser bids. Both
 paths compete in the same Prebid.js auction.
+
+While `[auction].enabled = false`, the server answers `POST /auction` with a
+`404`, and the injected config carries `auctionEnabled: false`. The shim then
+sends no `trustedServer` demand. It adds no `trustedServer` bid to any ad unit
+and drops one the publisher configured, and the `trustedServer` adapter builds
+no request, so a publisher alias of it sends nothing either. Every other bidder
+runs as before, as native browser demand. A config without `auctionEnabled`
+means the auction is on. Open tabs and cached copies of pages served before this
+upgrade, or before the auction was turned off, still call `POST /auction` and get
+the `404` until they are reloaded or the cache expires. After the auction is
+turned on, open tabs and cached copies of pages served while it was off send no
+`trustedServer` demand until they are reloaded or the cache expires.
+
+`pbjs.requestBids` selects ad units as Prebid does: `adUnitCodes`, one code or
+a list, narrows the explicit `adUnits`, or else `pbjs.adUnits`. An absent or
+empty `adUnitCodes`, such as `pbjs.requestBids({ adUnitCodes: [] })`, selects
+them all.
 
 The reserved `trustedServer` envelope cannot select a provider or endpoint. Its
 nested bidder keys resolve through `[auction.bidders]`, and one envelope accepts
@@ -1015,10 +1038,12 @@ page or auction. When available, the opaque value follows the standard path:
 4. The browser also persists the opaque value in the bounded `ts-eids` cookie.
    A later eligible document navigation or EC POST ingests it into an EC/KV partner
    configured with `source_domain = "liveramp.com"`, when that partner UID is
-   not already stored. `/auction` also saves explicit body EIDs into an existing
-   live EC record under the same consent, ownership and fill-missing rules,
-   including when bidding is disabled. It never creates or revives a record and
-   emits no identity cookie. `GET /_ts/page-bids` does not write identity records.
+   not already stored. While `[auction].enabled` is on, `/auction` also saves
+   explicit body EIDs into an existing live EC record under the same consent,
+   ownership and fill-missing rules. It never creates or revives a record and
+   emits no identity cookie. A turned-off `/auction` answers `404` before it
+   reads the body and saves nothing. `GET /_ts/page-bids` does not write
+   identity records.
 
 Trusted Server treats the RampID envelope as an opaque string. Do not log,
 decode, publish, or dimension metrics by the value. Source names, counts,
@@ -1106,7 +1131,7 @@ Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions
 2. **Server-side EIDs from the EC/KV identity graph** are resolved on the edge from the current EC ID.
 3. Trusted Server **merges and deduplicates** both sets before calling Prebid Server.
 4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request.
-5. Explicit `/auction` body EIDs can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules, including when bidding is disabled. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
+5. While `[auction].enabled` is on, explicit `/auction` body EIDs can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules. A turned-off `/auction` answers `404` before it reads the body and saves none. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
 
 The `ts-eids` cookie also supplies the EID fallback for requests without an EID body, such as `GET /_ts/page-bids`. Identity-graph EID writes follow the same consent rule as bidstream forwarding: under GDPR, TCF Purpose 1 and Purpose 4 must both be consented.
 

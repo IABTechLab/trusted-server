@@ -936,7 +936,6 @@ pub fn configure_api_request(settings: &mut crate::settings::Settings, request: 
     }
 }
 
-// Static cross-language consent strings test transport and policy, not age.
 /// The EC route's JSON, split into the mirror and its `sharedId` field.
 fn route_json(observed: &ApiObservation) -> (serde_json::Value, Option<String>) {
     let mut json: serde_json::Value =
@@ -963,6 +962,7 @@ fn set_sharedid(response: &Observation) -> Option<&str> {
     })
 }
 
+// Static cross-language consent strings test transport and policy, not age.
 fn verify_ec_route_fixture(adapter: &mut impl Adapter, store: &RecordingStore) {
     for malformed in ["DBABLA~A", "DBABLA~not-a-valid-usnat-section"] {
         let mut before = store.events();
@@ -1634,20 +1634,20 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
         .push(("cookie".to_owned(), cookies.clone()));
     disabled.body = serde_json::json!({"adUnits":[{"code":"slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}],"eids":[{"source":"disabled-body.example.com","uids":[{"id":"disabled-body-id","atype":1}]}]}).to_string();
     let disabled = adapter.exchange(&disabled);
-    assert!(
-        disabled.response.status.is_success(),
-        "should retain disabled no-bid response"
+    assert_eq!(
+        disabled.response.status,
+        StatusCode::NOT_FOUND,
+        "should answer a turned-off auction locally"
     );
     assert_no_identity_cookies(&disabled.response);
-    assert_eq!(
-        block_on(graph.get(&key))
+    assert!(
+        !block_on(graph.get(&key))
             .expect("should read disabled body record")
             .expect("should retain live record")
             .0
-            .ids["disabled-body.example.com"]
-            .uid,
-        "disabled-body-id",
-        "should save body EIDs independently of bidding enablement"
+            .ids
+            .contains_key("disabled-body.example.com"),
+        "should save no body EIDs while the auction is turned off"
     );
 
     for path in ["/asset.js", "/publisher-api"] {

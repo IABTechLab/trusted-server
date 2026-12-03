@@ -6,7 +6,8 @@ design. The live base is #1662 (`feat/1598-ec-route-fastly`), which contains the
 shared EC route. #1620 (identity-only tsjs mode, #1594) supplies the browser
 dependency.
 
-The shared route originated in #1646 and is already mounted in #1662. This change
+The shared route originated in #1646 and is already mounted in #1662. This
+change
 supplies the part of #1598 (T19) needed for activation: server-side Prebid
 head injection tied to the mounted identity app's record-store capability.
 Safari lifetime and deployed qualification remain separate acceptance work.
@@ -19,7 +20,8 @@ record store and Sourcepoint is not enabled. Auction mode, absent stores and
 adapters returning 501 omit it. Enabled Sourcepoint owns consent synchronization
 through `/_ts/consent`, regardless of SDK rewriting or current CMP availability,
 so Prebid's EC reporter stays off on those pages. This prevents independent
-queues from racing; identity capture and navigation-mirror merging remain active.
+queues from racing; identity capture and navigation-mirror merging remain
+active.
 Those Sourcepoint pages do not gain EC-route minting on the current page.
 The capability is set after store binding, rather than inferred from settings.
 The assignment follows config creation and precedes the external Prebid bundle
@@ -27,7 +29,8 @@ and tsjs execution, including the prepared head-injection path.
 
 The browser accepts only a path beginning with exactly one `/` that resolves
 to `location.origin`, then sends that validated absolute URL so an external
-`<base href>` cannot change the destination. It reports consent and merges the answer in identity mode.
+`<base href>` cannot change the destination. It reports consent and merges the
+answer in identity mode.
 Its existing transport can accept a manually supplied route in auction mode,
 but normal server injection does not activate that path.
 
@@ -49,7 +52,8 @@ synthesize consent. With no CMP API there is no reading and no call.
   retired subscription guard instead of risking the active CMP subscription.
 - **GPP:** reuse #1535's reviewed `GppConsentCapture` from
   `src/shared/gpp_capture.ts`, shared by Prebid and Sourcepoint with common
-  API tests in `test/shared/gpp_capture.test.ts`. It installs an accessor on `__gpp` only when the
+  API tests in `test/shared/gpp_capture.test.ts`. It installs an accessor on
+  `__gpp` only when the
   global is a plain writable property, as #1535 does. A ready snapshot with
   `applicableSections` all in 1..65535 is a reading of `gppString` and
   `applicableSections`. Its unavailable callback (pending registration, a
@@ -58,10 +62,13 @@ synthesize consent. With no CMP API there is no reading and no call.
 - **Discovery:** read both globals at install, on `DOMContentLoaded`, on
   resource `load` events (capture phase), on `visibilitychange` and on
   persisted `pageshow`, and in identity mode on the existing capture tick.
-  Retain active TCF subscriptions but retry a failed registration even when
-  the function is unchanged. GPP capture owns discovery and refreshes its
-  inactive API on lifecycle discovery, allowing a failed ping to recover
-  without duplicate subscriptions. No accessor is installed over `__tcfapi`.
+  The capture tick only observes a new API function. Lifecycle events retry an
+  inactive capture even when the function is unchanged; active or pending
+  subscriptions are retained. Failure warnings are bounded per API identity,
+  including after an A-to-B-to-A replacement. Shared GPP resource discovery
+  preserves Sourcepoint recovery without re-reading an active API on every
+  resource load. Retired callbacks and throws cannot invalidate a newer owner.
+  No accessor is installed over `__tcfapi`.
 
 Each new reading produces a snapshot combining the latest TCF and GPP readings.
 
@@ -89,9 +96,12 @@ truncated. Each posted signal is at most 8 KiB and the complete ASCII JSON
 request at most 16 KiB, matching the mounted route. An oversized report is
 discarded as a whole before fetch, without lifting suppression; dropping only
 one field could restore stale cookie consent. This also prevents a keepalive
-quota failure from permanently blocking later valid decisions. Exact request bodies are checked against the server's shared
+quota failure from permanently blocking later valid decisions. Exact request
+bodies are checked against the server's shared
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json` fixture
-both at queue serialization and at the fetch boundary.
+both at queue serialization and at the fetch boundary. Its request-body and
+per-signal limit metadata is asserted by Rust route and browser boundary tests;
+the response-size cap remains a separate policy.
 
 A snapshot with nothing to send makes no call. A TCF reading with
 `gdprApplies === true` and an invalid `tcString` is not sent; a GPP reading in
@@ -104,9 +114,10 @@ valid reading is answered.
 Responses: `200` with a JSON body `{"v":1,"eids":[...]}` in the mirror
 envelope's decoded shape, including any `exp` (WB-4's view for that request,
 with an optional separate `sharedId` under SID-2 and SID-6); `204` means no IDs.
-A nonempty string `sharedId` becomes a canonical `pubcid.org` EID with `atype: 1`,
-under the same request-local deduplication and opt-out filtering as mirrored IDs.
-Validation rejections (400, 413, 422) discard that report without confirming
+A nonempty `sharedId` string becomes a canonical `pubcid.org` EID with
+`atype: 1`, under the same request-local deduplication and opt-out filtering as
+mirrored IDs.
+Validation rejections (400, 413) discard that report without confirming
 consent; suppression stays active and later decisions proceed. Other statuses, a
 redirect, a network error, a body over 16 KiB or an invalid envelope is a
 failure.
@@ -151,11 +162,13 @@ them. Every withdrawal therefore reaches the server after any grant in flight
 and before any later grant: with grant A in flight, withdrawal B and grant C
 are sent as A, B, C.
 
-A barrier with uncertain delivery stays at the head of the queue and is resent on the next
+A barrier with uncertain delivery stays at the head of the queue and is resent
+on the next
 trigger (a new reading, `visibilitychange`, `focus` or persisted `pageshow`),
 with no background retry timer, as #1535's consent sync does. A grant that
 fails is dropped: resending an older grant on focus could override a
-withdrawal made in another tab. Only a new reading produces another grant. A failed response also invalidates the remembered confirmation: the server
+withdrawal made in another tab. Only a new reading produces another grant. A
+failed response also invalidates the remembered confirmation: the server
 may already have processed the request or set cookies. Any new reading must be
 confirmed again, including a return to an earlier consent state.
 
@@ -192,7 +205,8 @@ merging immediately. The latter still retains its grant classification for
 coalescing; queue-owned overlap metadata only controls source eligibility. This
 covers cookies set at headers while the body is pending and failed or truncated
 bodies. Discarding an overtaken result or receiving a validation
-rejection clears the applied result and suppresses merging until a result is applied, which
+rejection clears the applied result and suppresses merging until a result is
+applied, which
 happens only when nothing is waiting, so suppression lasts through every call
 after the barrier.
 
@@ -202,7 +216,8 @@ rises with each such withdrawal, and an answer lifts suppression only when its
 call carries the current count. The answer to any call queued before the
 withdrawal therefore cannot lift it, and only a later valid reading's answer
 can. A later reading equal to a call still waiting or in flight is not queued
-again; the exact matching tail call is re-stamped instead, since its answer reflects the current
+again; the exact matching tail call is re-stamped instead, since its answer
+reflects the current
 reading. A pre-fence answer also cannot restore the last confirmed state used
 for deduplication, including when a newer queued grant subsequently fails. A
 fresh identical reading after that answer must still be confirmed.
@@ -245,7 +260,8 @@ before each route call and, in auction mode, before each `requestBids`.
 
 While a `_pubcid_optout` cookie is present (even empty) or the localStorage
 opt-out is active, merging drops both `pubcid.org` and `sharedid.org` IDs
-case-insensitively, matching the server. LocalStorage retains Prebid's truthy-value rule.
+case-insensitively, matching the server. LocalStorage retains Prebid's
+truthy-value rule.
 
 ## Alternatives
 

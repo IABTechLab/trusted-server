@@ -21,7 +21,7 @@ filters. Reuse the matching request snapshot; preserve schema and write paths.
       consent gates, body preference, normalized lookup and degraded read behavior.
 - [ ] Gate stored reads in `ec/eids.rs` and `ec/identify.rs`; update the existing
       admin skipped reasons in `ec/admin.rs` for opted-out and expired legacy records.
-      Add matching identify/admin regressions and registry enabled/disabled and overlapping-owner tests.
+      Add matching identify/admin regressions and registry enabled/disabled and distinct SharedID-alias owner tests.
 - [ ] Explain read-time expiry and remembered opt-out forwarding in the canonical
       `docs/guide/configuration.md`. No changes to provider lookup/write semantics.
 - [ ] Run focused core tests, adapter tests and all CI gates from AGENTS.md with
@@ -60,3 +60,31 @@ filters. Reuse the matching request snapshot; preserve schema and write paths.
   matching-row opt-out enforcement and immediate legacy-record expiry.
 - The #1646 refresh supersedes the former browser-classification workaround:
   shared record access now supplies policy snapshots on both MVP adapters.
+
+## Review corrections
+
+- Share stored-record eligibility across delivery, identify, admin preview and
+  managed SharedID write-back; expire carried managed cookies for remembered
+  owner denial, preserving unrelated cookies and valid opt-back-in commits. Reuse
+  authoritative navigation time without retry; known matching owner memory
+  conservatively expires carried managed cookies when that time failed. EC GET
+  checks time lazily only for a matching stored candidate or relevant memory.
+- Treat legacy single-UID storage as ineligible precedence for valid provider
+  cookies, including when SharedID generation is disabled.
+- Keep one optional typed owner per exact source and use only startup-valid
+  distinct alias ownership in overlap controls.
+- Expire withheld carried mirrors through actual nonnavigation finalization,
+  including mirror-only `/auction` and `/_ts/page-bids` requests. Lazily check
+  time only for relevant matching-row memory; fail closed for that mirror on
+  clock failure. A navigation with failed authoritative time likewise expires
+  only a relevant carried mirror, without retrying the clock. Cover actual
+  finalizer failure, supplied-time equality and unrelated/disabled-owner
+  preservation. This revises the former
+  nonnavigation clock contract without new KV reads or positive cookie writes. Delivery
+  flags do not remove an enabled owner's authority over older carried mirrors;
+  include only startup-valid flag combinations in regression controls.
+- Compile the real HTTPS provider acceptance fixture everywhere and execute its
+  process-local trust case on existing Linux CI or in an isolated local Linux
+  environment using the normal adapter without `test-utils`. Keep new-head
+  hosted CI, seeded preservation, portable TLS fixture checks and actual
+  provider-produced memory distinct.

@@ -9,7 +9,7 @@ use edgezero_cli::args::{
 use trusted_server_core::constants::TS_GIT_VERSION;
 
 use crate::checked_app_config::{
-    CheckedAppConfig, ProviderlessAppConfig, adapter_runs_identity_providers,
+    AdapterSupport, CheckedAppConfig, NoMtlsAppConfig, ProviderlessAppConfig, adapter_support,
 };
 use crate::commands::audit::{AuditArgs, run_audit};
 use crate::commands::config::ad_templates::{AdTemplatesCommand, run_ad_templates};
@@ -73,7 +73,9 @@ enum Command {
     /// directory, a writable `EDGEZERO__ADAPTER__DATA_DIR`, and the referenced
     /// `EDGEZERO__SECRETS__*` values in the same shell. This command inherits
     /// those inputs and runs the manifest's serve command; it does not push
-    /// config, load .env files, or generate secrets. Restart after a push.
+    /// config, load .env files, or generate secrets. Pair push's `--manifest` with
+    /// `EDGEZERO_MANIFEST` for this command so both select the same manifest.
+    /// Restart after a push.
     Serve(ServeArgs),
     /// Local developer tools (e.g. the macOS/Linux production-hostname proxy).
     #[command(subcommand)]
@@ -103,6 +105,7 @@ enum ConfigCommand {
     /// Start Axum with `EDGEZERO__ADAPTER__CONFIG_DIR` pointing there, a writable
     /// `EDGEZERO__ADAPTER__DATA_DIR`, and referenced `EDGEZERO__SECRETS__*` values.
     /// `ts serve --adapter axum` inherits these inputs from the same shell.
+    /// Pair `--manifest` here with `EDGEZERO_MANIFEST` when starting that server.
     /// Restart the server after publishing changed config or secrets.
     Push(ConfigPushArgs),
     /// Validate `edgezero.toml` and the typed Trusted Server config.
@@ -167,10 +170,16 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
             run_config_init(&args).map(|()| RunOutcome::Success)
         }
         Command::Config(ConfigCommand::Diff(args)) => {
-            let diff = if adapter_runs_identity_providers(&args.adapter) {
-                edgezero_cli::run_config_diff_typed::<CheckedAppConfig>(&args)
-            } else {
-                edgezero_cli::run_config_diff_typed::<ProviderlessAppConfig>(&args)
+            let diff = match adapter_support(&args.adapter) {
+                AdapterSupport::ProvidersAndMtls => {
+                    edgezero_cli::run_config_diff_typed::<CheckedAppConfig>(&args)
+                }
+                AdapterSupport::ProvidersOnly => {
+                    edgezero_cli::run_config_diff_typed::<NoMtlsAppConfig>(&args)
+                }
+                AdapterSupport::Neither => {
+                    edgezero_cli::run_config_diff_typed::<ProviderlessAppConfig>(&args)
+                }
             };
             match diff {
                 Ok(edgezero_cli::DiffExit { code: 0 }) => Ok(RunOutcome::Success),
@@ -182,14 +191,18 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
         Command::Config(ConfigCommand::Gc(args)) => {
             edgezero_cli::run_config_gc(&args).map(|()| RunOutcome::Success)
         }
-        Command::Config(ConfigCommand::Push(args)) => {
-            if adapter_runs_identity_providers(&args.adapter) {
+        Command::Config(ConfigCommand::Push(args)) => match adapter_support(&args.adapter) {
+            AdapterSupport::ProvidersAndMtls => {
                 edgezero_cli::run_config_push_typed::<CheckedAppConfig>(&args)
-            } else {
+            }
+            AdapterSupport::ProvidersOnly => {
+                edgezero_cli::run_config_push_typed::<NoMtlsAppConfig>(&args)
+            }
+            AdapterSupport::Neither => {
                 edgezero_cli::run_config_push_typed::<ProviderlessAppConfig>(&args)
             }
-            .map(|()| RunOutcome::Success)
         }
+        .map(|()| RunOutcome::Success),
         Command::Config(ConfigCommand::Validate(args)) => {
             edgezero_cli::run_config_validate_typed::<CheckedAppConfig>(&args)
                 .map(|()| RunOutcome::Success)

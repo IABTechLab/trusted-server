@@ -12,6 +12,17 @@ const tcfWithdrawal = contract.cases.find(
   (fixture) => fixture.name === 'Withdrawal replaces TCF grant'
 )!.body.tcString!;
 
+const { requestBodyBytes, signalBytes } = contract.limits;
+
+function bodyAtLength(length: number): ConsentSnapshot {
+  const tcString = 'A'.repeat(signalBytes);
+  const overhead = JSON.stringify({ tcString, gppString: '', applicableSections: [7] }).length;
+  return {
+    ...tcf(tcString),
+    gpp: { gppString: 'A'.repeat(length - overhead), applicableSections: [7] },
+  };
+}
+
 const mirrorName = '__Host-ts-eids-mirror';
 
 const all: TcfGrantKey[] = ['p1', 'p4', 'v755'];
@@ -164,7 +175,7 @@ describe('EcRouteClient', () => {
     }
   );
 
-  it.each([400, 413, 422])(
+  it.each([400, 413])(
     'lets a later valid withdrawal pass a definitively rejected report (%s)',
     async (status) => {
       const invalid = 'CPinvalid.AA';
@@ -187,13 +198,10 @@ describe('EcRouteClient', () => {
     async (kind) => {
       const oversized: ConsentSnapshot =
         kind === 'tcf'
-          ? tcf('A'.repeat(8193))
+          ? tcf('A'.repeat(signalBytes + 1))
           : kind === 'gpp'
-            ? { gpp: { gppString: 'A'.repeat(65537), applicableSections: [7] } }
-            : {
-                ...tcf('A'.repeat(8192)),
-                gpp: { gppString: 'A'.repeat(8192), applicableSections: [7] },
-              };
+            ? { gpp: { gppString: 'A'.repeat(signalBytes + 1), applicableSections: [7] } }
+            : bodyAtLength(requestBodyBytes + 1);
       setMirror([cookieId]);
       client.report(oversized);
       expect(calls, 'the route-invalid payload must never reach keepalive fetch').toHaveLength(0);
@@ -231,20 +239,38 @@ describe('EcRouteClient', () => {
     expect(client.mirrorSource()).toEqual([]);
   });
 
-  it('delivers signals and a combined body exactly at the route limits', () => {
-    const tcString = 'A'.repeat(8192);
-    const overhead = JSON.stringify({ tcString, gppString: '', applicableSections: [7] }).length;
-    client.report({
-      ...tcf(tcString),
-      gpp: { gppString: 'A'.repeat(16384 - overhead), applicableSections: [7] },
-    });
+  it('delivers signals and a combined body exactly at the shared route limits', () => {
+    client.report(bodyAtLength(requestBodyBytes));
     expect(calls).toHaveLength(1);
-    expect(calls[0].body).toHaveLength(16384);
+    expect(calls[0].body).toHaveLength(requestBodyBytes);
     const local = controlledFetch();
     new EcRouteClient('/_ts/api/v1/ec', local.fetch, () => {}).report({
-      gpp: { gppString: 'A'.repeat(8192), applicableSections: [7] },
+      gpp: { gppString: 'A'.repeat(signalBytes), applicableSections: [7] },
     });
-    expect(local.calls, 'the GPP signal limit itself is inclusive').toHaveLength(1);
+    expect(local.calls, 'the shared GPP signal limit is inclusive').toHaveLength(1);
+  });
+
+  it('keeps an uncertain 422 barrier until confirmation before a queued withdrawal', async () => {
+    const first = 'CPuncertain.AA';
+    client.report(tcf(first, ['p1']));
+    client.report(tcf(tcfWithdrawal, []));
+    calls[0].resolve(new Response('', { status: 422 }));
+    await settle();
+    expect(sentStrings(calls), '422 does not establish rejection before reconciliation').toEqual([
+      first,
+    ]);
+    expect(client.mirrorSource()).toEqual([]);
+    client.pump();
+    expect(sentStrings(calls), 'an explicit trigger retries the uncertain barrier').toEqual([
+      first,
+      first,
+    ]);
+    calls[1].resolve(new Response(null, { status: 204 }));
+    await settle();
+    expect(sentStrings(calls)).toEqual([first, first, tcfWithdrawal]);
+    calls[2].resolve(new Response(null, { status: 204 }));
+    await settle();
+    expect(client.mirrorSource()).toEqual([]);
   });
 
   it('reconfirms a previously accepted state after validation rejection', async () => {
