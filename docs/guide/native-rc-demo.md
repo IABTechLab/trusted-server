@@ -1,7 +1,7 @@
 # Native prepared startup
 
 The native adapter uses the workspace EdgeZero pin,
-`8a73c0978806bdb60caccb17a6ddf34e14f3bd5e` on EdgeZero's `rc/identity`
+`ef5cbf30878e0c6cdb8c706117c02add75493531` on EdgeZero's `rc/identity`
 branch; see [the pinned version](./edgezero#pinned-version). It retains PR
 #1506's direct outbound API and current-main application behavior. Historical
 demo results do not qualify this combination.
