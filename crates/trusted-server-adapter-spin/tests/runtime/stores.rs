@@ -83,7 +83,6 @@ mod fixture {
     fn store_error(error: KvError) -> String {
         match error {
             KvError::Unavailable => "unavailable".to_owned(),
-            KvError::OpenFailed { reason } => format!("open-failed:{reason:?}"),
             error => format!("unexpected-store-error:{error:?}"),
         }
     }
