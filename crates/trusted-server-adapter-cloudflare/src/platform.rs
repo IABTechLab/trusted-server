@@ -4,12 +4,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use edgezero_core::error::EdgeError;
-#[cfg(target_arch = "wasm32")]
-use edgezero_core::key_value_store::KvHandle;
 use error_stack::Report;
 use trusted_server_core::outbound::request_outbound_client;
-#[cfg(target_arch = "wasm32")]
-use trusted_server_core::platform::KvHandleStore;
 use trusted_server_core::platform::{
     ClientInfo, GeoInfo, PlatformConfigStore, PlatformError, PlatformGeo, PlatformKvStore,
     PlatformSecretStore, RuntimeServices, StoreId, StoreName, UnavailableKvStore,
@@ -50,45 +46,6 @@ impl PlatformSecretStore for NoopSecretStore {
 
     async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
         Err(Report::new(PlatformError::SecretStore).attach("secret store not available"))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Runtime KV
-// ---------------------------------------------------------------------------
-
-/// Workers KV namespace binding that backs the generic runtime KV store.
-///
-/// It is the binding `wrangler.toml` declares and the reference
-/// `cloudflare.toml` maps to the logical ID `trusted_server_runtime_kv`. The Worker
-/// opens it directly rather than declaring the store to `EdgeZero`, which would
-/// look for a binding named after the logical ID unless every deployment set
-/// `EDGEZERO__STORES__KV__TRUSTED_SERVER_RUNTIME_KV__NAME`.
-pub const CLOUDFLARE_KV_BINDING: &str = "TRUSTED_SERVER_RUNTIME_KV";
-
-/// Opens the runtime KV store for one request from the Worker environment.
-///
-/// A Worker without the binding answers every KV operation with
-/// `KvError::Unavailable` and logs one warning per isolate; routes that do not
-/// use KV are unaffected.
-#[cfg(target_arch = "wasm32")]
-fn runtime_kv_store(env: &worker::Env) -> Arc<dyn PlatformKvStore> {
-    static MISSING_BINDING_WARNED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    match edgezero_adapter_cloudflare::key_value_store::CloudflareKvStore::from_env(
-        env,
-        CLOUDFLARE_KV_BINDING,
-    ) {
-        Ok(store) => Arc::new(KvHandleStore::new(KvHandle::new(Arc::new(store)))),
-        Err(error) => {
-            if !MISSING_BINDING_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::warn!(
-                    "Cloudflare runtime KV binding `{CLOUDFLARE_KV_BINDING}` is unavailable: {error}"
-                );
-            }
-            Arc::new(UnavailableKvStore)
-        }
     }
 }
 
@@ -148,8 +105,8 @@ impl PlatformSecretStore for CloudflareSecretStoreAdapter {
 /// registry. Request-time config is unsupported: every config read fails, so
 /// request signing cannot read its metadata, discovery answers 500 and
 /// `/verify-signature` answers `verified: false`. Startup config comes from the
-/// `TRUSTED_SERVER_CONFIG` variable instead. The runtime KV store is the
-/// [`CLOUDFLARE_KV_BINDING`] namespace, opened from the Worker environment.
+/// `TRUSTED_SERVER_CONFIG` variable instead. Generic runtime KV is unavailable:
+/// every KV operation answers `KvError::Unavailable`.
 ///
 /// Secrets require direct `worker::Env` access because
 /// `SecretHandle::get_bytes` is async while `PlatformSecretStore::get_bytes`
@@ -174,26 +131,21 @@ pub fn build_runtime_services(
 
     let config_store: Arc<dyn PlatformConfigStore> = Arc::new(NoopConfigStore);
 
-    // Secrets and KV need the wasm32-only Worker environment.
+    let kv_store: Arc<dyn PlatformKvStore> = Arc::new(UnavailableKvStore);
+
+    // Secrets: still requires wasm32-specific env.secret() (async/sync mismatch).
     #[cfg(target_arch = "wasm32")]
-    let cloudflare_env = ctx
+    let secret_store: Arc<dyn PlatformSecretStore> = ctx
         .extensions()
         .get::<edgezero_adapter_cloudflare::context::CloudflareRequestContext>()
-        .map(|cf_ctx| cf_ctx.env().clone());
-    #[cfg(target_arch = "wasm32")]
-    let secret_store: Arc<dyn PlatformSecretStore> = cloudflare_env
-        .clone()
-        .map(|env| Arc::new(CloudflareSecretStoreAdapter { env }) as Arc<dyn PlatformSecretStore>)
+        .map(|cf_ctx| {
+            Arc::new(CloudflareSecretStoreAdapter {
+                env: cf_ctx.env().clone(),
+            }) as Arc<dyn PlatformSecretStore>
+        })
         .unwrap_or_else(|| Arc::new(NoopSecretStore));
-    #[cfg(target_arch = "wasm32")]
-    let kv_store: Arc<dyn PlatformKvStore> = cloudflare_env
-        .as_ref()
-        .map(runtime_kv_store)
-        .unwrap_or_else(|| Arc::new(UnavailableKvStore));
     #[cfg(not(target_arch = "wasm32"))]
     let secret_store: Arc<dyn PlatformSecretStore> = Arc::new(NoopSecretStore);
-    #[cfg(not(target_arch = "wasm32"))]
-    let kv_store: Arc<dyn PlatformKvStore> = Arc::new(UnavailableKvStore);
 
     // Geo: read Cloudflare-injected headers — no #[cfg] needed; headers are
     // simply absent on the native host target, producing Ok(None) from lookup().
