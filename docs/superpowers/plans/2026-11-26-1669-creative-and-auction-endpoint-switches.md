@@ -17,8 +17,9 @@ The tasks below are the plan as written. Review of the implementation changed th
 - **Fastly `/auction` dispatch changed.** The arm now sets the EID sync source and builds the partner registry only while the auction is on, so a turned-off request authorizes no EID persistence. This contradicts "no adapter dispatch code changes" and "only adapter tests change" below.
 - **The click gates' log names the deciding switch.** `auction_clicks_switch` logs `auction.rewrite_clicks` when it is set, and `auction.rewrite_creatives` otherwise, not always `auction.rewrite_clicks`.
 - **Proxy finalization follows `rewrite_creatives`.** Proxy callers that do not stream, such as the Google Tag Manager integration, pass HTML and CSS through unchanged while it is off. `auction_rewrite_setting_does_not_change_proxied_html_or_css_rewriting` was replaced by `creative_rewriting_off_passes_proxied_html_and_css_through_unchanged`, not deleted.
-- **Shim ad-unit selection matches Prebid's `requestBids`.** A single `adUnitCodes` string narrows to that code, and `adUnitCodes` narrows explicit `adUnits`. Task 5 kept "today's string filter".
-- **Route tests cover each switch on its own,** including `rewrite_clicks`. The turned-off log line is asserted, nothing at `warn` or `error` included.
+- **Shim ad-unit selection matches Prebid's `requestBids`.** A single `adUnitCodes` string narrows to that code, and `adUnitCodes` narrows explicit `adUnits`. Task 4 kept "today's string filter".
+- **Route tests cover each switch on its own,** including `rewrite_clicks`.
+- **Core tests assert the turned-off log line,** and nothing at `warn` or `error`. They also prove that each endpoint works when only its own switch is on.
 
 ## Global Constraints
 

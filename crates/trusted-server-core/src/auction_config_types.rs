@@ -70,8 +70,10 @@ pub struct AuctionConfig {
     /// Unset keeps each path's existing behavior: auction creatives follow
     /// [`Self::rewrite_creatives`], and HTML fetched through
     /// `/first-party/proxy` keeps wrapping. An explicit value applies to every
-    /// path. [`Self::rewrites_auction_clicks`] also turns `/first-party/click`
-    /// and `/first-party/proxy-rebuild` on or off. Unset is omitted from serialized config blobs, so older binaries
+    /// path where rewriting runs; proxied HTML is rewritten only while
+    /// [`Self::rewrite_creatives`] is on. [`Self::rewrites_auction_clicks`]
+    /// also turns `/first-party/click` and `/first-party/proxy-rebuild` on or
+    /// off. Unset is omitted from serialized config blobs, so older binaries
     /// keep loading them; any explicit value is serialized and rejected by
     /// binaries that predate this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -611,8 +611,9 @@ fn finalize_proxied_response(
 
     // A HEAD response has no body to rewrite, and decoding its empty body would
     // fail for a compressed type, so skip the rewrite. Its representation
-    // headers must still describe the body a GET would return: the GET path
-    // rewrites HTML and CSS and drops the upstream length, so drop it here too.
+    // headers must still describe the body a GET would return: when the GET
+    // path rewrites HTML or CSS it drops the upstream length, so drop it here
+    // too.
     if req.method() == Method::HEAD {
         if rewrites_body {
             beresp.headers_mut().remove(header::CONTENT_LENGTH);
@@ -4213,6 +4214,92 @@ mod tests {
                     .await
                     .unwrap_or_else(|error| panic!("{label}: should answer locally: {error:?}"));
                 assert_endpoint_turned_off(response, label);
+            }
+        });
+    }
+
+    #[test]
+    fn creative_endpoints_work_when_only_their_own_switch_is_on() {
+        futures::executor::block_on(async {
+            // Click wrapping on, creative rewriting off: click and rebuild work.
+            let mut settings = create_test_settings();
+            settings.auction.rewrite_creatives = false;
+            settings.auction.rewrite_clicks = Some(true);
+
+            let click = call_creative_endpoint(
+                &settings,
+                build_http_request(
+                    Method::GET,
+                    format!("https://edge.example{}", signed_click_target(&settings)),
+                ),
+            )
+            .await
+            .expect("should redirect a signed click while click wrapping is on");
+            assert_eq!(
+                click.status(),
+                StatusCode::FOUND,
+                "should redirect a signed click with rewrite_creatives off"
+            );
+            assert_eq!(
+                click
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|value| value.to_str().ok()),
+                Some("https://cdn.example/landing.html?x=1"),
+                "should redirect to the signed target"
+            );
+
+            let rebuild = call_creative_endpoint(
+                &settings,
+                build_http_post_json_request(
+                    "https://edge.example/first-party/proxy-rebuild",
+                    &serde_json::json!({
+                        "tsclick": signed_click_target(&settings),
+                        "add": {"y": "2"},
+                    }),
+                ),
+            )
+            .await
+            .expect("should rebuild a signed click while click wrapping is on");
+            assert_eq!(
+                rebuild.status(),
+                StatusCode::OK,
+                "should rebuild a signed click with rewrite_creatives off"
+            );
+            let rebuilt = response_body_string(rebuild);
+            assert!(
+                rebuilt.contains("/first-party/click?tsurl=") && rebuilt.contains("tstoken"),
+                "should answer a re-signed click URL: {rebuilt}"
+            );
+
+            // Creative rewriting on, click wrapping off: sign works.
+            settings.auction.rewrite_creatives = true;
+            settings.auction.rewrite_clicks = Some(false);
+            for method in [Method::GET, Method::POST] {
+                let sign = call_creative_endpoint(
+                    &settings,
+                    build_proxy_sign_request(
+                        &method,
+                        "https://edge.example/first-party/sign",
+                        "https://cdn.example/asset.js",
+                    ),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{method} /first-party/sign: should sign with rewrite_clicks off: {error:?}"
+                    )
+                });
+                assert_eq!(
+                    sign.status(),
+                    StatusCode::OK,
+                    "{method} /first-party/sign: should sign with rewrite_clicks off"
+                );
+                let signed = response_body_string(sign);
+                assert!(
+                    signed.contains("/first-party/proxy?tsurl="),
+                    "{method} /first-party/sign: should answer a signed proxy URL: {signed}"
+                );
             }
         });
     }
