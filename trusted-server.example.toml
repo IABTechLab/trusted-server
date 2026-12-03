@@ -99,6 +99,16 @@ pull_sync_concurrency = 3
 # Optional cluster-heuristic tuning (defaults shown):
 # cluster_trust_threshold = 10    # entries with cluster_size <= this are individual users
 # cluster_recheck_secs = 3600     # re-evaluate cluster_size after this many seconds
+# Device-signal rule for EC creation. "lenient" (default) blocks only known
+# non-browsers, such as a trusted JA4 whose TLS client family contradicts the
+# User-Agent's browser family; "strict" also requires trusted JA4 and a
+# recognized User-Agent platform, so clients without JA4 create no EC.
+# browser_gate = "lenient"
+# JA4 contradictions that do not block EC creation. "off" (default) exempts
+# none; "non_browser" exempts a non-browser TLS stack (Python's) behind a
+# browser User-Agent, for readers behind a TLS-intercepting proxy, while a
+# browser-engine mismatch still blocks; "all" exempts every contradiction.
+# ja4_contradiction_exempt = "off"
 
 # Fastly persistence uses this exact physical binding. Provider omission is
 # Fastly-only; native providers require explicit configuration. An ordinary
@@ -127,7 +137,7 @@ store = "trusted_server_kv"
 # batch_rate_limit = 60      # max batch-sync requests/min (default 60)
 # pull_sync_enabled = false  # default false
 
-# Optional server-side identity providers (Fastly only), looked up on publisher
+# Optional server-side identity providers (Fastly and Axum), looked up on publisher
 # navigations before the origin fetch. Their budgets are set in [ec] above.
 #
 # [[ec.identity_providers]]
@@ -570,13 +580,16 @@ proxy = "enabled"
 # Keep disabled until provider endpoints, routes, and profile values below are
 # replaced with deployment-specific settings.
 enabled = false
+# While disabled, POST /auction is turned off and answers a 404.
+
 # Rewrite winning-bid creative asset URLs (images, scripts, styles, media,
 # iframes, CSS url()) to first-party /first-party/proxy endpoints (default
 # true). Set false to leave asset URLs direct. When this or rewrite_clicks is
 # on, a bidder <base> loses its href (a target is kept), and POST /auction
 # creatives get the TSJS runtime. Sanitization
 # is controlled separately by `sanitize_creatives` below. Restore true before
-# rolling back to an older binary that rejects unknown fields.
+# rolling back to an older binary that rejects unknown fields. While false,
+# /first-party/proxy and /first-party/sign are turned off and answer a 404.
 rewrite_creatives = true
 # Wrap creative click-through links (<a href>, <area href>) in signed
 # /first-party/click redirects. Unset (the default) follows rewrite_creatives
@@ -585,6 +598,9 @@ rewrite_creatives = true
 # keep that behavior: any explicit value is stored in the pushed config, and
 # binaries older than this setting reject it. Uncomment it before relying on
 # TRUSTED_SERVER__AUCTION__REWRITE_CLICKS, which cannot create a missing leaf.
+# While this is false, or unset with rewrite_creatives false,
+# /first-party/click and /first-party/proxy-rebuild are turned off and answer
+# a 404.
 # rewrite_clicks = true
 # Strip executable markup (script/object/embed/form/...) from winning-bid adm,
 # removing those elements together with their inner content. Defaults to false

@@ -738,7 +738,16 @@ fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() 
 #[test]
 #[cfg(feature = "geo-cloudfront")]
 fn admitted_body_error_keeps_managed_geo_without_losing_framework_status() {
-    let mut server = ServerFixture::new(Some(ENVELOPE));
+    // A turned-off `/auction` answers 404 before it reads the body, so the
+    // payload limit needs the auction on.
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(ENVELOPE).expect("should decode fixture envelope");
+    let mut data = envelope["data"].take();
+    data["auction"] = json!({"enabled": true});
+    let envelope =
+        serde_json::to_string(&BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned()))
+            .expect("should encode existing envelope format");
+    let mut server = ServerFixture::new(Some(&envelope));
     server.spawn_configured(false, false, Some(GEO_PROFILE));
     server.wait_ready();
     let client = reqwest::blocking::Client::builder()

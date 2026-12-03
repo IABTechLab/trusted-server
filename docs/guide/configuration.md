@@ -891,6 +891,37 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | `identity_budget_ms`                | Integer        | No       | Shared identity lookup budget, 1–1000 ms (default 200)                                |
 | `identity_after_response_budget_ms` | Integer        | No       | After-response lookup budget, 1–5000 ms (default 2000)                                |
 | `identity_providers`                | Array          | No       | Server-side identity providers (see below)                                            |
+| `browser_gate`                      | String         | No       | Device-signal rule for EC creation: `lenient` (default) or `strict` (see below)       |
+| `ja4_contradiction_exempt`          | String         | No       | Contradictions that do not block EC creation: `off` (default), `non_browser` or `all` |
+
+`browser_gate` decides which clients may create an Edge Cookie from their trusted
+device signals. Consent and the navigation policy apply under both rules.
+
+- `lenient` (default) blocks only known non-browsers: clients whose trusted
+  JA4 names a TLS client family that contradicts the User-Agent's browser
+  family, such as a Chrome User-Agent over Python's TLS stack (see
+  [Edge Cookies](/guide/edge-cookies#request-lifecycle)). A client without
+  trusted JA4, such as one behind a proxy or on a runtime that supplies none,
+  or with a JA4 the rule does not recognize, stays eligible for EC creation.
+- `strict` also requires a JA4 class and a recognized User-Agent platform. A
+  client without trusted JA4 creates no EC. That includes a JA4 the runtime
+  returns but EdgeZero rejects as malformed, such as section 1 alone, which
+  counts as no JA4 under both rules. `strict` blocks everything `lenient`
+  blocks.
+
+`ja4_contradiction_exempt` names the JA4 contradictions that stop blocking
+creation under either rule:
+
+- `off` (default) exempts nothing: every contradiction blocks.
+- `non_browser` exempts a non-browser TLS stack (the rule lists only Python's
+  default TLS context) behind a browser User-Agent. Use it when readers reach the site through a TLS-intercepting
+  proxy, which replaces their JA4 with its own. A User-Agent of one browser
+  engine over another engine's TLS stack still blocks.
+- `all` exempts every contradiction, which turns the JA4 rule off.
+
+An unknown value fails config loading. The rule runs on Fastly and on Axum
+with a trusted JA4 proxy header. Cloudflare creates no ECs yet, so both keys
+have no effect there.
 
 ::: tip Partner keying
 `source_domain` is the canonical partner key. It matches incoming OpenRTB EID `source` values and is also used as the EC KV `ids` map key.
@@ -969,9 +1000,17 @@ requests. On Fastly, lookups verify the provider's TLS
 certificate, whatever `proxy.certificate_check` says.
 
 A provider owns its `sources`: its results replace whatever the row holds for
-them, and batch sync rejects them. Browser-resolved IDs
-(`ts-eids` and the SharedID cookie) are never stored for an owned source, so a source a
-provider cleared on an opt-out is not refilled from the browser.
+them, and batch sync rejects them. Generic browser EID ingestion from
+`ts-eids` and auction bodies cannot fill an owned source, so a source a provider
+cleared on an opt-out is not refilled by those client copies. IDs accepted by a
+configured provider's own cookie parser follow provider update rules; a genuinely
+new valid provider cookie may clear remembered memory at an eligible commit. Legacy single-UID
+records in provider-owned sources expire immediately on reads. Provider-written
+IDs retain their per-UID expiry, and unowned records retain their existing
+behavior. Active remembered provider opt-outs also suppress client copies from
+`ts-eids` and the `/auction` body in direct, initial-page and page-bids auctions.
+Client EIDs cannot clear that memory. A missing, failed or mismatched row snapshot
+retains existing degraded behavior because it establishes no active opt-out.
 
 When a provider reports an opt-out, its sources are cleared. An opt-out the
 vendor's server reports is also remembered in the row for 30 days, and the
@@ -1234,8 +1273,10 @@ Prebid's `_sharedid`, falling back to `_pubcid`; when Prebid's SharedID uses
 cookie storage, it reads the cookie Prebid's SharedID module is configured to
 use (its `managed_user_ids` `storage.name`) instead and `generate` defaults to
 `true`. With `generate = true` and no cookie or stored ID it stores a random
-UUID in the row, and a navigation writes it back to Prebid's cookie. A stored
-ID wins over a different cookie value. When Prebid keeps the SharedID in local
+UUID in the row, and a navigation writes it back to Prebid's cookie. For
+SharedID, a live provider-written stored UID wins over a different cookie value.
+An immediately ineligible legacy single does not block a valid new provider
+cookie, including when `generate = false`. When Prebid keeps the SharedID in local
 storage only, `generate` is forced off. `criteo` reads Prebid's `cto_bidid`,
 percent-decoded. `unifiedid` reads the `TDID` field of Prebid's
 `pbjs-unifiedid` cookie and stores it with UID `ext` `{"rtiPartner":"TDID"}`.
@@ -2797,7 +2838,7 @@ provider or bidder route.
 
 | Field                  | Type    | Default            | Description                                                                                                                     |
 | ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`              | Boolean | `false`            | Enable the auction orchestrator                                                                                                 |
+| `enabled`              | Boolean | `false`            | Enable the auction orchestrator and `POST /auction`                                                                             |
 | `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                                                  |
 | `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                                    |
 | `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping)                    |
@@ -2831,10 +2872,38 @@ bundle. With all three disabled,
 `adm` ships exactly as the bidder returned it, except that a creative larger than the
 1 MiB per-creative cap is rejected in every mode and its `adm` is dropped.
 Accepted external URLs are not host allowlisted by the sanitizer.
-`rewrite_creatives` and `sanitize_creatives` do not affect HTML or CSS fetched
-through `/first-party/proxy`. An explicitly set `rewrite_clicks` does apply to
-links in proxied HTML; unset, proxied HTML keeps wrapping links. See
+HTML and CSS fetched through `/first-party/proxy` are rewritten only while that
+endpoint is on, which needs `rewrite_creatives = true`; `sanitize_creatives`
+does not affect them. An explicitly set `rewrite_clicks` does apply to links in
+proxied HTML; unset, proxied HTML keeps wrapping links. See
 [Creative Processing](/guide/creative-processing#auction-rewrite-control).
+
+These switches also decide which endpoints answer:
+
+| Endpoint                                 | Answers while                                                                      |
+| ---------------------------------------- | ---------------------------------------------------------------------------------- |
+| `POST /auction`                          | `enabled = true`                                                                   |
+| `GET /first-party/proxy`                 | `rewrite_creatives = true`                                                         |
+| `GET`, `POST /first-party/sign`          | `rewrite_creatives = true`                                                         |
+| `GET /first-party/click`                 | `rewrite_clicks = true`, or `rewrite_creatives = true` with `rewrite_clicks` unset |
+| `GET`, `POST /first-party/proxy-rebuild` | same as `/first-party/click`                                                       |
+
+A turned-off endpoint returns `404` with `Cache-Control: no-store, private`;
+see [Route availability](/guide/api-reference#route-availability). The default
+creative switches keep all four creative endpoints on, and `enabled = false`,
+the default, turns `POST /auction` off.
+
+::: warning Turning a switch off breaks creatives already on a page
+Creatives already on a page keep their rewritten URLs. Once `rewrite_creatives`
+is turned off, they stop loading proxied assets. Once click wrapping is turned
+off, their links land on the `404` instead of the advertiser. Open tabs and
+cached copies of pages served before this upgrade, or before `enabled` was
+turned off, still call `POST /auction` and get the `404` until they are
+reloaded or the cache expires. After `enabled` is turned on, open tabs and
+cached copies of pages served while it was off send no `trustedServer` demand
+until they are reloaded or the cache expires. Publisher code that calls `tsjs.requestAds` keeps calling
+`POST /auction` from fresh pages too, and gets the same `404`.
+:::
 
 ::: warning Existing configs, upgrade sequencing, and rollback
 Default values are omitted from stored JSON; non-default values
@@ -2859,7 +2928,9 @@ in both directions: rolling back from `rewrite_creatives = true` with
 `rewrite_clicks = false` turns click wrapping back on, and rolling back from
 `rewrite_creatives = false` with `rewrite_clicks = true` turns it off. Rolling
 back from any `rewrite_clicks = false` also turns click wrapping back on in HTML
-fetched through `/first-party/proxy`.
+fetched through `/first-party/proxy`. Binaries that predate the endpoint
+switches keep every creative endpoint on whatever the switches say, and answer
+`POST /auction` with a `200` no-bid response while `enabled = false`.
 
 **Environment overlays:** The pinned EdgeZero loader cannot create missing TOML
 leaves. Existing configs must add **both** leaves under `[auction]`
@@ -2870,10 +2941,8 @@ missing leaf is silently ignored. `rewrite_clicks` is unset by default and so
 cannot appear as a TOML leaf until you set it; add `rewrite_clicks = true` or
 `false` under `[auction]` before relying on
 `TRUSTED_SERVER__AUCTION__REWRITE_CLICKS`. The leaf only preserves today's
-behavior when it matches what unset resolves to: with `rewrite_creatives =
-true`, `rewrite_clicks = true` does, but with `rewrite_creatives = false` no
-value does (`true` wraps auction links, `false` stops wrapping links in HTML
-fetched through `/first-party/proxy`).
+behavior when it matches what unset resolves to, which is the value of
+`rewrite_creatives`.
 :::
 
 ### Provider map

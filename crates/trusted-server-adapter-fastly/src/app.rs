@@ -98,7 +98,7 @@ use edgezero_core::http::{
 };
 use edgezero_core::manifest::ResolvedLoggingConfig;
 use edgezero_core::outbound::ResponseDecoding;
-use edgezero_core::router::RouterService;
+use edgezero_core::router::{RouterBuilder, RouterService};
 use error_stack::Report;
 use trusted_server_core::auction::endpoints::{AuctionIdentity, handle_auction};
 use trusted_server_core::auction::plan::validate_fastly_backend_bound;
@@ -731,13 +731,16 @@ async fn run_named_route(
         NamedRouteHandler::SetTester => handle_set_tester(&state.settings),
         NamedRouteHandler::ClearTester => handle_clear_tester(&state.settings),
         NamedRouteHandler::Auction => {
-            ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
-            let partner_registry = state.identity.partners().as_ref();
-            let registry_ref = if partner_registry.is_empty() {
-                None
+            // A turned-off `/auction` serves no auction: `handle_auction` answers
+            // it with the turned-off `404`, so the request must not authorize EID
+            // persistence and needs no partner registry.
+            let registry_ref = if state.orchestrator.is_enabled() {
+                ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
+                Some(state.identity.partners().as_ref())
             } else {
-                Some(partner_registry)
-            };
+                None
+            }
+            .filter(|registry| !registry.is_empty());
             // A refused client keeps the record service, so bidders still
             // receive only an EC with a consented row, but never writes.
             handle_auction(
@@ -1301,6 +1304,29 @@ pub(crate) fn assemble_app(
     Ok(RetainedApp { app, state })
 }
 
+/// Assembles the application as [`assemble_app`] does, with `middleware`
+/// running after the application's own middleware.
+///
+/// The identity conformance runner uses it to supply what Viceroy cannot.
+///
+/// # Errors
+///
+/// Returns the same errors as [`assemble_app`].
+#[cfg(test)]
+pub(crate) fn assemble_app_with_middleware(
+    settings: Settings,
+    middleware: impl edgezero_core::middleware::Middleware,
+) -> Result<RetainedApp, EdgeError> {
+    let state = startup_state(Ok(settings), &"")?;
+    let app = App::from_router::<TrustedServerApp>(
+        TrustedServerApp::router_for_state(&state)
+            .middleware(middleware)
+            .build(),
+        FASTLY_PLATFORM,
+    )?;
+    Ok(RetainedApp { app, state })
+}
+
 /// Builds the [`AppState`] from loaded `settings`.
 ///
 /// # Errors
@@ -1323,6 +1349,10 @@ impl TrustedServerApp {
     // Native dispatch intercepts shipping probes first. Keep the same router policy
     // for direct-router consumers and parity tests that bypass that entry point.
     fn routes_for_state(state: &Arc<AppState>) -> RouterService {
+        Self::router_for_state(state).build()
+    }
+
+    fn router_for_state(state: &Arc<AppState>) -> RouterBuilder {
         let mut router = RouterService::builder()
             .pre_dispatch_hook(ProbePreDispatchHook::new(
                 StartupState::Ready,
@@ -1411,7 +1441,7 @@ impl TrustedServerApp {
             router = router.route("/{*rest}", method, fallback_handler.clone());
         }
 
-        router.build()
+        router
     }
 }
 
@@ -1524,6 +1554,8 @@ mod tests {
     use edgezero_core::http::{
         HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
     };
+    use edgezero_core::ingress::RequestIngress;
+    use edgezero_core::ja4::Ja4Source;
     use edgezero_core::key_value_store::NoopKvStore;
     use edgezero_core::outbound::ResponseDecoding;
     use edgezero_core::params::PathParams;
@@ -1560,8 +1592,13 @@ mod tests {
         TemplateCacheLookup, TemplateCacheMiss, TemplateCacheReservation, TemplateEntry,
         TemplateMetadata,
     };
+    use trusted_server_core::response_privacy::TerminalPrivateResponse;
     use trusted_server_core::settings::{EcPartner, IdentityProviderConfig, Settings};
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
+    use trusted_server_core::test_support::ja4::{
+        CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4, captured_ja4, insert_browser_signals,
+        insert_ja4,
+    };
     use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::test_support::scripted_client::{
         RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
@@ -2114,7 +2151,15 @@ mod tests {
     fn router_with_request_filters(
         filters: Vec<Arc<dyn IntegrationRequestFilter>>,
     ) -> RouterService {
-        let settings = test_settings();
+        router_with_settings_and_request_filters(test_settings(), filters)
+    }
+
+    /// Builds the same router as [`router_with_request_filters`] from the
+    /// given settings, so a test can turn endpoints off.
+    fn router_with_settings_and_request_filters(
+        settings: Settings,
+        filters: Vec<Arc<dyn IntegrationRequestFilter>>,
+    ) -> RouterService {
         let plan = Arc::new(
             trusted_server_core::auction::compile_auction_plan(&settings)
                 .expect("should compile auction plan"),
@@ -3307,12 +3352,7 @@ mod tests {
             HeaderValue::from_bytes(fetch_destination.as_bytes())
                 .expect("should parse fetch destination"),
         );
-        request.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut request);
         request
     }
 
@@ -3352,7 +3392,7 @@ mod tests {
             browser_request(Method::GET, "/another-article", "document");
         navigation_without_browser_signals
             .extensions_mut()
-            .remove::<DeviceSignals>();
+            .remove::<RequestIngress>();
         let navigation_without_browser_signals = route(&router, navigation_without_browser_signals);
         assert_eq!(
             eid_sync_source_of(&navigation_without_browser_signals),
@@ -3498,12 +3538,7 @@ mod tests {
         request
             .headers_mut()
             .insert(header::ACCEPT, HeaderValue::from_static("text/html"));
-        request.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut request);
 
         let mut response = route_with_host_geo(&router, request, &ScriptedHttpClient::forbidding());
 
@@ -3858,10 +3893,23 @@ mod tests {
                 "adUnits": [{"code": "example-slot", "mediaTypes": {"banner": {"sizes": [[300, 250]]}}}],
                 "eids": [{"source": "body.example.com", "uids": [{"id": "body-uid", "atype": 1}]}]
             }).to_string());
-            request.extensions_mut().insert(DeviceSignals {
-                known_browser: Some(known_browser),
-                ..DeviceSignals::derive("example-agent", None, None)
-            });
+            // A trusted Python JA4 behind a Chrome User-Agent is a known
+            // non-browser (ID-7); a Chromium JA4 is the browser control.
+            request.headers_mut().insert(
+                header::USER_AGENT,
+                HeaderValue::from_static(CHROME_USER_AGENT),
+            );
+            insert_ja4(
+                request.extensions_mut(),
+                captured_ja4(
+                    if known_browser {
+                        CHROMIUM_JA4
+                    } else {
+                        PYTHON_JA4
+                    },
+                    Ja4Source::RuntimeTls,
+                ),
+            );
 
             let router = TrustedServerApp::routes_for_state(&fixture.state);
             let mut response = route_on_clock(&router, request, &fixture);
@@ -4025,7 +4073,6 @@ mod tests {
                 ec_state,
                 lookups,
                 &fixture.state.identity,
-                &fixture.state.settings,
                 &fixture.client.http_client(),
             ));
     }
@@ -4818,21 +4865,14 @@ mod tests {
     }
 
     #[test]
-    fn browser_device_signals_from_extension_reach_ec_finalize_state() {
-        // Regression guard for the EdgeZero JA4/H2 signal loss: the entry point
-        // derives DeviceSignals from the original FastlyRequest (the only place
-        // get_tls_ja4/get_client_h2_fingerprint return real values) and stores
-        // them in the request extensions. A browser-shaped signal must survive
-        // dispatch so the EC bot gate classifies the request as a real browser
-        // and keeps the KV-backed generation/finalize path active.
+    fn ingress_browser_signals_reach_ec_finalize_state() {
+        // A browser User-Agent with the runtime TLS JA4 EdgeZero's ingress
+        // captured must reach the EC bot gate through dispatch, so it
+        // classifies the request as a real browser and keeps the KV-backed
+        // generation/finalize path active.
         let router = test_router();
         let mut req = empty_request(Method::GET, "/some-page");
-        req.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut req);
 
         let response = route(&router, req);
 
@@ -4840,13 +4880,12 @@ mod tests {
             .extensions()
             .get::<super::EcFinalizeState>()
             .expect("fallback response should carry EcFinalizeState");
-        assert_eq!(
+        assert!(
             finalize
                 .ec_context
                 .device_signals()
-                .and_then(|signals| signals.ja4_class.as_deref()),
-            Some("t13d1516h2"),
-            "browser-shaped JA4/H2 signals from the request extension must reach EC finalization"
+                .is_some_and(DeviceSignals::looks_like_browser),
+            "browser-shaped User-Agent and ingress JA4 must mark the request as a real browser"
         );
         assert!(
             finalize.use_finalize_kv,
@@ -4919,12 +4958,7 @@ mod tests {
                 .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
                 .body(Body::empty())
                 .expect("should build request");
-            req.extensions_mut().insert(DeviceSignals::derive(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-                 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-                Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-                Some("1:65536;2:0;4:6291456;6:262144"),
-            ));
+            insert_browser_signals(&mut req);
             req
         };
         let context = context_with_client(
@@ -4962,16 +4996,71 @@ mod tests {
     }
 
     #[test]
+    fn ec_request_state_refuses_a_ja4_that_contradicts_the_user_agent() {
+        let state = build_state_from_settings(test_settings()).expect("should build app state");
+        let context = context_with_client(
+            empty_request(Method::GET, "/article"),
+            ScriptedHttpClient::forbidding().http_client(),
+        );
+        let services =
+            build_per_request_services(&state, &context).expect("should build request services");
+        for (ja4, allowed) in [(CHROMIUM_JA4, true), (PYTHON_JA4, false)] {
+            let mut req = request_builder()
+                .method(Method::GET)
+                .uri("https://www.example.com/article")
+                .header(header::USER_AGENT, CHROME_USER_AGENT)
+                .body(Body::empty())
+                .expect("should build request");
+            // As EdgeZero's Fastly ingress records the runtime TLS JA4.
+            insert_ja4(
+                req.extensions_mut(),
+                captured_ja4(ja4, Ja4Source::RuntimeTls),
+            );
+
+            let ec = super::build_ec_request_state(&state.identity, &services, &req);
+
+            assert_eq!(
+                ec.is_real_browser, allowed,
+                "should allow creation only when the JA4 {ja4:?} matches the Chrome User-Agent"
+            );
+        }
+    }
+
+    #[test]
+    fn request_without_browser_signals_does_not_look_like_a_browser() {
+        // Without a User-Agent or an ingress JA4, the derived signals have no
+        // JA4 class or platform, so the request does not look like a browser.
+        let router = test_router();
+        let response = route(&router, empty_request(Method::GET, "/some-page"));
+
+        let finalize = response
+            .extensions()
+            .get::<super::EcFinalizeState>()
+            .expect("fallback response should carry EcFinalizeState");
+        assert!(
+            !finalize
+                .ec_context
+                .device_signals()
+                .is_some_and(DeviceSignals::looks_like_browser),
+            "a request without a User-Agent or ingress JA4 should not look like a real browser"
+        );
+    }
+
+    #[test]
     fn identity_writes_are_refused_only_for_known_non_browsers() {
-        // Without entry-point-captured signals the reconstructed request cannot
-        // expose JA4/H2. Missing signals must never refuse identity writes; only
-        // trusted signals classifying a known non-browser do.
+        // Missing signals must never refuse identity writes; only trusted
+        // signals classifying a known non-browser do. A trusted Python JA4
+        // behind a Chrome User-Agent is one (ID-7).
         let router = test_router();
         let mut known_non_browser = empty_request(Method::GET, "/some-page");
-        known_non_browser.extensions_mut().insert(DeviceSignals {
-            known_browser: Some(false),
-            ..DeviceSignals::derive("example-agent", None, None)
-        });
+        known_non_browser.headers_mut().insert(
+            header::USER_AGENT,
+            HeaderValue::from_static(CHROME_USER_AGENT),
+        );
+        insert_ja4(
+            known_non_browser.extensions_mut(),
+            captured_ja4(PYTHON_JA4, Ja4Source::RuntimeTls),
+        );
 
         for (label, request, writes) in [
             (
@@ -5503,12 +5592,7 @@ mod tests {
             )
             .body(Body::empty())
             .expect("should build authenticated EIDs diagnostic request");
-        request.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut request);
 
         let response = route(&router, request);
 
@@ -5541,12 +5625,7 @@ mod tests {
             )
             .body(Body::empty())
             .expect("should build authenticated EC diagnostic request");
-        request.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut request);
 
         let response = route(&router, request);
 
@@ -5599,6 +5678,154 @@ mod tests {
             response.status(),
             StatusCode::METHOD_NOT_ALLOWED,
             "HEAD on a named GET path should reach the publisher fallback, not return 405"
+        );
+    }
+
+    const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+        ("GET", "/first-party/proxy"),
+        ("GET", "/first-party/sign"),
+        ("POST", "/first-party/sign"),
+        ("GET", "/first-party/click"),
+        ("GET", "/first-party/proxy-rebuild"),
+        ("POST", "/first-party/proxy-rebuild"),
+        ("POST", "/auction"),
+    ];
+
+    #[test]
+    fn turned_off_endpoints_answer_404_locally() {
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        settings.auction.rewrite_creatives = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the endpoints turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!("{method} {path}");
+            let request_method =
+                Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+            let response = route(&router, empty_request(request_method, path));
+
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{label}: should answer 404 while turned off"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store, private"),
+                "{label}: should keep the turned-off answer out of every cache"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{label}: should answer the turned-off body as plain text"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<TerminalPrivateResponse>()
+                    .is_some(),
+                "{label}: should leave the router marked terminal-private"
+            );
+            let body = response
+                .into_body()
+                .into_bytes()
+                .unwrap_or_else(|| panic!("{label}: should buffer the turned-off body"));
+            assert_eq!(
+                body.as_ref(),
+                trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+                "{label}: should answer the turned-off body"
+            );
+        }
+    }
+
+    #[test]
+    fn each_switch_turns_off_only_its_own_endpoints() {
+        // The first case is the default auction config: the auction off and
+        // the creative switches at their defaults. The last two set click
+        // wrapping apart from `rewrite_creatives`.
+        for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+            (false, true, None),
+            (true, false, None),
+            (true, false, Some(true)),
+            (true, true, Some(false)),
+        ] {
+            let mut settings = test_settings();
+            settings.auction.enabled = auction_enabled;
+            settings.auction.rewrite_creatives = rewrite_creatives;
+            settings.auction.rewrite_clicks = rewrite_clicks;
+            let state =
+                build_state_from_settings(settings).expect("should build state for the switches");
+            let router = TrustedServerApp::routes_for_state(&state);
+
+            for (method, path) in TURNED_OFF_REQUESTS {
+                let label = format!(
+                    "{method} {path} with auction.enabled = {auction_enabled}, \
+                     rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+                );
+                let expected_off = match *path {
+                    "/auction" => !auction_enabled,
+                    "/first-party/click" | "/first-party/proxy-rebuild" => {
+                        !rewrite_clicks.unwrap_or(rewrite_creatives)
+                    }
+                    _ => !rewrite_creatives,
+                };
+                let request_method =
+                    Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+                let response = route(&router, empty_request(request_method, path));
+
+                let turned_off = response.status() == StatusCode::NOT_FOUND
+                    && response.into_body().into_bytes().is_some_and(|body| {
+                        body.as_ref()
+                            == trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes()
+                    });
+                assert_eq!(
+                    turned_off, expected_off,
+                    "{label}: should follow only its own switch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turned_off_auction_is_not_eligible_for_eid_persistence() {
+        // A turned-off `/auction` serves no auction, so, like a challenged
+        // request, it must not authorize EID persistence.
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the auction turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
+
+        assert_eq!(
+            auction.status(),
+            StatusCode::NOT_FOUND,
+            "a turned-off auction should answer 404"
+        );
+        assert_eq!(
+            eid_sync_source_of(&auction),
+            None,
+            "a turned-off auction must not authorize EID persistence"
+        );
+        let body = auction
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "a turned-off auction should answer the turned-off body"
         );
     }
 
@@ -6229,6 +6456,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_filter_answer_wins_over_a_turned_off_auction() {
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let challenged = router_with_settings_and_request_filters(
+            settings.clone(),
+            vec![Arc::new(ChallengeRequestFilter)],
+        );
+        let allowed = router_with_settings_and_request_filters(
+            settings,
+            vec![Arc::new(RecordingRequestFilter)],
+        );
+
+        let challenge = route(&challenged, empty_request(Method::POST, "/auction"));
+        let turned_off = route(&allowed, empty_request(Method::POST, "/auction"));
+
+        assert_eq!(
+            challenge.status(),
+            StatusCode::FORBIDDEN,
+            "should keep the request filter's answer while the auction is off"
+        );
+        let challenge_body = challenge
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the challenge body");
+        assert_eq!(
+            challenge_body.as_ref(),
+            b"blocked",
+            "should answer the request filter's body, not the turned-off body"
+        );
+        assert_eq!(
+            turned_off.status(),
+            StatusCode::NOT_FOUND,
+            "should answer the turned-off 404 when the request filter continues"
+        );
+        let turned_off_body = turned_off
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            turned_off_body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "should answer the turned-off body when the request filter continues"
+        );
+    }
+
     fn recovery_eligible_of(response: &Response) -> bool {
         response
             .extensions()
@@ -6246,12 +6519,7 @@ mod tests {
             .header("sec-fetch-dest", "document")
             .body(Body::empty())
             .expect("should build request");
-        req.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut req);
         req
     }
 
