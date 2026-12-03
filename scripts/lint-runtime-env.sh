@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Enforce serving process-environment policy using compiler name resolution.
 # Like lint-wasm-clock.sh, use a dedicated config instead of a source parser.
-# Select shared packages explicitly: Clippy does not lint dependency internals.
+# Select shared serving packages explicitly. Cargo Clippy also checks their
+# workspace dependencies when compiling these production targets.
 # Production targets let Rust exclude #[cfg(test)] helpers and poison fixtures.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
