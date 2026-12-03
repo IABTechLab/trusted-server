@@ -1,10 +1,14 @@
 import { log } from '../../core/log';
 
+import { ConsentSync } from './consent_sync';
+import { GppConsentCapture, isCookieSafeGppString, type GppWindow } from './gpp_capture';
 import { installSourcepointGuard } from './script_guard';
+import { installSourcepointTcfMirror } from './tcf_mirror';
 
-type SourcepointWindow = Window & {
+type SourcepointWindow = GppWindow & {
   __tsjs_sourcepoint?: {
     rewriteSdk?: boolean;
+    syncConsent?: boolean;
   };
 };
 
@@ -15,6 +19,15 @@ function shouldInstallSourcepointGuard(): boolean {
 
   const config = (window as SourcepointWindow).__tsjs_sourcepoint;
   return config?.rewriteSdk !== false;
+}
+
+/**
+ * The server sets `syncConsent` only when the deployment has an EC identity
+ * graph, so `/_ts/consent` can acknowledge the snapshot. Elsewhere the module
+ * still mirrors cookies but sends no request that can only fail.
+ */
+function shouldSyncConsent(): boolean {
+  return (window as SourcepointWindow).__tsjs_sourcepoint?.syncConsent === true;
 }
 
 if (typeof window !== 'undefined' && shouldInstallSourcepointGuard()) {
@@ -54,6 +67,10 @@ interface MirroredSourcepointConsent {
 let initialized = false;
 let initialRetryDone = false;
 let retryTimer: ReturnType<typeof window.setTimeout> | undefined;
+let readyRetry: (() => void) | undefined;
+let gppCapture: GppConsentCapture | undefined;
+let apiMirrorSucceeded = false;
+let consentSync: ConsentSync | undefined;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -156,13 +173,34 @@ function clearCookie(name: string): void {
 }
 
 function clearSourcepointCookies(): void {
-  if (!hasSourcepointMarker()) {
-    return;
+  try {
+    if (!hasSourcepointMarker()) return;
+    clearCookie(GPP_COOKIE_NAME);
+    clearCookie(GPP_SID_COOKIE_NAME);
+    clearCookie(GPP_SOURCE_COOKIE_NAME);
+    consentSync?.publish({ gppString: null, applicableSections: [] });
+  } catch {
+    log.warn('sourcepoint: consent cookie storage is unavailable');
   }
+}
 
-  clearCookie(GPP_COOKIE_NAME);
-  clearCookie(GPP_SID_COOKIE_NAME);
-  clearCookie(GPP_SOURCE_COOKIE_NAME);
+/**
+ * Seeds consent sync with the Sourcepoint-owned mirror this page request sent.
+ * Another writer's cookies, or ones this module could not have written, are
+ * not seeded, so a matching CMP snapshot is still posted for them.
+ */
+function seedConsentSyncFromMirror(sync: ConsentSync): void {
+  try {
+    if (!hasSourcepointMarker()) return;
+    const gppString = readCookie(GPP_COOKIE_NAME);
+    if (!isCookieSafeGppString(gppString)) return;
+    const sid = readCookie(GPP_SID_COOKIE_NAME);
+    const applicableSections = sid ? sid.split(',').map(Number) : [];
+    if (!applicableSections.every(isValidGppSectionId)) return;
+    sync.seed({ gppString, applicableSections });
+  } catch {
+    log.warn('sourcepoint: consent cookie storage is unavailable');
+  }
 }
 
 function mirrorOnVisible(): void {
@@ -172,12 +210,14 @@ function mirrorOnVisible(): void {
 }
 
 function clearInitialRetryTimer(): void {
-  if (retryTimer === undefined) {
-    return;
+  if (retryTimer !== undefined) {
+    window.clearTimeout(retryTimer);
+    retryTimer = undefined;
   }
-
-  window.clearTimeout(retryTimer);
-  retryTimer = undefined;
+  if (readyRetry) {
+    document.removeEventListener('DOMContentLoaded', readyRetry);
+    readyRetry = undefined;
+  }
 }
 
 function scheduleInitialRetry(): void {
@@ -196,6 +236,7 @@ function scheduleInitialRetry(): void {
   };
 
   if (document.readyState === 'loading') {
+    readyRetry = retry;
     document.addEventListener('DOMContentLoaded', retry, { once: true });
   }
 
@@ -213,26 +254,43 @@ function scheduleInitialRetry(): void {
  * Returns `true` if cookies were written, `false` otherwise.
  */
 export function mirrorSourcepointConsent(): boolean {
-  if (typeof localStorage === 'undefined' || typeof document === 'undefined') {
-    return false;
+  if (typeof document === 'undefined') return false;
+  if (gppCapture?.hasApi()) {
+    apiMirrorSucceeded = false;
+    gppCapture.refresh();
+    return apiMirrorSucceeded;
   }
-
-  const consent = findSourcepointConsent();
-  if (!consent) {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    const consent = findSourcepointConsent();
+    if (!consent) {
+      clearSourcepointCookies();
+      log.debug('sourcepoint: no GPP data found in localStorage');
+      return false;
+    }
+    return writeMirroredConsent(consent);
+  } catch {
+    // Sandboxed frames and browser storage restrictions must not break the
+    // publisher's scripts or revive an earlier permissive mirror.
     clearSourcepointCookies();
-    log.debug('sourcepoint: no GPP data found in localStorage');
+    log.warn('sourcepoint: consent storage is unavailable');
     return false;
   }
+}
 
+function writeMirroredConsent(consent: MirroredSourcepointConsent): boolean {
   const { gppString, applicableSections } = consent;
-  if (!gppString) {
+  if (
+    !isCookieSafeGppString(gppString) ||
+    applicableSections?.some((id) => !isValidGppSectionId(id))
+  ) {
     clearSourcepointCookies();
-    log.debug('sourcepoint: gppString is empty');
+    log.debug('sourcepoint: GPP snapshot cannot be represented as consent cookies');
     return false;
   }
 
   const existingGppCookie = readCookie(GPP_COOKIE_NAME);
-  if (existingGppCookie && existingGppCookie !== gppString && !hasSourcepointMarker()) {
+  if (existingGppCookie && !hasSourcepointMarker()) {
     log.debug('sourcepoint: preserving existing __gpp cookie from another writer');
     return false;
   }
@@ -248,6 +306,7 @@ export function mirrorSourcepointConsent(): boolean {
 
   initialRetryDone = true;
   clearInitialRetryTimer();
+  consentSync?.publish({ gppString, applicableSections: applicableSections ?? [] });
 
   log.info('sourcepoint: mirrored GPP consent to cookies', {
     gppLength: gppString.length,
@@ -266,15 +325,48 @@ export function initializeSourcepointConsentMirror(): void {
   }
 
   initialized = true;
+  consentSync =
+    shouldSyncConsent() && typeof window.fetch === 'function'
+      ? new ConsentSync(window.fetch.bind(window))
+      : undefined;
+  if (consentSync) seedConsentSyncFromMirror(consentSync);
+  gppCapture = new GppConsentCapture(
+    window as GppWindow,
+    (consent) => {
+      try {
+        apiMirrorSucceeded = writeMirroredConsent(consent);
+      } catch {
+        apiMirrorSucceeded = false;
+        log.warn('sourcepoint: consent cookie storage is unavailable');
+      }
+    },
+    () => {
+      apiMirrorSucceeded = false;
+      clearSourcepointCookies();
+    }
+  );
+  gppCapture.start();
 
-  if (!mirrorSourcepointConsent()) {
-    scheduleInitialRetry();
-  }
+  installSourcepointTcfMirror(window);
+  if (!mirrorSourcepointConsent() && !gppCapture.hasApi()) scheduleInitialRetry();
 
-  // Sourcepoint persists consent changes to localStorage. Re-mirror when a
-  // user returns to the page so session cookies do not remain stale.
+  // Retain legacy localStorage refresh for CMPs without the GPP API. When an
+  // API exists, its ready snapshot is authoritative, including same-tab changes.
   document.addEventListener('visibilitychange', mirrorOnVisible);
   window.addEventListener('focus', mirrorSourcepointConsent);
+}
+
+/** Releases this module's listeners without removing or replacing the publisher CMP. */
+export function disposeSourcepointConsentMirror(): void {
+  gppCapture?.stop();
+  gppCapture = undefined;
+  consentSync?.stop();
+  consentSync = undefined;
+  clearInitialRetryTimer();
+  document.removeEventListener('visibilitychange', mirrorOnVisible);
+  window.removeEventListener('focus', mirrorSourcepointConsent);
+  initialized = false;
+  initialRetryDone = false;
 }
 
 initializeSourcepointConsentMirror();

@@ -22,6 +22,9 @@
 //! - [`iab_gpp` crate docs](https://docs.rs/iab_gpp)
 
 use error_stack::Report;
+use iab_gpp::sections::Section;
+use iab_gpp::sections::us_common::{Consent, OptOut};
+use iab_gpp::sections::usnat::Core as UsNatCore;
 
 use super::types::{ConsentDecodeError, GppConsent, TcfConsent};
 
@@ -183,11 +186,11 @@ pub(crate) fn decode_gpp_string_with_applicability(
     // variant is guaranteed to fit in u16.
     let section_ids: Vec<u16> = parsed.section_ids().map(|id| *id as u16).collect();
 
-    let (eu_tcf, us_sale_opt_out) = match applicability {
+    let (eu_tcf, us_opt_out) = match applicability {
         GppApplicability::NoneApplicable => (None, None),
         GppApplicability::FallbackToHeader => (
             decode_tcf_from_gpp(&parsed),
-            decode_us_sale_opt_out(&parsed, None),
+            decode_us_opt_out(&parsed, None),
         ),
         GppApplicability::Explicit(ids) => {
             let eu_tcf = if ids.contains(&GPP_SECTION_ID_TCF_EU_V2) {
@@ -195,8 +198,8 @@ pub(crate) fn decode_gpp_string_with_applicability(
             } else {
                 None
             };
-            let us_sale_opt_out = decode_us_sale_opt_out(&parsed, Some(ids));
-            (eu_tcf, us_sale_opt_out)
+            let us_opt_out = decode_us_opt_out(&parsed, Some(ids));
+            (eu_tcf, us_opt_out)
         }
     };
 
@@ -205,7 +208,7 @@ pub(crate) fn decode_gpp_string_with_applicability(
         version: 1,
         section_ids,
         eu_tcf,
-        us_sale_opt_out,
+        us_opt_out,
     })
 }
 
@@ -238,19 +241,14 @@ fn decode_tcf_from_gpp(parsed: &iab_gpp::v1::GPPString) -> Option<TcfConsent> {
 /// 21=UsNj, 22=UsTn, 23=UsMn.
 const US_SECTION_ID_RANGE: std::ops::RangeInclusive<u16> = 7..=23;
 
-/// Extracts the `sale_opt_out` signal across governing US sections in a parsed
-/// GPP string.
+/// Extracts explicit US refusals across the governing National and state sections.
 ///
-/// Iterates through section IDs looking for any in the US range (7–23) —
-/// restricted to `applicable_ids` when supplied — decodes each matching US
-/// section, and aggregates the result conservatively:
-///
-/// - `Some(true)` if any decodable governing US section says the user opted out of sale
-/// - `Some(false)` if at least one decodable governing US section says they did not opt
-///   out and none say they opted out
-/// - `None` if no governing US section is present or no decodable governing US section
-///   yields a usable `sale_opt_out` signal
-fn decode_us_sale_opt_out(
+/// Only US sections listed in `applicable_ids` count when it is supplied.
+/// A sale, sharing, or targeted-advertising opt-out, a known-child refusal,
+/// or an asserted GPC subsection makes the aggregate `Some(true)`. Otherwise,
+/// a decodable governing US section yields `Some(false)`, including Not
+/// Applicable fields. No decodable governing US section yields `None`.
+fn decode_us_opt_out(
     parsed: &iab_gpp::v1::GPPString,
     applicable_ids: Option<&[u16]>,
 ) -> Option<bool> {
@@ -262,7 +260,7 @@ fn decode_us_sale_opt_out(
             && applicable_ids.is_none_or(|ids| ids.contains(&raw_id))
     }) {
         match parsed.decode_section(*us_section_id) {
-            Ok(section) => match us_sale_opt_out_from_section(&section) {
+            Ok(section) => match us_opt_out_from_section(&section) {
                 Some(true) => return Some(true),
                 Some(false) => result = Some(false),
                 None => {}
@@ -276,37 +274,232 @@ fn decode_us_sale_opt_out(
     result
 }
 
-fn us_sale_opt_out_from_section(section: &iab_gpp::sections::Section) -> Option<bool> {
-    use iab_gpp::sections::Section;
-    use iab_gpp::sections::us_common::OptOut;
-
+fn us_opt_out_from_section(section: &Section) -> Option<bool> {
     // Keep this match in sync with new US-state variants added by `iab_gpp`.
-    let sale_opt_out = match section {
-        Section::UsNat(s) => match &s.core {
-            iab_gpp::sections::usnat::Core::V1(c) => &c.sale_opt_out,
-            iab_gpp::sections::usnat::Core::V2(c) => &c.sale_opt_out,
+    let opted_out = match section {
+        Section::UsNat(section) => match &section.core {
+            UsNatCore::V1(core) => {
+                let children = &core.known_child_sensitive_data_consents;
+                any_us_opt_out(
+                    &[
+                        &core.sale_opt_out,
+                        &core.sharing_opt_out,
+                        &core.targeted_advertising_opt_out,
+                    ],
+                    &[&children.from_13_to_16, &children.under_13],
+                    section.gpc,
+                )
+            }
+            UsNatCore::V2(core) => {
+                let children = &core.known_child_sensitive_data_consents;
+                any_us_opt_out(
+                    &[
+                        &core.sale_opt_out,
+                        &core.sharing_opt_out,
+                        &core.targeted_advertising_opt_out,
+                    ],
+                    &[
+                        &children.process_sensitive_data_from_13_to_16,
+                        &children.process_sensitive_data_under_13,
+                        &children.process_personal_data_from_16_to_17,
+                    ],
+                    section.gpc,
+                )
+            }
             _ => return None,
         },
-        Section::UsCa(s) => &s.core.sale_opt_out,
-        Section::UsVa(s) => &s.core.sale_opt_out,
-        Section::UsCo(s) => &s.core.sale_opt_out,
-        Section::UsUt(s) => &s.core.sale_opt_out,
-        Section::UsCt(s) => &s.core.sale_opt_out,
-        Section::UsFl(s) => &s.core.sale_opt_out,
-        Section::UsMt(s) => &s.core.sale_opt_out,
-        Section::UsOr(s) => &s.core.sale_opt_out,
-        Section::UsTx(s) => &s.core.sale_opt_out,
-        Section::UsDe(s) => &s.core.sale_opt_out,
-        Section::UsIa(s) => &s.core.sale_opt_out,
-        Section::UsNe(s) => &s.core.sale_opt_out,
-        Section::UsNh(s) => &s.core.sale_opt_out,
-        Section::UsNj(s) => &s.core.sale_opt_out,
-        Section::UsTn(s) => &s.core.sale_opt_out,
-        Section::UsMn(s) => &s.core.sale_opt_out,
+        Section::UsCa(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.sharing_opt_out],
+                &[
+                    &children.sell_personal_information,
+                    &children.share_personal_information,
+                ],
+                section.gpc,
+            )
+        }
+        Section::UsVa(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[children],
+                None,
+            )
+        }
+        Section::UsCo(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[children],
+                section.gpc,
+            )
+        }
+        Section::UsUt(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[children],
+                None,
+            )
+        }
+        Section::UsCt(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[
+                    &children.process_sensitive_data_from_known_child,
+                    &children.sell_personal_data_from_13_to_16,
+                    &children.process_personal_data_from_13_to_16,
+                ],
+                section.gpc,
+            )
+        }
+        Section::UsFl(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[
+                    &children.under_13,
+                    &children.from_13_to_16,
+                    &children.from_16_to_18,
+                ],
+                None,
+            )
+        }
+        Section::UsMt(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[
+                    &children.process_sensitive_data_from_known_child,
+                    &children.sell_personal_data_from_13_to_16,
+                    &children.process_personal_data_from_13_to_16,
+                ],
+                section.gpc,
+            )
+        }
+        Section::UsOr(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[
+                    &children.process_sensitive_data_from_known_child,
+                    &children.sell_personal_data_from_13_to_16,
+                    &children.process_personal_data_from_13_to_16,
+                ],
+                section.gpc,
+            )
+        }
+        Section::UsTx(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[children],
+                section.gpc,
+            )
+        }
+        Section::UsDe(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[
+                    &children.process_sensitive_data_from_known_child,
+                    &children.sell_personal_data_from_13_to_16,
+                    &children.process_personal_data_from_13_to_16,
+                    &children.sell_personal_data_from_16_to_18,
+                    &children.process_personal_data_from_16_to_18,
+                ],
+                section.gpc,
+            )
+        }
+        Section::UsIa(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[children],
+                section.gpc,
+            )
+        }
+        Section::UsNe(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[children],
+                section.gpc,
+            )
+        }
+        Section::UsNh(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[
+                    &children.process_sensitive_data_from_known_child,
+                    &children.sell_personal_data_from_13_to_16,
+                    &children.process_personal_data_from_13_to_16,
+                ],
+                section.gpc,
+            )
+        }
+        Section::UsNj(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[
+                    &children.process_sensitive_data_from_known_child,
+                    &children.sell_personal_data_from_13_to_16,
+                    &children.process_personal_data_from_13_to_16,
+                    &children.sell_personal_data_from_16_to_17,
+                    &children.process_personal_data_from_16_to_17,
+                ],
+                section.gpc,
+            )
+        }
+        Section::UsTn(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[children],
+                section.gpc,
+            )
+        }
+        Section::UsMn(section) => {
+            let core = &section.core;
+            let children = &core.known_child_sensitive_data_consents;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[children],
+                section.gpc,
+            )
+        }
         _ => return None,
     };
 
-    Some(*sale_opt_out == OptOut::OptedOut)
+    Some(opted_out)
+}
+
+/// Checks only explicit refusals, preserving Not Applicable handling.
+fn any_us_opt_out(opt_outs: &[&OptOut], child_consents: &[&Consent], gpc: Option<bool>) -> bool {
+    opt_outs.iter().any(|value| **value == OptOut::OptedOut)
+        || child_consents
+            .iter()
+            .any(|value| **value == Consent::NoConsent)
+        || gpc == Some(true)
 }
 
 /// Parses a `__gpp_sid` cookie value into a vector of section IDs.
@@ -343,6 +536,9 @@ pub fn parse_gpp_sid_cookie(raw: &str) -> Option<Vec<i32>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::consent::jurisdiction::Jurisdiction;
+    use crate::consent::types::ConsentContext;
+    use crate::consent::{allows_ec_creation, has_explicit_ec_withdrawal};
 
     // A known-good GPP string with US Privacy section (section ID 6).
     // Header "DBABTA" encodes: version=1, section IDs=[6] (UspV1).
@@ -446,12 +642,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decodes_us_sale_opt_out_not_opted_out() {
+    fn decodes_us_opt_out_not_opted_out() {
         let result = decode_gpp_string("DBABLA~BVQqAAAAAgA.QA");
         match &result {
             Ok(gpp) => {
                 assert_eq!(
-                    gpp.us_sale_opt_out,
+                    gpp.us_opt_out,
                     Some(false),
                     "should extract sale_opt_out=false from UsNat section"
                 );
@@ -530,7 +726,7 @@ pub(crate) mod tests {
     fn no_us_section_returns_none() {
         let result = decode_gpp_string(GPP_TCF_AND_USP).expect("should decode GPP");
         assert_eq!(
-            result.us_sale_opt_out, None,
+            result.us_opt_out, None,
             "should return None when no US section (7-23) is present"
         );
     }
@@ -542,7 +738,7 @@ pub(crate) mod tests {
         let result = decode_gpp_string(&gpp).expect("should decode multi-section US GPP");
 
         assert_eq!(
-            result.us_sale_opt_out,
+            result.us_opt_out,
             Some(true),
             "should treat any later decodable opt-out as authoritative"
         );
@@ -550,12 +746,16 @@ pub(crate) mod tests {
 
     #[test]
     fn multiple_us_sections_without_opt_out_return_false() {
-        let gpp = gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (9, "BVgVVVVVVWA.AA")]);
+        // The previous Virginia fixture denied known-child consent even
+        // though its sale field did not opt out. Grant every child field here.
+        let national = us_test_section(7, 2, None, 2);
+        let virginia = us_test_section(9, 1, None, 2);
+        let gpp = gpp_with_sections(&[(7, &national), (9, &virginia)]);
 
         let result = decode_gpp_string(&gpp).expect("should decode multi-section US GPP");
 
         assert_eq!(
-            result.us_sale_opt_out,
+            result.us_opt_out,
             Some(false),
             "should return false when decodable US sections consistently do not opt out"
         );
@@ -568,7 +768,7 @@ pub(crate) mod tests {
         let result = decode_gpp_string(&gpp).expect("should decode GPP header with raw sections");
 
         assert_eq!(
-            result.us_sale_opt_out,
+            result.us_opt_out,
             Some(false),
             "should keep a valid non-opt-out signal even when another US section fails to decode"
         );
@@ -577,7 +777,7 @@ pub(crate) mod tests {
         let result = decode_gpp_string(&gpp).expect("should decode GPP header with raw sections");
 
         assert_eq!(
-            result.us_sale_opt_out,
+            result.us_opt_out,
             Some(true),
             "should let a valid opt-out win even when another US section fails to decode"
         );
@@ -590,8 +790,298 @@ pub(crate) mod tests {
         let result = decode_gpp_string(&gpp).expect("should decode GPP header with raw sections");
 
         assert_eq!(
-            result.us_sale_opt_out, None,
-            "should return None when no decodable US section yields sale_opt_out"
+            result.us_opt_out, None,
+            "should return None when no US section decodes"
+        );
+    }
+
+    const NATIONAL_V1_CHILDREN: &[&str] = &["from_13_to_16", "under_13"];
+    const NATIONAL_V2_CHILDREN: &[&str] = &[
+        "process_sensitive_data_from_13_to_16",
+        "process_sensitive_data_under_13",
+        "process_personal_data_from_16_to_17",
+    ];
+    const CALIFORNIA_CHILDREN: &[&str] =
+        &["sell_personal_information", "share_personal_information"];
+    const SINGLE_CHILD_CONSENT: &[&str] = &["known_child_sensitive_data_consents"];
+    const STATE_CHILDREN: &[&str] = &[
+        "process_sensitive_data_from_known_child",
+        "sell_personal_data_from_13_to_16",
+        "process_personal_data_from_13_to_16",
+    ];
+    const FLORIDA_CHILDREN: &[&str] = &["under_13", "from_13_to_16", "from_16_to_18"];
+    const DELAWARE_CHILDREN: &[&str] = &[
+        "process_sensitive_data_from_known_child",
+        "sell_personal_data_from_13_to_16",
+        "process_personal_data_from_13_to_16",
+        "sell_personal_data_from_16_to_18",
+        "process_personal_data_from_16_to_18",
+    ];
+    const NEW_JERSEY_CHILDREN: &[&str] = &[
+        "process_sensitive_data_from_known_child",
+        "sell_personal_data_from_13_to_16",
+        "process_personal_data_from_13_to_16",
+        "sell_personal_data_from_16_to_17",
+        "process_personal_data_from_16_to_17",
+    ];
+
+    // Core layouts in iab_gpp 0.1.2: sensitive-data field count and named
+    // known-child fields, in their encoded order. Each field occupies 2 bits.
+    fn us_test_layout(section_id: u16, version: u8) -> (usize, &'static [&'static str]) {
+        match (section_id, version) {
+            (7, 1) => (12, NATIONAL_V1_CHILDREN),
+            (7, 2) => (16, NATIONAL_V2_CHILDREN),
+            (8, 1) => (9, CALIFORNIA_CHILDREN),
+            (9 | 11 | 16 | 18 | 19 | 22 | 23, 1) => (8, SINGLE_CHILD_CONSENT),
+            (10, 1) => (7, SINGLE_CHILD_CONSENT),
+            (12 | 14 | 20, 1) => (8, STATE_CHILDREN),
+            (13, 1) => (8, FLORIDA_CHILDREN),
+            (15, 1) => (11, STATE_CHILDREN),
+            (17, 1) => (9, DELAWARE_CHILDREN),
+            (21, 1) => (10, NEW_JERSEY_CHILDREN),
+            _ => panic!("unsupported test section"),
+        }
+    }
+
+    fn us_test_opt_out_fields(section_id: u16) -> &'static [&'static str] {
+        match section_id {
+            7 => &[
+                "sale_opt_out",
+                "sharing_opt_out",
+                "targeted_advertising_opt_out",
+            ],
+            8 => &["sale_opt_out", "sharing_opt_out"],
+            _ => &["sale_opt_out", "targeted_advertising_opt_out"],
+        }
+    }
+
+    // Encode version (6 bits), notices, opt-outs, sensitive-data fields,
+    // known-child fields, any personal/additional consent, then MSPA fields.
+    // Value 2 means did-not-opt-out/consent; only the selected field is 1.
+    fn us_test_section(
+        section_id: u16,
+        version: u8,
+        refusal: Option<&str>,
+        non_refusal: u8,
+    ) -> String {
+        let (sensitive, children) = us_test_layout(section_id, version);
+        let notices = match section_id {
+            7 => 6,
+            11 | 18 => 4,
+            _ => 3,
+        };
+        let personal = matches!(section_id, 7 | 8 | 13..=17 | 19..=23);
+        let gpc = !matches!(section_id, 9 | 11 | 13);
+        let opt_outs = us_test_opt_out_fields(section_id);
+        let non_refusal = format!("{non_refusal:02b}");
+        let mut bits = format!("{version:06b}");
+        bits.push_str(&"01".repeat(notices));
+        for field in opt_outs {
+            bits.push_str(if refusal == Some(field) {
+                "01"
+            } else {
+                &non_refusal
+            });
+        }
+        bits.push_str(&"00".repeat(sensitive));
+        for field in children {
+            bits.push_str(if refusal == Some(field) {
+                "01"
+            } else {
+                &non_refusal
+            });
+        }
+        // Personal consent granted; MSPA covered, option and provider modes = no.
+        if personal {
+            bits.push_str("10");
+        }
+        bits.push_str("101010");
+        while !bits.len().is_multiple_of(6) {
+            bits.push('0');
+        }
+        let encoded: String = bits
+            .as_bytes()
+            .chunks(6)
+            .map(|chunk| {
+                let value = chunk
+                    .iter()
+                    .fold(0_u8, |value, bit| (value << 1) | (bit - b'0'));
+                char::from(
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                        [usize::from(value)],
+                )
+            })
+            .collect();
+        // Optional subsection type 01, GPC bit, then padding.
+        if gpc {
+            format!(
+                "{encoded}.{}",
+                if refusal == Some("gpc") { "YA" } else { "QA" }
+            )
+        } else {
+            encoded
+        }
+    }
+
+    fn us_test_context(section_id: u16, version: u8, refusal: Option<&str>) -> ConsentContext {
+        let section = us_test_section(section_id, version, refusal, 2);
+        let raw = gpp_with_sections(&[(section_id, &section)]);
+        let parsed = iab_gpp::v1::GPPString::parse_str(&raw).expect("should parse generated GPP");
+        let id = *parsed
+            .section_ids()
+            .next()
+            .expect("should contain US section");
+        let decoded = parsed
+            .decode_section(id)
+            .expect("should decode generated US section");
+        // Check the selected named field in the dependency's decoded data, so
+        // a bit-offset mistake cannot silently test a different refusal.
+        if let Some(field) = refusal {
+            let expected = match field {
+                "gpc" => "gpc: Some(true)".to_owned(),
+                "sale_opt_out" | "sharing_opt_out" | "targeted_advertising_opt_out" => {
+                    format!("{field}: OptedOut")
+                }
+                _ => format!("{field}: NoConsent"),
+            };
+            assert!(
+                format!("{decoded:?}").contains(&expected),
+                "should decode selected field {expected}"
+            );
+        }
+        ConsentContext {
+            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+            gpp: Some(decode_gpp_string(&raw).expect("should decode generated GPP context")),
+            ..ConsentContext::default()
+        }
+    }
+
+    fn assert_us_refusals(section_id: u16, version: u8, fields: &[&str]) {
+        let outcomes: Vec<_> = fields
+            .iter()
+            .map(|field| {
+                let context = us_test_context(section_id, version, Some(field));
+                (
+                    *field,
+                    allows_ec_creation(&context),
+                    has_explicit_ec_withdrawal(&context),
+                )
+            })
+            .collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, mint, withdraw)| !mint && *withdraw),
+            "should block minting and withdraw EC for each field alone: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn us_national_v2_each_refusal_blocks_minting_and_withdraws_ec() {
+        assert_us_refusals(
+            7,
+            2,
+            &[
+                "sale_opt_out",
+                "sharing_opt_out",
+                "targeted_advertising_opt_out",
+                "process_sensitive_data_from_13_to_16",
+                "process_sensitive_data_under_13",
+                "process_personal_data_from_16_to_17",
+                "gpc",
+            ],
+        );
+    }
+
+    #[test]
+    fn us_national_v1_each_refusal_blocks_minting_and_withdraws_ec() {
+        assert_us_refusals(
+            7,
+            1,
+            &[
+                "sale_opt_out",
+                "sharing_opt_out",
+                "targeted_advertising_opt_out",
+                "from_13_to_16",
+                "under_13",
+                "gpc",
+            ],
+        );
+    }
+
+    #[test]
+    fn each_state_refusal_blocks_minting_and_withdraws_ec() {
+        for section_id in 8..=23 {
+            let (_, children) = us_test_layout(section_id, 1);
+            let mut fields = us_test_opt_out_fields(section_id).to_vec();
+            fields.extend_from_slice(children);
+            if !matches!(section_id, 9 | 11 | 13) {
+                fields.push("gpc");
+            }
+            assert_us_refusals(section_id, 1, &fields);
+        }
+    }
+
+    #[test]
+    fn california_sharing_alone_blocks_minting_and_withdraws_ec() {
+        let context = us_test_context(8, 1, Some("sharing_opt_out"));
+        assert_eq!(
+            (
+                allows_ec_creation(&context),
+                has_explicit_ec_withdrawal(&context)
+            ),
+            (false, true),
+            "should block minting and withdraw EC for California sharing alone"
+        );
+    }
+
+    #[test]
+    fn us_no_refusal_allows_minting_without_withdrawal() {
+        for section_id in 7..=23 {
+            let context = us_test_context(section_id, if section_id == 7 { 2 } else { 1 }, None);
+            assert_eq!(
+                (
+                    allows_ec_creation(&context),
+                    has_explicit_ec_withdrawal(&context)
+                ),
+                (true, false),
+                "should allow minting without withdrawal for section {section_id}"
+            );
+        }
+    }
+    #[test]
+    fn not_applicable_and_invalid_values_keep_existing_non_refusal_behavior() {
+        // iab_gpp maps both 0 (Not Applicable) and invalid 3 to NotApplicable.
+        // Preserve that behavior for #1698 to change separately.
+        for value in [0, 3] {
+            let section = us_test_section(7, 2, None, value);
+            let raw = gpp_with_sections(&[(7, &section)]);
+            let context = ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpp: Some(decode_gpp_string(&raw).expect("should decode non-refusal fixture")),
+                ..ConsentContext::default()
+            };
+            assert_eq!(
+                (
+                    allows_ec_creation(&context),
+                    has_explicit_ec_withdrawal(&context)
+                ),
+                (true, false),
+                "should preserve non-refusal behavior for value {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn later_sharing_refusal_overrides_national_permission() {
+        let national = us_test_section(7, 2, None, 2);
+        let california = us_test_section(8, 1, Some("sharing_opt_out"), 2);
+        let raw = gpp_with_sections(&[(7, &national), (8, &california)]);
+        let decoded = decode_gpp_string(&raw).expect("should decode multi-section GPP");
+        assert_eq!(
+            decoded.us_opt_out,
+            Some(true),
+            "should honor later sharing refusal"
         );
     }
 
@@ -700,7 +1190,7 @@ pub(crate) mod tests {
             "should skip EU TCF when section 2 is not applicable"
         );
         assert_eq!(
-            us_nat_only.us_sale_opt_out,
+            us_nat_only.us_opt_out,
             Some(false),
             "should evaluate US National section 7"
         );
@@ -715,7 +1205,7 @@ pub(crate) mod tests {
             "should decode EU TCF when section 2 is applicable"
         );
         assert_eq!(
-            eu_only.us_sale_opt_out, None,
+            eu_only.us_opt_out, None,
             "should skip US sections when only section 2 is applicable"
         );
 
@@ -725,7 +1215,7 @@ pub(crate) mod tests {
             decode_gpp_string_with_applicability(&multi_us, &GppApplicability::Explicit(vec![7]))
                 .expect("should decode multi-US GPP scoped to section 7");
         assert_eq!(
-            us_nat_ignoring_va.us_sale_opt_out,
+            us_nat_ignoring_va.us_opt_out,
             Some(false),
             "should evaluate only section 7 and ignore section 9 opt-out"
         );
@@ -734,7 +1224,7 @@ pub(crate) mod tests {
             decode_gpp_string_with_applicability(&multi_us, &GppApplicability::Explicit(vec![9]))
                 .expect("should decode multi-US GPP scoped to section 9");
         assert_eq!(
-            us_va_only.us_sale_opt_out,
+            us_va_only.us_opt_out,
             Some(true),
             "should evaluate section 9 opt-out when section 9 is applicable"
         );
@@ -745,7 +1235,7 @@ pub(crate) mod tests {
         )
         .expect("should decode multi-US GPP scoped to sections 7 and 9");
         assert_eq!(
-            both_us.us_sale_opt_out,
+            both_us.us_opt_out,
             Some(true),
             "should aggregate opt-out across all applicable US sections"
         );
@@ -771,7 +1261,7 @@ pub(crate) mod tests {
             "should omit EU TCF when applicableSections is [-1]"
         );
         assert_eq!(
-            result.us_sale_opt_out, None,
+            result.us_opt_out, None,
             "should omit US opt-out when applicableSections is [-1]"
         );
     }
@@ -792,7 +1282,7 @@ pub(crate) mod tests {
             "should decode EU TCF on header fallback"
         );
         assert_eq!(
-            result.us_sale_opt_out,
+            result.us_opt_out,
             Some(false),
             "should evaluate US section on header fallback"
         );
@@ -807,7 +1297,7 @@ pub(crate) mod tests {
                 .expect("should decode header cleanly");
 
         assert_eq!(
-            result.us_sale_opt_out, None,
+            result.us_opt_out, None,
             "should return None when the applicable US section is not in the string"
         );
     }

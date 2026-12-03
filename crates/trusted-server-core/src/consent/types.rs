@@ -79,13 +79,13 @@ impl fmt::Display for RawConsentSignals {
 
         write!(f, ", __gpp_sid=")?;
         match &self.raw_gpp_sid {
-            Some(s) => write!(f, "\"{s}\"")?,
+            Some(s) => write!(f, "present ({} chars)", s.len())?,
             None => write!(f, "absent")?,
         }
 
         write!(f, ", us_privacy=")?;
         match &self.raw_us_privacy {
-            Some(s) => write!(f, "\"{s}\"")?,
+            Some(s) => write!(f, "present ({} chars)", s.len())?,
             None => write!(f, "absent")?,
         }
 
@@ -316,13 +316,14 @@ pub struct GppConsent {
     pub section_ids: Vec<u16>,
     /// Decoded EU TCF v2.2 section (if present in GPP, section ID 2).
     pub eu_tcf: Option<TcfConsent>,
-    /// Whether the user opted out of sale of personal information via a US GPP
-    /// section (IDs 7–23).
+    /// Whether any decoded US GPP section (IDs 7–23) contains an explicit
+    /// sale, sharing, targeted-advertising, known-child, or GPC refusal.
     ///
-    /// - `Some(true)` — a US section is present and `sale_opt_out == OptedOut`
-    /// - `Some(false)` — a US section is present and user did not opt out
-    /// - `None` — no US section exists in the GPP string
-    pub us_sale_opt_out: Option<bool>,
+    /// - `Some(true)` — at least one section contains an explicit refusal.
+    /// - `Some(false)` — at least one section decodes, with no explicit refusal.
+    ///   Not Applicable fields retain this existing non-refusal behavior.
+    /// - `None` — no US section decodes into a supported National/state type.
+    pub us_opt_out: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +500,39 @@ mod tests {
     }
 
     #[test]
+    fn display_does_not_disclose_cookie_values() {
+        let signals = RawConsentSignals {
+            raw_tc_string: Some("private-tcf".to_owned()),
+            raw_gpp_string: Some("private-gpp".to_owned()),
+            raw_gpp_sid: Some("private-sections\nforged-log".to_owned()),
+            raw_us_privacy: Some("private-privacy\nforged-log".to_owned()),
+            gpc: true,
+        };
+        let output = signals.to_string();
+        for value in [
+            "private-tcf",
+            "private-gpp",
+            "private-sections",
+            "private-privacy",
+            "forged-log",
+            "\n",
+        ] {
+            assert!(
+                !output.contains(value),
+                "should omit raw cookie content from logs"
+            );
+        }
+        assert!(
+            output.contains("__gpp_sid=present"),
+            "should retain section presence"
+        );
+        assert!(
+            output.contains("us_privacy=present"),
+            "should retain privacy presence"
+        );
+    }
+
+    #[test]
     fn display_with_values() {
         let signals = RawConsentSignals {
             raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
@@ -517,12 +551,12 @@ mod tests {
             "should show gpp length"
         );
         assert!(
-            output.contains("__gpp_sid=\"2,6\""),
-            "should show gpp_sid value"
+            output.contains("__gpp_sid=present (3 chars)"),
+            "should show gpp_sid length"
         );
         assert!(
-            output.contains("us_privacy=\"1YNN\""),
-            "should show us_privacy value"
+            output.contains("us_privacy=present (4 chars)"),
+            "should show us_privacy length"
         );
         assert!(output.contains("Sec-GPC=1"), "should show Sec-GPC as 1");
     }
