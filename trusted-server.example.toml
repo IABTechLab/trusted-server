@@ -99,6 +99,10 @@ pull_sync_concurrency = 3
 # Optional cluster-heuristic tuning (defaults shown):
 # cluster_trust_threshold = 10    # entries with cluster_size <= this are individual users
 # cluster_recheck_secs = 3600     # re-evaluate cluster_size after this many seconds
+# Forward the ts-eids cookie to the publisher origin. Off by default: Trusted
+# Server still reads it, but strips it from origin requests so it cannot push
+# the Cookie header past the origin's header size limit.
+# forward_eids_cookie_to_origin = false
 
 # Fastly persistence uses this exact physical binding. Provider omission is
 # Fastly-only; native providers require explicit configuration. An ordinary
