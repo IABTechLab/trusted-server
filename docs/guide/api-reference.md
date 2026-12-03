@@ -1069,7 +1069,9 @@ contract for every adapter. Bodies are exact UTF-8 bytes; `\n` is one newline.
 | Spin       | Initialization failed | `200`, `ok`   | `503`, `Service Unavailable\n` | `503`, `Service Unavailable\n` |
 
 HEAD returns the corresponding GET status and contract headers with an empty
-body. Only exact paths match, ignoring the query: `/health?check=1` is a probe;
+body. Exactness applies to the URI path delivered by the runtime, after any
+platform normalization; it does not promise raw request-target spelling. Only
+exact delivered paths match, ignoring the query: `/health?check=1` is a probe;
 `/health/`, `/ready/`, nested paths, and differently cased paths use ordinary
 routing. Other methods on these paths retain ordinary routing. Failed-startup
 ordinary routes cover GET, POST, HEAD, OPTIONS, PUT, PATCH, and DELETE on `/`
@@ -1092,16 +1094,18 @@ Errors after successful initialization retain their existing status mapping.
 
 Readiness uses existing settings loading, secret resolution, target validation,
 auction construction, and integration-registry construction. It does not poll
-origins, bidders, identity stores, or other request-time dependencies. It
+origins, bidders, or identity stores. On native Axum, optional Geo-KV can perform
+a bounded uncached direct-peer lookup before pre-dispatch; the probe hook cannot
+skip that earlier SDK work. Other application request-time services are bypassed. It
 represents the selected instance's configuration snapshot, not the latest
 external configuration, another instance, or guaranteed publisher success.
 
-| Adapter    | Timing and boundary                                                                                                                                                                                                                                                                                          |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Fastly     | Liveness answers before settings and app construction. Readiness follows ordinary initialization, including required configuration-store access; failed initialization remains retryable.                                                                                                                    |
-| Axum       | App or failure-router construction completes before the listener binds; probes answer after that selection. A failure before that selection, including provider preparation, config extraction limits, the hosting or Geo profile, ingress limits, or the bind, exits before listening, so no probe answers. |
-| Cloudflare | Probes answer after Worker and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                                |
-| Spin       | Probes answer after component and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                             |
+| Adapter    | Timing and boundary                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fastly     | Liveness answers before settings and app construction. Readiness follows ordinary initialization, including required configuration-store access; failed initialization remains retryable.                                                                                                                                                                                                          |
+| Axum       | App or failure-router construction completes before the listener binds; probes answer after that selection. Optional Geo-KV lookup can be awaited before pre-dispatch on an uncached direct peer. A failure before that selection, including provider preparation, config extraction limits, the hosting or Geo profile, ingress limits, or the bind, exits before listening, so no probe answers. |
+| Cloudflare | Probes answer after Worker and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                                                                                                                      |
+| Spin       | Probes answer after component and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                                                                                                                   |
 
 No response is promised when a runtime cannot start, imports fail, a listener
 cannot bind, execution traps or hangs, conversion fails before dispatch, or the
