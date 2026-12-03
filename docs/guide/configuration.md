@@ -545,11 +545,11 @@ the override is unqualified.
 **Purpose**: Optional request header that carries the client IP to the publisher
 origin.
 
-Trusted Server strips client-spoofable forwarding headers such as
-`Fastly-Client-IP` before routing, so by default the publisher origin receives no
-client address and sees Trusted Server's own egress address as the peer. Set
-this when the origin's WAF rules, logging, rate limits, or geolocation read a
-client-IP header.
+The Fastly and Spin adapters strip client-spoofable forwarding headers such as
+`Fastly-Client-IP` at request entry, so on those adapters the publisher origin
+gets no client address in that header and sees Trusted Server's own egress
+address as the peer. Set this when the origin's WAF rules, logging, rate limits,
+or geolocation read a client-IP header.
 
 **Usage**:
 
@@ -558,8 +558,13 @@ client-IP header.
 - Removes any client-supplied copy first, so the origin receives exactly one
   value that the client cannot choose
 - Omits the header when no client IP was resolved
-- Behind a fronting CDN, configure [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well;
-  without it the resolved address is the CDN node, not the reader
+- Reaches the origin on template cache misses only: a template cache hit never
+  contacts the origin
+- On Fastly behind a fronting CDN, configure
+  [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well; without
+  it the resolved address is the CDN node, not the reader. Axum, Cloudflare and
+  Spin send the address their runtime reports, which `[trusted_client_ip]` does
+  not change, so behind a load balancer or another CDN it is the proxy address
 
 **Format**: `fastly-client-ip`, `true-client-ip`, `x-forwarded-for`, or another
 `x-` header that Trusted Server does not reserve. Names starting with `x-ts-`,
@@ -569,7 +574,9 @@ headers such as `x-geo-country` are rejected.
 - Accepted: `fastly-client-ip`, `x-real-ip`
 - Rejected: `forwarded`, `x-forwarded-host`, `x-ts-client-ip-auth`
 
-**Default**: When omitted, no client-IP header is sent to the origin.
+**Default**: When omitted, Trusted Server adds no client-IP header, and a
+client-supplied copy of a name the adapter does not strip at request entry (for
+example `X-Real-IP`) reaches the origin unchanged.
 
 #### `proxy_secret`
 

@@ -70,13 +70,15 @@ pub struct Publisher {
     pub origin_host_header_override: Option<String>,
     /// Optional request header that carries the client IP to `origin_url`.
     ///
-    /// Trusted Server strips client-spoofable forwarding headers such as
-    /// `Fastly-Client-IP` before routing, so an origin whose WAF rules, logging,
-    /// or geolocation read one of them would otherwise receive no client
+    /// The Fastly and Spin adapters strip client-spoofable forwarding headers
+    /// such as `Fastly-Client-IP` at request entry, so an origin whose WAF rules,
+    /// logging, or geolocation read one of them would otherwise receive no client
     /// address. When set, every publisher-origin request carries this header
     /// with the client IP Trusted Server resolved, replacing any client-supplied
-    /// copy. Behind a fronting CDN, configure [`TrustedClientIpConfig`] as well;
-    /// without it the resolved address is the CDN node, not the reader.
+    /// copy. On Fastly behind a fronting CDN, configure [`TrustedClientIpConfig`]
+    /// as well; without it the resolved address is the CDN node, not the reader.
+    /// Axum, Cloudflare and Spin send the address their runtime reports, which
+    /// [`TrustedClientIpConfig`] does not change.
     ///
     /// Skipped from serialization while unset for the same rollback reason as
     /// [`Self::allow_async_html_finish`].
