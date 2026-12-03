@@ -125,19 +125,19 @@ stop_app() {
 cleanup() {
     # The status the script was already exiting with when the trap fired.
     local exit_status=$?
+    trap - EXIT INT TERM
     local teardown_status=0
     stop_app || teardown_status=$?
     smoke_stop_process "$ORIGIN_PID"
-    smoke_preserve_artifacts "$WORKSPACE"
-    smoke_remove_workspace "$WORKSPACE"
-    # Fail an otherwise passing run explicitly rather than relying on errexit
-    # to act on the trap's return status, and let an earlier failure keep its
-    # own status instead of replacing it with the teardown status.
-    if [ "$exit_status" -eq 0 ] && [ "$teardown_status" -ne 0 ]; then
-        exit "$teardown_status"
-    fi
+    # Fail an otherwise passing run with the teardown status, and let an
+    # earlier failure keep its own status instead of the teardown status.
+    [ "$exit_status" -ne 0 ] || exit_status=$teardown_status
+    smoke_finish_workspace "$WORKSPACE" "$exit_status" || exit_status=$?
+    exit "$exit_status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 smoke_resolve_ts_binary "$REPO_ROOT"
 AXUM_BINARY=${AXUM_BINARY_PATH:-$REPO_ROOT/target/debug/trusted-server-axum}
@@ -242,8 +242,6 @@ run_case() {
     local expected_status="$7"
     local expected_diagnostic="${8:-}"
     local log_path="$WORKSPACE/$case_name.log"
-    local body_path="$WORKSPACE/$case_name.body"
-    local headers_path="$WORKSPACE/$case_name.headers"
     local config_dir="$WORKSPACE/$case_name-config"
     if [ "$launch_mode" = serve ]; then
         # Read the publication output unchanged, without a conversion step.
@@ -263,7 +261,7 @@ run_case() {
     local env_args=(
         env -i
         "PATH=$PATH"
-        "EDGEZERO__LOGGING__LEVEL=info"
+        "EDGEZERO__LOGGING__LEVEL=${SMOKE_LOGGING_LEVEL:-info}"
         "EDGEZERO__ADAPTER__HOST=127.0.0.1"
         "EDGEZERO__ADAPTER__PORT=$port"
         "EDGEZERO__ADAPTER__CONFIG_DIR=$config_dir"
@@ -307,31 +305,12 @@ os.execv(sys.argv[2], sys.argv[2:])' \
         "${env_args[@]}" "$AXUM_BINARY" >"$log_path" 2>&1 &
         APP_PID=$!
     fi
-    local startup_state=ready
-    [ "$expected_status" != 503 ] || startup_state=unavailable
-    smoke_wait_http "http://127.0.0.1:$port/health" 200 \
-        "$WORKSPACE/$case_name-live.body" "$WORKSPACE/$case_name-live.headers"
-    if [ "$startup_state" = ready ]; then
-        smoke_wait_http "http://127.0.0.1:$port/ready" 200 \
-            "$WORKSPACE/$case_name-ready-wait.body" "$WORKSPACE/$case_name-ready-wait.headers"
-    fi
-    smoke_assert_operational "http://127.0.0.1:$port" "$startup_state" "$WORKSPACE/$case_name"
-    local origin_before
-    origin_before=$(smoke_origin_count "$WORKSPACE")
-    local SMOKE_AUTHENTICATE=false
-    if [ "$case_name" = hostile ]; then
-        smoke_wait_http "http://127.0.0.1:$port/private" 401 \
-            "$WORKSPACE/$case_name-auth.body" "$WORKSPACE/$case_name-auth.headers"
-        SMOKE_AUTHENTICATE=true
-    fi
-    smoke_wait_http "http://127.0.0.1:$port/" "$expected_status" \
-        "$body_path" "$headers_path"
+    smoke_assert_http_case "$WORKSPACE" "$case_name" "$port" "$expected_status" "$ORIGIN_PORT"
     smoke_assert_process_alive "$APP_PID" "Axum" "$log_path"
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
     stop_app
 
     if [ -n "$expected_diagnostic" ]; then
-        smoke_assert_unavailable_body "$body_path"
         smoke_assert_failure "$expected_status" "$expected_diagnostic" "$log_path"
         # Diagnostics name config paths, never reference keys: a key is an
         # operator-supplied string that could hold a misplaced secret.
@@ -353,10 +332,8 @@ os.execv(sys.argv[2], sys.argv[2:])' \
                     ;;
             esac
         done
-    else
-        smoke_assert_success "$body_path" "$ORIGIN_PORT" "$port"
-        [ "$(smoke_origin_count "$WORKSPACE")" -gt "$origin_before" ] || smoke_die "publisher control never reached origin"
     fi
+    smoke_assert_log_filter "$case_name" "$log_path"
     echo "axum startup case passed: $case_name"
 }
 
@@ -377,12 +354,21 @@ HOSTILE_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" hostile)
 run_case malformed-envelope binary "$((BASE_PORT + 5))" '{' \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     'failed to parse Trusted Server app-config blob envelope'
+SMOKE_LOGGING_LEVEL=off run_case malformed-envelope-off binary "$((BASE_PORT + 7))" '{' \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
+    'failed to parse Trusted Server app-config blob envelope'
 run_case invalid-settings binary "$((BASE_PORT + 6))" "$INVALID_ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     'invalid_publisher_domain'
 run_case hostile binary "$((BASE_PORT + 4))" "$HOSTILE_ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
 run_case positive serve "$((BASE_PORT + 4))" "$ENVELOPE" \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
+
+LEGACY_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" legacy-tls)
+run_case logging-info binary "$((BASE_PORT + 4))" "$LEGACY_ENVELOPE" \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
+SMOKE_LOGGING_LEVEL=off run_case logging-off binary "$((BASE_PORT + 4))" "$LEGACY_ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
 
 echo "Axum first-success smoke passed"

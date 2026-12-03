@@ -12,6 +12,16 @@ export class ConsentSync {
 
   constructor(private readonly fetch: typeof window.fetch) {}
 
+  /**
+   * Records the mirrored snapshot the page request already carried, so an
+   * unchanged decision is not re-sent on every page view. The navigation that
+   * served this page reconciled it server-side.
+   */
+  seed(snapshot: ConsentSnapshot): void {
+    if (this.stopped || this.lastSnapshot !== undefined) return;
+    this.lastSnapshot = JSON.stringify(snapshot);
+  }
+
   publish(snapshot: ConsentSnapshot): void {
     if (this.stopped) return;
     const body = JSON.stringify(snapshot);

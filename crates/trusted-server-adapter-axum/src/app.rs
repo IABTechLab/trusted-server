@@ -23,9 +23,7 @@ use trusted_server_core::ec::kv_backend::EcKvStore;
 use trusted_server_core::ec::page_load::NavigationPermit;
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
-use trusted_server_core::health::{
-    ProbePreDispatchHook, StartupState, startup_unavailable_response,
-};
+use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
 use trusted_server_core::integrations::{
     IntegrationRegistry, ProxyDispatchInput, RequestFilterRegistryInput,
     RequestFilterRegistryOutcome,
@@ -690,20 +688,10 @@ fn publisher_fallback_methods() -> [Method; 7] {
 
 /// Returns a [`RouterService`] that preserves probes and returns generic 503s on ordinary routes.
 ///
-/// The native initializer installs it when initialization fails. The failure
-/// is never read, so no detail of it reaches a response.
-pub(crate) fn startup_error_router(_error: &dyn core::fmt::Debug) -> RouterService {
-    let handler = |ctx: RequestContext| {
-        let response = startup_unavailable_response(ctx.method());
-        async move { Ok::<Response, EdgeError>(response) }
-    };
-    let mut router = RouterService::builder()
-        .pre_dispatch_hook(ProbePreDispatchHook::new(StartupState::Unavailable, None));
-    for method in publisher_fallback_methods() {
-        router = router.route("/", method.clone(), handler);
-        router = router.route("/{*rest}", method, handler);
-    }
-    router.build()
+/// The native initializer logs the cause before installing this error-independent
+/// policy with the adapter's existing publisher method set.
+pub(crate) fn startup_error_router() -> RouterService {
+    startup_unavailable_router(&publisher_fallback_methods())
 }
 
 // ---------------------------------------------------------------------------
@@ -1387,73 +1375,59 @@ mod startup_contract_tests {
     #[test]
     fn startup_failure_matrix_preserves_liveness_without_disclosure() {
         futures::executor::block_on(async {
-            for error in [
-                TrustedServerError::Configuration {
-                    message: "fictional-startup-detail".to_string(),
-                },
-                TrustedServerError::BadRequest {
-                    message: "fictional-startup-detail".to_string(),
-                },
-                TrustedServerError::KvStore {
-                    store_name: "fictional-store".to_string(),
-                    message: "fictional-startup-detail".to_string(),
-                },
-            ] {
-                let router =
-                    startup_error_router(&Report::new(error).attach("fictional-attachment"));
-                for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
-                    for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
-                        let response = router
-                            .clone()
-                            .oneshot(
-                                edgezero_core::http::request_builder()
-                                    .method(method)
-                                    .uri(path)
-                                    .body(edgezero_core::body::Body::empty())
-                                    .expect("should construct startup request"),
-                            )
-                            .await
-                            .expect("should serve startup response");
-                        let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
-                        assert_eq!(
-                            response.status().as_u16(),
-                            if live { 200 } else { 503 },
-                            "should classify {method} {path}"
-                        );
-                        assert_eq!(
-                            response.headers()["cache-control"],
-                            "no-store",
-                            "should prevent startup caching"
-                        );
-                        assert_eq!(
-                            response.headers()["content-type"],
-                            if live {
-                                "text/plain"
-                            } else {
-                                "text/plain; charset=utf-8"
-                            },
-                            "should preserve startup content type"
-                        );
-                        for name in ["set-cookie", "www-authenticate", "retry-after"] {
-                            assert!(!response.headers().contains_key(name), "should omit {name}");
-                        }
-                        let body = response
-                            .into_body()
-                            .into_bytes()
-                            .expect("should read startup body");
-                        let expected: &[u8] = if method == "HEAD" {
-                            b""
-                        } else if live {
-                            b"ok"
+            let router = startup_error_router();
+            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            edgezero_core::http::request_builder()
+                                .method(method)
+                                .uri(path)
+                                .body(edgezero_core::body::Body::empty())
+                                .expect("should construct startup request"),
+                        )
+                        .await
+                        .expect("should serve startup response");
+                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                    assert_eq!(
+                        response.status().as_u16(),
+                        if live { 200 } else { 503 },
+                        "should classify {method} {path}"
+                    );
+                    assert_eq!(
+                        response.headers()["cache-control"],
+                        "no-store",
+                        "should prevent startup caching"
+                    );
+                    assert_eq!(
+                        response.headers()["content-type"],
+                        if live {
+                            "text/plain"
                         } else {
-                            b"Service Unavailable\n"
-                        };
-                        assert_eq!(
-                            body.as_ref(),
-                            expected,
-                            "should emit exact safe body for {method} {path}"
-                        );
+                            "text/plain; charset=utf-8"
+                        },
+                        "should preserve startup content type"
+                    );
+                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                        assert!(!response.headers().contains_key(name), "should omit {name}");
                     }
+                    let body = response
+                        .into_body()
+                        .into_bytes()
+                        .expect("should read startup body");
+                    let expected: &[u8] = if method == "HEAD" {
+                        b""
+                    } else if live {
+                        b"ok"
+                    } else {
+                        b"Service Unavailable\n"
+                    };
+                    assert_eq!(
+                        body.as_ref(),
+                        expected,
+                        "should emit exact safe body for {method} {path}"
+                    );
                 }
             }
         });

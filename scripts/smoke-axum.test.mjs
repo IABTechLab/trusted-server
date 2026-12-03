@@ -232,6 +232,14 @@ for (const [initial, teardown, expected] of [
       source.indexOf('cleanup() {'),
       source.indexOf('\ntrap cleanup')
     )
+    // Cleanup finishes through the shared helper, which calls the two
+    // workspace stubs below.
+    const common = readFileSync(join(root, 'scripts/smoke-common.sh'), 'utf8')
+    const finishStart = common.indexOf('smoke_finish_workspace() {')
+    const finish = common.slice(
+      finishStart,
+      common.indexOf('\n}\n', finishStart) + 2
+    )
     const result = spawnSync(
       '/bin/bash',
       [
@@ -240,6 +248,7 @@ for (const [initial, teardown, expected] of [
         '-c',
         `
 ${cleanup}
+${finish}
 stop_app() { return ${teardown}; }
 smoke_stop_process() { :; }
 smoke_preserve_artifacts() { :; }

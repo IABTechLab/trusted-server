@@ -362,8 +362,17 @@ pub(crate) fn exercise_browser(runtime: TraceBrowserRuntime) {
         .expect("should configure the existing Next.js origin fixture")
         .start()
         .expect("should start the existing Next.js origin fixture");
-    crate::environments::wait_for_ready(&format!("http://127.0.0.1:{port}"), "/", false)
-        .expect("should make the ordinary publisher origin available");
+    crate::environments::wait_for_http_ready(
+        &format!("http://127.0.0.1:{port}"),
+        crate::environments::ReadyTarget::Origin("/"),
+        crate::environments::ReadyCheckOptions {
+            max_attempts: 30,
+            interval: Duration::from_millis(500),
+            timeout_error: TestError::RuntimeNotReady,
+            timeout_message: "trace origin did not become available".to_owned(),
+        },
+    )
+    .expect("should make the ordinary publisher origin available");
     let envelope = integration_app_config_envelope_with_trace(port, true)
         .expect("should generate isolated normal-browser trace configuration");
     let publisher_origin = format!("http://127.0.0.1:{port}");
@@ -446,7 +455,10 @@ fn run_browser_workflow(runtime: TraceBrowserRuntime, base_url: &str) {
 }
 
 fn wait_for_trace_fixture_ready(base_url: &str) -> crate::common::runtime::TestResult<()> {
-    let client = reqwest::blocking::Client::new();
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| Report::new(TestError::RuntimeNotReady).attach(error.to_string()))?;
     for _ in 0..60 {
         if client
             .get(format!("{base_url}/ready"))
