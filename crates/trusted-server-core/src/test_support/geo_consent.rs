@@ -11,11 +11,11 @@ use futures::executor::block_on;
 use http::{HeaderMap, Method, StatusCode};
 use serde_json::{Value, json};
 
-use super::identity_conformance::{IdentityJar, tcf_consent_cookie, tcf_cookie_with_purposes};
+use super::identity_conformance::{IdentityJar, tcf_consent_cookie, tcf_purposes_cookie};
 use crate::settings::Settings;
 
 static GRANTED: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| tcf_cookie_with_purposes(0x80));
+    std::sync::LazyLock::new(|| tcf_purposes_cookie(true, false));
 static DENIED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| tcf_consent_cookie(false));
 
 /// Local geo producer state to exercise through the adapter.
