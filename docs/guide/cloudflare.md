@@ -36,7 +36,8 @@ Install the Wrangler version pinned in `.tool-versions`, then run:
 The smoke refuses an absent pin or a different Wrangler executable. It creates
 an isolated Worker manifest, copies the tool version declarations into its
 temporary workspace so Node and Wrangler shims retain their selected versions,
-maps the EdgeZero config store to `TRUSTED_SERVER_RUNTIME_KV`, and runs `ts config push --adapter cloudflare --local`.
+maps the EdgeZero config store to `TRUSTED_SERVER_KV`, and runs
+`ts config push --adapter cloudflare --local`.
 It reads `trusted_server_config` back with `wrangler kv key get` using both the
 explicit binding and local mode. The returned envelope becomes the string
 value of `app_config` in a JSON object; that outer JSON is assigned to the
@@ -65,27 +66,6 @@ for the shared assertions.
 
 ## Configure a deployed Worker
 
-From the repository root, preview namespace provisioning with the selector for
-the binding the Worker opens:
-
-```bash
-export EDGEZERO__STORES__KV__TRUSTED_SERVER_RUNTIME_KV__NAME=TRUSTED_SERVER_RUNTIME_KV
-ts provision --adapter cloudflare --dry-run
-```
-
-After inspecting the preview, repeat the command without `--dry-run` to
-provision. Keep the selector when provisioning this runtime KV store. The
-unified `edgezero.toml` declares its logical ID as
-`trusted_server_runtime_kv`; without the selector the CLI provisions that
-lowercase binding, which the Worker does not open. The adapter's reference
-`cloudflare.toml` is not the manifest that `ts provision` loads, so its
-uppercase mapping does not set this CLI default.
-
-App-config staging remains in the separate `trusted_server_config` namespace.
-It is neither the runtime KV binding nor the startup variable described below.
-Do not map both logical stores to `TRUSTED_SERVER_RUNTIME_KV` when provisioning
-a deployed Worker.
-
 Local `[vars]` are only for the isolated smoke. For a deployed Worker, obtain
 the validated envelope from the target KV namespace, construct the same nested
 `TRUSTED_SERVER_CONFIG` JSON, and configure it in the deployment environment.
@@ -95,18 +75,14 @@ secret put ec_passphrase`; do not commit them to a Wrangler manifest. Deploy
 only after all four bindings are present.
 
 A successful `ts config push` alone does not configure this runtime: startup
-reads only the `TRUSTED_SERVER_CONFIG` variable, never a KV namespace. Push
-deployment config to a namespace other than `TRUSTED_SERVER_RUNTIME_KV`, which holds
-runtime KV data. The local smoke's isolated namespace is removed when it
-exits.
+reads only the `TRUSTED_SERVER_CONFIG` variable, never a KV namespace. The
+local smoke's isolated namespace is removed when it exits.
 
 ## Runtime stores
 
-- **Generic runtime KV.** The Worker opens the `TRUSTED_SERVER_RUNTIME_KV` namespace
-  binding for each request and hands it to features through
-  `RuntimeServices::kv_store()`. Without the binding, KV operations answer
-  `KvError::Unavailable`, a warning is logged once per isolate, and every
-  route is still served.
+- **Generic runtime KV is unavailable.** The Worker opens no KV namespace, so
+  `RuntimeServices::kv_store()` answers `KvError::Unavailable` and every route
+  is still served.
 - **Request-time config is unsupported.** Request signing therefore cannot
   read its metadata: `/.well-known/trusted-server.json` answers the shared
   `500`, `/verify-signature` answers `200` with `verified: false`, and a Worker
