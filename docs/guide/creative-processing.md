@@ -137,13 +137,16 @@ guard installs its listeners but never acts, because no link carries
 `data-tsclick`.
 
 Both switches also decide where the visitor's EC ID goes. `/first-party/click`
-appends the request's `ts-ec` value to the landing URL and logs the click with
-it, and `/first-party/proxy` appends it to proxied asset requests. With
-`rewrite_clicks = false`, creative links stop forwarding it on every path; with
-`rewrite_clicks = true` and `rewrite_creatives = false`, landing pages receive
-it while assets load direct. Neither switch is a consent control: EC issuance
-is consent-gated, and both endpoints forward whatever EC ID the request
-carries.
+retains its existing behavior: it appends the request's `ts-ec` value to the
+landing URL and logs the click with it. The `/first-party/proxy` asset path instead
+uses the [creative disclosure policy](/guide/first-party-proxy#ec-id-disclosure):
+only a valid canonical cookie EC, affirmative current-request consent and an
+explicit HTTPS recipient grant permit disclosure. By default, proxied assets
+receive no EC. With `rewrite_clicks = false`, creative links stop forwarding EC
+through click rewriting; with `rewrite_clicks = true` and
+`rewrite_creatives = false`, landing pages can receive it while assets load direct.
+The rewrite switches are not consent controls; the proxy policy evaluates consent
+again at disclosure, while the click contract remains separate.
 
 The same switches decide which creative endpoints answer.
 `/first-party/proxy` and `/first-party/sign` answer only while
