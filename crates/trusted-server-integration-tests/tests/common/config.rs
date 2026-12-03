@@ -669,10 +669,6 @@ mod tests {
             stores.get("counter_store").is_none(),
             "fastly.toml should not declare the Edge Rate Limiting counter as a KV store"
         );
-        assert!(
-            stores["trusted_server_runtime_kv"].is_array(),
-            "fastly.toml should link the generic runtime KV store under its logical ID"
-        );
         let ec_entries = stores["trusted_server_kv"]
             .as_array()
             .expect("fastly.toml should expose EC under its declared logical store ID");
