@@ -993,10 +993,12 @@ pub struct Ec {
     pub identity_budget_ms: u64,
 
     /// Time budget, in milliseconds, for lookups of providers with
-    /// `collect = "after_response"`, measured from their dispatch after the
-    /// response has been sent. On Axum this also bounds the complete registered
-    /// task, including row reads and the guarded follow-up write. Shutdown may
-    /// cancel it sooner when the shared grace expires.
+    /// `collect = "after_response"`, measured from lookup dispatch.
+    ///
+    /// On Axum the complete registered task also uses this budget, starting
+    /// when the SDK releases the response body, before the live-row read.
+    /// This includes the guarded follow-up write. The shared shutdown grace
+    /// can cancel the task sooner.
     #[serde(
         default = "Ec::default_identity_after_response_budget_ms",
         skip_serializing_if = "Ec::is_default_identity_after_response_budget_ms",
