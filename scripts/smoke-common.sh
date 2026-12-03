@@ -50,7 +50,7 @@ smoke_remove_workspace() {
     local workspace="$1"
     case "$workspace" in
         "${TMPDIR:-/tmp}"/trusted-server-smoke-*) rm -rf -- "$workspace" ;;
-        *) echo "smoke: refusing to remove unexpected workspace: $workspace" >&2 ;;
+        *) echo "smoke: refusing to remove unexpected workspace: $workspace" >&2; return 1 ;;
     esac
 }
 
@@ -233,7 +233,7 @@ SMOKE_EC_VALUE=smoke-edge-cookie-passphrase-32-bytes
 smoke_preserve_artifacts() {
     local workspace="$1"
     [ -n "${SMOKE_ARTIFACT_DIR:-}" ] || return 0
-    mkdir -p "$SMOKE_ARTIFACT_DIR"
+    mkdir -p "$SMOKE_ARTIFACT_DIR" || return 1
     python3 - "$workspace" "$SMOKE_ARTIFACT_DIR" <<'PY'
 import pathlib, shutil, sys
 source, destination = map(pathlib.Path, sys.argv[1:])
@@ -260,6 +260,8 @@ canonical = lambda value: json.dumps(value, sort_keys=True, ensure_ascii=False, 
 assert hashlib.sha256(canonical(data)).hexdigest() == envelope['sha256'], 'fixture canonicalization mismatch'
 if sys.argv[1] == 'invalid':
     data['publisher']['domain'] = ''
+elif sys.argv[1] == 'legacy-tls':
+    data.setdefault('proxy', {})['certificate_check'] = False
 elif sys.argv[1] == 'hostile':
     data['handlers'][0]['path'] = '^/'
     data['response_headers'] = {
@@ -351,4 +353,72 @@ smoke_assert_unavailable_body() {
     local body_path="$1"
     printf 'Service Unavailable\n' | cmp -s - "$body_path" ||
         smoke_die "startup failure must have the fixed public body"
+}
+
+# Retention is best effort after a failed smoke, but never prevents workspace cleanup.
+smoke_finish_workspace() {
+    local workspace="$1"
+    local status="$2"
+    if ! smoke_preserve_artifacts "$workspace"; then
+        echo "smoke: artifact retention failed: ${SMOKE_ARTIFACT_DIR:-unset}" >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    if ! smoke_remove_workspace "$workspace"; then
+        echo "smoke: workspace cleanup failed: $workspace" >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    return "$status"
+}
+
+# Exercise the same wire, authentication, and publisher controls on every adapter.
+smoke_assert_http_case() {
+    local workspace="$1"
+    local case_name="$2"
+    local port="$3"
+    local expected_status="$4"
+    local origin_port="$5"
+    local body_path="$workspace/$case_name.body"
+    local headers_path="$workspace/$case_name.headers"
+    local startup_state=ready
+    [ "$expected_status" != 503 ] || startup_state=unavailable
+    smoke_wait_http "http://127.0.0.1:$port/health" 200 \
+        "$workspace/$case_name-live.body" "$workspace/$case_name-live.headers"
+    if [ "$startup_state" = ready ]; then
+        smoke_wait_http "http://127.0.0.1:$port/ready" 200 \
+            "$workspace/$case_name-ready-wait.body" "$workspace/$case_name-ready-wait.headers"
+    fi
+    smoke_assert_operational "http://127.0.0.1:$port" "$startup_state" "$workspace/$case_name"
+    local origin_before
+    origin_before=$(smoke_origin_count "$workspace")
+    local SMOKE_AUTHENTICATE=false
+    if [ "$case_name" = hostile ]; then
+        smoke_wait_http "http://127.0.0.1:$port/private" 401 \
+            "$workspace/$case_name-auth.body" "$workspace/$case_name-auth.headers"
+        SMOKE_AUTHENTICATE=true
+    fi
+    smoke_wait_http "http://127.0.0.1:$port/" "$expected_status" \
+        "$body_path" "$headers_path"
+    if [ "$expected_status" = 503 ]; then
+        smoke_assert_unavailable_body "$body_path"
+    else
+        smoke_assert_success "$body_path" "$origin_port" "$port"
+        [ "$(smoke_origin_count "$workspace")" -gt "$origin_before" ] ||
+            smoke_die "publisher control never reached origin"
+    fi
+}
+
+# An otherwise valid legacy envelope emits this ordinary warning during settings load.
+# Its info/off pair proves the selected runtime logging input reaches the logger.
+smoke_assert_log_filter() {
+    local case_name="$1"
+    local log_path="$2"
+    local warning='proxy.certificate_check = false is ignored;'
+    case "$case_name" in
+        logging-info) smoke_wait_log "$log_path" "$warning" ;;
+        logging-off)
+            if grep --fixed-strings --quiet "$warning" "$log_path"; then
+                smoke_die "ordinary warning remained visible with logging Off"
+            fi
+            ;;
+    esac
 }
