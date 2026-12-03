@@ -49,7 +49,7 @@ with its JSON `500`, `/health` and `/ready` included (see
 Trusted Server needs no static origins on the Compute service. For every
 upstream it calls, such as the publisher origin, an auction provider, or an
 integration, EdgeZero registers a dynamic backend at request time from the
-request URL. Each backend is named `ez_b31v1_` followed by a hash of its
+request URL. Each backend is named `ez_b31v2_` followed by a hash of its
 configuration, so dashboards that group by backend name see those names. TLS
 to an HTTPS upstream is always verified.
 

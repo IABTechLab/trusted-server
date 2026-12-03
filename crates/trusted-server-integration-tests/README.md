@@ -80,8 +80,9 @@ them) does not run, so release-ordering assertions cover writes made during
 finalization only.
 
 This is application conformance, not fresh-browser qualification through an
-unmodified deployed artifact. Viceroy 0.21 does not expose JA4, so the current
-production browser gate prevents fresh issuance over ordinary local HTTP.
+unmodified deployed artifact. The repository-pinned Viceroy 0.22.0 does not
+expose JA4, so the current production browser gate prevents fresh issuance
+over ordinary local HTTP.
 The existing seeded Fastly runtime tests remain useful for their separate
 boundary. Startup capability rejection, removal of adapter-owned identity
 calls (#1600), Axum activation (#1574), later adapter integrations and deployed

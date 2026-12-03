@@ -2364,7 +2364,9 @@ impl ProxyAssetRoute {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
-    /// Must be true. TLS is always verified on every outbound HTTPS request.
+    /// Legacy setting that does not control outbound certificate verification.
+    ///
+    /// Deployment requires `true`. Verification follows adapter and platform policy.
     #[serde(default = "default_certificate_check")]
     pub certificate_check: bool,
     /// Permitted signing, initial fetch, and redirect target domains for the
