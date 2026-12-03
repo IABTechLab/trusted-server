@@ -562,11 +562,12 @@ client-IP header.
   without it the resolved address is the CDN node, not the reader
 
 **Format**: `fastly-client-ip`, `true-client-ip`, `x-forwarded-for`, or another
-`x-` header that Trusted Server does not reserve. Names starting with `x-ts-`
-and internal headers such as `x-geo-country` are rejected.
+`x-` header that Trusted Server does not reserve. Names starting with `x-ts-`,
+the forwarding headers `x-forwarded-host` and `x-forwarded-proto`, and internal
+headers such as `x-geo-country` are rejected.
 
 - Accepted: `fastly-client-ip`, `x-real-ip`
-- Rejected: `forwarded`, `x-ts-client-ip-auth`
+- Rejected: `forwarded`, `x-forwarded-host`, `x-ts-client-ip-auth`
 
 **Default**: When omitted, no client-IP header is sent to the origin.
 

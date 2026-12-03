@@ -4604,6 +4604,10 @@ fn parse_public_origin(value: &str) -> Result<Url, ValidationError> {
 
 /// Accepts the standard CDN client-IP headers, `x-forwarded-for`, or another
 /// `x-` header that Trusted Server does not reserve for its own use.
+///
+/// The spoofable forwarding names `x-forwarded-host` and `x-forwarded-proto`
+/// are rejected like `forwarded`, because an origin reads them as the request's
+/// host and scheme, not as a client address.
 fn validate_origin_client_ip_header(value: &str) -> Result<(), ValidationError> {
     let header = http::HeaderName::from_bytes(value.as_bytes())
         .map_err(|_| ValidationError::new("invalid_origin_client_ip_header"))?;
@@ -4613,6 +4617,7 @@ fn validate_origin_client_ip_header(value: &str) -> Result<(), ValidationError> 
         "fastly-client-ip" | "true-client-ip" | "x-forwarded-for"
     ) || (name.starts_with("x-")
         && !name.starts_with("x-ts-")
+        && !SPOOFABLE_FORWARDED_HEADERS.contains(&name)
         && !INTERNAL_HEADERS.contains(&name));
     if !allowed {
         let mut err = ValidationError::new("unsafe_origin_client_ip_header");
@@ -7658,6 +7663,8 @@ origin_host_header_overide = "www.example.com""#,
             "forwarded",
             "x-ts-ec",
             "x-ts-client-ip-auth",
+            "x-forwarded-host",
+            "x-forwarded-proto",
             "x-geo-country",
         ] {
             assert!(
