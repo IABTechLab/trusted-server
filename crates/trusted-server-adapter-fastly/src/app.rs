@@ -1349,17 +1349,7 @@ impl TrustedServerApp {
         // lookups. Their other methods reach the catch-all fallback, which
         // denies admin diagnostics locally.
         router = state.identity.mount(router);
-        for method in [
-            Method::GET,
-            Method::POST,
-            Method::HEAD,
-            Method::OPTIONS,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-            Method::TRACE,
-            Method::CONNECT,
-        ] {
+        for method in trusted_server_core::ec::app::EC_ROUTE_METHODS {
             let ec_state = Arc::clone(state);
             router = router.route(
                 trusted_server_core::ec::app::EC_PATH,
@@ -3131,6 +3121,49 @@ mod tests {
     }
 
     #[test]
+    fn ec_route_claims_every_unsupported_standard_method_locally() {
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        let settings = test_settings();
+        let origin_uri = format!("{}/_ts/api/v1/ec", settings.publisher.origin_url);
+        let router = TrustedServerApp::routes_for_state(&app_state_for_settings(settings));
+        for method in [
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::TRACE,
+            Method::CONNECT,
+        ] {
+            origin.respond_to(
+                method.clone(),
+                &origin_uri,
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "application/octet-stream")
+                    .body("forgiving-publisher"),
+            );
+            let response = route_through(
+                &router,
+                empty_request(method.clone(), "/_ts/api/v1/ec"),
+                &origin,
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "should reject {method} through the local EC contract; publisher requests={}",
+                origin.requests().len()
+            );
+            assert_eq!(
+                response.headers()[header::ALLOW],
+                "GET, POST",
+                "should preserve the EC method contract for {method}"
+            );
+        }
+        origin.assert_no_requests();
+    }
+
+    #[test]
     fn identify_and_batch_sync_answer_other_methods_405_locally() {
         let cases = [
             (Method::HEAD, "/_ts/api/v1/identify"),
@@ -3675,6 +3708,22 @@ mod tests {
         mirror_enabled: bool,
         reply_delay: Duration,
     ) -> AfterResponseFixture {
+        build_identity_fixture_with_settings(
+            test_settings(),
+            after_response,
+            sends_ec_id,
+            mirror_enabled,
+            reply_delay,
+        )
+    }
+
+    fn build_identity_fixture_with_settings(
+        mut settings: Settings,
+        after_response: bool,
+        sends_ec_id: bool,
+        mirror_enabled: bool,
+        reply_delay: Duration,
+    ) -> AfterResponseFixture {
         let provider_config: IdentityProviderConfig = toml::from_str(
             "id = \"example-provider\"\nkind = \"echo\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]",
         )
@@ -3686,7 +3735,6 @@ mod tests {
             "mirror_enabled": mirror_enabled
         }))
         .expect("should build partner");
-        let mut settings = test_settings();
         settings.ec.ec_store = Some("trusted_server_kv".to_owned());
         settings.ec.partners = vec![partner];
         // This build registers no kind, so the app state is built without the
@@ -3923,7 +3971,13 @@ mod tests {
     #[test]
     fn ec_post_hands_finalized_followup_to_committed_delivery() {
         for committed in [false, true] {
-            let fixture = after_response_fixture();
+            let mut settings = test_settings();
+            settings.response_headers.insert(
+                "x-datadome-headers".to_owned(),
+                "operator-policy".to_owned(),
+            );
+            let fixture =
+                build_identity_fixture_with_settings(settings, true, true, false, Duration::ZERO);
             let ec_id = format!("{}.ecpst{}", "a".repeat(64), usize::from(committed));
             seed_live_row(&fixture.graph, &ec_id);
             let router = TrustedServerApp::routes_for_state(&fixture.state);
@@ -3967,6 +4021,10 @@ mod tests {
                 fixture.client.requests().is_empty(),
                 "should start no followup during EC routing"
             );
+            response.extensions_mut().insert(RequestFilterEffects {
+                request_headers: Vec::new(),
+                response_headers: vec![HeaderMutation::set("x-datadome-headers", "filter-policy")],
+            });
             let counters = crate::delivery::tests::counters();
             let mut finalized = crate::finalize_response(
                 &mut response,
@@ -3977,6 +4035,11 @@ mod tests {
                 },
             )
             .expect("should hand EC-route state to delivery without finalizing twice");
+            assert_eq!(
+                response.headers()["x-datadome-headers"],
+                "filter-policy",
+                "should retain filter precedence after the actual EC-route handoff"
+            );
             assert!(
                 finalized.after_response.is_some(),
                 "should carry due positive followup work"
