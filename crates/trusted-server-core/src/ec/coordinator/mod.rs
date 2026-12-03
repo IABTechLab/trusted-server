@@ -1020,9 +1020,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                     // source the row already holds a live UID for.
                     if registered.provider.keeps_stored_uids() {
                         found.entries.retain(|(source, _)| {
-                            !entry
-                                .and_then(|entry| entry.ids.get(source.as_str()))
-                                .is_some_and(|record| record.has_live_uid(lookup.now))
+                            !Self::holds_live_uid(entry, source.as_str(), lookup.now)
                         });
                         recount_found(&mut found);
                     }
@@ -5079,6 +5077,49 @@ mod tests {
         fn keeps_stored_uids(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn legacy_single_yields_to_a_provider_cookie_without_generation() {
+        // This provider has no generator, as SharedID with generate=false.
+        let coordinator = coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            StoredWinsCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
+        ));
+        let legacy = "11111111-1111-4111-8111-111111111111";
+        let incoming = "22222222-2222-4222-8222-222222222222";
+        let snapshot = snapshot_holding(KvPartnerId::single(legacy));
+        let transport = CannedTransport::new(timeout_reply);
+
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &snapshot,
+            &granting(),
+            &Limiter(false),
+            &format!("vendor_id={incoming}"),
+        );
+
+        let ids: Vec<_> = results
+            .iter()
+            .flat_map(|lookup| &lookup.entries)
+            .flat_map(|(_, eids)| eids)
+            .flat_map(KvEid::uids)
+            .map(|uid| uid.id().as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [incoming],
+            "should replace the expired legacy single from the provider cookie"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should use the cookie without an outbound lookup"
+        );
+        assert!(
+            planned_change(&snapshot, &results).is_some(),
+            "should plan the provider-written replacement"
+        );
     }
 
     #[test]

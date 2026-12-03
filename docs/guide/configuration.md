@@ -969,9 +969,11 @@ requests. Lookups always verify the provider's TLS
 certificate, whatever `proxy.certificate_check` says.
 
 A provider owns its `sources`: its results replace whatever the row holds for
-them, and batch sync rejects them. Browser-resolved IDs
-(`ts-eids` and the SharedID cookie) are never stored for an owned source, so a source a
-provider cleared on an opt-out is not refilled from the browser. Legacy single-UID
+them, and batch sync rejects them. Generic browser EID ingestion from
+`ts-eids` and auction bodies cannot fill an owned source, so a source a provider
+cleared on an opt-out is not refilled by those client copies. IDs accepted by a
+configured provider's own cookie parser follow provider update rules; a genuinely
+new valid provider cookie may clear remembered memory at an eligible commit. Legacy single-UID
 records in provider-owned sources expire immediately on reads. Provider-written
 IDs retain their per-UID expiry, and unowned records retain their existing
 behavior. Active remembered provider opt-outs also suppress client copies from
@@ -1240,8 +1242,10 @@ Prebid's `_sharedid`, falling back to `_pubcid`; when Prebid's SharedID uses
 cookie storage, it reads the cookie Prebid's SharedID module is configured to
 use (its `managed_user_ids` `storage.name`) instead and `generate` defaults to
 `true`. With `generate = true` and no cookie or stored ID it stores a random
-UUID in the row, and a navigation writes it back to Prebid's cookie. A stored
-ID wins over a different cookie value. When Prebid keeps the SharedID in local
+UUID in the row, and a navigation writes it back to Prebid's cookie. For
+SharedID, a live provider-written stored UID wins over a different cookie value.
+An immediately ineligible legacy single does not block a valid new provider
+cookie, including when `generate = false`. When Prebid keeps the SharedID in local
 storage only, `generate` is forced off. `criteo` reads Prebid's `cto_bidid`,
 percent-decoded. `unifiedid` reads the `TDID` field of Prebid's
 `pbjs-unifiedid` cookie and stores it with UID `ext` `{"rtiPartner":"TDID"}`.
