@@ -1,8 +1,11 @@
 # Axum production serving (A1) implementation plan
 
 Spec: [Axum production serving design](../specs/2026-11-19-axum-production-serving-design.md).
-Branch: `feat/1573-axum-production-serving`, stacked on #1531
-(`baseline/native-aws-20261110`).
+Branch: `feat/1573-axum-production-serving`, stacked on #1615
+(`docs/1233-proxy-disclosure-policy`). Use the
+[workspace EdgeZero pin](../../guide/edgezero.md#pinned-version).
+Provider preparation fails before binding; application config/secret errors
+keep the health listener with readiness and ordinary routes unavailable.
 
 Each task runs `cargo test-axum` (and the listed extra check) before the next.
 
@@ -40,11 +43,12 @@ Each task runs `cargo test-axum` (and the listed extra check) before the next.
   rename `…_until_restart` to `…_while_running`; reword `reserve_port`
   comments here and in `native_acceptance.rs`; `should …` messages on bare
   asserts in touched tests.
-- Remove `temp-env` from Axum dev-dependencies.
+- Retain `temp-env`, which the entry-point and native Geo tests still use.
 
 ## Task 5: Acceptance test strengthening (spec 7)
 
-- Truncated-POST test asserts the origin's total `/action` count is 3.
+- Truncated-POST test asserts three complete `/action` bodies observed by the
+  origin. The fixture does not count incomplete arrivals.
 - Both test files: a distinctive short passphrase; redaction checks cover it
   and the proxy/admin values, including after a successful run.
 
@@ -59,10 +63,14 @@ Each task runs `cargo test-axum` (and the listed extra check) before the next.
 
 - `import.meta.main` entry; drop `pathToFileURL`.
 - `agent: false` on loopback requests.
-- Failure launches: bounded buffer of both streams at `info`; assert cause and
-  absence of every secret value; never print it.
+- Failure launches: separate bounded raw streams at `info`; require complete
+  capture with no overflow or stream error before asserting the cause and
+  absence of every fixture secret. Bound pipe draining; never print output.
+  Exercise the actual launch/rejection functions with real child producers.
 - `--dns 127.0.0.1` on `docker run`; export a `dockerEnvironment(work, env)`
-  helper that passes `DOCKER_HOST` when set; unit test it.
+  helper that accepts only unset/empty or canonical local Unix `DOCKER_HOST`
+  endpoints. Validate at entry before fixture allocation; actual CLI sentinel
+  tests must prove remote endpoints never invoke Docker.
 - `listening()` ignores a self-connection.
 - `format.yml` job: `node --test 'scripts/tests/*.test.mjs'`; add it to the
   CLAUDE.md gate list.
