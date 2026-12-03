@@ -337,29 +337,6 @@ pub mod tests {
     /// # Panics
     ///
     /// Panics when any of those differ, or when the body is a stream.
-    /// Assert that a turned-off endpoint logged exactly one `debug` line naming
-    /// `path` and `switch`, and nothing at `warn` or `error`.
-    pub(crate) fn assert_turned_off_log(
-        records: &[crate::test_support::logging::CapturedRecord],
-        path: &str,
-        switch: &str,
-        label: &str,
-    ) {
-        assert!(
-            records.iter().all(|record| record.level > log::Level::Warn),
-            "{label}: should log nothing at warn or error: {records:?}"
-        );
-        let expected = format!("answering {path} locally with 404 because {switch} is off");
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record.level == log::Level::Debug && record.message == expected)
-                .count(),
-            1,
-            "{label}: should log one debug line naming the switch: {records:?}"
-        );
-    }
-
     pub(crate) fn assert_endpoint_turned_off(response: Response<EdgeBody>, label: &str) {
         assert_eq!(
             response.status(),
@@ -397,6 +374,29 @@ pub mod tests {
             body.as_ref(),
             ENDPOINT_TURNED_OFF_BODY.as_bytes(),
             "{label}: should answer the turned-off body"
+        );
+    }
+
+    /// Assert that a turned-off endpoint logged exactly one `debug` line naming
+    /// `path` and `switch`, and nothing at `warn` or `error`.
+    pub(crate) fn assert_turned_off_log(
+        records: &[crate::test_support::logging::CapturedRecord],
+        path: &str,
+        switch: &str,
+        label: &str,
+    ) {
+        assert!(
+            records.iter().all(|record| record.level > log::Level::Warn),
+            "{label}: should log nothing at warn or error: {records:?}"
+        );
+        let expected = format!("answering {path} locally with 404 because {switch} is off");
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.level == log::Level::Debug && record.message == expected)
+                .count(),
+            1,
+            "{label}: should log one debug line naming the switch: {records:?}"
         );
     }
 }

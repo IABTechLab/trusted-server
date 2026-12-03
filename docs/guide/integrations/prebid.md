@@ -302,10 +302,11 @@ sends no `trustedServer` demand. It adds no `trustedServer` bid to any ad unit
 and drops one the publisher configured, and the `trustedServer` adapter builds
 no request, so a publisher alias of it sends nothing either. Every other bidder
 runs as before, as native browser demand. A config without `auctionEnabled`
-means the auction is on. Pages cached before this upgrade, or before the auction
-was turned off, still call `POST /auction` and get the `404` until they expire.
-After the auction is turned on, pages cached while it was off send no
-`trustedServer` demand until they expire.
+means the auction is on. Open tabs and cached copies of pages served before this
+upgrade, or before the auction was turned off, still call `POST /auction` and get
+the `404` until they are reloaded or the cache expires. After the auction is
+turned on, open tabs and cached copies of pages served while it was off send no
+`trustedServer` demand until they are reloaded or the cache expires.
 
 `pbjs.requestBids` selects ad units as Prebid does: `adUnitCodes`, one code or
 a list, narrows the explicit `adUnits`, or else `pbjs.adUnits`. An absent or
