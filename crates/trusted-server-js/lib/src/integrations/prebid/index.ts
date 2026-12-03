@@ -33,6 +33,7 @@ import { getActiveTraceCollector, prepareTraceAuctionRequest } from '../../trace
 import { createTracePending, type TracePendingHandle } from '../../trace/pending';
 
 import { mergeIdentityMirror } from './identity';
+import { deduplicateBidderEids, deduplicatePbsEids } from './identity_dedup';
 import { installNativeIdCapture } from './native_capture';
 import { MAX_OPENRTB_ATYPE } from './openrtb';
 import {
@@ -2380,6 +2381,10 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   }
 
   if (injected?.mode === 'identity') {
+    // Native User ID modules enrich after the request hook. Normalize the
+    // actual consumers, including PBS's separately serialized FPD fragments.
+    pbjs.onEvent('bidRequested', deduplicateBidderEids);
+    pbjs.onEvent('beforePBSHttp', deduplicatePbsEids);
     type RequestOptions = NonNullable<Parameters<typeof pbjs.requestBids>[0]>;
     const originalRequestBids = pbjs.requestBids as typeof pbjs.requestBids & {
       before: (
