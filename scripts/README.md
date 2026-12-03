@@ -85,9 +85,9 @@ Cloudflare also requires the Cargo.lock `wasm-bindgen` executable. Pass
 the default paths. The worker-runtime CI matrix builds, lints and runs both
 examples; the production startup smokes remain separate artifact checks.
 
-The runner checks separate-request KV persistence, configuration isolation,
-encoded secrets and their absence, typed missing-store errors, real publisher
-and readiness routes, discovery, and signature verification. Spin additionally
+The runner checks configuration reads, encoded secrets and their absence,
+unavailable generic KV, real publisher and readiness routes, discovery, and
+signature verification. Spin additionally
 requires a 100 ms suspended host read to complete through its synchronous
 config bridge, and independently verifies a real outbound auction signature.
 Missing metadata and private-key controls preserve their distinct failures.
