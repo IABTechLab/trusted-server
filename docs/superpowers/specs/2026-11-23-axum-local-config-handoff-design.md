@@ -8,7 +8,7 @@ Issue: #1141. Base: #1646, which requires a writable local record directory.
 config map consumed by Axum. `ts serve --adapter axum` already runs the Axum
 command in `edgezero.toml` and inherits the caller's environment. The remaining
 work is to make that existing contract explicit in help and operator guides,
-and exercise syntactically malformed envelopes in the local smoke.
+and exercise the unchanged publication map through the actual CLI launcher.
 
 The supported sequence is: publish the app config, export
 `EDGEZERO__ADAPTER__CONFIG_DIR`, export writable `EDGEZERO__ADAPTER__DATA_DIR`,
@@ -34,16 +34,19 @@ Audit #1635 and #1646 separately. Run their existing Axum startup integration
 tests and first-success smokes. The smoke's configured origin sentinel and URL
 rewrite prove the pushed settings reach request handling. Startup integration
 tests cover missing files and tampered envelopes; the smoke covers missing map
-keys and individual secrets. Retain those controls. Add a malformed
-inner envelope case that must exit nonzero with a parse diagnostic before any
-HTTP response. The positive smoke must consume the pushed file unchanged.
+keys and individual secrets. Retain those controls and the malformed
+inner-envelope case already inherited from the base: health remains 200,
+readiness and publisher routes return 503, and logs contain a parse diagnostic.
+Store-preparation failures can still exit before the listener starts. The
+positive smoke must consume the pushed file unchanged.
 
 Run the documented setup from a clean shell in a disposable copy with a local
 fixture origin, through `ts serve --adapter axum`, and check publisher output.
 Verify explicit prepared paths and secrets are inherited, not synthesized.
-Run targeted formatting, CLI/Axum checks, the runtime environment guard and hosted
-PR checks; do not run the full local gate list. Stop owned processes and remove
-disposable files and worktrees after delivery.
+Run all required local gates from `AGENTS.md`, including the runtime environment
+guard, and track exact-new-head hosted PR checks separately. The hosted Axum
+health/startup job runs this smoke; it is also available locally. Stop owned
+processes and remove disposable files and worktrees after delivery.
 
 ## Review log
 

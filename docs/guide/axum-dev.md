@@ -42,7 +42,8 @@ the actual router before listening.
 The positive case runs `ts serve --adapter axum` from the isolated project, so
 the CLI must discover its `edgezero.toml` and pass the prepared-store inputs to
 the server. The copied manifest launches the already-built Axum binary instead
-of rebuilding through Cargo. Teardown stops both the CLI and its server.
+of rebuilding through Cargo. Teardown stops the owned server first so the CLI can reap it, then uses
+bounded process-group escalation if needed.
 This exercises EdgeZero's shell-command serve branch; the repository manifest uses `cargo run`.
 
 The smoke also supplies a writable `EDGEZERO__ADAPTER__DATA_DIR`. The record
@@ -50,7 +51,8 @@ store is always declared and EdgeZero prepares its local provider before TS
 loads application config, even when `ec.storage` is absent. Every local-provider
 start needs that directory; remote-only bindings do not. See
 [Getting started](./getting-started), Option B, for the complete shell setup.
-After that setup, `ts serve --adapter axum` launches the repository manifest's
+After that setup, `EDGEZERO_MANIFEST="$PWD/edgezero.toml" ts serve --adapter axum`
+launches the repository manifest's
 `cargo run -p trusted-server-adapter-axum` command with the same exported
 directories and secrets. Serve does not publish config or load dotenv files.
 
