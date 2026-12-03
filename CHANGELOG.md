@@ -15,14 +15,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Generic runtime KV uses the logical ID `trusted_server_runtime_kv`, separate
-  from configuration and identity storage. When upgrading, bind the Cloudflare
-  namespace as `TRUSTED_SERVER_RUNTIME_KV`, using the provisioning selector in
-  the [Cloudflare guide](docs/guide/cloudflare.md#configure-a-deployed-worker).
-  On Spin, grant the component the `trusted_server_runtime_kv` label and
-  configure its backend separately from `default`, which holds app config and
-  signing metadata. Missing runtime storage returns typed KV errors while
-  ordinary publisher routes remain available; Axum generic KV stays unsupported.
 - **Breaking:** With `[integrations.prebid]` enabled, JS asset entries with
   `proxy = "enabled"` whose `origin_url` matches Prebid `script_patterns`
   now fail deploy validation and runtime startup. Before upgrading the
