@@ -990,8 +990,13 @@ cookie-free raw template may still be cached independently. EC renewal does not
 extend backing-record retention. SharedID, its consent companion and the EID
 mirror keep their independent lifetimes and unchanged-value suppression.
 
-Cloudflare and Spin do not issue EC cookies today and remain unchanged for both
-switch values; enabling renewal there is follow-up work. With no new setting,
+Cloudflare and Spin do not issue EC cookies today; neither switch value enables
+issuance or renewal there. Shared egress hardening applies to all four adapters
+with renewal on or off: cookie-bearing responses require whole-response cache
+privacy, unrelated configured cookies preserve existing cookies, and operator
+cache headers cannot weaken origin field-qualified `private` policies. These
+shared corrections can change responses independently of the renewal setting.
+Enabling renewal on Cloudflare or Spin is follow-up work. With no new setting,
 renewal stays disabled and cookie lifetime attributes preserve the live #1661
 baseline, including its trusted JA4 contradiction checks. Shared cookie-privacy
 and response-cookie preservation fixes also protect responses when renewal is
@@ -3201,9 +3206,9 @@ restore the origin freshness policy. This includes an absent
 `[creative_opportunities]` section, `enabled = false`, no slot matching the
 path, or a disabled auction. The `private` directive prevents shared caches
 that use `Cache-Control` from storing the document. The policy replaces the
-origin browser cache policy except when the origin sends `private` or
-`no-store`, which are preserved. Bot, prefetch, and consent-denied requests
-also retain the origin policy because they can produce a request-specific
+origin browser cache policy except when the origin sends whole-response
+`private` or `no-store`, which are preserved. Bot, prefetch, and consent-denied
+requests also retain the origin policy because they can produce a request-specific
 representation for the same URL. Error responses and non-document requests
 retain the origin policy.
 

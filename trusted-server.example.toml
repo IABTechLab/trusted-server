@@ -660,8 +660,9 @@ provider = "pbs-main"
 # Set false to disable server-side ad templates while keeping slot definitions
 # and direct POST /auction callers. Structurally inactive templates fall back to
 # the browser-only `Cache-Control: private, max-age=60` policy (this is one
-# cause of it). Origin private/no-store policies, and bot/prefetch/consent-denied
-# requests, retain their origin policy; CDN-specific cache headers are unchanged.
+# cause of it). Whole-response origin private/no-store policies, and
+# bot/prefetch/consent-denied requests, retain their origin policy;
+# CDN-specific cache headers are unchanged.
 # Restore true, re-push, and finalize before rolling back to a binary that
 # predates this setting.
 enabled = true

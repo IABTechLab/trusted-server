@@ -1252,6 +1252,78 @@ async fn sliding_ec_renews_only_the_held_identity_on_publisher_documents_without
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn operator_cache_headers_preserve_cookieless_origin_field_privacy() {
+    let identity = format!("{}.test01", "a".repeat(64));
+    let cookie = format!("ts-ec={identity}");
+    let policy = "max-age=600, private=\"X-Reader-Hint\"";
+    for sliding in [false, true] {
+        let mut configured = serde_json::to_value(settings()).expect("should serialize settings");
+        configured["ec"]["sliding_refresh"] = json!(sliding);
+        configured["ec"]["storage"] = serde_json::Value::Null;
+        configured["ec"]["ec_store"] = serde_json::Value::Null;
+        configured["response_headers"]["cache-control"] = json!("public, max-age=3600");
+        configured["response_headers"]["surrogate-control"] = json!("max-age=3600");
+        configured["response_headers"]["x-operator"] = json!("present");
+        let settings: Settings =
+            serde_json::from_value(configured).expect("should configure operator cache regression");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            &format!("{}/asset.css", settings.publisher.origin_url),
+            ScriptedReply::status(axum::http::StatusCode::OK)
+                .header("content-type", "text/css")
+                .header("cache-control", policy)
+                .header("x-reader-hint", "reader-specific")
+                .body("body { color: black; }"),
+        );
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(Geo(Some(GeoInfo::country_region("AU", None)))))
+            .client_info(ClientInfo::default())
+            .build();
+        let app = TrustedServerApp::routes_with_settings_and_services(settings, services)
+            .expect("should construct operator cache regression router");
+        let mut req = request(Method::GET, "/asset.css", Some(&cookie));
+        req.headers_mut().insert(
+            "sec-fetch-dest",
+            "style".parse().expect("should mark non-document request"),
+        );
+
+        let response = call(&app, req).await;
+
+        assert_eq!(response.status(), 200, "should serve the origin response");
+        assert_eq!(
+            response.headers()["x-operator"],
+            "present",
+            "should exercise operator finalization on the actual routed response"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            policy,
+            "should preserve field-level privacy with renewal enabled={sliding}"
+        );
+        assert_eq!(
+            response.headers()["x-reader-hint"],
+            "reader-specific",
+            "should retain the protected origin field"
+        );
+        assert!(
+            !response.headers().contains_key("surrogate-control"),
+            "should reject operator shared-cache overrides"
+        );
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should reach the cookieless guard regardless of renewal configuration"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn sliding_ec_preserves_origin_mutations_operator_cookies_and_whole_response_privacy() {
     let identity = format!("{}.test01", "a".repeat(64));
     let cookie = format!("ts-ec={identity}");

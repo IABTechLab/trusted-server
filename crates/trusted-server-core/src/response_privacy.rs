@@ -251,7 +251,9 @@ struct OperatorResponseHeadersApplied;
 pub fn apply_response_headers_with_cache_privacy(settings: &Settings, response: &mut Response) {
     enforce_set_cookie_cache_privacy(response);
 
-    let response_is_uncacheable = cache_control_forbids_shared_storage(response.headers());
+    // Preserve field-level origin privacy too: operator overrides must not
+    // remove restrictions even when they allow storage of the remaining fields.
+    let response_is_uncacheable = cache_control_is_private_or_no_store(response);
     enforce_uncacheable_cache_privacy(response);
 
     // Representation and cookie provenance settle before identity finalization.
@@ -718,6 +720,62 @@ mod tests {
             !response.headers().contains_key("surrogate-control"),
             "cookie privacy downgrade should strip edge-cache headers"
         );
+    }
+
+    #[test]
+    fn preserves_field_qualified_private_against_operator_cache_headers_without_cookie() {
+        let mut settings = settings_with_response_headers(&[
+            ("cache-control", "public, max-age=3600"),
+            ("x-operator", "present"),
+        ]);
+        for name in EDGE_CACHE_HEADER_NAMES {
+            settings
+                .response_headers
+                .insert((*name).to_string(), "max-age=3600".to_string());
+        }
+        let origin_policy = "max-age=600, private=\"X-Reader-Hint\"";
+        let mut response = response_builder()
+            .header(header::CACHE_CONTROL, origin_policy)
+            .header("x-reader-hint", "reader-specific")
+            .header(header::ETAG, "\"origin\"")
+            .header("surrogate-control", "max-age=600")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build cookieless origin response");
+
+        for _ in 0..2 {
+            apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                origin_policy,
+                "should preserve the origin's field-level privacy across operator passes"
+            );
+            for name in EDGE_CACHE_HEADER_NAMES {
+                assert!(
+                    !response.headers().contains_key(*name),
+                    "should prevent shared-cache overrides through {name}"
+                );
+            }
+            assert_eq!(
+                response.headers()["x-reader-hint"],
+                "reader-specific",
+                "should retain the field protected by the origin policy"
+            );
+            assert_eq!(
+                response.headers()[header::ETAG],
+                "\"origin\"",
+                "should retain origin revalidation metadata"
+            );
+            assert_eq!(
+                response.headers()["x-operator"],
+                "present",
+                "should still apply unrelated operator headers"
+            );
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "should exercise the cookieless operator guard"
+            );
+        }
     }
 
     #[test]
