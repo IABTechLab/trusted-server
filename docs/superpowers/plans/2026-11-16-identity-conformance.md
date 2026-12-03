@@ -22,16 +22,18 @@ Paths marked proposed are created only during authorized implementation. Reconfi
 
 | Path                                                                                              | Responsibility                                                                                    |
 | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `crates/trusted-server-core/src/test_support/identity_conformance.rs` (proposed)                  | Portable scenario inputs, observations and assertions, behind existing test support configuration |
+| `crates/trusted-server-core/src/test_support/identity_conformance.rs`                             | Portable scenario inputs, observations and assertions, behind existing test support configuration |
 | `crates/trusted-server-core/src/test_support.rs`                                                  | Export test support only where its existing feature contract allows                               |
 | `crates/trusted-server-core/src/ec/kv_backend.rs` test support and existing `kv.rs` test wrappers | Reuse record-store semantics; extend fixture recording/fault injection only if necessary          |
-| `crates/trusted-server-adapter-fastly/src/main.rs`                                                | Exact production lifecycle helper and minimal test-only store injection if Task 1 requires it     |
-| `crates/trusted-server-adapter-fastly/src/app.rs` test module                                     | WASM adapter application runner, with complete lifecycle rather than router-only assertions       |
+| `crates/trusted-server-adapter-fastly/src/main.rs`                                                | Shared response-finalization callback for production and the runner                               |
+| `crates/trusted-server-adapter-fastly/src/app.rs`                                                 | Test-only fixture store seam for the identity app                                                 |
+| `crates/trusted-server-adapter-fastly/src/identity_conformance.rs`                                | Fastly WASM conformance runner                                                                    |
 | `crates/trusted-server-adapter-axum/src/app.rs` test module                                       | Native application runner when #1574 supplies identity                                            |
 | `crates/trusted-server-integration-tests/tests/identity_conformance.rs` (proposed)                | Host orchestration and adapter result reporting                                                   |
 | `crates/trusted-server-integration-tests/tests/common/identity_conformance.rs` (proposed)         | Runtime lifecycle scenarios using existing clients and process helpers                            |
 | `crates/trusted-server-integration-tests/Cargo.toml`                                              | Runtime test target registration only if required                                                 |
 | `.github/workflows/test.yml`, `.github/workflows/integration-tests.yml`                           | Explicit PR execution and runtime artifact prerequisites                                          |
+| `scripts/test-identity-conformance.mjs` and adjacent `.test.mjs`                                  | Exact-wrapper launcher and missing/zero-test rejection controls                                   |
 | `scripts/lint-identity-boundaries.mjs` (proposed) and adjacent `.test.mjs`                        | SH-5 production-call check and positive/negative fixtures                                         |
 | `crates/trusted-server-integration-tests/README.md`                                               | Commands, evidence levels, prerequisite and outstanding integration documentation                 |
 
@@ -57,7 +59,7 @@ Expected result: a demonstrated C1 path with meaningful controls, plus a recorde
 - [x] Define portable scenario descriptions for C1–C7 and observations for all response cookies, normalized record identity, final store contents and ordered store/response events. Keep native HTTP clients and process code out of portable support.
 - [x] Add failing fixture tests demonstrating that an always-present fake record and a rejected write cannot satisfy C1. Inspect existing store tests before implementing another fake. Current backend fakes are private `cfg(test)` items: if reused downstream, minimally expose the necessary fixture under `cfg(any(test, feature = "test-utils"))` through test support, not as an unconditional production API.
 - [x] Reuse or minimally extend the store fake to record successful and rejected creation, support generation/conditional-write semantics and inject the intended write failure without corrupting unrelated requests.
-- [x] Implement shared assertions: C1 matches cookie to authoritative new row; C2 requires the injected creation error to have occurred; C3 rejects deletion/rotation; C5 checks both Purpose-1 denial and absent TCF consent in GDPR geo; C6 rejects creation on assets/APIs; C7 replays the issued identity.
+- [x] Implement shared assertions: C1 matches cookie to authoritative new row; C2 requires the injected creation error to have occurred; C3 rejects deletion/rotation; C5 checks both Purpose-1 denial and absent TCF consent in GDPR geo; C6 rejects creation on publisher requests marked as subresources; configured asset and API routes remain outside that scenario; C7 replays the issued identity.
 - [x] Ensure assertions do not require all adapters to have identical incidental headers or timestamps. Preserve production cookie attribute assertions already covered by existing tests.
 - [x] Verify on both the native target and `wasm32-wasip1`; keep the module under existing test-support features and add no production dependency.
 
@@ -95,7 +97,7 @@ Expected: selected Fastly scenarios execute and pass. Full acceptance is still p
 
 **Files:** workflow files, `scripts/test-identity-conformance.mjs` and its tests, and the integration README. The existing native core and WASM Cargo test targets are sufficient; use a small launcher rather than add a host target that recompiles unrelated adapters.
 
-- [x] Add host orchestration that lists required scenarios for each explicitly selected adapter and fails if an expected runner or scenario is missing. Distinguish startup-rejection checks from supported-adapter lifecycle tests.
+- [x] Add host orchestration that lists and runs the exact Fastly conformance wrapper, rejects a missing or zero-test run, and fails explicitly for unavailable adapters. The wrapper runs the scenarios internally; CI does not list them individually.
 - [x] Add a PR job invoking Fastly conformance under Viceroy and the portable core fixture tests on the native target (not a positive Axum identity claim before Task 5), using the repository's tool setup and Node pin before cargo. Never label a runner with zero positive cases as conformance.
 - [x] Document the exact invocation, required artifacts, supported adapter list and outstanding issue dependencies. Early suite delivery selects Fastly explicitly; this is not an assertion that Axum is supported.
 - [ ] Include the runtime commands added in Task 5 in the runtime workflow only when they execute the advertised scenarios. An ignored test must have an explicit invocation with failures propagated.
@@ -108,7 +110,7 @@ Suite launcher command:
 node scripts/test-identity-conformance.mjs fastly
 ```
 
-Expected: assertions cover the advertised selected adapters and report the exact scenario set; qualification gaps remain explicit in the handoff.
+Expected: the launcher lists and runs the exact Fastly wrapper test and rejects a missing or zero-test result. The wrapper executes the nine scenarios internally; the launcher does not independently detect an omitted scenario. Qualification gaps remain explicit in the handoff.
 
 ## Task 5: Integrate Axum, startup rejection and actual runtime requests
 

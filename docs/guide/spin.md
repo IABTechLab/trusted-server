@@ -6,12 +6,12 @@ through Spin variables.
 
 ## Support status
 
-| Adapter | Release status | Liveness | Startup failure | Readiness (ready/failed) | Provider fan-out | Trusted-client-IP handling | Request normalization            |
-| ------- | -------------- | -------- | --------------- | ------------------------ | ---------------- | -------------------------- | -------------------------------- |
-| `spin`  | experimental   | `200`    | `503`           | `200` / `503`            | multiple         | outermost sanitize         | innermost Spin-header derivation |
+See the [adapter-support matrix](./api-reference#adapter-and-startup-support)
+for release status, provider fan-out, and request handling, and the
+[operational response contract](./api-reference#operational-probe-contract)
+for liveness, readiness, and startup-failure responses.
 
-This row is the canonical status summary. Spin supports multiple auction
-providers. GET/HEAD `/health` and `/ready` answer after component and SDK
+Spin supports multiple auction providers. GET/HEAD `/health` and `/ready` answer after component and SDK
 application dispatch begins. Caught initialization failures preserve liveness
 and make readiness and ordinary routes unavailable, and the full report goes
 only to the log. See the
@@ -23,7 +23,8 @@ writes to `<component>_stderr.txt` under its `--log-dir`. The level comes from
 `EDGEZERO__LOGGING__LEVEL` in the component's environment and defaults to
 `info`, so the startup report and every warning, such as the ignored
 `publisher.origin_host_header_override`, are logged. EdgeZero's own startup
-warnings, under the `edgezero::boot` target, stay at `warn` whatever the level.
+warnings, under the `edgezero::boot` target, stay at `warn` whatever the level. Caught Trusted Server initialization errors use that boot
+target too, so they remain visible with ordinary logging Off.
 
 ## Prerequisites
 
