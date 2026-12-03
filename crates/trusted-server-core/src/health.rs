@@ -2,10 +2,11 @@
 
 use async_trait::async_trait;
 use edgezero_core::body::Body;
+use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
 use edgezero_core::http::{HeaderValue, Method, Response, StatusCode, header};
 use edgezero_core::pre_dispatch::PreDispatchRequest;
-use edgezero_core::router::{BoxPreDispatchHook, PreDispatchHook};
+use edgezero_core::router::{BoxPreDispatchHook, PreDispatchHook, RouterService};
 
 use crate::version_header::apply_git_version_header;
 
@@ -98,6 +99,37 @@ pub fn startup_unavailable_response(method: &Method) -> Response {
     )
 }
 
+/// Builds fixed unavailable routes while preserving local liveness probes.
+///
+/// The adapter supplies its existing publisher method set. Diagnostics belong
+/// at the adapter's caught initialization boundary, before entering this router.
+///
+/// # Panics
+///
+/// Panics if `methods` contains a duplicate method.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::http::Method;
+/// use trusted_server_core::health::startup_unavailable_router;
+/// let router = startup_unavailable_router(&[Method::GET, Method::HEAD]);
+/// ```
+#[must_use]
+pub fn startup_unavailable_router(methods: &[Method]) -> RouterService {
+    let handler = |context: RequestContext| {
+        let response = startup_unavailable_response(context.method());
+        async move { Ok::<Response, EdgeError>(response) }
+    };
+    let mut router = RouterService::builder()
+        .pre_dispatch_hook(ProbePreDispatchHook::new(StartupState::Unavailable, None));
+    for method in methods {
+        router = router.route("/", method.clone(), handler);
+        router = router.route("/{*rest}", method.clone(), handler);
+    }
+    router.build()
+}
+
 fn operational_response(
     method: &Method,
     status: StatusCode,
@@ -167,6 +199,62 @@ mod tests {
     use edgezero_core::http::request_builder;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn failed_router_uses_adapter_methods_and_shared_terminal_policy() {
+        futures::executor::block_on(async {
+            let router = startup_unavailable_router(&[Method::GET, Method::HEAD]);
+            for (method, path, status, body) in [
+                (Method::GET, "/health?check=1", 200, "ok"),
+                (Method::GET, "/ready", 503, "Service Unavailable\n"),
+                (Method::GET, "/", 503, "Service Unavailable\n"),
+                (Method::GET, "/nested/path", 503, "Service Unavailable\n"),
+                (Method::HEAD, "/ready", 503, ""),
+                (Method::HEAD, "/nested/path", 503, ""),
+                (Method::POST, "/nested/path", 405, ""),
+            ] {
+                let response = router
+                    .oneshot(
+                        request_builder()
+                            .method(method.clone())
+                            .uri(path)
+                            .body(Body::empty())
+                            .expect("should build failed-router request"),
+                    )
+                    .await
+                    .expect("should serve failed-router response");
+                assert_eq!(
+                    response.status().as_u16(),
+                    status,
+                    "should preserve method policy for {method} {path}"
+                );
+                if status != 405 {
+                    assert!(
+                        response.extensions().get::<OperationalResponse>().is_some(),
+                        "should mark fixed response terminal"
+                    );
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "no-store",
+                        "should prevent caching"
+                    );
+                    assert!(
+                        !response.headers().contains_key(header::SET_COOKIE),
+                        "should omit cookies"
+                    );
+                    assert_eq!(
+                        response
+                            .into_body()
+                            .into_bytes()
+                            .expect("should read fixed body")
+                            .as_ref(),
+                        body.as_bytes(),
+                        "should preserve exact body"
+                    );
+                }
+            }
+        });
+    }
 
     struct Delegate(Arc<AtomicUsize>);
 

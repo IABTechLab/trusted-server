@@ -1,5 +1,42 @@
 # Adapter store inventory rework (#1139)
 
+## Current review corrections
+
+The current base is `feat/1580-runtime-env-guard` (#1637); #1635's prepared
+Axum startup is already in the branch history. The merge and retarget steps
+below describe that earlier rework, not new integration instructions.
+
+Spin's synchronous config and secret reads use the component-aware executor
+from the pinned Spin SDK. The generic executor can stop driving a suspended
+WASI import. A retained `store-runtime` example wraps the real `default`
+config store with a 100 ms WASI sleep: direct await completes, the old bridge
+times out, and the corrected bridge returns the distinguishable stored value.
+Actual component variables, startup, discovery, signature verification and
+signed outbound auctions are exercised separately. The test does not claim
+that the variable host call itself was forced to suspend.
+
+Cloudflare provisioning uses the unified manifest, not the reference
+`cloudflare.toml`. Operators select `TRUSTED_SERVER_RUNTIME_KV` with
+`EDGEZERO__STORES__KV__TRUSTED_SERVER_RUNTIME_KV__NAME`. The guide and an actual
+CLI dry-run test cover the selector while leaving app-config staging separate.
+No adapter default, namespace collision rule or deployed resource is changed.
+
+Both worker adapters retain separate `store-runtime` examples and
+`scripts/test-runtime-stores.mjs`. Their handlers obtain generic KV through
+the production `build_runtime_services` with genuine EdgeZero request
+contexts. Separate HTTP requests write, read and delete a sentinel; config
+metadata stays separate. Missing bindings preserve the typed errors,
+readiness and ordinary publisher routes. Spin's missing private key prevents
+provider dispatch; Node independently verifies a real signed auction when
+the key is present. Cloudflare's unsupported signing behavior stays intact.
+Fixture routes exist only in the examples, never the production entry points.
+
+The existing worker-runtime CI matrix builds, lints and runs these fixtures.
+Local runtime results and hosted CI are separate evidence. Current repository
+gates apply before publication; the earlier plan's targeted-only validation
+instruction is historical. Deployed storage behavior is not qualified by the
+local runtimes.
+
 ## Contract
 
 Keep `trusted_server_kv`: identity records need an EdgeZero-declared store.
@@ -37,13 +74,14 @@ from being served.
 | Spin config/signing    | Real `spin up` reads distinguishable signing metadata from `default`; captured auction KID matches default metadata and signature verifies against its public key; matching private-key absence control |
 | Cloudflare binding     | Existing named-binding and unsupported signing tests still pass                                                                                                                                         |
 | Stack                  | Merged Axum builds; #1637 guard executed in a disposable merge with its complete prerequisites; sibling changes not shipped                                                                             |
-| Delivery               | Existing PR updated, signed commits pushed, independent full-PR self-review reconciled; CI gates left to GitHub                                                                                         |
+| Delivery               | Existing PR updated, signed commits pushed, complete diff reconciled; local repository gates pass and hosted checks are confirmed separately on the correction revision                                 |
 
 Use disposable synthetic configuration and controlled origins. Do not edit
 `trusted-server.toml` or `.env`; preserve local setup, back up and restore any
-necessary temporary changes. Temporary probe routes may establish generic KV
-infrastructure through real runtimes because no production generic KV consumer
-exists yet; they must not be shipped or described as identity storage proof.
+necessary temporary changes. Retained example-only routes establish generic KV
+infrastructure through real request services because no production generic KV
+consumer exists yet. They must not be added to production entry points or
+described as identity storage proof.
 Stop owned servers and remove owned scratch resources when complete.
 
 ## Alternatives
