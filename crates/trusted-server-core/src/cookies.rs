@@ -11,7 +11,9 @@ use error_stack::{Report, ResultExt as _};
 use http::Request;
 use http::header;
 
-use crate::constants::{COOKIE_EUCONSENT_V2, COOKIE_GPP, COOKIE_GPP_SID, COOKIE_US_PRIVACY};
+use crate::constants::{
+    COOKIE_EUCONSENT_V2, COOKIE_GPP, COOKIE_GPP_SID, COOKIE_SOURCEPOINT_TCF, COOKIE_US_PRIVACY,
+};
 use crate::error::TrustedServerError;
 
 /// Cookie names carrying privacy consent signals.
@@ -24,6 +26,12 @@ pub const CONSENT_COOKIE_NAMES: &[&str] = &[
     COOKIE_GPP_SID,
     COOKIE_US_PRIVACY,
 ];
+
+/// Prefers the CMP's own TCF cookie over the Sourcepoint bridge's fallback.
+pub(crate) fn tcf_consent_cookie(jar: &CookieJar) -> Option<&Cookie<'static>> {
+    jar.get(COOKIE_EUCONSENT_V2)
+        .or_else(|| jar.get(COOKIE_SOURCEPOINT_TCF))
+}
 
 /// Parses a cookie string into a [`CookieJar`].
 ///
@@ -78,6 +86,19 @@ pub fn extract_cookie_value<B>(req: &Request<B>, name: &str) -> Option<String> {
         let (key, value) = pair.trim().split_once('=')?;
         (key.trim() == name).then(|| value.trim().to_owned())
     })
+}
+
+/// Returns the first named cookie value across every request Cookie field.
+pub(crate) fn cookie_value_all_fields<'a, B>(req: &'a Request<B>, name: &str) -> Option<&'a str> {
+    req.headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| {
+            let (key, value) = pair.trim().split_once('=')?;
+            (key.trim() == name).then(|| value.trim())
+        })
 }
 
 #[cfg(test)]
