@@ -7599,11 +7599,10 @@ origin_host_header_overide = "www.example.com""#,
     fn settings_with_origin_client_ip_header(
         header: &str,
     ) -> Result<Settings, Report<TrustedServerError>> {
-        let toml_str = crate_test_settings_str().replace(
-            r#"origin_url = "https://origin.test-publisher.com""#,
-            &format!(
-                "origin_url = \"https://origin.test-publisher.com\"\norigin_client_ip_header = {header:?}"
-            ),
+        let toml_str = crate_test_settings_str().replacen(
+            "[publisher]",
+            &format!("[publisher]\norigin_client_ip_header = {header:?}"),
+            1,
         );
         Settings::from_toml(&toml_str)
     }
