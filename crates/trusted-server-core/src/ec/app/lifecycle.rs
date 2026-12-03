@@ -197,8 +197,9 @@ impl IdentityApp {
             self.filter_ineligible_identity_cookies(response, false);
         }
         let graph = self.identity_graph().filter(|_| use_store);
-        // Only a navigation with an eligible response uses the request time,
-        // so other responses never read the clock or log its failure.
+        // Navigation time controls record writes and positive mirror rebuilding.
+        // Finalization may separately read checked time on a nonnavigation only
+        // to expire a carried mirror for known remembered provider opt-outs.
         let now = (context.has_navigation_permit()
             && !NavigationPermit::is_redirect(response.status()))
         .then(checked_current_timestamp)

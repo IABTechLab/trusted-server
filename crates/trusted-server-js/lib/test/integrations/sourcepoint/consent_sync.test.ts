@@ -39,6 +39,27 @@ describe('Sourcepoint server consent reconciliation', () => {
     ]);
   });
 
+  it('skips a seeded snapshot but sends any different decision', () => {
+    const fetch = vi.fn<typeof window.fetch>().mockResolvedValue(ok);
+    const sync = new ConsentSync(fetch);
+    sync.seed(snapshot('synthetic-allow'));
+    sync.publish(snapshot('synthetic-allow'));
+    expect(fetch).not.toHaveBeenCalled();
+    sync.publish(snapshot(null));
+    expect(fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+      snapshot(null),
+    ]);
+  });
+
+  it('does not let a seed override an already published decision', () => {
+    const fetch = vi.fn<typeof window.fetch>().mockResolvedValue(ok);
+    const sync = new ConsentSync(fetch);
+    sync.publish(snapshot('synthetic-deny'));
+    sync.seed(snapshot('synthetic-allow'));
+    sync.publish(snapshot('synthetic-allow'));
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('does not wait for an earlier response before dispatching a withdrawal', () => {
     const fetch = vi.fn<typeof window.fetch>().mockImplementation(() => new Promise(() => {}));
     const sync = new ConsentSync(fetch);
