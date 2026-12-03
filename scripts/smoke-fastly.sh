@@ -26,12 +26,16 @@ ORIGIN_PID=""
 APP_PID=""
 
 cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
     smoke_stop_process "$APP_PID"
     smoke_stop_process "$ORIGIN_PID"
-    smoke_preserve_artifacts "$WORKSPACE"
-    smoke_remove_workspace "$WORKSPACE"
+    smoke_finish_workspace "$WORKSPACE" "$status" || status=$?
+    exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$FASTLY_PROJECT"
 cp "$REPO_ROOT/edgezero.toml" "$EDGEZERO_MANIFEST"
@@ -80,11 +84,20 @@ run_case() {
     local expected_status="$3"
     local expected_diagnostic="${4:-}"
     local log_path="$WORKSPACE/$case_name.log"
-    local body_path="$WORKSPACE/$case_name.body"
-    local headers_path="$WORKSPACE/$case_name.headers"
 
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
 
+    python3 - "$FASTLY_MANIFEST" "${SMOKE_LOGGING_LEVEL:-info}" <<'PYLOG'
+import pathlib, re, sys
+path = pathlib.Path(sys.argv[1])
+source = path.read_text()
+line = 'EDGEZERO__LOGGING__LEVEL = "' + sys.argv[2] + '"'
+if re.search(r'(?m)^EDGEZERO__LOGGING__LEVEL =', source):
+    source = re.sub(r'(?m)^EDGEZERO__LOGGING__LEVEL =.*$', line, source)
+else:
+    source += '\n[local_server.config_stores.edgezero_logging]\nformat = "inline-toml"\n[local_server.config_stores.edgezero_logging.contents]\n' + line + '\n'
+path.write_text(source)
+PYLOG
     fastly compute serve \
         --dir "$FASTLY_PROJECT" \
         --file "$WASM_BINARY" \
@@ -92,42 +105,16 @@ run_case() {
         --addr "127.0.0.1:$port" >"$log_path" 2>&1 &
     APP_PID=$!
 
-    if [ "$case_name" = "missing-config" ]; then
-        smoke_wait_http "http://127.0.0.1:$port/health" "200" \
-            "$WORKSPACE/$case_name-health.body" \
-            "$WORKSPACE/$case_name-health.headers"
-    fi
-    local startup_state=ready
-    [ "$expected_status" != 503 ] || startup_state=unavailable
-    smoke_wait_http "http://127.0.0.1:$port/health" 200 \
-        "$WORKSPACE/$case_name-live.body" "$WORKSPACE/$case_name-live.headers"
-    if [ "$startup_state" = ready ]; then
-        smoke_wait_http "http://127.0.0.1:$port/ready" 200 \
-            "$WORKSPACE/$case_name-ready-wait.body" "$WORKSPACE/$case_name-ready-wait.headers"
-    fi
-    smoke_assert_operational "http://127.0.0.1:$port" "$startup_state" "$WORKSPACE/$case_name"
-    local origin_before
-    origin_before=$(smoke_origin_count "$WORKSPACE")
-    local SMOKE_AUTHENTICATE=false
-    if [ "$case_name" = hostile ]; then
-        smoke_wait_http "http://127.0.0.1:$port/private" 401 \
-            "$WORKSPACE/$case_name-auth.body" "$WORKSPACE/$case_name-auth.headers"
-        SMOKE_AUTHENTICATE=true
-    fi
-    smoke_wait_http "http://127.0.0.1:$port/" "$expected_status" \
-        "$body_path" "$headers_path"
+    smoke_assert_http_case "$WORKSPACE" "$case_name" "$port" "$expected_status" "$ORIGIN_PORT"
     smoke_assert_process_alive "$APP_PID" "Fastly CLI" "$log_path"
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
     smoke_stop_process "$APP_PID"
     APP_PID=""
 
     if [ -n "$expected_diagnostic" ]; then
-        smoke_assert_unavailable_body "$body_path"
         smoke_assert_failure "$expected_status" "$expected_diagnostic" "$log_path"
-    else
-        smoke_assert_success "$body_path" "$ORIGIN_PORT" "$port"
-        [ "$(smoke_origin_count "$WORKSPACE")" -gt "$origin_before" ] || smoke_die "publisher control never reached origin"
     fi
+    smoke_assert_log_filter "$case_name" "$log_path"
     echo "fastly startup case passed: $case_name"
 }
 
@@ -225,6 +212,8 @@ HOSTILE_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" hostile)
 write_runtime_envelope '{'
 run_case malformed-envelope "$((BASE_PORT + 5))" 503 \
     'failed to parse Trusted Server app-config blob envelope'
+SMOKE_LOGGING_LEVEL=off run_case malformed-envelope-off "$((BASE_PORT + 7))" 503 \
+    'failed to parse Trusted Server app-config blob envelope'
 write_runtime_envelope "$INVALID_ENVELOPE"
 run_case invalid-settings "$((BASE_PORT + 6))" 503 'invalid_publisher_domain'
 write_runtime_envelope "$HOSTILE_ENVELOPE"
@@ -232,5 +221,10 @@ run_case hostile "$POSITIVE_PORT" 200
 
 cp "$CONFIGURED_FASTLY" "$FASTLY_MANIFEST"
 run_case positive "$POSITIVE_PORT" 200
+
+LEGACY_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" legacy-tls)
+write_runtime_envelope "$LEGACY_ENVELOPE"
+run_case logging-info "$POSITIVE_PORT" 200
+SMOKE_LOGGING_LEVEL=off run_case logging-off "$POSITIVE_PORT" 200
 
 echo "Fastly first-success smoke passed"

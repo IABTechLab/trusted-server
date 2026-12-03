@@ -1,30 +1,43 @@
-/**
- * Poll a URL until it returns HTTP 200 without a redirect.
- *
- * Uses the same timing as the Rust readiness polling: 30 attempts with
- * 500ms intervals.
- */
-export async function waitForReady(
+type PollOptions = { maxAttempts?: number; intervalMs?: number }
+
+/** Require a direct HTTP 200 from the application's fixed readiness endpoint. */
+export function waitForReady(
+  baseUrl: string,
+  options: PollOptions = {}
+): Promise<void> {
+  return poll(baseUrl, '/ready', true, options)
+}
+
+/** Wait for a successful origin response, following framework redirects. */
+export function waitForOrigin(
   baseUrl: string,
   path: string,
-  {
-    maxAttempts = 30,
-    intervalMs = 500,
-  }: { maxAttempts?: number; intervalMs?: number } = {},
+  options: PollOptions = {}
 ): Promise<void> {
-  const url = `${baseUrl}${path}`;
+  return poll(baseUrl, path, false, options)
+}
 
+async function poll(
+  baseUrl: string,
+  path: string,
+  application: boolean,
+  { maxAttempts = 30, intervalMs = 500 }: PollOptions
+): Promise<void> {
+  const url = `${baseUrl}${path}`
   for (let i = 0; i < maxAttempts; i++) {
     try {
-      const resp = await fetch(url, { redirect: "manual" });
-      if (resp.status === 200) return;
+      const response = await fetch(url, {
+        redirect: application ? 'manual' : 'follow',
+      })
+      const ready = application ? response.status === 200 : response.ok
+      await response.body?.cancel()
+      if (ready) return
     } catch {
-      // Connection refused — server not ready yet
+      // Retry connection failures while the service starts.
     }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
   }
-
   throw new Error(
-    `Service at ${url} not ready after ${maxAttempts} attempts (${(maxAttempts * intervalMs) / 1000}s)`,
-  );
+    `Service at ${url} not ready after ${maxAttempts} attempts (${(maxAttempts * intervalMs) / 1000}s)`
+  )
 }
