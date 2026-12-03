@@ -7,11 +7,12 @@ yet.
 
 The crate owns application route registration, middleware and immutable
 config/secret snapshots. EdgeZero owns native hosting, prepared providers,
-outbound HTTP, admission and shutdown. Generic platform KV operations remain
-unavailable (`KvError::Unavailable`) until #1587 then #1574 connect identity
-storage through EdgeZero's declared store. There is no adapter-local KV store;
-config/secret snapshots are not live identity storage. Its `/health`, `/ready`,
-and startup-failure responses follow the shared
+outbound HTTP, admission and shutdown. Generic platform KV operations are
+unavailable (`KvError::Unavailable`), as on every adapter. Identity storage
+will connect through EdgeZero's declared store in #1587 then #1574. There is
+no adapter-local KV store; config/secret snapshots are not live identity
+storage. Its `/health`, `/ready`, and startup-failure responses follow the
+shared
 [operational probe contract](../../docs/guide/api-reference.md#operational-probe-contract).
 
 Before listening, the native initializer reads the declared prepared stores,

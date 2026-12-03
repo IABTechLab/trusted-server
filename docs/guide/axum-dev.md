@@ -130,10 +130,10 @@ the shared `500` and `/verify-signature` always reports `verified: false`. It
 sanitizes forwarded client-IP headers but does not resolve `[trusted_client_ip]`;
 see the [adapter matrix](./api-reference#adapter-and-startup-support).
 
-The generic runtime KV store is unsupported: reads and writes return
+Generic runtime KV is unavailable, as on every adapter: reads and writes return
 `KvError::Unavailable`, a warning is logged once per process, and publisher
-pages continue to be served. Identity records are a separate concern: their
-planned logical store `trusted_server_kv` is not declared here. It will use
+pages continue to be served. Identity records are a separate concern: the Axum
+adapter does not declare their logical store `trusted_server_kv`. It will use
 EdgeZero in #1587 (shared record backend), then #1574 (Axum identity); there is
 no adapter-local file store. Config and required secrets are loaded once at
 startup from prepared stores, independently of KV.

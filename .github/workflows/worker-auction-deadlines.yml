@@ -112,7 +112,7 @@ jobs:
           else
             node scripts/test-worker-auction-deadlines.mjs spin --runtime "$(command -v spin)"
           fi
-      - name: Exercise request-store persistence and absent bindings
+      - name: Exercise actual request stores
         shell: bash
         env:
           WRANGLER_SEND_METRICS: 'false'
