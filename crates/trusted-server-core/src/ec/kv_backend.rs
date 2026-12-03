@@ -328,6 +328,88 @@ pub(crate) mod test_support {
         }
     }
 
+    /// [`EcKvStore`] wrapper that counts conditional write attempts, optionally conflicting once.
+    #[cfg(test)]
+    pub(crate) struct ConditionalWriteCountingEcKv {
+        inner: InMemoryEcKv,
+        conflict_first: bool,
+        delete_on_conflict: bool,
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(test)]
+    impl ConditionalWriteCountingEcKv {
+        pub(crate) fn new(
+            writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            conflict_first: bool,
+        ) -> Self {
+            Self {
+                inner: InMemoryEcKv::new("conditional-write-count"),
+                conflict_first,
+                delete_on_conflict: false,
+                writes,
+            }
+        }
+        pub(crate) fn deleting_on_conflict(
+            writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
+            Self {
+                delete_on_conflict: true,
+                ..Self::new(writes, true)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[async_trait::async_trait(?Send)]
+    impl EcKvStore for ConditionalWriteCountingEcKv {
+        fn store_name(&self) -> &str {
+            self.inner.store_name()
+        }
+
+        async fn lookup(
+            &self,
+            key: &str,
+        ) -> Result<Option<EcKvLookup>, Report<TrustedServerError>> {
+            self.inner.lookup(key).await
+        }
+
+        async fn key_exists(&self, key: &str) -> Result<bool, Report<TrustedServerError>> {
+            self.inner.key_exists(key).await
+        }
+
+        async fn insert(
+            &self,
+            key: &str,
+            write: EcKvWrite<'_>,
+        ) -> Result<EcKvWriteOutcome, Report<TrustedServerError>> {
+            if matches!(write.mode, EcKvWriteMode::IfGenerationMatch(_)) {
+                let attempt = self
+                    .writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.conflict_first && attempt == 0 {
+                    if self.delete_on_conflict {
+                        self.inner.delete(key).await?;
+                    }
+                    return Ok(EcKvWriteOutcome::PreconditionFailed);
+                }
+            }
+            self.inner.insert(key, write).await
+        }
+
+        async fn list_keys_with_prefix(
+            &self,
+            prefix: &str,
+            limit: u32,
+        ) -> Result<Vec<String>, Report<TrustedServerError>> {
+            self.inner.list_keys_with_prefix(prefix, limit).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), Report<TrustedServerError>> {
+            self.inner.delete(key).await
+        }
+    }
+
     /// [`EcKvStore`] wrapper that models an eventually-consistent point read.
     ///
     /// The first `stale_lookups` calls to [`EcKvStore::lookup`] report the key
