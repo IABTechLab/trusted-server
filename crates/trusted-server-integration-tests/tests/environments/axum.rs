@@ -48,10 +48,6 @@ impl RuntimeEnvironment for AxumDevServer {
         let app_config = integration_app_config_envelope(origin_port())?;
         self.spawn_with_app_config(&app_config, &[])
     }
-
-    fn health_check_path(&self) -> &str {
-        "/ready"
-    }
 }
 
 impl AxumDevServer {
@@ -92,13 +88,7 @@ impl AxumDevServer {
             child,
             _workspace: workspace,
         };
-        wait_for_readiness(
-            &base_url,
-            self.health_check_path(),
-            &mut handle.child,
-            &tail,
-            readers,
-        )?;
+        wait_for_readiness(&base_url, &mut handle.child, &tail, readers)?;
         Ok(RuntimeProcess {
             inner: Box::new(handle),
             base_url,
@@ -180,19 +170,19 @@ impl OutputTail {
     }
 }
 
-/// Polls the readiness probe at `ready_path` until it answers `200 ready`.
+/// Polls `/ready` until it answers a direct `200 ready` without a redirect.
 ///
 /// Liveness stays `200` after a caught startup failure, so only readiness
 /// shows that the application router is installed. Fails early when the
 /// process exits, with the last lines it wrote.
 fn wait_for_readiness(
     base_url: &str,
-    ready_path: &str,
     child: &mut Child,
     tail: &OutputTail,
     readers: Vec<JoinHandle<()>>,
 ) -> TestResult<()> {
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_millis(300))
         .build()
@@ -211,7 +201,7 @@ fn wait_for_readiness(
                 .attach(format!("Axum exited before readiness: {status}"))
                 .attach(format!("last Axum output:\n{}", tail.render())));
         }
-        if let Ok(response) = client.get(format!("{base_url}{ready_path}")).send()
+        if let Ok(response) = client.get(format!("{base_url}/ready")).send()
             && response.status().as_u16() == 200
             && response.text().is_ok_and(|body| body == "ready")
         {
@@ -221,7 +211,7 @@ fn wait_for_readiness(
     }
     Err(Report::new(TestError::RuntimeNotReady)
         .attach(format!(
-            "Axum at {base_url} did not return HTTP 200 {ready_path} body ready within 15s"
+            "Axum at {base_url} did not return HTTP 200 /ready body ready within 15s"
         ))
         .attach(format!("last Axum output:\n{}", tail.render())))
 }

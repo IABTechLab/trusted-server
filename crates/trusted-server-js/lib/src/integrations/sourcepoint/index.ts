@@ -201,6 +201,25 @@ function clearSourcepointCookies(): void {
   }
 }
 
+/**
+ * Seeds consent sync with the Sourcepoint-owned mirror this page request sent.
+ * Another writer's cookies, or ones this module could not have written, are
+ * not seeded, so a matching CMP snapshot is still posted for them.
+ */
+function seedConsentSyncFromMirror(sync: ConsentSync): void {
+  try {
+    if (!hasSourcepointMarker()) return;
+    const gppString = readCookie(GPP_COOKIE_NAME);
+    if (!isCookieSafeGppString(gppString)) return;
+    const sid = readCookie(GPP_SID_COOKIE_NAME);
+    const applicableSections = sid ? sid.split(',').map(Number) : [];
+    if (applicableSections.some((id) => !Number.isInteger(id) || id <= 0 || id > 65535)) return;
+    sync.seed({ gppString, applicableSections });
+  } catch {
+    log.warn('sourcepoint: consent cookie storage is unavailable');
+  }
+}
+
 function mirrorOnVisible(): void {
   if (document.visibilityState === 'visible') {
     mirrorSourcepointConsent();
@@ -327,6 +346,7 @@ export function initializeSourcepointConsentMirror(): void {
     shouldSyncConsent() && typeof window.fetch === 'function'
       ? new ConsentSync(window.fetch.bind(window))
       : undefined;
+  if (consentSync) seedConsentSyncFromMirror(consentSync);
   gppCapture = new GppConsentCapture(
     window as GppWindow,
     (consent) => {
