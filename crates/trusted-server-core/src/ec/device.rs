@@ -20,7 +20,7 @@
 //! Under the default `lenient` browser gate only a known non-browser or a
 //! trusted JA4 contradiction refuses identity creation and record writes;
 //! missing or unknown signals never do. The `strict` gate also refuses a
-//! request without both `ja4_class` and `platform_class`.
+//! request missing either `ja4_class` or `platform_class`.
 
 use sha2::{Digest as _, Sha256};
 

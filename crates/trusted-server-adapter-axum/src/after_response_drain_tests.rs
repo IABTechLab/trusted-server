@@ -12,9 +12,9 @@ use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,11 @@ use trusted_server_core::test_support::scripted_client::{
 
 const EC_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123";
 const LOOKUP: &str = "https://sync.example.com/pull";
+const RESPONSE_PREFIX: &[u8] = b"partial-";
+const RESPONSE_SUFFIX: &[u8] = b"complete-response";
+const BODY_OBSERVATION: Duration = Duration::from_millis(200);
+const EXIT_OBSERVATION_ALLOWANCE: Duration = Duration::from_secs(1);
+const REQUEST_GRACE_CONSUMPTION: Duration = Duration::from_secs(2);
 
 /// Captures the request signals the shared runner hands to providers.
 fn lookups_for(
@@ -113,6 +118,8 @@ impl EcKvStore for FixtureStore {
         // The provider response itself is scripted; this independently checks scope ownership.
         if self.armed.swap(false, Ordering::SeqCst) {
             self.task_started.store(true, Ordering::SeqCst);
+            fs::write(self.root.join("task-started"), b"started")
+                .expect("should record actual after-response task entry");
             let response = self
                 .client
                 .send(
@@ -385,7 +392,29 @@ impl Hooks for FixtureApp {
                     NavigationPermit::classify(&req).expect("should classify navigation"),
                 );
                 ec.set_kv_snapshot(graph.load_snapshot(EC_ID).await);
-                let mut response = Response::new(Body::from("complete-response"));
+                let body =
+                    futures::stream::unfold((0_u8, root.clone()), |(stage, root)| async move {
+                        match stage {
+                            0 => Some((Ok::<_, EdgeError>(From::from(RESPONSE_PREFIX)), (1, root))),
+                            1 => {
+                                fs::write(root.join("body-pending"), b"pending")
+                                    .expect("should expose the pending final response frame");
+                                while !root.join("release-body").exists() {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Some((Ok::<_, EdgeError>(From::from(RESPONSE_SUFFIX)), (2, root)))
+                            }
+                            _ => None,
+                        }
+                    });
+                let mut response = Response::new(Body::from_stream(body));
+                response.headers_mut().insert(
+                    edgezero_core::http::header::CONTENT_LENGTH,
+                    edgezero_core::http::HeaderValue::from_str(
+                        &(RESPONSE_PREFIX.len() + RESPONSE_SUFFIX.len()).to_string(),
+                    )
+                    .expect("should declare the complete streamed response length"),
+                );
                 ec_finalize_response(
                     identity.settings(),
                     &mut ec,
@@ -455,6 +484,83 @@ fn runtime_child() {
     std::process::exit(if result.is_ok() { 0 } else { 1 });
 }
 
+fn read_probe_headers(socket: &mut TcpStream) {
+    socket
+        .set_nonblocking(false)
+        .expect("should make the accepted probe socket blocking");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("should bound probe read");
+    let mut request = [0; 4096];
+    let mut received = 0;
+    loop {
+        assert!(
+            received < request.len(),
+            "should bound probe request headers"
+        );
+        let count = socket
+            .read(&mut request[received..])
+            .expect("should read probe request headers");
+        assert!(count > 0, "should receive complete probe request headers");
+        received += count;
+        if request[..received]
+            .windows(4)
+            .any(|bytes| bytes == b"\r\n\r\n")
+        {
+            return;
+        }
+    }
+}
+
+#[test]
+fn probe_waits_for_complete_fragmented_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("should bind fragmented probe");
+    let mut client = TcpStream::connect(listener.local_addr().expect("should read probe address"))
+        .expect("should connect fragmented probe");
+    client
+        .write_all(b"GET /scope HTTP/1.1\r\nHost: publisher.example.com\r\n")
+        .expect("should send incomplete request headers");
+    let (mut accepted, _) = listener.accept().expect("should accept fragmented probe");
+    accepted
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("should bound initial probe observation");
+    let mut first_byte = [0; 1];
+    assert_eq!(
+        accepted
+            .peek(&mut first_byte)
+            .expect("should observe queued request bytes"),
+        1,
+        "should establish actual partial request input"
+    );
+    assert_eq!(
+        first_byte, *b"G",
+        "should observe the actual request prefix"
+    );
+    accepted
+        .set_nonblocking(true)
+        .expect("should exercise inherited nonblocking socket behavior");
+    let (finished_sender, finished_receiver) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        read_probe_headers(&mut accepted);
+        finished_sender
+            .send(())
+            .expect("should report complete headers");
+    });
+
+    let early = finished_receiver.recv_timeout(Duration::from_millis(100));
+    assert!(
+        matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+        "should wait for the terminal header delimiter, observed {early:?}"
+    );
+    client
+        .write_all(b"\r\n")
+        .expect("should complete request headers");
+    finished_receiver
+        .recv_timeout(Duration::from_secs(1))
+        .expect("should complete after the terminal delimiter");
+    worker.join().expect("should join the fragmented probe");
+}
+
 struct Probe {
     stopping: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -473,7 +579,19 @@ struct Running {
     child: Child,
     root: TempDir,
     address: SocketAddr,
+    shutdown_grace: Duration,
     _probe: Probe,
+}
+
+struct FixtureTiming {
+    write_delay: Duration,
+    task_budget: Duration,
+    shutdown_grace: Duration,
+    register_work: bool,
+}
+
+fn fixture_milliseconds(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).expect("should represent fixture milliseconds")
 }
 
 impl Drop for Running {
@@ -491,7 +609,12 @@ impl Drop for Running {
 }
 
 impl Running {
-    fn start(delay: u64, budget: u64, enabled: bool, grace: u64) -> Self {
+    fn start(timing: &FixtureTiming) -> Self {
+        assert_eq!(
+            timing.shutdown_grace.subsec_nanos(),
+            0,
+            "should configure whole-second shutdown grace"
+        );
         let root = tempfile::tempdir().expect("should create runtime root");
         let listener = TcpListener::bind("127.0.0.1:0").expect("should reserve app port");
         let address = listener.local_addr().expect("should read port");
@@ -506,11 +629,7 @@ impl Running {
         let worker = thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
                 if let Ok((mut socket, _)) = upstream.accept() {
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .expect("should bound probe read");
-                    let mut request = [0; 4096];
-                    let _ = socket.read(&mut request);
+                    read_probe_headers(&mut socket);
                     socket
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -539,9 +658,18 @@ impl Running {
                 std::env::var_os("PATH").expect("should retain tool PATH"),
             )
             .env("TS_TEST_TASK_ROOT", root.path())
-            .env("TS_TEST_TASK_DELAY_MS", delay.to_string())
-            .env("TS_TEST_TASK_BUDGET_MS", budget.to_string())
-            .env("TS_TEST_TASK_ENABLED", if enabled { "1" } else { "0" })
+            .env(
+                "TS_TEST_TASK_DELAY_MS",
+                fixture_milliseconds(timing.write_delay).to_string(),
+            )
+            .env(
+                "TS_TEST_TASK_BUDGET_MS",
+                fixture_milliseconds(timing.task_budget).to_string(),
+            )
+            .env(
+                "TS_TEST_TASK_ENABLED",
+                if timing.register_work { "1" } else { "0" },
+            )
             .env(
                 "TS_TEST_TASK_PROBE",
                 format!("http://{probe_address}/scope"),
@@ -550,7 +678,7 @@ impl Running {
             .env("EDGEZERO__ADAPTER__PORT", address.port().to_string())
             .env(
                 "EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS",
-                grace.to_string(),
+                timing.shutdown_grace.as_secs().to_string(),
             )
             .stdout(output.try_clone().expect("should copy output handle"))
             .stderr(output)
@@ -560,6 +688,7 @@ impl Running {
             child,
             root,
             address,
+            shutdown_grace: timing.shutdown_grace,
             _probe: probe,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -619,6 +748,60 @@ impl Running {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    fn wait_log(&mut self, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let output = self.log();
+            assert!(
+                self.child
+                    .try_wait()
+                    .expect("should inspect log progress")
+                    .is_none(),
+                "should remain alive before shutdown: {output}"
+            );
+            if output.contains(expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "should observe the independent task-budget cancellation ({expected}) before shutdown: {output}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn assert_healthy(&mut self) {
+        assert!(
+            self.child
+                .try_wait()
+                .expect("should inspect running child")
+                .is_none(),
+            "should still serve requests before SIGTERM: {}",
+            self.log()
+        );
+        let mut stream =
+            TcpStream::connect(self.address).expect("should connect a new health request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("should bound health response");
+        stream
+            .write_all(
+                b"GET /health HTTP/1.1\r\nHost: publisher.example.com\r\nConnection: close\r\n\r\n",
+            )
+            .expect("should request health before shutdown");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("should receive the live health response");
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "should still accept health before SIGTERM: {response}"
+        );
+        assert_eq!(
+            response.split_once("\r\n\r\n").map(|(_, body)| body),
+            Some("ok"),
+            "should receive the fixture's genuine health response"
+        );
+    }
     fn request(&self) -> TcpStream {
         let mut stream = TcpStream::connect(self.address).expect("should connect held request");
         stream
@@ -639,28 +822,32 @@ impl Running {
         );
         start
     }
-    fn release(&self) {
+    fn release_handler(&self) {
         fs::write(self.root.path().join("release"), b"release").expect("should release response");
     }
-    fn exited(&mut self, start: Instant, grace: Duration) -> bool {
+    fn release_body(&self) {
+        fs::write(self.root.path().join("release-body"), b"release")
+            .expect("should release the final response frame");
+    }
+    fn release(&self) {
+        self.release_handler();
+        self.release_body();
+    }
+    fn exited(&mut self, start: Instant) -> ExitStatus {
+        let limit = self.shutdown_grace + EXIT_OBSERVATION_ALLOWANCE;
         loop {
             if let Some(status) = self.child.try_wait().expect("should observe exit") {
                 let elapsed = start.elapsed();
-                let limit = if status.success() {
-                    grace
-                } else {
-                    // Forced expiry is observed after the host's deadline fires.
-                    grace + Duration::from_millis(300)
-                };
                 assert!(
                     elapsed < limit,
-                    "should exit within the applicable grace bound: {elapsed:?} < {limit:?}"
+                    "should observe exit within the original shutdown window plus harness allowance: {elapsed:?} < {limit:?}: {}",
+                    self.log()
                 );
-                return status.success();
+                return status;
             }
             assert!(
-                start.elapsed() < grace + Duration::from_millis(300),
-                "should exit within grace: {}",
+                start.elapsed() < limit,
+                "should observe exit before a fresh second shutdown grace: {}",
                 self.log()
             );
             thread::sleep(Duration::from_millis(5));
@@ -669,46 +856,129 @@ impl Running {
 }
 
 fn complete_response(stream: &mut TcpStream) {
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .expect("should receive complete response");
+    finish_streamed_response(stream, Vec::new());
+}
+
+fn read_response_prefix(stream: &mut TcpStream) -> Vec<u8> {
+    let mut received = Vec::with_capacity(512);
+    while !received.ends_with(b"\r\n\r\n") {
+        assert!(received.len() < 4096, "should bound response headers");
+        let mut byte = [0; 1];
+        stream
+            .read_exact(&mut byte)
+            .expect("should receive complete response headers");
+        received.push(byte[0]);
+    }
+    let headers = std::str::from_utf8(&received).expect("should receive ASCII response headers");
     assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "should preserve successful response: {response}"
+        headers.starts_with("HTTP/1.1 200"),
+        "should receive a successful streamed response"
+    );
+    let content_length = headers
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| {
+            value
+                .trim()
+                .parse::<usize>()
+                .expect("should parse response length")
+        });
+    assert_eq!(
+        content_length,
+        Some(RESPONSE_PREFIX.len() + RESPONSE_SUFFIX.len()),
+        "should declare the complete streamed response length"
     );
     assert!(
-        response.ends_with("complete-response"),
-        "should deliver complete body: {response}"
+        !headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")),
+        "should retain fixed-length response framing"
+    );
+    let mut prefix = [0; RESPONSE_PREFIX.len()];
+    stream
+        .read_exact(&mut prefix)
+        .expect("should receive the initial response frame");
+    assert_eq!(
+        prefix.as_slice(),
+        RESPONSE_PREFIX,
+        "should observe the actual first response frame"
+    );
+    received.extend_from_slice(&prefix);
+    received
+}
+
+fn finish_streamed_response(stream: &mut TcpStream, mut received: Vec<u8>) {
+    stream
+        .read_to_end(&mut received)
+        .expect("should finish the streamed response");
+    let response = String::from_utf8(received).expect("should receive the ASCII fixture response");
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .expect("should separate response body");
+    assert!(
+        headers.starts_with("HTTP/1.1 200"),
+        "should preserve successful response status"
+    );
+    assert_eq!(
+        body.as_bytes(),
+        [RESPONSE_PREFIX, RESPONSE_SUFFIX].concat().as_slice(),
+        "should deliver the exact complete streamed body"
     );
 }
 
 #[test]
 fn sigterm_drains_the_registered_lookup_and_guarded_write_after_response() {
-    let mut app = Running::start(250, 2000, true, 2);
+    let mut app = Running::start(&FixtureTiming {
+        write_delay: Duration::ZERO,
+        task_budget: Duration::from_secs(2),
+        shutdown_grace: Duration::from_secs(2),
+        register_work: true,
+    });
     fs::write(app.root.path().join("hold-write"), b"hold")
         .expect("should gate follow-up completion");
     let mut stream = app.request();
     app.wait_marker("registered");
-    let start = app.terminate();
-    thread::sleep(Duration::from_millis(40));
-    assert!(!app.marker("lookup"), "should wait for held response");
+    app.release_handler();
+    let received = read_response_prefix(&mut stream);
+    app.wait_marker("body-pending");
     assert!(
-        app.child
-            .try_wait()
-            .expect("should inspect held process")
-            .is_none(),
-        "should retain request before release"
+        !app.marker("release-body"),
+        "should still hold the final response frame"
     );
-    app.release();
-    complete_response(&mut stream);
+    let start = app.terminate();
+    let observation = Instant::now();
+    while observation.elapsed() < BODY_OBSERVATION {
+        assert!(
+            app.child
+                .try_wait()
+                .expect("should inspect held response")
+                .is_none(),
+            "should retain the pending response body: {}",
+            app.log()
+        );
+        for marker in ["task-started", "probe", "lookup", "writing", "written"] {
+            assert!(
+                !app.marker(marker),
+                "should defer {marker} until response body release: {}",
+                app.log()
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    app.release_body();
+    finish_streamed_response(&mut stream, received);
+    app.wait_marker("writing");
     assert!(
         !app.marker("written"),
-        "should deliver response before delayed write completes"
+        "should deliver response before the held write completes"
     );
     fs::remove_file(app.root.path().join("hold-write")).expect("should allow follow-up completion");
     assert!(
-        app.exited(start, Duration::from_secs(2)),
+        app.exited(start).success(),
         "should exit successfully: {}",
         app.log()
     );
@@ -728,14 +998,19 @@ fn sigterm_drains_the_registered_lookup_and_guarded_write_after_response() {
 
 #[test]
 fn disabled_registration_control_delivers_response_without_the_follow_up() {
-    let mut app = Running::start(250, 2000, false, 2);
+    let mut app = Running::start(&FixtureTiming {
+        write_delay: Duration::ZERO,
+        task_budget: Duration::from_secs(2),
+        shutdown_grace: Duration::from_secs(2),
+        register_work: false,
+    });
     let mut stream = app.request();
     app.wait_marker("registered");
     let start = app.terminate();
     app.release();
     complete_response(&mut stream);
     assert!(
-        app.exited(start, Duration::from_secs(2)),
+        app.exited(start).success(),
         "should gracefully drain response"
     );
     assert!(
@@ -746,16 +1021,66 @@ fn disabled_registration_control_delivers_response_without_the_follow_up() {
 
 #[test]
 fn request_and_task_share_the_shutdown_grace() {
-    let mut app = Running::start(850, 5000, true, 1);
+    let mut app = Running::start(&FixtureTiming {
+        write_delay: Duration::ZERO,
+        task_budget: Duration::from_secs(5),
+        shutdown_grace: Duration::from_secs(4),
+        register_work: true,
+    });
+    fs::write(app.root.path().join("hold-write"), b"hold")
+        .expect("should hold the guarded write through shutdown");
     let mut stream = app.request();
     app.wait_marker("registered");
+    app.release_handler();
+    let received = read_response_prefix(&mut stream);
+    app.wait_marker("body-pending");
     let start = app.terminate();
-    thread::sleep(Duration::from_millis(450));
-    app.release();
-    complete_response(&mut stream);
+    app.wait_log("event=lifecycle phase=draining reason=drain_requested");
+    let consuming_grace = Instant::now();
+    while consuming_grace.elapsed() < REQUEST_GRACE_CONSUMPTION {
+        assert!(
+            app.child
+                .try_wait()
+                .expect("should inspect draining process")
+                .is_none(),
+            "should retain the pending response during shared grace: {}",
+            app.log()
+        );
+        assert!(
+            !app.marker("task-started"),
+            "should not start the task while its body is pending"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    app.release_body();
+    finish_streamed_response(&mut stream, received);
+    app.wait_marker("writing");
+    let status = app.exited(start);
+    assert!(!status.success(), "should exhaust shared grace");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "should return the runtime's unsuccessful drain status"
+    );
+    let output = app.log();
     assert!(
-        !app.exited(start, Duration::from_secs(1)),
-        "should exhaust shared grace"
+        output.lines().any(|line| {
+            line.split_whitespace()
+                .any(|field| field == "event=lifecycle")
+                && line
+                    .split_whitespace()
+                    .any(|field| field == "phase=draining")
+                && line
+                    .split_whitespace()
+                    .any(|field| field == "reason=grace_exhausted")
+        }),
+        "should report shared grace exhaustion rather than an early stop: {output}"
+    );
+    assert!(
+        !output.lines().any(|line| line
+            .split_whitespace()
+            .any(|field| field == "reason=forced_stop")),
+        "should not accept a forced stop as shared grace exhaustion: {output}"
     );
     assert!(
         !app.marker("written"),
@@ -769,16 +1094,28 @@ fn request_and_task_share_the_shutdown_grace() {
 
 #[test]
 fn task_budget_cancels_work_independently_of_shutdown_grace() {
-    let mut app = Running::start(700, 100, true, 2);
+    let mut app = Running::start(&FixtureTiming {
+        write_delay: Duration::ZERO,
+        task_budget: Duration::from_millis(100),
+        shutdown_grace: Duration::from_secs(2),
+        register_work: true,
+    });
+    fs::write(app.root.path().join("hold-write"), b"hold")
+        .expect("should prevent completion independently of the task budget");
     let mut stream = app.request();
     app.wait_marker("registered");
     app.release();
     complete_response(&mut stream);
     app.wait_marker("writing");
-    thread::sleep(Duration::from_millis(180));
+    app.wait_log("after-response task exceeded its 100ms budget and was cancelled");
+    assert!(
+        !app.marker("written"),
+        "should cancel the guarded write before any shutdown signal"
+    );
+    app.assert_healthy();
     let start = app.terminate();
     assert!(
-        app.exited(start, Duration::from_secs(2)),
+        app.exited(start).success(),
         "should have no task left to drain"
     );
     assert!(
@@ -789,35 +1126,62 @@ fn task_budget_cancels_work_independently_of_shutdown_grace() {
 
 #[test]
 fn client_disconnect_still_releases_registered_work() {
-    let mut app = Running::start(50, 2000, true, 2);
-    let stream = app.request();
+    let mut app = Running::start(&FixtureTiming {
+        write_delay: Duration::from_millis(50),
+        task_budget: Duration::from_secs(2),
+        shutdown_grace: Duration::from_secs(2),
+        register_work: true,
+    });
+    let mut stream = app.request();
     app.wait_marker("registered");
+    app.release_handler();
+    let _received = read_response_prefix(&mut stream);
+    app.wait_marker("body-pending");
+    assert!(
+        !app.marker("task-started"),
+        "should retain registered work while the returned body is pending"
+    );
     drop(stream);
-    app.release();
     app.wait_marker("written");
     let start = app.terminate();
     assert!(
-        app.exited(start, Duration::from_secs(2)),
+        app.exited(start).success(),
         "should drain disconnected request's work"
     );
 }
 
-#[test]
-fn no_work_needs_no_scheduler_and_registers_nothing() {
-    let identity = IdentityApp::build(
-        Arc::new(nextjs_auction::settings()),
-        IdentityPlatform::default(),
-    )
-    .expect("should build fixture identity");
+#[tokio::test]
+async fn no_work_does_not_reach_scheduler_despite_a_valid_permit() {
+    let fixture = registration_case(true).await;
     assert!(
-        !identity.schedule_after_response(
-            EcContext::default(),
+        fixture.context.has_after_response_permit(),
+        "should hold the original permit so only work is missing"
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = edgezero_core::after_response::AfterResponseHandle::new(RejectingScheduler(
+        Arc::clone(&calls),
+    ));
+    assert!(
+        !fixture.identity.schedule_after_response(
+            fixture.context,
             None,
-            None,
-            HttpClient::with_client(ScriptedHttpClient::forbidding())
+            Some(handle),
+            fixture.client.http_client()
         ),
         "should not register a no-op task"
     );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "should not call the scheduler for absent work"
+    );
+    fixture.client.assert_no_requests();
+    for marker in ["task-started", "probe", "lookup", "writing", "written"] {
+        assert!(
+            !fixture.root.path().join(marker).exists(),
+            "should not produce {marker} without follow-up work"
+        );
+    }
 }
 
 struct RegistrationCase {

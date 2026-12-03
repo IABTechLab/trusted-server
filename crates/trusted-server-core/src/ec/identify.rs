@@ -16,7 +16,7 @@ use crate::openrtb::Eid;
 use crate::settings::Settings;
 
 use super::eid_types::UnixSeconds;
-use super::eids::source_views;
+use super::eids::{StoredRecordPolicy, source_views, stored_record_policy};
 use super::kv::KvIdentityGraph;
 use super::log_id;
 use super::registry::PartnerRegistry;
@@ -99,15 +99,19 @@ pub async fn handle_identify(
                 let now = UnixSeconds::new(current_timestamp());
                 let vendor_denied = partner.owner_vendor_consent_denied(ec_context.consent())
                     || partner.excluded_for(ec_context.consent())
-                    || ec_context.source_opted_out_in_cookies(&partner.source_domain)
-                    || registry.source_owner_opted_out(&partner.source_domain, &entry, now);
+                    || ec_context.source_opted_out_in_cookies(&partner.source_domain);
                 eid = entry
                     .ids
                     .get(&partner.source_domain)
                     .filter(|record| {
                         !vendor_denied
-                            && (!registry.source_has_enabled_provider_owner(&partner.source_domain)
-                                || record.is_provider_written())
+                            && stored_record_policy(
+                                &partner.source_domain,
+                                record,
+                                &entry,
+                                registry,
+                                now,
+                            ) == StoredRecordPolicy::Eligible
                     })
                     .and_then(|record| {
                         source_views(&partner.source_domain, record, partner.openrtb_atype, now)
@@ -1115,7 +1119,11 @@ mod tests {
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
                 .expect("should build registry");
         assert!(
-            registry.mark_provider_owned("ssp.example.com", NonZeroU16::new(9999)),
+            registry.mark_provider_owned(
+                "ssp.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                NonZeroU16::new(9999)
+            ),
             "should mark the source provider-owned"
         );
         let record = || provider_record("live", Expiry::Never);

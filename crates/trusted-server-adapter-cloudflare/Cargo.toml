@@ -53,3 +53,9 @@ name = "deadline-runtime"
 path = "tests/runtime/deadline.rs"
 crate-type = ["cdylib"]
 required-features = ["cloudflare"]
+
+[[example]]
+name = "store-runtime"
+path = "tests/runtime/stores.rs"
+crate-type = ["cdylib"]
+required-features = ["cloudflare"]

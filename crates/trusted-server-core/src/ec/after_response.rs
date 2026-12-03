@@ -242,7 +242,11 @@ mod tests {
             .collect();
         let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
         assert!(
-            registry.mark_provider_owned("ids.example.com", None),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
             "should mark the provider source as owned"
         );
         registry

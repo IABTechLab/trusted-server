@@ -84,6 +84,9 @@ jobs:
           echo "aeeb892f94cf861f5302546faa0bdaa82cc4be30539621299746a6dc011f3b5a  $archive" | sha256sum --check
           tar -xz -C "$RUNNER_TEMP/spin" -f "$archive"
           echo "$RUNNER_TEMP/spin" >> "$GITHUB_PATH"
+      - name: Check smoke cleanup and caller contracts
+        if: matrix.adapter == 'axum'
+        run: node --test scripts/smoke-cleanup.test.mjs scripts/smoke-runners.test.mjs
       - name: Build current production adapter
         shell: bash
         run: |
