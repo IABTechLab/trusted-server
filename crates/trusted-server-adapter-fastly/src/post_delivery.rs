@@ -108,6 +108,7 @@ mod tests {
     use edgezero_adapter_fastly::delivery::DeliveryError;
     use edgezero_core::http::{Method, StatusCode};
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
+    use serde_json::json;
     use trusted_server_core::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink as _};
     use trusted_server_core::ec::EcContext;
     use trusted_server_core::ec::coordinator::transport::MAX_PROVIDER_RESPONSE_BYTES;
@@ -307,7 +308,11 @@ mod tests {
 
     /// Finalize state for a returning browser whose EC row, `ec_id`, the local
     /// store holds.
-    fn returning_reader_state(settings: &Settings, ec_id: &str) -> FinalizeState {
+    fn returning_reader_state(
+        settings: &Settings,
+        ec_id: &str,
+        identity: Arc<IdentityApp>,
+    ) -> FinalizeState {
         let request = edgezero_core::http::request_builder()
             .uri("https://test-publisher.example.com/article")
             .header("cookie", format!("ts-ec={ec_id}"))
@@ -332,8 +337,6 @@ mod tests {
             Some(&geo),
         )
         .expect("should read the reader's EC context");
-        let identity = crate::app::build_identity_app(Arc::new(settings.clone()))
-            .expect("should build identity app");
         let kv = require_identity_graph(&identity).expect("should open the local identity store");
         ec_context.set_kv_snapshot(futures::executor::block_on(kv.load_snapshot(ec_id)));
         FinalizeState {
@@ -352,10 +355,12 @@ mod tests {
     /// [`returning_reader_state`] after finalize confirmed the reader's
     /// navigation, with the after-response pull-sync lookups the entry point
     /// captured for it.
-    fn returning_reader_after_response_state(settings: &Settings, ec_id: &str) -> FinalizeState {
-        let app = crate::app::build_state_from_settings(settings.clone())
-            .expect("should build the app state");
-        let mut state = returning_reader_state(settings, ec_id);
+    fn returning_reader_after_response_state(
+        settings: &Settings,
+        ec_id: &str,
+        identity: Arc<IdentityApp>,
+    ) -> FinalizeState {
+        let mut state = returning_reader_state(settings, ec_id, identity);
         let navigation = edgezero_core::http::request_builder()
             .uri("https://test-publisher.example.com/article")
             .header("sec-fetch-dest", "document")
@@ -366,7 +371,7 @@ mod tests {
             NavigationPermit::classify(&navigation).expect("should permit a navigation"),
         );
         let kv =
-            require_identity_graph(&app.identity).expect("should open the local identity store");
+            require_identity_graph(&state.identity).expect("should open the local identity store");
         let mut response = edgezero_core::http::response_builder()
             .status(StatusCode::OK)
             .body(edgezero_core::body::Body::empty())
@@ -375,7 +380,7 @@ mod tests {
             settings,
             &mut state.ec_state.ec_context,
             Some(&kv),
-            app.identity.partners(),
+            state.identity.partners(),
             &FinalizeRequest {
                 eids_cookie: None,
                 sharedid: &trusted_server_core::ec::sharedid::SharedIdRequest::default(),
@@ -383,10 +388,10 @@ mod tests {
             },
             &mut response,
         ));
-        state.identity = Arc::clone(&app.identity);
         state.after_response = Some(AfterResponseLookups {
             coordinator: Arc::clone(
-                app.identity
+                state
+                    .identity
                     .after_response_identity()
                     .expect("should run pull sync after the response"),
             ),
@@ -413,11 +418,14 @@ mod tests {
             .respond_to(
                 Method::GET,
                 &partner_pull_url(&seeded_ec_id()),
-                ScriptedReply::status(StatusCode::OK).body(r#"{"uid":"example-partner-uid"}"#),
+                ScriptedReply::status(StatusCode::OK)
+                    .body(json!({"uid": "example-partner-uid"}).to_string()),
             );
         let settings = pull_sync_settings();
         let (queue, _body) = queue_with_one_auction(&client);
-        let state = returning_reader_after_response_state(&settings, &seeded_ec_id());
+        let identity = crate::app::build_identity_app(Arc::new(settings.clone()))
+            .expect("should build identity app");
+        let state = returning_reader_after_response_state(&settings, &seeded_ec_id(), identity);
 
         // The origin aborted after the page head was committed.
         handle_delivery(
@@ -472,9 +480,13 @@ mod tests {
         client.respond_to(
             Method::GET,
             &partner_pull_url(&ec_id),
-            ScriptedReply::status(StatusCode::OK).body(r#"{"uid":"synced-uid"}"#),
+            ScriptedReply::status(StatusCode::OK).body(json!({"uid": "synced-uid"}).to_string()),
         );
-        let state = returning_reader_after_response_state(settings, &ec_id);
+        let state = returning_reader_after_response_state(settings, &ec_id, Arc::clone(&identity));
+        assert!(
+            Arc::ptr_eq(&state.identity, &identity),
+            "should retain the seeded identity app through finalization and post-delivery"
+        );
 
         clock.drive(post_delivery_work(
             Some(state),
@@ -500,7 +512,7 @@ mod tests {
         let strict = pull_sync_settings();
         assert!(
             strict.proxy.certificate_check,
-            "should default to verified TLS"
+            "should default certificate_check to true"
         );
         // A live config that still sets `false` loads with a warning and keeps the
         // value, so post-delivery work and the app state built from it receive it.
@@ -555,7 +567,9 @@ mod tests {
         let client = ScriptedHttpClient::forbidding();
         let clock = TestClock::new();
         let settings = pull_sync_settings();
-        let state = returning_reader_state(&settings, &seeded_ec_id());
+        let identity = crate::app::build_identity_app(Arc::new(settings.clone()))
+            .expect("should build identity app");
+        let state = returning_reader_state(&settings, &seeded_ec_id(), identity);
         let mut state = Some(state);
 
         handle_delivery(
