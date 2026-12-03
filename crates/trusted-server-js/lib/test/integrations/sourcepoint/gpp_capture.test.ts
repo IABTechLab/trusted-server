@@ -572,9 +572,9 @@ describe('Sourcepoint GPP cookie bridge', () => {
     expect(cookie('__gpp')).toBe('synthetic-gpp-existing');
     expect(cookie('__gpp_sid')).toBe('7');
     expect(cookie('_ts_gpp_src')).toBe('sp');
-    expect(postedSnapshots()).toEqual([
-      { gppString: 'synthetic-gpp-existing', applicableSections: [7] },
-    ]);
+    // The page request already carried this mirror, so the unchanged ready
+    // snapshot is not re-sent.
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('keeps existing Sourcepoint cookies and posts no null snapshot on a synchronous 1.1 ping return', async () => {
@@ -603,8 +603,61 @@ describe('Sourcepoint GPP cookie bridge', () => {
     expect(cookie('__gpp')).toBe('synthetic-gpp-existing');
     expect(cookie('__gpp_sid')).toBe('7');
     expect(cookie('_ts_gpp_src')).toBe('sp');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not re-post an unchanged mirror on a later page view', async () => {
+    document.cookie = '__gpp=synthetic-gpp-allow; Path=/';
+    document.cookie = '__gpp_sid=7; Path=/';
+    document.cookie = '_ts_gpp_src=sp; Path=/';
+    target.__gpp = cmp().api;
+    module = await import('../../../src/integrations/sourcepoint');
+    window.dispatchEvent(new Event('focus'));
+    expect(cookie('__gpp')).toBe('synthetic-gpp-allow');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not re-post an unchanged localStorage mirror on a later page view', async () => {
+    document.cookie = '__gpp=synthetic-gpp-allow; Path=/';
+    document.cookie = '__gpp_sid=7; Path=/';
+    document.cookie = '_ts_gpp_src=sp; Path=/';
+    localStorage.setItem(
+      '_sp_user_consent_fixture',
+      JSON.stringify({ gppData: { gppString: 'synthetic-gpp-allow', applicableSections: [7] } })
+    );
+    module = await import('../../../src/integrations/sourcepoint');
+    expect(cookie('__gpp')).toBe('synthetic-gpp-allow');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('posts a decision that differs from the mirror the page request carried', async () => {
+    document.cookie = '__gpp=synthetic-gpp-allow; Path=/';
+    document.cookie = '__gpp_sid=7; Path=/';
+    document.cookie = '_ts_gpp_src=sp; Path=/';
+    target.__gpp = cmp(ready('synthetic-gpp-allow', [7, 22])).api;
+    module = await import('../../../src/integrations/sourcepoint');
+    expect(cookie('__gpp_sid')).toBe('7,22');
     expect(postedSnapshots()).toEqual([
-      { gppString: 'synthetic-gpp-existing', applicableSections: [7] },
+      { gppString: 'synthetic-gpp-allow', applicableSections: [7, 22] },
+    ]);
+  });
+
+  it('retries an unconfirmed change on a later focus even though the mirror matches', async () => {
+    document.cookie = '__gpp=synthetic-gpp-allow; Path=/';
+    document.cookie = '__gpp_sid=7; Path=/';
+    document.cookie = '_ts_gpp_src=sp; Path=/';
+    fetchMock.mockResolvedValueOnce({ status: 503, body: null } as Response);
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    module = await import('../../../src/integrations/sourcepoint');
+    vendor.change(ready('synthetic-gpp-opt-out', [7]));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    window.dispatchEvent(new Event('focus'));
+    expect(cookie('__gpp')).toBe('synthetic-gpp-opt-out');
+    expect(postedSnapshots()).toEqual([
+      { gppString: 'synthetic-gpp-opt-out', applicableSections: [7] },
+      { gppString: 'synthetic-gpp-opt-out', applicableSections: [7] },
     ]);
   });
 
