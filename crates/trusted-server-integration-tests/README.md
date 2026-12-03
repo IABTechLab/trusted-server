@@ -181,10 +181,11 @@ these DE and US cases remain Unknown on that path. The shared table records
 this producer difference explicitly. Fastly continues to use its local lookup.
 
 The mapped Fastly test also explicitly pins a known deferred exception: a
-no-location document whose origin supplies `x-geo-country: DE` and
-`x-geo-region: BE` currently retains those headers alongside
+no-location document whose origin supplies `x-geo-country: US` and
+`x-geo-region: WY` currently retains those headers alongside
 `x-geo-info-available: false`. EC/auction assertions still require Unknown and
-no outbound device geo. This is the
+no outbound device geo. Stale US/WY would admit a no-signal auction, so the
+probe distinguishes admission based on stale headers from Unknown. This is the
 [#1532 deferral](https://github.com/IABTechLab/trusted-server/pull/1532#discussion_r4569600903),
 not an ignored failing test; a future header-clearing fix must update the
 passing current-behavior assertion deliberately. Repository browser/CMP/auction

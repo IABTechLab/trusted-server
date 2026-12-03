@@ -233,7 +233,6 @@ impl AxumAdapter {
             .get(header::CACHE_CONTROL)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let headers = response.headers().clone();
         let edge_cache_headers_present = [
             "surrogate-control",
             "cdn-cache-control",
@@ -258,8 +257,6 @@ impl AxumAdapter {
             .expect("should consume the complete publisher response")
             .to_vec();
         ApiObservation {
-            headers,
-            bids: Vec::new(),
             response: Observation {
                 status,
                 cookies,

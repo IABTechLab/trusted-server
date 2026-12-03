@@ -132,7 +132,18 @@ fn settings() -> Settings {
     )
     .expect("should parse conformance settings");
     configure_http_fixture(&mut settings);
+    settings.trusted_client_ip = Some(TrustedClientIpConfig {
+        ip_header: "x-example-reader-ip".to_owned(),
+        auth_header: "x-example-reader-auth".to_owned(),
+        shared_secret: Redacted::new("fictional-shared-secret-0123456789".to_owned()),
+    });
     settings
+}
+
+struct Execution {
+    observation: ApiObservation,
+    headers: edgezero_core::http::HeaderMap,
+    bids: Vec<serde_json::Value>,
 }
 
 struct FastlyAdapter {
@@ -172,7 +183,7 @@ impl FastlyAdapter {
 
 impl Adapter for FastlyAdapter {
     fn navigate(&mut self, navigation: &Navigation) -> Observation {
-        self.execute(navigation, None, None).response
+        self.execute(navigation, None, None).observation.response
     }
 
     fn exchange(&mut self, request: &ApiRequest) -> ApiObservation {
@@ -184,6 +195,7 @@ impl Adapter for FastlyAdapter {
             Some(request),
             None,
         )
+        .observation
     }
 }
 
@@ -193,7 +205,7 @@ impl FastlyAdapter {
         navigation: &Navigation,
         api: Option<&ApiRequest>,
         geo_request: Option<&Exchange<'_>>,
-    ) -> ApiObservation {
+    ) -> Execution {
         let before_requests = self.origin.requests().len();
         if let Some(api) = api.filter(|_| geo_request.is_none() || !self.geo_configured) {
             let mut configured = self.settings.clone();
@@ -201,11 +213,6 @@ impl FastlyAdapter {
             configured.ec.ec_store = api.store_enabled.then(|| "trusted_server_kv".to_owned());
             if geo_request.is_some() {
                 geo_consent::configure(&mut configured);
-                configured.trusted_client_ip = Some(TrustedClientIpConfig {
-                    ip_header: "x-example-reader-ip".to_owned(),
-                    auth_header: "x-example-reader-auth".to_owned(),
-                    shared_secret: Redacted::new("fictional-shared-secret-0123456789".to_owned()),
-                });
             }
             let _guard = StoreGuard::install(&self.store);
             self.retained = assemble_app_with_middleware(configured, RuntimeTlsJa4)
@@ -242,8 +249,8 @@ impl FastlyAdapter {
                     .header("cloudflare-cdn-cache-control", "public, max-age=600");
                 let reply = if self.stale_origin_geo {
                     reply
-                        .header("x-geo-country", "DE")
-                        .header("x-geo-region", "BE")
+                        .header("x-geo-country", "US")
+                        .header("x-geo-region", "WY")
                 } else {
                     reply
                 };
@@ -326,15 +333,8 @@ impl FastlyAdapter {
         // replaces only the values Viceroy cannot supply: a routable client IP,
         // its geo result and, where the scenario has one, the runtime TLS JA4
         // that `RuntimeTlsJa4` records in EdgeZero's ingress.
-        let mut producer_settings = self.settings.clone();
-        if geo_request.is_some() {
-            producer_settings.trusted_client_ip = Some(TrustedClientIpConfig {
-                ip_header: "x-example-reader-ip".to_owned(),
-                auth_header: "x-example-reader-auth".to_owned(),
-                shared_secret: Redacted::new("fictional-shared-secret-0123456789".to_owned()),
-            });
-        }
-        let mut values = ClientRequestValues::read(&mut request, &producer_settings, false);
+        let producer_settings = &self.settings;
+        let mut values = ClientRequestValues::read(&mut request, producer_settings, false);
         let ip = Some("192.0.2.7".parse().expect("should parse fixture IP"));
         if geo_request.is_none() {
             values.client_info = ClientInfo {
@@ -368,7 +368,7 @@ impl FastlyAdapter {
                 TrustedServerApp::stores(),
                 request,
                 |_request, extensions| {
-                    values.prepare(extensions, &producer_settings, &queue);
+                    values.prepare(extensions, producer_settings, &queue);
                     // A known non-browser API client sends a browser
                     // User-Agent over a non-browser TLS stack, whose runtime
                     // JA4 the shared gate refuses. Geo consent requests model
@@ -452,7 +452,7 @@ impl FastlyAdapter {
             )
         });
         handle_delivery(delivery, &counters, |_| {});
-        ApiObservation {
+        Execution {
             headers: headers.expect("should capture finalized headers"),
             bids: self.origin.requests()[before_requests..]
                 .iter()
@@ -461,10 +461,12 @@ impl FastlyAdapter {
                     serde_json::from_slice(&request.body).expect("should record OpenRTB")
                 })
                 .collect(),
-            response: observation.expect("should deliver a finalized response"),
-            origin_requests: self.origin.requests().len() - before_requests,
-            cache_control,
-            edge_cache_headers_present,
+            observation: ApiObservation {
+                response: observation.expect("should deliver a finalized response"),
+                origin_requests: self.origin.requests().len() - before_requests,
+                cache_control,
+                edge_cache_headers_present,
+            },
         }
     }
 }
@@ -485,7 +487,7 @@ fn identity_conformance_fastly() {
     verify_failed_ec_creation(&mut adapter, &store);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Forwarding {
     Trusted,
     DuplicatedIp,
@@ -493,6 +495,14 @@ enum Forwarding {
     MalformedIp,
     MissingAuth,
     Ipv6,
+}
+
+fn mapped_ip(name: &str) -> String {
+    let index = geo_consent::LOCATIONS
+        .iter()
+        .position(|row| row.name == name)
+        .expect("should find mapped geo row");
+    format!("192.0.2.{}", index + 1)
 }
 
 impl geo_consent::Adapter for FastlyAdapter {
@@ -508,50 +518,43 @@ impl geo_consent::Adapter for FastlyAdapter {
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value))
             .collect();
-        let index = geo_consent::LOCATIONS
-            .iter()
-            .position(|location| location.name == request.location.name)
-            .expect("should find shared geo row");
+        let trust = self
+            .settings
+            .trusted_client_ip
+            .as_ref()
+            .expect("should share fixture trust configuration with ingress and assembly");
+        let ip_header = &trust.ip_header;
+        let auth_header = &trust.auth_header;
+        let reader_ip = mapped_ip(request.location.name);
+        let other_ip = mapped_ip("jp");
+        api.headers.push((ip_header.clone(), reader_ip.clone()));
         api.headers.push((
-            "x-example-reader-ip".to_owned(),
-            format!("192.0.2.{}", index + 1),
-        ));
-        api.headers.push((
-            "x-example-reader-auth".to_owned(),
+            auth_header.clone(),
             if request.location.source == Source::Untrusted {
                 "forged"
             } else {
-                "fictional-shared-secret-0123456789"
+                trust.shared_secret.expose()
             }
             .to_owned(),
         ));
         match self.forwarding {
             Forwarding::Trusted => {}
-            Forwarding::DuplicatedIp => api
+            Forwarding::DuplicatedIp => api.headers.push((ip_header.clone(), other_ip)),
+            Forwarding::DuplicatedAuth => api
                 .headers
-                .push(("x-example-reader-ip".to_owned(), "198.51.100.7".to_owned())),
-            Forwarding::DuplicatedAuth => api.headers.push((
-                "x-example-reader-auth".to_owned(),
-                "fictional-shared-secret-0123456789".to_owned(),
-            )),
+                .push((auth_header.clone(), trust.shared_secret.expose().to_owned())),
             Forwarding::MalformedIp => {
+                api.headers.retain(|(name, _)| name != ip_header);
                 api.headers
-                    .retain(|(name, _)| name != "x-example-reader-ip");
-                api.headers.push((
-                    "x-example-reader-ip".to_owned(),
-                    "192.0.2.3, 198.51.100.7".to_owned(),
-                ));
+                    .push((ip_header.clone(), format!("{reader_ip}, {other_ip}")));
             }
-            Forwarding::MissingAuth => api
-                .headers
-                .retain(|(name, _)| name != "x-example-reader-auth"),
+            Forwarding::MissingAuth => api.headers.retain(|(name, _)| name != auth_header),
             Forwarding::Ipv6 => {
+                api.headers.retain(|(name, _)| name != ip_header);
                 api.headers
-                    .retain(|(name, _)| name != "x-example-reader-ip");
+                    .push((ip_header.clone(), "2001:db8::7".to_owned()));
                 api.headers
-                    .push(("x-example-reader-ip".to_owned(), "2001:db8::7".to_owned()));
-                api.headers
-                    .push(("x-forwarded-for".to_owned(), "192.0.2.1".to_owned()));
+                    .push(("x-forwarded-for".to_owned(), mapped_ip("de")));
             }
         }
         api.body = request.body();
@@ -562,7 +565,7 @@ impl geo_consent::Adapter for FastlyAdapter {
         };
         let result = self.execute(&Navigation::default(), Some(&api), Some(request));
         Observed {
-            status: result.response.status,
+            status: result.observation.response.status,
             headers: result.headers,
             bids: result.bids,
         }
@@ -668,7 +671,8 @@ fn verify_country_only_consent_rules() {
 
 fn verify_deferred_stale_origin_headers(adapter: &mut FastlyAdapter) {
     // Pin today's deferred response-header behavior, while proving that neither
-    // consent decision consumes these stale origin facts. A future clearing
+    // consent decision consumes these stale origin facts. US/WY would admit a
+    // no-signal auction, unlike Unknown. A future clearing
     // fix must update this assertion deliberately. Deferral:
     // https://github.com/IABTechLab/trusted-server/pull/1532#discussion_r4569600903
     adapter.stale_origin_geo = true;
@@ -699,7 +703,7 @@ fn verify_deferred_stale_origin_headers(adapter: &mut FastlyAdapter) {
                 .headers
                 .get("x-geo-country")
                 .and_then(|value| value.to_str().ok()),
-            Some("DE"),
+            Some("US"),
             "should explicitly preserve deferred origin country behavior"
         );
         assert_eq!(
@@ -707,7 +711,7 @@ fn verify_deferred_stale_origin_headers(adapter: &mut FastlyAdapter) {
                 .headers
                 .get("x-geo-region")
                 .and_then(|value| value.to_str().ok()),
-            Some("BE"),
+            Some("WY"),
             "should explicitly preserve deferred origin region behavior"
         );
         assert!(
@@ -717,7 +721,7 @@ fn verify_deferred_stale_origin_headers(adapter: &mut FastlyAdapter) {
         assert_eq!(
             result.bids.len(),
             usize::from(signal == geo_consent::Signal::Purpose1),
-            "should apply Unknown auction policy despite stale origin country"
+            "should apply Unknown auction policy despite stale origin country: {signal:?}"
         );
         for bid in result.bids {
             assert!(
@@ -755,25 +759,25 @@ fn geo_consent_fastly_forwarding() {
                 );
                 assert!(
                     result.status.is_success(),
-                    "should accept rejected forwarding input without crashing"
+                    "should accept rejected forwarding input without crashing: {forwarding:?} {signal:?} {kind:?}"
                 );
                 assert_eq!(
                     result.headers["x-geo-info-available"], "false",
-                    "should have no location when rejected forwarding leaves no peer IP"
+                    "should have no location when rejected forwarding leaves no peer IP: {forwarding:?} {signal:?} {kind:?}"
                 );
                 assert!(
                     !result.headers.contains_key("set-cookie"),
-                    "should not create EC without trusted location"
+                    "should not create EC without trusted location: {forwarding:?} {signal:?} {kind:?}"
                 );
                 assert_eq!(
                     result.bids.len(),
                     usize::from(signal == geo_consent::Signal::Purpose1),
-                    "should apply Unknown auction policy"
+                    "should apply Unknown auction policy: {forwarding:?} {signal:?} {kind:?}"
                 );
                 for bid in result.bids {
                     assert!(
                         bid["device"]["geo"].is_null(),
-                        "should not export forged location"
+                        "should not export forged location: {forwarding:?} {signal:?} {kind:?}"
                     );
                 }
             }

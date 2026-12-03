@@ -78,6 +78,13 @@ async fn real_celld_provider_prepares_from_published_envelope_and_fails_closed_o
 /// the TSJS handler answers an unknown bundle hash with `404`.
 const GEO_ROUTE: &str = "/static/tsjs=0000000000000000";
 
+// These wire diagnostics come from the pinned EdgeZero Axum adapter's
+// dev_server.rs: log_native_lifecycle and the listener bind error mapping.
+// Check both contracts when updating the dependency; HTTP readiness alone
+// cannot prove which child owns a listener after a port-allocation race.
+const READY_EVENT: &str = "event=lifecycle phase=ready reason=ready";
+const BIND_IN_USE: &str = "startup bind: listener: address in use";
+
 struct ServerFixture {
     root: PathBuf,
     addr: SocketAddr,
@@ -433,7 +440,7 @@ impl ServerFixture {
                 String::new()
             };
             if status.is_some()
-                && diagnostic.contains("startup bind: listener: address in use")
+                && diagnostic.contains(BIND_IN_USE)
                 && retries < 4
                 && Instant::now() < deadline
             {
@@ -467,16 +474,14 @@ impl ServerFixture {
             );
             assert!(
                 Instant::now() < deadline,
-                "should become ready within the test bound: address={} attempt={} elapsed={:?}; {}",
+                "should observe child diagnostic {READY_EVENT:?} and HTTP readiness within the test bound: address={} attempt={} elapsed={:?}; {}",
                 self.addr,
                 retries + 1,
                 started.elapsed(),
                 self.diagnostics()
             );
             // Readiness belongs to this child, not whichever process won the port.
-            if self
-                .diagnostics()
-                .contains("event=lifecycle phase=ready reason=ready")
+            if self.diagnostics().contains(READY_EVENT)
                 && let Ok(response) = self.get("/ready")
             {
                 assert!(
@@ -485,7 +490,7 @@ impl ServerFixture {
                 );
                 assert!(
                     Instant::now() < deadline,
-                    "should become ready within the test bound: address={} attempt={} elapsed={:?}; {}",
+                    "should observe child diagnostic {READY_EVENT:?} and HTTP readiness within the test bound: address={} attempt={} elapsed={:?}; {}",
                     self.addr,
                     retries + 1,
                     started.elapsed(),
@@ -1238,10 +1243,18 @@ mod managed_geo_consumers {
                 geo_consent::Signal::Purpose1,
                 geo_consent::Signal::Denied,
             ] {
-                let mut request = client.post(format!("http://{}/auction", server.addr))
-                    .header("host", "publisher.example.com")
-                    .header("cookie", signal.cookie())
-                    .json(&json!({"adUnits":[{"code":"example-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]}));
+                let exchange = geo_consent::Exchange {
+                    location,
+                    signal,
+                    kind: geo_consent::Kind::Auction,
+                    ec: None,
+                };
+                let (method, path) = exchange.target();
+                let mut request = client.request(method, format!("http://{}{path}", server.addr));
+                for (name, value) in exchange.headers() {
+                    request = request.header(name, value);
+                }
+                request = request.body(exchange.body());
                 if let Some(country) = location.country {
                     request = request.header("cloudfront-viewer-country", country);
                 }
@@ -1260,70 +1273,35 @@ mod managed_geo_consumers {
                     "should accept {} {signal:?}",
                     location.name
                 );
+                let response_status = response.status();
                 let headers = response.headers().clone();
                 let body: Value = response
                     .json()
                     .expect("should consume real process auction response");
-                let located = location.policy != geo_consent::Policy::Unknown;
-                assert_eq!(
-                    headers["x-geo-info-available"],
-                    if located { "true" } else { "false" },
-                    "should expose real managed outcome for {}",
-                    location.name
-                );
-                let allowed = signal != geo_consent::Signal::Denied
-                    && (signal == geo_consent::Signal::Purpose1
-                        || !matches!(
-                            location.policy,
-                            geo_consent::Policy::Gdpr | geo_consent::Policy::Unknown
-                        ));
-                if allowed {
+                let mut bids = Vec::new();
+                if exchange.expects_dispatch() {
                     assert_bid(&body);
                     let captured = upstream.receive();
                     assert_eq!(
                         captured.path, "/bid",
                         "should capture actual bidder dispatch"
                     );
-                    let outgoing: Value = serde_json::from_slice(&captured.body)
-                        .expect("should capture process OpenRTB");
-                    let country = located.then(|| {
-                        location
-                            .country
-                            .expect("should have located country")
-                            .to_ascii_uppercase()
-                    });
-                    let region = located
-                        .then(|| location.region.map(str::to_ascii_uppercase))
-                        .flatten();
-                    assert_eq!(
-                        outgoing["device"]["geo"]["country"].as_str(),
-                        country.as_deref(),
-                        "should export real process country for {}",
-                        location.name
-                    );
-                    assert_eq!(
-                        outgoing["device"]["geo"]["region"].as_str(),
-                        region.as_deref(),
-                        "should export real process region for {}",
-                        location.name
-                    );
-                    assert_eq!(
-                        headers
-                            .get("x-geo-country")
-                            .and_then(|value| value.to_str().ok()),
-                        country.as_deref(),
-                        "should expose same response country"
-                    );
-                    assert_eq!(
-                        headers
-                            .get("x-geo-region")
-                            .and_then(|value| value.to_str().ok()),
-                        region.as_deref(),
-                        "should expose same response region"
+                    bids.push(
+                        serde_json::from_slice(&captured.body)
+                            .expect("should capture process OpenRTB"),
                     );
                 } else {
                     assert_denied(&body, &upstream);
                 }
+                geo_consent::verify_auction(
+                    &exchange,
+                    &geo_consent::Observed {
+                        status: response_status,
+                        headers,
+                        bids,
+                    },
+                    true,
+                );
             }
         }
         for server in [&mut accepted, &mut untrusted, &mut unselected] {

@@ -176,6 +176,12 @@ pub enum Consent {
 /// ```
 #[must_use]
 pub fn tcf_consent_cookie(granted: bool) -> String {
+    // Identity fixtures authorize both storage and EID persistence.
+    tcf_cookie_with_purposes(if granted { 0x90 } else { 0 })
+}
+
+/// Encodes current TCF timestamps and the first eight purpose consent bits.
+pub(super) fn tcf_cookie_with_purposes(purposes: u8) -> String {
     let mut core = [0_u8; 32];
     // TCF v2, followed by current Created and LastUpdated decisecond fields.
     core[0] = 2 << 2;
@@ -187,8 +193,7 @@ pub fn tcf_consent_cookie(granted: bool) -> String {
             }
         }
     }
-    // Purpose 1 and Purpose 4 authorize storage and EID persistence.
-    core[19] = if granted { 0x90 } else { 0 };
+    core[19] = purposes;
     format!("euconsent-v2={}", URL_SAFE_NO_PAD.encode(core))
 }
 
@@ -531,11 +536,16 @@ fn assert_created(response: &Observation, store: &RecordingStore) -> String {
 }
 
 /// The reader's EC cookie state after applying each response's expiry directives.
-struct IdentityJar(Option<String>);
+pub(super) struct IdentityJar(pub(super) Option<String>);
 
 impl IdentityJar {
     fn apply(&mut self, response: &Observation) {
-        for raw in ec_cookies(response) {
+        self.apply_cookies(&response.cookies);
+    }
+
+    /// Applies response EC cookies in order, using browser expiry precedence.
+    pub(super) fn apply_cookies(&mut self, cookies: &[String]) {
+        for raw in cookies.iter().filter(|raw| raw.starts_with("ts-ec=")) {
             let cookie = Cookie::parse(raw).expect("should parse the response EC cookie");
             // Max-Age takes precedence over Expires, as in a browser cookie jar.
             let expired = cookie.max_age().map_or_else(
@@ -764,10 +774,6 @@ impl ApiRequest {
 
 /// Final response and the capturing publisher's observed request count.
 pub struct ApiObservation {
-    /// Finalized response headers for geo conformance.
-    pub headers: http::HeaderMap,
-    /// Actual outbound bidder payloads for geo conformance.
-    pub bids: Vec<serde_json::Value>,
     /// Fully consumed response.
     pub response: Observation,
     /// Outbound requests received by the publisher origin.
