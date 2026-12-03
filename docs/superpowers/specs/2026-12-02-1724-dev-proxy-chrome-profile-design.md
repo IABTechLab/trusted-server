@@ -534,3 +534,16 @@ Examples use `example-publisher.com` and `example.net` hosts.
 - Named profiles resolved under the dev-proxy data directory.
 - A `ts audit` option to reuse a kept profile.
 - JSON or machine-readable startup output.
+
+## Review log
+
+- Round 1, independent Pi review on `openai-codex/gpt-6.2-sol` of the spec, plan
+  and implementation against source, 2026-12-02. Found that Chrome writes
+  `DevToolsActivePort` only for port `0`, confirmed against Chromium 155 and 158
+  source and a local headless run, so a fixed debug port never finished startup.
+  Also found a `..` path that escaped the default-directory check, unnoticed
+  startup exits for profile-only launches, readiness that another Chrome could
+  satisfy, Ctrl-C skipping cleanup during the wait, and a proof fixture that
+  could pass without cookie persistence. All were fixed. The spec now describes
+  readiness from the spawned process, the default check after directory
+  creation, and Ctrl-C during launch.
