@@ -5,7 +5,7 @@ stores that EdgeZero prepares: local files for development, or AWS AppConfig
 and Secrets Manager in production. A store the selected provider cannot prepare
 stops the process with a non-zero exit before the port opens. A missing or
 invalid config value or secret leaves the process listening with the failure
-router: `/health` stays `200`, and `/ready` and every route answer `503`. On
+router: `/health` stays `200`, and `/ready` and ordinary supported routes answer `503`. On
 SIGTERM the server stops accepting connections and finishes in-flight requests
 within a configured grace.
 
@@ -14,7 +14,9 @@ The adapter uses the workspace EdgeZero pin; see
 
 ## Run locally
 
-From the repository root, with `ts` built from this checkout:
+Use a fresh, disposable checkout with `ts` built from that checkout. The commands
+below replace `trusted-server.toml` and publish local state in `.edgezero`; do not
+run them over existing operator configuration. From that checkout’s root:
 
 ```sh
 cp trusted-server.example.toml trusted-server.toml

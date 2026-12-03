@@ -1,5 +1,7 @@
 //! Subprocess acceptance for strict native startup and managed TS requests.
 
+#[path = "fixtures/native/listener.rs"]
+mod listener;
 #[path = "fixtures/native/origin.rs"]
 mod origin;
 #[path = "fixtures/native/proxy.rs"]
@@ -22,6 +24,8 @@ use trusted_server_core::config_payload::{
     CONFIG_BLOB_KEY, DEFAULT_CONFIG_STORE_ID, VerifiedConfigBlob,
 };
 use trusted_server_core::test_support::nextjs_auction;
+
+use listener::connected_to_listener;
 
 const ADMIN_PASSWORD: &str = "native-admin-password-32-bytes-example";
 const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
@@ -285,7 +289,7 @@ impl Running {
         log
     }
 
-    fn rejected(&mut self, diagnostic: &str) -> String {
+    fn rejected(&mut self, diagnostic: &str) {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let listener_reachable =
@@ -304,7 +308,7 @@ impl Running {
                     "should report {diagnostic}: {log}"
                 );
                 assert_no_secrets(&log);
-                return log;
+                return;
             }
             assert!(
                 Instant::now() < deadline,
@@ -318,7 +322,7 @@ impl Running {
 
 impl Running {
     /// Stops the server, then checks everything it logged for secret values.
-    fn assert_logs_hold_no_secrets(&mut self) {
+    fn stop_and_assert_no_secret_logs(&mut self) {
         self.child.kill().expect("should stop the running server");
         self.child.wait().expect("should reap the running server");
         assert_no_secrets(&self.log());
@@ -369,13 +373,6 @@ fn port_reservation_does_not_listen() {
         TcpStream::connect_timeout(&address, Duration::from_millis(30)).is_err(),
         "should allocate a fixture port without creating a listener seen by startup probes"
     );
-}
-
-fn connected_to_listener(stream: &TcpStream) -> bool {
-    // Linux can self-connect when an ephemeral source port equals the target.
-    // That connection has no listener; a real listener has distinct endpoints.
-    stream.local_addr().expect("should read probe source")
-        != stream.peer_addr().expect("should read probe peer")
 }
 
 #[test]
@@ -498,7 +495,7 @@ fn prepared_envelope_serves_real_health_tsjs_and_rewritten_page() {
         successful_body(response).len() > 100,
         "should serve embedded bundle, not an empty router"
     );
-    app.assert_logs_hold_no_secrets();
+    app.stop_and_assert_no_secret_logs();
 }
 
 #[test]
@@ -1025,7 +1022,7 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
         "should never deliver the aborted upload as a complete action"
     );
     drop(received);
-    app.assert_logs_hold_no_secrets();
+    app.stop_and_assert_no_secret_logs();
 }
 
 /// The ordinary origin above checks wire contracts, not a real Next.js runtime.
