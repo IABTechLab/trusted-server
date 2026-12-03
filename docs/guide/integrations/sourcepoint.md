@@ -95,7 +95,7 @@ rewrite_sdk = false
 
 The browser module observes the publisher's existing `__gpp` API. With API 1.1 it subscribes to events and reads callback `ping` snapshots only when `signalStatus` is `ready`. With API 1.0 it uses synchronous `ping` and `getGPPData`. It observes late SDK publication without polling, removes replaced listeners, and ignores superseded asynchronous reads. It does not install a CMP or infer permission from Sourcepoint's accept-all flags.
 
-Actual applicable GPP signals become host-scoped, Secure, SameSite=Lax session cookies named `__gpp` and `__gpp_sid`. The `_ts_gpp_src=sp` marker identifies cookies maintained by this integration. Unready or unusable API state clears only Sourcepoint-owned mirrors. Cookies owned by another writer are not overwritten or cleared. The older localStorage formats remain a compatibility fallback only when no GPP API exists.
+Actual applicable GPP signals become host-scoped, Secure, SameSite=Lax session cookies named `__gpp` and `__gpp_sid`. The `_ts_gpp_src=sp` marker identifies cookies maintained by this integration. A ready CMP with no usable GPP data, a failed GPP command or a removed API clears only Sourcepoint-owned mirrors. While the CMP is a stub, loading or not ready, the last mirrored decision stays in place. Cookies owned by another writer are not overwritten or cleared. The older localStorage formats remain a compatibility fallback only when no GPP API exists.
 
 ```mermaid
 flowchart TD
@@ -112,7 +112,7 @@ The endpoint never creates or recovers identities, ingests EIDs, or restores a r
 
 Only `204` confirms processing; generic publisher `200` responses do not. Store absence or a failed withdrawal write returns `503`. Responses are private and no-store. Fastly uses its EC identity graph; native reconciliation requires native EC persistence. Adapters without an identity graph reserve the path and report failure rather than forwarding its payload to the publisher. Network failures are reported without logging consent values and can retry on a later CMP or focus event.
 
-The browser module posts snapshots only when the deployment has an EC identity graph. Trusted Server sets `syncConsent` in `window.__tsjs_sourcepoint` from the adapter's record store, with no separate setting. Without an identity graph, such as on Cloudflare and Spin today, the module still mirrors consent cookies but sends no `/_ts/consent` request. Reload already-open pages to load the new observer. Validate actual CMP readiness, same-tab opt-out, the backing tombstone, and EC expiry on the reconciliation response before treating withdrawal as verified.
+The browser module posts snapshots only when the deployment has an EC identity graph. Trusted Server sets `syncConsent` in `window.__tsjs_sourcepoint` from the adapter's record store, with no separate setting. Without an identity graph, such as on Cloudflare and Spin today, the module still mirrors consent cookies but sends no `/_ts/consent` request. A decision equal to the Sourcepoint-owned mirror the page request already carried is not re-sent, because that navigation already reconciled it; a failed update is retried on a later CMP or focus event. Reload already-open pages to load the new observer. Validate actual CMP readiness, same-tab opt-out, the backing tombstone, and EC expiry on the reconciliation response before treating withdrawal as verified.
 
 ## Cookie Forwarding and Caching
 

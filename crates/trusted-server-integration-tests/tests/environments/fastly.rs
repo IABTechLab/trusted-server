@@ -32,10 +32,6 @@ impl GuestStdout {
 }
 
 impl RuntimeEnvironment for FastlyViceroy {
-    fn health_check_path(&self) -> &str {
-        "/ready"
-    }
-
     fn id(&self) -> &'static str {
         "fastly"
     }
@@ -127,7 +123,7 @@ impl FastlyViceroy {
             _runtime_config: runtime_config,
         };
 
-        super::wait_for_ready(&base_url, self.health_check_path(), false)?;
+        super::wait_for_ready(&base_url)?;
 
         Ok((
             RuntimeProcess {
