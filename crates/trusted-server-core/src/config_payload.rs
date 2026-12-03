@@ -100,6 +100,32 @@ impl VerifiedConfigBlob {
     ///
     /// # Errors
     /// Returns a configuration error for malformed secret paths or references.
+    ///
+    /// # Examples
+    ///
+    /// Inspect field paths without logging reference keys or resolved values.
+    ///
+    /// ```
+    /// use edgezero_core::blob_envelope::BlobEnvelope;
+    /// use trusted_server_core::config_payload::VerifiedConfigBlob;
+    /// use trusted_server_core::redacted::Redacted;
+    /// use trusted_server_core::settings::Settings;
+    ///
+    /// let mut settings = Settings::default();
+    /// settings.publisher.proxy_secret = Redacted::new("example-proxy-reference".to_owned());
+    /// settings.ec.passphrase = Redacted::new("example-cookie-reference".to_owned());
+    /// for handler in &mut settings.handlers {
+    ///     handler.password = Redacted::new("example-handler-reference".to_owned());
+    /// }
+    /// let envelope = BlobEnvelope::new(
+    ///     serde_json::to_value(settings).expect("should serialize fictional references"),
+    ///     "2026-01-01T00:00:00Z".to_owned(),
+    /// );
+    /// let encoded = serde_json::to_string(&envelope).expect("should encode the envelope");
+    /// let blob = VerifiedConfigBlob::parse(&encoded).expect("should verify the envelope");
+    /// let references = blob.required_secret_references().expect("should collect field paths");
+    /// assert!(references.values().flatten().any(|path| path == "publisher.proxy_secret"));
+    /// ```
     pub fn required_secret_references(
         &self,
     ) -> Result<BTreeMap<String, BTreeSet<String>>, Report<TrustedServerError>> {

@@ -48,7 +48,11 @@ belong in logs; public failures contain only `Service Unavailable\n`. The
 malformed-envelope case injects a literal `{` at the runtime config boundary.
 The invalid-settings case sets `publisher.domain` to the empty string and
 reconstructs a valid-integrity envelope, separating settings validation from
-envelope parsing.
+envelope parsing. A fresh malformed-envelope run with ordinary logging Off
+must still emit its actionable boot diagnostic. An otherwise valid legacy
+certificate-setting envelope supplies a separate ordinary-warning control:
+visible at Info, suppressed at Off. These inputs reach each runtime through
+its actual logging configuration channel.
 
 Probes bypass catch-all authentication and configured response headers and do
 not forward to the origin. An ordinary protected route must still challenge,
@@ -57,8 +61,44 @@ expected URL rewrite. A green probe cannot replace that publisher control.
 
 Set `SMOKE_ARTIFACT_DIR` to preserve synthetic fixture logs and HTTP response
 captures before temporary-workspace cleanup. Config envelopes, secret fixture
-files, and ambient environment files are excluded; default cleanup still runs.
+files, and ambient environment files are excluded. Retention failure is reported
+and cannot prevent workspace removal or replace an existing failure status;
+retention failure after an otherwise successful smoke still fails the run.
 The health/startup CI workflow uploads these captures on failure.
+
+## Request-store runtime checks
+
+The retained examples compile the production adapter modules and build request
+services through the real EdgeZero dispatch path. Build them from the repository
+root, then use the pinned runtimes:
+
+```bash
+cargo build --locked -p trusted-server-adapter-spin --example store-runtime --target wasm32-wasip1 --features spin
+node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"
+cargo build --locked -p trusted-server-adapter-cloudflare --example store-runtime --target wasm32-unknown-unknown --features cloudflare
+node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)"
+node --test scripts/test-runtime-stores.test.mjs
+```
+
+Cloudflare also requires the Cargo.lock `wasm-bindgen` executable. Pass
+`--wasm-bindgen <executable>` or `--target-dir <directory>` when these are outside
+the default paths. The worker-runtime CI matrix builds, lints and runs both
+examples; the production startup smokes remain separate artifact checks.
+
+The runner checks separate-request KV persistence, configuration isolation,
+encoded secrets and their absence, typed missing-store errors, real publisher
+and readiness routes, discovery, and signature verification. Spin additionally
+requires a 100 ms suspended host read to complete through its synchronous
+config bridge, and independently verifies a real outbound auction signature.
+Missing metadata and private-key controls preserve their distinct failures.
+Cloudflare keeps its unsupported request-signing behavior. All credentials and
+keys are synthetic, and only local runtime state is created.
+
+The runner stops its owned process group and removes its temporary workspace.
+The launcher-double test checks cleanup of a descendant that ignores SIGTERM
+after its parent exits; it does not qualify store behavior. `--only-bridge` and
+`--artifact <path>` support an explicit old-executor control and are not the
+complete runtime check.
 
 ## Creative proxy policy runtime checks
 
