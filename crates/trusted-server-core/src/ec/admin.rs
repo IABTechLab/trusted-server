@@ -34,6 +34,7 @@ use crate::openrtb::Eid;
 
 use super::current_timestamp;
 use super::eid_types::UnixSeconds;
+use super::eids::{StoredRecordPolicy, stored_record_policy};
 use super::generation::is_valid_ec_id;
 use super::kv::KvIdentityGraph;
 use super::kv_backend::EcKvLookup;
@@ -528,16 +529,13 @@ fn build_auction_view(registry: &PartnerRegistry, entry: &KvEntry) -> AuctionEid
             match registry.get(source_domain) {
                 None => "not_in_registry",
                 Some(partner) if !partner.bidstream_enabled => "bidstream_disabled",
-                Some(_) if registry.source_owner_opted_out(source_domain, entry, now) => {
-                    "provider_opted_out"
+                Some(_) => {
+                    match stored_record_policy(source_domain, partner_uid, entry, registry, now) {
+                        StoredRecordPolicy::Eligible => continue,
+                        StoredRecordPolicy::ProviderOptedOut => "provider_opted_out",
+                        StoredRecordPolicy::ExpiredLegacy => "expired",
+                    }
                 }
-                Some(_)
-                    if registry.source_has_enabled_provider_owner(source_domain)
-                        && !partner_uid.is_provider_written() =>
-                {
-                    "expired"
-                }
-                Some(_) => continue,
             }
         } else if partner_uid.is_provider_written() {
             "expired"
@@ -1725,15 +1723,18 @@ mod tests {
             make_test_partner("legacy.example.com", true),
             make_test_partner("opted-out.example.com", true),
         ];
-        settings.ec.identity_providers = vec![toml::from_str(
-            "id = \"example-provider\"\nkind = \"example\"\nsources = [\"opted-out.example.com\"]",
-        ).expect("should parse provider")];
-        let mut registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+        settings.ec.identity_providers = vec![
+            toml::from_str(
+                "id = \"legacy-provider\"\nkind = \"example\"\nsources = [\"legacy.example.com\"]",
+            )
+            .expect("should parse legacy owner"),
+            toml::from_str(
+                "id = \"example-provider\"\nkind = \"example\"\nsources = [\"opted-out.example.com\"]",
+            )
+            .expect("should parse opted-out owner"),
+        ];
+        let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
             .expect("should build registry");
-        assert!(
-            registry.mark_provider_owned("legacy.example.com", None),
-            "should mark legacy source owned"
-        );
         let mut entry = KvEntry::minimal("legacy.example.com", "legacy", 1);
         let uid = KvUid::new(
             UidValue::try_from("live").expect("should build UID"),
