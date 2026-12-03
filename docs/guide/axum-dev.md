@@ -150,7 +150,7 @@ secrets it references, not a JWKS or signing key store, so
 client-IP headers but does not resolve `[trusted_client_ip]`; see the
 [adapter matrix](./api-reference#adapter-and-startup-support).
 
-The generic runtime KV store is unsupported: reads and writes return
+Generic runtime KV is unavailable, as on every adapter: reads and writes return
 `KvError::Unavailable`, a warning is logged once per process, and publisher
 pages continue to be served. `trusted_server_kv` remains declared in the
 application manifest because identity storage needs it; identity records reach

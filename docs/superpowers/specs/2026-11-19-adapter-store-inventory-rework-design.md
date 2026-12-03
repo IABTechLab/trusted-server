@@ -106,3 +106,12 @@ The generic runtime KV store's logical ID is `trusted_server_runtime_kv`
 for the identity record store that #1574 declares, so generic KV writes can
 never land in identity records. "Keep `trusted_server_kv`" above refers to that
 identity store.
+
+## Runtime KV removed (2026-12-03)
+
+The maintainer removed the generic runtime KV store `trusted_server_runtime_kv`
+because nothing reads or writes it and each Fastly KV store costs money. Its
+declaration, adapter wiring, `KvHandleStore`, fixtures and documentation are
+gone. `RuntimeServices::kv_store()` stays unavailable on every adapter until a
+consumer, such as the robots.txt cache (#1355, #1365), needs it.
+`trusted_server_kv` stays declared as before.

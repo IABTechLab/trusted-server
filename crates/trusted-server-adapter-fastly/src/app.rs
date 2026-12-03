@@ -131,7 +131,7 @@ use trusted_server_core::integrations::{
 };
 use trusted_server_core::outbound::request_outbound_client;
 use trusted_server_core::platform::{
-    ClientInfo, GeoInfo, KvHandleStore, PlatformKvStore, RuntimeServices, StoreName,
+    ClientInfo, GeoInfo, PlatformKvStore, RuntimeServices, StoreName,
 };
 use trusted_server_core::proxy::{
     AssetProxyCachePolicy, handle_asset_proxy_request, handle_first_party_click,
@@ -379,7 +379,7 @@ fn build_per_request_services(
         .secret_store(Arc::new(FastlyPlatformSecretStore::with_outbound_client(
             outbound_client.clone(),
         )))
-        .kv_store(request_kv_store(state, ctx))
+        .kv_store(Arc::clone(&state.default_kv_store))
         // Constructed unconditionally, but only read when the assembly mode is a
         // shared-template one — which defaults to Inline, so this is inert until an
         // operator opts in.
@@ -390,28 +390,6 @@ fn build_per_request_services(
         .geo(Arc::new(request_geo))
         .client_info(client_info)
         .build())
-}
-
-/// Logical ID of the generic runtime KV store.
-///
-/// It is distinct from `trusted_server_kv`, which is reserved for identity
-/// records, so generic KV writes never land in the identity store.
-pub(crate) const RUNTIME_KV_STORE_ID: &str = "trusted_server_runtime_kv";
-
-/// Returns the generic runtime KV store for one request.
-///
-/// `EdgeZero` registers the store [`TrustedServerApp::stores`] declares
-/// ([`RUNTIME_KV_STORE_ID`]) in every production request and opens the linked
-/// Fastly KV store on first use. The store is looked up by its ID, not as the
-/// registry default, so declaring another KV store cannot redirect it. A service without that store linked answers
-/// each KV operation with `KvError::OpenFailed`, and routes that do not use KV
-/// are unaffected. A request without a registry, which only test contexts
-/// build, uses [`AppState::default_kv_store`].
-fn request_kv_store(state: &AppState, ctx: &RequestContext) -> Arc<dyn PlatformKvStore> {
-    ctx.kv_store(RUNTIME_KV_STORE_ID).map_or_else(
-        || Arc::clone(&state.default_kv_store),
-        |handle| Arc::new(KvHandleStore::new(handle)) as Arc<dyn PlatformKvStore>,
-    )
 }
 
 /// Returns the methods supported by publisher fallback and startup responses.
@@ -1520,8 +1498,8 @@ impl Hooks for TrustedServerApp {
                 ids: &[DEFAULT_CONFIG_STORE_ID],
             }),
             kv: Some(StoreMetadata {
-                default: RUNTIME_KV_STORE_ID,
-                ids: &[RUNTIME_KV_STORE_ID, "trusted_server_kv"],
+                default: "trusted_server_kv",
+                ids: &["trusted_server_kv"],
             }),
             secrets: Some(StoreMetadata {
                 default: DEFAULT_SECRET_STORE_ID,
@@ -1844,57 +1822,56 @@ mod tests {
         );
     }
 
-    /// Builds a context whose `KvRegistry` holds the Fastly KV store linked
-    /// under the id [`TrustedServerApp::stores`] declares, as `EdgeZero`'s
-    /// dispatch registers it for a production request.
-    fn context_with_declared_kv_store(request: edgezero_core::http::Request) -> RequestContext {
+    /// `EdgeZero` registers the KV store [`TrustedServerApp::stores`] declares
+    /// in every production request. That store is reserved for identity
+    /// records, so generic runtime KV must stay unavailable instead of falling
+    /// through to the registry default.
+    #[test]
+    fn per_request_services_never_reach_the_declared_kv_store() {
+        let state = build_state_from_settings(test_settings()).expect("should build test state");
         let declared = TrustedServerApp::stores()
             .kv
-            .expect("should declare the runtime KV store");
-        let store = edgezero_adapter_fastly::key_value_store::FastlyKvStore::open(declared.default)
-            .expect("should open the KV store fastly.toml links under the declared id");
+            .expect("should declare the `trusted_server_kv` store");
+        let calls = Arc::new(AtomicUsize::new(0));
         let registry = edgezero_core::store_registry::KvRegistry::new(
             std::collections::BTreeMap::from([(
                 declared.default.to_owned(),
-                edgezero_core::key_value_store::KvHandle::new(Arc::new(store)),
+                edgezero_core::key_value_store::KvHandle::new(Arc::new(TraceCountingKv(
+                    Arc::clone(&calls),
+                ))),
             )]),
             declared.default.to_owned(),
         );
-        let mut request = request;
+        let mut request = empty_request(Method::GET, "/article");
         request.extensions_mut().insert(registry);
-        context_with_client(
+        let context = context_with_client(
             request,
             HttpClient::with_client(ScriptedHttpClient::forbidding()),
-        )
-    }
-
-    #[test]
-    fn per_request_services_write_through_to_the_declared_kv_store() {
-        let state = build_state_from_settings(test_settings()).expect("should build test state");
-        let context = context_with_declared_kv_store(empty_request(Method::GET, "/article"));
-        let declared = TrustedServerApp::stores()
-            .kv
-            .expect("should declare the runtime KV store");
+        );
 
         let services = build_per_request_services(&state, &context)
             .expect("should build per-request services");
-        block_on(services.kv_store().put_bytes(
-            "per-request-services-write-through",
-            Bytes::from_static(b"example-value"),
-        ))
-        .expect("should write through the request's KV store");
+        let read = block_on(services.kv_store().get_bytes("example-key"));
+        let write = block_on(
+            services
+                .kv_store()
+                .put_bytes("example-key", Bytes::from_static(b"example-value")),
+        );
 
-        let independent =
-            edgezero_adapter_fastly::key_value_store::FastlyKvStore::open(declared.default)
-                .expect("should reopen the linked KV store");
+        assert!(
+            matches!(
+                (&read, &write),
+                (
+                    Err(trusted_server_core::platform::KvError::Unavailable),
+                    Err(trusted_server_core::platform::KvError::Unavailable)
+                )
+            ),
+            "should answer generic KV operations as unavailable, got {read:?} and {write:?}"
+        );
         assert_eq!(
-            block_on(PlatformKvStore::get_bytes(
-                &independent,
-                "per-request-services-write-through"
-            ))
-            .expect("should read the linked KV store"),
-            Some(Bytes::from_static(b"example-value")),
-            "should persist the write in the store linked under `trusted_server_runtime_kv`"
+            calls.load(Ordering::SeqCst),
+            0,
+            "should never reach the store the request registry declares as its default"
         );
     }
 
