@@ -107,7 +107,7 @@ for (const [name, version, pin, diagnostic] of [
 ]) {
   test(name, (t) => {
     const result = fixture(t, version, pin)()
-    assert.equal(result.status, 1)
+    assert.equal(result.status, 1, result.stderr)
     assert.ok(result.stderr.includes(diagnostic), result.stderr)
   })
 }
@@ -119,9 +119,57 @@ test('external invocation preserves tool selection through CLI and KV working di
   assert.match(result.stderr, /reached-pinned-kv/)
 })
 
-test('every CI Wrangler install reads the workspace pin after changing directory', (t) => {
+test('the shared CI installer reads its checkout pin from another directory', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'cloudflare-ci-pin-test-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const repository = join(directory, 'repository with spaces')
+  const bin = join(directory, 'bin')
+  mkdirSync(join(repository, 'scripts'), { recursive: true })
+  mkdirSync(bin)
+  copyFileSync(
+    join(root, 'scripts/install-wrangler.sh'),
+    join(repository, 'scripts/install-wrangler.sh')
+  )
+  writeFileSync(
+    join(bin, 'npm'),
+    '#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n',
+    { mode: 0o755 }
+  )
+  // The caller directory has a different pin and must never select the version.
+  writeFileSync(join(directory, '.tool-versions'), 'wrangler 9.99.0\n')
+  for (const pin of ['4.83.0', '4.84.0', '']) {
+    writeFileSync(
+      join(repository, '.tool-versions'),
+      pin ? `wrangler ${pin}\n` : ''
+    )
+    const result = spawnSync(
+      'bash',
+      [join(repository, 'scripts/install-wrangler.sh')],
+      {
+        cwd: directory,
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+        timeout: 10000,
+      }
+    )
+    assert.equal(result.status, pin ? 0 : 1, result.stderr)
+    assert.equal(
+      result.stdout.trim(),
+      pin ? `install --global wrangler@${pin}` : ''
+    )
+    if (!pin) assert.match(result.stderr, /missing Wrangler pin/)
+  }
+})
+
+test('all CI Wrangler callers use the shared installer from an absolute workspace path', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'cloudflare-ci-callers-test-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const repository = join(directory, 'repository with spaces')
+  mkdirSync(join(repository, 'scripts'), { recursive: true })
+  copyFileSync(
+    join(root, 'scripts/install-wrangler.sh'),
+    join(repository, 'scripts/install-wrangler.sh')
+  )
   const bin = join(directory, 'bin')
   mkdirSync(bin)
   writeFileSync(
@@ -129,41 +177,44 @@ test('every CI Wrangler install reads the workspace pin after changing directory
     '#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n',
     { mode: 0o755 }
   )
+  writeFileSync(join(repository, '.tool-versions'), 'wrangler 4.84.0\n')
+  writeFileSync(join(directory, '.tool-versions'), 'wrangler 9.99.0\n')
   let installations = 0
-  for (const workflow of [
-    'integration-tests.yml',
-    'worker-auction-deadlines.yml',
+  for (const [workflow, expected] of [
+    ['integration-tests.yml', 2],
+    ['worker-auction-deadlines.yml', 1],
   ]) {
     const source = readFileSync(
       join(root, '.github/workflows', workflow),
       'utf8'
     )
-    const blocks =
-      source.match(
-        / *wrangler_version=\$\(awk[^\n]+\n *test -n "\$wrangler_version"\n *npm install --global "wrangler@\$wrangler_version"/g
-      ) ?? []
-    for (const block of blocks) {
+    const calls = source
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(
+        (line) =>
+          line === 'bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"'
+      )
+    assert.equal(
+      calls.length,
+      expected,
+      `${workflow} should use each shared installer caller`
+    )
+    assert.doesNotMatch(source, /npm install --global [^\n]*wrangler/)
+    for (const call of calls) {
       installations++
-      for (const pin of ['4.83.0', '4.84.0', '']) {
-        writeFileSync(
-          join(directory, '.tool-versions'),
-          pin ? `wrangler ${pin}\n` : ''
-        )
-        const result = spawnSync('bash', ['-eu', '-c', block], {
-          cwd: bin,
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            PATH: `${bin}:${process.env.PATH}`,
-            GITHUB_WORKSPACE: directory,
-          },
-        })
-        assert.equal(result.status, pin ? 0 : 1, result.stderr)
-        assert.equal(
-          result.stdout.trim(),
-          pin ? `install --global wrangler@${pin}` : ''
-        )
-      }
+      const result = spawnSync('bash', ['-eu', '-c', call], {
+        cwd: directory,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          GITHUB_WORKSPACE: repository,
+        },
+        timeout: 10000,
+      })
+      assert.equal(result.status, 0, result.stderr)
+      assert.equal(result.stdout.trim(), 'install --global wrangler@4.84.0')
     }
   }
   assert.equal(installations, 3)

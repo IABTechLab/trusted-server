@@ -8,20 +8,16 @@ loaded by a separate tag.
 
 ## Adapter support
 
-| Adapter      | Release status | Liveness | Startup failure | Readiness (ready/failed) | Provider fan-out | Trusted-client-IP handling     | Request normalization            |
-| ------------ | -------------- | -------- | --------------- | ------------------------ | ---------------- | ------------------------------ | -------------------------------- |
-| `axum`       | development    | `200`    | `503`           | `200` / `503`            | multiple         | outermost sanitize             | none                             |
-| `cloudflare` | development    | `200`    | `503`           | `200` / `503`            | multiple         | outermost sanitize             | none                             |
-| `fastly`     | production     | `200`    | `503`           | `200` / `503`            | multiple         | entry-point resolve + sanitize | none                             |
-| `spin`       | experimental   | `200`    | `503`           | `200` / `503`            | multiple         | outermost sanitize             | innermost Spin-header derivation |
+See the [adapter-support matrix](./api-reference#adapter-and-startup-support)
+for release status, provider fan-out, and request handling, and the
+[operational response contract](./api-reference#operational-probe-contract)
+for liveness, readiness, and startup-failure responses.
 
-This table summarizes the adapter implementations. All adapters keep GET/HEAD
-`/health` live after caught initialization failure; GET/HEAD `/ready` returns
-503 until initialization succeeds, so a liveness answer does not mean
-configuration loaded. Readiness does not poll request-time dependencies. See
-the canonical
-[operational response contract](./api-reference#operational-probe-contract) for
-exact responses, authentication exemptions, and platform timing limits.
+A liveness answer does not prove configuration loaded. The application probe
+hook adds no dependency polling; native Axum can perform an optional Geo-KV
+lookup before that hook. The linked operational contract describes the exact
+responses, authentication exemptions, and platform timing limits.
+
 “Provider fan-out” describes whether the adapter
 can dispatch one auction to multiple configured providers. See the individual
 [Fastly](/guide/fastly), [Axum](/guide/axum-dev),

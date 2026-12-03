@@ -1669,7 +1669,10 @@ pub(crate) fn assemble_app(
     let app = App::from_router::<TrustedServerApp>(
         TrustedServerApp::routes_for_state(&state),
         FASTLY_PLATFORM,
-    )?;
+    )
+    .inspect_err(|error| {
+        log::error!(target: edgezero_core::BOOT_LOG_TARGET, "application assembly failed: {error:?}{log_context}");
+    })?;
     Ok(RetainedApp { app, state })
 }
 
@@ -1686,12 +1689,14 @@ fn startup_state(
     settings
         .and_then(build_state_from_settings)
         .map_err(|report| {
-            log::error!("failed to build application state: {report:?}{log_context}");
+            log::error!(target: edgezero_core::BOOT_LOG_TARGET, "failed to build application state: {report:?}{log_context}");
             startup_error(&report)
         })
 }
 
 impl TrustedServerApp {
+    // Native dispatch intercepts shipping probes first. Keep the same router policy
+    // for direct-router consumers and parity tests that bypass that entry point.
     fn routes_for_state(state: &Arc<AppState>) -> RouterService {
         let mut router = RouterService::builder()
             .pre_dispatch_hook(ProbePreDispatchHook::new(
