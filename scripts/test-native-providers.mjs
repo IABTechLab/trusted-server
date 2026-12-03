@@ -24,10 +24,11 @@ const configId = 'trusted_server_config'
 const secretId = 'trusted_server_secrets'
 const token = 'synthetic-agent-token'
 const keys = ['ec_key', 'proxy_key', 'admin_key']
-// Startup diagnostics expected from each selected-provider failure below.
-const CONFIG_FAILURE_CAUSE = 'trusted_server_config: missing resource'
-const SECRET_FAILURE_CAUSE = 'trusted_server_secrets: missing resource'
-
+// The selected provider's own failure, not a launch or bindings error.
+const CONFIG_FAILURE_CAUSE =
+  'startup config: trusted_server_config: missing resource or version'
+const SECRET_FAILURE_CAUSE =
+  'startup secrets: trusted_server_secrets: missing resource or version'
 const secretValues = (phase) => ({
   ec_key: `synthetic-ec-passphrase-32-bytes-minimum-${phase}`,
   proxy_key: `synthetic-proxy-secret-32-bytes-minimum-${phase}`,
@@ -87,6 +88,19 @@ export function fixtureEnvelope(phase) {
     response_headers: { 'x-provider-snapshot': phase },
   })
 }
+// Per-stream byte budget for private failure evidence. Never printed.
+const MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024
+export function failureEvidence(output, expected, phase) {
+  const streams = Array.isArray(output) ? output : [output]
+  return (
+    streams.some((stream) => stream.includes(expected)) &&
+    [...new Set(['A', 'B', phase])].every((knownPhase) =>
+      Object.values(secretValues(knownPhase)).every((value) =>
+        streams.every((stream) => !stream.includes(value.trim()))
+      )
+    )
+  )
+}
 export function isolatedEnvironment(work, port, endpoints, bindings, phase) {
   const env = {
     HOME: work,
@@ -131,7 +145,8 @@ async function request(
   return new Promise((resolve, reject) => {
     const req = http.request(
       `${endpoint}${path}`,
-      // No shared agent: loopback requests never reuse or proxy a connection.
+      // agent: false skips the global agent, which NODE_USE_ENV_PROXY can route
+      // through an environment proxy.
       { method, headers, agent: false },
       (res) => {
         const chunks = []
@@ -234,17 +249,172 @@ export async function stopChild(child) {
     'child teardown deadline'
   )
 }
+
+function captureFailureOutput(child) {
+  let overflowed = false
+  let forcedClosed = false
+  let childClosed = false
+  let childError = false
+  const states = [child.stdout, child.stderr].map((stream) => {
+    const state = {
+      stream,
+      chunks: [],
+      bytes: 0,
+      ended: false,
+      failed: !stream,
+    }
+    stream?.on('data', (chunk) => {
+      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      const remaining = MAX_CAPTURED_OUTPUT_BYTES - state.bytes
+      if (data.length > remaining) overflowed = true
+      const retained = Math.min(data.length, remaining)
+      if (retained > 0) {
+        // Copy the bounded slice rather than retaining an oversized backing buffer.
+        state.chunks.push(Buffer.from(data.subarray(0, retained)))
+        state.bytes += retained
+      }
+    })
+    stream?.on('end', () => {
+      state.ended = true
+    })
+    stream?.on('error', () => {
+      state.failed = true
+    })
+    stream?.on('close', () => {
+      if (!state.ended) state.failed = true
+    })
+    return state
+  })
+  child.on('error', () => {
+    childError = true
+  })
+  const closed = new Promise((resolve) =>
+    child.once('close', () => {
+      childClosed = true
+      resolve()
+    })
+  )
+  return async (expected, phase, timeoutMs) => {
+    let timer
+    const drained = await Promise.race([
+      closed.then(() => true),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs))
+      }),
+    ])
+    clearTimeout(timer)
+    if (!drained) {
+      forcedClosed = true
+      for (const { stream } of states) stream?.destroy()
+    }
+    return Boolean(
+      drained &&
+      childClosed &&
+      !childError &&
+      !overflowed &&
+      !forcedClosed &&
+      states.every((state) => state.ended && !state.failed) &&
+      failureEvidence(
+        states.map((state) => Buffer.concat(state.chunks)),
+        expected,
+        phase
+      )
+    )
+  }
+}
+
+// Shared with real-child controls so they exercise the actual failure launcher.
+export function launchNative({
+  binary,
+  args = [],
+  cwd,
+  env,
+  port,
+  phase,
+  capture = false,
+  detached = false,
+}) {
+  const child = spawn(binary, args, {
+    cwd,
+    env,
+    detached,
+    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore',
+  })
+  let spawnFailed = false
+  child.on('error', () => {
+    spawnFailed = true
+  })
+  const evidence = capture ? captureFailureOutput(child) : undefined
+  return {
+    child,
+    port,
+    phase,
+    endpoint: `http://127.0.0.1:${port}`,
+    spawnFailed: () => spawnFailed,
+    failureEvidence: (expected, timeoutMs) =>
+      evidence?.(expected, phase, timeoutMs) ?? false,
+  }
+}
+
+export async function assertRejectedStartup(app, expected, check = () => {}) {
+  const until = Date.now() + 20_000
+  while (Date.now() < until) {
+    check()
+    requireCheck(!(await listening(app.port)), 'invalid startup listened')
+    requireCheck(!app.spawnFailed(), 'binary launch')
+    if (app.child.exitCode !== null || app.child.signalCode !== null) {
+      requireCheck(
+        app.child.exitCode !== 0 && app.child.signalCode === null,
+        'invalid startup exit'
+      )
+      requireCheck(
+        await app.failureEvidence(expected, Math.min(1000, until - Date.now())),
+        'invalid startup cause or secret redaction'
+      )
+      return
+    }
+    await delay(25)
+  }
+  throw new Error('invalid startup deadline')
+}
 // Do not inherit AWS, proxies, Docker config credentials, or arbitrary
 // endpoints. HOME is isolated, so a Docker context cannot be selected; an
 // explicit DOCKER_HOST endpoint is the only daemon selection passed through.
+function localDockerEndpoint(value) {
+  if (value === undefined || value === '') return undefined
+  let supported = false
+  if (
+    typeof value === 'string' &&
+    value.startsWith('unix:///') &&
+    value.trim() === value
+  ) {
+    try {
+      const endpoint = new URL(value)
+      supported =
+        endpoint.protocol === 'unix:' &&
+        endpoint.href === value &&
+        endpoint.host === '' &&
+        endpoint.username === '' &&
+        endpoint.password === '' &&
+        endpoint.search === '' &&
+        endpoint.hash === '' &&
+        endpoint.pathname !== '/'
+    } catch {
+      // Never include parser errors or endpoint bytes in a diagnostic.
+    }
+  }
+  requireCheck(supported, 'unsupported Docker endpoint')
+  return value
+}
+
 export function dockerEnvironment(work, env = process.env) {
   const docker = { PATH: env.PATH, HOME: work }
-  if (env.DOCKER_HOST) docker.DOCKER_HOST = env.DOCKER_HOST
+  const endpoint = localDockerEndpoint(env.DOCKER_HOST)
+  if (endpoint) docker.DOCKER_HOST = endpoint
   return docker
 }
 // Bounded output from a launch expected to fail. It is only searched, never
 // printed, because provider and SDK errors are not reviewed for secrets.
-const maxCapturedOutput = 64 * 1024
 export function outputHolds(output, cause, phases = ['A', 'B']) {
   if (!output.includes(cause)) return 'startup cause'
   for (const phase of phases) {
@@ -288,6 +458,8 @@ async function publish(path, contents) {
 }
 
 export async function main(binary) {
+  // Validate before allocating scratch resources or registering signal hooks.
+  localDockerEndpoint(process.env.DOCKER_HOST)
   requireCheck(
     typeof binary === 'string' && isAbsolute(binary),
     'supply absolute prebuilt binary path'
@@ -355,39 +527,18 @@ export async function main(binary) {
       bindingPath,
       phase
     )
+    // Failure cases log at info so the cause can be checked in memory.
     if (capture) env.EDGEZERO__LOGGING__LEVEL = 'info'
-    const child = spawn(binary, [], {
+    const app = launchNative({
+      binary,
       cwd: directory,
       env,
-      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore',
-    })
-    const output = { text: '' }
-    const closed = []
-    if (capture) {
-      for (const stream of [child.stdout, child.stderr]) {
-        stream.setEncoding('utf8')
-        stream.on('data', (chunk) => {
-          if (output.text.length < maxCapturedOutput)
-            output.text = (output.text + chunk).slice(0, maxCapturedOutput)
-        })
-        closed.push(new Promise((resolve) => stream.once('close', resolve)))
-      }
-    }
-    let spawnFailed = false
-    child.on('error', () => {
-      spawnFailed = true
-    })
-    children.add(child)
-    return {
-      child,
       port,
-      endpoint: `http://127.0.0.1:${port}`,
-      spawnFailed: () => spawnFailed,
-      output: async () => {
-        await Promise.all(closed)
-        return output.text
-      },
-    }
+      phase,
+      capture,
+    })
+    children.add(app.child)
+    return app
   }
   const stop = async (app) => {
     await stopChild(app.child)
@@ -460,25 +611,8 @@ export async function main(binary) {
       'TSJS route observation'
     )
   }
-  const rejected = async (app, cause) => {
-    const until = Date.now() + 20_000
-    while (Date.now() < until) {
-      check()
-      requireCheck(!(await listening(app.port)), 'invalid startup listened')
-      requireCheck(!app.spawnFailed(), 'binary launch')
-      if (app.child.exitCode !== null || app.child.signalCode !== null) {
-        requireCheck(
-          app.child.exitCode !== 0 && app.child.signalCode === null,
-          'invalid startup exit'
-        )
-        const problem = outputHolds(await app.output(), cause)
-        requireCheck(problem === null, problem ?? 'startup output')
-        return
-      }
-      await delay(25)
-    }
-    throw new Error('invalid startup deadline')
-  }
+  const rejected = (app, expected) =>
+    assertRejectedStartup(app, expected, check)
   try {
     await mkdir(configs)
     await writeFile(join(work, 'aws-config'), '')
@@ -700,7 +834,7 @@ export async function main(binary) {
   )
 }
 
-// import.meta.main also holds when the script runs through a symlink.
+// True for a direct run through any path, including a symlink; false on import.
 if (import.meta.main) {
   main(process.argv[2]).catch(() => {
     console.error(

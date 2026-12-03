@@ -241,25 +241,30 @@ impl DataDomeIntegration {
     ) -> ProtectionPayload {
         let req = &*input.request;
         let client_info = input.services.client_info();
-        let checked_origin_available = crate::forwarder::public_origin(req.extensions()).is_some()
-            || req
-                .extensions()
-                .get::<edgezero_core::ingress::RequestIngress>()
-                .is_some();
-        let (request_host, request_protocol) = if checked_origin_available {
-            // A failed check means the Host header is unusable. Falling back to
-            // the raw header or the URI target would report values that no
-            // checked source vouched for, so both fields are left out.
-            RequestInfo::from_request(req, client_info).map_or_else(
-                |_| (String::new(), String::new()),
-                |info| (info.host, info.scheme),
-            )
-        } else {
-            (
-                request_host(req),
-                req.uri().scheme_str().unwrap_or_default().to_owned(),
-            )
-        };
+        let ingress = req
+            .extensions()
+            .get::<edgezero_core::ingress::RequestIngress>();
+        let (request_host, request_protocol) =
+            if crate::forwarder::public_origin(req.extensions()).is_some() || ingress.is_some() {
+                match RequestInfo::from_request(req, client_info) {
+                    Ok(info) => (info.host, info.scheme),
+                    // Managed ingress owns origin evidence. When it cannot be
+                    // resolved, report only what ingress itself proves and never
+                    // fall back to the raw request target. Empty fields are omitted.
+                    Err(_) => (
+                        String::new(),
+                        ingress
+                            .and_then(edgezero_core::ingress::RequestIngress::origin)
+                            .map(|origin| origin.scheme().to_owned())
+                            .unwrap_or_default(),
+                    ),
+                }
+            } else {
+                (
+                    request_host(req),
+                    req.uri().scheme_str().unwrap_or_default().to_owned(),
+                )
+            };
         let mut fields = Vec::new();
         let header_client_id = header_value(req, HEADER_DATADOME_CLIENT_ID);
         let cookie_header = header_value(req, header::COOKIE.as_str());
@@ -1084,6 +1089,47 @@ mod tests {
             assert!(
                 !fields.contains_key("Protocol"),
                 "should not report an unchecked scheme when request info fails: {fields:?}"
+            );
+            assert!(
+                !fields.contains_key("ServerHostname"),
+                "should not report an unchecked server hostname when request info fails: {fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolvable_managed_ingress_omits_host_and_protocol_instead_of_raw_target() {
+        let integration = protection_integration();
+        let settings = Settings::default();
+        let services = crate::platform::test_support::noop_services();
+        let mut request = Request::builder()
+            .uri("https://target.example.com/page")
+            .header(
+                header::HOST,
+                HeaderValue::from_bytes(b"bad\xffhost").expect("should allow opaque bytes"),
+            )
+            .body(EdgeBody::empty())
+            .expect("should construct a request with a non-text Host");
+        request.extensions_mut().insert(RequestIngress::new(
+            CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+            None,
+            HeaderFidelity::default(),
+        ));
+        let payload = integration.build_protection_payload(
+            &RequestFilterInput {
+                settings: &settings,
+                services: &services,
+                request: &mut request,
+                geo_info: None,
+                is_integration_route: false,
+            },
+            &Redacted::new("fictional-server-side-key".to_owned()),
+        );
+        let fields: HashMap<_, _> = payload.fields.into_iter().collect();
+        for name in ["Host", "ServerHostname", "Protocol"] {
+            assert!(
+                !fields.contains_key(name),
+                "should omit {name} rather than report raw target evidence: {fields:?}"
             );
         }
     }

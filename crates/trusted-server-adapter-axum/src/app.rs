@@ -18,6 +18,7 @@ use trusted_server_core::auction::{
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 use trusted_server_core::constants::COOKIE_TS_EIDS;
+use trusted_server_core::cookies::extract_cookie_value;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
 use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
 use trusted_server_core::ec::batch_sync::answer_batch_sync_locally;
@@ -35,9 +36,7 @@ use trusted_server_core::ec::sharedid::SharedIdRequest;
 use trusted_server_core::ec::{EcContext, EidSyncSource, checked_current_timestamp};
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
-use trusted_server_core::health::{
-    ProbePreDispatchHook, StartupState, startup_unavailable_response,
-};
+use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
 use trusted_server_core::http_util::is_navigation_request;
 use trusted_server_core::integrations::{
     IntegrationRegistry, ProxyDispatchInput, RequestFilterRegistryInput,
@@ -129,6 +128,11 @@ impl AppState {
         S: EcKvStore + Clone + Send + Sync + 'static,
     {
         self.ec_graph = Some(Arc::new(move || KvIdentityGraph::new(store.clone())));
+        // Native persistence arrives after the registry is built; advertise it
+        // so the Sourcepoint module enables consent sync.
+        self.registry = Arc::new(
+            IntegrationRegistry::clone(&self.registry).with_identity_graph_available(true),
+        );
     }
 
     fn identity_graph(&self) -> Option<KvIdentityGraph> {
@@ -203,9 +207,11 @@ where
 /// Mirrors the Fastly entry point: `EcContext::default()` leaves jurisdiction
 /// Unknown, which fails the auction consent gate closed even for consented
 /// users. Geo comes from the immutable managed request snapshot. Off, untrusted
-/// or unavailable results remain Unknown unless real consent supplies it. A
-/// malformed EC cookie fails closed before dispatch rather than silently
-/// substituting a context. Consent decoding remains owned by core.
+/// or unavailable results remain Unknown unless real consent supplies it.
+/// Consent decoding remains owned by core, which ignores a malformed `ts-ec`
+/// value. `execute_handler` has already run `gpt_diagnostics::prepare_request`,
+/// which drops non-UTF-8 `Cookie` fields, so a cookie read error here is
+/// defensive. It fails closed rather than substituting a context, as on Fastly.
 fn build_ec_context(
     state: &AppState,
     services: &RuntimeServices,
@@ -240,17 +246,6 @@ fn native_browser_signals(req: &Request) -> (DeviceSignals, bool) {
     (signals, browser)
 }
 
-fn cookie_value(req: &Request, name: &str) -> Option<String> {
-    req.headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(key, _)| key.trim() == name)
-        .map(|(_, value)| value.trim().to_owned())
-}
-
 struct NativeEcRequest {
     context: EcContext,
     graph: Option<KvIdentityGraph>,
@@ -272,7 +267,7 @@ impl NativeEcRequest {
             context,
             graph: state.identity_graph(),
             browser,
-            eids_cookie: cookie_value(req, COOKIE_TS_EIDS),
+            eids_cookie: extract_cookie_value(req, COOKIE_TS_EIDS),
             sharedid: SharedIdRequest::from_request(
                 state.identity.sharedid_storage().cookie_name(),
                 req,
@@ -541,6 +536,9 @@ fn named_routes() -> [NamedRoute; 17] {
     [
         NamedRoute {
             path: trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH,
+            // Claim every method so non-POST requests reach
+            // `prepare_consent_update` and get a local 405 with `Allow: POST`
+            // instead of falling through to the publisher proxy.
             primary_methods: &[
                 Method::GET,
                 Method::POST,
@@ -791,20 +789,10 @@ fn publisher_fallback_methods() -> [Method; 7] {
 
 /// Returns a [`RouterService`] that preserves probes and returns generic 503s on ordinary routes.
 ///
-/// The native initializer installs it when initialization fails. The failure
-/// is never read, so no detail of it reaches a response.
-pub(crate) fn startup_error_router(_error: &dyn core::fmt::Debug) -> RouterService {
-    let handler = |ctx: RequestContext| {
-        let response = startup_unavailable_response(ctx.method());
-        async move { Ok::<Response, EdgeError>(response) }
-    };
-    let mut router = RouterService::builder()
-        .pre_dispatch_hook(ProbePreDispatchHook::new(StartupState::Unavailable, None));
-    for method in publisher_fallback_methods() {
-        router = router.route("/", method.clone(), handler);
-        router = router.route("/{*rest}", method, handler);
-    }
-    router.build()
+/// The native initializer logs the cause before installing this error-independent
+/// policy with the adapter's existing publisher method set.
+pub(crate) fn startup_error_router() -> RouterService {
+    startup_unavailable_router(&publisher_fallback_methods())
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,73 +1495,59 @@ mod startup_contract_tests {
     #[test]
     fn startup_failure_matrix_preserves_liveness_without_disclosure() {
         futures::executor::block_on(async {
-            for error in [
-                TrustedServerError::Configuration {
-                    message: "fictional-startup-detail".to_string(),
-                },
-                TrustedServerError::BadRequest {
-                    message: "fictional-startup-detail".to_string(),
-                },
-                TrustedServerError::KvStore {
-                    store_name: "fictional-store".to_string(),
-                    message: "fictional-startup-detail".to_string(),
-                },
-            ] {
-                let router =
-                    startup_error_router(&Report::new(error).attach("fictional-attachment"));
-                for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
-                    for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
-                        let response = router
-                            .clone()
-                            .oneshot(
-                                edgezero_core::http::request_builder()
-                                    .method(method)
-                                    .uri(path)
-                                    .body(edgezero_core::body::Body::empty())
-                                    .expect("should construct startup request"),
-                            )
-                            .await
-                            .expect("should serve startup response");
-                        let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
-                        assert_eq!(
-                            response.status().as_u16(),
-                            if live { 200 } else { 503 },
-                            "should classify {method} {path}"
-                        );
-                        assert_eq!(
-                            response.headers()["cache-control"],
-                            "no-store",
-                            "should prevent startup caching"
-                        );
-                        assert_eq!(
-                            response.headers()["content-type"],
-                            if live {
-                                "text/plain"
-                            } else {
-                                "text/plain; charset=utf-8"
-                            },
-                            "should preserve startup content type"
-                        );
-                        for name in ["set-cookie", "www-authenticate", "retry-after"] {
-                            assert!(!response.headers().contains_key(name), "should omit {name}");
-                        }
-                        let body = response
-                            .into_body()
-                            .into_bytes()
-                            .expect("should read startup body");
-                        let expected: &[u8] = if method == "HEAD" {
-                            b""
-                        } else if live {
-                            b"ok"
+            let router = startup_error_router();
+            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            edgezero_core::http::request_builder()
+                                .method(method)
+                                .uri(path)
+                                .body(edgezero_core::body::Body::empty())
+                                .expect("should construct startup request"),
+                        )
+                        .await
+                        .expect("should serve startup response");
+                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                    assert_eq!(
+                        response.status().as_u16(),
+                        if live { 200 } else { 503 },
+                        "should classify {method} {path}"
+                    );
+                    assert_eq!(
+                        response.headers()["cache-control"],
+                        "no-store",
+                        "should prevent startup caching"
+                    );
+                    assert_eq!(
+                        response.headers()["content-type"],
+                        if live {
+                            "text/plain"
                         } else {
-                            b"Service Unavailable\n"
-                        };
-                        assert_eq!(
-                            body.as_ref(),
-                            expected,
-                            "should emit exact safe body for {method} {path}"
-                        );
+                            "text/plain; charset=utf-8"
+                        },
+                        "should preserve startup content type"
+                    );
+                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                        assert!(!response.headers().contains_key(name), "should omit {name}");
                     }
+                    let body = response
+                        .into_body()
+                        .into_bytes()
+                        .expect("should read startup body");
+                    let expected: &[u8] = if method == "HEAD" {
+                        b""
+                    } else if live {
+                        b"ok"
+                    } else {
+                        b"Service Unavailable\n"
+                    };
+                    assert_eq!(
+                        body.as_ref(),
+                        expected,
+                        "should emit exact safe body for {method} {path}"
+                    );
                 }
             }
         });

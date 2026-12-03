@@ -8,6 +8,7 @@ import { installSourcepointTcfMirror } from './tcf_mirror';
 type SourcepointWindow = GppWindow & {
   __tsjs_sourcepoint?: {
     rewriteSdk?: boolean;
+    syncConsent?: boolean;
   };
 };
 
@@ -18,6 +19,15 @@ function shouldInstallSourcepointGuard(): boolean {
 
   const config = (window as SourcepointWindow).__tsjs_sourcepoint;
   return config?.rewriteSdk !== false;
+}
+
+/**
+ * The server sets `syncConsent` only when the deployment has an EC identity
+ * graph, so `/_ts/consent` can acknowledge the snapshot. Elsewhere the module
+ * still mirrors cookies but sends no request that can only fail.
+ */
+function shouldSyncConsent(): boolean {
+  return (window as SourcepointWindow).__tsjs_sourcepoint?.syncConsent === true;
 }
 
 if (typeof window !== 'undefined' && shouldInstallSourcepointGuard()) {
@@ -191,6 +201,25 @@ function clearSourcepointCookies(): void {
   }
 }
 
+/**
+ * Seeds consent sync with the Sourcepoint-owned mirror this page request sent.
+ * Another writer's cookies, or ones this module could not have written, are
+ * not seeded, so a matching CMP snapshot is still posted for them.
+ */
+function seedConsentSyncFromMirror(sync: ConsentSync): void {
+  try {
+    if (!hasSourcepointMarker()) return;
+    const gppString = readCookie(GPP_COOKIE_NAME);
+    if (!isCookieSafeGppString(gppString)) return;
+    const sid = readCookie(GPP_SID_COOKIE_NAME);
+    const applicableSections = sid ? sid.split(',').map(Number) : [];
+    if (applicableSections.some((id) => !Number.isInteger(id) || id <= 0 || id > 65535)) return;
+    sync.seed({ gppString, applicableSections });
+  } catch {
+    log.warn('sourcepoint: consent cookie storage is unavailable');
+  }
+}
+
 function mirrorOnVisible(): void {
   if (document.visibilityState === 'visible') {
     mirrorSourcepointConsent();
@@ -314,7 +343,10 @@ export function initializeSourcepointConsentMirror(): void {
 
   initialized = true;
   consentSync =
-    typeof window.fetch === 'function' ? new ConsentSync(window.fetch.bind(window)) : undefined;
+    shouldSyncConsent() && typeof window.fetch === 'function'
+      ? new ConsentSync(window.fetch.bind(window))
+      : undefined;
+  if (consentSync) seedConsentSyncFromMirror(consentSync);
   gppCapture = new GppConsentCapture(
     window as GppWindow,
     (consent) => {

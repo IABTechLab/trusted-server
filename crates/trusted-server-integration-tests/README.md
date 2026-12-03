@@ -47,13 +47,14 @@ The Fastly network fixture is separate from native route parity:
 node crates/trusted-server-adapter-fastly/tests/proxy-policy-origin.mjs "$(command -v viceroy)"
 ```
 
-Use pinned Node 24.20.0 and Viceroy 0.21.0. This fixture observes actual HTTP
+Use the Node and Viceroy versions pinned in `.tool-versions`. This fixture observes actual HTTP
 origin URLs through the signed core handler and real Fastly transport. It checks
 two-reader static URL equivalence, removal of carried EC on redirects, and
 rejection of exhausted redirects. These HTTP destinations cannot match HTTPS
 identity rules. Positive identity delivery and terminal adapter privacy are
-covered by separate route fixtures; this command does not qualify them. Viceroy
-does not implement HTTP readthrough caching. HTTPS delivery and real Fastly
+covered by separate route fixtures; this command does not qualify them or measure
+HTTP readthrough-cache hits. Historical Viceroy 0.21.0 observations are not current
+pin qualification. HTTPS delivery and real Fastly
 cache reuse need separately authorized staging with a controlled cacheable
 origin and origin counter; record the exact binary/config revision and results.
 Native parity or target builds alone also do not establish real Cloudflare or
@@ -100,8 +101,9 @@ them) does not run, so release-ordering assertions cover writes made during
 finalization only.
 
 This is application conformance, not fresh-browser qualification through an
-unmodified deployed artifact. Viceroy 0.21 does not expose JA4, so the current
-production browser gate prevents fresh issuance over ordinary local HTTP.
+unmodified deployed artifact. The repository-pinned Viceroy 0.22.0 does not
+expose JA4, so the current production browser gate prevents fresh issuance
+over ordinary local HTTP.
 The existing seeded Fastly runtime tests remain useful for their separate
 boundary. Startup capability rejection, removal of adapter-owned identity
 calls (#1600), Axum activation (#1574), later adapter integrations and deployed

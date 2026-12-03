@@ -177,15 +177,23 @@ pub struct ProviderConfig {
     pub profile: String,
     /// Fixed provider endpoint.
     pub endpoint: String,
-    /// Permit non-loopback unencrypted HTTP for this provider only. Defaults to false.
-    /// The existing literal-loopback exception remains. Use this opt-in only for
-    /// explicitly approved demo/test endpoints.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Permit non-loopback unencrypted `http` for this provider only.
+    ///
+    /// Defaults to false. Use only for explicitly approved demo/test endpoints.
+    /// The literal `127.0.0.1` and `[::1]` exception applies without this flag.
+    /// Requests to an opted-in provider carry client IP, geo, consent signals
+    /// and identifiers in cleartext, and its responses can be altered in transit.
+    ///
+    /// Skipped from serialization while false: [`ProviderConfig`] denies
+    /// unknown fields, so a default blob stays readable by a binary built
+    /// before this field existed. A blob with it enabled requires restoring a
+    /// compatible blob before rolling back.
+    #[serde(default, skip_serializing_if = "crate::settings::is_false")]
     pub allow_insecure_http: bool,
     /// Present the active [`MtlsSlot`] client certificate on this provider's
     /// requests. Defaults to false. Requires an `https` endpoint, and only the Fastly adapter
     /// supports it; the other adapters refuse to start with it.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "crate::settings::is_false")]
     pub mtls: bool,
     /// Optional profile-default timeout override.
     #[serde(default)]
@@ -377,6 +385,12 @@ impl AuctionPlan {
                 &raw.endpoint,
                 raw.allow_insecure_http,
             )?;
+            if admitted_by_insecure_http_opt_in(endpoint.url(), raw.allow_insecure_http) {
+                // This logs a configured provider identifier, not request data or secrets.
+                log::warn!(
+                    "INSECURE: provider `{id}` uses unencrypted HTTP; its requests carry client IP, geo, consent signals and identifiers in cleartext, and its responses can be altered in transit"
+                );
+            }
             let timeout_ms = raw
                 .timeout_ms
                 .unwrap_or(match registration.default_timeout {
@@ -607,7 +621,7 @@ fn canonicalize_endpoint(
 ) -> Result<CanonicalProviderEndpoint, Report<TrustedServerError>> {
     let mut endpoint = Url::parse(value).map_err(|error| {
         configuration_error(format!(
-            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], unless this provider explicitly enables allow_insecure_http: {error}"
+            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set: {error}"
         ))
     })?;
     if !(endpoint.scheme() == "https"
@@ -619,7 +633,7 @@ fn canonicalize_endpoint(
         || endpoint.fragment().is_some()
     {
         return Err(configuration_error(format!(
-            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], unless this provider explicitly enables allow_insecure_http; a host and no credentials or fragment are always required"
+            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment"
         )));
     }
     if profile_id == "aps"
@@ -638,8 +652,11 @@ fn canonicalize_endpoint(
     Ok(CanonicalProviderEndpoint(endpoint))
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
+/// Reports whether only the provider's `allow_insecure_http` opt-in admits `url`.
+///
+/// Loopback test endpoints are admitted without the opt-in, so they do not count.
+fn admitted_by_insecure_http_opt_in(url: &Url, allow_insecure_http: bool) -> bool {
+    allow_insecure_http && url.scheme() == "http" && !is_loopback_http_endpoint(url)
 }
 
 /// Selects the active slot's client identity for a provider that enables `mtls`.
@@ -1168,16 +1185,85 @@ mod tests {
             "http://pbs.example.com:8000/openrtb2/auction",
             "should normalize the opted-in Prebid Server endpoint"
         );
+        let url = plan.providers()[0].endpoint.url();
+        assert_eq!(
+            (url.scheme(), url.port_or_known_default()),
+            ("http", Some(8000)),
+            "should dial the opted-in provider without TLS on its configured port"
+        );
+        let mut secure = demo.clone();
+        secure.endpoint = "https://pbs.example.com".to_string();
+        let secure_plan = AuctionPlan::compile(config(BTreeMap::from([(id("demo"), secure)])))
+            .expect("should compile an opted-in HTTPS provider");
+        assert_eq!(
+            secure_plan.providers()[0].endpoint.as_str(),
+            "https://pbs.example.com/openrtb2/auction",
+            "should not downgrade HTTPS when the provider opts in to HTTP"
+        );
         let mut other = provider("standard");
         other.endpoint = "http://other.example.com/bid".to_string();
+        let error = AuctionPlan::compile(config(BTreeMap::from([
+            (id("demo"), demo),
+            (id("other"), other),
+        ])))
+        .expect_err("should not inherit another provider's HTTP opt-in");
         assert!(
-            AuctionPlan::compile(config(BTreeMap::from([
-                (id("demo"), demo),
-                (id("other"), other)
-            ])))
-            .is_err(),
-            "should not inherit another provider's HTTP opt-in"
+            error.to_string().contains("provider `other`"),
+            "should attribute the rejection to the provider without the opt-in: {error:?}"
         );
+    }
+
+    #[test]
+    fn insecure_http_warning_applies_only_to_opted_in_non_loopback_http() {
+        for (endpoint, allow_insecure_http, expected) in [
+            ("http://pbs.example.com/bid", true, true),
+            ("http://pbs.example.com/bid", false, false),
+            ("https://pbs.example.com/bid", true, false),
+            ("http://127.0.0.1:8080/bid", true, false),
+            ("http://[::1]:8080/bid", true, false),
+        ] {
+            let url = Url::parse(endpoint).expect("should parse test endpoint");
+            assert_eq!(
+                admitted_by_insecure_http_opt_in(&url, allow_insecure_http),
+                expected,
+                "should warn only when the opt-in admits {endpoint} (opt-in {allow_insecure_http})"
+            );
+        }
+    }
+
+    #[test]
+    fn insecure_http_opt_in_warns_only_for_non_loopback_plain_http() {
+        let capture = crate::test_support::logging::LogCapture::start();
+        let mut demo = provider("prebid-server");
+        demo.allow_insecure_http = true;
+        demo.endpoint = "http://pbs.example.com:8000".to_string();
+        AuctionPlan::compile(config(BTreeMap::from([(id("demo"), demo)])))
+            .expect("should compile an opted-in HTTP provider");
+        let warnings = capture.take_warnings();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "should warn once for the plaintext provider"
+        );
+        assert!(
+            warnings[0]
+                .message
+                .starts_with("INSECURE: provider `demo` uses unencrypted HTTP"),
+            "should name the plaintext provider: {}",
+            warnings[0].message
+        );
+
+        for endpoint in ["https://pbs.example.com", "http://127.0.0.1:8000"] {
+            let mut quiet = provider("prebid-server");
+            quiet.allow_insecure_http = true;
+            quiet.endpoint = endpoint.to_string();
+            AuctionPlan::compile(config(BTreeMap::from([(id("quiet"), quiet)])))
+                .unwrap_or_else(|error| panic!("should compile {endpoint}: {error:?}"));
+            assert!(
+                capture.take_warnings().is_empty(),
+                "should not warn for {endpoint}"
+            );
+        }
     }
 
     #[test]

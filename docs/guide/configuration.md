@@ -959,7 +959,7 @@ Axum, Cloudflare and Spin adapters refuse to start when an enabled provider is
 configured. On Fastly, invalid enabled provider configuration, such as a `kind`
 this build does not include or `settings` its kind rejects, prevents
 application startup; providers are not silently disabled for individual
-requests. Lookups always verify the provider's TLS
+requests. On Fastly, lookups verify the provider's TLS
 certificate, whatever `proxy.certificate_check` says.
 
 A provider owns its `sources`: its results replace whatever the row holds for
@@ -1133,7 +1133,12 @@ timeout_ms = 100
 
 An endpoint that authenticates with a header rather than the `Cookie` header
 can take that header from a cookie. When the named cookie is missing, the
-visitor cannot be signed in, so Trusted Server makes no call. `headers` cannot
+visitor cannot be signed in, so Trusted Server makes no call. Set such a
+header, for example `x-session = { cookie = "session" }`, even when the
+endpoint reads the `Cookie` header. Otherwise a signed-out visitor never gets a
+LiveRamp envelope, so the source stays due and every navigation with a cookie
+calls the endpoint and spends up to `timeout_ms` of the lookups' budget.
+`rate_limit_per_hour` does not cover this call. `headers` cannot
 set `Cookie`, `Host`, `Content-Length` or `Transfer-Encoding`, and `body` is
 rejected without `method = "POST"`.
 
@@ -1778,7 +1783,7 @@ Controls first-party proxy security settings and path-based asset routes.
 | Field                | Type          | Required             | Description                                                           |
 | -------------------- | ------------- | -------------------- | --------------------------------------------------------------------- |
 | `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects           |
-| `certificate_check`  | Boolean       | No (default: `true`) | Must be `true`; outbound TLS is always verified                       |
+| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy          |
 | `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit creative-proxy HTTPS origin/path EC grants; empty denies all |
 | `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                  |
 
@@ -1837,19 +1842,26 @@ See [First-Party Proxy](/guide/first-party-proxy#proxy-allowlist) for usage deta
 
 #### `certificate_check`
 
-**Purpose**: None to configure. Every adapter always verifies TLS on every
-outbound HTTPS request: the publisher origin, asset routes and redirects,
-integrations, auction providers, and identity providers, EC pull sync among
-them.
+**Purpose**: Legacy compatibility setting. It does not control certificate
+verification for outbound HTTPS requests, including the publisher origin,
+asset routes and redirects, integrations, auction providers, and identity
+providers such as EC pull sync. The selected adapter and platform determine
+verification.
 
 **Default**: `true`
 
 `ts config validate` and `ts config push` reject `certificate_check = false`. A
-live config that still sets it keeps loading: settings load logs a warning,
-ignores the setting, and TLS stays verified. Remove the setting before
-the next push. An origin whose certificate fails verification fails the
-request with the route's 502. For local development, serve the origin over
-plain HTTP instead of with a self-signed certificate.
+live config that still sets it keeps loading: settings load logs a warning
+and ignores the setting without changing the adapter or platform's TLS
+policy. Remove the setting before the next push.
+
+On Fastly, the outbound adapter checks the provider or origin certificate;
+this setting cannot disable that check. Other platforms retain their own
+verification policy. In particular, Cloudflare documents that
+[same-zone Worker subrequests respect zone SSL rules](https://developers.cloudflare.com/workers/configuration/workers-with-page-rules/#ssl),
+and [Full mode does not validate the origin certificate](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full/#limitations).
+The Trusted Server setting does not override or strengthen that platform
+policy. For local development, plain-HTTP origins remain supported.
 
 ### `[[proxy.identity_endpoints]]`
 
@@ -1912,7 +1924,10 @@ chain private/no-store, even without EC. Unmatched resources use platform-defaul
 caching and preserve origin policy and `Vary`; public caching is not guaranteed.
 Creative sends use fixed `TrustedServer/1.0` UA, valid client Accept/Language, and
 supported normalized encoding only, with no browser cookies, authorization,
-referrer, or client IP. Terminal 3xx responses carrying Location fail with 502.
+referrer, or client IP. Terminal 3xx responses carrying a retained normalized
+Location fail with 502. The pinned SDK can remove Location without preserving its
+original presence in the finished response; that case can return a headerless
+3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
 Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
 for execution, response protections, and the separate future #982 capability.
 
@@ -2444,6 +2459,17 @@ Each `[[integrations.js_asset_proxy.assets]]` entry:
 | `proxy`             | String  | `enabled` | `enabled`, `disabled`, or `blocked` (removes script tags) |
 | `cache_ttl_seconds` | Integer | None      | Optional per-asset downstream cache TTL override          |
 
+JS Asset Proxy decides first for each script whose `src` matches an asset's
+`origin_url`, before other integrations rewrite the tag: `enabled` serves it
+from `path`, `blocked` removes the script, and `disabled` leaves it to other
+integrations.
+
+While `[integrations.prebid]` is enabled, an `enabled` asset whose `origin_url`
+matches Prebid `script_patterns` fails `ts config validate` and server startup,
+because it would load a second Prebid.js next to the managed bundle. Use
+`proxy = "disabled"` to let Prebid intercept the script, or `proxy = "blocked"`
+to remove it.
+
 ### lockr Integration
 
 **Section**: `[integrations.lockr]`
@@ -2866,7 +2892,8 @@ inventory, debug, and creative controls to the `aps` `profile_config`.
 Only bidder codes listed in `[auction.bidders]` are folded into Trusted Server
 requests. Unlisted publisher bids remain native browser demand. All provider
 endpoints must be absolute HTTPS URLs, except plain HTTP to `127.0.0.1` or
-`[::1]` for a local test bidder.
+`[::1]` for a local test bidder, or a provider that sets `allow_insecure_http`
+for an approved demo or test endpoint.
 
 The old and new blobs are mutually incompatible. Activate the new binary and
 map-shaped config together. A binary-first or config-first rolling deployment
@@ -2925,19 +2952,24 @@ endpoint = "https://mediator.example.com/mediate"
 timeout_ms = 500
 ```
 
-| Provider field   | Required | Default         | Description                                                     |
-| ---------------- | -------- | --------------- | --------------------------------------------------------------- |
-| `protocol`       | Yes      | None            | Must be `openrtb-2.6`                                           |
-| `profile`        | No       | `standard`      | `standard`, `prebid-server`, or `aps`                           |
-| `endpoint`       | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment     |
-| `timeout_ms`     | No       | Profile default | Provider logical budget before the remaining-auction cap        |
-| `routing`        | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles              |
-| `profile_config` | No       | `{}`            | Typed object owned by the selected profile                      |
-| `notifications`  | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization   |
-| `mtls`           | No       | `false`         | Present the active `mtls_slot` client certificate (Fastly only) |
+| Provider field        | Required | Default         | Description                                                                                             |
+| --------------------- | -------- | --------------- | ------------------------------------------------------------------------------------------------------- |
+| `protocol`            | Yes      | None            | Must be `openrtb-2.6`                                                                                   |
+| `profile`             | No       | `standard`      | `standard`, `prebid-server`, or `aps`                                                                   |
+| `endpoint`            | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment; plain HTTP only with `allow_insecure_http` |
+| `allow_insecure_http` | No       | `false`         | Accept a plain `http://` endpoint for this provider only; approved demo/test endpoints only             |
+| `timeout_ms`          | No       | Profile default | Provider logical budget before the remaining-auction cap                                                |
+| `routing`             | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                                      |
+| `profile_config`      | No       | `{}`            | Typed object owned by the selected profile                                                              |
+| `notifications`       | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization                                           |
+| `mtls`                | No       | `false`         | Present the active `mtls_slot` client certificate (Fastly only)                                         |
 
 A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
-`[::1]`. A provider with `mtls = true` needs an `https` endpoint; see
+`[::1]`. Plain HTTP to any other host requires that provider's
+`allow_insecure_http = true` and is for approved demo or test endpoints only:
+its requests carry client IP, geo, consent signals and identifiers in
+cleartext, and its responses can be altered in transit. A provider with
+`mtls = true` needs an `https` endpoint; see
 [Provider mTLS](./auction-orchestration.md#provider-mtls).
 
 ### Profile configuration
@@ -3610,7 +3642,7 @@ Configuration is validated at startup:
 **Error Format**:
 
 ```
-Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], with a host and no credentials or fragment
+Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment
 ```
 
 ## Best Practices

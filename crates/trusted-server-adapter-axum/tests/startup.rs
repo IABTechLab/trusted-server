@@ -1,5 +1,8 @@
 //! Native startup contracts exercised through the real production binary.
 
+#[path = "fixtures/native/listener.rs"]
+mod listener;
+
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -15,6 +18,8 @@ use serde_json::json;
 use trusted_server_adapter_axum::app::TrustedServerApp;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 
+use listener::connected_to_listener;
+
 // The hash covers the sorted, compact data object, using the existing TS
 // BlobEnvelope v1 format. All values are synthetic local fixture inputs.
 const ENVELOPE: &str = r#"{"data":{"ec":{"passphrase":"ec_key"},"handlers":[{"password":"admin_key","path":"^/_ts/admin","username":"admin"}],"publisher":{"cookie_domain":".publisher.example.com","domain":"publisher.example.com","origin_url":"https://origin.publisher.example.com","proxy_secret":"proxy_key"},"request_signing":null},"sha256":"f4dc03017deb24bfd589efde7dce0f9f8a20d952c28ebcbdb6141b08661cd137","version":1,"generated_at":"2026-10-20T00:00:00Z"}"#;
@@ -22,8 +27,8 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 const ADMIN_PASSWORD: &str = "native-fixture-admin-password";
 const PROXY_SECRET: &str = "native-fixture-proxy-secret-32-bytes";
 const EC_PASSPHRASE: &str = "native-fixture-passphrase-32-bytes-minimum";
-// Too short for runtime validation, and distinctive enough to find in logs.
-const SHORT_EC_PASSPHRASE: &str = "short-ec-fixture";
+// Under the 32-byte minimum, and unique so any logged copy is detectable.
+const SHORT_EC_PASSPHRASE: &str = "SENTINEL-short-ec-7f3a";
 const LEGACY_PREFIX: &str = "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_";
 
 /// Local route that runs the response middleware without reaching an origin:
@@ -79,9 +84,9 @@ struct ServerFixture {
 }
 
 fn reserve_port() -> tokio::net::TcpSocket {
-    // Bind without listening to let the OS pick a free port. Callers drop the
-    // socket before spawning, so the port is released, not held: another
-    // process could take it, but no probe ever sees a fixture listener.
+    // Bind without listening so another test's startup probe cannot connect.
+    // The caller drops this socket after reading the port, so the child gets a
+    // free ephemeral port, not a held reservation; parallel tests can still race.
     let socket = tokio::net::TcpSocket::new_v4().expect("should create a port reservation");
     socket
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -212,18 +217,12 @@ impl ServerFixture {
         );
     }
 
-    fn assert_failed_before_listen(&mut self, expected: &str) -> String {
+    fn assert_failed_before_listen(&mut self, expected: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            // Linux can connect a socket to itself when its ephemeral source
-            // port equals the target port. That is not a listener.
             let listener_reachable =
-                TcpStream::connect_timeout(&self.addr, Duration::from_millis(20)).is_ok_and(
-                    |stream| {
-                        stream.local_addr().expect("should read probe source")
-                            != stream.peer_addr().expect("should read probe peer")
-                    },
-                );
+                TcpStream::connect_timeout(&self.addr, Duration::from_millis(20))
+                    .is_ok_and(|stream| connected_to_listener(&stream));
             assert!(
                 !listener_reachable,
                 "should not listen while required startup inputs are invalid"
@@ -255,7 +254,7 @@ impl ServerFixture {
                     "should explain startup failure: {diagnostic}"
                 );
                 assert_no_secrets(&diagnostic);
-                return diagnostic;
+                return;
             }
             assert!(
                 Instant::now() < deadline,
@@ -380,7 +379,7 @@ impl ServerFixture {
     }
 
     /// Stops a running server and checks its whole output for secret values.
-    fn assert_logs_hold_no_secrets(&mut self) {
+    fn stop_and_assert_no_secret_logs(&mut self) {
         let mut child = self.child.take().expect("should own running child");
         child.kill().expect("should stop the running server");
         let output = child
@@ -399,6 +398,12 @@ impl ServerFixture {
 
     fn get_with_headers(&self, path: &str, headers: &str) -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100))?;
+        if !connected_to_listener(&stream) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "self-connection is not a listener",
+            ));
+        }
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         write!(
             stream,
@@ -493,6 +498,8 @@ fn missing_config_fails_before_listen_without_legacy_fallback() {
     let mut server = ServerFixture::new(None);
     server.spawn(false, false);
     // Local preparation rejects the absent file before the initializer runs.
+    // A legacy fallback would fail differently or start, so require this exact
+    // cause.
     server.assert_failed_before_listen("required snapshot missing");
 }
 
@@ -530,7 +537,7 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_runni
     let health = server.wait_ready();
     assert!(
         health.to_ascii_lowercase().contains("x-ts-version:"),
-        "should report the compiled version on the liveness probe: {health}"
+        "should finalize health responses: {health}"
     );
     let tsjs = server
         .get("/static/tsjs=0000000000000000")
@@ -542,7 +549,7 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_runni
     assert!(
         tsjs.to_ascii_lowercase()
             .contains("x-geo-info-available: false"),
-        "should report unavailable geo on the native server: {tsjs}"
+        "should report unavailable native geography: {tsjs}"
     );
     fs::write(
         server
@@ -558,9 +565,9 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_runni
             .get("/ready")
             .expect("should retain initialized state")
             .starts_with("HTTP/1.1 200"),
-        "should keep serving the startup snapshot after the input changes"
+        "should keep serving the startup snapshot after its input changes"
     );
-    server.assert_logs_hold_no_secrets();
+    server.stop_and_assert_no_secret_logs();
 }
 
 const GEO_PROFILE: &str = r#"version = 1
@@ -587,7 +594,7 @@ fn compiled_out_geo_selection_fails_before_store_preparation_and_listen() {
 
 #[test]
 #[cfg(feature = "geo-cloudfront")]
-fn managed_geo_is_partial_immutable_per_request_and_finalized_on_auth_errors() {
+fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() {
     let mut server = ServerFixture::new(Some(ENVELOPE));
     server.spawn_configured(false, false, Some(GEO_PROFILE));
     server.wait_ready();
@@ -619,18 +626,31 @@ fn managed_geo_is_partial_immutable_per_request_and_finalized_on_auth_errors() {
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "should preserve route status: {response}"
         );
-        assert!(
-            lower.contains("x-geo-info-available: true"),
-            "should mark managed US/CA Geo available on {path}"
-        );
-        assert!(
-            lower.contains("x-geo-country: us"),
-            "should retain the managed US country on {path}"
-        );
-        assert!(
-            lower.contains("x-geo-region: ca"),
-            "should retain the managed CA region on {path}"
-        );
+        if status == "401" {
+            assert!(
+                lower.contains("x-geo-info-available: false"),
+                "should report Geo unavailable on the unauthenticated {path} 401"
+            );
+            for withheld in ["x-geo-country:", "x-geo-region:"] {
+                assert!(
+                    !lower.contains(withheld),
+                    "should withhold {withheld} from the unauthenticated {path} 401"
+                );
+            }
+        } else {
+            assert!(
+                lower.contains("x-geo-info-available: true"),
+                "should mark managed US/CA Geo available on {path}"
+            );
+            assert!(
+                lower.contains("x-geo-country: us"),
+                "should retain the managed US country on {path}"
+            );
+            assert!(
+                lower.contains("x-geo-region: ca"),
+                "should retain the managed CA region on {path}"
+            );
+        }
         for absent in [
             "x-geo-coordinates:",
             "x-geo-city:",
