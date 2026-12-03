@@ -1090,6 +1090,10 @@ mod tests {
                 !fields.contains_key("Protocol"),
                 "should not report an unchecked scheme when request info fails: {fields:?}"
             );
+            assert!(
+                !fields.contains_key("ServerHostname"),
+                "should not report an unchecked server hostname when request info fails: {fields:?}"
+            );
         }
     }
 

@@ -7,12 +7,12 @@ config that `ts config push` writes into KV to the nested
 
 ## Support status
 
-| Adapter      | Release status | Liveness | Startup failure | Readiness (ready/failed) | Provider fan-out | Trusted-client-IP handling | Request normalization |
-| ------------ | -------------- | -------- | --------------- | ------------------------ | ---------------- | -------------------------- | --------------------- |
-| `cloudflare` | development    | `200`    | `503`           | `200` / `503`            | multiple         | outermost sanitize         | none                  |
+See the [adapter-support matrix](./api-reference#adapter-and-startup-support)
+for release status, provider fan-out, and request handling, and the
+[operational response contract](./api-reference#operational-probe-contract)
+for liveness, readiness, and startup-failure responses.
 
-This row is the canonical status summary. Cloudflare supports multiple auction
-providers. GET/HEAD `/health` and `/ready` are local probes after Worker and SDK
+Cloudflare supports multiple auction providers. GET/HEAD `/health` and `/ready` are local probes after Worker and SDK
 application dispatch begins. Caught initialization failures preserve liveness
 and make readiness and ordinary routes unavailable. See the
 [operational response contract](./api-reference#operational-probe-contract).
@@ -22,7 +22,8 @@ installs none of its own. Records go to the Workers console, which `wrangler
 dev` prints and `wrangler tail` streams from a deployed Worker. The level comes
 from the `EDGEZERO__LOGGING__LEVEL` Worker variable and defaults to `info`, so
 the startup report and every warning are logged. EdgeZero's own startup
-warnings, under the `edgezero::boot` target, stay at `warn` whatever the level.
+warnings, under the `edgezero::boot` target, stay at `warn` whatever the level. Caught Trusted Server initialization errors use that boot
+target too, so they remain visible with ordinary logging Off.
 
 ## Verify the complete local handoff
 
