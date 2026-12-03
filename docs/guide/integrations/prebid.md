@@ -897,10 +897,12 @@ page or auction. When available, the opaque value follows the standard path:
 4. The browser also persists the opaque value in the bounded `ts-eids` cookie.
    A later eligible document navigation or EC POST ingests it into an EC/KV partner
    configured with `source_domain = "liveramp.com"`, when that partner UID is
-   not already stored. `/auction` also saves explicit body EIDs into an existing
-   live EC record under the same consent, ownership and fill-missing rules,
-   including when bidding is disabled. It never creates or revives a record and
-   emits no identity cookie. `GET /_ts/page-bids` does not write identity records.
+   not already stored. While `[auction].enabled` is on, `/auction` also saves
+   explicit body EIDs into an existing live EC record under the same consent,
+   ownership and fill-missing rules. It never creates or revives a record and
+   emits no identity cookie. A turned-off `/auction` answers `404` before it
+   reads the body and saves nothing. `GET /_ts/page-bids` does not write
+   identity records.
 
 Trusted Server treats the RampID envelope as an opaque string. Do not log,
 decode, publish, or dimension metrics by the value. Source names, counts,
@@ -988,7 +990,7 @@ Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions
 2. **Server-side EIDs from the EC/KV identity graph** are resolved on the edge from the current EC ID.
 3. Trusted Server **merges and deduplicates** both sets before calling Prebid Server.
 4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request.
-5. Explicit `/auction` body EIDs can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules, including when bidding is disabled. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
+5. While `[auction].enabled` is on, explicit `/auction` body EIDs can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules. A turned-off `/auction` answers `404` before it reads the body and saves none. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
 
 The `ts-eids` cookie also supplies the EID fallback for requests without an EID body, such as `GET /_ts/page-bids`. Identity-graph EID writes follow the same consent rule as bidstream forwarding: under GDPR, TCF Purpose 1 and Purpose 4 must both be consented.
 

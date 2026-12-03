@@ -237,7 +237,8 @@ pub async fn handle_auction(
     };
     let consent_context = ec_context.consent().clone();
 
-    // Identity ingestion is independent of whether this deployment runs bidders.
+    // Identity ingestion runs before the consent gate below, so it does not
+    // depend on whether bidders run. A turned-off auction has already answered.
     let body_snapshot = if persist_body {
         persist_auction_body(kv, registry, ec_context, &http_req, body.eids.as_ref()).await
     } else {
@@ -509,9 +510,11 @@ fn retain_private_trace(
     response
 }
 
-/// Persists explicit body EIDs independently of bidder enablement.
+/// Persists explicit body EIDs before bidder dispatch.
 ///
-/// No body, denied identity consent or no usable updates costs no record read.
+/// [`handle_auction`] calls this only while the auction is on, since a
+/// turned-off `/auction` answers before it reads the body. No body, denied
+/// identity consent or no usable updates costs no record read.
 async fn persist_auction_body(
     kv: Option<&KvIdentityGraph>,
     registry: Option<&PartnerRegistry>,
