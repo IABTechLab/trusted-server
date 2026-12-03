@@ -5,35 +5,33 @@ Issue: #1573 (plan ID A1, requirements AX-1, AX-2 and AX-7 of the
 
 ## Starting point
 
-PR #1531 carries most of A1. Its branch is already merged forward through the
-identity integration chain (#1506 to #1623), so the issue's first two tasks
-are done on that branch:
+The current PR is stacked on #1615 (`docs/1233-proxy-disclosure-policy`),
+which includes the earlier #1531 native startup work and the subsequent
+identity integration. EdgeZero uses the workspace revision; see
+[the canonical pin](../../guide/edgezero.md#pinned-version).
 
-- It contains #1506's head and pins EdgeZero by `rev = 9d02d7b3` on
-  `rc/identity` (R1). It no longer pins an RC tag or carries its own cutover.
-- `src/main.rs` starts Axum through EdgeZero's
-  `run_production_app_with_initializer`, and `src/startup.rs` loads the config
-  envelope and every required secret from the prepared stores before the
-  listener opens.
-- `cargo test-axum` runs the missing-secret and SIGTERM tests in CI.
-
-This change is a follow-up PR stacked on #1531's branch
-(`baseline/native-aws-20261110`). It finishes A1 without rewriting #1531.
+`src/main.rs` starts Axum through EdgeZero's
+`run_production_app_with_options_and_initializer`. Provider preparation failures stop the
+process before binding. After providers are prepared, `src/startup.rs` loads
+the config envelope and required secrets. Missing or invalid application
+inputs select the failure router: `/health` answers `200`, while `/ready` and
+ordinary routes answer `503`. The process remains listening for diagnostics.
 
 ## Requirement status
 
-| Requirement                                                                            | State on #1531                                                                                                                                                            | This change                                                                                                                                             |
-| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| AX-1 missing secret exits non-zero before the port opens                               | `missing_secret_fails_before_listen_without_legacy_fallback`; runs in CI                                                                                                  | The missing-secret diagnostic names the config path of the missing secret; the before-listen probe stops counting a Linux self-connection as a listener |
-| AX-1 stop during a request completes it within the configured grace                    | `production_sigterm_drains_the_admitted_publisher_response` checks completion and the grace; runs in CI                                                                   | None                                                                                                                                                    |
-| AX-1 stop completes a pending record write                                             | Not possible in A1: Axum has no record store until A2 (#1574), and draining after-response tasks is A3 (#1575) with its CI test in A8 (#1579)                             | Out of scope; the PR records the narrowing                                                                                                              |
-| AX-2 startup through the AWS providers of IABTechLab/edgezero#414                      | `scripts/test-native-providers.mjs` (moto and the AppConfig agent in Docker); local only                                                                                  | Repairs the script's entry point and diagnostics; CI runs its unit tests                                                                                |
-| AX-2 no runtime read of `TS_*`, `TRUSTED_SERVER_CONFIG_*` or `TRUSTED_SERVER_SECRET_*` | Met. The remaining names in tests and scripts are poison inputs that must be ignored. `TS_GIT_VERSION` is a constant set at build time from `TRUSTED_SERVER__GIT_VERSION` | Removes the legacy names from the getting-started guide                                                                                                 |
-| AX-7 lockfile resolves EdgeZero to `rc/identity`                                       | Met (`9d02d7b3`)                                                                                                                                                          | None                                                                                                                                                    |
+| Requirement                                                 | Current behavior                                                                                                         | This change                                                                                                                    |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| AX-1 missing secret exits before binding                    | Narrowed: application input failures keep the diagnostic listener, with health `200` and readiness/ordinary routes `503` | Name missing config field paths without exposing reference keys or values; retain separate before-bind provider failure probes |
+| AX-1 SIGTERM during a request completes it within the grace | `production_sigterm_drains_the_admitted_publisher_response` checks this in CI                                            | Preserve                                                                                                                       |
+| AX-1 stop completes pending record writes                   | Axum has no record store until A2 (#1574); after-response draining is A3 (#1575), with A8 (#1579) coverage               | Out of scope                                                                                                                   |
+| AX-2 AWS provider startup                                   | `scripts/test-native-providers.mjs` uses local Moto and AppConfig agent containers                                       | Exercise the actual capture/rejection path; constrain Docker to local Unix sockets                                             |
+| AX-2 legacy config and secret names ignored                 | Tests poison `TS_*`, `TRUSTED_SERVER_CONFIG_*` and `TRUSTED_SERVER_SECRET_*`; `TS_GIT_VERSION` is a build-time constant  | Keep legacy names out of operator instructions                                                                                 |
+| AX-7 EdgeZero revision                                      | Workspace pin and lockfile, linked above                                                                                 | No independent pin change                                                                                                      |
 
-`TRUSTED_SERVER__` overrides are applied by `ts config push` when it builds
-the envelope. The running server never reads them, and the native tests keep
-treating them as poison. The CI guard for this is A9 (#1580).
+`TRUSTED_SERVER__` app-setting overrides are applied by `ts config push` when
+it builds the envelope, rather than by the running server. The separate
+`TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE` boot input selects a native Geo
+profile; see [native startup](../../guide/native-rc-demo.md#optional-protected-native-geo).
 
 ## Changes
 
@@ -70,7 +68,7 @@ already rejects `request_signing.enabled`.
    The fallback then reads the raw `Host` (or the URI authority when `Host`
    is not text) and the URI scheme, so an absolute-form request target sends
    a host and scheme that no other part of the request trusted.
-   Send empty `Host` and `Protocol` in that case. Every adapter attaches
+   Send empty `Host` and `Protocol`, and omit `ServerHostname`, in that case. Every adapter attaches
    `RequestIngress`, so this edge case changes on all four. It is a
    consistency fix: with a valid `Host` and no ingress origin the payload
    still carries that header, as today.
@@ -85,26 +83,33 @@ already rejects `request_signing.enabled`.
    `…_until_restart` test, which never restarts. Reword the `reserve_port`
    comments: the port is released, not held. Add `should …` messages to
    bare assertions.
-7. `native_acceptance.rs`: the truncated-POST test also asserts that the
-   origin saw exactly three `/action` requests. In both test files the short
+7. `native_acceptance.rs`: the truncated-POST test asserts exactly three
+   complete `/action` bodies observed by the origin. Its fixture records a
+   request only after the full declared body arrives; this count does not
+   establish that no incomplete request reached the origin. In both test files the short
    EC passphrase gets a distinctive value, and the no-secret-in-logs checks
    cover it and the proxy and admin values, also after a successful run.
 8. Integration-test Axum environment: when Axum exits before readiness,
    attach a bounded tail of its output to the failure. EdgeZero's logger
    writes to stdout, so both streams are captured.
-9. Drop the unused `temp-env` dev-dependency.
+9. Retain `temp-env`: the adapter entry-point and native Geo tests still use it.
 
 ### Provider acceptance script
 
 10. Use `import.meta.main`, so the script runs when invoked through a
     symlink instead of exiting 0 without running.
 11. Loopback requests use `agent: false`.
-12. Failure launches buffer the child's output and assert the expected cause
-    and that no secret value appears. Nothing from that output is printed.
+12. Failure launches capture separate raw stdout/stderr streams, each bounded
+    to 64 KiB. Require completed, error-free capture with no overflow; the
+    cause must appear within one stream and fixture secrets in neither. A
+    bounded drain fails closed if inherited pipes remain open. Real-child
+    tests exercise the actual launch/rejection composition, including split
+    writes and late output. Nothing from that output is printed.
 13. `docker run` gets `--dns 127.0.0.1`, so containers cannot resolve
-    external names (IP egress is not blocked). `DOCKER_HOST` passes through
-    to the Docker CLI when set. A Docker context is not passed: the script
-    isolates `HOME`, where contexts live.
+    external names (IP egress is not blocked). `DOCKER_HOST` accepts only an
+    unset/empty value or a canonical absolute local Unix socket URL. Reject
+    other endpoints before allocating fixtures or invoking Docker. The script
+    isolates `HOME` and does not forward Docker context or config selection.
 14. The `listening()` probe ignores a self-connection, as the Rust probes do.
 15. CI runs `node --test 'scripts/tests/*.test.mjs'` in `format.yml`, and the
     CLAUDE.md gate list names it.
@@ -124,17 +129,18 @@ already rejects `request_signing.enabled`.
 
 ## Preservation
 
-| Scenario                           | Must stay true                                       | Evidence                                             |
-| ---------------------------------- | ---------------------------------------------------- | ---------------------------------------------------- |
-| Valid prepared inputs              | Starts, serves health, TSJS and rewritten pages      | Existing startup and acceptance tests                |
-| Any missing input                  | Exits non-zero and never listens                     | Startup tests with the corrected probe               |
-| Legacy env names present           | Ignored                                              | Poison inputs, now including a valid legacy envelope |
-| DataDome with a valid `Host`       | Payload unchanged                                    | Existing tests plus a new control                    |
-| DataDome with valid ingress origin | Payload uses the checked host and scheme             | Existing tests                                       |
-| Fastly, Cloudflare, Spin           | Only the DataDome invalid-`Host` edge case changes   | Adapter test aliases, parity                         |
-| Discovery on every adapter         | Same status on Axum, Cloudflare and Spin             | `discovery_route_status_parity`                      |
-| `/verify-signature`                | Still the body-limit probe in `native_acceptance.rs` | Existing test                                        |
-| Secrets never logged               | Unchanged                                            | Log assertions, extended                             |
+| Scenario                           | Must stay true                                       | Evidence                                                        |
+| ---------------------------------- | ---------------------------------------------------- | --------------------------------------------------------------- |
+| Valid prepared inputs              | Starts, serves health, TSJS and rewritten pages      | Existing startup and acceptance tests                           |
+| Provider preparation failure       | Exits non-zero before binding                        | Startup provider rejection tests with the shared listener probe |
+| Missing/invalid application input  | Health `200`; readiness and ordinary routes `503`    | Failure-router startup and acceptance tests                     |
+| Legacy env names present           | Ignored                                              | Poison inputs, now including a valid legacy envelope            |
+| DataDome with a valid `Host`       | Payload unchanged                                    | Existing tests plus a new control                               |
+| DataDome with valid ingress origin | Payload uses the checked host and scheme             | Existing tests                                                  |
+| Fastly, Cloudflare, Spin           | Only the DataDome invalid-`Host` edge case changes   | Adapter test aliases, parity                                    |
+| Discovery on every adapter         | Same status on Axum, Cloudflare and Spin             | `discovery_route_status_parity`                                 |
+| `/verify-signature`                | Still the body-limit probe in `native_acceptance.rs` | Existing test                                                   |
+| Secrets never logged               | Unchanged                                            | Log assertions, extended                                        |
 
 ## Out of scope
 
