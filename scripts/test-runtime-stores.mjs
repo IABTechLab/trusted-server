@@ -265,11 +265,8 @@ async function request(port, route, options = {}, expectedStatus = 200) {
   return body
 }
 
-async function runVariant(originPort, hasRuntimeStore, failure = 'none') {
-  const work = path.join(
-    workspace,
-    `${hasRuntimeStore ? 'bound' : 'missing'}-${failure}`
-  )
+async function runVariant(originPort, failure = 'none') {
+  const work = path.join(workspace, failure)
   await mkdir(work, { recursive: true })
   const port = await availablePort()
   const blob = envelope(originPort, port)
@@ -296,7 +293,7 @@ async function runVariant(originPort, hasRuntimeStore, failure = 'none') {
     const config = path.join(work, 'wrangler.toml')
     await writeFile(
       config,
-      `name = "runtime-store-fixture"\nmain = "index.js"\ncompatibility_date = "2024-09-23"\ncompatibility_flags = ["cache_option_enabled", "enable_weak_ref", "enable_request_signal"]\n${hasRuntimeStore ? '[[kv_namespaces]]\nbinding = "TRUSTED_SERVER_RUNTIME_KV"\nid = "00000000000000000000000000000001"\n' : ''}[vars]\n${Object.entries(
+      `name = "runtime-store-fixture"\nmain = "index.js"\ncompatibility_date = "2024-09-23"\ncompatibility_flags = ["cache_option_enabled", "enable_weak_ref", "enable_request_signal"]\n[vars]\n${Object.entries(
         vars
       )
         .map(([key, value]) => `${key} = ${JSON.stringify(value)}`)
@@ -334,7 +331,7 @@ async function runVariant(originPort, hasRuntimeStore, failure = 'none') {
         )
         .join(
           '\n'
-        )}\n[[trigger.http]]\nroute = "/..."\ncomponent = "fixture"\n[component.fixture]\nsource = ${JSON.stringify(artifact)}\nallowed_outbound_hosts = ["http://127.0.0.1:*"]\nkey_value_stores = ${JSON.stringify(hasRuntimeStore ? ['default', 'trusted_server_runtime_kv'] : ['default'])}\n[component.fixture.variables]\n${Object.keys(
+        )}\n[[trigger.http]]\nroute = "/..."\ncomponent = "fixture"\n[component.fixture]\nsource = ${JSON.stringify(artifact)}\nallowed_outbound_hosts = ["http://127.0.0.1:*"]\nkey_value_stores = ["default"]\n[component.fixture.variables]\n${Object.keys(
         variables
       )
         .map((key) => `${key} = "{{ ${key} }}"`)
@@ -343,7 +340,7 @@ async function runVariant(originPort, hasRuntimeStore, failure = 'none') {
     const runtime = path.join(work, 'runtime.toml')
     await writeFile(
       runtime,
-      '[key_value_store.default]\ntype = "spin"\npath = "default.db"\n[key_value_store.trusted_server_runtime_kv]\ntype = "spin"\npath = "runtime.db"\n'
+      '[key_value_store.default]\ntype = "spin"\npath = "default.db"\n'
     )
     args = [
       'up',
@@ -388,7 +385,7 @@ async function runVariant(originPort, hasRuntimeStore, failure = 'none') {
     })
     await waitForListener(port)
     const probe = (operation) => request(port, `/__runtime-kv/${operation}`)
-    if (adapter === 'spin' && hasRuntimeStore && failure === 'none') {
+    if (adapter === 'spin' && failure === 'none') {
       const started = performance.now()
       assert.equal(await probe('direct-config'), 'fixture-kid')
       assert(
@@ -409,29 +406,8 @@ async function runVariant(originPort, hasRuntimeStore, failure = 'none') {
     assert.equal(await probe('config-missing'), 'config-error')
     assert.equal(await probe('secret'), 'secret-bytes:14')
     assert.equal(await probe('secret-missing'), 'secret-error')
-    if (hasRuntimeStore) {
-      assert.equal(await probe('get'), 'missing')
-      assert.equal(await probe('put'), 'written')
-      assert.equal(await request(port, '/ready'), 'ready')
-      assert.equal(await probe('get'), 'value:runtime-sentinel')
-      assert.equal(
-        await probe('config'),
-        configResult,
-        'Runtime write must not replace config metadata with the same key'
-      )
-      assert.equal(await probe('delete'), 'deleted')
-      assert.equal(await probe('get'), 'missing')
-      assert.equal(
-        await probe('config'),
-        configResult,
-        'Runtime delete must not remove config metadata'
-      )
-    } else {
-      const missing =
-        adapter === 'spin' ? 'open-failed:InvalidConfiguration' : 'unavailable'
-      for (const operation of ['get', 'put', 'delete'])
-        assert.equal(await probe(operation), missing)
-    }
+    for (const operation of ['get', 'put', 'delete'])
+      assert.equal(await probe(operation), 'unavailable')
     assert.equal(await request(port, '/ready'), 'ready')
     assert.equal(
       originRequests,
@@ -547,7 +523,7 @@ async function runVariant(originPort, hasRuntimeStore, failure = 'none') {
       )
     }
     console.log(
-      `${adapter}: ${hasRuntimeStore ? 'cross-request KV persistence and config separation' : 'typed missing storage with publisher preservation'} passed`
+      `${adapter}: unavailable generic KV with publisher preservation passed`
     )
     console.log(
       `${adapter}: discovery, verification and signing admission (${failure}) passed`
@@ -565,11 +541,10 @@ async function runVariant(originPort, hasRuntimeStore, failure = 'none') {
 
 try {
   const originPort = await listen(origin)
-  await runVariant(originPort, true)
-  if (!values['only-bridge']) await runVariant(originPort, false)
+  await runVariant(originPort)
   if (adapter === 'spin' && !values['only-bridge']) {
-    await runVariant(originPort, true, 'missing-metadata')
-    await runVariant(originPort, true, 'missing-private-key')
+    await runVariant(originPort, 'missing-metadata')
+    await runVariant(originPort, 'missing-private-key')
   }
 } finally {
   await stopRuntime()
