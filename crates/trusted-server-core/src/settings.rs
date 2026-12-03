@@ -803,6 +803,15 @@ pub struct Ec {
         deserialize_with = "vec_from_seq_or_map"
     )]
     pub identity_providers: Vec<IdentityProviderConfig>,
+
+    /// Forwards the `ts-eids` cookie to the publisher origin.
+    ///
+    /// Off by default: Trusted Server still reads `ts-eids`, but strips it
+    /// from the origin request so it cannot push the `Cookie` header past
+    /// the origin's header size limit. Turn it on only for an origin that
+    /// reads `ts-eids` itself.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub forward_eids_cookie_to_origin: bool,
 }
 
 // Not derived: the identity budgets default to their serde defaults so a
@@ -819,6 +828,7 @@ impl Default for Ec {
             identity_budget_ms: Self::default_identity_budget_ms(),
             identity_after_response_budget_ms: Self::default_identity_after_response_budget_ms(),
             identity_providers: Vec::new(),
+            forward_eids_cookie_to_origin: false,
         }
     }
 }
