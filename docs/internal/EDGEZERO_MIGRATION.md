@@ -31,13 +31,16 @@ App assembly loads settings from the app-config entry in this store, under the
 `trusted_server_config` key. A missing store or entry fails settings load,
 which surfaces as an app assembly error.
 
-| Condition                                    | Effective behaviour                                                                               |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `trusted_server_config` holds the app config | The app assembles, and requests run through EdgeZero's lifecycle                                  |
-| The store or its entry is absent             | Each request answers `500` with EdgeZero's redacted JSON error; the next request retries assembly |
+| Condition                                    | Effective behaviour                                                               |
+| -------------------------------------------- | --------------------------------------------------------------------------------- |
+| `trusted_server_config` holds the app config | The app assembles, and requests run through EdgeZero's lifecycle                  |
+| The store or its entry is absent             | Current releases answer fixed plain-text `503`; the next request retries assembly |
 
 `/health` answers 200 in both cases, because the entry point serves it before it
-assembles the app.
+assembles the app. Current `/ready` returns `503` when assembly fails. Earlier
+releases returned EdgeZero's redacted JSON `500` and may not provide `/ready`.
+For rollback verification, check `/ready` when supported and always make a
+separate publisher request; `/health` alone cannot prove configuration loaded.
 
 Local Viceroy configurations must define an inline `trusted_server_config`
 store; `ts config push --adapter fastly --local` writes the app-config entry
@@ -52,8 +55,10 @@ legacy cleanup, use the normal Fastly deployment rollback path:
 
 1. Re-activate a previous service version that still contains the dual-path
    entry point, or deploy a revert of the legacy cleanup change.
-2. Verify health, error rate, timeout rate, p95 latency, and auction win-rate
-   against the same baseline window used for cutover.
+2. Verify `/ready` when the selected release supports it and make a separate
+   publisher request. Older releases may not expose readiness; `/health` alone
+   is insufficient. Compare error rate, timeout rate, p95 latency, and auction
+   win-rate against the same baseline window used for cutover.
 3. If rolling back to a pre-cleanup build, use the historical PR19 canary
    runbook before changing `edgezero_enabled` or `edgezero_rollout_pct`.
 

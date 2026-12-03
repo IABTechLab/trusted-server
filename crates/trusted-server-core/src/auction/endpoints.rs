@@ -373,8 +373,12 @@ pub async fn handle_auction(
 
     // Merge current-request client EIDs with KV-resolved EIDs, then apply
     // consent gating before attaching them to the auction request.
-    let client_eids =
-        drop_vendor_denied_client_eids(client_eids, registry, &auction_kv_snapshot, ec_context);
+    let client_eids = filter_client_eids_by_provider_policy(
+        client_eids,
+        registry,
+        &auction_kv_snapshot,
+        ec_context,
+    );
     let merged_eids = strip_opted_out_sharedid_eids(
         merge_auction_eids(client_eids, eids),
         sharedid_opted_out(&http_req),
@@ -531,7 +535,7 @@ async fn persist_auction_body(
         return None;
     };
     let body_eids = strip_opted_out_sharedid_eids(
-        drop_vendor_denied_client_eids(
+        filter_client_eids_by_provider_policy(
             parse_client_auction_eids(raw),
             Some(registry),
             context.kv_snapshot(),
@@ -721,16 +725,15 @@ fn parse_client_auction_uid(raw: &JsonValue) -> Option<Uid> {
     Some(Uid { id, atype, ext })
 }
 
-/// Drops client EIDs whose source is owned by a configured identity provider
-/// whose TCF vendor consent is withheld, client EIDs whose source a provider's
-/// cookies on this request record an opt-out for, and, for a visitor whose
-/// jurisdiction is GDPR, client EIDs whose source a provider excludes where
-/// GDPR applies.
+/// Filters client EIDs using provider consent, request cookies and matching-row policy.
 ///
-/// Only sources marked by a configured provider carry a vendor ID, a GDPR
-/// exclusion or a cookie opt-out, so with no providers configured the input is
-/// returned unchanged.
-pub(crate) fn drop_vendor_denied_client_eids(
+/// A matching persisted row independently withholds sources while an enabled
+/// owner has remembered an opt-out. Missing, failed, not-read or mismatched
+/// snapshots do not establish remembered opt-outs. Request-cookie opt-outs,
+/// vendor consent and GDPR exclusions remain effective independently of the row.
+/// With no providers configured, unrelated and unregistered sources retain
+/// their existing forwarding behavior.
+pub(crate) fn filter_client_eids_by_provider_policy(
     client_eids: Option<Vec<Eid>>,
     registry: Option<&PartnerRegistry>,
     snapshot: &EcKvSnapshot,
@@ -977,13 +980,17 @@ mod tests {
         // Arrange
         let mut registry = partner_registry(&["ids.example.com", "other.example.com"]);
         assert!(
-            registry.mark_provider_owned("ids.example.com", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark the provider source"
         );
         let client = client_eids_for(&["ids.example.com", "other.example.com"]);
 
         // Act
-        let kept = drop_vendor_denied_client_eids(
+        let kept = filter_client_eids_by_provider_policy(
             client,
             Some(&registry),
             &EcKvSnapshot::NotRead,
@@ -1012,14 +1019,14 @@ mod tests {
         let gdpr = crate::test_support::tests::consent_granting_vendors(vec![1]);
 
         // Act
-        let under_gdpr = drop_vendor_denied_client_eids(
+        let under_gdpr = filter_client_eids_by_provider_policy(
             client_eids_for(&["uidapi.com", "ids.example.com"]),
             Some(&registry),
             &EcKvSnapshot::NotRead,
             &EcContext::new_for_test(None, gdpr),
         )
         .expect("should keep the list");
-        let elsewhere = drop_vendor_denied_client_eids(
+        let elsewhere = filter_client_eids_by_provider_policy(
             client_eids_for(&["uidapi.com", "ids.example.com"]),
             Some(&registry),
             &EcKvSnapshot::NotRead,
@@ -1046,11 +1053,15 @@ mod tests {
     fn legacy_sharedid_client_eid_follows_the_pubcid_vendor_gate() {
         let mut registry = partner_registry(&["pubcid.org", "ids.example.com"]);
         assert!(
-            registry.mark_provider_owned("pubcid.org", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "pubcid.org",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark the SharedID source"
         );
 
-        let kept = drop_vendor_denied_client_eids(
+        let kept = filter_client_eids_by_provider_policy(
             client_eids_for(&["sharedid.org", "ids.example.com"]),
             Some(&registry),
             &EcKvSnapshot::NotRead,
@@ -1072,14 +1083,18 @@ mod tests {
         // Arrange
         let mut registry = partner_registry(&["ids.example.com", "other.example.com"]);
         assert!(
-            registry.mark_provider_owned("ids.example.com", None),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
             "should mark the provider source"
         );
         let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
         ec_context.set_cookie_opted_out_sources(vec!["ids.example.com".to_owned()]);
 
         // Act
-        let kept = drop_vendor_denied_client_eids(
+        let kept = filter_client_eids_by_provider_policy(
             client_eids_for(&["IDS.example.com", "other.example.com"]),
             Some(&registry),
             &EcKvSnapshot::NotRead,
@@ -1133,7 +1148,7 @@ mod tests {
                 ec_id: "example-ec".to_owned(),
             },
         ] {
-            let result = drop_vendor_denied_client_eids(
+            let result = filter_client_eids_by_provider_policy(
                 client_eids_for(&["ids.example.com"]),
                 Some(&registry),
                 &snapshot,
@@ -1175,7 +1190,7 @@ mod tests {
                     entry: Box::new(entry),
                     generation: None,
                 };
-                let result = drop_vendor_denied_client_eids(
+                let result = filter_client_eids_by_provider_policy(
                     client_eids_for(&[client_source, "other.example.com"]),
                     Some(&registry),
                     &snapshot,
@@ -1202,7 +1217,7 @@ mod tests {
         let before = serde_json::to_string(&client).expect("should serialize");
 
         // Act
-        let kept = drop_vendor_denied_client_eids(
+        let kept = filter_client_eids_by_provider_policy(
             client,
             Some(&registry),
             &EcKvSnapshot::NotRead,
@@ -1958,7 +1973,11 @@ mod tests {
             "unowned.example.com",
         ]);
         assert!(
-            registry.mark_provider_owned("owned.example.com", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "owned.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark source owner"
         );
         let ec_id = format!("{}.bodyid", "d".repeat(64));
@@ -2986,7 +3005,11 @@ mod tests {
         let services = build_services_with_outbound_client(&bidders, &clock);
         let mut registry = partner_registry(&["ids.example.com", "other.example.com"]);
         assert!(
-            registry.mark_provider_owned("ids.example.com", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark the provider source"
         );
         let graph = KvIdentityGraph::in_memory("test_store");

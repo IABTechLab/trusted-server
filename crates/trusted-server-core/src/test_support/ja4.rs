@@ -44,6 +44,9 @@ pub const GENERIC_PYTHON_JA4: &str = "t13d4312h1_c7886603b240_b26ce05bbdd6";
 pub const NEWER_CHROMIUM_JA4: &str = "t13d1517h2_8daaf6152771_0123456789ab";
 /// Test-only: a fictional fingerprint whose cipher hash no list names.
 pub const UNLISTED_JA4: &str = "t13d1516h2_000000000000_000000000000";
+/// Chromium over QUIC (`FoxIO` JA4+ mapping). Its cipher hash covers only the three
+/// TLS 1.3 suites QUIC requires, so every HTTP/3 client sends it.
+pub const QUIC_JA4: &str = "q13d0312h3_55b375c5d22e_06cda9e17597";
 
 /// Returns `ja4` as a JA4 `EdgeZero` captured from `source`.
 ///
@@ -86,6 +89,3 @@ pub fn insert_browser_signals(request: &mut Request) {
         captured_ja4(CHROMIUM_JA4, Ja4Source::RuntimeTls),
     );
 }
-/// Chromium over QUIC (`FoxIO` JA4+ mapping). Its cipher hash covers only the three
-/// TLS 1.3 suites QUIC requires, so every HTTP/3 client sends it.
-pub const QUIC_JA4: &str = "q13d0312h3_55b375c5d22e_06cda9e17597";
