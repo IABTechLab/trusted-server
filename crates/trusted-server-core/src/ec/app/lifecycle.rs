@@ -9,6 +9,7 @@ use super::IdentityApp;
 use crate::constants::{
     COOKIE_TS_EC, COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS, COOKIE_TS_EIDS_MIRROR,
 };
+use crate::cookies::cookie_value_all_fields;
 use crate::ec::batch_sync::{answer_batch_sync_locally, handle_batch_sync};
 use crate::ec::consent::ec_consent_withdrawn;
 use crate::ec::device::DeviceSignals;
@@ -24,7 +25,7 @@ use crate::error::{TrustedServerError, http_error};
 use crate::http_util::is_navigation_request;
 use crate::platform::RuntimeServices;
 use crate::response_privacy::{
-    apply_response_headers_with_cache_privacy, enforce_set_cookie_cache_privacy,
+    apply_identity_response_headers_with_cache_privacy, enforce_set_cookie_cache_privacy,
     enforce_terminal_private_cache_privacy,
 };
 
@@ -94,7 +95,7 @@ impl IdentityApp {
             context,
             graph: self.identity_graph(),
             creation_allowed,
-            eids_cookie: cookie_value(request, COOKIE_TS_EIDS),
+            eids_cookie: cookie_value_all_fields(request, COOKIE_TS_EIDS).map(str::to_owned),
             sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request),
         })
     }
@@ -158,7 +159,7 @@ impl IdentityApp {
         use_store: bool,
         response: &mut Response,
     ) {
-        apply_response_headers_with_cache_privacy(&self.settings, response);
+        apply_identity_response_headers_with_cache_privacy(&self.settings, response);
         let ec_route = response.extensions().get::<EcRouteResponse>().is_some();
         // A document revalidation inherits the cached representation: 304
         // commonly omits Content-Type, and keeps the navigation permission.
@@ -389,18 +390,6 @@ impl IdentityApp {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EcRouteResponse;
 
-fn cookie_value(request: &Request, name: &str) -> Option<String> {
-    request
-        .headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(key, _)| key.trim() == name)
-        .map(|(_, value)| value.trim().to_owned())
-}
-
 impl IdentityRequest {
     /// Whether finalization may write this request's identity record.
     ///
@@ -468,7 +457,6 @@ impl IdentityApp {
 
 #[cfg(test)]
 mod tests {
-    use super::cookie_value;
     use crate::ec::app::{IdentityApp, IdentityPlatform};
     use crate::ec::{EcContext, EidSyncSource};
     use crate::settings::ProxyAssetRoute;
@@ -753,8 +741,16 @@ mod tests {
             header::COOKIE,
             "ts-eids=third".parse().expect("should parse cookie"),
         );
+        let app = IdentityApp::build(
+            Arc::new(create_test_settings()),
+            IdentityPlatform::default(),
+        )
+        .expect("should build the identity app");
+        let identity = app
+            .read_request(&crate::platform::test_support::noop_services(), &request)
+            .expect("should capture the actual request identity");
         assert_eq!(
-            cookie_value(&request, "ts-eids").as_deref(),
+            identity.eids_cookie.as_deref(),
             Some("second"),
             "should capture first matching EID across cookie fields"
         );
