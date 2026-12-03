@@ -21,7 +21,7 @@ mod route;
 #[cfg(test)]
 mod route_tests;
 pub use lifecycle::IdentityRequest;
-pub use route::EC_PATH;
+pub use route::{EC_PATH, EC_ROUTE_METHODS};
 
 use std::sync::Arc;
 
