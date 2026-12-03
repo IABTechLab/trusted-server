@@ -3,6 +3,40 @@
 **Goal:** Rework existing #1627 against production Axum startup while preserving
 its supported store paths and documenting unsupported Axum KV.
 
+## Current correction and verification sequence
+
+The current base is #1637, `feat/1580-runtime-env-guard`. Earlier merges and
+retargeting below are historical; this correction does not repeat them.
+
+1. Reproduce the Spin executor concern with a retained `store-runtime` example:
+   a real WASI delay followed by a real `default` read, with direct-await and
+   independently bounded HTTP controls. Replace only the config/secret bridge
+   executor and prove completion, then preserve actual signing consumers.
+2. Exercise the guide's Cloudflare selector through the real `ts provision
+--adapter cloudflare --dry-run` command in an isolated project. Require the
+   uppercase runtime binding, separate config namespace and unchanged files.
+   Keep an unselected control that demonstrates the logical lowercase default.
+3. Retain both adapters' request-service KV examples and a shared local-runtime
+   runner. Require cross-request persistence, config separation, typed missing
+   binding/grant errors, real publisher and readiness responses, and rejection
+   of an unavailable-store substitute. Keep fixtures outside production routes.
+4. On Spin, seed current/active KIDs and a public JWK in `default`, with an
+   ephemeral matching private key in its encoded component variable. Verify
+   actual discovery, positive/tampered signature requests and an independently
+   checked outbound auction signature. Remove metadata and the private key in
+   separate controls; preserve their distinct failure contracts.
+5. Wire example builds, target-matched Clippy and the runner into the existing
+   worker-runtime matrix. Reconcile the store guides, migration note, original
+   design and plan. Run current repository gates before publication, including
+   fresh production startup smokes separately from example fixture artifacts.
+6. Reconcile the complete diff, current source/base/discussions and actual
+   evidence before the signed correction commit and normal source push.
+   New-head CI remains pending until confirmed; temporary historical probes do
+   not substitute for the retained current tests. No merge or deployment is
+   part of this correction.
+
+## Historical rework sequence
+
 1. Pin #1627/#1635/#1637 revisions and verify AX-2, ID-2/DEC-16 and startup
    claims against code and authoritative requirements. Inventory the complete
    PR delta and local tools; preserve the existing clean branch worktree.

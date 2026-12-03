@@ -5,6 +5,8 @@
 # binding, which the Worker opens directly. See docs/guide/edgezero.md for the
 # full store inventory. tests/config_defaults.rs keeps the config ID aligned
 # with the runtime default.
+# The unified provisioning CLI loads edgezero.toml, not this reference file.
+# Select its uppercase runtime binding as documented in docs/guide/cloudflare.md.
 
 [app]
 name = "trusted-server"

@@ -2,9 +2,12 @@
 
 Spec: [2026-11-18-adapter-store-inventory-design.md](../specs/2026-11-18-adapter-store-inventory-design.md).
 
-Current base: `feat/1573-axum-production-serving` (#1635), merged without
-rebasing. The [rework plan](./2026-11-19-adapter-store-inventory-rework.md)
-supersedes the original Axum file-store task and local full-gate instruction.
+Current base: `feat/1580-runtime-env-guard` (#1637). The earlier #1635 merge
+and unavailable Axum KV contract are retained. The
+[rework plan](./2026-11-19-adapter-store-inventory-rework.md) records the
+current executor, provisioning and retained request-store runtime checks;
+it supersedes the original Axum file-store task. Current repository gates
+govern publication, independently of the historical targeted-only checks.
 
 Each task follows red, then green, then refactor. A task's verify command must
 pass before the next task starts.
@@ -25,9 +28,11 @@ pass before the next task starts.
 
 ## Task 2: Fastly uses the declared handle
 
-- In `build_per_request_services`, use `ctx.kv_store_default()` wrapped in
-  `KvHandleStore`. Fall back to `state.default_kv_store` only when the request
-  has no registry. Production always has one. Test contexts that inject
+- In `build_per_request_services`, use the named
+  `ctx.kv_store(RUNTIME_KV_STORE_ID)` handle wrapped in `KvHandleStore`, never
+  a registry default that could select identity storage. Fall back to
+  `state.default_kv_store` when the request lacks the named handle.
+  Production declares that handle. Test contexts that inject
   `default_kv_store` (the trace tests) do not, so they keep observing the
   injected store, and the fallback's doc comment says so.
 - `fastly.toml`: add a local `[[local_server.kv_stores.trusted_server_runtime_kv]]`
@@ -75,7 +80,7 @@ pass before the next task starts.
   `kv: Some(StoreMetadata { default: SPIN_KV_STORE_ID, ids: &[SPIN_KV_STORE_ID] })`,
   where `SPIN_KV_STORE_ID = "trusted_server_runtime_kv"`.
 - `platform.rs`:
-  - Use `KvHandleStore` for `ctx.kv_store_default()`.
+  - Use `KvHandleStore` for `ctx.kv_store(SPIN_KV_STORE_ID)`.
   - On wasm, the config store is a `ConfigStoreHandleAdapter` over
     `SpinConfigStore::for_label("default".to_owned())`; on the host it is
     `NoopConfigStore`.
@@ -150,6 +155,7 @@ pass before the next task starts.
 
 ## Task 7: Targeted and runtime verification
 
-Follow the rework plan's targeted test and real-runtime matrix. Full CI gates
-run in GitHub Actions, not locally. Preserve fixture-driven infrastructure
+Follow the rework plan's current test and retained real-runtime matrix, then
+complete the repository gates before publication. Confirm hosted checks
+separately on the pushed correction. Preserve fixture-driven infrastructure
 proof separately from production identity persistence.
