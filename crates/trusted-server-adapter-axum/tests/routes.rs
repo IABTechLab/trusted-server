@@ -7,8 +7,10 @@
 //! runs the compiled `trusted-server-axum` binary.
 
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::ops::Range;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use edgezero_adapter_axum::AXUM_PLATFORM;
@@ -202,13 +204,55 @@ async fn send(request: reqwest::RequestBuilder) -> reqwest::Response {
         .expect("should respond")
 }
 
-/// Returns a loopback port that is free at the time of the call.
+/// Ports [`free_loopback_port`] hands to the startup test's child process.
+///
+/// The range sits below the ephemeral ranges of Linux (32768 to 60999) and
+/// macOS (49152 to 65535). The other tests bind port 0, and outbound
+/// connections take ephemeral ports, so neither can take a port from this
+/// range between its reservation and the child binding it.
+const CHILD_PORTS: Range<u16> = 20_000..30_000;
+
+/// Returns a loopback port from [`CHILD_PORTS`] that is free at the time of the call.
+///
+/// An ephemeral port would not stay free: on Linux, a parallel test's port-0
+/// bind can take it before the child binds it, and the startup probe then
+/// reaches that test's server instead of the child.
 fn free_loopback_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("should reserve a loopback port")
-        .local_addr()
-        .expect("should read the reserved port")
-        .port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let span = u32::from(CHILD_PORTS.end - CHILD_PORTS.start);
+    // Concurrent test processes start from different offsets.
+    let start = std::process::id();
+    (0..span)
+        .map(|_| {
+            let offset = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span;
+            CHILD_PORTS.start + u16::try_from(offset).expect("should fit the child port range")
+        })
+        .find(|port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
+        .expect("should find a free loopback port below the ephemeral range")
+}
+
+#[test]
+fn child_ports_stay_outside_the_ephemeral_range() {
+    let held: Vec<_> = (0..64)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("should bind port 0"))
+        .collect();
+
+    let port = free_loopback_port();
+
+    for listener in &held {
+        let ephemeral = listener
+            .local_addr()
+            .expect("should read the bound port")
+            .port();
+        assert!(
+            !CHILD_PORTS.contains(&ephemeral),
+            "should keep port-0 binds out of {CHILD_PORTS:?}, got {ephemeral}; move the range below this host's ephemeral range"
+        );
+    }
+    assert!(
+        CHILD_PORTS.contains(&port),
+        "should reserve the child's port from {CHILD_PORTS:?}, got {port}"
+    );
 }
 
 /// Waits up to `deadline` for `child` to accept connections on `address`.
