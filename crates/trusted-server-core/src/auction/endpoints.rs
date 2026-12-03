@@ -27,7 +27,7 @@ use crate::ec::sharedid::{
     canonical_source, canonicalize_sharedid_eid, sharedid_opted_out, strip_opted_out_sharedid_eids,
 };
 use crate::error::TrustedServerError;
-use crate::http_util::read_request_body;
+use crate::http_util::{endpoint_turned_off_response, read_request_body};
 use crate::openrtb::{Eid, Uid};
 use crate::platform::RuntimeServices;
 use crate::settings::Settings;
@@ -136,6 +136,13 @@ pub struct AuctionIdentity<'a> {
 /// are enabled by default. When either is on, a bidder `<base>` loses its
 /// `href` (a `target` is kept) and creative TSJS is injected.
 ///
+/// While the auction is off ([`AuctionOrchestrator::is_enabled`] is `false`,
+/// which production sets from
+/// [`auction.enabled`][`crate::auction_config_types::AuctionConfig::enabled`]),
+/// it instead answers the turned-off `404` from
+/// [`endpoint_turned_off_response`] before it checks the body size or reads the
+/// body, and records no trace or telemetry.
+///
 /// ## Scroll, refresh, and SPA navigation
 ///
 /// This endpoint is intended for **initial page render** and **programmatic
@@ -171,6 +178,10 @@ pub async fn handle_auction(
     services: &RuntimeServices,
     req: Request<EdgeBody>,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+    if !orchestrator.is_enabled() {
+        return Ok(endpoint_turned_off_response("/auction", "auction.enabled"));
+    }
+
     let AuctionIdentity {
         graph: kv,
         registry,
@@ -226,64 +237,13 @@ pub async fn handle_auction(
     };
     let consent_context = ec_context.consent().clone();
 
-    // Identity ingestion is independent of whether this deployment runs bidders.
+    // Identity ingestion runs before the consent gate below, so it does not
+    // depend on whether bidders run. A turned-off auction has already answered.
     let body_snapshot = if persist_body {
         persist_auction_body(kv, registry, ec_context, &http_req, body.eids.as_ref()).await
     } else {
         None
     };
-
-    if !orchestrator.is_enabled() {
-        log::info!("/auction: auction is disabled; returning no-bid response");
-        let auction_request = convert_tsjs_to_auction_request(
-            &body,
-            settings,
-            services,
-            &http_req,
-            consent_context,
-            ec_id.as_deref(),
-            None,
-        )?;
-        let trace = capture_api_trace(&mut http_req, &auction_request);
-        if let Some(trace) = &trace {
-            trace.finish(
-                TraceAuctionTerminalStatus::Skipped,
-                Some(TraceAuctionTerminalReason::PolicySkipped),
-            );
-        }
-        let observation = AuctionObservationContext::from_auction_request(
-            AuctionSource::AuctionApi,
-            &auction_request,
-            ec_context,
-        );
-        let elapsed_ms = observation.elapsed_ms();
-        emit_auction_events_best_effort_lazy(services, || {
-            build_auction_events(
-                observation,
-                AuctionTerminalOutcome::Skipped {
-                    reason: "auction_disabled",
-                    elapsed_ms,
-                },
-            )
-        })
-        .await;
-
-        let empty_result = OrchestrationResult {
-            provider_responses: Vec::new(),
-            mediator_response: None,
-            winning_bids: HashMap::new(),
-            total_time_ms: 0,
-            metadata: HashMap::new(),
-        };
-        return convert_to_openrtb_response_with_trace(
-            &empty_result,
-            settings,
-            &auction_request,
-            ec_context.ec_allowed(),
-            trace.as_ref(),
-        )
-        .map(|conversion| retain_private_trace(conversion.response, trace));
-    }
 
     // Server-side auction consent gate. The publisher-navigation and
     // `/_ts/page-bids` paths fail closed for GDPR/unknown jurisdictions that
@@ -550,9 +510,11 @@ fn retain_private_trace(
     response
 }
 
-/// Persists explicit body EIDs independently of bidder enablement.
+/// Persists explicit body EIDs before bidder dispatch.
 ///
-/// No body, denied identity consent or no usable updates costs no record read.
+/// [`handle_auction`] calls this only while the auction is on, since a
+/// turned-off `/auction` answers before it reads the body. No body, denied
+/// identity consent or no usable updates costs no record read.
 async fn persist_auction_body(
     kv: Option<&KvIdentityGraph>,
     registry: Option<&PartnerRegistry>,
@@ -898,10 +860,11 @@ mod tests {
         noop_services,
     };
     use crate::test_support::body_read::body_read_failure_cases;
-    use crate::test_support::logging::LogCapture;
+    use crate::test_support::logging::{LogCapture, RecordCapture};
     use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
     use crate::test_support::tests::{
-        crate_test_settings_str, create_test_settings, run_pre_dispatch_hook,
+        assert_endpoint_turned_off, assert_turned_off_log, crate_test_settings_str,
+        create_test_settings, run_pre_dispatch_hook,
     };
     use crate::trace::TracePreDispatchHook;
     use base64::Engine as _;
@@ -1521,7 +1484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auction_disabled_still_persists_consented_body_eids() {
+    async fn turned_off_auction_persists_no_body_eids() {
         let settings = create_test_settings();
         let orchestrator = orchestrator_with(AuctionConfig {
             enabled: false,
@@ -1554,39 +1517,19 @@ mod tests {
             request,
         )
         .await
-        .expect("should return disabled auction response");
-        assert!(
-            response.status().is_success(),
-            "should preserve disabled no-bid behavior"
-        );
+        .expect("should answer the turned-off auction locally");
+
         let row = graph
             .get(&ec_id)
             .await
             .expect("should read record")
             .expect("should retain existing record")
             .0;
-        assert_eq!(
-            row.ids.get("ids.example.com").map(|id| id.uid.as_str()),
-            Some("disabled-body-uid"),
-            "should persist body EIDs even when bidding is disabled"
-        );
         assert!(
-            !response.headers().contains_key(header::SET_COOKIE),
-            "should keep auction response free of identity cookies"
+            !row.ids.contains_key("ids.example.com"),
+            "should persist no body EIDs while the auction is turned off"
         );
-        let bytes = response
-            .into_body()
-            .into_bytes()
-            .expect("should read no-bid response");
-        let payload: JsonValue =
-            serde_json::from_slice(&bytes).expect("should parse no-bid response");
-        assert!(
-            payload
-                .get("seatbid")
-                .and_then(JsonValue::as_array)
-                .is_none_or(Vec::is_empty),
-            "should return no bids while persisting the body EID: {payload}"
-        );
+        assert_endpoint_turned_off(response, "POST /auction with body EIDs and the auction off");
     }
 
     fn body_ingest_request(body_eids: Option<JsonValue>) -> Request<EdgeBody> {
@@ -2199,8 +2142,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_auction_endpoint_emits_skipped_telemetry_without_provider_work() {
-        let settings = create_test_settings();
+    async fn turned_off_auction_endpoint_answers_404_without_work() {
+        let mut settings = create_test_settings();
+        settings
+            .integrations
+            .insert_config(
+                "gpt_diagnostics",
+                &json!({"enabled":true,"trace_page_enabled":true}),
+            )
+            .expect("should enable trace capture");
+        let settings = Arc::new(settings);
         let config = AuctionConfig {
             enabled: false,
             providers: AuctionConfig::legacy_provider_map(&["never-contacted"]),
@@ -2216,19 +2167,85 @@ mod tests {
             ..services_with_telemetry(Arc::clone(&telemetry_sink))
         };
         let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-        let body = json!({
-            "adUnits": [{
-                "code": "div-gpt-ad-1",
-                "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-            }]
-        });
+        let request = Request::builder()
+            .method("POST")
+            .header("cookie", "__Host-ts-console=1")
+            .uri("https://test-publisher.example/auction")
+            .body(EdgeBody::from("not json"))
+            .expect("should build turned-off auction request with a body that is not JSON");
+
+        let hook = TracePreDispatchHook::new(
+            Arc::clone(&settings),
+            Arc::new(|_| panic!("should not load setup metadata on API capture")),
+        );
+        let request = run_pre_dispatch_hook(hook, request)
+            .await
+            .expect("should retain ordinary API routing");
+
+        let capture = RecordCapture::start();
+        let response = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            request,
+        )
+        .await
+        .expect("should answer the turned-off auction locally");
+        let records = capture.take();
+
+        assert_turned_off_log(
+            &records,
+            "/auction",
+            "auction.enabled",
+            "POST /auction with the auction off",
+        );
+        assert!(
+            telemetry_sink
+                .batches
+                .lock()
+                .expect("should lock telemetry batches")
+                .is_empty(),
+            "should emit no telemetry"
+        );
+        assert!(
+            response
+                .extensions()
+                .get::<crate::trace::TraceAuctionCarry>()
+                .is_none(),
+            "should capture no trace"
+        );
+        assert_endpoint_turned_off(response, "POST /auction with the auction off");
+        bidders.assert_no_requests();
+    }
+
+    #[tokio::test]
+    async fn turned_off_auction_endpoint_answers_before_the_size_check() {
+        let settings = create_test_settings();
+        let config = AuctionConfig {
+            enabled: false,
+            providers: AuctionConfig::legacy_provider_map(&["never-contacted"]),
+            timeout_ms: 2000,
+            mediator: None,
+            ..Default::default()
+        };
+        let orchestrator = orchestrator_with(config);
+        let bidders = ScriptedHttpClient::forbidding();
+        let services = RuntimeServices {
+            outbound_client: bidders.http_client(),
+            ..noop_services()
+        };
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
         let request = Request::builder()
             .method("POST")
             .uri("https://test-publisher.example/auction")
-            .body(EdgeBody::from(
-                serde_json::to_vec(&body).expect("should serialize disabled-auction body"),
-            ))
-            .expect("should build disabled-auction request");
+            .header(
+                header::CONTENT_LENGTH,
+                (MAX_AUCTION_BODY_SIZE + 1).to_string(),
+            )
+            .body(EdgeBody::empty())
+            .expect("should build an over-limit turned-off auction request");
 
         let response = handle_auction(
             &settings,
@@ -2239,26 +2256,11 @@ mod tests {
             request,
         )
         .await
-        .expect("disabled auction should return a no-bid response");
+        .expect("should answer the over-limit turned-off auction locally");
 
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "disabled auction should return a 200 no-bid response"
-        );
-        let batches = telemetry_sink
-            .batches
-            .lock()
-            .expect("should lock telemetry batches");
-        assert_eq!(batches.len(), 1, "should emit one telemetry batch");
-        let rows = batches[0].rows();
-        assert_eq!(rows.len(), 1, "should emit one skipped summary row");
-        assert_eq!(rows[0].event_kind, "summary", "should emit a summary row");
-        assert_eq!(rows[0].terminal_status.as_deref(), Some("skipped"));
-        assert_eq!(
-            rows[0].terminal_reason.as_deref(),
-            Some("auction_disabled"),
-            "should identify the disabled auction policy"
+        assert_endpoint_turned_off(
+            response,
+            "POST /auction over the size limit with the auction off",
         );
         bidders.assert_no_requests();
     }
@@ -2393,11 +2395,11 @@ mod tests {
                 .expect("should enable trace feature");
             let settings = Arc::new(settings);
             let orchestrator = orchestrator_with(AuctionConfig {
-                enabled: false,
+                enabled: true,
                 ..Default::default()
             });
             let services = services_with_telemetry(Arc::new(RecordingTelemetrySink::default()));
-            let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+            let mut ec_context = make_ec_context(Jurisdiction::Unknown, None);
             let body = json!({"adUnits":[
                 {"code":"filtered","mediaTypes":{"video":{}},"ext":{"trusted_server":{"trace_slot_ref":SECOND}}},
                 {"code":"duplicate","mediaTypes":{"banner":{"sizes":[[300,250]]}},"ext":{"trusted_server":{"trace_slot_ref":FIRST}}},
@@ -2503,7 +2505,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trace_auction_api_frozen_disabled_capture_delivers_private_evidence() {
+    async fn trace_auction_api_frozen_consent_denied_capture_delivers_private_evidence() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -2515,7 +2517,7 @@ mod tests {
         let settings = Arc::new(settings);
 
         let config = AuctionConfig {
-            enabled: false,
+            enabled: true,
             providers: AuctionConfig::legacy_provider_map(&["never-contacted"]),
             timeout_ms: 2000,
             mediator: None,
@@ -2528,7 +2530,7 @@ mod tests {
             outbound_client: bidders.http_client(),
             ..services_with_telemetry(Arc::clone(&telemetry_sink))
         };
-        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+        let mut ec_context = make_ec_context(Jurisdiction::Unknown, None);
         let body = json!({
             "adUnits": [{
                 "code": "div-gpt-ad-1",
@@ -2540,9 +2542,9 @@ mod tests {
             .header("cookie", "__Host-ts-console=1")
             .uri("https://test-publisher.example/auction")
             .body(EdgeBody::from(
-                serde_json::to_vec(&body).expect("should serialize disabled-auction body"),
+                serde_json::to_vec(&body).expect("should serialize consent-denied auction body"),
             ))
-            .expect("should build disabled-auction request");
+            .expect("should build consent-denied auction request");
 
         let hook = TracePreDispatchHook::new(
             Arc::clone(&settings),
@@ -2561,12 +2563,12 @@ mod tests {
             request,
         )
         .await
-        .expect("disabled auction should return a no-bid response");
+        .expect("should return a no-bid response when consent is denied");
 
         assert_eq!(
             response.status(),
             StatusCode::OK,
-            "disabled auction should return a 200 no-bid response"
+            "consent-denied auction should return a 200 no-bid response"
         );
         let carry = response
             .extensions()
@@ -2584,7 +2586,7 @@ mod tests {
         );
         assert_eq!(
             facts["evidence"]["terminal_reason"], "policy_skipped",
-            "should observe the explicit disabled policy"
+            "should observe the explicit consent-denied policy"
         );
         let bytes = response
             .into_body()
@@ -4114,7 +4116,8 @@ mod tests {
             use crate::platform::test_support::noop_services;
             use crate::test_support::tests::create_test_settings;
 
-            let settings = create_test_settings();
+            let mut settings = create_test_settings();
+            settings.auction.enabled = true;
             let orchestrator = build_orchestrator(&settings).expect("should build orchestrator");
             let services = noop_services();
             let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
@@ -4142,10 +4145,12 @@ mod tests {
         });
     }
 
-    /// Returns an orchestrator with the auction disabled, so a parsed body gets a 200 no-bid.
-    fn disabled_orchestrator() -> AuctionOrchestrator {
+    /// Returns an orchestrator with the auction on and no providers, so a parsed
+    /// body under these tests' unknown-jurisdiction consent gets the consent
+    /// gate's 200 no-bid. A turned-off auction answers before it reads the body.
+    fn enabled_orchestrator() -> AuctionOrchestrator {
         orchestrator_with(AuctionConfig {
-            enabled: false,
+            enabled: true,
             ..Default::default()
         })
     }
@@ -4154,7 +4159,7 @@ mod tests {
     fn auction_reads_a_streamed_body() {
         futures::executor::block_on(async {
             let settings = create_test_settings();
-            let orchestrator = disabled_orchestrator();
+            let orchestrator = enabled_orchestrator();
             let services = noop_services();
             let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
             let body = serde_json::to_vec(&json!({
@@ -4198,7 +4203,7 @@ mod tests {
     fn auction_body_read_failures_map_to_statuses() {
         futures::executor::block_on(async {
             let settings = create_test_settings();
-            let orchestrator = disabled_orchestrator();
+            let orchestrator = enabled_orchestrator();
             let services = noop_services();
 
             for case in body_read_failure_cases(MAX_AUCTION_BODY_SIZE) {
