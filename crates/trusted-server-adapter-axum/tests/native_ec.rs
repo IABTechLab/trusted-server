@@ -507,6 +507,93 @@ async fn native_persistence_advertises_sourcepoint_consent_sync() {
     );
 }
 
+fn consent_update(snapshot: &serde_json::Value, cookie: Option<&str>) -> Request {
+    let mut req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("https://test-publisher.example.com/_ts/consent")
+        // The fixture records no runtime TLS metadata, so the serving origin
+        // the same-origin check compares against resolves to plain HTTP.
+        .header(header::ORIGIN, "http://test-publisher.example.com")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(cookie) = cookie {
+        req = req.header(header::COOKIE, cookie);
+    }
+    req.body(Body::from(snapshot.to_string()))
+        .expect("should construct consent update request")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn consent_update_tombstones_the_native_row_from_the_posted_snapshot() {
+    // Synthetic GPP fixtures only: a permissive US National string in the
+    // cookies and a sale opt-out in the posted snapshot.
+    const COOKIE_GRANT: &str = "DBABLA~BVQqAAAAAgA.QA";
+    const SNAPSHOT_OPT_OUT: &str = "DBABRg~BVVVVVVVVWA.AA";
+    let store = Store::default();
+    let seeded = call(
+        &allowed_router(store.clone()),
+        request(Method::GET, "/article", None),
+    )
+    .await;
+    let ec = ec_cookie(&seeded).expect("should issue EC after confirmed persistence");
+    let regulated = router(
+        store.clone(),
+        Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
+    );
+
+    let response = call(
+        &regulated,
+        consent_update(
+            &json!({ "gppString": SNAPSHOT_OPT_OUT, "applicableSections": [9] }),
+            Some(&format!("ts-ec={ec}; __gpp={COOKIE_GRANT}; __gpp_sid=7")),
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        204,
+        "should acknowledge the persisted withdrawal"
+    );
+    assert_eq!(
+        ec_cookie(&response).as_deref(),
+        Some(""),
+        "should expire the EC cookie"
+    );
+    let row: serde_json::Value = serde_json::from_slice(
+        &store
+            .lookup(&ec)
+            .await
+            .expect("should read tombstone")
+            .expect("should retain tombstone")
+            .body,
+    )
+    .expect("should decode tombstone");
+    assert_eq!(
+        row["consent"]["ok"], false,
+        "should tombstone from the posted snapshot, not the permissive cookies"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn consent_update_grant_without_identity_does_not_mint() {
+    let store = Store::default();
+    let response = call(
+        &allowed_router(store.clone()),
+        consent_update(
+            &json!({ "gppString": "DBABLA~BVQqAAAAAgA.QA", "applicableSections": [7] }),
+            None,
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status(), 204, "should acknowledge the grant");
+    assert!(
+        ec_cookie(&response).is_none(),
+        "should not mint an EC cookie from a consent update"
+    );
+    assert!(store.is_empty().await, "should not persist an identity row");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_mint() {
     let store = Store::default();

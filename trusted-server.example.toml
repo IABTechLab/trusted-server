@@ -471,8 +471,8 @@ proxy = "enabled"
 
 # Proxy behavior and first-party asset routing. Kept active with defaults.
 [proxy]
-# Must be true. TLS is always verified on every outbound HTTPS request, and
-# validation rejects false.
+# Legacy setting; validation requires true. Outbound certificate verification
+# follows adapter and platform policy, including partner and identity requests.
 # certificate_check = true
 # Allowlist for first-party proxy signing, initial fetch targets, and redirect
 # targets. Supports exact ("example.com") and wildcard ("*.example.com", also

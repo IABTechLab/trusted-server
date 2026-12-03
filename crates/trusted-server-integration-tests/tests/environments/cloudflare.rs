@@ -66,13 +66,7 @@ impl RuntimeEnvironment for CloudflareWorkers {
     }
 
     fn spawn(&self, _wasm_path: &Path) -> TestResult<RuntimeProcess> {
-        self.spawn_with_readiness(|base_url| {
-            super::wait_for_ready(base_url, self.health_check_path(), false)
-        })
-    }
-
-    fn health_check_path(&self) -> &str {
-        "/ready"
+        self.spawn_with_readiness(super::wait_for_ready)
     }
 }
 
@@ -121,7 +115,7 @@ impl CloudflareWorkers {
         let wrangler_dir = self.wrangler_dir();
         let config = write_generated_ci_config(&wrangler_dir, &config_json)?;
         self.spawn_wrangler(&wrangler_dir, &config, port, |base_url| {
-            super::wait_for_ready(base_url, self.health_check_path(), false)
+            super::wait_for_ready(base_url)
         })
     }
 
