@@ -813,7 +813,6 @@ pub fn configure_http_fixture(settings: &mut crate::settings::Settings) {
     .expect("should configure conformance partner and SharedID");
 }
 
-// Static cross-language consent strings test transport and policy, not age.
 /// The EC route's JSON, split into the mirror and its `sharedId` field.
 fn route_json(observed: &ApiObservation) -> (serde_json::Value, Option<String>) {
     let mut json: serde_json::Value =
@@ -840,6 +839,7 @@ fn set_sharedid(response: &Observation) -> Option<&str> {
     })
 }
 
+// Static cross-language consent strings test transport and policy, not age.
 fn verify_ec_route_fixture(adapter: &mut impl Adapter, store: &RecordingStore) {
     for malformed in ["DBABLA~A", "DBABLA~not-a-valid-usnat-section"] {
         let mut before = store.events();
