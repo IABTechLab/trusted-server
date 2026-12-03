@@ -1120,6 +1120,15 @@ pub struct Ec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub hashed_email: Option<HashedEmailSource>,
+
+    /// Forwards the `ts-eids` cookie to the publisher origin.
+    ///
+    /// Off by default: Trusted Server still reads `ts-eids`, but strips it
+    /// from the origin request so it cannot push the `Cookie` header past
+    /// the origin's header size limit. Turn it on only for an origin that
+    /// reads `ts-eids` itself.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub forward_eids_cookie_to_origin: bool,
 }
 
 // Not derived: the identity budgets default to their serde defaults so a
@@ -1140,6 +1149,7 @@ impl Default for Ec {
             browser_gate: BrowserGate::default(),
             ja4_contradiction_exempt: Ja4ContradictionExempt::default(),
             hashed_email: None,
+            forward_eids_cookie_to_origin: false,
         }
     }
 }

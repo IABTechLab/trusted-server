@@ -15,7 +15,9 @@ native Geo reads, now guarded too, and the fifth individually justified exceptio
 requires a Unicode profile environment value. Regression fixtures use a readable
 valid file with a non-Unicode basename, and CI separately enables `geo-kv` for the
 absent-versus-selected store check. Production lint passes exclude `test-utils`
-and select identity providers only with Fastly; libc fixtures use the target's
+and select identity providers explicitly with Fastly. Native Axum also checks
+its identity-provider workspace dependency through the adapter target. The `libc`
+fixtures use the target's
 `c_char` and run on host and Linux ARM64.
 
 ## Files
