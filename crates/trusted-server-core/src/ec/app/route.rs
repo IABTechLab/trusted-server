@@ -14,7 +14,7 @@ use crate::ec::EcContext;
 use crate::ec::EidSyncSource;
 use crate::ec::mirror::MirrorCookie;
 use crate::ec::page_load::NavigationPermit;
-use crate::ec::sharedid::apply_sharedid_write_back;
+use crate::ec::sharedid::{SharedIdWriteBackTime, apply_sharedid_write_back};
 use crate::error::{IntoHttpResponse as _, http_error};
 use crate::http_util::read_request_body;
 use crate::platform::RuntimeServices;
@@ -153,6 +153,7 @@ impl IdentityApp {
                         graph,
                         &self.partners,
                         &identity.sharedid,
+                        SharedIdWriteBackTime::EcGet,
                         &mut response,
                     )
                     .await;

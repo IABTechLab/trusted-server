@@ -1020,9 +1020,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                     // source the row already holds a live UID for.
                     if registered.provider.keeps_stored_uids() {
                         found.entries.retain(|(source, _)| {
-                            !entry
-                                .and_then(|entry| entry.ids.get(source.as_str()))
-                                .is_some_and(|record| record.has_live_uid(lookup.now))
+                            !Self::holds_live_uid(entry, source.as_str(), lookup.now)
                         });
                         recount_found(&mut found);
                     }
@@ -1314,7 +1312,8 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
     }
 }
 
-/// The most bytes a pull-sync partner's record for `source` adds to a row.
+/// Bytes a pull-sync partner's record for `source` adds to a row when it
+/// holds the longest UID pull sync accepts and that UID needs no escaping.
 ///
 /// Measures the record pull sync stores for the longest UID it accepts
 /// ([`MAX_UID_LENGTH`] bytes needing no JSON escaping), with the widest agent
@@ -2619,6 +2618,115 @@ mod tests {
             !has_room_for_pull(&padded, source.as_str(), reserve),
             "should reject a row with exactly the reserve and an empty ids map"
         );
+    }
+
+    /// A pull-sync coordinator whose partner's default `atype` is the widest
+    /// the reserve allows for, so a pulled 512-byte UID fills the reserve
+    /// exactly.
+    fn widest_pull_sync_coordinator() -> ProviderCoordinator<EchoProvider> {
+        let config: IdentityProviderConfig = toml::from_str(&format!(
+            "id = \"pull-sync:ids.example.com\"\nkind = \"{PULL_SYNC_KIND}\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]"
+        ))
+        .expect("should parse config");
+        let partner: EcPartner = serde_json::from_value(serde_json::json!({
+            "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true,
+            "openrtb_atype": i32::MAX
+        }))
+        .expect("should build partner");
+        ProviderCoordinator::new(
+            vec![RegisteredProvider::new(
+                config,
+                echo_provider(SourceInput::Anonymous),
+            )],
+            Arc::new(PartnerRegistry::from_config(&[partner]).expect("should build registry")),
+            Duration::from_millis(200),
+        )
+        .expect("should build coordinator")
+    }
+
+    /// A consented row with exactly `free` bytes left under the cap, holding
+    /// one other partner's record when `with_other`.
+    fn row_with_free_bytes(free: usize, with_other: bool) -> KvEntry {
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        if with_other {
+            entry
+                .ids
+                .insert("other.example.com".to_owned(), KvPartnerId::single("o"));
+        }
+        let pad = MAX_ENTRY_BYTES - free - serialized_len(&entry);
+        entry.geo.country.push_str(&"d".repeat(pad));
+        entry
+    }
+
+    #[test]
+    fn pull_gate_agrees_with_the_planner_at_the_reserve_boundary() {
+        // Arrange
+        let coordinator = widest_pull_sync_coordinator();
+        let reserve = coordinator.providers[0]
+            .policy
+            .pull_uid_reserve
+            .expect("should reserve room for a pull-sync partner");
+        let cases = [
+            ("exact reserve", reserve, true, true),
+            ("one byte short", reserve - 1, true, false),
+            (
+                "exact reserve, first ids member",
+                reserve + FIRST_IDS_MEMBER_BYTES,
+                false,
+                true,
+            ),
+            (
+                "one byte short, first ids member",
+                reserve + FIRST_IDS_MEMBER_BYTES - 1,
+                false,
+                false,
+            ),
+        ];
+        for (label, free, with_other, pulls) in cases {
+            let snapshot = seeded_snapshot(&row_with_free_bytes(free, with_other));
+            let transport = CannedTransport::new(|| {
+                Ok(TransportResponse {
+                    status: http::StatusCode::OK,
+                    headers: http::HeaderMap::new(),
+                    body: bytes::Bytes::from("x".repeat(MAX_UID_LENGTH)),
+                })
+            });
+
+            // Act
+            let results = run(&coordinator, &transport, &snapshot, &granting());
+            let change = planned_change(&snapshot, &results);
+
+            // Assert
+            if pulls {
+                assert_eq!(transport.sent.borrow().len(), 1, "should pull with {label}");
+                let Some(crate::ec::page_load::RowChange::Update { entry, .. }) = change else {
+                    panic!("should plan an update with {label}, got {change:?}");
+                };
+                assert_eq!(
+                    entry
+                        .ids
+                        .get("ids.example.com")
+                        .map(|record| record.uid.len()),
+                    Some(MAX_UID_LENGTH),
+                    "should keep the pulled UID with {label}"
+                );
+                assert!(
+                    serialized_len(&entry) <= MAX_ENTRY_BYTES,
+                    "should keep the row within the cap with {label}"
+                );
+            } else {
+                assert!(
+                    transport.sent.borrow().is_empty(),
+                    "should not pull with {label}"
+                );
+                assert_eq!(
+                    only_status(&results),
+                    LookupStatus::Skipped(SkipReason::NotDue),
+                    "should report the source as not due with {label}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5079,6 +5187,49 @@ mod tests {
         fn keeps_stored_uids(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn legacy_single_yields_to_a_provider_cookie_without_generation() {
+        // This provider has no generator, as SharedID with generate=false.
+        let coordinator = coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            StoredWinsCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
+        ));
+        let legacy = "11111111-1111-4111-8111-111111111111";
+        let incoming = "22222222-2222-4222-8222-222222222222";
+        let snapshot = snapshot_holding(KvPartnerId::single(legacy));
+        let transport = CannedTransport::new(timeout_reply);
+
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &snapshot,
+            &granting(),
+            &Limiter(false),
+            &format!("vendor_id={incoming}"),
+        );
+
+        let ids: Vec<_> = results
+            .iter()
+            .flat_map(|lookup| &lookup.entries)
+            .flat_map(|(_, eids)| eids)
+            .flat_map(KvEid::uids)
+            .map(|uid| uid.id().as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [incoming],
+            "should replace the expired legacy single from the provider cookie"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should use the cookie without an outbound lookup"
+        );
+        assert!(
+            planned_change(&snapshot, &results).is_some(),
+            "should plan the provider-written replacement"
+        );
     }
 
     #[test]
