@@ -57,7 +57,7 @@ Native Axum adapter (native binary):
 
 | Feature                                    | Axum                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| KV store                                   | Unsupported (`KvError::Unavailable`) until #1587 → #1574 wire EdgeZero-declared storage                                                                                                                                                                                                                                                                                                                                                                                       |
+| KV store                                   | Unavailable (`KvError::Unavailable`), as on every adapter; identity storage waits on #1587 then #1574                                                                                                                                                                                                                                                                                                                                                                         |
 | Geo lookup                                 | Always returns `None`                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Config/secret-store writes                 | Return an error (read-only startup snapshots)                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Admin key management (`/_ts/admin/keys/*`) | Returns 501 Not Implemented. Retired `/admin/keys` aliases, including trailing, descendant, and percent-encoded forms, are denied locally with 404 and are not proxied to the publisher fallback                                                                                                                                                                                                                                                                              |
@@ -69,7 +69,7 @@ Native Axum adapter (native binary):
 Fermyon Spin adapter (`wasm32-wasip1` component):
 
 - Production-capable deployment target for the Spin runtime
-- Config backed by the `default` key-value label, secrets by Spin component variables, and runtime KV by the optional `trusted_server_runtime_kv` label
+- Config backed by the `default` key-value label and secrets by Spin component variables; generic runtime KV is unavailable
 - Outbound HTTP through EdgeZero's Spin client, which cannot override the
   `Host` authority, so Spin ignores `publisher.origin_host_header_override`
   with a warning
@@ -143,8 +143,8 @@ Data collection operations are subject to available consent signals (TCF v2 form
 ### Fastly KV Store
 
 Edge Cookie records use the configured `ec.ec_store` KV Store
-(`ec_identity_store` by default). The separate `trusted_server_runtime_kv` store is
-wired for generic runtime KV, with no normal production consumer yet.
+(`ec_identity_store` by default). No generic runtime KV store is wired:
+`RuntimeServices::kv_store()` answers `KvError::Unavailable`.
 Configuration and JWK metadata use Config Stores, secrets use Secret Stores,
 and batch-sync counters use Edge Rate Limiting counters rather than KV.
 
