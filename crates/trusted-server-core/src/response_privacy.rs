@@ -232,6 +232,12 @@ pub fn enforce_set_cookie_cache_privacy(response: &mut Response) {
 #[derive(Clone, Copy, Debug)]
 struct OperatorResponseHeadersApplied;
 
+#[derive(Clone, Copy, Debug)]
+enum OperatorHeaderScope {
+    Identity,
+    All,
+}
+
 /// Applies operator-configured `settings.response_headers` with cookie-privacy
 /// hardening.
 ///
@@ -249,6 +255,26 @@ struct OperatorResponseHeadersApplied;
 /// here without a log, so a misconfigured operator header never takes down a
 /// request and a request that applies the headers twice still warns once.
 pub fn apply_response_headers_with_cache_privacy(settings: &Settings, response: &mut Response) {
+    apply_operator_response_headers(settings, response, OperatorHeaderScope::All);
+}
+
+/// Settles operator content type and cookies before identity eligibility is checked.
+///
+/// Shares the one-time representation and cookie marker with the adapter's full
+/// header pass, so that pass cannot restore a cookie removed by identity filtering.
+/// Ordinary overrides remain the responsibility of the full adapter pass.
+pub(crate) fn apply_identity_response_headers_with_cache_privacy(
+    settings: &Settings,
+    response: &mut Response,
+) {
+    apply_operator_response_headers(settings, response, OperatorHeaderScope::Identity);
+}
+
+fn apply_operator_response_headers(
+    settings: &Settings,
+    response: &mut Response,
+    scope: OperatorHeaderScope,
+) {
     enforce_set_cookie_cache_privacy(response);
 
     // Preserve field-level origin privacy too: operator overrides must not
@@ -266,7 +292,11 @@ pub fn apply_response_headers_with_cache_privacy(settings: &Settings, response: 
         let Ok((name, value)) = operator_response_header(key, value) else {
             continue;
         };
-        if repeated && (name == header::CONTENT_TYPE || name == header::SET_COOKIE) {
+        let identity_header = name == header::CONTENT_TYPE || name == header::SET_COOKIE;
+        if matches!(scope, OperatorHeaderScope::Identity) && !identity_header {
+            continue;
+        }
+        if repeated && identity_header {
             continue;
         }
         if response_is_uncacheable
@@ -361,6 +391,63 @@ mod tests {
 
     use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
     use crate::test_support::logging::LogCapture;
+
+    #[test]
+    fn identity_then_adapter_pass_shares_cookie_and_representation_provenance() {
+        let settings = settings_with_response_headers(&[
+            ("content-type", "application/json"),
+            ("set-cookie", "ts-ec=external"),
+            ("x-ts-version", "operator-version"),
+        ]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+
+        apply_identity_response_headers_with_cache_privacy(&settings, &mut response);
+
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "should settle content type before identity eligibility"
+        );
+        assert!(
+            response.headers().contains_key(header::SET_COOKIE),
+            "should expose the external cookie before core provenance filtering"
+        );
+        assert!(
+            !response.headers().contains_key("x-ts-version"),
+            "should leave ordinary operator overrides for the adapter's stage"
+        );
+        response.headers_mut().remove(header::SET_COOKIE);
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        response
+            .headers_mut()
+            .insert("x-ts-version", HeaderValue::from_static("adapter-version"));
+
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should not reintroduce the externally filtered managed cookie"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain",
+            "should not reapply operator content type after the identity stage"
+        );
+        assert_eq!(
+            response.headers()["x-ts-version"],
+            "operator-version",
+            "should preserve ordinary operator overrides at the adapter stage"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, max-age=0",
+            "should retain cookie cache privacy after the cookie is filtered"
+        );
+    }
 
     #[test]
     fn configured_cookie_preserves_existing_cookies_without_duplicates() {
