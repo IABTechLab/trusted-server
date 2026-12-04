@@ -92,13 +92,21 @@ fn excludes_where_gdpr_applies(kind: &str, source: &str) -> bool {
     }
 }
 
+/// Whether a provider of `kind` writes stable UIDs: IDs the publisher owns,
+/// which no vendor rotates or expires. Their sources keep a UID for 365 days
+/// unless the partner sets `uid_lifetime_days`.
+fn writes_stable_uids(kind: &str) -> bool {
+    kind == sharedid::SharedId::KIND
+}
+
 /// Builds the partner registry, marking the sources claimed by enabled
 /// configured providers as provider-owned. A pull-sync partner's source is
 /// not marked, so browser ingest and batch sync still fill it.
 ///
 /// The sources any configured provider, enabled or disabled, excludes where
 /// GDPR applies are marked too, so the UIDs already stored for them are
-/// withheld from egress for a GDPR visitor.
+/// withheld from egress for a GDPR visitor. The sources of an enabled
+/// provider whose kind writes stable UIDs are marked stable.
 ///
 /// # Errors
 ///
@@ -110,6 +118,9 @@ pub fn partner_registry(ec: &Ec) -> Result<PartnerRegistry, Report<TrustedServer
         for source in &provider.sources {
             if excludes_where_gdpr_applies(provider.kind(), source) {
                 registry.exclude_where_gdpr_applies(source);
+            }
+            if provider.enabled && writes_stable_uids(provider.kind()) {
+                registry.mark_stable_uids(source);
             }
         }
     }
@@ -1088,6 +1099,77 @@ mod tests {
             "should not mark LiveIntent's own source"
         );
         assert!(!excluded("pubcid.org"), "should not mark other sources");
+    }
+
+    #[test]
+    fn partner_registry_keeps_sharedid_uids_for_a_year_and_vendor_uids_by_their_provider() {
+        // Arrange
+        let settings = settings_with_cookie_providers("page", "page");
+
+        // Act
+        let registry = partner_registry(&settings.ec).expect("should build partner registry");
+
+        // Assert
+        let lifetime = |source: &str| {
+            registry
+                .get(source)
+                .expect("should register the partner")
+                .uid_lifetime()
+        };
+        assert_eq!(
+            lifetime("pubcid.org"),
+            Some(Duration::from_secs(365 * 24 * 60 * 60)),
+            "should keep SharedID UIDs for 365 days"
+        );
+        assert_eq!(
+            lifetime("criteo.com"),
+            None,
+            "should leave a vendor's UIDs on its provider's expiry"
+        );
+    }
+
+    #[test]
+    fn partner_registry_does_not_mark_a_disabled_sharedid_providers_source_stable() {
+        // Arrange
+        let mut settings = settings_with_cookie_providers("page", "page");
+        settings.ec.identity_providers[0].enabled = false;
+
+        // Act
+        let registry = partner_registry(&settings.ec).expect("should build partner registry");
+
+        // Assert
+        assert_eq!(
+            registry
+                .get("pubcid.org")
+                .expect("should register the partner")
+                .uid_lifetime(),
+            None,
+            "should leave a disabled provider's source on the 30-day default"
+        );
+    }
+
+    #[test]
+    fn partner_registry_lets_a_partner_override_the_stable_lifetime() {
+        // Arrange
+        let mut settings = settings_with_cookie_providers("page", "page");
+        settings.ec.partners[0] = toml::from_str(
+            "name = \"pubcid.org\"\nsource_domain = \"pubcid.org\"\n\
+             bidstream_enabled = true\nuid_lifetime_days = 30",
+        )
+        .expect("should parse partner");
+
+        // Act
+        let registry = partner_registry(&settings.ec).expect("should build partner registry");
+
+        // Assert
+        assert_eq!(
+            registry
+                .get("pubcid.org")
+                .expect("should register the partner")
+                .uid_lifetime(),
+            Some(Duration::from_secs(30 * 24 * 60 * 60)),
+            "should prefer the configured lifetime over the stable default"
+        );
     }
 
     #[test]
