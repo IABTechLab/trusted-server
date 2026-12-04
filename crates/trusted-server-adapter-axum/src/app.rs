@@ -1434,3 +1434,125 @@ mod startup_contract_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod country_only_us_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use edgezero_core::http::request_builder;
+    use futures::executor::block_on;
+    use std::net::IpAddr;
+    use trusted_server_core::consent::jurisdiction::Jurisdiction;
+    use trusted_server_core::platform::{
+        GeoInfo, PlatformConfigStore, PlatformError, PlatformGeo, PlatformSecretStore, StoreId,
+        StoreName, UnavailableKvStore,
+    };
+    use trusted_server_core::test_support::scripted_client::{ScriptedHttpClient, TestClock};
+
+    struct CountryOnlyUsGeo;
+
+    impl PlatformGeo for CountryOnlyUsGeo {
+        fn lookup(
+            &self,
+            _client_ip: Option<IpAddr>,
+        ) -> Result<Option<GeoInfo>, Report<PlatformError>> {
+            Ok(Some(GeoInfo::country_region("US", None)))
+        }
+    }
+
+    struct UnusedStores;
+
+    #[async_trait(?Send)]
+    impl PlatformConfigStore for UnusedStores {
+        fn get(&self, _: &StoreName, _: &str) -> Result<String, Report<PlatformError>> {
+            Err(Report::new(PlatformError::ConfigStore))
+        }
+        async fn put(&self, _: &StoreId, _: &str, _: &str) -> Result<(), Report<PlatformError>> {
+            Err(Report::new(PlatformError::ConfigStore))
+        }
+        async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
+            Err(Report::new(PlatformError::ConfigStore))
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl PlatformSecretStore for UnusedStores {
+        fn get_bytes(&self, _: &StoreName, _: &str) -> Result<Vec<u8>, Report<PlatformError>> {
+            Err(Report::new(PlatformError::SecretStore))
+        }
+        async fn create(&self, _: &StoreId, _: &str, _: &str) -> Result<(), Report<PlatformError>> {
+            Err(Report::new(PlatformError::SecretStore))
+        }
+        async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
+            Err(Report::new(PlatformError::SecretStore))
+        }
+    }
+
+    #[test]
+    fn country_only_us_ec_requires_consent() {
+        let settings = Settings::from_toml(
+            r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "example-user"
+                password = "fictional-password"
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.example.com"
+                proxy_secret = "fictional-proxy-secret"
+                [ec]
+                passphrase = "fictional-passphrase-at-least-32-bytes"
+            "#,
+        )
+        .expect("should parse country-only US settings");
+        let state = build_state_with_settings(settings.clone()).expect("should build Axum state");
+        for (cookie, allowed) in [("", false), ("__gpp=DBABLA~BVQqAAAAAgA.QA", true)] {
+            let req = request_builder()
+                .uri("https://publisher.example.com/article")
+                .header("cookie", cookie)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build country-only US request");
+            let clock = TestClock::new();
+            let services = RuntimeServices::builder()
+                .config_store(Arc::new(UnusedStores))
+                .secret_store(Arc::new(UnusedStores))
+                .kv_store(Arc::new(UnavailableKvStore))
+                .outbound_client(ScriptedHttpClient::forbidding().http_client())
+                .clock(clock.monotonic_clock())
+                .geo(Arc::new(CountryOnlyUsGeo))
+                .client_info(ClientInfo {
+                    client_ip: Some("203.0.113.7".parse().expect("should parse fixture IP")),
+                    ..ClientInfo::default()
+                })
+                .build();
+            let mut ec = state
+                .identity
+                .read_request(&services, &req)
+                .expect("should read the country-only US request")
+                .context;
+            assert_eq!(
+                ec.consent().jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply US policy without a state"
+            );
+            assert_eq!(
+                ec.ec_allowed(),
+                allowed,
+                "should require a US consent signal for cookie {cookie:?}"
+            );
+            block_on(ec.generate_if_needed(&settings, None))
+                .expect("should evaluate EC generation");
+            assert_eq!(
+                ec.ec_value().is_some(),
+                allowed,
+                "should mint EC only with the US GPP grant"
+            );
+            assert_eq!(
+                ec.ec_generated(),
+                allowed,
+                "should report the generation outcome"
+            );
+        }
+    }
+}
