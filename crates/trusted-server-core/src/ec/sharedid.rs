@@ -676,7 +676,10 @@ fn expire_sharedid_cookies(
 /// joined handler hashes are hashed again, and the low 32 bits are written
 /// little-endian in base64. The handler data comes from the request's consent
 /// cookies, assuming Prebid's TCF, GPP and US Privacy modules read the same
-/// strings from the CMP.
+/// strings from the CMP. Prebid hashes the CMP's GPP `applicableSections` as
+/// reported, sentinels included, so the GPP part uses
+/// [`ConsentContext::applicable_sections`] verbatim and falls back to the
+/// header's sections only without `__gpp_sid`.
 fn prebid_consent_hash(consent: &ConsentContext) -> String {
     let gdpr = consent.raw_tc_string.as_ref().map_or_else(
         || serde_json::Value::Null,
@@ -689,7 +692,11 @@ fn prebid_consent_hash(consent: &ConsentContext) -> String {
     let gpp = consent.raw_gpp_string.as_ref().map_or_else(
         || serde_json::Value::Null,
         |gpp| {
-            let sections = consent.gpp_section_ids.clone().unwrap_or_default();
+            let sections = consent
+                .applicable_sections
+                .as_deref()
+                .or(consent.gpp_section_ids.as_deref())
+                .unwrap_or_default();
             serde_json::json!([sections, gpp])
         },
     );
@@ -732,6 +739,7 @@ fn cyrb53(input: &str) -> u64 {
 mod tests {
     use super::*;
     use crate::consent::jurisdiction::Jurisdiction;
+    use crate::consent::{RawConsentSignals, build_context_from_signals};
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue};
     use crate::ec::kv_types::{KvEid, KvUid};
     use crate::integrations::prebid::PrebidManagedUserIdStorage;
@@ -863,6 +871,32 @@ mod tests {
         ];
 
         for (consent, expected, label) in cases {
+            assert_eq!(
+                prebid_consent_hash(&consent),
+                expected,
+                "should match Prebid's hash for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_hash_uses_the_cmps_applicable_sections() {
+        let gpp_string = format!("DBABMA~{EXAMPLE_TC_STRING}");
+        let cases = [
+            (Some("0"), "8yh/FQ==", "[0] with a decodable header"),
+            (Some("-1"), "/iN0/Q==", "no applicable section"),
+            (Some("-1,7"), "8HpQbw==", "a sentinel mixed with a section"),
+            (Some("7,2"), "IaAWZA==", "two sections in the CMP's order"),
+            (None, "/lGVqw==", "no __gpp_sid, header section 2"),
+        ];
+
+        for (gpp_sid, expected, label) in cases {
+            let consent = build_context_from_signals(&RawConsentSignals {
+                raw_gpp_string: Some(gpp_string.clone()),
+                raw_gpp_sid: gpp_sid.map(str::to_owned),
+                ..RawConsentSignals::default()
+            });
+
             assert_eq!(
                 prebid_consent_hash(&consent),
                 expected,
