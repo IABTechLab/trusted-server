@@ -2346,9 +2346,12 @@ mod tests {
         reconstruct_and_validate_signed_target,
     };
     use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
+    use crate::consent::ConsentContext;
+    use crate::consent::jurisdiction::Jurisdiction;
     use crate::constants::{HEADER_ACCEPT, HEADER_X_FORWARDED_FOR};
     use crate::creative;
     use crate::ec::EcContext;
+    use crate::edge_cookie::get_ec_id;
     use crate::error::{IntoHttpResponse, TrustedServerError};
     use crate::outbound::{
         BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, REDIRECT_CHAIN_DEADLINE,
@@ -3846,6 +3849,108 @@ mod tests {
                     assert_eq!(
                         location, target,
                         "should preserve target exactly when Purpose 4 is refused"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn click_disclosure_applies_current_context_with_an_available_ec() {
+        futures::executor::block_on(async {
+            // Arrange: every case carries an EC; only consent differs.
+            let settings = create_test_settings();
+            let target = "https://example.com/landing?campaign=fake";
+            let ec_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.FAKE01";
+            let allowed = ConsentContext {
+                jurisdiction: Jurisdiction::NonRegulated,
+                ..ConsentContext::default()
+            };
+            for (name, consent, disclose) in [
+                ("allowed", allowed.clone(), true),
+                ("unknown jurisdiction", ConsentContext::default(), false),
+                (
+                    "expired consent",
+                    ConsentContext {
+                        expired: true,
+                        ..allowed.clone()
+                    },
+                    false,
+                ),
+                (
+                    "non-US GPC",
+                    ConsentContext {
+                        gpc: true,
+                        ..allowed.clone()
+                    },
+                    false,
+                ),
+            ] {
+                let signed = creative::build_click_url(
+                    &settings,
+                    target,
+                    &settings.publisher.effective_public_origin(),
+                );
+                let mut request = build_http_request(Method::GET, signed);
+                request.headers_mut().insert(
+                    header::COOKIE,
+                    HeaderValue::from_str(&format!("ts-ec={ec_id}"))
+                        .expect("should build EC cookie"),
+                );
+                assert_eq!(
+                    get_ec_id(&request)
+                        .expect("should read request EC")
+                        .as_deref(),
+                    Some(ec_id),
+                    "should make an EC available to the click handler for {name}"
+                );
+                let context = EcContext::new_for_test(Some(ec_id.to_owned()), consent);
+
+                // Act
+                let response =
+                    handle_first_party_click(&settings, &noop_services(), &context, request)
+                        .await
+                        .expect("should redirect a signed click");
+
+                // Assert
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FOUND,
+                    "should preserve navigation for {name}"
+                );
+                let expected = if disclose {
+                    format!("{target}&ts-ec={ec_id}")
+                } else {
+                    target.to_owned()
+                };
+                assert_eq!(
+                    response_header(&response, header::LOCATION),
+                    Some(expected.as_str()),
+                    "should apply current-request disclosure consent for {name}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn click_decoded_non_us_gpc_withholds_ec() {
+        futures::executor::block_on(async {
+            let target = "https://example.com/landing?campaign=fake";
+            let cookie = format!("euconsent-v2={}", click_tc_string(true));
+            for gpc in [false, true] {
+                let response =
+                    click_with_consent(&cookie, gpc, &click_geo("DE", None), target).await;
+                let location =
+                    response_header(&response, header::LOCATION).expect("should return Location");
+                if gpc {
+                    assert_eq!(
+                        location, target,
+                        "should withhold an available EC for GPC outside the US"
+                    );
+                } else {
+                    assert!(
+                        location.ends_with("&ts-ec=fictional-click-ec-1234567890"),
+                        "should deliver the EC for the otherwise identical decoded consent"
                     );
                 }
             }
