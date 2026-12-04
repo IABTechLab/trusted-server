@@ -458,6 +458,8 @@ store = "trusted_server_kv"
 # applies_in = ["AT","BE","BG","HR","CY","CZ","DK","EE","FI","FR","DE","GR","HU","IE","IT","LV","LT","LU","MT","NL","PL","PT","RO","SK","SI","ES","SE","IS","LI","NO","GB"]
 #
 # [consent.us_states]
+# Apply US state rules to every US reader, including those without a region.
+# all_states = false
 # privacy_states = ["CA","VA","CO","CT","UT","MT","OR","TX","FL","DE","IA","NE","NH","NJ","TN","MN","MD","IN","KY","RI"]
 #
 # [consent.us_privacy_defaults]
