@@ -295,6 +295,7 @@ Integration proxies and loopback. Subdomains are **not** allowed
 | Integration proxies (permutive)                      | `api.permutive.com`, `secure-signals.permutive.app`, `cdn.permutive.com`       |
 | Integration proxies (Google Tag Manager / Analytics) | `www.googletagmanager.com`, `www.google-analytics.com`, `analytics.google.com` |
 | Integration proxies (adserver mock)                  | `securepubads.g.doubleclick.net`, `origin-mocktioneer.cdintel.com`             |
+| Identity provider kind defaults (id5, liveintent)    | `id5-sync.com`, `idx.liadm.com`                                                |
 | Integration proxies (Prebid CDN)                     | `cdn.prebid.org`                                                               |
 | Integration proxies (Fastly platform)                | `api.fastly.com`                                                               |
 

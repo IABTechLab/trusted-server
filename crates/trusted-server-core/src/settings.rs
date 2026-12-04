@@ -560,6 +560,27 @@ pub struct EcPartner {
 }
 
 impl EcPartner {
+    /// The bidstream-enabled entry generated for a provider kind's default
+    /// `source`, with every other field at its default.
+    #[must_use]
+    pub fn generated(name: &str, source: &str, openrtb_atype: i32) -> Self {
+        Self {
+            name: name.to_owned(),
+            source_domain: source.to_owned(),
+            openrtb_atype,
+            bidstream_enabled: true,
+            mirror_enabled: false,
+            api_token: None,
+            batch_rate_limit: Self::default_batch_rate_limit(),
+            pull_sync_enabled: false,
+            pull_sync_url: None,
+            pull_sync_allowed_domains: Vec::new(),
+            pull_sync_ttl_sec: Self::default_pull_sync_ttl_sec(),
+            pull_sync_rate_limit: Self::default_pull_sync_rate_limit(),
+            ts_pull_token: None,
+        }
+    }
+
     /// Whether this partner runs pull sync as an identity provider. Its
     /// source is not provider-owned, so browser ingest and batch sync still
     /// fill it.
@@ -660,12 +681,15 @@ impl EcPartner {
 
 /// One `[[ec.identity_providers]]` entry.
 ///
-/// A `sharedid` provider with no `sources` claims `pubcid.org`, the source
-/// Prebid sends `SharedID` under.
+/// Fields left unset take their kind's built-in defaults when settings load;
+/// see [`crate::ec::provider_defaults`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct IdentityProviderConfig {
     /// Unique provider ID; recorded as the owner of the UIDs it writes.
+    ///
+    /// Defaults to the kind; needed only when two entries share one kind.
+    #[serde(default)]
     pub id: String,
     /// Implementation kind, matched by the provider crate's `build`.
     kind: String,
@@ -709,14 +733,16 @@ pub struct IdentityProviderConfig {
     /// config pipeline.
     #[serde(default)]
     pub settings: serde_json::Map<String, JsonValue>,
+    /// Whether `sources` came from the kind's defaults, so settings
+    /// normalization generates their `[[ec.partners]]` entries.
+    #[serde(skip)]
+    sources_defaulted: bool,
 }
 
 impl<'de> Deserialize<'de> for IdentityProviderConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut config = Self::deserialize(deserializer)?;
-        if config.kind == SHAREDID_PROVIDER_KIND && config.sources.is_empty() {
-            config.sources = vec![SHAREDID_DEFAULT_SOURCE.to_owned()];
-        }
+        config.apply_kind_defaults();
         Ok(config)
     }
 }
@@ -727,15 +753,41 @@ impl Serialize for IdentityProviderConfig {
     }
 }
 
-/// Provider kind of Prebid's `SharedID`.
-const SHAREDID_PROVIDER_KIND: &str = "sharedid";
-
-/// Source a `sharedid` provider claims when none is configured.
-pub const SHAREDID_DEFAULT_SOURCE: &str = "pubcid.org";
-
 impl IdentityProviderConfig {
     const fn default_enabled() -> bool {
         true
+    }
+
+    /// Fills `id` from the kind, and every default-able field left unset
+    /// from the kind's [`crate::ec::provider_defaults::KindDefaults`].
+    fn apply_kind_defaults(&mut self) {
+        if self.id.is_empty() {
+            self.id.clone_from(&self.kind);
+        }
+        let Some(defaults) = crate::ec::provider_defaults::defaults_for(&self.kind) else {
+            return;
+        };
+        if self.endpoint.is_none() {
+            self.endpoint = defaults.endpoint.map(str::to_owned);
+        }
+        if self.allowed_domains.is_empty() {
+            self.allowed_domains = defaults
+                .allowed_domains
+                .iter()
+                .map(|domain| (*domain).to_owned())
+                .collect();
+        }
+        if self.sources.is_empty() && !defaults.sources.is_empty() {
+            self.sources = defaults
+                .sources
+                .iter()
+                .map(|source| (*source).to_owned())
+                .collect();
+            self.sources_defaulted = true;
+        }
+        if self.tcf_vendor_id.is_none() {
+            self.tcf_vendor_id = defaults.tcf_vendor_id();
+        }
     }
 
     /// Builds an enabled page-phase config with no TCF vendor, no rate limit,
@@ -760,6 +812,7 @@ impl IdentityProviderConfig {
             rate_limit_per_hour: None,
             secrets: ProviderSecrets::default(),
             settings: serde_json::Map::new(),
+            sources_defaulted: false,
         }
     }
 
@@ -1105,6 +1158,33 @@ impl Ec {
         "trusted-server-placeholder-secret",
         "replace-with-random-ec-passphrase",
     ];
+
+    /// Adds an `[[ec.partners]]` entry for each default source of an enabled
+    /// `[[ec.identity_providers]]` entry that did not write `sources`, unless
+    /// a written entry has that `source_domain`.
+    ///
+    /// Idempotent: a config that already went through it is unchanged.
+    pub fn apply_provider_defaults(&mut self) {
+        for config in &self.identity_providers {
+            if !config.sources_defaulted || !config.enabled {
+                continue;
+            }
+            let Some(defaults) = crate::ec::provider_defaults::defaults_for(&config.kind) else {
+                continue;
+            };
+            for source in defaults.sources {
+                let written = self.partners.iter().any(|partner| {
+                    partner
+                        .source_domain
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(source)
+                });
+                if !written {
+                    self.partners.push(defaults.partner_for(source));
+                }
+            }
+        }
+    }
 
     /// Normalizes every partner's `pull_sync_allowed_domains`: trimmed,
     /// lowercased and without a trailing dot, matching how request hosts are
@@ -3906,6 +3986,7 @@ impl Settings {
         self.debug.auction_html_comment_options.normalize();
         self.tinybird.normalize();
         self.ec.normalize_pull_sync_domains();
+        self.ec.apply_provider_defaults();
         self.integrations
             .remove_legacy_static_secret_store_selectors();
         self.consent.validate();

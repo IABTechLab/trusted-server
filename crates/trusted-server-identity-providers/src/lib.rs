@@ -380,8 +380,371 @@ mod tests {
     use super::*;
     use std::num::NonZeroU32;
 
+    use std::num::NonZeroU16;
     use trusted_server_core::ec::provider::validate_enabled_configs;
+    use trusted_server_core::ec::provider_defaults::{KindDefaults, defaults_for};
     use trusted_server_core::settings::IdentityProviderConfig;
+
+    const SETTINGS_BASE: &str = r#"
+        [[handlers]]
+        path = "^/_ts/admin"
+        username = "admin"
+        password = "example-admin-password"
+
+        [publisher]
+        domain = "www.example.com"
+        cookie_domain = ".example.com"
+        origin_url = "https://origin.example.com"
+        proxy_secret = "example-proxy-secret"
+
+        [ec]
+        passphrase = "example-passphrase-32-bytes-minimum"
+    "#;
+
+    fn settings_with(ec_tables: &str) -> Settings {
+        Settings::from_toml(&format!("{SETTINGS_BASE}\n{ec_tables}"))
+            .expect("should parse test settings")
+    }
+
+    fn kind_defaults(kind: &str) -> &'static KindDefaults {
+        defaults_for(kind).expect("should have defaults for the kind")
+    }
+
+    const SHORT_FORM: &str = r#"
+        [[ec.identity_providers]]
+        kind = "sharedid"
+
+        [[ec.identity_providers]]
+        kind = "id5"
+        [ec.identity_providers.settings]
+        partner_id = 1234
+
+        [[ec.identity_providers]]
+        kind = "criteo"
+    "#;
+
+    /// The long form of [`SHORT_FORM`], written out from the defaults table.
+    fn long_form() -> String {
+        let mut toml = String::new();
+        for kind in ["sharedid", "id5", "criteo"] {
+            let defaults = kind_defaults(kind);
+            for source in defaults.sources {
+                toml.push_str(&format!(
+                    "[[ec.partners]]\nname = {:?}\nsource_domain = {source:?}\nopenrtb_atype = {}\nbidstream_enabled = true\n\n",
+                    defaults.partner_name, defaults.openrtb_atype
+                ));
+            }
+        }
+        for kind in ["sharedid", "id5", "criteo"] {
+            let defaults = kind_defaults(kind);
+            toml.push_str(&format!(
+                "[[ec.identity_providers]]\nid = {kind:?}\nkind = {kind:?}\nallowed_domains = {:?}\nsources = {:?}\n",
+                defaults.allowed_domains, defaults.sources
+            ));
+            if let Some(endpoint) = defaults.endpoint {
+                toml.push_str(&format!("endpoint = {endpoint:?}\n"));
+            }
+            if let Some(id) = defaults.tcf_vendor_id {
+                toml.push_str(&format!("tcf_vendor_id = {id}\n"));
+            }
+            if kind == "id5" {
+                toml.push_str("[ec.identity_providers.settings]\npartner_id = 1234\n");
+            }
+            toml.push('\n');
+        }
+        toml
+    }
+
+    fn provider_summary(ec: &Ec) -> Vec<serde_json::Value> {
+        ec.identity_providers
+            .iter()
+            .map(|config| {
+                json!({
+                    "id": config.id,
+                    "kind": config.kind(),
+                    "enabled": config.enabled,
+                    "endpoint": config.endpoint,
+                    "allowed_domains": config.allowed_domains,
+                    "sources": config.sources,
+                    "tcf_vendor_id": config.tcf_vendor_id,
+                })
+            })
+            .collect()
+    }
+
+    fn partner_summary(ec: &Ec) -> Vec<serde_json::Value> {
+        let mut partners = ec
+            .partners
+            .iter()
+            .map(|partner| {
+                json!({
+                    "name": partner.name,
+                    "source_domain": partner.source_domain,
+                    "openrtb_atype": partner.openrtb_atype,
+                    "bidstream_enabled": partner.bidstream_enabled,
+                })
+            })
+            .collect::<Vec<_>>();
+        partners.sort_by_key(|partner| partner["source_domain"].to_string());
+        partners
+    }
+
+    #[test]
+    fn short_form_resolves_like_the_long_form() {
+        let short = settings_with(SHORT_FORM);
+        let long = settings_with(&long_form());
+
+        assert_eq!(
+            provider_summary(&short.ec),
+            provider_summary(&long.ec),
+            "should resolve to the same providers"
+        );
+        assert_eq!(
+            partner_summary(&short.ec),
+            partner_summary(&long.ec),
+            "should generate the same partner entries"
+        );
+        validate_providers(&short).expect("should validate the short form");
+        assert!(
+            build_coordinator(&short)
+                .expect("should build the coordinator")
+                .is_some(),
+            "should run the listed kinds"
+        );
+    }
+
+    #[test]
+    fn short_form_round_trips_through_serialization() {
+        let short = settings_with(SHORT_FORM);
+        let json = serde_json::to_value(&short.ec).expect("should serialize ec");
+        let mut reparsed: Ec = serde_json::from_value(json).expect("should parse ec");
+        reparsed.apply_provider_defaults();
+
+        assert_eq!(
+            partner_summary(&reparsed),
+            partner_summary(&short.ec),
+            "should not generate partners twice"
+        );
+    }
+
+    #[test]
+    fn unlisted_kinds_do_not_run() {
+        let settings = settings_with(
+            r#"
+            [[ec.identity_providers]]
+            kind = "criteo"
+            "#,
+        );
+
+        let ids = settings
+            .ec
+            .identity_providers
+            .iter()
+            .map(|config| config.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["criteo"], "should list only the written kind");
+        assert_eq!(
+            settings.ec.partners.len(),
+            kind_defaults("criteo").sources.len(),
+            "should generate partners only for the listed kind"
+        );
+    }
+
+    #[test]
+    fn written_values_win_over_defaults() {
+        let settings = settings_with(
+            r#"
+            [[ec.partners]]
+            name = "Criteo written"
+            source_domain = "criteo.example.com"
+            bidstream_enabled = false
+
+            [[ec.partners]]
+            name = "ID5 written"
+            source_domain = "id5.example.com"
+            bidstream_enabled = true
+
+            [[ec.identity_providers]]
+            kind = "criteo"
+            sources = ["criteo.example.com"]
+            tcf_vendor_id = 9999
+
+            [[ec.identity_providers]]
+            id = "id5-custom"
+            kind = "id5"
+            endpoint = "https://id5.example.com/gs/v2"
+            allowed_domains = ["id5.example.com"]
+            sources = ["id5.example.com"]
+            [ec.identity_providers.settings]
+            partner_id = 1234
+
+            [[ec.identity_providers]]
+            kind = "sharedid"
+            enabled = false
+            "#,
+        );
+
+        let criteo = &settings.ec.identity_providers[0];
+        assert_eq!(
+            criteo.sources,
+            ["criteo.example.com"],
+            "should keep written sources"
+        );
+        assert_eq!(
+            criteo.tcf_vendor_id.map(NonZeroU16::get),
+            Some(9999),
+            "should keep written vendor ID"
+        );
+        let id5 = &settings.ec.identity_providers[1];
+        assert_eq!(id5.id, "id5-custom", "should keep written id");
+        assert_eq!(
+            id5.endpoint.as_deref(),
+            Some("https://id5.example.com/gs/v2"),
+            "should keep written endpoint"
+        );
+        assert_eq!(
+            id5.tcf_vendor_id,
+            kind_defaults("id5").tcf_vendor_id(),
+            "should default the unwritten vendor ID"
+        );
+        assert_eq!(
+            partner_summary(&settings.ec),
+            [
+                json!({ "name": "Criteo written", "source_domain": "criteo.example.com", "openrtb_atype": 3, "bidstream_enabled": false }),
+                json!({ "name": "ID5 written", "source_domain": "id5.example.com", "openrtb_atype": 3, "bidstream_enabled": true }),
+            ],
+            "should generate no partner for written sources or a disabled kind"
+        );
+        validate_providers(&settings).expect("should validate");
+        let enabled = settings
+            .ec
+            .identity_providers
+            .iter()
+            .filter(|config| config.enabled)
+            .map(|config| config.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            enabled,
+            ["criteo", "id5-custom"],
+            "should switch off the disabled kind"
+        );
+    }
+
+    #[test]
+    fn written_partner_replaces_the_generated_one() {
+        let settings = settings_with(&format!(
+            r#"
+            [[ec.partners]]
+            name = "Criteo written"
+            source_domain = {:?}
+            bidstream_enabled = false
+
+            [[ec.identity_providers]]
+            kind = "criteo"
+            "#,
+            kind_defaults("criteo").sources[0]
+        ));
+
+        assert_eq!(
+            settings.ec.partners.len(),
+            1,
+            "should not generate a duplicate partner"
+        );
+        assert_eq!(
+            settings.ec.partners[0].name, "Criteo written",
+            "should keep the written partner"
+        );
+        assert!(
+            !settings.ec.partners[0].bidstream_enabled,
+            "should keep written fields"
+        );
+    }
+
+    #[test]
+    fn id5_without_partner_id_fails_validation_naming_the_field() {
+        let settings = settings_with(
+            r#"
+            [[ec.identity_providers]]
+            kind = "id5"
+            "#,
+        );
+
+        let error = validate_providers(&settings).expect_err("should require partner_id");
+        assert!(
+            format!("{error:?}").contains("partner_id"),
+            "should name the missing field: {error:?}"
+        );
+        assert!(
+            identity_providers(&settings).is_err(),
+            "should fail startup without partner_id"
+        );
+    }
+
+    #[test]
+    fn default_sources_are_gated_by_vendor_consent_whether_or_not_listed() {
+        let criteo = kind_defaults("criteo");
+        let id5 = kind_defaults("id5");
+        let settings = settings_with(&format!(
+            r#"
+            [[ec.partners]]
+            name = "Criteo browser ingest"
+            source_domain = {:?}
+            bidstream_enabled = true
+
+            [[ec.identity_providers]]
+            kind = "id5"
+            [ec.identity_providers.settings]
+            partner_id = 1234
+            "#,
+            criteo.sources[0]
+        ));
+
+        let registry = partner_registry(&settings.ec).expect("should build registry");
+        let unlisted = registry
+            .get(criteo.sources[0])
+            .expect("should have the partner");
+        assert!(
+            unlisted
+                .owner_tcf_vendor_ids
+                .contains(&criteo.tcf_vendor_id().expect("should have vendor")),
+            "should gate the unlisted kind's source behind its vendor"
+        );
+        let listed = registry
+            .get(id5.sources[0])
+            .expect("should have the partner");
+        assert!(
+            listed
+                .owner_tcf_vendor_ids
+                .contains(&id5.tcf_vendor_id().expect("should have vendor")),
+            "should gate the listed kind's source behind its vendor"
+        );
+    }
+
+    #[test]
+    fn every_registered_kind_has_defaults() {
+        for defaults in trusted_server_core::ec::provider_defaults::KIND_DEFAULTS {
+            assert!(
+                is_registered_kind(defaults.kind),
+                "should register defaulted kind `{}`",
+                defaults.kind
+            );
+        }
+        for kind in [
+            id5::Id5::KIND,
+            liveintent::LiveIntent::KIND,
+            liveramp::LiveRamp::KIND,
+            connectid::ConnectId::KIND,
+            uid2::Uid2::KIND,
+            sharedid::SharedId::KIND,
+            criteo::Criteo::KIND,
+            unifiedid::UnifiedId::KIND,
+        ] {
+            assert!(
+                trusted_server_core::ec::provider_defaults::defaults_for(kind).is_some(),
+                "should have a defaults table for `{kind}`"
+            );
+        }
+    }
 
     fn partners_for(settings: &Settings) -> Arc<PartnerRegistry> {
         Arc::new(partner_registry(&settings.ec).expect("should build partner registry"))
