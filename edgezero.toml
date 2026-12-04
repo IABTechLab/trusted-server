@@ -28,6 +28,8 @@ hosts = ["*"]
 # have to match any one platform's names. `default` is the primary logical id.
 
 [stores.kv]
+# `trusted_server_kv` is the logical record store for EC records that
+# `[ec.storage]` selects.
 ids = ["trusted_server_kv"]
 default = "trusted_server_kv"
 
