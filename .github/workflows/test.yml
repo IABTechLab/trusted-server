@@ -175,6 +175,10 @@ jobs:
       - name: Run Axum adapter tests
         run: cargo test-axum
 
+      - name: Verify native Geo profile and KV declaration regressions
+        run: |
+          cargo test --locked -p trusted-server-adapter-axum --features geo-kv --lib native_geo::tests::
+
       - name: Verify native identity conformance rejection controls
         run: cargo test -p trusted-server-core --lib identity_conformance
 
