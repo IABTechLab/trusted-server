@@ -144,6 +144,11 @@ fn build_state_with_services(
 
     let settings = Arc::new(settings);
     let identity = IdentityApp::build(Arc::clone(&settings), IdentityPlatform::default())?;
+    // Follows the identity app. The `/_ts/consent` arm in `router_builder`
+    // still answers without a graph or EC finalization, so wiring a record
+    // store here must also route consent updates through finalization, or
+    // the browser will be told to sync and every POST will return 503.
+    let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
         settings,
@@ -765,6 +770,22 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         ) -> Result<Response, EdgeError> {
             let services = state.services_for_request(&ctx)?;
             let mut req = ctx.into_request()?;
+            if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
+                // Reserve this path without an identity graph; never forward
+                // consent snapshots or acknowledge an unpersisted revocation.
+                return Ok(
+                    match trusted_server_core::ec::consent_update::prepare_consent_update(
+                        &services, req,
+                    )
+                    .await
+                    {
+                        Ok(req) => trusted_server_core::ec::consent_update::handle_consent_update(
+                            &req, None,
+                        ),
+                        Err(response) => *response,
+                    },
+                );
+            }
             if let Some(response) = deny_admin_diagnostic_fallback(&req) {
                 return Ok(response);
             }
