@@ -6,8 +6,9 @@
 //! `integrations.prebid.managed_user_ids[].storage.name` for the `sharedId`
 //! (or `pubCommonId`) module; without one it reads `_sharedid`, then the
 //! legacy `_pubcid`. It is sent as a device-based (agent type 1) EID under
-//! `pubcid.org` unless another source is configured. Either `_pubcid_optout` or
-//! `_pbjs_id_optout` reports an opt-out, including an empty value, which removes a stored `SharedID`.
+//! `pubcid.org` unless another source is configured. Either `_pubcid_optout`
+//! or `_pbjs_id_optout` reports an opt-out, including an empty value, which
+//! removes a stored `SharedID`.
 //! No server call is made.
 //!
 //! `SharedID` is a publisher first-party ID with no vendor server. With

@@ -6,8 +6,9 @@
 //! `pubcid.org` with agent type 1, so the server stores and sends it that way
 //! too, and re-files a record still holding it under the legacy `sharedid.org`
 //! source on the record's next write. Either `_pubcid_optout` or
-//! `_pbjs_id_optout`, with any value, stops the server reading, storing and sending it. The latter also withholds every
-//! partner ID from auctions and the browser mirror.
+//! `_pbjs_id_optout`, with any value, stops the server reading, storing and
+//! sending it. The latter also withholds every partner ID from auctions and
+//! the browser mirror.
 //!
 //! When Prebid keeps the `SharedID` in a cookie, a document navigation with EC
 //! and EID consent writes the cookie back from the EC record if the request
