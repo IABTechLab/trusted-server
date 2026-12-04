@@ -929,7 +929,8 @@ TRUSTED_SERVER__EC__EC_STORE=ec_identity_store
 first-party cookies or a provider's server on publisher page navigations. Lookups run beside the origin fetch,
 share the `identity_budget_ms` budget, and are collected before the response is
 finalized. Results go into the navigation's single EC row write. A lookup that
-times out or fails leaves the row unchanged.
+times out or fails preserves the stored provider IDs and records a retry
+deadline, subject to the pruning and row-size limits described below.
 
 Lookups run only when consent allows EID persistence, and, when
 `tcf_vendor_id` is set and TCF applies to the request, only with TCF vendor
@@ -941,15 +942,36 @@ their results go into the write that creates the row. If that create fails or
 loses to another writer, their results are dropped. Providers that send the EC
 ID, and `after_response` lookups, wait for the next navigation. The page's own
 auction starts before lookups are collected, so it never carries provider IDs
-for a newly minted EC; they reach auctions from the next page load. The same vendor consent gates
-egress of the provider's `sources`, even while the provider is disabled: while
-it is withheld, every ID for those sources, whether a provider stored it or the
-browser sent it in `ts-eids` or the `/auction` body, is left out of auction
-`user.eids`, `x-ts-eids` and `/_ts/api/v1/identify`. Removing the provider's
-entry removes that gate, so keep a provider with `enabled = false` while its
-stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
-the EID-persistence purposes alone, so set it for any provider that has a TCF
-vendor ID.
+for a newly minted EC; they reach auctions from the next page load.
+
+Stored provider UIDs are gated by their recorded `owner`, which must still
+be configured for that source, and by that owner's vendor consent. Disabled
+providers remain configured and retain their consent gate. Renaming or removing
+a provider immediately withholds its old UIDs even when the partner remains;
+the next successful row write prunes them. A new owner becomes due without
+receiving the former owner's UID or refresh state. Ownerless browser and batch
+IDs retain their source-level consent gates. Auction `user.eids` (including
+publisher HTML auctions), `x-ts-eids`, identify's `uid` and `eid`, and admin
+row exports all check stored ownership. Pull-sync requests send the EC ID,
+not a stored provider UID.
+
+Every provider UID expires at the earlier of its stated expiry and 30 days
+after acquisition. No stated expiry also means 30 days; it no longer means
+unlimited validity. At that deadline the source becomes due again, subject
+to consent, input availability and any remembered retry deadline. An unspecified
+refresh time still supplies no refresh schedule.
+
+New provider UIDs store `acquired_at`. Existing owned UIDs with `Never` or a
+longer expiry are clamped on read to the row's creation time plus 30 days;
+repeated reads never move that deadline. No migration is required. An old row
+can therefore lose a recently acquired legacy UID immediately, because its
+actual acquisition time was not recorded. New acquisitions on old rows use
+their own timestamp. Older binaries ignore and discard the new field when
+rewriting a row; a later upgraded reader then uses the conservative row-age
+fallback. Ownerless IDs are unaffected. Pruning accompanies writes and does
+not add a separate cleanup write. Unparseable admin row bodies are omitted
+because their UID ownership cannot be checked; parse errors remain available.
+Without `tcf_vendor_id`, EID-persistence purpose consent still applies.
 
 Identity providers run only on Fastly. `ts config validate`, `push` and `diff`
 build every enabled provider and reject one whose `kind` or `settings` is
@@ -984,10 +1006,28 @@ the ID comes from the row or from the browser. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
 a slower lookup dispatched before it cannot restore the source.
 
+A `NoMatch` result (including 404 in the core framework) records a
+per-provider retry-after for one hour. A request-build, transport, HTTP or
+parse failure, or a timeout, records five minutes instead. Five minutes allows
+recovery from transient failures; an hour reduces repeated anonymous misses,
+at the cost of delaying discovery of a newly available ID. These intervals
+apply to both page and after-response collection. The lookup outcome itself
+does not clear stored IDs; existing expiry pruning and the row-size cap still
+apply. While the retry-after is live the provider is skipped, including refresh
+lookups. At its deadline the provider becomes eligible again. A successful
+lookup or generated result, or a fresh opt-out, clears that provider's
+retry-after. Cookie-only updates preserve the deadline; a cookie ID does not
+make another source's failed lookup successful. Ordinary skips never renew it.
+
+The first vendor implementation PR (#1488) is gated on the retry-after fix
+(#1547). The optional `rate_limit_per_hour` default remains unlimited; it is a
+separate traffic control, shared by ECs behind one IP.
+
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
 while the state is still held. A failing refresh is retried on later
-navigations, bounded only by `rate_limit_per_hour`.
+navigations after its persisted five-minute retry deadline, also subject to
+the optional `rate_limit_per_hour`.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; no cookie is set.
@@ -1065,7 +1105,10 @@ budget to a non-default value, cannot be loaded by a build from before
 identity providers. Roll the runtime back only with a blob that leaves them
 out. Rows holding a provider UID over 512 bytes also fail to load on such a
 build, and an older writer drops a row's `eids` and provider opt-outs when it
-rewrites the row.
+rewrites the row. Rows without `retry_after` load with empty retry state.
+Builds from before the retry-after fix ignore the new field and discard it
+when rewriting a row, so rollback or mixed-version writers lose retry
+suppression even though the row remains readable.
 :::
 
 `ts config validate`, `ts config push` and `ts config diff` also build every

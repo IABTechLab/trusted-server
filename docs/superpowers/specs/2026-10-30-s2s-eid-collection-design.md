@@ -77,12 +77,12 @@ These were agreed before drafting and are binding on the rest of the spec.
 | --- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | D1  | Which request may write   | Only the top-level document navigation. `/auction`, `/_ts/page-bids` and integration-proxy requests never write KV.                                                                                                                                                                                        |
 | D2  | Provider timing           | Provider requests start when the navigation starts, run concurrently with the origin fetch, and are collected within a shared total budget of about 200 ms. Their results join the navigation's write.                                                                                                     |
-| D3  | Which navigations look up | Any navigation where an enabled provider has a due source (missing or expired UID). No-match results are not cached in V1.                                                                                                                                                                                 |
+| D3  | Which navigations look up | Any navigation where an enabled provider has a due source (missing or expired UID). NoMatch and failures suppress the provider until its stored retry-after expires (§8.3).                                                                                                                                |
 | D4  | Failed write              | Not retried in that page load. KV and the mirror cookie stay unchanged. A new EC is not issued if its row was not created. The next navigation is a new page load and may write.                                                                                                                           |
 | D5  | Availability              | Provider IDs are guaranteed to `/auction` from the next page load. On the same page they are used if the write already completed.                                                                                                                                                                          |
 | D6  | Mirror cookie             | JavaScript-readable. Holds provider-owned UIDs of sources with both `bidstream_enabled` and `mirror_enabled` (off by default), leaving out UIDs of sources with a denied gating TCF vendor or a GDPR-region exclusion. Never trusted by the server over KV. Filled deterministically up to its size limit. |
 | D6b | Mirror consumer           | The tsjs change that reads the mirror and hands IDs to Prebid is a separate optional PR.                                                                                                                                                                                                                   |
-| D7  | Expiry                    | Declared by the writing provider per UID. A UID without `exp` is served until replaced or removed. Browser and batch IDs carry no `exp` and no owner.                                                                                                                                                      |
+| D7  | Expiry                    | Every provider UID expires within 30 days of acquisition, including an unspecified expiry. Browser and batch IDs have no owner and retain their existing lifetime.                                                                                                                                         |
 | D8  | Conflicts                 | On a provider-owned source, the provider's UIDs replace that source's UIDs. Browser ingest fills only missing sources and never overwrites provider-owned UIDs. Batch sync rejects provider-owned sources.                                                                                                 |
 | D9  | Removal                   | Only consent withdrawal (the existing whole-row tombstone) is in scope. A tombstone wins over concurrent and later collection; IDs return only after consent is granted again.                                                                                                                             |
 | D10 | Pull sync                 | Re-expressed as the first provider on the trait; the separate post-send dispatcher is removed.                                                                                                                                                                                                             |
@@ -136,7 +136,7 @@ Reviewers should check these; each follows from a decision above.
 | owner          | The provider that wrote a UID. Browser and batch UIDs have no owner.                                                                                          |
 | provider-owned | A source claimed by an enabled provider. A source whose owner is disabled is not provider-owned; its owned UIDs serve until they expire or are pruned.        |
 | due source     | A source an enabled provider claims whose owned UIDs are missing or all expired, or one of whose live owned UIDs has refresh state with `from <= now` (§5.6). |
-| live UID       | A stored UID with no `exp`, or with `exp` greater than now.                                                                                                   |
+| live UID       | A stored UID whose effective expiry is after now; owned UIDs apply the framework cap (§5.6), while ownerless UIDs without `exp` remain live.                  |
 | mirror         | The `__Host-ts-eids-mirror` cookie.                                                                                                                           |
 
 ## 5. End-to-end flow
@@ -219,8 +219,9 @@ browser             TS (navigation)                          providers   KV
 - The follow-up write contains provider results only; browser ingest stays in
   the page write. It never creates or revives a row: a missing, tombstoned or
   withdrawn row, or one whose EC ID changed during the request, is skipped.
-- When no result can change the row (nothing found, nothing to clear), the
-  phase skips the read and the write and logs `unchanged`. A remembered
+- When no result can change the row (no IDs to store or clear and no retry
+  deadline to record), the phase skips the read and the write and logs
+  `unchanged`. A remembered
   opt-out clears only sources the row still stores.
 - The write is a compare-and-swap on the generation read just before it. On
   conflict the results are dropped; the source stays due and is retried on the
@@ -273,7 +274,7 @@ never write. They do not receive a permit, so the write API cannot be called
   on the next navigation. No other provider and no browser input can refresh it.
 - Expired UIDs stay in the row until the next write on any navigation, which
   prunes them. Pruning alone never triggers a write.
-- UIDs without `exp` and without refresh state are never refreshed; they stay until replaced or removed.
+- Provider UIDs without a stated `exp` receive the same 30-day maximum and become due at that deadline, even without refresh state.
 - A provider may keep private refresh state with a UID it writes (§6.3). Once
   the state's `from` time passes, the source is due even though the UID is
   still live, and the provider builds its refresh from the stored state
@@ -285,8 +286,8 @@ never write. They do not receive a permit, so the write API cannot be called
 - Once a UID expires its source is due like any source without a live UID,
   and its refresh state is still passed to the provider, so a refresh can
   still run: a vendor refresh token may outlive the UID (UID2's does). A
-  failing refresh keeps the state and is retried on later navigations;
-  only the provider's `rate_limit_per_hour` bounds the retries, and the
+  failing refresh waits for its persisted five-minute retry deadline before
+  retrying on later navigations; the optional `rate_limit_per_hour` also applies, and the
   state is dropped when the expired UID is pruned on the next write.
 - A refresh reply may report an opt-out (`LookupOutcome::OptedOut`). It is
   handled like a cookie opt-out: the provider's sources are cleared from the
@@ -1286,6 +1287,31 @@ An EID entry left with no UIDs is dropped. A response that cannot be parsed at
 all is a failure for that provider; other providers and browser input are
 unaffected.
 
+Provider UIDs are clamped using the existing `MAX_EXPIRY_SECS` (30 days),
+including `ProviderExpiry::Unspecified`. New results record `acquired_at`.
+On read, effective expiry is the earlier of the stored expiry and acquisition
+plus that maximum. Older UIDs without acquisition metadata use `KvEntry.created`
+as a fixed anchor; missing `exp` is bounded too. This requires no migration and
+never extends validity on repeated reads, but may immediately expire a later
+acquired legacy UID on an old row. Older writers may discard `acquired_at`,
+reactivating the conservative fallback. Ownerless IDs keep their existing
+lifetime. Unspecified refresh times still mean no scheduled refresh.
+
+A stored UID's recorded owner must remain configured for its source, and that
+owner's vendor consent must allow egress. Disabled owners retain their gate;
+duplicate disabled IDs retain every applicable vendor gate. Removed or renamed
+owners are withheld immediately and pruned on the next successful row write,
+including batch, pull-sync enrichment and cluster-cache writes. Scheduling,
+generation and cookie comparisons use ownership so an old UID or refresh state
+cannot block or satisfy a new owner.
+
+The shared EID view covers bidder `user.eids`, publisher HTML auctions,
+`x-ts-eids`, identify and the admin auction preview. Admin raw UID fields are
+filtered too; unparseable row bodies are omitted. Pull-sync requests carry the
+EC ID rather than stored provider UIDs. The mirror on the dependent collection
+branch also needs this policy for rebuilding, expiry serialization and retained
+cookie fallback.
+
 ### 8.3 Merge into the row
 
 For each provider with a `Found` outcome and each source in its response:
@@ -1293,7 +1319,23 @@ For each provider with a `Found` outcome and each source in its response:
 - The validated entries replace every UID of that source in the row, including
   unowned ones (D8). Each written UID records `owner` and `exp`.
 - Sources the provider claims but did not return stay unchanged.
-- `NoMatch`, failures, timeouts and skipped providers leave the row unchanged.
+- `NoMatch` records one hour of per-provider retry memory in `retry_after`;
+  failures (request-build, transport, HTTP and parse errors) and timeouts
+  record five minutes. This includes an empty validated result classified as
+  `NoMatch`. Five minutes allows recovery from transient failures, while an
+  hour reduces repeated anonymous misses at the cost of slower discovery of
+  a newly available ID. Both collection phases persist this state. These
+  outcomes do not clear stored IDs themselves; existing expiry pruning and
+  the row-size cap still apply. A live deadline suppresses every source of that
+  provider, refreshes included; the provider becomes due again at expiry.
+  A successful lookup or generated result and fresh `OptedOut` clear its retry
+  state. Cookie-only updates preserve the deadline. When cookie IDs are kept
+  alongside another source's failed lookup, its miss or failure interval is
+  still recorded, even if those cookie IDs are later excluded. Skips neither
+  create nor renew it. Rows without the field default to empty state; older readers
+  ignore the field and discard it on rewrite, losing suppression on rollback.
+  #1488 is gated on #1547; the optional hourly rate limit remains unlimited
+  by default.
 - `OptedOut` (a cookie or a vendor server's reply) clears every source the
   provider claims. Only an opt-out a vendor server reports (outcome
   `opted_out`) is recorded in the row's `opt_outs` map for 30 days: a cookie
@@ -1341,11 +1383,12 @@ the same batch are processed as today.
 
 A disabled provider makes no outbound requests and is not considered for
 eligibility, and its sources stop being provider-owned. UIDs it wrote earlier
-keep serving until `exp`, or until replaced or removed; once pruned, browser
-ingest may fill the source again. Its `tcf_vendor_id` still gates egress of
-every ID for its sources, stored or sent by the browser, so disabling a
-provider never releases its UIDs without that vendor's consent. Removing the
-provider's entry does drop that gate (#1548). Other providers are unaffected.
+remain subject to their finite expiry and their recorded owner's vendor
+consent. Ownerless browser IDs retain aggregate source consent gates. Once a
+record is pruned, browser ingest may fill the source again. Removing or renaming
+the provider withholds its old owned UIDs immediately and prunes them on the
+next successful write. A newly configured owner becomes due and receives no
+former-owner UID or refresh state. Other providers are unaffected.
 
 ### 8.7 Hashed-email intake
 
@@ -1550,74 +1593,57 @@ PR5 removes it.
 | CAS conflict or store error                         | No retry. Row unchanged. Mirror built from the unchanged row. New EC cookie not set. Counted.                              |
 | Tombstone write fails                               | Bounded CAS retry first. Mirror expired and no IDs served (consent gating). EC cookie kept so the next request retries it. |
 | EC-ID collision on create                           | Same as a CAS conflict; the next navigation generates a new EC.                                                            |
-| Provider timeout/outage/invalid                     | That provider's results are dropped; the write proceeds with everything else that is valid.                                |
-| All providers fail                                  | The write proceeds if browser ingest changed anything; otherwise no write.                                                 |
+| Provider timeout/outage/invalid                     | No new IDs are stored for that provider; its five-minute retry deadline is included in the write with other valid results. |
+| All providers fail                                  | Retry-only outcomes still plan a write, subject to the usual consent, row-size and conditional-write guards.               |
 | Coordinator budget exceeded                         | Late responses dropped; the response is never held past the budget.                                                        |
 | After-response row missing, withdrawn or EC changed | Nothing written (`no_row`); results dropped.                                                                               |
 | After-response write conflict                       | Results dropped; the source stays due and is retried on the next navigation. The sent response is unaffected.              |
 
 Failed lookups are retried only by a later navigation where the source is
-still due.
+still due and its retry deadline has expired. If the write fails, no new retry
+deadline is persisted.
 
 ## 10. Mirror cookie
 
-| Attribute | Value                                                                                        |
-| --------- | -------------------------------------------------------------------------------------------- |
-| Name      | `__Host-ts-eids-mirror`                                                                      |
-| Flags     | `Path=/; Secure; SameSite=Lax`; no `Domain`; not `HttpOnly`                                  |
-| Max-Age   | Same as the EC cookie                                                                        |
-| Value     | base64url of `{"v":1,"eids":[...]}`; each entry is an OpenRTB EID whose UIDs all carry `exp` |
-| Size      | Encoded value at most 3,584 bytes                                                            |
+| Attribute | Value                                                       |
+| --------- | ----------------------------------------------------------- |
+| Name      | `__Host-ts-eids-mirror`                                     |
+| Flags     | `Path=/; Secure; SameSite=Lax`; no `Domain`; not `HttpOnly` |
+| Max-Age   | Same as the EC cookie                                       |
+| Value     | base64url of `{"v":1,"eids":[...]}`; each UID carries `exp` |
+| Size      | Encoded value at most 3,584 bytes                           |
 
-- **Contents:** live, provider-owned UIDs of sources whose partner sets both
-  `bidstream_enabled` and `mirror_enabled` (off by default), with their
-  EID-level and UID-level fields. A source's UIDs are left out while the
-  request denies consent to any TCF vendor gating that source: the
-  `tcf_vendor_id` of every configured provider claiming it, enabled or
-  disabled (§8.6). It also leaves out a source a provider excludes where GDPR
-  applies on a GDPR visit, or whose provider cookies on the request record an
-  opt-out.
-- **Fill order:** sources in `[[ec.partners]]` config order; entries and UIDs in
-  stored order. Each UID is added if the encoded value still fits; otherwise it
-  is skipped and filling continues. KV keeps the complete set.
-- **Built** by `ec::mirror::build_mirror(row, ec_context, partners, now)`, called
-  from `ec_finalize_response`, on consented navigations from the row as it
-  stands after the navigation: the committed row, or the snapshot when no
-  write landed. It is **set** only when its value differs from the one the
-  request carried, so unchanged responses carry no `Set-Cookie`; a mirror the
-  browser lost is restored on the next navigation.
-- **Expired** (`Max-Age=0`) only when the request carried it: on any response
-  where EID consent is absent or withdrawn, whatever happened to the KV write;
-  on a navigation whose mirror would be empty, including one whose row is
-  missing or withdrawn, even when the clock cannot be read; and, where the mirror cannot be
-  rebuilt (non-navigations, or a navigation whose row cannot be read or whose
-  live row needs a clock that cannot be read), when it
-  holds UIDs of a mirrored partner with a gating TCF vendor the request
-  denies, a source excluded where GDPR applies on a GDPR visit, or one a
-  provider's cookies on the request opt out of. A carried
-  value that does not decode is treated as holding them whenever any
-  mirrored partner is so withheld.
-- **Left untouched** on a navigation whose row cannot be read authoritatively
-  (KV failure), unless the vendor rule above expires it.
-- **The server reads it only to decide whether to set or expire it**, and
-  never trusts it over KV. Readers on the page must drop UIDs whose `exp`
-  has passed and strip `exp` before use.
-- **Expiry:** every mirrored UID carries `exp`, at most 30 days ahead (WB-4).
-  The cap is the start of the current UTC day plus 30 days. A UID with a
-  stated expiry is mirrored with the earlier of that expiry and the cap; a
-  UID with no stated expiry (D7) is mirrored with the cap, and KV still
-  serves it until replaced or removed. A mirror whose UIDs reach the cap is
-  therefore stable within a UTC day, and an unchanged returning reader gets
-  a mirror `Set-Cookie` at most once per UTC day; a changed row or a stated
-  expiry falling during the day can change it again. The `exp` counts toward the
-  3,584-byte budget, so UIDs that no longer fit are skipped as before.
-- **Clock:** the page-load write and the mirror build share one request
-  time, read only for a navigation with an eligible, non-redirect response;
-  other steps, such as provider lookups, read the clock separately. If the clock cannot be read, the
-  navigation writes no row (no generated EC is issued and no orphan is
-  rotated) and neither sets nor re-sets the mirror from a live row, since UID
-  liveness and `exp` depend on it. A missing or withdrawn row still expires
-  it, and the consent and vendor rules above can too.
+- **Contents:** live provider-owned UIDs of opted-in bidstream partners, with
+  their EID-level and UID-level fields. Each UID's recorded owner must remain
+  configured for the source and have vendor consent. Disabled owners retain
+  their consent gate. Source GDPR exclusions and request cookie opt-outs still
+  withhold the source.
+- **Fill order:** sources in partner config order, entries and UIDs in stored
+  order. A UID is added if the encoded value fits; otherwise it is skipped and
+  filling continues. KV retains the full set.
+- **Built** by `ec::mirror::build_mirror`, called from finalization on consented
+  navigations using the committed row or the readable snapshot when no write
+  landed. It is set only when its value differs from the carried cookie; an
+  unchanged value emits no `Set-Cookie`.
+- **Expired** (`Max-Age=0`) only when the request carried it: when consent is
+  denied, the row is missing or withdrawn, or no provider UID qualifies.
+  Fallback retains a carried value only when a readable row and clock
+  reproduce that exact permitted value. Cookies contain no owner metadata,
+  so unverifiable historical ownership expires the cookie. This includes
+  non-navigation responses without a request clock. This can clear a valid
+  mirror during a read or clock failure; a later navigation rebuilds it.
+- **Trust:** the server reads the cookie only to decide whether to set or
+  expire it and never trusts it over KV. Page readers drop expired UIDs and
+  strip `exp` before use.
+- **Expiry:** each mirrored UID is bounded by its effective server deadline
+  (acquisition or legacy row creation plus 30 days, respecting any earlier
+  stated expiry) and the start of the current UTC day plus 30 days. Mirroring
+  never extends server lifetime. The rounded day cap keeps unchanged values
+  stable within a UTC day. Numeric expiry counts toward the size budget.
+- **Clock:** the page-load write and mirror build share a request timestamp
+  for an eligible non-redirect navigation. A failed clock read prevents the
+  row write and a fresh mirror; carried mirrors expire because their UID
+  deadlines cannot be checked. With no carried cookie, no expiry is emitted.
 
 ## 11. Consumers
 
@@ -1749,9 +1775,10 @@ PR A changes behaviour that operators and integrators can observe:
 - **Withdrawal.** The EC cookie is expired only once every tombstone is
   written or the row is proven absent; while a tombstone fails, the cookie is
   kept so the next request retries. On main the cookie was expired first.
-- **Vendor consent.** On Fastly, a provider's `tcf_vendor_id` gates every ID
-  of its sources at egress, browser-supplied ones included, and keeps doing so
-  while the provider is disabled (§8.6).
+- **Vendor consent.** On Fastly, an owned UID uses its recorded owner's
+  `tcf_vendor_id` gate at egress. Ownerless IDs, including browser-supplied
+  ones, retain the source's aggregate vendor gates. Disabled providers remain
+  in both policies (§8.6).
 - **Row size cap.** Rows are capped at 16 KiB (`MAX_ENTRY_BYTES`). Batch sync
   reports `row_full`. A row written before the cap is trimmed only when a
   write also carries a real change: its largest stored records are dropped
@@ -1832,8 +1859,9 @@ request the units are separate, ordered commits so they stay reviewable.
 7. **Expiry.** A provider UID's `exp` passes. → It is excluded from `/auction`,
    `x-ts-eids`, identify and the mirror; the next navigation asks only its
    owning provider.
-8. **No expiry.** A provider UID without `exp` → served until the provider
-   replaces it or consent is withdrawn; never refreshed unless it carries refresh state
+8. **No stated expiry.** A provider UID without `exp` receives a finite
+   deadline 30 days after acquisition, is withheld at that deadline, and
+   becomes due for lookup again. Refresh state may make it due sooner
    (scenario 24).
 9. **Withdrawal on a navigation.** → Tombstone written; no provider calls; EC
    cookie and mirror expired; no IDs served.

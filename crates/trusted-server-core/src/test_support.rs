@@ -193,6 +193,10 @@ pub mod tests {
     /// # Panics
     ///
     /// Panics if the router cannot render its response.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the test helper returns the complete router response for callers to inspect"
+    )]
     pub async fn run_pre_dispatch_hook<H: PreDispatchHook>(
         hook: H,
         request: Request<Body>,

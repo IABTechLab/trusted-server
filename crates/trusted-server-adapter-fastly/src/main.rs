@@ -789,11 +789,9 @@ fn build_ja4_debug_response(req: &FastlyRequest) -> FastlyResponse {
 }
 
 pub(crate) fn maybe_identity_graph(settings: &Settings) -> Option<KvIdentityGraph> {
-    settings
-        .ec
-        .ec_store
-        .as_ref()
-        .map(|store_name| KvIdentityGraph::new(FastlyEcKvStore::new(store_name)))
+    settings.ec.ec_store.as_ref().map(|store_name| {
+        KvIdentityGraph::new(FastlyEcKvStore::new(store_name)).with_ec_config(&settings.ec)
+    })
 }
 
 /// Constructs a `KvIdentityGraph` from settings, or returns an error if the
@@ -811,7 +809,7 @@ pub(crate) fn require_identity_graph(
             message: "ec.ec_store is not configured".to_owned(),
         })
     })?;
-    Ok(KvIdentityGraph::new(FastlyEcKvStore::new(store_name)))
+    Ok(KvIdentityGraph::new(FastlyEcKvStore::new(store_name)).with_ec_config(&settings.ec))
 }
 
 /// Extracts a named cookie value from the request's `Cookie` header.
