@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add Phase 1 attested release binaries: the Fastly wasm and the `ts` CLI for Linux x86-64 and macOS (ARM64 and x86-64), with SPDX 2.3 inventories, provenance/SBOM bundles, immutable verification and a GNU glibc 2.34 startup check. Reproducibility, other adapters and the custom verifier remain later work; production publication requires maintainer settings.
+- Add the testing-only `integrations.prebid.relay_soft_vendor_exception` setting, default `false`. When `true`, the Prebid shim adds `trustedServer` to the `basicAds` rule's `softVendorExceptions` before relay auctions, so GDPR traffic with Purpose 2 consent can reach `/auction`. Purpose 2 consent, publisher GVL mappings and other bidders' consent checks remain enforced. Omit the setting in production. Older binaries reject the key, even when set to `false`, so remove it from the stored configuration before rolling back.
 
 ### Changed
 
