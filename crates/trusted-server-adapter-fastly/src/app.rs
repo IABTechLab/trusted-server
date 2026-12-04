@@ -768,7 +768,7 @@ async fn run_named_route(
             handle_first_party_proxy(&state.settings, services, &ec.ec_context, req).await
         }
         NamedRouteHandler::FirstPartyClick => {
-            handle_first_party_click(&state.settings, services, req).await
+            handle_first_party_click(&state.settings, services, &ec.ec_context, req).await
         }
         NamedRouteHandler::FirstPartySign => {
             handle_first_party_proxy_sign(&state.settings, services, req).await

@@ -517,7 +517,11 @@ pub(crate) fn allows_eid_persistence(ctx: &ConsentContext) -> bool {
     }
 }
 
-/// Decide whether current-request consent permits creative proxy EC disclosure.
+/// Decide whether current-request consent permits disclosing the EC ID to a third party.
+///
+/// Used by creative proxy fetches and first-party click redirects. Requires
+/// unexpired consent, no GPC signal in any jurisdiction, EC creation consent
+/// and EID persistence consent, including TCF Purposes 1 and 4 where applicable.
 #[must_use]
 pub(crate) fn allows_proxy_ec_disclosure(ctx: &ConsentContext) -> bool {
     !ctx.expired && !ctx.gpc && allows_ec_creation(ctx) && allows_eid_persistence(ctx)
