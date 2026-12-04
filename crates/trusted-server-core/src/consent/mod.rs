@@ -536,7 +536,7 @@ pub(crate) fn allows_proxy_ec_disclosure(ctx: &ConsentContext) -> bool {
 ///   information on a device) must be explicitly consented. If no TCF data is
 ///   available under GDPR, consent is assumed absent and EC is blocked.
 /// - **US state privacy**: opt-out model — EC is allowed unless the user has
-///   explicitly opted out via Global Privacy Control, GPP US sale opt-out, or
+///   explicitly opted out via Global Privacy Control, GPP US opt-out, or
 ///   the US Privacy string. Explicit US opt-out signals take precedence over
 ///   TCF storage consent.
 /// - **Non-regulated**: EC is allowed (no consent requirement).
@@ -560,7 +560,7 @@ pub fn allows_ec_creation(ctx: &ConsentContext) -> bool {
             }
             // Explicit US opt-out signals take precedence over TCF storage
             // consent in US-state jurisdictions.
-            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_sale_opt_out) == Some(true) {
+            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_opt_out) == Some(true) {
                 return false;
             }
             if ctx
@@ -575,9 +575,9 @@ pub fn allows_ec_creation(ctx: &ConsentContext) -> bool {
             if let Some(tcf) = effective_tcf(ctx) {
                 return tcf.has_storage_consent();
             }
-            // GPP US sale_opt_out=false is an explicit non-opt-out signal.
+            // A decoded GPP US section without an explicit refusal permits EC creation.
             if let Some(gpp) = &ctx.gpp
-                && let Some(opted_out) = gpp.us_sale_opt_out
+                && let Some(opted_out) = gpp.us_opt_out
             {
                 return !opted_out;
             }
@@ -614,7 +614,7 @@ pub fn has_explicit_ec_withdrawal(ctx: &ConsentContext) -> bool {
             if ctx.gpc {
                 return true;
             }
-            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_sale_opt_out) == Some(true) {
+            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_opt_out) == Some(true) {
                 return true;
             }
             if ctx
@@ -893,7 +893,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf(gpp_last_updated_ds, gpp_allows_eids)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         }
@@ -905,7 +905,7 @@ mod tests {
             version: 1,
             section_ids: vec![2],
             eu_tcf: Some(make_tcf(0, allows_eids)),
-            us_sale_opt_out: None,
+            us_opt_out: None,
         };
         let cases = [
             (
@@ -1065,7 +1065,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(TcfBuilder::new().with_storage(true).build()),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         };
@@ -1289,7 +1289,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf(0, true)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         };
@@ -1402,7 +1402,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf_with_storage(true)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             gdpr_applies: true,
             ..ConsentContext::default()
@@ -1610,42 +1610,42 @@ mod tests {
     }
 
     #[test]
-    fn ec_allowed_us_state_gpp_no_sale_opt_out() {
+    fn ec_allowed_us_state_gpp_no_us_opt_out() {
         let ctx = ConsentContext {
             jurisdiction: Jurisdiction::UsState("TN".to_owned()),
             gpp: Some(GppConsent {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             ..ConsentContext::default()
         };
         assert!(
             allows_ec_creation(&ctx),
-            "US state + GPP US sale_opt_out=false should allow EC"
+            "should allow EC when the GPP US opt-out aggregate is false"
         );
     }
 
     #[test]
-    fn ec_blocked_us_state_gpp_sale_opted_out() {
+    fn ec_blocked_us_state_gpp_us_opted_out() {
         let ctx = ConsentContext {
             jurisdiction: Jurisdiction::UsState("TN".to_owned()),
             gpp: Some(GppConsent {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(true),
+                us_opt_out: Some(true),
             }),
             ..ConsentContext::default()
         };
         assert!(
             !allows_ec_creation(&ctx),
-            "US state + GPP US sale_opt_out=true should block EC"
+            "should block EC when the GPP US opt-out aggregate is true"
         );
         assert!(
             has_explicit_ec_withdrawal(&ctx),
-            "GPP US sale opt-out should be treated as an explicit withdrawal"
+            "GPP US opt-out should be treated as an explicit withdrawal"
         );
     }
 
@@ -1658,7 +1658,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             ..ConsentContext::default()
         };
@@ -1677,7 +1677,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(true),
+                us_opt_out: Some(true),
             }),
             ..ConsentContext::default()
         };
@@ -1699,7 +1699,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             us_privacy: Some(UsPrivacy {
                 version: 1,
@@ -1727,7 +1727,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: None,
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             us_privacy: Some(UsPrivacy {
                 version: 1,
