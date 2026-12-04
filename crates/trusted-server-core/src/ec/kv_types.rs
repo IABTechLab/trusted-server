@@ -14,9 +14,10 @@ use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
 use super::eid_types::{
-    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
-    UnixSeconds, optional_exp,
+    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, MatchMethod, ProviderId,
+    RawJson, UidValue, UnixSeconds, optional_exp,
 };
+use super::registry::ConfiguredProviders;
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -70,6 +71,16 @@ pub fn opt_out_uid_hash(uid: &str) -> String {
 /// How long the row keeps the time of a provider's latest reported opt-out, in
 /// seconds (one day): far longer than any lookup stays in flight.
 pub const REVOCATION_MEMORY_SECONDS: u64 = 24 * 60 * 60;
+/// Retry interval after a provider failure (five minutes).
+///
+/// Bounds repeated calls while allowing recovery from a transient outage.
+pub(crate) const FAILURE_RETRY_SECONDS: u64 = 5 * 60;
+
+/// Retry interval after a provider reports no matching ID (one hour).
+///
+/// A known miss is retried less often than a transient failure, at the cost
+/// of delaying discovery of a newly available ID by up to an hour.
+pub(crate) const NO_MATCH_RETRY_SECONDS: u64 = 60 * 60;
 
 /// Full KV entry stored as the body of an EC identity graph record.
 ///
@@ -114,6 +125,11 @@ pub struct KvEntry {
     /// written over it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revocations: BTreeMap<ProviderId, u64>,
+    /// Provider ID → Unix time before which a `NoMatch` or failed lookup is not retried.
+    ///
+    /// Older readers ignore this field and drop it on rewrite.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retry_after: BTreeMap<ProviderId, u64>,
 }
 
 /// Consent state within a KV entry.
@@ -213,6 +229,35 @@ impl KvPartnerId {
             .iter()
             .flat_map(KvEid::uids)
             .any(|uid| uid.owner() == Some(owner) && uid.refresh_due(now))
+    }
+
+    /// Whether this owner has a live UID, respecting the framework cap.
+    pub(crate) fn has_live_uid_for(
+        &self,
+        owner: &ProviderId,
+        created: u64,
+        now: UnixSeconds,
+    ) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.owner() == Some(owner) && uid.bounded_expiry(created).is_live(now))
+    }
+
+    /// Filters full-fidelity UIDs without falling back to their stale alias.
+    pub(crate) fn retain_uids(&mut self, mut keep: impl FnMut(&KvUid) -> bool) {
+        if self.eids.is_empty() {
+            return;
+        }
+        for eid in &mut self.eids {
+            eid.uids.retain(&mut keep);
+        }
+        self.eids.retain(|eid| !eid.uids.is_empty());
+        self.uid = self
+            .eids
+            .first()
+            .and_then(|eid| eid.uids.first())
+            .map_or_else(String::new, |uid| uid.id().as_str().to_owned());
     }
 
     /// Whether the record holds a UID that may be served at `now`.
@@ -394,6 +439,10 @@ pub struct KvUid {
     ext: Option<RawJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<ProviderId>,
+    /// Acquisition time for the framework lifetime cap. Older rows fall back
+    /// to the row's creation time rather than extending the cap on each read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acquired_at: Option<UnixSeconds>,
     #[serde(
         default,
         rename = "exp",
@@ -441,9 +490,31 @@ impl KvUid {
             atype,
             ext,
             owner,
+            acquired_at: None,
             expiry,
             refresh: None,
         }
+    }
+
+    /// Records when this provider result was acquired.
+    pub(crate) fn with_acquired_at(mut self, now: UnixSeconds) -> Self {
+        self.acquired_at = Some(now);
+        self
+    }
+
+    /// The effective finite expiry of an owned UID, including legacy rows.
+    pub(crate) fn bounded_expiry(&self, row_created: u64) -> Expiry {
+        if self.owner.is_none() {
+            return self.expiry;
+        }
+        let maximum = self
+            .acquired_at
+            .unwrap_or(UnixSeconds::new(row_created))
+            .saturating_add_secs(MAX_EXPIRY_SECS);
+        Expiry::At(match self.expiry {
+            Expiry::Never => maximum,
+            Expiry::At(at) => at.min(maximum),
+        })
     }
 
     /// Attaches the owning provider's private refresh state.
@@ -668,6 +739,25 @@ pub(crate) fn validated_stored_domain(domain: &str) -> Option<String> {
 }
 
 impl KvEntry {
+    /// Applies a stable lifetime bound to provider-written UIDs on read.
+    pub(crate) fn normalize_provider_expiries(&mut self) {
+        for record in self.ids.values_mut() {
+            for eid in &mut record.eids {
+                for uid in &mut eid.uids {
+                    uid.expiry = uid.bounded_expiry(self.created);
+                }
+            }
+        }
+    }
+
+    /// Removes UIDs whose recorded owner no longer claims their source.
+    pub(crate) fn prune_unconfigured_owners(&mut self, providers: &ConfiguredProviders) {
+        for (source, record) in &mut self.ids {
+            record.retain_uids(|uid| providers.contains_uid(source, uid));
+        }
+        self.ids.retain(|_, record| !record.uid.is_empty());
+    }
+
     /// Removes partner records holding no UID this build can serve.
     ///
     /// Lets this build load rows written by one with a higher
@@ -712,6 +802,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -826,6 +917,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -861,6 +953,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -1005,6 +1098,30 @@ mod tests {
             region: Some("CA".to_owned()),
             asn: Some(7922),
         }
+    }
+
+    #[test]
+    fn retry_after_defaults_when_reading_an_older_row() {
+        // Arrange: a row from before retry-after existed.
+        let mut json = serde_json::to_value(KvEntry::minimal("ids.example.com", "p-1", 1000))
+            .expect("should serialize");
+        json.as_object_mut()
+            .expect("should hold an object")
+            .remove("retry_after");
+        // Act
+        let entry: KvEntry = serde_json::from_value(json).expect("should read older rows");
+        // Assert
+        assert!(
+            serde_json::to_value(&entry)
+                .expect("should serialize")
+                .get("retry_after")
+                .is_none(),
+            "should omit empty retry state"
+        );
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "p-1",
+            "should preserve older IDs"
+        );
     }
 
     #[test]
