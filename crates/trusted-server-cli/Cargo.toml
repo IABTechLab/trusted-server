@@ -94,6 +94,9 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 rcgen = { workspace = true }
+# Safe hostname and pid liveness checks for Chrome's profile lock; already in
+# the tree through tempfile and gix.
+rustix = { workspace = true, features = ["process", "system"] }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 # Secure (O_EXCL, random-named, 0700) temp dirs for throwaway browser profiles.
