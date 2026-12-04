@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
+use cookie::Cookie;
 use edgezero_core::body::Body;
 use edgezero_core::http::{HeaderValue, Method, StatusCode, header, request_builder};
 use edgezero_core::ingress::{InboundOrigin, OriginSource};
@@ -316,6 +317,113 @@ async fn ec_route_refused_client_with_existing_identity_never_calls_page_provide
                 .0,
             row,
             "should preserve the seeded identity when the provider returns no data"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ec_route_uses_configured_consent_hash_format_without_rewriting_matching_cookies() {
+    // A synthetic TCF v2 core grants Purposes 1 and 4. Tagged Prebid hash
+    // implementations produce the distinct vectors below for this string.
+    let tcf_cookie = "euconsent-v2=CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA";
+    let initial = format!("{tcf_cookie}; _pubcid=11111111-2222-4333-8444-555555555555");
+    for (format, expected) in [
+        ("legacy", "pDG1vw=="),
+        ("with-coppa", "yhpLDA=="),
+        ("with-addtl-consent", "miBFnA=="),
+    ] {
+        let mut settings = create_test_settings();
+        // This static fixture tests transport, not consent-age policy.
+        settings.consent.check_expiration = false;
+        settings.ec.partners = serde_json::from_value(json!([{
+            "name": "Example SharedID", "source_domain": "pubcid.org",
+            "bidstream_enabled": true
+        }]))
+        .expect("should configure the SharedID partner");
+        settings
+            .integrations
+            .insert_config(
+                "prebid",
+                &json!({
+                    "consent_hash_format": format,
+                    "managed_user_ids": [{
+                        "name": "sharedId",
+                        "storage": {"type": "cookie", "name": "_pubcid"}
+                    }]
+                }),
+            )
+            .expect("should configure the SharedID cookie and format");
+        let app = IdentityApp::build(
+            Arc::new(settings),
+            IdentityPlatform {
+                record_store: Some(Arc::new(InMemoryEcKv::new("consent-hash-format"))),
+                rate_limiter: Some(Arc::new(NoRateLimit)),
+                providers: None,
+            },
+        )
+        .expect("should build the identity app");
+        let first = app
+            .ec_route(
+                &located_services(),
+                route_request(
+                    Method::POST,
+                    Some("https://publisher.example.com"),
+                    Some(&initial),
+                    CHROMIUM_JA4,
+                ),
+            )
+            .await;
+        assert_eq!(first.status(), StatusCode::OK, "should accept the EC POST");
+        let cookies: Vec<_> = first
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|header| {
+                Cookie::parse(header.to_str().expect("should read Set-Cookie"))
+                    .expect("should parse Set-Cookie")
+            })
+            .collect();
+        let companion = cookies
+            .iter()
+            .find(|cookie| cookie.name() == "_pubcid_cst")
+            .map(|cookie| urlencoding::decode(cookie.value()).expect("should decode companion"));
+        assert_eq!(
+            companion.as_deref(),
+            Some(expected),
+            "should emit the configured format through application write-back"
+        );
+        let returning = cookies
+            .iter()
+            .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+            .chain([initial.clone()])
+            .collect::<Vec<_>>()
+            .join("; ");
+        let second = app
+            .ec_route(
+                &located_services(),
+                route_request(
+                    Method::POST,
+                    Some("https://publisher.example.com"),
+                    Some(&returning),
+                    CHROMIUM_JA4,
+                ),
+            )
+            .await;
+        assert_eq!(
+            second.status(),
+            StatusCode::OK,
+            "should accept the returning EC POST"
+        );
+        assert!(
+            second
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .all(|header| {
+                    let value = header.to_str().expect("should read Set-Cookie");
+                    !value.starts_with("_pubcid=") && !value.starts_with("_pubcid_cst=")
+                }),
+            "should leave matching SharedID and companion cookies unchanged"
         );
     }
 }

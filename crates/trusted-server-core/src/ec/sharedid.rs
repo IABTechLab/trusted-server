@@ -30,7 +30,9 @@ use uuid::Uuid;
 
 use crate::consent::{ConsentContext, allows_eid_persistence};
 use crate::cookies::cookie_value_all_fields;
-use crate::integrations::prebid::{PrebidManagedUserIdConfig, PrebidUserIdStorageType};
+use crate::integrations::prebid::{
+    PrebidConsentHashFormat, PrebidManagedUserIdConfig, PrebidUserIdStorageType,
+};
 use crate::openrtb::Eid;
 use crate::settings::Settings;
 
@@ -136,6 +138,7 @@ impl SharedIdStorage {
 pub struct SharedIdRequest {
     value: Option<String>,
     opted_out: bool,
+    consent_hash_format: PrebidConsentHashFormat,
     /// The cookie the response may write back to, with the request's value
     /// of its consent-hash companion.
     write_back: Option<WriteBackCookies>,
@@ -175,6 +178,7 @@ impl SharedIdRequest {
         Self {
             value,
             opted_out,
+            consent_hash_format: PrebidConsentHashFormat::default(),
             write_back: None,
         }
     }
@@ -198,6 +202,12 @@ impl SharedIdRequest {
             cookies
         });
         request
+    }
+
+    /// Selects the startup-resolved format for this request's companion cookie.
+    pub(crate) fn with_consent_hash_format(mut self, format: PrebidConsentHashFormat) -> Self {
+        self.consent_hash_format = format;
+        self
     }
 
     /// Returns the `SharedID` cookie value the server may read, or `None`
@@ -239,7 +249,7 @@ impl SharedIdRequest {
         Self {
             value: Some(value.to_owned()),
             opted_out: true,
-            write_back: None,
+            ..Self::default()
         }
     }
 }
@@ -510,7 +520,7 @@ pub(crate) async fn apply_sharedid_write_back(
     }
     let consent = ec_context.consent();
     let eid_allowed = allows_eid_persistence(consent);
-    let consent_hash = prebid_consent_hash(consent);
+    let consent_hash = prebid_consent_hash(consent, sharedid.consent_hash_format);
 
     if eid_allowed
         && !sharedid.opted_out
@@ -680,10 +690,19 @@ fn expire_sharedid_cookies(
 /// reported, sentinels included, so the GPP part uses
 /// [`ConsentContext::applicable_sections`] verbatim and falls back to the
 /// header's sections only without `__gpp_sid`.
-fn prebid_consent_hash(consent: &ConsentContext) -> String {
+/// The selected format controls whether TCF includes Additional Consent and
+/// whether disabled COPPA contributes literal `0` or the hash of JSON `false`.
+fn prebid_consent_hash(consent: &ConsentContext, format: PrebidConsentHashFormat) -> String {
     let gdpr = consent.raw_tc_string.as_ref().map_or_else(
         || serde_json::Value::Null,
-        |tc| serde_json::json!([consent.gdpr_applies, tc]),
+        |tc| match format {
+            PrebidConsentHashFormat::Legacy | PrebidConsentHashFormat::WithCoppa => {
+                serde_json::json!([consent.gdpr_applies, tc])
+            }
+            PrebidConsentHashFormat::WithAddtlConsent => {
+                serde_json::json!([consent.gdpr_applies, tc, consent.raw_ac_string])
+            }
+        },
     );
     let usp = consent
         .raw_us_privacy
@@ -704,7 +723,12 @@ fn prebid_consent_hash(consent: &ConsentContext) -> String {
         cyrb53(&gdpr.to_string()).to_string(),
         cyrb53(&usp.to_string()).to_string(),
         cyrb53(&gpp.to_string()).to_string(),
-        "0".to_owned(),
+        match format {
+            PrebidConsentHashFormat::Legacy => "0".to_owned(),
+            PrebidConsentHashFormat::WithCoppa | PrebidConsentHashFormat::WithAddtlConsent => {
+                cyrb53("false").to_string()
+            }
+        },
     ];
     encode_consent_hash(cyrb53(&handlers.join(":")))
 }
@@ -833,7 +857,10 @@ mod tests {
     #[test]
     fn consent_hash_matches_prebid_without_consent_data() {
         assert_eq!(
-            prebid_consent_hash(&ConsentContext::default()),
+            prebid_consent_hash(
+                &ConsentContext::default(),
+                PrebidConsentHashFormat::default()
+            ),
             CONSENT_HASH,
             "should match Prebid's hash with no consent data"
         );
@@ -872,7 +899,7 @@ mod tests {
 
         for (consent, expected, label) in cases {
             assert_eq!(
-                prebid_consent_hash(&consent),
+                prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
                 expected,
                 "should match Prebid's hash for {label}"
             );
@@ -898,10 +925,71 @@ mod tests {
             });
 
             assert_eq!(
-                prebid_consent_hash(&consent),
+                prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
                 expected,
                 "should match Prebid's hash for {label}"
             );
+        }
+    }
+
+    #[test]
+    fn consent_hash_formats_match_tagged_prebid() {
+        for (format, expected_tcf, expected_empty) in [
+            (PrebidConsentHashFormat::Legacy, "FpjVEA==", "znv0HA=="),
+            (PrebidConsentHashFormat::WithCoppa, "vatWaA==", "WqQzgg=="),
+            (
+                PrebidConsentHashFormat::WithAddtlConsent,
+                "rW19lA==",
+                "WqQzgg==",
+            ),
+        ] {
+            let consent = ConsentContext {
+                raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
+                gdpr_applies: true,
+                ..ConsentContext::default()
+            };
+            assert_eq!(
+                prebid_consent_hash(&consent, format),
+                expected_tcf,
+                "should match tagged Prebid TCF hashing for {format:?}"
+            );
+            assert_eq!(
+                prebid_consent_hash(&ConsentContext::default(), format),
+                expected_empty,
+                "should match tagged Prebid without a TCF handler for {format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_hash_formats_preserve_raw_gpp_sections() {
+        for (sections, expected) in [
+            (vec![0], ["fTQ4RA==", "0k/0jg==", "bI8SRQ=="]),
+            (vec![-1], ["iJXWuA==", "tp1hMw==", "uf4Djg=="]),
+            (vec![-1, 7], ["K+fw0w==", "01SY0w==", "rUI9Kg=="]),
+        ] {
+            let consent = ConsentContext {
+                raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
+                gdpr_applies: true,
+                raw_gpp_string: Some(format!("DBABMA~{EXAMPLE_TC_STRING}")),
+                applicable_sections: Some(sections),
+                gpp_section_ids: Some(vec![2]),
+                ..ConsentContext::default()
+            };
+            for (format, expected) in [
+                PrebidConsentHashFormat::Legacy,
+                PrebidConsentHashFormat::WithCoppa,
+                PrebidConsentHashFormat::WithAddtlConsent,
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(
+                    prebid_consent_hash(&consent, format),
+                    expected,
+                    "should hash CMP sections verbatim for {format:?}"
+                );
+            }
         }
     }
 

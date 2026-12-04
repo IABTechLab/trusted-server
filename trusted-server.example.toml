@@ -823,6 +823,11 @@ auction_timeout_ms = 500
 enabled = false
 # Use "identity" to capture and merge IDs without the browser auction shim.
 mode = "auction"
+# SharedID _cst format: legacy (through Prebid.js 11.13), with-coppa
+# (11.14-11.40), or with-addtl-consent (11.41+ without AC or enabled GCM).
+# The locked generated bundle uses 10.26.0; keep legacy unless replacing it.
+# Publisher coppa=true is not supported by these server hash formats.
+consent_hash_format = "legacy"
 timeout_ms = 1000
 debug = false
 client_side_bidders = []          # bidders running via native Prebid.js adapters

@@ -33,6 +33,7 @@ use error_stack::Report;
 
 use crate::error::{TrustedServerError, http_error};
 use crate::integrations::gpt_diagnostics::prepare_request;
+use crate::integrations::prebid::{PrebidConsentHashFormat, PrebidIntegrationConfig};
 use crate::settings::Settings;
 
 use super::admin::{
@@ -91,6 +92,7 @@ pub struct IdentityApp {
     record_store: Option<Arc<dyn EcKvStore + Send + Sync>>,
     rate_limiter: Arc<dyn RateLimiter + Send + Sync>,
     sharedid_storage: SharedIdStorage,
+    consent_hash_format: PrebidConsentHashFormat,
 }
 
 impl IdentityApp {
@@ -107,7 +109,8 @@ impl IdentityApp {
     ///
     /// Returns [`TrustedServerError::Configuration`] when the partner
     /// configuration cannot build a [`PartnerRegistry`], or when the platform
-    /// supplies a record store without a rate limiter.
+    /// supplies a record store without a rate limiter, or Prebid configuration
+    /// cannot be parsed or validated.
     pub fn build(
         settings: Arc<Settings>,
         platform: IdentityPlatform,
@@ -135,7 +138,17 @@ impl IdentityApp {
                 None,
             ),
         };
-        let sharedid_storage = settings.sharedid_storage();
+        let prebid = settings.integration_config::<PrebidIntegrationConfig>("prebid")?;
+        let sharedid_storage = SharedIdStorage::from_managed_user_ids(
+            prebid
+                .as_ref()
+                .map_or(&[][..], |config| config.managed_user_ids.as_slice()),
+        );
+        let consent_hash_format = prebid
+            .as_ref()
+            .map_or(PrebidConsentHashFormat::default(), |config| {
+                config.consent_hash_format
+            });
         Ok(Arc::new(Self {
             settings,
             partners,
@@ -144,6 +157,7 @@ impl IdentityApp {
             record_store: platform.record_store,
             rate_limiter,
             sharedid_storage,
+            consent_hash_format,
         }))
     }
 
@@ -428,6 +442,48 @@ mod tests {
             StatusCode::OK,
             "should answer the EIDs echo without a record store"
         );
+    }
+
+    #[test]
+    fn build_rejects_unknown_consent_hash_format() {
+        let mut settings = create_test_settings();
+        settings
+            .integrations
+            .insert_config("prebid", &json!({"consent_hash_format": "unknown"}))
+            .expect("should insert the invalid Prebid configuration");
+
+        assert!(
+            IdentityApp::build(Arc::new(settings), IdentityPlatform::default()).is_err(),
+            "should fail startup instead of falling back to legacy hashing"
+        );
+    }
+
+    #[test]
+    fn build_selects_consent_hash_format_only_for_enabled_prebid() {
+        for (enabled, expected) in [
+            (true, PrebidConsentHashFormat::WithAddtlConsent),
+            (false, PrebidConsentHashFormat::Legacy),
+        ] {
+            let mut settings = create_test_settings();
+            settings
+                .integrations
+                .insert_config(
+                    "prebid",
+                    &json!({
+                        "enabled": enabled,
+                        "consent_hash_format": "with-addtl-consent",
+                    }),
+                )
+                .expect("should configure the consent hash format");
+
+            let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
+                .expect("should build the identity app");
+
+            assert_eq!(
+                app.consent_hash_format, expected,
+                "should preserve disabled integration semantics"
+            );
+        }
     }
 
     #[test]

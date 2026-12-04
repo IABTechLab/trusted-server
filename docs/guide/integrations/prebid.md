@@ -229,6 +229,7 @@ provider = "pbs-main"
 | ----------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `enabled`                                       | `true`                                                                 | Enables browser bundle injection/interception; it does not create a server provider |
 | `mode`                                          | `"auction"`                                                            | Use `"identity"` for ID capture/mirroring without browser auction or GPT hooks      |
+| `consent_hash_format`                           | `"legacy"`                                                             | SharedID `_cst` compatibility: `legacy`, `with-coppa`, or `with-addtl-consent`      |
 | `account_id`                                    | `None`                                                                 | Optional browser-injected account value                                             |
 | `timeout_ms`                                    | `1000`                                                                 | Browser Prebid.js timeout only                                                      |
 | `debug`                                         | `false`                                                                | Browser Prebid.js debug only                                                        |
@@ -247,6 +248,42 @@ provider = "pbs-main"
 | `managed_user_ids[].storage.name`               | Required when `storage` exists                                         | Cookie or local-storage key the module reads and writes                             |
 | `managed_user_ids[].storage.expires`            | Prebid's own default                                                   | Storage lifetime in days; at least 1. Any per-module ceiling is the module's own    |
 | `managed_user_ids[].storage.refresh_in_seconds` | Prebid's own default                                                   | Seconds before the module may refresh the stored value; at least 1                  |
+
+### SharedID consent-hash compatibility
+
+The server writes Prebid's `<storage.name>_cst` companion alongside SharedID.
+Set `consent_hash_format` under `[integrations.prebid]` to match the Prebid.js
+bundle the page runs:
+
+| Setting              | Prebid.js versions                        | TCF fields                                    | COPPA contribution   |
+| -------------------- | ----------------------------------------- | --------------------------------------------- | -------------------- |
+| `legacy` (default)   | Through 11.13                             | GDPR scope and TC string                      | Literal `0`          |
+| `with-coppa`         | 11.14–11.40                               | GDPR scope and TC string                      | Hash of JSON `false` |
+| `with-addtl-consent` | 11.41 onward, subject to the limits below | GDPR scope, TC string, and Additional Consent | Hash of JSON `false` |
+
+The repository's package range is `^10.26.0`, and its lockfile resolves
+10.26.0. That range excludes 11.x, so the default matches the generated
+bundle. Choose a newer format explicitly when replacing the external bundle;
+the server does not infer a version from its URL or change the default when
+a dependency changes. Unknown format names are configuration errors.
+
+The newer COPPA contribution applies even without TCF data. Both newer
+formats assume the publisher's default `coppa = false`; pages configured with
+`coppa = true` remain a known mismatch. The setting changes cookie hashing
+only; it does not change consent enforcement or grant identity permissions.
+
+Additional Consent (AC) request transport is not supported. The modern
+format includes JSON `null` for missing AC, which differs from omitting the
+field in the legacy format. A publisher whose CMP reports a nonempty
+`addtlConsent` string still gets a different hash: neither navigation cookies
+nor the EC consent-reporting route currently supply that string to the
+server. An EC-only AC report would also lose the value on the next navigation.
+
+Prebid.js 11.54 adds a Google Consent Mode (GCM) handler to the combined hash
+only when the publisher enables it. Enabled GCM remains a known mismatch;
+pages without that handler can use the format above. Raw GPP applicable
+sections, including sentinel values, continue to be hashed as reported by
+the CMP under every format.
 
 ### Server provider options
 
