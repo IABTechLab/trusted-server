@@ -241,15 +241,30 @@ impl DataDomeIntegration {
     ) -> ProtectionPayload {
         let req = &*input.request;
         let client_info = input.services.client_info();
-        let public_info = crate::forwarder::public_origin(req.extensions())
-            .and_then(|_| RequestInfo::from_request(req, client_info).ok());
-        let request_host = public_info
-            .as_ref()
-            .map_or_else(|| request_host(req), |info| info.host.clone());
-        let request_protocol = public_info.as_ref().map_or_else(
-            || req.uri().scheme_str().unwrap_or_default(),
-            |info| info.scheme.as_str(),
-        );
+        let ingress = req
+            .extensions()
+            .get::<edgezero_core::ingress::RequestIngress>();
+        let (request_host, request_protocol) =
+            if crate::forwarder::public_origin(req.extensions()).is_some() || ingress.is_some() {
+                match RequestInfo::from_request(req, client_info) {
+                    Ok(info) => (info.host, info.scheme),
+                    // Managed ingress owns origin evidence. When it cannot be
+                    // resolved, report only what ingress itself proves and never
+                    // fall back to the raw request target. Empty fields are omitted.
+                    Err(_) => (
+                        String::new(),
+                        ingress
+                            .and_then(edgezero_core::ingress::RequestIngress::origin)
+                            .map(|origin| origin.scheme().to_owned())
+                            .unwrap_or_default(),
+                    ),
+                }
+            } else {
+                (
+                    request_host(req),
+                    req.uri().scheme_str().unwrap_or_default().to_owned(),
+                )
+            };
         let mut fields = Vec::new();
         let header_client_id = header_value(req, HEADER_DATADOME_CLIENT_ID);
         let cookie_header = header_value(req, header::COOKIE.as_str());
@@ -806,6 +821,10 @@ mod tests {
         ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
     };
     use edgezero_core::http::request_builder;
+    use edgezero_core::ingress::{
+        CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
+        TargetUnavailable,
+    };
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseMode};
 
     use super::*;
@@ -984,6 +1003,89 @@ mod tests {
             .extensions()
             .get::<super::super::DataDomeClientTagSuppressed>()
             .is_some()
+    }
+
+    #[test]
+    fn managed_datadome_payload_uses_origin_evidence_instead_of_absolute_target() {
+        let integration = protection_integration();
+        let settings = Settings::default();
+        let services = crate::platform::test_support::noop_services();
+        for scheme in [Some("http"), None] {
+            let mut request = Request::builder()
+                .uri("https://target.example.com/page")
+                .header(header::HOST, "listener.example.com")
+                .body(EdgeBody::empty())
+                .expect("should construct a contradictory absolute request target");
+            let origin = scheme.map(|scheme| {
+                InboundOrigin::parse(
+                    scheme,
+                    "listener.example.com",
+                    OriginSource::TransportBinding,
+                )
+                .expect("should validate the runtime-owned origin")
+            });
+            request.extensions_mut().insert(RequestIngress::new(
+                CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+                origin,
+                HeaderFidelity::default(),
+            ));
+            let payload = integration.build_protection_payload(
+                &RequestFilterInput {
+                    settings: &settings,
+                    services: &services,
+                    request: &mut request,
+                    geo_info: None,
+                    is_integration_route: false,
+                },
+                &Redacted::new("fictional-server-side-key".to_owned()),
+            );
+            let fields: HashMap<_, _> = payload.fields.into_iter().collect();
+            assert_eq!(
+                fields["Host"], "listener.example.com",
+                "should not report a raw target authority as runtime evidence"
+            );
+            assert_eq!(
+                fields["Protocol"], "http",
+                "should not report a raw target scheme as runtime evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolvable_managed_ingress_omits_host_and_protocol_instead_of_raw_target() {
+        let integration = protection_integration();
+        let settings = Settings::default();
+        let services = crate::platform::test_support::noop_services();
+        let mut request = Request::builder()
+            .uri("https://target.example.com/page")
+            .header(
+                header::HOST,
+                HeaderValue::from_bytes(b"bad\xffhost").expect("should allow opaque bytes"),
+            )
+            .body(EdgeBody::empty())
+            .expect("should construct a request with a non-text Host");
+        request.extensions_mut().insert(RequestIngress::new(
+            CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+            None,
+            HeaderFidelity::default(),
+        ));
+        let payload = integration.build_protection_payload(
+            &RequestFilterInput {
+                settings: &settings,
+                services: &services,
+                request: &mut request,
+                geo_info: None,
+                is_integration_route: false,
+            },
+            &Redacted::new("fictional-server-side-key".to_owned()),
+        );
+        let fields: HashMap<_, _> = payload.fields.into_iter().collect();
+        for name in ["Host", "ServerHostname", "Protocol"] {
+            assert!(
+                !fields.contains_key(name),
+                "should omit {name} rather than report raw target evidence: {fields:?}"
+            );
+        }
     }
 
     #[test]

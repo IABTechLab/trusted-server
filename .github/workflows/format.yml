@@ -77,6 +77,21 @@ jobs:
       - name: Test the response comparison
         run: node --test scripts/fastly-response-diff.test.mjs
 
+  native-providers-script:
+    name: Native provider acceptance script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .tool-versions
+
+      # Unit tests only; the provider acceptance run needs a built binary and Docker.
+      - name: Test the provider acceptance helpers
+        run: node --test scripts/tests/test-native-providers.test.mjs
+
   format-rust:
     name: cargo fmt
     runs-on: ubuntu-latest
