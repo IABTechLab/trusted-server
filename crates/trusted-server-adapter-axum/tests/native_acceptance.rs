@@ -1,5 +1,7 @@
 //! Subprocess acceptance for strict native startup and managed TS requests.
 
+#[path = "fixtures/native/listener.rs"]
+mod listener;
 #[path = "fixtures/native/origin.rs"]
 mod origin;
 #[path = "fixtures/native/proxy.rs"]
@@ -23,6 +25,8 @@ use trusted_server_core::config_payload::{
 };
 use trusted_server_core::test_support::nextjs_auction;
 
+use listener::connected_to_listener;
+
 const ADMIN_PASSWORD: &str = "native-admin-password-32-bytes-example";
 const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
 const EC_PASSPHRASE: &str = "native-ec-passphrase-32-bytes-example";
@@ -30,6 +34,13 @@ const FORWARDER_AUTH_HEADER: &str = "x-ts-forwarder-auth";
 const FORWARDER_SECRET: &str = "native-forwarder-secret-32-bytes-example";
 // Under the 32-byte minimum, and unique so any logged copy is detectable.
 const SHORT_EC_PASSPHRASE: &str = "SENTINEL-short-ec-7f3a";
+const SECRETS: [&str; 5] = [
+    ADMIN_PASSWORD,
+    PROXY_SECRET,
+    EC_PASSPHRASE,
+    FORWARDER_SECRET,
+    SHORT_EC_PASSPHRASE,
+];
 
 struct Prepared {
     workspace: TempDir,
@@ -227,8 +238,8 @@ impl Running {
 
     /// Asserts that a caught initialization failure serves the failure
     /// router: liveness stays `200`, while readiness and the publisher page
-    /// answer the fixed `503`.
-    fn unavailable(&mut self, diagnostic: &str) {
+    /// answer the fixed `503`. Returns the log for further checks.
+    fn unavailable(&mut self, diagnostic: &str) -> String {
         let client = client();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -274,14 +285,8 @@ impl Running {
             log.contains(diagnostic),
             "should report {diagnostic}: {log}"
         );
-        for secret in [
-            ADMIN_PASSWORD,
-            PROXY_SECRET,
-            EC_PASSPHRASE,
-            FORWARDER_SECRET,
-        ] {
-            assert!(!log.contains(secret), "should not log secret values");
-        }
+        assert_no_secrets(&log);
+        log
     }
 
     fn rejected(&mut self, diagnostic: &str) {
@@ -302,15 +307,7 @@ impl Running {
                     log.contains(diagnostic),
                     "should report {diagnostic}: {log}"
                 );
-                for secret in [
-                    ADMIN_PASSWORD,
-                    PROXY_SECRET,
-                    EC_PASSPHRASE,
-                    FORWARDER_SECRET,
-                    SHORT_EC_PASSPHRASE,
-                ] {
-                    assert!(!log.contains(secret), "should not log secret values");
-                }
+                assert_no_secrets(&log);
                 return;
             }
             assert!(
@@ -320,6 +317,21 @@ impl Running {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+impl Running {
+    /// Stops the server, then checks everything it logged for secret values.
+    fn stop_and_assert_no_secret_logs(&mut self) {
+        self.child.kill().expect("should stop the running server");
+        self.child.wait().expect("should reap the running server");
+        assert_no_secrets(&self.log());
+    }
+}
+
+fn assert_no_secrets(log: &str) {
+    for secret in SECRETS {
+        assert!(!log.contains(secret), "should not log secret values");
     }
 }
 
@@ -361,13 +373,6 @@ fn port_reservation_does_not_listen() {
         TcpStream::connect_timeout(&address, Duration::from_millis(30)).is_err(),
         "should allocate a fixture port without creating a listener seen by startup probes"
     );
-}
-
-fn connected_to_listener(stream: &TcpStream) -> bool {
-    // Linux can self-connect when an ephemeral source port equals the target.
-    // That connection has no listener; a real listener has distinct endpoints.
-    stream.local_addr().expect("should read probe source")
-        != stream.peer_addr().expect("should read probe peer")
 }
 
 #[test]
@@ -490,6 +495,7 @@ fn prepared_envelope_serves_real_health_tsjs_and_rewritten_page() {
         successful_body(response).len() > 100,
         "should serve embedded bundle, not an empty router"
     );
+    app.stop_and_assert_no_secret_logs();
 }
 
 #[test]
@@ -504,17 +510,36 @@ fn missing_prepared_store_exits_and_invalid_inputs_serve_the_failure_router() {
         .spawn(false)
         .unavailable("config envelope is missing");
     fixture.publish();
-    for key in [
-        "native_admin",
-        "native_proxy",
-        "native_ec",
-        "native_forwarder",
-    ] {
+    let references = [
+        ("native_admin", "`handlers[0].password`"),
+        ("native_proxy", "`publisher.proxy_secret`"),
+        ("native_ec", "`ec.passphrase`"),
+        ("native_forwarder", "`trusted_forwarder.shared_secret`"),
+    ];
+    for (key, path) in references {
         let mut incomplete = Prepared::new(&origin.base_url);
         incomplete.secrets.remove(key);
-        incomplete
+        let log = incomplete
             .spawn(false)
-            .unavailable("a required app-config secret is missing");
+            .unavailable("required app-config secret at ");
+        assert!(
+            log.contains(path),
+            "should name the config path {path} of the missing secret: {log}"
+        );
+        // A key is an operator-supplied string that could hold a misplaced
+        // secret, so diagnostics name config paths and never keys.
+        for (other_key, other_path) in references {
+            assert!(
+                !log.contains(other_key),
+                "should not print the reference key {other_key}: {log}"
+            );
+            if other_key != key {
+                assert!(
+                    !log.contains(other_path),
+                    "should name only the missing secret's path, not {other_path}: {log}"
+                );
+            }
+        }
     }
     let mut invalid = Prepared::new(&origin.base_url);
     invalid.data["publisher"]["origin_url"] = json!("not-a-valid-url");
@@ -987,6 +1012,7 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
         3,
         "should deliver three complete action bodies despite preceding truncated POST"
     );
+    // The truncated upload must not reach the origin as a complete body either.
     assert_eq!(
         received
             .iter()
@@ -995,6 +1021,8 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
         3,
         "should never deliver the aborted upload as a complete action"
     );
+    drop(received);
+    app.stop_and_assert_no_secret_logs();
 }
 
 /// The ordinary origin above checks wire contracts, not a real Next.js runtime.
