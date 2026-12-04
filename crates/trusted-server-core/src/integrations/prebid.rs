@@ -534,13 +534,39 @@ pub enum PrebidMode {
     Identity,
 }
 
-/// Browser-only Prebid integration settings.
+/// Prebid's consent-hash field lists, disabled-COPPA representation and
+/// contribution of a consent handler without data.
+///
+/// Request transport for Additional Consent and Google Consent Mode is not
+/// supported; publishers enabling those signals can still differ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrebidConsentHashFormat {
+    /// Prebid.js through 11.13: two TCF fields, literal `0` for COPPA, and
+    /// the hash of JSON `null` for a handler without data.
+    #[default]
+    Legacy,
+    /// Prebid.js 11.14 through 11.40: two TCF fields, hashed COPPA `false`,
+    /// and an empty contribution for a handler without data.
+    WithCoppa,
+    /// Prebid.js 11.41 through 11.53: three TCF fields, hashed COPPA `false`,
+    /// and an empty contribution for a handler without data.
+    WithAddtlConsent,
+    /// Prebid.js 11.54 onward: three TCF fields, hashed COPPA `false`, and
+    /// the hash of JSON `null` for a handler without data.
+    WithNullHash,
+}
+
+/// Browser Prebid integration and companion-cookie compatibility settings.
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct PrebidIntegrationConfig {
     /// Browser integration mode; defaults to [`PrebidMode::Auction`].
     #[serde(default)]
     pub mode: PrebidMode,
+    /// Format used for `SharedID`'s server-written consent-hash companion.
+    #[serde(default)]
+    pub consent_hash_format: PrebidConsentHashFormat,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -588,6 +614,7 @@ impl Default for PrebidIntegrationConfig {
     fn default() -> Self {
         Self {
             mode: PrebidMode::default(),
+            consent_hash_format: PrebidConsentHashFormat::default(),
             enabled: default_enabled(),
             account_id: None,
             timeout_ms: default_timeout_ms(),
@@ -688,6 +715,7 @@ impl From<&LegacyPrebidServerConfig> for PrebidIntegrationConfig {
     fn from(config: &LegacyPrebidServerConfig) -> Self {
         Self {
             mode: PrebidMode::default(),
+            consent_hash_format: PrebidConsentHashFormat::default(),
             enabled: config.enabled,
             account_id: config.account_id.clone(),
             timeout_ms: config.timeout_ms,
@@ -5538,6 +5566,39 @@ external_bundle_sri = "sha384-AAAA"
                 .iter()
                 .any(|r| r.path == PREBID_BUNDLE_ROUTE && r.method == Method::GET),
             "should register the bundle route"
+        );
+    }
+
+    #[test]
+    fn consent_hash_format_defaults_and_validates() {
+        let config: PrebidIntegrationConfig =
+            serde_json::from_value(json!({})).expect("should parse default browser config");
+        assert_eq!(
+            serde_json::to_value(&config).expect("should serialize browser config")["consent_hash_format"],
+            json!("legacy"),
+            "should preserve the legacy hash format by default"
+        );
+        for format in [
+            "legacy",
+            "with-coppa",
+            "with-addtl-consent",
+            "with-null-hash",
+        ] {
+            let config: PrebidIntegrationConfig =
+                serde_json::from_value(json!({"consent_hash_format": format}))
+                    .expect("should parse a supported consent hash format");
+            assert_eq!(
+                serde_json::to_value(&config).expect("should serialize browser config")["consent_hash_format"],
+                json!(format),
+                "should preserve the selected format"
+            );
+        }
+        assert!(
+            serde_json::from_value::<PrebidIntegrationConfig>(
+                json!({"consent_hash_format": "unknown"})
+            )
+            .is_err(),
+            "should reject an unknown consent hash format"
         );
     }
 

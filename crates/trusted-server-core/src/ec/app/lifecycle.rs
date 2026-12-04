@@ -111,7 +111,8 @@ impl IdentityApp {
             graph: self.identity_graph(),
             creation_allowed,
             eids_cookie: cookie_value_all_fields(request, COOKIE_TS_EIDS).map(str::to_owned),
-            sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request),
+            sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request)
+                .with_consent_hash_format(self.consent_hash_format),
         })
     }
 
