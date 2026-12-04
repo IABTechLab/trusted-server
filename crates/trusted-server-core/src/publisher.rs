@@ -42,7 +42,7 @@ use sha2::Digest as _;
 use web_time::Instant;
 
 use crate::auction::endpoints::{
-    bidder_ec_id, drop_vendor_denied_client_eids, merge_auction_eids, resolve_auction_eids,
+    bidder_ec_id, filter_client_eids_by_provider_policy, merge_auction_eids, resolve_auction_eids,
     resolve_client_auction_eids,
 };
 use crate::auction::formats::sanitize_publisher_page_url;
@@ -5782,9 +5782,10 @@ fn apply_auction_eids_and_device(
         targeting.partner_registry,
         targeting.ec_context,
     );
-    let client_eids = drop_vendor_denied_client_eids(
+    let client_eids = filter_client_eids_by_provider_policy(
         client_eids,
         targeting.partner_registry,
+        targeting.kv_snapshot,
         targeting.ec_context,
     );
     let merged_eids = strip_opted_out_sharedid_eids(
@@ -9667,6 +9668,97 @@ mod tests {
     }
 
     #[test]
+    fn shared_auction_targeting_drops_opted_out_cookie_eids() {
+        // Exercise the shared targeting helper; route wiring has separate coverage.
+        let path_label = "Shared targeting";
+        let partners: Vec<crate::settings::EcPartner> = ["ids.example.com", "other.example.com"]
+            .iter()
+            .map(|source| {
+                serde_json::from_value(serde_json::json!({
+                    "name": source, "source_domain": source, "bidstream_enabled": true
+                }))
+                .expect("should build partner")
+            })
+            .collect();
+        let mut ec = create_test_settings().ec;
+        ec.partners = partners;
+        ec.identity_providers = vec![
+            toml::from_str(
+                "id = \"example-provider\"\nkind = \"test\"\nsources = [\"ids.example.com\"]",
+            )
+            .expect("should parse provider"),
+        ];
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        let cookie_eids = serde_json::json!([
+            {"source": "ids.example.com", "id": "owned-uid", "atype": 1},
+            {"source": "other.example.com", "id": "other-uid", "atype": 1}
+        ]);
+        let mut jar = CookieJar::new();
+        jar.add_original(
+            cookie::Cookie::build((
+                COOKIE_TS_EIDS,
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&cookie_eids).expect("should serialize")),
+            ))
+            .secure(true)
+            .build(),
+        );
+        let ec_id = format!("{}.navvnd", "a".repeat(64));
+        let ec_context = EcContext::new_for_test(
+            Some(ec_id.clone()),
+            ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..ConsentContext::default()
+            },
+        );
+        let mut entry = crate::ec::kv_types::KvEntry::tombstone(1);
+        entry.consent.ok = true;
+        entry.opt_outs.insert(
+            crate::ec::eid_types::ProviderId::new("example-provider"),
+            u64::MAX,
+        );
+        let snapshot = crate::ec::EcKvSnapshot::Present {
+            ec_id: ec_id.clone(),
+            entry: Box::new(entry),
+            generation: None,
+        };
+        let services = noop_services();
+        let mut auction_request = test_auction_request();
+
+        // Act
+        apply_auction_eids_and_device(
+            &mut auction_request,
+            &AuctionEidTargeting {
+                cookie_jar: Some(&jar),
+                sharedid_opted_out: false,
+                ec_id: Some(&ec_id),
+                kv_snapshot: &snapshot,
+                partner_registry: Some(&registry),
+                ec_context: &ec_context,
+                services: &services,
+                geo: None,
+                path_label,
+            },
+        );
+
+        // Assert
+        let sources: Vec<&str> = auction_request
+            .user
+            .eids
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|eid| eid.source.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            vec!["other.example.com"],
+            "should drop remembered opt-out cookie EIDs from shared targeting"
+        );
+    }
+
+    #[test]
     fn navigation_auction_drops_vendor_denied_cookie_eids() {
         // Arrange: a provider with vendor 42 owns one source, consent denies it.
         let partners: Vec<crate::settings::EcPartner> = ["ids.example.com", "other.example.com"]
@@ -9680,7 +9772,11 @@ mod tests {
             .collect();
         let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
         assert!(
-            registry.mark_provider_owned("ids.example.com", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark the provider source"
         );
         let cookie_eids = serde_json::json!([
@@ -29194,6 +29290,217 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     .expect("should seed live row");
             }
             graph
+        }
+
+        #[tokio::test]
+        async fn auction_routes_expire_remembered_mirrors_through_shared_finalization() {
+            for path in ["/auction", "/_ts/page-bids?path=/2024/01/my-article/"] {
+                for active in [false, true] {
+                    let mut settings = settings_with_capturing_provider();
+                    settings.ec.partners = vec![
+                        serde_json::from_value(serde_json::json!({
+                            "name":"ID fixture","source_domain":"ids.example.com",
+                            "bidstream_enabled":true,"mirror_enabled":true
+                        }))
+                        .expect("should configure mirrored partner"),
+                    ];
+                    settings.ec.identity_providers = vec![
+                        serde_json::from_value(serde_json::json!({
+                            "id":"example-provider","kind":"test","sources":["ids.example.com"]
+                        }))
+                        .expect("should configure owner policy"),
+                    ];
+                    let registry = Arc::new(
+                        PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+                            .expect("should build owner registry"),
+                    );
+                    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let store = Arc::new(crate::ec::kv_backend::test_support::CountingEcKv::new(
+                        "route-mirror",
+                        Arc::clone(&reads),
+                    ));
+                    let settings = Arc::new(settings);
+                    let app = crate::ec::app::IdentityApp::build(
+                        Arc::clone(&settings),
+                        crate::ec::app::IdentityPlatform {
+                            record_store: Some(store),
+                            rate_limiter: Some(Arc::new(crate::ec::rate_limiter::NoRateLimit)),
+                            providers: Some(crate::ec::app::IdentityProviders {
+                                partners: Arc::clone(&registry),
+                                page: None,
+                                after_response: None,
+                            }),
+                        },
+                    )
+                    .expect("should build actual shared finalizer");
+                    let graph = app.identity_graph().expect("should have shared graph");
+                    let ec_id = format!("{}.mirr01", "a".repeat(64));
+                    let uid = "11111111-1111-4111-8111-111111111111";
+                    let mut row = crate::ec::kv_types::KvEntry::tombstone(1000);
+                    row.consent.ok = true;
+                    row.ids.insert(
+                        "ids.example.com".to_owned(),
+                        crate::ec::kv_types::KvPartnerId::from_eids(
+                            vec![crate::ec::kv_types::KvEid::new(
+                                crate::ec::eid_types::EidFields::default(),
+                                vec![crate::ec::kv_types::KvUid::new(
+                                    crate::ec::eid_types::UidValue::try_from(uid)
+                                        .expect("should build valid UUID"),
+                                    crate::ec::eid_types::AgentType::try_from(1)
+                                        .expect("should build agent type"),
+                                    None,
+                                    Some(crate::ec::eid_types::ProviderId::new("example-provider")),
+                                    crate::ec::eid_types::Expiry::Never,
+                                )],
+                            )],
+                            crate::ec::eid_types::UnixSeconds::new(1000),
+                        )
+                        .expect("should build live provider record"),
+                    );
+                    row.opt_outs.insert(
+                        crate::ec::eid_types::ProviderId::new("example-provider"),
+                        if active { u64::MAX } else { 0 },
+                    );
+                    graph
+                        .create(&ec_id, &row)
+                        .await
+                        .expect("should seed the policy row");
+                    reads.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let mirror=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                        serde_json::to_vec(&serde_json::json!({"v":1,"eids":[{"source":"ids.example.com","uids":[{"id":uid,"atype":1,"exp":u64::MAX}]}]}))
+                            .expect("should encode carried mirror"));
+                    let mut context = cookie_ec_context(&ec_id);
+                    context.set_mirror_cookie_for_test(Some(&mirror));
+                    assert!(
+                        !context.has_navigation_permit(),
+                        "should exercise actual nonnavigation time selection"
+                    );
+                    let orchestrator = crate::auction::build_orchestrator(&settings)
+                        .expect("should build orchestrator");
+                    let (services, bidder) = services_with(
+                        &PublisherUpstream::new(),
+                        Arc::new(RecordingTelemetrySink::default()),
+                    );
+                    let body = if path == "/auction" {
+                        EdgeBody::from(serde_json::to_vec(&serde_json::json!({
+                        "adUnits":[{"code":"fixture-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]
+                    })).expect("should encode auction with no client EIDs"))
+                    } else {
+                        EdgeBody::empty()
+                    };
+                    let request = HttpRequest::builder()
+                        .method(if path == "/auction" {
+                            Method::POST
+                        } else {
+                            Method::GET
+                        })
+                        .uri(format!("https://{EDGE_HOST}{path}"))
+                        .header(header::HOST, EDGE_HOST)
+                        .header("sec-fetch-site", "same-origin")
+                        .header(
+                            header::COOKIE,
+                            format!("ts-ec={ec_id}; __Host-ts-eids-mirror={mirror}"),
+                        )
+                        .body(body)
+                        .expect("should build mirror-only request");
+                    let mut response = if path == "/auction" {
+                        crate::auction::endpoints::handle_auction(
+                            &settings,
+                            &orchestrator,
+                            crate::auction::endpoints::AuctionIdentity {
+                                graph: Some(&graph),
+                                registry: Some(&registry),
+                                persist_body: true,
+                            },
+                            &mut context,
+                            &services,
+                            request,
+                        )
+                        .await
+                        .expect("should complete actual auction route")
+                    } else {
+                        handle_page_bids(
+                            &settings,
+                            &services,
+                            Some(&graph),
+                            AuctionDispatch {
+                                integration_registry: &IntegrationRegistry::empty_for_tests(),
+                                orchestrator: &orchestrator,
+                                slots: &article_slot(),
+                                registry: Some(&registry),
+                            },
+                            &mut context,
+                            request,
+                        )
+                        .await
+                        .expect("should complete actual page-bids route")
+                    };
+                    assert_eq!(
+                        reads.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "should read the row once on {path}"
+                    );
+                    let sent = sent_auction(&bidder);
+                    let delivered = sent["user"]["eids"].as_array().is_some_and(|eids| {
+                        eids.iter().any(|eid| eid["source"] == "ids.example.com")
+                    });
+                    assert_eq!(
+                        delivered, !active,
+                        "should prove positive delivery and remembered suppression on {path}"
+                    );
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=600, s-maxage=600"),
+                    );
+
+                    // This calls the real lifecycle, which supplies now=None without a permit.
+                    app.finalize(
+                        &mut context,
+                        None,
+                        &crate::ec::sharedid::SharedIdRequest::default(),
+                        true,
+                        &mut response,
+                    )
+                    .await;
+
+                    let cookies: Vec<_> = response
+                        .headers()
+                        .get_all(header::SET_COOKIE)
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .collect();
+                    assert_eq!(
+                        cookies.len(),
+                        usize::from(active),
+                        "should emit only a needed mirror expiry on {path}"
+                    );
+                    if active {
+                        assert!(
+                            cookies[0].starts_with("__Host-ts-eids-mirror=;")
+                                && cookies[0].contains("Max-Age=0"),
+                            "should expire the stale mirror on {path}"
+                        );
+                        assert!(
+                            response.headers()[header::CACHE_CONTROL]
+                                .to_str()
+                                .expect("should read cache policy")
+                                .contains("private"),
+                            "should keep mirror expiry private on {path}"
+                        );
+                    }
+                    assert_eq!(
+                        reads.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "should finalize without another KV read on {path}"
+                    );
+                    let (after, _) = graph
+                        .get(&ec_id)
+                        .await
+                        .expect("should inspect row")
+                        .expect("should retain row");
+                    assert_eq!(after, row, "should not rewrite or delete the row on {path}");
+                }
+            }
         }
 
         /// Runs `/_ts/page-bids` for a cookie EC and returns the bid request.
