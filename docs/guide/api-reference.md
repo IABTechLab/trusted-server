@@ -444,6 +444,9 @@ proxied to the publisher origin.
 }
 ```
 
+`degraded` is retained for compatibility and is always `false`; KV read failures
+return `503`.
+
 `uid`, `eid`, and `cluster_size` are optional and omitted when unavailable
 (e.g. no partner UID synced yet or cluster size evaluation failed).
 

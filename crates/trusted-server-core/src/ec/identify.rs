@@ -60,11 +60,7 @@ pub async fn handle_identify(
 
     // TODO(#1684): Also enforce the authenticated partner's TCF vendor consent.
     if !ec_consent_granted(ec_context.consent()) || !allows_eid_persistence(ec_context.consent()) {
-        return json_response_with_origin(
-            StatusCode::FORBIDDEN,
-            &serde_json::json!({ "consent": "denied" }),
-            allowed_origin.as_deref(),
-        );
+        return consent_denied(allowed_origin.as_deref());
     }
 
     let Some(ec_id) = ec_context.ec_value() else {
@@ -80,70 +76,9 @@ pub async fn handle_identify(
         ));
     };
 
-    let eid: Option<Eid>;
-    let mut cluster_size: Option<u32> = None;
-
-    match kv.get(ec_id).await {
-        Ok(Some((entry, generation))) => {
-            if !entry.consent.ok {
-                // Tombstone entries preserve the withdrawal signal for 24 hours.
-                // Do not extract IDs or evaluate cluster size because that would
-                // write back with the live-entry TTL.
-                log::trace!("Identify found tombstone for '{}'", log_id(ec_id));
-                return json_response_with_origin(
-                    StatusCode::FORBIDDEN,
-                    &serde_json::json!({ "consent": "denied" }),
-                    allowed_origin.as_deref(),
-                );
-            } else {
-                // Extract only this partner's first live entry. A
-                // provider-owned source is withheld while its owner lacks TCF
-                // vendor consent or while the provider's cookies on this
-                // request record an opt-out, and a source a provider excludes
-                // where GDPR applies is withheld for a GDPR visitor, as in the
-                // bidstream.
-                let now = UnixSeconds::new(current_timestamp());
-                let vendor_denied = partner.owner_vendor_consent_denied(ec_context.consent())
-                    || partner.excluded_for(ec_context.consent())
-                    || ec_context.source_opted_out_in_cookies(&partner.source_domain);
-                eid = entry
-                    .ids
-                    .get(&partner.source_domain)
-                    .filter(|record| {
-                        !vendor_denied
-                            && stored_record_policy(
-                                &partner.source_domain,
-                                record,
-                                &entry,
-                                registry,
-                                now,
-                            ) == StoredRecordPolicy::Eligible
-                    })
-                    .and_then(|record| {
-                        source_views(&partner.source_domain, record, partner.openrtb_atype, now)
-                            .next()
-                    })
-                    .map(Eid::from);
-
-                // Evaluate cluster size lazily for identify responses. Existing
-                // stored cluster_size values are reused without a prefix-list call.
-                match kv.evaluate_cluster(ec_id, &entry, generation).await {
-                    Ok(size) => {
-                        cluster_size = size;
-                    }
-                    Err(err) => {
-                        log::warn!("Cluster evaluation failed for '{}': {err:?}", log_id(ec_id));
-                    }
-                }
-            }
-        }
-        Ok(None) => {
-            return json_response_with_origin(
-                StatusCode::FORBIDDEN,
-                &serde_json::json!({ "consent": "denied" }),
-                allowed_origin.as_deref(),
-            );
-        }
+    let (entry, generation) = match kv.get(ec_id).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return consent_denied(allowed_origin.as_deref()),
         Err(err) => {
             log::warn!(
                 "Identify KV read failed for EC ID '{}': {err:?}",
@@ -155,7 +90,48 @@ pub async fn handle_identify(
                 allowed_origin.as_deref(),
             );
         }
+    };
+
+    if !entry.consent.ok {
+        // Tombstone entries preserve the withdrawal signal for 24 hours.
+        // Do not extract IDs or evaluate cluster size because that would
+        // write back with the live-entry TTL.
+        log::trace!("Identify found tombstone for '{}'", log_id(ec_id));
+        return consent_denied(allowed_origin.as_deref());
     }
+
+    // Extract only this partner's first live entry. A
+    // provider-owned source is withheld while its owner lacks TCF
+    // vendor consent or while the provider's cookies on this
+    // request record an opt-out, and a source a provider excludes
+    // where GDPR applies is withheld for a GDPR visitor, as in the
+    // bidstream.
+    let now = UnixSeconds::new(current_timestamp());
+    let vendor_denied = partner.owner_vendor_consent_denied(ec_context.consent())
+        || partner.excluded_for(ec_context.consent())
+        || ec_context.source_opted_out_in_cookies(&partner.source_domain);
+    let eid = entry
+        .ids
+        .get(&partner.source_domain)
+        .filter(|record| {
+            !vendor_denied
+                && stored_record_policy(&partner.source_domain, record, &entry, registry, now)
+                    == StoredRecordPolicy::Eligible
+        })
+        .and_then(|record| {
+            source_views(&partner.source_domain, record, partner.openrtb_atype, now).next()
+        })
+        .map(Eid::from);
+
+    // Evaluate cluster size lazily for identify responses. Existing
+    // stored cluster_size values are reused without a prefix-list call.
+    let cluster_size = match kv.evaluate_cluster(ec_id, &entry, generation).await {
+        Ok(size) => size,
+        Err(err) => {
+            log::warn!("Cluster evaluation failed for '{}': {err:?}", log_id(ec_id));
+            None
+        }
+    };
 
     let uid = eid
         .as_ref()
@@ -298,6 +274,7 @@ fn identify_origin_denied() -> Response<EdgeBody> {
 struct IdentifyResponse {
     ec: String,
     consent: String,
+    /// Retained for wire compatibility; always false. KV read failures return 503.
     degraded: bool,
     source_domain: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,6 +283,16 @@ struct IdentifyResponse {
     eid: Option<Eid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster_size: Option<u32>,
+}
+
+fn consent_denied(
+    allowed_origin: Option<&str>,
+) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+    json_response_with_origin(
+        StatusCode::FORBIDDEN,
+        &serde_json::json!({ "consent": "denied" }),
+        allowed_origin,
+    )
 }
 
 fn json_response_with_origin<T: serde::Serialize>(
