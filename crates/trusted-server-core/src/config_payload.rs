@@ -5,7 +5,7 @@
 //! stored [`edgezero_core::blob_envelope::BlobEnvelope`] and reconstruct
 //! [`Settings`] from its data value.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use edgezero_core::blob_envelope::BlobEnvelope;
 use error_stack::Report;
@@ -13,7 +13,9 @@ use error_stack::Report;
 use crate::config::TrustedServerAppConfig;
 use crate::error::TrustedServerError;
 use crate::platform::{PlatformSecretStore, StoreName};
-use crate::secret_resolution::{resolve_secret_references, secret_reference_keys};
+use crate::secret_resolution::{
+    resolve_secret_references, secret_reference_keys, secret_reference_paths,
+};
 use crate::settings::Settings;
 
 /// Canonical logical secret store used by Trusted Server app-config secrets.
@@ -89,6 +91,45 @@ impl VerifiedConfigBlob {
     /// Returns a configuration error for malformed secret paths or references.
     pub fn required_secret_keys(&self) -> Result<BTreeSet<String>, Report<TrustedServerError>> {
         secret_reference_keys::<TrustedServerAppConfig>(&self.data)
+    }
+
+    /// Return each required secret key with the config field paths that use it.
+    ///
+    /// Name the paths, not the keys, in diagnostics: see
+    /// [`secret_reference_paths`].
+    ///
+    /// # Errors
+    /// Returns a configuration error for malformed secret paths or references.
+    ///
+    /// # Examples
+    ///
+    /// Inspect field paths without logging reference keys or resolved values.
+    ///
+    /// ```
+    /// use edgezero_core::blob_envelope::BlobEnvelope;
+    /// use trusted_server_core::config_payload::VerifiedConfigBlob;
+    /// use trusted_server_core::redacted::Redacted;
+    /// use trusted_server_core::settings::Settings;
+    ///
+    /// let mut settings = Settings::default();
+    /// settings.publisher.proxy_secret = Redacted::new("example-proxy-reference".to_owned());
+    /// settings.ec.passphrase = Redacted::new("example-cookie-reference".to_owned());
+    /// for handler in &mut settings.handlers {
+    ///     handler.password = Redacted::new("example-handler-reference".to_owned());
+    /// }
+    /// let envelope = BlobEnvelope::new(
+    ///     serde_json::to_value(settings).expect("should serialize fictional references"),
+    ///     "2026-01-01T00:00:00Z".to_owned(),
+    /// );
+    /// let encoded = serde_json::to_string(&envelope).expect("should encode the envelope");
+    /// let blob = VerifiedConfigBlob::parse(&encoded).expect("should verify the envelope");
+    /// let references = blob.required_secret_references().expect("should collect field paths");
+    /// assert!(references.values().flatten().any(|path| path == "publisher.proxy_secret"));
+    /// ```
+    pub fn required_secret_references(
+        &self,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, Report<TrustedServerError>> {
+        secret_reference_paths::<TrustedServerAppConfig>(&self.data)
     }
 
     /// Enforce finite JSON structure limits before traversing secret metadata.

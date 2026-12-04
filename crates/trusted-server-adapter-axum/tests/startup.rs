@@ -1,5 +1,8 @@
 //! Native startup contracts exercised through the real production binary.
 
+#[path = "fixtures/native/listener.rs"]
+mod listener;
+
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -13,21 +16,22 @@ use edgezero_core::app::{Hooks as _, StoreMetadata};
 use trusted_server_adapter_axum::app::TrustedServerApp;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 
+use listener::connected_to_listener;
+
 // The hash covers the sorted, compact data object, using the existing TS
 // BlobEnvelope v1 format. All values are synthetic local fixture inputs.
 const ENVELOPE: &str = r#"{"data":{"ec":{"passphrase":"ec_key"},"handlers":[{"password":"admin_key","path":"^/_ts/admin","username":"admin"}],"publisher":{"cookie_domain":".publisher.example.com","domain":"publisher.example.com","origin_url":"https://origin.publisher.example.com","proxy_secret":"proxy_key"},"request_signing":null},"sha256":"f4dc03017deb24bfd589efde7dce0f9f8a20d952c28ebcbdb6141b08661cd137","version":1,"generated_at":"2026-10-20T00:00:00Z"}"#;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
-const PROXY_SECRET: &str = "native-fixture-proxy-secret-32-bytes";
 const ADMIN_PASSWORD: &str = "native-fixture-admin-password";
+const PROXY_SECRET: &str = "native-fixture-proxy-secret-32-bytes";
 const EC_PASSPHRASE: &str = "native-fixture-passphrase-32-bytes-minimum";
 // Under the 32-byte minimum, and unique so any logged copy is detectable.
 const SHORT_EC_PASSPHRASE: &str = "SENTINEL-short-ec-7f3a";
-const FIXTURE_SECRETS: [&str; 4] = [
-    PROXY_SECRET,
-    ADMIN_PASSWORD,
-    EC_PASSPHRASE,
-    SHORT_EC_PASSPHRASE,
-];
+const LEGACY_PREFIX: &str = "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_";
+
+/// Local route that runs the response middleware without reaching an origin:
+/// the TSJS handler answers an unknown bundle hash with `404`.
+const GEO_ROUTE: &str = "/static/tsjs=0000000000000000";
 
 struct ServerFixture {
     root: PathBuf,
@@ -56,12 +60,6 @@ fn fixture_port_reservation_does_not_create_a_listener() {
         TcpStream::connect_timeout(&address, Duration::from_millis(20)).is_err(),
         "port allocation itself must not create a listener observed by concurrent startup probes"
     );
-}
-
-fn connected_to_listener(stream: &TcpStream) -> bool {
-    // Linux can self-connect when the ephemeral source port equals the target.
-    // That connection has no listener; a real listener has distinct endpoints.
-    stream.local_addr().ok() != stream.peer_addr().ok()
 }
 
 impl ServerFixture {
@@ -112,15 +110,15 @@ impl ServerFixture {
             .env("EDGEZERO__ADAPTER__CONFIG_DIR", &self.root)
             .env("EDGEZERO__SECRETS__PROXY_KEY", PROXY_SECRET)
             .env("EDGEZERO__SECRETS__ADMIN_KEY", ADMIN_PASSWORD)
-            // These poisoned legacy values must never become native inputs.
+            // Valid legacy inputs: a fallback to them would let a missing
+            // prepared input start the server, so the failure tests would fail.
             .env(
                 "TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG",
-                "poisoned-legacy-config",
+                ENVELOPE,
             )
-            .env(
-                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_EC_KEY",
-                "poisoned-legacy-secret",
-            )
+            .env(format!("{LEGACY_PREFIX}EC_KEY"), EC_PASSPHRASE)
+            .env(format!("{LEGACY_PREFIX}PROXY_KEY"), PROXY_SECRET)
+            .env(format!("{LEGACY_PREFIX}ADMIN_KEY"), ADMIN_PASSWORD)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(profile) = profile {
@@ -181,16 +179,7 @@ impl ServerFixture {
                     diagnostic.contains(expected),
                     "should explain startup failure: {diagnostic}"
                 );
-                assert!(
-                    !diagnostic.contains("poisoned-legacy"),
-                    "should not expose legacy inputs"
-                );
-                for secret in FIXTURE_SECRETS {
-                    assert!(
-                        !diagnostic.contains(secret),
-                        "should not expose resolved secrets: {diagnostic}"
-                    );
-                }
+                assert_no_secrets(&diagnostic);
                 return;
             }
             assert!(
@@ -201,15 +190,86 @@ impl ServerFixture {
         }
     }
 
+    /// Asserts that a caught initialization failure keeps the process
+    /// listening with the failure router: liveness stays `200`, while
+    /// readiness and an ordinary route answer the fixed `503`. Returns the
+    /// process output for further checks.
+    fn assert_serves_failure_router(&mut self, expected: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let health = loop {
+            if let Ok(response) = self.get("/health") {
+                break response;
+            }
+            let status = self
+                .child
+                .as_mut()
+                .expect("should own child")
+                .try_wait()
+                .expect("should poll production child");
+            assert!(
+                status.is_none(),
+                "should keep running after an initialization failure, exited with {status:?}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "should listen within the test bound"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            health.starts_with("HTTP/1.1 200") && health.ends_with("\r\n\r\nok"),
+            "should keep liveness up after an initialization failure: {health}"
+        );
+        for path in ["/ready", "/"] {
+            let response = self
+                .get(path)
+                .expect("should answer from the failure router");
+            assert!(
+                response.starts_with("HTTP/1.1 503")
+                    && response.ends_with("\r\n\r\nService Unavailable\n"),
+                "should answer {path} with the fixed unavailable response: {response}"
+            );
+        }
+        let mut child = self.child.take().expect("should own child");
+        assert!(
+            child
+                .try_wait()
+                .expect("should poll production child")
+                .is_none(),
+            "should keep serving the failure router"
+        );
+        child.kill().expect("should stop production child");
+        let output = child
+            .wait_with_output()
+            .expect("should collect startup diagnostics");
+        let diagnostic = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            diagnostic.contains(expected),
+            "should explain startup failure: {diagnostic}"
+        );
+        assert_no_secrets(&diagnostic);
+        diagnostic
+    }
+
+    /// Waits for readiness, then returns the liveness response.
+    ///
+    /// Liveness stays `200` after a caught initialization failure, so only
+    /// readiness shows that initialization succeeded.
     fn wait_ready(&mut self) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Ok(response) = self.get("/health") {
+            if let Ok(response) = self.get("/ready") {
                 assert!(
                     response.starts_with("HTTP/1.1 200"),
-                    "should become healthy only after successful initialization: {response}"
+                    "should become ready only after successful initialization: {response}"
                 );
-                return response;
+                return self
+                    .get("/health")
+                    .expect("should answer liveness once ready");
             }
             let status = self
                 .child
@@ -244,6 +304,20 @@ impl ServerFixture {
         }
     }
 
+    /// Stops a running server and checks its whole output for secret values.
+    fn stop_and_assert_no_secret_logs(&mut self) {
+        let mut child = self.child.take().expect("should own running child");
+        child.kill().expect("should stop the running server");
+        let output = child
+            .wait_with_output()
+            .expect("should collect running server output");
+        assert_no_secrets(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
     fn get(&self, path: &str) -> std::io::Result<String> {
         self.get_with_headers(path, "")
     }
@@ -267,6 +341,20 @@ impl ServerFixture {
     }
 }
 
+fn assert_no_secrets(output: &str) {
+    for secret in [
+        ADMIN_PASSWORD,
+        PROXY_SECRET,
+        EC_PASSPHRASE,
+        SHORT_EC_PASSPHRASE,
+    ] {
+        assert!(
+            !output.contains(secret),
+            "should not expose a secret value in process output"
+        );
+    }
+}
+
 impl Drop for ServerFixture {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -281,31 +369,37 @@ impl Drop for ServerFixture {
 fn missing_config_fails_before_listen_without_legacy_fallback() {
     let mut server = ServerFixture::new(None);
     server.spawn(false, false);
-    // Local preparation itself rejects an absent required file. A legacy
-    // fallback would fail differently or start, so require this exact cause.
+    // Local preparation rejects the absent file before the initializer runs.
+    // A legacy fallback would fail differently or start, so require this exact
+    // cause.
     server.assert_failed_before_listen("required snapshot missing");
 }
 
 #[test]
-fn missing_secret_fails_before_listen_without_legacy_fallback() {
+fn missing_secret_serves_the_failure_router_without_legacy_fallback() {
     let mut server = ServerFixture::new(Some(ENVELOPE));
     server.spawn(true, false);
-    server.assert_failed_before_listen("required app-config secret is missing");
+    let diagnostic = server
+        .assert_serves_failure_router("required app-config secret at `ec.passphrase` is missing");
+    assert!(
+        !diagnostic.contains("ec_key"),
+        "should name the config path, never the reference key: {diagnostic}"
+    );
 }
 
 #[test]
-fn runtime_secret_validation_fails_before_listen() {
+fn runtime_secret_validation_serves_the_failure_router() {
     let mut server = ServerFixture::new(Some(ENVELOPE));
     server.spawn(false, true);
-    server.assert_failed_before_listen("passphrase");
+    server.assert_serves_failure_router("passphrase");
 }
 
 #[test]
-fn tampered_envelope_fails_before_listen() {
+fn tampered_envelope_serves_the_failure_router() {
     let tampered = ENVELOPE.replace("f4dc0301", "00000000");
     let mut server = ServerFixture::new(Some(&tampered));
     server.spawn(false, false);
-    server.assert_failed_before_listen("integrity verification");
+    server.assert_serves_failure_router("integrity verification");
 }
 
 #[test]
@@ -336,13 +430,16 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_runni
         "invalid-changed-config",
     )
     .expect("should replace fixture publication input");
+    // Liveness stays up even after a failed initialization, so readiness
+    // shows that the initialized state is retained.
     assert!(
         server
-            .get("/health")
+            .get("/ready")
             .expect("should retain initialized state")
             .starts_with("HTTP/1.1 200"),
         "should keep serving the startup snapshot after its input changes"
     );
+    server.stop_and_assert_no_secret_logs();
 }
 
 const GEO_PROFILE: &str = r#"version = 1
@@ -372,19 +469,27 @@ fn compiled_out_geo_selection_fails_before_store_preparation_and_listen() {
 fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() {
     let mut server = ServerFixture::new(Some(ENVELOPE));
     server.spawn_configured(false, false, Some(GEO_PROFILE));
-    let health = server.wait_ready();
+    server.wait_ready();
+    // Probes bypass the response middleware, so Geo headers are read from
+    // ordinary routes.
+    let initial = server
+        .get(GEO_ROUTE)
+        .expect("should reach the initial managed native route");
     assert!(
-        health
+        initial
             .to_ascii_lowercase()
             .contains("x-geo-info-available: false"),
-        "should report unavailable Geo on the initial health request without country headers"
+        "should report unavailable Geo on the initial request without country headers"
     );
     let headers = "CloudFront-Viewer-Country: us\r\nCloudFront-Viewer-Country-Region: ca\r\nx-origin-test-removal: fixture-origin-credential\r\n";
-    for (path, status) in [
-        ("/health", "200"),
-        ("/_ts/admin/ec", "401"),
-        ("/static/tsjs=0000000000000000", "404"),
-    ] {
+    let probe = server
+        .get_with_headers("/health", headers)
+        .expect("should reach the liveness probe");
+    assert!(
+        probe.starts_with("HTTP/1.1 200") && !probe.to_ascii_lowercase().contains("x-geo-"),
+        "should answer the liveness probe without Geo headers: {probe}"
+    );
+    for (path, status) in [("/_ts/admin/ec", "401"), (GEO_ROUTE, "404")] {
         let response = server
             .get_with_headers(path, headers)
             .expect("should reach managed native route");
@@ -433,7 +538,7 @@ fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() 
         }
     }
     let gb = server
-        .get_with_headers("/health", "CloudFront-Viewer-Country: GB\r\n")
+        .get_with_headers(GEO_ROUTE, "CloudFront-Viewer-Country: GB\r\n")
         .expect("should process another country");
     assert!(
         gb.to_ascii_lowercase().contains("x-geo-country: gb"),
@@ -450,8 +555,8 @@ fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() 
         "CloudFront-Viewer-Country-Region: CA\r\n",
     ] {
         let response = server
-            .get_with_headers("/health", headers)
-            .expect("should preserve health with unavailable geography");
+            .get_with_headers(GEO_ROUTE, headers)
+            .expect("should preserve the route with unavailable geography");
         assert!(
             response
                 .to_ascii_lowercase()
@@ -531,8 +636,8 @@ fn nonmatching_real_socket_peer_cannot_supply_geo() {
         Some(&GEO_PROFILE.replace("127.0.0.1/32", "192.0.2.1/32")),
     );
     server.wait_ready();
-    let response = server.get_with_headers("/health", "CloudFront-Viewer-Country: US\r\nCloudFront-Viewer-Country-Region: CA\r\nX-Forwarded-For: 192.0.2.1\r\n")
-        .expect("should reach health without trusting forged peer");
+    let response = server.get_with_headers(GEO_ROUTE, "CloudFront-Viewer-Country: US\r\nCloudFront-Viewer-Country-Region: CA\r\nX-Forwarded-For: 192.0.2.1\r\n")
+        .expect("should reach the route without trusting forged peer");
     assert!(
         response
             .to_ascii_lowercase()
@@ -562,8 +667,12 @@ fn legacy_live_framing_headers_load_without_reapplying_operator_push_rules() {
         .expect("should serialize a correctly hashed existing live fixture");
     let mut server = ServerFixture::new(Some(&envelope));
     server.spawn(false, false);
-    let health = server.wait_ready();
-    let headers = health.to_ascii_lowercase();
+    server.wait_ready();
+    // Probes bypass configured response headers, so an ordinary route carries them.
+    let response = server
+        .get(GEO_ROUTE)
+        .expect("should reach an ordinary route");
+    let headers = response.to_ascii_lowercase();
     assert!(
         headers.contains("x-example: preserved"),
         "should preserve safe existing runtime headers"

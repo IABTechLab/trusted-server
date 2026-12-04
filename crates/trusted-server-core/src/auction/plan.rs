@@ -138,11 +138,12 @@ pub struct ProviderConfig {
     pub profile: String,
     /// Fixed provider endpoint.
     pub endpoint: String,
-    /// Permit an unencrypted `http` endpoint for this provider only.
+    /// Permit non-loopback unencrypted `http` for this provider only.
     ///
-    /// Defaults to false. Use only for explicitly approved demo/test endpoints:
-    /// requests to this provider carry client IP, geo, consent signals and
-    /// identifiers in cleartext, and its responses can be altered in transit.
+    /// Defaults to false. Use only for explicitly approved demo/test endpoints.
+    /// The literal `127.0.0.1` and `[::1]` exception applies without this flag.
+    /// Requests to an opted-in provider carry client IP, geo, consent signals
+    /// and identifiers in cleartext, and its responses can be altered in transit.
     ///
     /// Skipped from serialization while false: [`ProviderConfig`] denies
     /// unknown fields, so a default blob stays readable by a binary built
@@ -334,10 +335,10 @@ impl AuctionPlan {
                 &raw.endpoint,
                 raw.allow_insecure_http,
             )?;
-            if endpoint.url().scheme() == "http" && !is_loopback_http_endpoint(endpoint.url()) {
+            if admitted_by_insecure_http_opt_in(endpoint.url(), raw.allow_insecure_http) {
                 // This logs a configured provider identifier, not request data or secrets.
                 log::warn!(
-                    "provider `{id}` uses unencrypted HTTP; its requests carry client IP, geo, consent signals and identifiers in cleartext, and its responses can be altered in transit"
+                    "INSECURE: provider `{id}` uses unencrypted HTTP; its requests carry client IP, geo, consent signals and identifiers in cleartext, and its responses can be altered in transit"
                 );
             }
             let timeout_ms = raw
@@ -593,6 +594,13 @@ fn canonicalize_endpoint(
         normalize_prebid_server_endpoint(&mut endpoint);
     }
     Ok(CanonicalProviderEndpoint(endpoint))
+}
+
+/// Reports whether only the provider's `allow_insecure_http` opt-in admits `url`.
+///
+/// Loopback test endpoints are admitted without the opt-in, so they do not count.
+fn admitted_by_insecure_http_opt_in(url: &Url, allow_insecure_http: bool) -> bool {
+    allow_insecure_http && url.scheme() == "http" && !is_loopback_http_endpoint(url)
 }
 
 fn normalize_prebid_server_endpoint(endpoint: &mut Url) {
@@ -1082,14 +1090,33 @@ mod tests {
         );
         let mut other = provider("standard");
         other.endpoint = "http://other.example.com/bid".to_string();
+        let error = AuctionPlan::compile(config(BTreeMap::from([
+            (id("demo"), demo),
+            (id("other"), other),
+        ])))
+        .expect_err("should not inherit another provider's HTTP opt-in");
         assert!(
-            AuctionPlan::compile(config(BTreeMap::from([
-                (id("demo"), demo),
-                (id("other"), other)
-            ])))
-            .is_err(),
-            "should not inherit another provider's HTTP opt-in"
+            error.to_string().contains("provider `other`"),
+            "should attribute the rejection to the provider without the opt-in: {error:?}"
         );
+    }
+
+    #[test]
+    fn insecure_http_warning_applies_only_to_opted_in_non_loopback_http() {
+        for (endpoint, allow_insecure_http, expected) in [
+            ("http://pbs.example.com/bid", true, true),
+            ("http://pbs.example.com/bid", false, false),
+            ("https://pbs.example.com/bid", true, false),
+            ("http://127.0.0.1:8080/bid", true, false),
+            ("http://[::1]:8080/bid", true, false),
+        ] {
+            let url = Url::parse(endpoint).expect("should parse test endpoint");
+            assert_eq!(
+                admitted_by_insecure_http_opt_in(&url, allow_insecure_http),
+                expected,
+                "should warn only when the opt-in admits {endpoint} (opt-in {allow_insecure_http})"
+            );
+        }
     }
 
     #[test]
@@ -1109,7 +1136,7 @@ mod tests {
         assert!(
             warnings[0]
                 .message
-                .starts_with("provider `demo` uses unencrypted HTTP"),
+                .starts_with("INSECURE: provider `demo` uses unencrypted HTTP"),
             "should name the plaintext provider: {}",
             warnings[0].message
         );

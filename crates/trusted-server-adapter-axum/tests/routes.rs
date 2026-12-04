@@ -7,8 +7,10 @@
 //! runs the compiled `trusted-server-axum` binary.
 
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::ops::Range;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use edgezero_adapter_axum::AXUM_PLATFORM;
@@ -30,8 +32,8 @@ use trusted_server_core::test_support::scripted_client::{
 const LEGACY_ADMIN_DENY_METHODS: &[&str] =
     &["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"];
 
-/// How long the startup test waits for the binary to exit.
-const STARTUP_EXIT_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the startup test waits for the binary to listen.
+const STARTUP_LISTEN_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Settings the route tests build the application from.
 ///
@@ -198,28 +200,78 @@ async fn send(request: reqwest::RequestBuilder) -> reqwest::Response {
         .expect("should respond")
 }
 
-/// Returns a loopback port that is free at the time of the call.
+/// Ports [`free_loopback_port`] hands to the startup test's child process.
+///
+/// The range sits below the ephemeral ranges of Linux (32768 to 60999) and
+/// macOS (49152 to 65535). The other tests bind port 0, and outbound
+/// connections take ephemeral ports, so neither can take a port from this
+/// range between its reservation and the child binding it.
+const CHILD_PORTS: Range<u16> = 20_000..30_000;
+
+/// Returns a loopback port from [`CHILD_PORTS`] that is free at the time of the call.
+///
+/// An ephemeral port would not stay free: on Linux, a parallel test's port-0
+/// bind can take it before the child binds it, and the startup probe then
+/// reaches that test's server instead of the child.
 fn free_loopback_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("should reserve a loopback port")
-        .local_addr()
-        .expect("should read the reserved port")
-        .port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let span = u32::from(CHILD_PORTS.end - CHILD_PORTS.start);
+    // Concurrent test processes start from different offsets.
+    let start = std::process::id();
+    (0..span)
+        .map(|_| {
+            let offset = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span;
+            CHILD_PORTS.start + u16::try_from(offset).expect("should fit the child port range")
+        })
+        .find(|port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
+        .expect("should find a free loopback port below the ephemeral range")
 }
 
-/// Waits up to `deadline` for `child` to exit, killing it if it does not.
+#[test]
+fn child_ports_stay_outside_the_ephemeral_range() {
+    let held: Vec<_> = (0..64)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("should bind port 0"))
+        .collect();
+
+    let port = free_loopback_port();
+
+    for listener in &held {
+        let ephemeral = listener
+            .local_addr()
+            .expect("should read the bound port")
+            .port();
+        assert!(
+            !CHILD_PORTS.contains(&ephemeral),
+            "should keep port-0 binds out of {CHILD_PORTS:?}, got {ephemeral}; move the range below this host's ephemeral range"
+        );
+    }
+    assert!(
+        CHILD_PORTS.contains(&port),
+        "should reserve the child's port from {CHILD_PORTS:?}, got {port}"
+    );
+}
+
+/// Waits up to `deadline` for `child` to accept connections on `address`.
 ///
-/// Returns `None` when the child was still running at the deadline.
-fn wait_for_exit(child: &mut Child, deadline: Duration) -> Option<std::process::ExitStatus> {
+/// Returns the child's exit status when it exits first, or when it is still
+/// not listening at the deadline, after killing it.
+fn wait_for_listener(
+    child: &mut Child,
+    address: SocketAddr,
+    deadline: Duration,
+) -> Result<(), Option<std::process::ExitStatus>> {
     let started = Instant::now();
     loop {
+        if TcpStream::connect(address).is_ok() {
+            return Ok(());
+        }
         if let Some(status) = child.try_wait().expect("should poll the Axum binary") {
-            return Some(status);
+            return Err(Some(status));
         }
         if started.elapsed() >= deadline {
             child.kill().expect("should stop the Axum binary");
             child.wait().expect("should reap the Axum binary");
-            return None;
+            return Err(None);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -236,7 +288,9 @@ fn read_pipe(pipe: Option<impl std::io::Read>) -> String {
 }
 
 #[test]
-fn axum_main_exits_non_zero_when_settings_fail() {
+fn axum_main_serves_the_failure_router_when_settings_fail() {
+    // The prepared local config holds a value that is not a Trusted Server
+    // app-config envelope, so the native initializer fails after preparation.
     let workspace = tempfile::tempdir().expect("should create isolated native config");
     let contents = serde_json::to_vec(&serde_json::json!({
         CONFIG_BLOB_KEY: "not-a-trusted-server-config-envelope"
@@ -249,43 +303,74 @@ fn axum_main_exits_non_zero_when_settings_fail() {
         contents,
     )
     .expect("should publish the invalid app-config value");
+    let port = free_loopback_port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_trusted-server-axum"))
         .env_clear()
         .env("EDGEZERO__ADAPTER__CONFIG_DIR", workspace.path())
         .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
-        .env("EDGEZERO__ADAPTER__PORT", free_loopback_port().to_string())
+        .env("EDGEZERO__ADAPTER__PORT", port.to_string())
         .env("EDGEZERO__LOGGING__LEVEL", "info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("should spawn the Axum binary");
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
 
-    let status = wait_for_exit(&mut child, STARTUP_EXIT_DEADLINE);
+    let listening = wait_for_listener(&mut child, address, STARTUP_LISTEN_DEADLINE);
+    let responses = listening.is_ok().then(|| {
+        [
+            send_raw(
+                address,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            ),
+            send_raw(
+                address,
+                "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            ),
+            send_raw(
+                address,
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            ),
+        ]
+    });
+    if listening.is_ok() {
+        child.kill().expect("should stop the Axum binary");
+        child.wait().expect("should reap the Axum binary");
+    }
     let output = format!(
         "{}{}",
         read_pipe(child.stdout.take()),
         read_pipe(child.stderr.take())
     );
 
-    let status = status.unwrap_or_else(|| {
-        panic!("should exit instead of serving after a settings failure; output:\n{output}")
-    });
+    let Some([health, ready, page]) = responses else {
+        panic!(
+            "should keep serving after a settings failure, got {listening:?}; output:\n{output}"
+        );
+    };
     assert!(
-        !status.success(),
-        "should exit non-zero after a settings failure, got {status}; output:\n{output}"
+        health.starts_with("HTTP/1.1 200") && health.ends_with("\r\n\r\nok"),
+        "should keep liveness up after a settings failure; got:\n{health}"
     );
+    for (path, response) in [("/ready", &ready), ("/", &page)] {
+        assert!(
+            response.starts_with("HTTP/1.1 503")
+                && response.ends_with("\r\n\r\nService Unavailable\n"),
+            "should answer {path} with the fixed unavailable response; got:\n{response}"
+        );
+    }
     assert!(
         output.contains("failed to parse Trusted Server app-config blob envelope"),
         "should log the settings failure report; output:\n{output}"
     );
     assert!(
-        output.contains("trusted-server-adapter-axum failed:"),
-        "should log the startup failure before exiting; output:\n{output}"
+        output.contains("Trusted Server initialization failed:"),
+        "should log the initialization failure; output:\n{output}"
     );
     assert!(
-        !output.contains("starting axum server"),
-        "should not reach the listener; output:\n{output}"
+        !output.contains("trusted-server-adapter-axum failed:"),
+        "should not report a startup failure exit; output:\n{output}"
     );
 }
 
@@ -1305,6 +1390,12 @@ async fn health_reports_git_version() {
 // Operator response headers that egress framing owns
 // ---------------------------------------------------------------------------
 
+/// Sends the identify preflight, a local `200` that carries the operator's
+/// `response_headers`. The `/health` probe bypasses them.
+fn request_with_response_headers(server: &TestServer) -> reqwest::RequestBuilder {
+    server.request("OPTIONS", "/_ts/api/v1/identify")
+}
+
 /// The route test settings with `headers` as the operator's `response_headers`.
 fn settings_with_response_headers(headers: &[(&str, &str)]) -> Settings {
     let mut settings = test_settings();
@@ -1323,7 +1414,7 @@ async fn runtime_skips_malformed_connection_entry_and_serves_real_status() {
         let server =
             TestServer::start(settings_with_response_headers(&[("connection", value)])).await;
 
-        let response = send(server.request("GET", "/health")).await;
+        let response = send(request_with_response_headers(&server)).await;
 
         assert_eq!(
             response.status().as_u16(),
@@ -1342,7 +1433,7 @@ async fn runtime_skip_of_connection_x_example_serves_x_example() {
     ]))
     .await;
 
-    let response = send(server.request("GET", "/health")).await;
+    let response = send(request_with_response_headers(&server)).await;
 
     assert_eq!(
         response.status().as_u16(),

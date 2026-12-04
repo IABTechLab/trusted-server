@@ -364,6 +364,7 @@ pub fn validate_settings_for_deploy(settings: &Settings) -> Result<(), Report<Tr
 pub fn validate_settings_for_runtime(
     settings: &Settings,
 ) -> Result<(), Report<TrustedServerError>> {
+    crate::proxy_policy::CompiledProxyPolicy::compile(&settings.proxy.identity_endpoints)?;
     warn_ignored_certificate_check(settings);
     warn_ignored_origin_readthrough(settings);
     warn_origin_url_userinfo(settings);
@@ -383,7 +384,10 @@ pub fn validate_settings_for_runtime(
     Ok(())
 }
 
-/// Rejects `proxy.certificate_check = false`, because origin TLS is always verified.
+/// Rejects an unsupported setting that does not control certificate verification.
+///
+/// The adapter and platform determine verification for outbound requests,
+/// including partner and identity requests.
 ///
 /// # Errors
 ///
@@ -395,7 +399,7 @@ fn reject_disabled_certificate_check(
         return Ok(());
     }
     Err(Report::new(TrustedServerError::Configuration {
-        message: "proxy.certificate_check = false is not supported; origin TLS is always verified"
+        message: "proxy.certificate_check = false is not supported; the adapter and platform determine outbound certificate verification, including partner and identity requests"
             .to_owned(),
     }))
 }
@@ -490,11 +494,12 @@ fn reject_forbidden_operator_response_headers(
 
 /// Warns that a live `proxy.certificate_check = false` is ignored.
 ///
-/// A config that predates the rejection keeps serving, and origin TLS stays verified.
+/// A config that predates the rejection keeps serving. The adapter and platform
+/// determine outbound certificate verification, independently of this setting.
 fn warn_ignored_certificate_check(settings: &Settings) {
     if !settings.proxy.certificate_check {
         log::warn!(
-            "proxy.certificate_check = false is ignored; origin TLS is always verified. Remove the setting before the next config push"
+            "proxy.certificate_check = false is ignored; the adapter and platform determine outbound certificate verification, including partner and identity requests. Remove the setting before the next config push"
         );
     }
 }
@@ -2193,15 +2198,21 @@ password = "production-admin-password-32-bytes"
 
         let error = validate_settings_for_deploy(&settings)
             .expect_err("should reject certificate_check = false at deploy");
+        let diagnostic = format!("{error:?}");
         assert!(
-            format!("{error:?}").contains("proxy.certificate_check"),
-            "should name the rejected setting: {error:?}"
+            diagnostic.contains("proxy.certificate_check")
+                && diagnostic.contains("adapter and platform")
+                && !diagnostic.contains("always verified"),
+            "should name the rejected setting and actual verification authority: {error:?}"
         );
         let error = TrustedServerAppConfig::new(settings)
             .expect_err("should reject certificate_check = false on validate and push");
+        let diagnostic = error.to_string();
         assert!(
-            error.to_string().contains("proxy.certificate_check"),
-            "should name the rejected setting on validate and push: {error:?}"
+            diagnostic.contains("proxy.certificate_check")
+                && diagnostic.contains("adapter and platform")
+                && !diagnostic.contains("always verified"),
+            "should explain verification authority on validate and push: {error:?}"
         );
     }
 
@@ -2228,8 +2239,10 @@ password = "production-admin-password-32-bytes"
             warnings.iter().any(|warning| {
                 warning.message.contains("proxy.certificate_check")
                     && warning.message.contains("ignored")
+                    && warning.message.contains("adapter and platform")
+                    && !warning.message.contains("always verified")
             }),
-            "should warn that certificate_check = false is ignored"
+            "should warn that the setting is ignored and identify verification authority"
         );
     }
 
