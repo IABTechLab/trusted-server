@@ -490,7 +490,7 @@ script_patterns = ["/static/prebid/*", "/assets/js/prebid.min.js"]
 script_patterns = []
 ```
 
-When a request matches a script pattern, Trusted Server returns an empty JavaScript file with aggressive caching (`max-age=31536000`).
+When a request matches a script pattern, Trusted Server returns a JavaScript placeholder with `Cache-Control: private, max-age=60`. The browser can reuse it for a late preload, but shared caches cannot store it.
 
 ### Bid Param Overrides
 
