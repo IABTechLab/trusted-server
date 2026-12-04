@@ -12,6 +12,73 @@ The Prebid integration enables server-side header bidding through Prebid Server 
 
 Prebid is the leading open-source header bidding solution that allows publishers to offer ad inventory to multiple demand sources simultaneously, maximizing revenue through competition.
 
+## Identity-only mode
+
+To enable identity-only mode, update the existing `[integrations.prebid]` table
+in your application configuration (`trusted-server.toml` or the configuration
+published to your deployment):
+
+```toml
+[integrations.prebid]
+enabled = true
+mode = "identity"
+```
+
+Keep your existing external bundle, module selection and managed User ID settings
+in that table. Do not add a second `[integrations.prebid]` table if one already
+exists. Publish the updated application configuration to activate the mode;
+deploying the application code alone does not select it.
+
+The default, `"auction"`, keeps the existing Trusted Server bidder and GPT refresh
+behavior. Unknown modes fail configuration parsing.
+
+Identity mode still loads the configured external Prebid bundle and applies
+managed User ID configuration and its existing consent handling. Publisher
+bidders, ad units and GPT refresh remain under publisher control: no
+`trustedServer` bidder is registered or added. Include the publisher's required
+bidder and User ID modules in the external bundle as usual. Identity mode leaves
+publisher auction timeout/debug and User Sync settings untouched; configure them
+through Prebid. The auction-mode User Sync preset is not applied in identity mode.
+Managed User ID consent setup still retries at load and during active sampling,
+including when a silent CMP stub is replaced.
+
+After Prebid admits each publisher auction (including prerender activation), tsjs reads `__Host-ts-eids-mirror` and adds its live
+IDs to that auction's first-party data. Existing publisher IDs and other data are
+preserved, and Prebid's normal activity controls apply before bidder delivery.
+The server writes this mirror only for eligible provider-owned IDs from partners
+with `bidstream_enabled` and `mirror_enabled`. Malformed mirrors and expired IDs
+are ignored. Removing or replacing the cookie takes effect on the next auction;
+mirror IDs are never stored in global Prebid configuration. After native User ID
+modules enrich the request, identity mode removes exact duplicate UID data at
+client bidder delivery and in the final Prebid Server HTTP payload, including
+compressed requests. Different IDs, `atype` values and EID/UID metadata remain
+separate. This also normalizes exact duplicates supplied by the publisher in the
+outgoing copy; publisher input objects, global configuration and the native ID
+getter remain unchanged.
+
+Native Prebid User ID module IDs are captured into the existing one-day
+`ts-eids` cookie for server ingestion, including pages that never run an auction.
+Identity mode samples Prebid's unmodified, consent-filtered native getter when
+the shim starts and once per second while the document is visible. It writes
+changed values only and clears stale capture when the native getter returns no
+usable IDs or fails. Publisher-configured `ortb2.user.ext.eids` remain available
+to publisher auctions but are excluded from identity-mode capture.
+
+Prebid can yield while processing queued publisher setup, so its getter may be
+empty during startup even when the carried cookie is still valid. The first
+sample clears that unconfirmed cookie; a later sample restores it once native
+IDs become available. This deliberately avoids retaining IDs for a startup grace
+period that could also delay clearing after consent denial.
+
+Sampling pauses while hidden and on `pagehide`, and resumes with a fresh read
+when visible or after a visible BFCache restore. A hidden document's cookie is
+rechecked on its next active sample. No auction or forced ID refresh is started
+to obtain IDs.
+
+Mirrored IDs are not copied back into this cookie. This mode does not call an
+EC endpoint or independently grant consent. It does not disable server auctions
+configured elsewhere.
+
 ## Configuration
 
 Prebid configuration has two independent owners:
@@ -25,6 +92,8 @@ Prebid configuration has two independent owners:
 ```toml
 [integrations.prebid]
 enabled = true
+# Use "identity" for identity-only browser behavior; "auction" is the default.
+mode = "auction"
 timeout_ms = 1000
 debug = false
 client_side_bidders = ["example-browser"]
@@ -92,6 +161,7 @@ provider = "pbs-main"
 | Field                                           | Default                                                                | Ownership and behavior                                                              |
 | ----------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `enabled`                                       | `true`                                                                 | Enables browser bundle injection/interception; it does not create a server provider |
+| `mode`                                          | `"auction"`                                                            | Use `"identity"` for ID capture/mirroring without browser auction or GPT hooks      |
 | `account_id`                                    | `None`                                                                 | Optional browser-injected account value                                             |
 | `timeout_ms`                                    | `1000`                                                                 | Browser Prebid.js timeout only                                                      |
 | `debug`                                         | `false`                                                                | Browser Prebid.js debug only                                                        |
