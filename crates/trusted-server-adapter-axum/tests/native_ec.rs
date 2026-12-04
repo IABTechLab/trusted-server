@@ -285,6 +285,13 @@ fn router<S: EcKvStore + Clone + Send + Sync + 'static>(
     store: S,
     geo: Option<GeoInfo>,
 ) -> RouterService {
+    router_with_settings(settings(), store, geo)
+}
+fn router_with_settings<S: EcKvStore + Clone + Send + Sync + 'static>(
+    settings: Settings,
+    store: S,
+    geo: Option<GeoInfo>,
+) -> RouterService {
     let origin = NextJsAuctionOrigin::default();
     let scripted = nextjs_auction::services(&origin);
     let services = RuntimeServices::builder()
@@ -299,7 +306,7 @@ fn router<S: EcKvStore + Clone + Send + Sync + 'static>(
             ..ClientInfo::default()
         })
         .build();
-    TrustedServerApp::routes_with_settings_services_and_ec_store(settings(), services, store)
+    TrustedServerApp::routes_with_settings_services_and_ec_store(settings, services, store)
         .expect("should construct native EC fixture router")
 }
 fn allowed_router<S: EcKvStore + Clone + Send + Sync + 'static>(store: S) -> RouterService {
@@ -472,6 +479,122 @@ async fn persists_before_cookie_reuses_across_app_recreation_and_withdraws() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn native_persistence_advertises_sourcepoint_consent_sync() {
+    let mut settings = settings();
+    settings
+        .integrations
+        .insert_config("sourcepoint", &json!({ "enabled": true }))
+        .expect("should enable the Sourcepoint integration");
+    let app = router_with_settings(
+        settings,
+        Store::default(),
+        Some(GeoInfo::country_region("AU", None)),
+    );
+    let response = call(&app, request(Method::GET, "/article", None)).await;
+    assert_eq!(response.status(), 200, "should serve the fixture page");
+    let html = String::from_utf8(
+        response
+            .into_body()
+            .into_bytes_bounded(1024 * 1024)
+            .await
+            .expect("should read the fixture page")
+            .to_vec(),
+    )
+    .expect("should decode the fixture page");
+    assert!(
+        html.contains("\"syncConsent\":true"),
+        "should enable consent sync where native EC persistence is wired"
+    );
+}
+
+fn consent_update(snapshot: &serde_json::Value, cookie: Option<&str>) -> Request {
+    let mut req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("https://test-publisher.example.com/_ts/consent")
+        // The fixture records no runtime TLS metadata, so the serving origin
+        // the same-origin check compares against resolves to plain HTTP.
+        .header(header::ORIGIN, "http://test-publisher.example.com")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(cookie) = cookie {
+        req = req.header(header::COOKIE, cookie);
+    }
+    req.body(Body::from(snapshot.to_string()))
+        .expect("should construct consent update request")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn consent_update_tombstones_the_native_row_from_the_posted_snapshot() {
+    // Synthetic GPP fixtures only: a permissive US National string in the
+    // cookies and a sale opt-out in the posted snapshot.
+    const COOKIE_GRANT: &str = "DBABLA~BVQqAAAAAgA.QA";
+    const SNAPSHOT_OPT_OUT: &str = "DBABRg~BVVVVVVVVWA.AA";
+    let store = Store::default();
+    let seeded = call(
+        &allowed_router(store.clone()),
+        request(Method::GET, "/article", None),
+    )
+    .await;
+    let ec = ec_cookie(&seeded).expect("should issue EC after confirmed persistence");
+    let regulated = router(
+        store.clone(),
+        Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
+    );
+
+    let response = call(
+        &regulated,
+        consent_update(
+            &json!({ "gppString": SNAPSHOT_OPT_OUT, "applicableSections": [9] }),
+            Some(&format!("ts-ec={ec}; __gpp={COOKIE_GRANT}; __gpp_sid=7")),
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        204,
+        "should acknowledge the persisted withdrawal"
+    );
+    assert_eq!(
+        ec_cookie(&response).as_deref(),
+        Some(""),
+        "should expire the EC cookie"
+    );
+    let row: serde_json::Value = serde_json::from_slice(
+        &store
+            .lookup(&ec)
+            .await
+            .expect("should read tombstone")
+            .expect("should retain tombstone")
+            .body,
+    )
+    .expect("should decode tombstone");
+    assert_eq!(
+        row["consent"]["ok"], false,
+        "should tombstone from the posted snapshot, not the permissive cookies"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn consent_update_grant_without_identity_does_not_mint() {
+    let store = Store::default();
+    let response = call(
+        &allowed_router(store.clone()),
+        consent_update(
+            &json!({ "gppString": "DBABLA~BVQqAAAAAgA.QA", "applicableSections": [7] }),
+            None,
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status(), 204, "should acknowledge the grant");
+    assert!(
+        ec_cookie(&response).is_none(),
+        "should not mint an EC cookie from a consent update"
+    );
+    assert!(store.is_empty().await, "should not persist an identity row");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_mint() {
     let store = Store::default();
     for geo in [
@@ -536,6 +659,57 @@ async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_m
     assert!(
         ec_cookie(&call(&app, request(Method::GET, "/article", None)).await).is_none(),
         "uncertain writes must not issue phantom identities"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integration_route_navigation_does_not_mint() {
+    let mut settings = settings();
+    settings.auction.providers.insert(
+        "aps-main".parse().expect("should parse APS provider ID"),
+        trusted_server_core::auction::ProviderConfig {
+            allow_insecure_http: false,
+            protocol: "openrtb-2.6".to_string(),
+            profile: "aps".to_string(),
+            endpoint: "https://aps.example/e/pb/bid".to_string(),
+            timeout_ms: None,
+            routing: trusted_server_core::auction::RoutingMode::AllEligible,
+            notifications: trusted_server_core::auction::NotificationConfig::default(),
+            profile_config: "{\"account_id\":\"example-account\"}"
+                .parse()
+                .expect("should parse APS profile config"),
+        },
+    );
+    let store = Store::default();
+    let app = router_with_settings(
+        settings,
+        store.clone(),
+        Some(GeoInfo::country_region("AU", None)),
+    );
+    let response = call(
+        &app,
+        request(Method::GET, "/integrations/aps/renderer", None),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        200,
+        "should dispatch the consented browser navigation to the integration route"
+    );
+    assert!(
+        ec_cookie(&response).is_none(),
+        "integration routes must not issue an identity"
+    );
+    assert!(
+        store.is_empty().await,
+        "integration routes must not write identity rows"
+    );
+    // Control: the same app and request shape mint on a publisher page, so the
+    // absence above comes from the route boundary, not from consent or setup.
+    let publisher = call(&app, request(Method::GET, "/article", None)).await;
+    assert!(
+        ec_cookie(&publisher).is_some(),
+        "should mint on an eligible publisher navigation"
     );
 }
 

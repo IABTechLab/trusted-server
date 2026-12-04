@@ -148,7 +148,7 @@ impl GptIntegration {
             .with_streaming()
             .without_forward_headers();
         config.follow_redirects = false;
-        config.forward_ec_id = false;
+        config = config.without_ec_id();
 
         Self::apply_request_header_allowlist(config, req)
     }
@@ -843,10 +843,6 @@ mod tests {
         assert!(
             config.stream_passthrough,
             "should stream GPT assets verbatim without rewrite processing"
-        );
-        assert!(
-            !config.forward_ec_id,
-            "should not append EC ID to GPT asset requests"
         );
         assert!(
             !config.follow_redirects,

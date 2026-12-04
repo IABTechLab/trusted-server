@@ -84,14 +84,15 @@ TOML file.
 **Error Message:**
 
 ```
-provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], with a host and no credentials or fragment
+provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment
 ```
 
 **Cause:** Malformed auction provider endpoint.
 
 **Solution:** Configure an absolute HTTPS endpoint with a host and no embedded
 credentials or fragment. Plain HTTP is accepted only for `127.0.0.1` and
-`[::1]`, which local test bidders use:
+`[::1]`, which local test bidders use, or when that provider sets
+`allow_insecure_http = true` for an approved demo or test endpoint:
 
 ```toml
 # ❌ Wrong
@@ -192,7 +193,8 @@ failure codes and no URL.
 **Solution:**
 
 - Verify the provider endpoint is HTTPS, reachable from the edge, and serves a
-  valid certificate; origin TLS is always verified
+  valid certificate under the selected adapter and platform's TLS policy;
+  `proxy.certificate_check` does not change that policy
 - Read the outbound status and kind in the warning's report, and its
   `outbound provider failure detail` line when it has one
 - On Fastly, check the service's dynamic backend use. Fastly allows 200
@@ -693,7 +695,7 @@ Warning: viceroy version mismatch
 **Solution:**
 
 ```bash
-cargo install viceroy --version 0.21.0 --locked --force
+cargo install viceroy --version 0.22.0 --locked --force
 ```
 
 ---

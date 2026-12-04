@@ -1120,7 +1120,7 @@ mod tests {
         let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id));
         let req = Request::builder()
             .method("POST")
-            .uri("https://test-publisher.com/auction")
+            .uri("https://publisher.example.com/auction")
             .body(EdgeBody::from(
                 serde_json::to_vec(&json!({
                     "adUnits": [
@@ -1164,8 +1164,15 @@ mod tests {
             &mut ec_context,
             Some(&graph),
             &registry,
-            None,
-            &crate::ec::sharedid::SharedIdRequest::with_value_for_test("shared-cookie-id"),
+            &crate::ec::finalize::FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &crate::ec::sharedid::SharedIdRequest::with_value_for_test(
+                    "shared-cookie-id",
+                ),
+                now: Some(crate::ec::eid_types::UnixSeconds::new(
+                    crate::ec::current_timestamp(),
+                )),
+            },
             &mut response,
         )
         .await;
@@ -1215,7 +1222,7 @@ mod tests {
         ec_context.set_eid_sync_source(crate::ec::EidSyncSource::Auction);
         let req = Request::builder()
             .method("POST")
-            .uri("https://test-publisher.com/auction")
+            .uri("https://publisher.example.com/auction")
             .body(EdgeBody::from(
                 serde_json::to_vec(&json!({
                     "adUnits": [
@@ -1260,8 +1267,14 @@ mod tests {
             &mut ec_context,
             Some(&graph),
             &registry,
-            None, // No `ts-eids` cookie on this request at all.
-            &crate::ec::sharedid::SharedIdRequest::default(),
+            &crate::ec::finalize::FinalizeRequest {
+                // No `ts-eids` cookie on this request at all.
+                eids_cookie: None,
+                sharedid: &crate::ec::sharedid::SharedIdRequest::default(),
+                now: Some(crate::ec::eid_types::UnixSeconds::new(
+                    crate::ec::current_timestamp(),
+                )),
+            },
             &mut response,
         )
         .await;
@@ -1304,7 +1317,7 @@ mod tests {
         });
         let req = Request::builder()
             .method("POST")
-            .uri("https://test-publisher.com/auction")
+            .uri("https://publisher.example.com/auction")
             .body(EdgeBody::from(
                 serde_json::to_vec(&body).expect("should serialize body"),
             ))
@@ -1858,7 +1871,7 @@ mod tests {
         });
         let req = Request::builder()
             .method("POST")
-            .uri("https://test-publisher.com/auction")
+            .uri("https://publisher.example.com/auction")
             .body(EdgeBody::from(
                 serde_json::to_vec(&body).expect("should serialize body"),
             ))
@@ -2369,7 +2382,7 @@ mod tests {
         });
         let req = Request::builder()
             .method("POST")
-            .uri("https://test-publisher.com/auction")
+            .uri("https://publisher.example.com/auction")
             .header("cookie", format!("{COOKIE_TS_EIDS}={encoded_cookie}"))
             .body(EdgeBody::from(
                 serde_json::to_vec(&body).expect("should serialize body"),

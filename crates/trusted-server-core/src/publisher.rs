@@ -64,8 +64,8 @@ use crate::cache_policy::{
 };
 use crate::consent::{consent_allows_server_side_auction, gate_eids_by_consent};
 use crate::constants::{COOKIE_TS_EIDS, HEADER_X_COMPRESS_HINT};
-use crate::cookies::handle_request_cookies;
 use crate::cookies::template_cache_policy::{TemplateCookieDecision, evaluate_cookie_policy};
+use crate::cookies::{handle_request_cookies, strip_cookie_by_name};
 use crate::creative_opportunities::{
     AdStackGateInput, AssemblyMode, CreativeOpportunitiesConfig, RuntimeAdStackExpected,
     evaluate_ad_stack_gate,
@@ -4451,13 +4451,76 @@ fn origin_fetch_error(error: EdgeError) -> Report<TrustedServerError> {
     )
 }
 
+/// Path of the namespace Trusted Server owns on every publisher host.
+const TRUSTED_SERVER_NAMESPACE: &[u8] = b"/_ts";
+
+/// Maximum percent-decoding rounds [`reaches_trusted_server_namespace`] applies.
+///
+/// Bounds the work a `%25`-chained path can force while still reaching the
+/// fixed point of any separator encoding a proxy chain would plausibly decode.
+const MAX_NAMESPACE_DECODE_ROUNDS: usize = 4;
+
+/// Returns whether `path` is [`TRUSTED_SERVER_NAMESPACE`] itself or lies
+/// beneath it, as sent or after any bounded number of percent-decoding rounds.
+///
+/// A proxy or origin may decode the path, so `/%5Fts/x` and `/_ts%2Fx` are
+/// judged by what they decode to, and `/_ts%252Fx` by its second decoding.
+/// Decoding works on bytes, so an escape elsewhere in the path that is not
+/// valid UTF-8 does not hide the prefix. Publisher paths that only look
+/// similar, such as `/_tsx`, `/_ts-foo`, and `/articles/_ts/x`, do not match.
+fn reaches_trusted_server_namespace(path: &str) -> bool {
+    let mut current = Cow::Borrowed(path.as_bytes());
+    for _ in 0..MAX_NAMESPACE_DECODE_ROUNDS {
+        if is_trusted_server_namespace(&current) {
+            return true;
+        }
+        if !current.contains(&b'%') {
+            return false;
+        }
+        let decoded = urlencoding::decode_binary(&current).into_owned();
+        // Remaining `%` sequences that are not escapes make this a fixed point.
+        if decoded == *current {
+            return false;
+        }
+        current = Cow::Owned(decoded);
+    }
+    is_trusted_server_namespace(&current)
+}
+
+/// Returns whether `path`, as given, is [`TRUSTED_SERVER_NAMESPACE`] itself or
+/// lies beneath it.
+fn is_trusted_server_namespace(path: &[u8]) -> bool {
+    path.strip_prefix(TRUSTED_SERVER_NAMESPACE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+}
+
+/// Builds the local `404` for a `/_ts/` path that no route handles.
+fn unrouted_namespace_response() -> Response<EdgeBody> {
+    let body = serde_json::json!({ "error": "not found" }).to_string();
+    let mut response = Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(EdgeBody::from(body))
+        .expect("should build the unrouted namespace response");
+    enforce_terminal_private_cache_privacy(&mut response);
+    response
+}
+
 /// Proxies requests to the publisher's origin server.
+///
+/// Trusted Server owns the `/_ts/` namespace: a request for a `/_ts/` path
+/// that no route handles is answered locally on every adapter and never
+/// reaches the publisher origin. Such a path, matched on its percent-decoded
+/// form, returns the local `404` without dispatching an auction, reading the
+/// template cache, or contacting the origin.
 ///
 /// Returns a [`PublisherResponse`] indicating how the response should be sent:
 /// - [`PublisherResponse::Stream`]: processable content with supported
 ///   encodings and no full-document buffering requirement
 /// - [`PublisherResponse::Buffered`]: non-processable content, unsupported
-///   encodings, `204/205`, or range-associated HTML, unmodified
+///   encodings, `204/205`, or range-associated HTML, unmodified, and the
+///   local `404` for an unrouted `/_ts/` path
 ///
 /// The response travels with the [`OutboundScopeOwner`] of its outbound work:
 /// the dispatched auction batch and the origin body. The owner is created
@@ -4482,6 +4545,12 @@ pub async fn handle_publisher_request(
     origin: PublisherOriginOptions,
 ) -> Result<(PublisherResponse, OutboundScopeOwner), Report<TrustedServerError>> {
     let owner = OutboundScopeOwner::response_body();
+    if reaches_trusted_server_namespace(req.uri().path()) {
+        return Ok((
+            PublisherResponse::Buffered(unrouted_namespace_response()),
+            owner,
+        ));
+    }
     auction
         .integration_registry
         .ensure_async_html_finish_allowed(settings)?;
@@ -4805,6 +4874,12 @@ pub async fn handle_publisher_request(
     // legacy path never sets it. Either way it is an internal edge signal that
     // must not leak to publisher backends.
     req.headers_mut().remove("fastly-ssl");
+    // `ts-eids` was already read from `cookie_jar` above. Unless the operator
+    // opts in, it stays out of the origin request so it cannot push the
+    // origin's `Cookie` header past its size limit (#1726).
+    if !settings.ec.forward_eids_cookie_to_origin {
+        strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS);
+    }
     // The template cache key is built here, before the request is consumed, because every field
     // is request-derived and this is the last point where the request is in hand.
     //
@@ -13126,6 +13201,53 @@ mod tests {
             assert_eq!(warm_brotli_decoded, warm_identity_body);
         }
 
+        /// The `Cookie` fields the origin receives for a request carrying
+        /// `ts-eids` beside other first-party cookies.
+        async fn origin_cookies_with_eids_cookie(
+            forward_eids_cookie_to_origin: bool,
+        ) -> Vec<String> {
+            let stub = PublisherUpstream::new();
+            let cache = Arc::new(MemoryTemplateCache::default());
+            let mut settings = settings_with_mode("inline");
+            settings.ec.forward_eids_cookie_to_origin = forward_eids_cookie_to_origin;
+            let settings = Arc::new(settings);
+            let services = services(&stub, Arc::clone(&cache));
+            queue_shareable_html(&stub);
+            let mut request = navigation_request();
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_static("session=1; ts-eids=W10; euconsent-v2=example"),
+            );
+
+            run(&settings, &services, request).await;
+
+            stub.origin_headers()
+                .first()
+                .expect("should send one origin request")
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(header::COOKIE.as_str()))
+                .map(|(_, value)| value.clone())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn origin_request_omits_eids_cookie_by_default() {
+            assert_eq!(
+                origin_cookies_with_eids_cookie(false).await,
+                vec!["session=1; euconsent-v2=example"],
+                "should strip ts-eids from the origin request and keep the other cookies"
+            );
+        }
+
+        #[tokio::test]
+        async fn origin_request_keeps_eids_cookie_when_the_operator_opts_in() {
+            assert_eq!(
+                origin_cookies_with_eids_cookie(true).await,
+                vec!["session=1; ts-eids=W10; euconsent-v2=example"],
+                "should forward the Cookie header unchanged when forwarding is on"
+            );
+        }
+
         #[tokio::test]
         async fn esi_unsupported_reader_encoding_still_injects_tsjs() {
             let stub = PublisherUpstream::new();
@@ -15345,8 +15467,13 @@ mod tests {
                         &mut ec_context,
                         Some(&graph),
                         &partners,
-                        None,
-                        &crate::ec::sharedid::SharedIdRequest::default(),
+                        &crate::ec::finalize::FinalizeRequest {
+                            eids_cookie: None,
+                            sharedid: &crate::ec::sharedid::SharedIdRequest::default(),
+                            now: Some(crate::ec::eid_types::UnixSeconds::new(
+                                crate::ec::current_timestamp(),
+                            )),
+                        },
                         &mut response,
                     )
                     .await;
@@ -29670,6 +29797,82 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 response_decoding: ResponseDecoding::Original,
                 cache_policy: OutboundCachePolicy::PlatformDefault,
             });
+        }
+
+        #[tokio::test]
+        async fn unrouted_trusted_server_paths_are_answered_locally() {
+            let fixture = OriginFixture::new(create_test_settings());
+
+            for path in [
+                "/_ts",
+                "/_ts/",
+                "/_ts/api/v1/batch-sync",
+                "/_ts/api/v1/unknown",
+                "/%5Fts/api/v1/unknown",
+                "/%5fts/api/v1/unknown",
+                "/_ts%2Fapi/v1/unknown",
+                "/_ts%2fapi/v1/unknown",
+                "/_ts%252Fapi/v1/unknown",
+                "/%255Fts/api/v1/unknown",
+                "/%5Fts/api/v1/unknown%FF",
+                "/_ts%2Fapi/v1/unknown%FF",
+            ] {
+                let response = fixture
+                    .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should answer {path} locally: {error:?}"));
+
+                assert_eq!(
+                    (
+                        response.status(),
+                        response.headers().get(header::CONTENT_TYPE).cloned(),
+                        response.headers().get(header::CACHE_CONTROL).cloned(),
+                    ),
+                    (
+                        StatusCode::NOT_FOUND,
+                        Some(HeaderValue::from_static("application/json")),
+                        Some(HeaderValue::from_static("no-store, private")),
+                    ),
+                    "should answer {path} with a private JSON 404"
+                );
+            }
+            fixture.origin.assert_no_requests();
+        }
+
+        #[tokio::test]
+        async fn trusted_server_namespace_look_alikes_reach_the_publisher_origin() {
+            let fixture = OriginFixture::new(create_test_settings());
+            let paths = ["/_tsx", "/_ts-foo", "/articles/_ts/x", "/%5Ftsx"];
+
+            for path in paths {
+                fixture.reply(
+                    Method::GET,
+                    path,
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("content-type", "text/plain")
+                        .body("served by origin"),
+                );
+                let response = fixture
+                    .buffered(request(Method::GET, path), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should forward {path}: {error:?}"));
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "should answer {path} from the publisher origin"
+                );
+            }
+            assert_eq!(
+                fixture
+                    .origin
+                    .requests()
+                    .iter()
+                    .map(RecordedRequest::method_and_path)
+                    .collect::<Vec<_>>(),
+                paths.map(|path| format!("GET {path}")),
+                "should forward every publisher look-alike to the origin"
+            );
         }
 
         #[tokio::test]

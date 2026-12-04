@@ -678,7 +678,8 @@ impl EcContext {
     }
 
     /// Whether this request still holds its page-load write permit.
-    pub(crate) fn has_navigation_permit(&self) -> bool {
+    #[must_use]
+    pub fn has_navigation_permit(&self) -> bool {
         self.navigation_permit.0.is_some()
     }
 
@@ -873,7 +874,8 @@ pub fn current_timestamp() -> u64 {
 ///
 /// Use this instead of [`current_timestamp`] when a fallback could authorize
 /// a time-bounded correctness decision.
-pub(crate) fn checked_current_timestamp() -> Option<u64> {
+#[must_use]
+pub fn checked_current_timestamp() -> Option<u64> {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -912,6 +914,31 @@ mod tests {
             source: ConsentSource::Cookie,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn generate_if_needed_completes_under_futures_block_on() {
+        // Fastly's dispatch runs under `futures::executor::block_on`, which
+        // panics if an awaited step nests a second blocking executor. Tokio
+        // tests tolerate that nesting.
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let mut ec = EcContext::new_for_test_with_ip(
+                None,
+                granting_consent(),
+                Some("192.0.2.7".to_owned()),
+            );
+            let graph = KvIdentityGraph::in_memory("gen");
+
+            ec.generate_if_needed(&settings, Some(&graph))
+                .await
+                .expect("should generate under a blocking executor");
+
+            assert!(
+                ec.take_pending_entry().is_some(),
+                "should hold the generated EC row for finalize under a blocking executor"
+            );
+        });
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1074,8 +1101,13 @@ mod tests {
             &mut ec,
             None,
             &registry::PartnerRegistry::empty(),
-            None,
-            &crate::ec::sharedid::SharedIdRequest::default(),
+            &crate::ec::finalize::FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &crate::ec::sharedid::SharedIdRequest::default(),
+                now: Some(crate::ec::eid_types::UnixSeconds::new(
+                    crate::ec::current_timestamp(),
+                )),
+            },
             &mut response,
         )
         .await;

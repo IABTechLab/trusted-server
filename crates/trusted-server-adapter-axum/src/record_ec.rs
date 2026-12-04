@@ -8,22 +8,25 @@ use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
 
 pub(crate) const STORE_ID: &str = "trusted_server_kv";
 
+const UNPREPARED_STORE: &str = "configured EC record store is not prepared; \
+    declare it at native boot before provider preparation";
+
 fn declared() -> Result<bool, EdgeError> {
-    match std::env::var("TS_EC_DYNAMODB_ENABLED") {
+    match trusted_server_core::runtime_env!("TRUSTED_SERVER__EC_DYNAMODB_ENABLED") {
         Err(std::env::VarError::NotPresent) => {}
         Ok(value) if value == "false" => {}
         _ => {
             return Err(EdgeError::validation(
-                "legacy TS_EC_DYNAMODB_ENABLED is obsolete; declare TS_EC_RECORDS_ENABLED and select an EdgeZero record binding",
+                "legacy TRUSTED_SERVER__EC_DYNAMODB_ENABLED is obsolete; declare TRUSTED_SERVER__EC_RECORDS_ENABLED and select an EdgeZero record binding",
             ));
         }
     }
-    match std::env::var("TS_EC_RECORDS_ENABLED") {
+    match trusted_server_core::runtime_env!("TRUSTED_SERVER__EC_RECORDS_ENABLED") {
         Err(std::env::VarError::NotPresent) => Ok(false),
         Ok(value) if value == "false" => Ok(false),
         Ok(value) if value == "true" => Ok(true),
         _ => Err(EdgeError::validation(
-            "invalid TS_EC_RECORDS_ENABLED declaration",
+            "invalid TRUSTED_SERVER__EC_RECORDS_ENABLED declaration",
         )),
     }
 }
@@ -50,8 +53,10 @@ pub(crate) fn acquire(
     stores: &PreparedStores,
     store_id: &str,
 ) -> Result<RecordEcKvStore, EdgeError> {
-    let handle = stores.kv().and_then(|registry| registry.named_ref(store_id))
-        .ok_or_else(|| EdgeError::validation("configured EC record store is not prepared; declare it at native boot before provider preparation"))?;
+    let handle = stores
+        .kv()
+        .and_then(|registry| registry.named_ref(store_id))
+        .ok_or_else(|| EdgeError::validation(UNPREPARED_STORE))?;
     acquire_handle(store_id, handle)
 }
 

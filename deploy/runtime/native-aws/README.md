@@ -6,7 +6,13 @@ references: `TS_NATIVE_PROVIDER_IMAGE` supplies the application binary and input
 manifest; `TS_NATIVE_RUNTIME_IMAGE` supplies the Debian 13 runtime. The wrapper
 neither builds TS nor provisions infrastructure. An accepted reference must name
 the image whose inputs and runtime checks were actually reviewed; syntax alone
-is not qualification.
+is not qualification. Build with BuildKit: only BuildKit reads the
+Dockerfile-specific `Dockerfile.dockerignore`, which admits just the entrypoint.
+
+The `ts.native.provider-image` and `ts.native.runtime-image` labels record the
+two input digests, not the whole image. The build updates and installs Debian
+packages from the mirror at build time, so two builds from the same inputs can
+differ. Review and deploy the built wrapper image by its own digest.
 
 For the [unified AWS example](../../examples/native-aws-workload/README.md), the
 provider binary must include
@@ -14,31 +20,35 @@ provider binary must include
 wrapper does not compile or enable those providers. EC storage comes from the
 published app-config `[ec.storage]`, not the wrapper's store-binding TOML.
 
-The image runs as UID/GID10001. `/run/trusted-server` must be an owned, writable
-private mount. Its declared volume does not establish ownership on an ECS task
-volume; that remains a deployment check. Keep the root filesystem read-only and
-provide required writable temporary storage when selecting that runtime mode.
+The image runs as UID/GID 10001. `/run/trusted-server` must be an owned,
+writable private mount. Its declared volume does not establish ownership on an
+ECS task volume; that remains a deployment check. Keep the root filesystem
+read-only and provide required writable temporary storage when selecting that
+runtime mode.
 
 `TS_NATIVE_BINDINGS_TOML` contains provider identifiers/references, never secret
-values. The entrypoint publishes it as a literal0600 file under the private
-runtime directory. Optional `TS_NATIVE_GEO_PROFILE_TOML` is published the same
+values. The entrypoint publishes it as a literal 0600 file under the private
+runtime directory and requires `EDGEZERO__STORE_BINDINGS_FILE` to name that
+published file. Optional `TS_NATIVE_GEO_PROFILE_TOML` is published the same
 way. Empty explicitly selected Geo input fails rather than selecting Off. With
 no profile content, inherited pointers cannot enable Geo. The application owns
 validation of both formats.
 
-For shared EC records, supply `TS_EC_RECORDS_ENABLED=true` before the application
-starts. The wrapper passes this declaration through unchanged; it does not infer
-or enable it by parsing the binding file. The application declares the stable
-layout before EdgeZero prepares `kv.trusted_server_kv`. Published application
-configuration then selects `ec.storage.provider="records"` and logical
-`store="trusted_server_kv"`, while the native binding selects
+For shared EC records, supply `TRUSTED_SERVER__EC_RECORDS_ENABLED=true` before
+the application starts. The wrapper passes this declaration through unchanged;
+it does not infer or enable it by parsing the binding file. The application
+declares the stable layout before EdgeZero prepares `kv.trusted_server_kv`.
+Published application configuration then selects `ec.storage.provider="records"`
+and logical `store="trusted_server_kv"`, while the native binding selects
 `aws-dynamodb-records` or `celld-records`. Endpoint, table/namespace and access
 configuration belong to the binding, not to `ec.storage` or image arguments.
-Legacy `TS_EC_DYNAMODB_ENABLED` selection is obsolete and the app rejects it.
+Legacy `TRUSTED_SERVER__EC_DYNAMODB_ENABLED` selection is obsolete and the app
+rejects it.
 
-After publication the wrapper removes those input-content variables and the
-local-provider directory defaults, then execs the application. It never sources
-or evaluates TOML. SIGTERM reaches the application directly. AWS credentials and
+After publication the wrapper removes those input-content variables and any
+task-supplied local-provider directories, then execs the application. The
+wrapper supports remote config and secret stores only. It never sources or
+evaluates TOML. SIGTERM reaches the application directly. AWS credentials and
 referenced secret values belong to the selected runtime providers, not build
 arguments or public examples.
 

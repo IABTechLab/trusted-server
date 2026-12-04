@@ -18,12 +18,14 @@ use trusted_server_core::auction::{
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 use trusted_server_core::constants::COOKIE_TS_EIDS;
+use trusted_server_core::cookies::extract_cookie_value;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
 use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
 use trusted_server_core::ec::batch_sync::answer_batch_sync_locally;
 use trusted_server_core::ec::consent::ec_consent_withdrawn;
 use trusted_server_core::ec::device::DeviceSignals;
-use trusted_server_core::ec::finalize::ec_finalize_response;
+use trusted_server_core::ec::eid_types::UnixSeconds;
+use trusted_server_core::ec::finalize::{FinalizeRequest, ec_finalize_response};
 use trusted_server_core::ec::identify::answer_identify_locally;
 use trusted_server_core::ec::identify::{cors_preflight_identify, handle_identify};
 use trusted_server_core::ec::kv::KvIdentityGraph;
@@ -31,9 +33,10 @@ use trusted_server_core::ec::kv_backend::EcKvStore;
 use trusted_server_core::ec::page_load::NavigationPermit;
 use trusted_server_core::ec::registry::PartnerRegistry;
 use trusted_server_core::ec::sharedid::SharedIdRequest;
-use trusted_server_core::ec::{EcContext, EidSyncSource};
+use trusted_server_core::ec::{EcContext, EidSyncSource, checked_current_timestamp};
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
+use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
 use trusted_server_core::http_util::is_navigation_request;
 use trusted_server_core::integrations::{
     IntegrationRegistry, ProxyDispatchInput, RequestFilterRegistryInput,
@@ -91,13 +94,14 @@ pub(crate) fn build_state_with_settings(
 }
 
 fn build_state_with_services(
-    settings: Settings,
+    mut settings: Settings,
     services: Option<RuntimeServices>,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
     settings
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Native)?;
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Axum")?;
+    settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
@@ -123,6 +127,11 @@ impl AppState {
         S: EcKvStore + Clone + Send + Sync + 'static,
     {
         self.ec_graph = Some(Arc::new(move || KvIdentityGraph::new(store.clone())));
+        // Native persistence arrives after the registry is built; advertise it
+        // so the Sourcepoint module enables consent sync.
+        self.registry = Arc::new(
+            IntegrationRegistry::clone(&self.registry).with_identity_graph_available(true),
+        );
     }
 
     fn identity_graph(&self) -> Option<KvIdentityGraph> {
@@ -197,9 +206,11 @@ where
 /// Mirrors the Fastly entry point: `EcContext::default()` leaves jurisdiction
 /// Unknown, which fails the auction consent gate closed even for consented
 /// users. Geo comes from the immutable managed request snapshot. Off, untrusted
-/// or unavailable results remain Unknown unless real consent supplies it. A
-/// malformed EC cookie fails closed before dispatch rather than silently
-/// substituting a context. Consent decoding remains owned by core.
+/// or unavailable results remain Unknown unless real consent supplies it.
+/// Consent decoding remains owned by core, which ignores a malformed `ts-ec`
+/// value. `execute_handler` has already run `gpt_diagnostics::prepare_request`,
+/// which drops non-UTF-8 `Cookie` fields, so a cookie read error here is
+/// defensive. It fails closed rather than substituting a context, as on Fastly.
 fn build_ec_context(
     state: &AppState,
     services: &RuntimeServices,
@@ -234,17 +245,6 @@ fn native_browser_signals(req: &Request) -> (DeviceSignals, bool) {
     (signals, browser)
 }
 
-fn cookie_value(req: &Request, name: &str) -> Option<String> {
-    req.headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(key, _)| key.trim() == name)
-        .map(|(_, value)| value.trim().to_owned())
-}
-
 struct NativeEcRequest {
     context: EcContext,
     graph: Option<KvIdentityGraph>,
@@ -266,7 +266,7 @@ impl NativeEcRequest {
             context,
             graph: state.identity_graph(),
             browser,
-            eids_cookie: cookie_value(req, COOKIE_TS_EIDS),
+            eids_cookie: extract_cookie_value(req, COOKIE_TS_EIDS),
             sharedid: SharedIdRequest::from_request(
                 state.identity.sharedid_storage().cookie_name(),
                 req,
@@ -280,13 +280,23 @@ impl NativeEcRequest {
             .graph
             .as_ref()
             .filter(|_| self.browser || ec_consent_withdrawn(self.context.consent()));
+        // Only a navigation with an eligible response uses the request time, so
+        // other responses never read the clock or log its failure.
+        let now = (self.context.has_navigation_permit()
+            && !NavigationPermit::is_redirect(response.status()))
+        .then(checked_current_timestamp)
+        .flatten()
+        .map(UnixSeconds::new);
         ec_finalize_response(
             &state.settings,
             &mut self.context,
             graph,
             &state.partners,
-            self.eids_cookie.as_deref(),
-            &self.sharedid,
+            &FinalizeRequest {
+                eids_cookie: self.eids_cookie.as_deref(),
+                sharedid: &self.sharedid,
+                now,
+            },
             &mut response,
         )
         .await;
@@ -519,6 +529,9 @@ fn named_routes() -> [NamedRoute; 17] {
     [
         NamedRoute {
             path: trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH,
+            // Claim every method so non-POST requests reach
+            // `prepare_consent_update` and get a local 405 with `Allow: POST`
+            // instead of falling through to the publisher proxy.
             primary_methods: &[
                 Method::GET,
                 Method::POST,
@@ -658,11 +671,11 @@ fn named_route_handler(
                         handle_verify_signature(&state.settings, &services, req).await
                     }
                     NamedRouteHandler::CachePurgeNotSupported => {
-                        // The Axum dev server has no template cache to purge. 501 rather
+                        // The Axum adapter has no template cache to purge. 501 rather
                         // than a fallthrough 404, so a CMS webhook can tell "not supported
                         // here" from "endpoint does not exist".
                         let body = edgezero_core::body::Body::from(
-                            "Template cache purge is not supported on the Axum dev server.\n\
+                            "Template cache purge is not supported on the Axum adapter.\n\
                              Use the Fastly adapter (via Viceroy or deployed) to purge.\n",
                         );
                         let mut resp = Response::new(body);
@@ -674,11 +687,11 @@ fn named_route_handler(
                         Ok(resp)
                     }
                     NamedRouteHandler::AdminNotSupported => {
-                        // Config/secret-store writes are backed by read-only env vars on the
-                        // Axum dev server. Returning 501 is clearer than failing on the first
-                        // store write.
+                        // Axum serves config and secrets from read-only snapshots taken at
+                        // startup. Returning 501 is clearer than failing on the first store
+                        // write.
                         let body = edgezero_core::body::Body::from(
-                            "Admin key management is not supported on the Axum dev server.\n\
+                            "Admin key management is not supported on the Axum adapter.\n\
                              Use the Fastly adapter (via Viceroy or deployed) to rotate or deactivate keys.\n",
                         );
                         let mut resp = Response::new(body);
@@ -733,7 +746,8 @@ fn named_route_handler(
                         }
                     }
                     NamedRouteHandler::FirstPartyProxy => {
-                        handle_first_party_proxy(&state.settings, &services, req).await
+                        let ec = build_ec_context(&state, &services, &req)?;
+                        handle_first_party_proxy(&state.settings, &services, &ec, req).await
                     }
                     NamedRouteHandler::FirstPartyClick => {
                         handle_first_party_click(&state.settings, &services, req).await
@@ -766,6 +780,14 @@ fn publisher_fallback_methods() -> [Method; 7] {
     ]
 }
 
+/// Returns a [`RouterService`] that preserves probes and returns generic 503s on ordinary routes.
+///
+/// The native initializer logs the cause before installing this error-independent
+/// policy with the adapter's existing publisher method set.
+pub(crate) fn startup_error_router() -> RouterService {
+    startup_unavailable_router(&publisher_fallback_methods())
+}
+
 // ---------------------------------------------------------------------------
 // TrustedServerApp
 // ---------------------------------------------------------------------------
@@ -784,7 +806,8 @@ impl Hooks for TrustedServerApp {
     }
 
     fn routes() -> Result<RouterService, EdgeError> {
-        // The prepared-store initializer installs the complete router before listening.
+        // The prepared-store initializer installs the complete router, or the
+        // failure router when initialization fails, before listening.
         Ok(RouterService::builder().build())
     }
 
@@ -942,10 +965,13 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
                 );
             }
         })
-        .pre_dispatch_hook_arc(Arc::new(TracePreDispatchHook::new(
-            Arc::clone(&state.settings),
-            Arc::new(move |request| trace_metadata(&trace_state, request)),
-        )))
+        .pre_dispatch_hook(ProbePreDispatchHook::new(
+            StartupState::Ready,
+            Some(Arc::new(TracePreDispatchHook::new(
+                Arc::clone(&state.settings),
+                Arc::new(move |request| trace_metadata(&trace_state, request)),
+            ))),
+        ))
         // Outermost middleware: strips the configured trusted-client-IP
         // headers before anything else sees the request. Must stay first —
         // any middleware registered ahead of it would observe the
@@ -953,16 +979,6 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         .middleware(SanitizeRequestMiddleware::new(Arc::clone(&state.settings)))
         .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
         .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
-
-    router = router.route("/health", Method::GET, |_ctx: RequestContext| async {
-        Ok::<Response, EdgeError>(
-            edgezero_core::http::response_builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))
-                .body(edgezero_core::body::Body::from("ok"))
-                .expect("should build health response"),
-        )
-    });
 
     // The core identity app registers `GET` on the admin EC and EIDs lookups;
     // without a record store, admin EC lookup answers 501. Their other methods
@@ -1444,5 +1460,71 @@ mod trace_dispatch_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_contract_tests {
+    use super::*;
+
+    #[test]
+    fn startup_failure_matrix_preserves_liveness_without_disclosure() {
+        futures::executor::block_on(async {
+            let router = startup_error_router();
+            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            edgezero_core::http::request_builder()
+                                .method(method)
+                                .uri(path)
+                                .body(edgezero_core::body::Body::empty())
+                                .expect("should construct startup request"),
+                        )
+                        .await
+                        .expect("should serve startup response");
+                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                    assert_eq!(
+                        response.status().as_u16(),
+                        if live { 200 } else { 503 },
+                        "should classify {method} {path}"
+                    );
+                    assert_eq!(
+                        response.headers()["cache-control"],
+                        "no-store",
+                        "should prevent startup caching"
+                    );
+                    assert_eq!(
+                        response.headers()["content-type"],
+                        if live {
+                            "text/plain"
+                        } else {
+                            "text/plain; charset=utf-8"
+                        },
+                        "should preserve startup content type"
+                    );
+                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                        assert!(!response.headers().contains_key(name), "should omit {name}");
+                    }
+                    let body = response
+                        .into_body()
+                        .into_bytes()
+                        .expect("should read startup body");
+                    let expected: &[u8] = if method == "HEAD" {
+                        b""
+                    } else if live {
+                        b"ok"
+                    } else {
+                        b"Service Unavailable\n"
+                    };
+                    assert_eq!(
+                        body.as_ref(),
+                        expected,
+                        "should emit exact safe body for {method} {path}"
+                    );
+                }
+            }
+        });
     }
 }

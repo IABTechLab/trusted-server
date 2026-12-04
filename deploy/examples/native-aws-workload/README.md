@@ -73,7 +73,7 @@ Scope writes to installation resource ARNs, DNS names, prefixes and supported ta
 
 The workload creates separate task and execution roles with the policies in `iam.tf`. In publisher-preserving CloudFront mode, the deployment principal needs `secretsmanager:GetSecretValue` for the exact configured forwarder ARN/version and any required KMS decryption. Other application values and the Agent token remain runtime-only reads; they do not enter Terraform. Secret seeding, browser credential retrieval, certificates, state infrastructure and permission-boundary ownership can remain with separate owners. Existing SCP, boundary, resource and endpoint-policy denies still apply.
 
-See [S3 backend permissions](https://developer.hashicorp.com/terraform/language/backend/s3#s3-bucket-permissions) and [IAM PassRole](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html).
+See [S3 backend permissions](https://developer.hashicorp.com/terraform/language/backend/s3#s3-bucket-permissions) and [IAM PassRole](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html). <!-- allow-domain: developer.hashicorp.com, docs.aws.amazon.com -->
 
 ## Ordered configuration handoff
 
@@ -148,7 +148,7 @@ Use the TS-owned runtime packaging in [`../../runtime/native-aws/`](../../runtim
 The task expects:
 
 - A Linux x86_64 application running as UID/GID `10001:10001`, listening on `0.0.0.0:8787`, with a read-only root filesystem and all Linux capabilities dropped.
-- A writable, correctly owned `/run/trusted-server` task volume. `TS_EC_RECORDS_ENABLED=true` declares the EC layout before preparation. The runtime entrypoint publishes literal `TS_NATIVE_BINDINGS_TOML`, including the retained KV record binding, privately and passes `/run/trusted-server/native-bindings.toml` through `EDGEZERO__STORE_BINDINGS_FILE`. The ephemeral volume does not store the identity graph.
+- A writable, correctly owned `/run/trusted-server` task volume. `TRUSTED_SERVER__EC_RECORDS_ENABLED=true` declares the EC layout before preparation. The runtime entrypoint publishes literal `TS_NATIVE_BINDINGS_TOML`, including the retained KV record binding, privately and passes `/run/trusted-server/native-bindings.toml` through `EDGEZERO__STORE_BINDINGS_FILE`. The ephemeral volume does not store the identity graph.
 - Optional `TS_NATIVE_GEO_PROFILE_TOML` containing the CloudFront provider, ALB peer CIDRs and credential-removal header name, never the expected credential value. The runtime exports `TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE`. An absent profile means Geo Off; an invalid explicit profile must fail before readiness. No KV Geo database/provider is configured here.
 - `EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS` and `EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY=x-forwarded` for checked forwarding. Geo admission and ordinary forwarded-header trust are separate checks.
 - An authenticated official AppConfig Agent on loopback `127.0.0.1:2772`, sharing the selected token version with the app. ECS `START` dependency orders startup but does not prove readiness. Qualify bounded cold Agent startup with the selected image/provider. No Agent disk-backup fallback is configured.

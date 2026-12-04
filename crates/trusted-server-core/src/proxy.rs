@@ -12,6 +12,8 @@ use edgezero_core::outbound::{
 use error_stack::{Report, ResultExt};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -26,6 +28,7 @@ use crate::constants::{
     HEADER_USER_AGENT, HEADER_X_FORWARDED_FOR,
 };
 use crate::creative::{CreativeCssProcessor, CreativeHtmlProcessor, first_party_url};
+use crate::ec::EcContext;
 use crate::edge_cookie::get_ec_id;
 use crate::error::TrustedServerError;
 use crate::outbound::{
@@ -34,6 +37,9 @@ use crate::outbound::{
     streamed,
 };
 use crate::platform::RuntimeServices;
+use crate::proxy_policy::{CompiledProxyPolicy, ProxyChainState, ProxyDisclosureContext};
+use crate::proxy_query::{location_path_allows_identity, rewrite_ec_query};
+use crate::response_privacy::enforce_terminal_private_cache_privacy;
 use crate::s3_sigv4::{self, S3Credentials};
 use crate::settings::{AssetOriginAuth, OriginQueryPolicy, ProxyAssetRoute, Settings};
 use crate::streaming_processor::{Compression, PipelineConfig, StreamProcessor, StreamingPipeline};
@@ -90,6 +96,69 @@ const ASSET_PROXY_FORWARD_HEADERS: [header::HeaderName; 11] = [
 /// publisher's site data.
 pub(crate) const FIRST_PARTY_PASSTHROUGH_STRIP_HEADERS: [&str; 3] =
     ["set-cookie", "strict-transport-security", "clear-site-data"];
+
+/// Fixed upstream CORS handling for proxied responses.
+#[derive(Debug, Clone, Copy, Serialize, derive_more::Display)]
+pub enum ProxyCorsPolicy {
+    /// Remove upstream access grants before serving from the publisher origin.
+    #[serde(rename = "strip_upstream_grants")]
+    #[display("strip_upstream_grants")]
+    StripUpstreamGrants,
+}
+
+/// Terminal Location handling for the signed creative route.
+#[derive(Debug, Clone, Copy, Serialize, derive_more::Display)]
+pub enum CreativeTerminalLocation {
+    /// Reject retained normalized Location on a terminal redirect.
+    #[serde(rename = "reject")]
+    #[display("reject")]
+    Reject,
+}
+
+/// Fixed creative request-header facts used by dispatch and diagnostics.
+#[derive(Debug, Serialize)]
+pub struct CreativeHeaderProfile {
+    /// Diagnostic profile name.
+    pub profile: &'static str,
+    /// Only these client headers may be forwarded.
+    pub forwarded: [&'static str; 2],
+    /// Fixed origin-facing User-Agent.
+    pub user_agent: &'static str,
+    /// Platform encoding capability description.
+    pub accept_encoding: &'static str,
+    /// Upstream CORS handling.
+    pub cors: ProxyCorsPolicy,
+    #[serde(skip)]
+    encoding_value: &'static str,
+}
+
+/// Fixed creative redirect facts used by the follower and diagnostics.
+#[derive(Debug, Serialize)]
+pub struct CreativeRedirectProfile {
+    /// Diagnostic policy name.
+    pub policy: &'static str,
+    /// Terminal redirect handling.
+    pub terminal_location: CreativeTerminalLocation,
+    #[serde(skip)]
+    max_redirects: usize,
+}
+
+/// The non-configurable creative header contract.
+pub const CREATIVE_HEADER_PROFILE: CreativeHeaderProfile = CreativeHeaderProfile {
+    profile: "creative_resource",
+    forwarded: ["accept", "accept-language"],
+    user_agent: "TrustedServer/1.0",
+    accept_encoding: "platform_supported",
+    cors: ProxyCorsPolicy::StripUpstreamGrants,
+    encoding_value: SUPPORTED_ENCODINGS,
+};
+
+/// The non-configurable creative redirect contract.
+pub const CREATIVE_REDIRECT_PROFILE: CreativeRedirectProfile = CreativeRedirectProfile {
+    policy: "strict_creative",
+    terminal_location: CreativeTerminalLocation::Reject,
+    max_redirects: MAX_REDIRECTS,
+};
 
 /// Cache-control value used when asset proxy responses must not be stored.
 pub const ASSET_NO_STORE_PRIVATE_CACHE_CONTROL: &str = NO_STORE_PRIVATE_CACHE_CONTROL;
@@ -208,8 +277,6 @@ pub struct ProxyRequestConfig<'a> {
     pub target_url: &'a str,
     /// Whether redirects should be followed automatically.
     pub follow_redirects: bool,
-    /// Whether to append the caller's EC ID as a query param.
-    pub forward_ec_id: bool,
     /// Optional body to send to the origin.
     pub body: Option<Vec<u8>>,
     /// Additional headers to forward to the origin.
@@ -241,13 +308,12 @@ pub struct ProxyRequestConfig<'a> {
 }
 
 impl<'a> ProxyRequestConfig<'a> {
-    /// Build a proxy configuration that follows redirects and forwards the EC ID.
+    /// Build a proxy configuration with query identity disabled.
     #[must_use]
     pub fn new(target_url: &'a str) -> Self {
         Self {
             target_url,
             follow_redirects: true,
-            forward_ec_id: true,
             body: None,
             headers: Vec::new(),
             copy_request_headers: true,
@@ -287,10 +353,9 @@ impl<'a> ProxyRequestConfig<'a> {
         self
     }
 
-    /// Disable EC ID query-param forwarding to the target URL.
+    /// Retain the integration-only policy, which never forwards query identity.
     #[must_use]
-    pub fn without_ec_id(mut self) -> Self {
-        self.forward_ec_id = false;
+    pub fn without_ec_id(self) -> Self {
         self
     }
 
@@ -444,7 +509,7 @@ fn origin_response_metadata(
             ce_for_log,
             cl_raw,
             accept_raw,
-            target_url
+            proxy_log_target(target_url)
         );
     } else {
         log::info!(
@@ -453,7 +518,7 @@ fn origin_response_metadata(
             ct_for_log,
             cl_raw,
             accept_raw,
-            target_url
+            proxy_log_target(target_url)
         );
     }
 
@@ -518,7 +583,7 @@ fn apply_image_passthrough_metadata(
         log::info!(
             "{}likely pixel image fetched: {} ct={}",
             log_prefix,
-            target_url,
+            proxy_log_target(target_url),
             ct
         );
     }
@@ -599,8 +664,12 @@ const STRIPPED_CORS_RESPONSE_HEADERS: [header::HeaderName; 3] = [
 
 /// Remove any upstream CORS grant so proxied bodies stay unreadable cross-origin.
 fn strip_cors_policy(response: &mut Response<EdgeBody>) {
-    for name in STRIPPED_CORS_RESPONSE_HEADERS {
-        response.headers_mut().remove(name);
+    match CREATIVE_HEADER_PROFILE.cors {
+        ProxyCorsPolicy::StripUpstreamGrants => {
+            for name in STRIPPED_CORS_RESPONSE_HEADERS {
+                response.headers_mut().remove(name);
+            }
+        }
     }
 }
 
@@ -609,7 +678,7 @@ fn strip_cors_policy(response: &mut Response<EdgeBody>) {
 ///
 /// Guarantees no CORS grant reaches the browser — neither one of ours nor one
 /// forwarded from upstream. `/first-party/proxy` is a generic signed fetcher: it
-/// forwards the EC ID and curated client-derived headers, follows redirects, and
+/// conditionally discloses cookie identity with fixed creative headers, follows redirects, and
 /// runs in open mode when `proxy.allowed_domains` is empty. A signature proves
 /// only that this service minted the URL — and with `sanitize_creatives`
 /// disabled the rewriter mints them from bidder-controlled markup — so letting
@@ -634,14 +703,129 @@ fn finalize_response(
     Ok(response)
 }
 
+fn proxy_log_target(target: &str) -> String {
+    url::Url::parse(target).map_or_else(
+        |_| "invalid-target".to_owned(),
+        |target| {
+            format!(
+                "{}://{}{}",
+                target.scheme(),
+                target.host_str().unwrap_or_default(),
+                target.path()
+            )
+        },
+    )
+}
+
+fn finalize_proxy_chain_response(
+    settings: &Settings,
+    req: &Request<EdgeBody>,
+    url: &str,
+    upstream: Response<EdgeBody>,
+    streaming: bool,
+    creative: bool,
+    private: bool,
+) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+    let reject_terminal = match CREATIVE_REDIRECT_PROFILE.terminal_location {
+        CreativeTerminalLocation::Reject => {
+            upstream.status().is_redirection() && upstream.headers().contains_key(header::LOCATION)
+        }
+    };
+    if creative && reject_terminal {
+        return Err(Report::new(TrustedServerError::Proxy {
+            message: "creative redirect could not be safely followed".to_string(),
+        }));
+    }
+    let mut response = finalize_response(settings, req, url, upstream, streaming)?;
+    if creative {
+        for name in FIRST_PARTY_PASSTHROUGH_STRIP_HEADERS {
+            response.headers_mut().remove(name);
+        }
+    }
+    if private {
+        enforce_terminal_private_cache_privacy(&mut response);
+    }
+    Ok(response)
+}
+
+/// Request-local creative identity state for one proxied fetch and its redirects.
+///
+/// The redirect policy outlives the borrowed settings and disclosure, so this
+/// owns the compiled identity policy and the authorized identity. Clones share
+/// the chain state, which the final response reads after the last hop.
+#[derive(Clone)]
+struct CreativeHops {
+    policy: CompiledProxyPolicy,
+    identity: Option<String>,
+    reason: Option<crate::proxy_policy::ProxyDisclosureReason>,
+    chain: Rc<RefCell<ProxyChainState>>,
+}
+
+impl CreativeHops {
+    fn new(settings: &Settings, disclosure: Option<&ProxyDisclosureContext<'_>>) -> Self {
+        Self {
+            policy: settings.proxy.identity_policy().clone(),
+            identity: disclosure
+                .and_then(ProxyDisclosureContext::identity)
+                .map(str::to_owned),
+            reason: disclosure.map(ProxyDisclosureContext::reason),
+            chain: Rc::default(),
+        }
+    }
+
+    /// Applies the identity policy to one creative send's target.
+    ///
+    /// Rejects URL credentials, replaces every reserved `ts-ec` query pair with
+    /// the authorized identity or with none, and records an identity endpoint in
+    /// the chain. Returns the cache policy for the send: an identity endpoint
+    /// bypasses upstream caches whether or not identity is disclosed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustedServerError::Proxy`] when the target carries userinfo.
+    fn apply(
+        &self,
+        target: &mut url::Url,
+        allowed_domains: &[String],
+        path_allows_identity: bool,
+    ) -> Result<OutboundCachePolicy, TrustedServerError> {
+        let decision = self.policy.evaluate(target, allowed_domains);
+        decision.enforce_fetch(target)?;
+        let identity = decision
+            .endpoint
+            .filter(|_| path_allows_identity)
+            .and(self.identity.as_deref());
+        log::debug!(
+            "creative proxy destination={} rule={} disclosure={:?}",
+            proxy_log_target(target.as_str()),
+            decision.endpoint.map_or("none", |rule| rule.id.as_str()),
+            self.reason
+        );
+        let matched = decision.endpoint.is_some();
+        self.chain.borrow_mut().visit(&decision);
+        rewrite_ec_query(target, identity);
+        Ok(if matched {
+            OutboundCachePolicy::Bypass
+        } else {
+            OutboundCachePolicy::PlatformDefault
+        })
+    }
+
+    fn is_private(&self) -> bool {
+        self.chain.borrow().is_private()
+    }
+}
+
 /// Redirects a followed proxy request takes before it returns the next one.
 const MAX_REDIRECTS: usize = 4;
 
 /// Proxy a request to a clear target URL while reusing creative rewrite logic.
 ///
-/// This forwards a curated header set, follows redirects when enabled, and can append
-/// the caller's EC ID as a `ts-ec` query parameter to the target URL.
+/// This forwards a curated header set and follows redirects when enabled.
 /// Optional bodies/headers can be supplied via [`ProxyRequestConfig`].
+///
+/// This integration entry point never discloses query identity. The signed
+/// creative handler uses a private execution mode with its own fixed headers.
 ///
 /// The target must pass [`check_proxy_target`] before anything is sent. A followed
 /// request goes through `EdgeZero`'s redirect follower, which shows every redirect
@@ -670,10 +854,24 @@ pub async fn proxy_request(
     config: ProxyRequestConfig<'_>,
     services: &RuntimeServices,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+    proxy_request_with_mode(settings, req, config, services, ProxyMode::Integration).await
+}
+
+enum ProxyMode<'a> {
+    Integration,
+    Creative(ProxyDisclosureContext<'a>),
+}
+
+async fn proxy_request_with_mode(
+    settings: &Settings,
+    req: Request<EdgeBody>,
+    config: ProxyRequestConfig<'_>,
+    services: &RuntimeServices,
+    mode: ProxyMode<'_>,
+) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
     let ProxyRequestConfig {
         target_url,
         follow_redirects,
-        forward_ec_id,
         body,
         headers,
         copy_request_headers,
@@ -692,18 +890,34 @@ pub async fn proxy_request(
             message: "invalid url".to_string(),
         })
     })?;
-    if forward_ec_id {
-        append_ec_id(&req, &mut target);
-    }
-    check_proxy_target(&target, allowed_domains, require_https)?;
+    let creative = match mode {
+        ProxyMode::Integration => {
+            check_proxy_target(&target, allowed_domains, require_https)?;
+            None
+        }
+        ProxyMode::Creative(disclosure) => Some(CreativeHops::new(settings, Some(&disclosure))),
+    };
+    let cache_policy = match &creative {
+        Some(hops) => hops.apply(&mut target, allowed_domains, true)?,
+        None => OutboundCachePolicy::PlatformDefault,
+    };
 
     // A 301, 302, or 303 drops this body when the request is followed.
     let body_method = body
         .as_ref()
         .is_some_and(|body| !body.is_empty())
         .then(|| req.method().clone());
-    let request = proxy_outbound_request(&req, &target, body, &headers, copy_request_headers)
-        .map_err(|error| outbound_error(error, failed(), OutboundRequestSource::Internal))?;
+    let profile = if creative.is_some() {
+        OutboundHeaderProfile::CreativeResource
+    } else {
+        OutboundHeaderProfile::Integration {
+            forward: copy_request_headers,
+            headers: &headers,
+        }
+    };
+    let request = proxy_outbound_request(&req, &target, body, profile)
+        .map_err(|error| outbound_error(error, failed(), OutboundRequestSource::Internal))?
+        .cache_policy(cache_policy);
     let request = if stream_response {
         streamed(request, STREAMED_TIMEOUT)
     } else {
@@ -716,15 +930,24 @@ pub async fn proxy_request(
     };
 
     let (response, final_uri) = if follow_redirects {
-        let limit = OutboundRedirectLimit::new(MAX_REDIRECTS)
-            .map_err(|error| outbound_error(error, failed(), OutboundRequestSource::Internal))?;
+        let limit = OutboundRedirectLimit::new(if creative.is_some() {
+            CREATIVE_REDIRECT_PROFILE.max_redirects
+        } else {
+            MAX_REDIRECTS
+        })
+        .map_err(|error| outbound_error(error, failed(), OutboundRequestSource::Internal))?;
         let chain_deadline = services.clock().deadline_after(REDIRECT_CHAIN_DEADLINE);
         let followed = services
             .outbound_client()
             .follow(
                 request.deadline(chain_deadline),
                 limit,
-                redirect_policy(allowed_domains.to_vec(), require_https, body_method),
+                redirect_policy(
+                    allowed_domains.to_vec(),
+                    require_https,
+                    body_method,
+                    creative.clone(),
+                ),
             )
             .await
             .map_err(|failure| match failure {
@@ -751,12 +974,14 @@ pub async fn proxy_request(
         .into_response()
         .map_err(|error| outbound_error(error, failed(), OutboundRequestSource::Internal))?;
 
-    finalize_response(
+    finalize_proxy_chain_response(
         settings,
         &req,
         &final_uri.to_string(),
         response,
         stream_passthrough,
+        creative.is_some(),
+        creative.as_ref().is_some_and(CreativeHops::is_private),
     )
 }
 
@@ -810,11 +1035,27 @@ fn check_proxy_target(
     Ok(())
 }
 
+/// Client request headers a proxied fetch carries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutboundHeaderProfile<'a> {
+    /// Integration-owned client forwarding and custom headers.
+    Integration {
+        forward: bool,
+        headers: &'a [(header::HeaderName, HeaderValue)],
+    },
+    /// The creative resource profile: the client's `Accept` and
+    /// `Accept-Language`, a fixed `TrustedServer/1.0` user agent, and
+    /// [`SUPPORTED_ENCODINGS`]. Cookies, authorization, referrer and client IP
+    /// are never sent.
+    CreativeResource,
+}
+
 /// Builds the first request of a proxied fetch from the client's `req`.
 ///
-/// With `copy_request_headers`, the request carries [`PROXY_FORWARD_HEADERS`] from
-/// the client and [`SUPPORTED_ENCODINGS`] as `Accept-Encoding`. Each of the
-/// caller's `headers` then replaces any value of the same name.
+/// The request carries the client headers `profile` selects, and each of the
+/// caller's `headers` then replaces any value of the same name. A followed
+/// redirect replays the same headers, less what `EdgeZero` strips across
+/// origins.
 ///
 /// # Errors
 ///
@@ -823,26 +1064,43 @@ fn proxy_outbound_request(
     req: &Request<EdgeBody>,
     target: &url::Url,
     body: Option<Vec<u8>>,
-    headers: &[(header::HeaderName, HeaderValue)],
-    copy_request_headers: bool,
+    profile: OutboundHeaderProfile<'_>,
 ) -> Result<OutboundRequest, EdgeError> {
     let mut request = outbound_request(req.method().clone(), target.as_str())?;
     let outbound_headers = request.headers_mut();
-    if copy_request_headers {
-        for header_name in PROXY_FORWARD_HEADERS {
-            if let Some(value) = req.headers().get(&header_name) {
-                outbound_headers.insert(header_name, value.clone());
+    match profile {
+        OutboundHeaderProfile::Integration { forward, headers } => {
+            if forward {
+                for header_name in PROXY_FORWARD_HEADERS {
+                    if let Some(value) = req.headers().get(&header_name) {
+                        outbound_headers.insert(header_name, value.clone());
+                    }
+                }
+                outbound_headers.insert(
+                    HEADER_ACCEPT_ENCODING,
+                    HeaderValue::from_static(SUPPORTED_ENCODINGS),
+                );
+            }
+            for (name, value) in headers {
+                outbound_headers.insert(name.clone(), value.clone());
             }
         }
-        outbound_headers.insert(
-            HEADER_ACCEPT_ENCODING,
-            HeaderValue::from_static(SUPPORTED_ENCODINGS),
-        );
+        OutboundHeaderProfile::CreativeResource => {
+            for name in CREATIVE_HEADER_PROFILE.forwarded {
+                if let Some(value) = req.headers().get(name) {
+                    outbound_headers.insert(header::HeaderName::from_static(name), value.clone());
+                }
+            }
+            outbound_headers.insert(
+                HEADER_USER_AGENT,
+                HeaderValue::from_static(CREATIVE_HEADER_PROFILE.user_agent),
+            );
+            outbound_headers.insert(
+                HEADER_ACCEPT_ENCODING,
+                HeaderValue::from_static(CREATIVE_HEADER_PROFILE.encoding_value),
+            );
+        }
     }
-    for (name, value) in headers {
-        outbound_headers.insert(name.clone(), value.clone());
-    }
-
     Ok(match body {
         Some(body) => request.body(body),
         None => request,
@@ -862,7 +1120,10 @@ fn proxy_outbound_request(
 /// 3. [`TrustedServerError::Proxy`] for a target without a host
 /// 4. [`TrustedServerError::AllowlistViolation`] when `allowed_domains` does not
 ///    permit the host
-/// 5. [`OutboundRedirectAction::FollowPrepared`] otherwise
+/// 5. [`OutboundRedirectAction::FollowPrepared`] otherwise, or, with `creative`,
+///    [`OutboundRedirectAction::Follow`] with the prepared request rewritten by
+///    [`CreativeHops::apply`] for its own destination: its `ts-ec` query and
+///    cache policy, and a [`TrustedServerError::Proxy`] for userinfo
 ///
 /// `body_method` is the method of a request that carries a body. `EdgeZero`
 /// follows a 301, 302, or 303 without the body, so the first such hop the
@@ -872,6 +1133,7 @@ fn redirect_policy(
     allowed_domains: Vec<String>,
     require_https: bool,
     mut body_method: Option<Method>,
+    creative: Option<CreativeHops>,
 ) -> impl FnMut(&mut OutboundRedirectContext<'_>) -> Result<OutboundRedirectAction, TrustedServerError>
 + 'static {
     move |context| {
@@ -899,7 +1161,7 @@ fn redirect_policy(
                 message: "missing host in redirect location".to_string(),
             });
         };
-        if !is_host_permitted(&allowed_domains, host) {
+        if creative.is_none() && !is_host_permitted(&allowed_domains, host) {
             log::warn!("redirect to `{host}` blocked: host not in proxy allowed_domains");
             return Err(TrustedServerError::AllowlistViolation {
                 host: host.to_string(),
@@ -912,7 +1174,28 @@ fn redirect_policy(
         {
             log::warn!("dropping the {method} request body on a {status} redirect to `{host}`");
         }
-        Ok(OutboundRedirectAction::FollowPrepared)
+        let Some(hops) = &creative else {
+            return Ok(OutboundRedirectAction::FollowPrepared);
+        };
+        // An escaped or backslashed raw `Location` path withholds identity even
+        // when its resolved form matches a grant.
+        let path_allows_identity = context
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .is_some_and(location_path_allows_identity);
+        let invalid = || TrustedServerError::Proxy {
+            message: "invalid redirect".to_string(),
+        };
+        let mut parts = context
+            .take_prepared_request()
+            .ok_or_else(invalid)?
+            .into_parts();
+        let mut next = url::Url::parse(&parts.uri.to_string()).map_err(|_| invalid())?;
+        parts.cache_policy = hops.apply(&mut next, &allowed_domains, path_allows_identity)?;
+        parts.uri = next.as_str().parse().map_err(|_| invalid())?;
+        let request = OutboundRequest::from_parts(parts).map_err(|_| invalid())?;
+        Ok(OutboundRedirectAction::Follow(request))
     }
 }
 
@@ -1278,30 +1561,11 @@ fn upsert_ec_query_param(url: &mut url::Url, ec_id: &str) {
     url.set_query(Some(&serializer.finish()));
 }
 
-fn append_ec_id(req: &Request<EdgeBody>, target_url_parsed: &mut url::Url) {
-    let ec_id_param = match get_ec_id(req) {
-        Ok(id) => id,
-        Err(e) => {
-            log::warn!("failed to extract EC ID for forwarding: {:?}", e);
-            None
-        }
-    };
-
-    if let Some(ec_id) = ec_id_param {
-        upsert_ec_query_param(target_url_parsed, &ec_id);
-        log::debug!(
-            "forwarding EC ID to origin url {}",
-            target_url_parsed.as_str()
-        );
-    } else {
-        log::debug!("no EC ID to forward to origin");
-    }
-}
-
 /// Returns `true` when `host` is permitted by the proxy host policy.
 ///
 /// When `allowed_domains` is empty every host is permitted (open mode).
-/// When non-empty the host must match at least one pattern via [`is_host_allowed`].
+/// When non-empty the host must match at least one pattern via the proxy's host matcher.
+///
 pub(crate) fn is_host_permitted<S: AsRef<str>>(allowed_domains: &[S], host: &str) -> bool {
     allowed_domains.is_empty()
         || allowed_domains
@@ -1337,7 +1601,9 @@ pub(crate) fn is_host_allowed(host: &str, pattern: &str) -> bool {
 ///
 /// Behavior:
 /// - Proxies the decoded URL, following redirects to hosts `proxy.allowed_domains`
-///   permits (every host when it is empty).
+///   permits (every host when it is empty). Each send evaluates the creative
+///   identity policy against `ec`, the request's canonical cookie identity and
+///   current consent; see [`proxy_request`].
 /// - If the response `Content-Type` contains `text/html`, rewrites the HTML creative
 ///   (img/srcset/iframe to first-party) before returning `text/html; charset=utf-8`.
 /// - If the response is an image or the request `Accept` indicates images, ensures an
@@ -1350,19 +1616,19 @@ pub(crate) fn is_host_allowed(host: &str, pattern: &str) -> bool {
 pub async fn handle_first_party_proxy(
     settings: &Settings,
     services: &RuntimeServices,
+    ec: &EcContext,
     req: Request<EdgeBody>,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
     // Parse, reconstruct, and validate the signed target URL
     let SignedTarget { target_url, .. } =
         reconstruct_and_validate_signed_target(settings, &req.uri().to_string())?;
 
-    proxy_request(
+    proxy_request_with_mode(
         settings,
         req,
         ProxyRequestConfig {
             target_url: &target_url,
             follow_redirects: true,
-            forward_ec_id: true,
             body: None,
             headers: Vec::new(),
             copy_request_headers: true,
@@ -1373,6 +1639,7 @@ pub async fn handle_first_party_proxy(
             require_https: false,
         },
         services,
+        ProxyMode::Creative(ProxyDisclosureContext::from_ec_context(ec)),
     )
     .await
 }
@@ -2016,16 +2283,18 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AssetProxyCachePolicy, AssetProxyResponse, IMAGE_FALLBACK_CONTENT_TYPE, ProxyRequestConfig,
-        REBUILD_MAX_BODY_BYTES, SIGN_MAX_BODY_BYTES, SUPPORTED_ENCODINGS, asset_origin_host_header,
-        asset_path_skips_image_optimizer, build_asset_proxy_target_url, handle_asset_proxy_request,
-        handle_first_party_click, handle_first_party_proxy, handle_first_party_proxy_rebuild,
-        handle_first_party_proxy_sign, is_host_allowed, is_host_permitted, proxy_request,
-        rebuild_response_with_body, reconstruct_and_validate_signed_target,
+        AssetProxyCachePolicy, AssetProxyResponse, IMAGE_FALLBACK_CONTENT_TYPE, MAX_REDIRECTS,
+        ProxyRequestConfig, REBUILD_MAX_BODY_BYTES, SIGN_MAX_BODY_BYTES, SUPPORTED_ENCODINGS,
+        asset_origin_host_header, asset_path_skips_image_optimizer, build_asset_proxy_target_url,
+        handle_asset_proxy_request, handle_first_party_click, handle_first_party_proxy,
+        handle_first_party_proxy_rebuild, handle_first_party_proxy_sign, is_host_allowed,
+        is_host_permitted, proxy_request, rebuild_response_with_body,
+        reconstruct_and_validate_signed_target,
     };
     use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
     use crate::constants::{HEADER_ACCEPT, HEADER_X_FORWARDED_FOR};
     use crate::creative;
+    use crate::ec::EcContext;
     use crate::error::{IntoHttpResponse, TrustedServerError};
     use crate::outbound::{
         BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, REDIRECT_CHAIN_DEADLINE,
@@ -2033,8 +2302,9 @@ mod tests {
     };
     use crate::platform::test_support::{build_services_with_outbound_client, noop_services};
     use crate::platform::{
-        PlatformError, PlatformSecretStore, RuntimeServices, StoreId, StoreName,
+        GeoInfo, PlatformError, PlatformSecretStore, RuntimeServices, StoreId, StoreName,
     };
+    use crate::proxy_policy::ProxyIdentityEndpoint;
     use crate::redacted::Redacted;
     use crate::settings::{
         AssetImageOptimizerConfig, AssetOriginAuth, ImageOptimizerAspectRatioConfig,
@@ -2224,13 +2494,516 @@ mod tests {
         }
     }
 
+    fn proxy_policy_settings() -> Settings {
+        let mut settings = create_test_settings();
+        settings.proxy.identity_endpoints = vec![ProxyIdentityEndpoint {
+            id: "impression".to_owned(),
+            origin: "https://measurement.example.com".to_owned(),
+            path_exact: Some("/events/impression.gif".to_owned()),
+            path_prefix: None,
+        }];
+        settings
+            .proxy
+            .prepare_runtime()
+            .expect("should compile recipient policy");
+        settings
+    }
+
+    fn proxy_policy_ec_context(
+        settings: &Settings,
+        request: &HttpRequest<EdgeBody>,
+        services: &RuntimeServices,
+    ) -> EcContext {
+        let geo = GeoInfo {
+            city: Some("Example City".to_owned()),
+            country: "US".to_owned(),
+            continent: Some("NA".to_owned()),
+            coordinates: Some(crate::platform::GeoCoordinates {
+                latitude: 0.0,
+                longitude: 0.0,
+            }),
+            metro_code: Some(0),
+            region: Some("CA".to_owned()),
+            asn: None,
+        };
+        EcContext::read_from_request_with_geo(settings, request, services, Some(&geo))
+            .expect("should parse real cookie and consent input")
+    }
+
+    #[test]
+    fn proxy_policy_denies_initial_and_redirect_sends_with_the_shared_decision() {
+        futures::executor::block_on(async {
+            for redirected in [false, true] {
+                let mut settings = proxy_policy_settings();
+                settings.proxy.allowed_domains = vec!["cdn.example.com".to_owned()];
+                let target = if redirected {
+                    "https://cdn.example.com/start"
+                } else {
+                    "https://blocked.example/asset"
+                };
+                let signed =
+                    creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+                let (_clock, client, services) = scripted_services();
+                if redirected {
+                    client.respond_to(
+                        Method::GET,
+                        target,
+                        redirect_reply(302, "https://blocked.example/asset"),
+                    );
+                }
+                let request = build_http_request(Method::GET, signed);
+                let error =
+                    handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
+                        .await
+                        .expect_err("should block a denied creative target");
+                assert!(
+                    matches!(
+                        error.current_context(),
+                        TrustedServerError::AllowlistViolation { .. }
+                    ),
+                    "should preserve the allowlist error mapping"
+                );
+                assert_eq!(
+                    client.requests().len(),
+                    usize::from(redirected),
+                    "should never dispatch the denied target"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn proxy_integration_custom_headers_remain_supported() {
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let target = "https://cdn.example.com/asset";
+            let (_clock, client, services) = scripted_services();
+            client.respond_to(
+                Method::GET,
+                target,
+                ScriptedReply::status(StatusCode::OK).body("asset"),
+            );
+            let config = ProxyRequestConfig::new(target)
+                .with_header(
+                    header::USER_AGENT,
+                    HeaderValue::from_static("ExampleIntegration/1.0"),
+                )
+                .with_header(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("Bearer fictional-token"),
+                );
+            proxy_request(
+                &settings,
+                build_http_request(Method::GET, "https://publisher.example.com/asset"),
+                config,
+                &services,
+            )
+            .await
+            .expect("should retain integration custom headers");
+            let sent = client.requests();
+            assert_eq!(
+                sent[0].headers[header::USER_AGENT],
+                "ExampleIntegration/1.0",
+                "should retain integration user-agent override"
+            );
+            assert_eq!(
+                sent[0].headers[header::AUTHORIZATION],
+                "Bearer fictional-token",
+                "should retain integration authorization capability"
+            );
+        });
+    }
+
+    #[test]
+    fn proxy_policy_identity_delivery_and_chain_privacy() {
+        futures::executor::block_on(async {
+            let settings = proxy_policy_settings();
+            let target = "https://measurement.example.com/events/impression.gif?campaign=example";
+            let signed =
+                creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+            let identity = crate::test_support::tests::VALID_SYNTHETIC_ID;
+            let (_clock, client, services) = scripted_services();
+            client
+                .respond_to(
+                    Method::GET,
+                    &format!("{target}&ts-ec={identity}"),
+                    redirect_reply(
+                        302,
+                        "https://cdn.example.com/banner.jpg?size=728&ts-ec=echoed",
+                    ),
+                )
+                .respond_to(
+                    Method::GET,
+                    "https://cdn.example.com/banner.jpg?size=728",
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("cache-control", "public, max-age=300")
+                        .header("etag", "reader-specific")
+                        .header("set-cookie", "origin_state=forbidden")
+                        .header("access-control-allow-origin", "*")
+                        .body("reader-specific"),
+                );
+            let request = HttpRequest::builder()
+                .uri(signed)
+                .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+                .body(EdgeBody::empty())
+                .expect("should build event request");
+            let context = proxy_policy_ec_context(&settings, &request, &services);
+            assert!(
+                context.ec_allowed(),
+                "should reach the positive consent path"
+            );
+            let response = handle_first_party_proxy(&settings, &services, &context, request)
+                .await
+                .expect("should deliver allowed identity");
+            let recorded = client.requests();
+            assert_eq!(
+                recorded[0].uri.to_string(),
+                format!("{target}&ts-ec={identity}"),
+                "should deliver canonical EC once to the authorized pixel"
+            );
+            assert_eq!(
+                recorded[0].cache_policy,
+                OutboundCachePolicy::Bypass,
+                "should deliver every event without cache reuse"
+            );
+            assert_eq!(
+                recorded[1].uri.to_string(),
+                "https://cdn.example.com/banner.jpg?size=728",
+                "should remove echoed EC from the static destination"
+            );
+            assert_eq!(
+                recorded[1].cache_policy,
+                OutboundCachePolicy::PlatformDefault,
+                "should classify the static hop independently"
+            );
+            assert_eq!(
+                response_header(&response, header::CACHE_CONTROL),
+                Some("no-store, private"),
+                "should keep whole chain private"
+            );
+            for name in [
+                header::ETAG,
+                header::SET_COOKIE,
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            ] {
+                assert!(
+                    !response.headers().contains_key(name),
+                    "should remove origin identity response authority"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn proxy_policy_static_redirect_to_event_authorizes_new_destination() {
+        futures::executor::block_on(async {
+            let settings = proxy_policy_settings();
+            let signed = creative::build_proxy_url(
+                &settings,
+                "https://cdn.example.com/start",
+                "https://publisher.example.com",
+            );
+            let identity = crate::test_support::tests::VALID_SYNTHETIC_ID;
+            let event =
+                format!("https://measurement.example.com/events/impression.gif?ts-ec={identity}");
+            let (_clock, client, services) = scripted_services();
+            client
+                .respond_to(
+                    Method::GET,
+                    "https://cdn.example.com/start",
+                    redirect_reply(302, "https://measurement.example.com/events/impression.gif"),
+                )
+                .respond_to(
+                    Method::GET,
+                    &event,
+                    ScriptedReply::status(StatusCode::OK).body("event"),
+                );
+            let request = HttpRequest::builder()
+                .uri(signed)
+                .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+                .body(EdgeBody::empty())
+                .expect("should build request");
+            let context = proxy_policy_ec_context(&settings, &request, &services);
+            let response = handle_first_party_proxy(&settings, &services, &context, request)
+                .await
+                .expect("should follow resource to event");
+            let recorded = client.requests();
+            assert_eq!(
+                recorded[0].uri.to_string(),
+                "https://cdn.example.com/start",
+                "should not inject EC at the resource"
+            );
+            assert_eq!(
+                recorded[1].uri.to_string(),
+                event,
+                "should inject EC at a later authorized hop"
+            );
+            assert_eq!(
+                recorded[1].cache_policy,
+                OutboundCachePolicy::Bypass,
+                "should bypass cache on later event hop"
+            );
+            assert_eq!(
+                response_header(&response, header::CACHE_CONTROL),
+                Some("no-store, private"),
+                "should enforce event response privacy"
+            );
+        });
+    }
+
+    #[test]
+    fn proxy_policy_event_without_authorized_identity_still_delivers_uncached() {
+        futures::executor::block_on(async {
+            let settings = proxy_policy_settings();
+            let target = "https://measurement.example.com/events/impression.gif";
+            let signed =
+                creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+            for cookie in [
+                "us_privacy=1YNN".to_owned(),
+                format!(
+                    "ts-ec={}; us_privacy=1YYN",
+                    crate::test_support::tests::VALID_SYNTHETIC_ID
+                ),
+                "ts-ec=invalid; us_privacy=1YNN".to_owned(),
+            ] {
+                let (_clock, client, services) = scripted_services();
+                client.respond_to(
+                    Method::GET,
+                    target,
+                    ScriptedReply::status(StatusCode::OK).body("event"),
+                );
+                let request = HttpRequest::builder()
+                    .uri(&signed)
+                    .header(header::COOKIE, cookie)
+                    .header("x-ts-ec", crate::test_support::tests::VALID_SYNTHETIC_ID)
+                    .body(EdgeBody::empty())
+                    .expect("should build denied request");
+                let context = proxy_policy_ec_context(&settings, &request, &services);
+                let response = handle_first_party_proxy(&settings, &services, &context, request)
+                    .await
+                    .expect("should deliver an event without identity");
+                let recorded = client.requests();
+                assert_eq!(
+                    recorded[0].uri.to_string(),
+                    target,
+                    "should not use header fallback or disclose denied identity"
+                );
+                assert_eq!(
+                    recorded[0].cache_policy,
+                    OutboundCachePolicy::Bypass,
+                    "should preserve event delivery without identity"
+                );
+                assert_eq!(
+                    response_header(&response, header::CACHE_CONTROL),
+                    Some("no-store, private"),
+                    "should not cache events without EC"
+                );
+                assert!(
+                    !response.headers().contains_key(header::SET_COOKIE),
+                    "should not mint an EC from policy evaluation"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn proxy_policy_static_readers_share_target() {
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let target = "https://cdn.example.com/banner.jpg?size=728";
+            let signed =
+                creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+            let (_clock, client, services) = scripted_services();
+            for identity in [
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Ab1234",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.Cd5678",
+            ] {
+                assert!(
+                    crate::ec::is_valid_ec_id(identity),
+                    "should use a canonical cookie"
+                );
+                client.respond_to(
+                    Method::GET,
+                    target,
+                    ScriptedReply::status(StatusCode::OK).body("banner"),
+                );
+                let request = HttpRequest::builder()
+                    .uri(&signed)
+                    .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+                    .body(EdgeBody::empty())
+                    .expect("should build proxy request");
+                let context = proxy_policy_ec_context(&settings, &request, &services);
+                handle_first_party_proxy(&settings, &services, &context, request)
+                    .await
+                    .expect("should serve a signed static resource");
+            }
+            let recorded = sent_uris(&client);
+            assert_eq!(recorded.len(), 2, "should fetch for both reader requests");
+            assert_eq!(
+                recorded[0], target,
+                "should not disclose reader A to a resource"
+            );
+            assert_eq!(
+                recorded[1], target,
+                "should not disclose reader B to a resource"
+            );
+        });
+    }
+
+    #[test]
+    fn proxy_policy_resource_headers_are_restricted() {
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let signed = creative::build_proxy_url(
+                &settings,
+                "https://cdn.example.com/banner.jpg",
+                "https://publisher.example.com",
+            );
+            let (_clock, client, services) = scripted_services();
+            client.respond_to(
+                Method::GET,
+                "https://cdn.example.com/banner.jpg",
+                ScriptedReply::status(StatusCode::OK).body("banner"),
+            );
+            let request = HttpRequest::builder()
+                .uri(&signed)
+                .header(header::USER_AGENT, "ExampleBrowser/1.0")
+                .header(header::REFERER, "https://publisher.example.com/private")
+                .header("x-forwarded-for", "192.0.2.10")
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .body(EdgeBody::empty())
+                .expect("should build proxy request");
+            handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
+                .await
+                .expect("should fetch resource");
+            let recorded = client.requests();
+            assert_eq!(
+                recorded[0].headers[header::USER_AGENT],
+                "TrustedServer/1.0",
+                "should retain the fixed creative user agent"
+            );
+            assert_eq!(
+                recorded[0]
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok()),
+                Some("TrustedServer/1.0"),
+                "should use fixed resource user agent"
+            );
+            assert!(
+                !recorded[0].headers.contains_key(header::REFERER),
+                "should withhold page context"
+            );
+            assert!(
+                !recorded[0].headers.contains_key("x-forwarded-for"),
+                "should withhold reader IP"
+            );
+            assert_eq!(
+                recorded[0]
+                    .headers
+                    .get(header::ACCEPT_LANGUAGE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("en"),
+                "should preserve supported negotiation"
+            );
+        });
+    }
+
+    #[test]
+    fn proxy_policy_terminal_redirect_distinguishes_retained_and_filtered_location() {
+        futures::executor::block_on(async {
+            for (has_location, filtered) in [(false, false), (true, false), (true, true)] {
+                let settings = create_test_settings();
+                let target = "https://cdn.example.com/terminal";
+                let signed =
+                    creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+                let (_clock, client, services) = scripted_services();
+                let mut reply = ScriptedReply::status(StatusCode::USE_PROXY).body("terminal");
+                if has_location {
+                    reply = reply.header("location", "/next");
+                }
+                if filtered {
+                    reply = reply.header("connection", "location");
+                }
+                client.respond_to(Method::GET, target, reply);
+                let result = handle_first_party_proxy(
+                    &settings,
+                    &services,
+                    &EcContext::default(),
+                    build_http_request(Method::GET, signed),
+                )
+                .await;
+                if has_location && !filtered {
+                    assert!(result.is_err(), "should reject retained terminal Location");
+                } else {
+                    let response =
+                        result.expect("should preserve a normalized headerless terminal response");
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::USE_PROXY,
+                        "should retain the headerless status"
+                    );
+                    assert!(
+                        !response.headers().contains_key(header::LOCATION),
+                        "should never expose a filtered Location"
+                    );
+                }
+                assert_eq!(
+                    client.requests().len(),
+                    1,
+                    "should not follow a non-followable status"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn proxy_policy_terminal_redirect_does_not_escape() {
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let signed = creative::build_proxy_url(
+                &settings,
+                "https://cdn.example.com/start",
+                "https://publisher.example.com",
+            );
+            let (_clock, client, services) = scripted_services();
+            client.respond_to(
+                Method::GET,
+                "https://cdn.example.com/start",
+                redirect_reply(302, "https://cdn.example.com/loop?ts-ec=echoed"),
+            );
+            for _ in 0..MAX_REDIRECTS {
+                client.respond_to(
+                    Method::GET,
+                    "https://cdn.example.com/loop",
+                    redirect_reply(302, "https://cdn.example.com/loop?ts-ec=echoed"),
+                );
+            }
+            let request = build_http_request(Method::GET, signed);
+            let result =
+                handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
+                    .await;
+            assert!(
+                result.is_err(),
+                "should reject a terminal Location instead of navigating the browser"
+            );
+            assert!(
+                sent_uris(&client)
+                    .iter()
+                    .skip(1)
+                    .all(|uri| uri == "https://cdn.example.com/loop"),
+                "should strip the echoed EC from every followed hop"
+            );
+        });
+    }
+
     #[test]
     fn proxy_missing_param_returns_400() {
         futures::executor::block_on(async {
             let settings = create_test_settings();
             let req = build_http_request(Method::GET, "https://example.com/first-party/proxy");
             let err: Report<TrustedServerError> =
-                handle_first_party_proxy(&settings, &noop_services(), req)
+                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
                     .await
                     .expect_err("expected error");
             assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
@@ -2247,7 +3020,7 @@ mod tests {
                 "https://example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example%2Fa.png",
             );
             let err: Report<TrustedServerError> =
-                handle_first_party_proxy(&settings, &noop_services(), req)
+                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
                     .await
                     .expect_err("expected error");
             assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
@@ -2766,7 +3539,6 @@ mod tests {
 
         assert_eq!(cfg.target_url, "https://example.com/asset");
         assert!(cfg.follow_redirects, "should follow redirects by default");
-        assert!(cfg.forward_ec_id, "should forward EC ID by default");
         assert_eq!(cfg.body.as_deref(), Some(&[1, 2, 3][..]));
         assert_eq!(cfg.headers.len(), 1, "should include custom header");
         assert!(
@@ -3232,7 +4004,9 @@ mod tests {
 
             // The signature check runs before any upstream fetch; reaching a
             // non-"Invalid URL" outcome proves origin-form parsing succeeded.
-            let result = handle_first_party_proxy(&settings, &noop_services(), req).await;
+            let result =
+                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
+                    .await;
             if let Err(err) = result {
                 let rendered = format!("{err:?}");
                 assert!(
@@ -3563,7 +4337,7 @@ mod tests {
             );
             let req = build_http_request(Method::GET, first_party);
             let err: Report<TrustedServerError> =
-                handle_first_party_proxy(&settings, &noop_services(), req)
+                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
                     .await
                     .expect_err("expected error");
             assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
@@ -3586,7 +4360,7 @@ mod tests {
             );
             let req = build_http_request(Method::GET, &url);
             let err: Report<TrustedServerError> =
-                handle_first_party_proxy(&settings, &noop_services(), req)
+                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
                     .await
                     .expect_err("expected error");
             assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
@@ -4140,9 +4914,13 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build the first-party proxy request");
 
-        let response =
-            futures::executor::block_on(handle_first_party_proxy(&settings, &services, req))
-                .expect("should proxy the creative");
+        let response = futures::executor::block_on(handle_first_party_proxy(
+            &settings,
+            &services,
+            &EcContext::default(),
+            req,
+        ))
+        .expect("should proxy the creative");
 
         assert_eq!(response.status(), StatusCode::OK, "should relay the origin");
         let requests = client.requests();
@@ -4156,12 +4934,12 @@ mod tests {
             ),
             "should fetch the signed target"
         );
+        // The creative resource profile: no browser user agent, referrer,
+        // client IP, cookies or credentials.
         sent.assert_headers(&[
-            ("user-agent", "fictional-agent/1.0"),
+            ("user-agent", "TrustedServer/1.0"),
             ("accept", "image/*"),
             ("accept-language", "en-US"),
-            ("referer", "https://publisher.example.com/article"),
-            ("x-forwarded-for", "198.51.100.10"),
             ("accept-encoding", SUPPORTED_ENCODINGS),
         ]);
         sent.assert_followed_transport(proxied_transport(), chain_deadline(&clock));
@@ -6793,7 +7571,7 @@ mod tests {
             );
             let req = build_http_request(Method::GET, url);
             let services = crate::platform::test_support::noop_services();
-            let err = handle_first_party_proxy(&settings, &services, req)
+            let err = handle_first_party_proxy(&settings, &services, &EcContext::default(), req)
                 .await
                 .expect_err("should block initial target not in allowlist");
             assert_eq!(

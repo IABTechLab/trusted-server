@@ -1,6 +1,6 @@
 # EC storage provider configuration
 
-> Implementation update, 2026-11-14: the shared record contract supersedes this proposal's provider connection fields and late provider construction. Published `ec.storage` now references a logical prepared record binding; EdgeZero native bindings own endpoints, credentials and table/namespace selection. Fastly compatibility references also name declared logical IDs. See [Native EC persistence](../../guide/native-ec-persistence.md) for current configuration and qualification limits. The original design below is retained as history.
+> Implementation update, 2026-11-14: the shared record contract supersedes this proposal's provider connection fields and late provider construction. Published `ec.storage` now references a logical prepared record binding; EdgeZero native bindings own endpoints, credentials and table/namespace selection. Fastly compatibility references name the Fastly KV store's resource link. Legacy `ec.ec_store` is now Fastly-only: native, Cloudflare and Spin reject it at startup instead of leaving it inactive, which supersedes the resolution-table row and the legacy-input rules below. See [Native EC persistence](../../guide/native-ec-persistence.md) for current configuration and qualification limits. The original design below is retained as history.
 
 Status: Design decisions confirmed. This document specifies configuration and
 adapter selection changes, not an implemented feature. Native environment
@@ -263,8 +263,9 @@ then remove the old selection path. There is no compatibility release or
 fallback reader that prepares a backend from legacy environment values.
 
 - Move the four non-secret selection/binding values into `ec.storage` in the
-  published envelope. Remove `TS_EC_DYNAMODB_ENABLED`, `REGION`, `TABLE` and
-  `NAMESPACE` from application deployment inputs after publication is prepared.
+  published envelope. Remove `TRUSTED_SERVER__EC_DYNAMODB_ENABLED` and the
+  `TS_EC_DYNAMODB_` `REGION`, `TABLE` and `NAMESPACE` values from application
+  deployment inputs after publication is prepared.
 - Replace Terraform's `runtime_environment` output in
   `deploy/examples/native-ec-dynamodb/outputs.tf` with a documented `ec_storage`
   configuration object for publication. This is an output-contract change;

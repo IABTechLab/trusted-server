@@ -206,7 +206,7 @@ fn edgezero_manifest_loads_and_resolves_spin_stores() {
 
     assert!(
         manifest.stores.config.is_some(),
-        "Spin EdgeZero manifest must enable config store injection"
+        "edgezero.toml should declare the config store that `ts config push` targets"
     );
     assert_eq!(
         manifest
@@ -216,11 +216,11 @@ fn edgezero_manifest_loads_and_resolves_spin_stores() {
             .expect("should declare a KV store")
             .default_id(),
         "trusted_server_kv",
-        "Spin KV declaration must expose its default logical store id"
+        "edgezero.toml should declare the `trusted_server_kv` store"
     );
     assert!(
         manifest.secret_store_enabled(edgezero_core::app::SPIN_ADAPTER),
-        "Spin EdgeZero manifest must enable secret handle injection"
+        "edgezero.toml should enable the secret store for Spin"
     );
 }
 
@@ -1410,6 +1410,43 @@ async fn identify_and_batch_sync_answer_other_methods_405_locally() {
         statuses,
         vec![StatusCode::METHOD_NOT_ALLOWED; cases.len()],
         "should answer every other method on the partner API paths with 405: {cases:?}"
+    );
+    origin.assert_no_requests();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrouted_trusted_server_path_answers_404_locally() {
+    let origin = ScriptedHttpClient::new(&TestClock::new());
+    origin.respond_to(
+        Method::POST,
+        &format!("{ORIGIN}/_ts/api/v1/unknown"),
+        ScriptedReply::status(StatusCode::OK)
+            .header("content-type", "text/plain")
+            .body("served by origin"),
+    );
+
+    let response = route_to_origin(
+        test_router(),
+        partner_api_request(Method::POST, "/_ts/api/v1/unknown"),
+        &origin,
+    )
+    .await;
+
+    let (parts, body) = response.into_parts();
+    assert_eq!(
+        (
+            parts.status,
+            parts.headers.get(header::CONTENT_TYPE).cloned(),
+            parts.headers.get(header::CACHE_CONTROL).cloned(),
+            body.into_bytes().as_deref(),
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            Some(HeaderValue::from_static("application/json")),
+            Some(HeaderValue::from_static("no-store, private")),
+            Some(br#"{"error":"not found"}"#.as_slice()),
+        ),
+        "should answer the unrouted /_ts/ path with a local JSON 404"
     );
     origin.assert_no_requests();
 }

@@ -703,6 +703,7 @@ fn actual_runtime() -> HarnessResult<()> {
         let mut process = ManagedChild::spawn(&mut command, &harness.cancellation)?;
         let base_url = format!("http://127.0.0.1:{port}");
         let ready_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(1))
             .build()
             .change_context(HarnessError::Http)?;
@@ -713,9 +714,9 @@ fn actual_runtime() -> HarnessResult<()> {
                     .attach(format!("runtime exits {status}; see {}", log.display())));
             }
             if ready_client
-                .head(format!("{base_url}/health"))
+                .head(format!("{base_url}/ready"))
                 .send()
-                .is_ok_and(|response| response.status().is_success())
+                .is_ok_and(|response| response.status().as_u16() == 200)
             {
                 ready = true;
                 break;

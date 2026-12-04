@@ -88,11 +88,17 @@ async fn serve_trusted_server(origin: &str, trust: bool) -> AxumTestServer {
     .expect("should start the actual Axum HTTP listener")
 }
 
+struct OriginRequest {
+    uri: String,
+    headers: HeaderMap,
+}
+
 struct Fixture {
     addr: SocketAddr,
     // Held for its lifetime: dropping it shuts the listener down.
     _server: AxumTestServer,
-    origin_headers: Arc<Mutex<Vec<HeaderMap>>>,
+    origin_requests: Arc<Mutex<Vec<OriginRequest>>>,
+    origin_url: String,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -125,9 +131,23 @@ async fn start_fixture(trust: bool) -> Fixture {
                     recorded
                         .lock()
                         .expect("should record publisher-bound headers")
-                        .push(request.headers().clone());
+                        .push(OriginRequest {
+                            uri: request.uri().to_string(),
+                            headers: request.headers().clone(),
+                        });
+                    let asset = request.uri().path() == "/proxy-resource";
                     let html = html.clone();
                     async move {
+                        if asset {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header(header::CONTENT_TYPE, "image/png")
+                                    .header(header::CACHE_CONTROL, "public, max-age=300")
+                                    .header(header::ETAG, "origin-asset")
+                                    .body(Full::new(Bytes::from_static(b"asset-bytes")))
+                                    .expect("should serve static resource"),
+                            );
+                        }
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -147,7 +167,8 @@ async fn start_fixture(trust: bool) -> Fixture {
     Fixture {
         addr: server.address(),
         _server: server,
-        origin_headers: headers,
+        origin_requests: headers,
+        origin_url,
         tasks: vec![origin_task],
     }
 }
@@ -531,7 +552,7 @@ async fn real_publisher_rewrites_public_port_and_strips_forwarding_credentials()
     );
     {
         let requests = fixture
-            .origin_headers
+            .origin_requests
             .lock()
             .expect("should inspect publisher requests");
         assert_eq!(
@@ -540,12 +561,16 @@ async fn real_publisher_rewrites_public_port_and_strips_forwarding_credentials()
             "should send exactly one publisher request"
         );
         assert_eq!(
-            requests[0].get(header::HOST).and_then(|v| v.to_str().ok()),
+            requests[0]
+                .headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok()),
             Some("origin.example.com"),
             "should retain the configured publisher backend Host"
         );
         assert_eq!(
             requests[0]
+                .headers
                 .get(header::ORIGIN)
                 .and_then(|v| v.to_str().ok()),
             Some(PUBLIC_ORIGIN),
@@ -557,7 +582,7 @@ async fn real_publisher_rewrites_public_port_and_strips_forwarding_credentials()
             "x-forwarded-proto",
         ] {
             assert!(
-                !requests[0].contains_key(name),
+                !requests[0].headers.contains_key(name),
                 "should remove {name} before ordinary outbound forwarding"
             );
         }
@@ -581,5 +606,99 @@ async fn real_publisher_rewrites_public_port_and_strips_forwarding_credentials()
     assert_eq!(
         value["base"], "https://cdn.example.com/asset.js",
         "should use public HTTPS for protocol-relative signing over plaintext ingress"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_policy_cli_transport_preserves_static_fetch_and_cache_headers() {
+    let mut fixture = start_fixture(true).await;
+    let mut browser = browser(&mut fixture, true, true, true).await;
+    let target = format!("{}/proxy-resource?version=1", fixture.origin_url);
+    let sign_query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("url", &target)
+        .finish();
+    let request = Request::builder()
+        .uri(format!("/first-party/sign?{sign_query}"))
+        .header(header::HOST, PUBLIC_AUTHORITY)
+        .body(Full::new(Bytes::new()))
+        .expect("should build real signing request");
+    let (status, _, body) = send(&mut browser, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "should sign the actual fixture origin"
+    );
+    let href = serde_json::from_slice::<serde_json::Value>(&body)
+        .expect("should decode signed URL")["href"]
+        .as_str()
+        .expect("should return href")
+        .to_owned();
+    let href = url::Url::parse(&href).expect("should parse absolute proxy href");
+    let path = format!(
+        "{}?{}",
+        href.path(),
+        href.query().expect("should contain signed parameters")
+    );
+    let expiry = href
+        .query_pairs()
+        .find(|(key, _)| key == "tsexp")
+        .map(|(_, value)| value.into_owned())
+        .expect("should retain real signer expiry");
+    let expected_origin = format!("/proxy-resource?version=1&tsexp={expiry}");
+    let direct = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("should build direct client");
+    for prefix in ["a", "b"] {
+        let identity = format!("{}.Ab1234", prefix.repeat(64));
+        assert!(
+            trusted_server_core::ec::is_valid_ec_id(&identity),
+            "should seed canonical reader cookies"
+        );
+        let cookie = format!("ts-ec={identity}");
+        let request = Request::builder()
+            .uri(&path)
+            .header(header::HOST, PUBLIC_AUTHORITY)
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .expect("should build browser resource request");
+        let (status, proxied_headers, bytes) = send(&mut browser, request).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "should serve resource through CLI transport"
+        );
+        assert_eq!(bytes, "asset-bytes", "should preserve asset bytes");
+        let response = direct
+            .get(format!("http://{}{path}", fixture.addr))
+            .header(header::HOST, PUBLIC_AUTHORITY)
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .expect("should request TS directly");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should serve resource directly"
+        );
+        for name in [header::CACHE_CONTROL, header::ETAG, header::CONTENT_TYPE] {
+            assert_eq!(
+                proxied_headers.get(&name),
+                response.headers().get(&name),
+                "should preserve runtime resource headers for {name}"
+            );
+        }
+    }
+    let observed = fixture
+        .origin_requests
+        .lock()
+        .expect("should inspect actual origin URIs");
+    assert_eq!(
+        observed
+            .iter()
+            .map(|request| request.uri.as_str())
+            .collect::<Vec<_>>(),
+        vec![expected_origin.as_str(); 4],
+        "should use the same identity-free upstream URL directly and through CLI for both readers"
     );
 }

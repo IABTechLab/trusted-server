@@ -1,5 +1,7 @@
 //! Subprocess acceptance for strict native startup and managed TS requests.
 
+#[path = "fixtures/native/listener.rs"]
+mod listener;
 #[path = "fixtures/native/origin.rs"]
 mod origin;
 #[path = "fixtures/native/proxy.rs"]
@@ -28,6 +30,7 @@ use trusted_server_core::test_support::nextjs_auction;
 mod celld_fixture;
 #[cfg(all(feature = "celld-ec", feature = "geo-cloudfront"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use listener::connected_to_listener;
 #[cfg(all(feature = "celld-ec", feature = "geo-cloudfront"))]
 use trusted_server_core::ec::kv_backend::{
     EcKvStore as _, EcKvWrite, EcKvWriteMode, EcKvWriteOutcome,
@@ -38,6 +41,15 @@ const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
 const EC_PASSPHRASE: &str = "native-ec-passphrase-32-bytes-example";
 const FORWARDER_AUTH_HEADER: &str = "x-ts-forwarder-auth";
 const FORWARDER_SECRET: &str = "native-forwarder-secret-32-bytes-example";
+// Under the 32-byte minimum, and unique so any logged copy is detectable.
+const SHORT_EC_PASSPHRASE: &str = "SENTINEL-short-ec-7f3a";
+const SECRETS: [&str; 5] = [
+    ADMIN_PASSWORD,
+    PROXY_SECRET,
+    EC_PASSPHRASE,
+    FORWARDER_SECRET,
+    SHORT_EC_PASSPHRASE,
+];
 
 #[cfg(all(feature = "celld-ec", feature = "geo-cloudfront"))]
 fn ec_response_cookie(response: &Response) -> Option<String> {
@@ -351,7 +363,7 @@ impl Prepared {
         let bindings = root.join("native-bindings.toml");
         if bindings.is_file() {
             command
-                .env("TS_EC_RECORDS_ENABLED", "true")
+                .env("TRUSTED_SERVER__EC_RECORDS_ENABLED", "true")
                 .env("EDGEZERO__STORE_BINDINGS_FILE", bindings);
         }
         if trusted_proxy {
@@ -399,9 +411,11 @@ impl Running {
                 "should not exit before readiness: {}",
                 self.log()
             );
-            if let Ok(response) = client.get(format!("{}/health", self.base_url())).send()
+            // Liveness stays up after a caught initialization failure, so only
+            // readiness shows that the application router is installed.
+            if let Ok(response) = client.get(format!("{}/ready", self.base_url())).send()
                 && response.status().as_u16() == 200
-                && response.text().is_ok_and(|body| body == "ok")
+                && response.text().is_ok_and(|body| body == "ready")
             {
                 return;
             }
@@ -409,9 +423,62 @@ impl Running {
         }
         assert!(
             Instant::now() < deadline,
-            "should reach exact HTTP 200 health body ok: {}",
+            "should reach exact HTTP 200 ready body ready: {}",
             self.log()
         );
+    }
+
+    /// Asserts that a caught initialization failure serves the failure
+    /// router: liveness stays `200`, while readiness and the publisher page
+    /// answer the fixed `503`. Returns the log for further checks.
+    fn unavailable(&mut self, diagnostic: &str) -> String {
+        let client = client();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(
+                self.child
+                    .try_wait()
+                    .expect("should poll child exit")
+                    .is_none(),
+                "should keep serving after an initialization failure: {}",
+                self.log()
+            );
+            if let Ok(response) = client.get(format!("{}/health", self.base_url())).send()
+                && response.status().as_u16() == 200
+                && response.text().is_ok_and(|body| body == "ok")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "should keep liveness up after an initialization failure: {}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for path in ["/ready", "/"] {
+            let response = client
+                .get(format!("{}{path}", self.base_url()))
+                .send()
+                .expect("should answer from the failure router");
+            assert_eq!(
+                response.status().as_u16(),
+                503,
+                "should answer {path} with the fixed unavailable status"
+            );
+            assert_eq!(
+                response.text().expect("should read the unavailable body"),
+                "Service Unavailable\n",
+                "should answer {path} with the fixed unavailable body"
+            );
+        }
+        let log = self.log();
+        assert!(
+            log.contains(diagnostic),
+            "should report {diagnostic}: {log}"
+        );
+        assert_no_secrets(&log);
+        log
     }
 
     fn rejected(&mut self, diagnostic: &str) {
@@ -432,14 +499,7 @@ impl Running {
                     log.contains(diagnostic),
                     "should report {diagnostic}: {log}"
                 );
-                for secret in [
-                    ADMIN_PASSWORD,
-                    PROXY_SECRET,
-                    EC_PASSPHRASE,
-                    FORWARDER_SECRET,
-                ] {
-                    assert!(!log.contains(secret), "should not log secret values");
-                }
+                assert_no_secrets(&log);
                 return;
             }
             assert!(
@@ -449,6 +509,21 @@ impl Running {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+impl Running {
+    /// Stops the server, then checks everything it logged for secret values.
+    fn stop_and_assert_no_secret_logs(&mut self) {
+        self.child.kill().expect("should stop the running server");
+        self.child.wait().expect("should reap the running server");
+        assert_no_secrets(&self.log());
+    }
+}
+
+fn assert_no_secrets(log: &str) {
+    for secret in SECRETS {
+        assert!(!log.contains(secret), "should not log secret values");
     }
 }
 
@@ -470,7 +545,9 @@ impl Drop for Running {
 }
 
 fn reserve_port() -> tokio::net::TcpSocket {
-    // A listening reservation can satisfy another test's negative startup probe.
+    // Bind without listening so another test's startup probe cannot connect.
+    // The caller drops this socket after reading the port, so the child gets a
+    // free ephemeral port, not a held reservation; parallel tests can still race.
     let socket = tokio::net::TcpSocket::new_v4().expect("should create port reservation");
     socket
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -488,13 +565,6 @@ fn port_reservation_does_not_listen() {
         TcpStream::connect_timeout(&address, Duration::from_millis(30)).is_err(),
         "should allocate a fixture port without creating a listener seen by startup probes"
     );
-}
-
-fn connected_to_listener(stream: &TcpStream) -> bool {
-    // Linux can self-connect when an ephemeral source port equals the target.
-    // That connection has no listener; a real listener has distinct endpoints.
-    stream.local_addr().expect("should read probe source")
-        != stream.peer_addr().expect("should read probe peer")
 }
 
 #[test]
@@ -610,48 +680,79 @@ fn prepared_envelope_serves_real_health_tsjs_and_rewritten_page() {
             .expect("should serve script content type")
             .to_str()
             .expect("should read content type")
-            .contains("javascript")
+            .contains("javascript"),
+        "should serve the injected TSJS URL as JavaScript"
     );
     assert!(
         successful_body(response).len() > 100,
         "should serve embedded bundle, not an empty router"
     );
+    assert_eq!(
+        app.log()
+            .matches("generic runtime KV is unavailable (UnavailableKvStore)")
+            .count(),
+        1,
+        "should serve publisher and script requests while reporting unavailable KV once"
+    );
+    app.stop_and_assert_no_secret_logs();
 }
 
 #[test]
-fn missing_prepared_inputs_and_invalid_runtime_config_exit_before_listen() {
+fn missing_prepared_store_exits_and_invalid_inputs_serve_the_failure_router() {
     let origin = origin::Origin::start("unused");
     let fixture = Prepared::new(&origin.base_url);
+    // Store preparation runs before the initializer, so it still stops startup.
     fs::remove_file(fixture.config_path()).expect("should remove required config snapshot");
     fixture.spawn(false).rejected("required snapshot missing");
     fs::write(fixture.config_path(), "{}").expect("should publish empty config map");
-    fixture.spawn(false).rejected("config envelope is missing");
+    fixture
+        .spawn(false)
+        .unavailable("config envelope is missing");
     fixture.publish();
-    for key in [
-        "native_admin",
-        "native_proxy",
-        "native_ec",
-        "native_forwarder",
-    ] {
+    let references = [
+        ("native_admin", "`handlers[0].password`"),
+        ("native_proxy", "`publisher.proxy_secret`"),
+        ("native_ec", "`ec.passphrase`"),
+        ("native_forwarder", "`trusted_forwarder.shared_secret`"),
+    ];
+    for (key, path) in references {
         let mut incomplete = Prepared::new(&origin.base_url);
         incomplete.secrets.remove(key);
-        incomplete
+        let log = incomplete
             .spawn(false)
-            .rejected("a required app-config secret is missing");
+            .unavailable("required app-config secret at ");
+        assert!(
+            log.contains(path),
+            "should name the config path {path} of the missing secret: {log}"
+        );
+        // A key is an operator-supplied string that could hold a misplaced
+        // secret, so diagnostics name config paths and never keys.
+        for (other_key, other_path) in references {
+            assert!(
+                !log.contains(other_key),
+                "should not print the reference key {other_key}: {log}"
+            );
+            if other_key != key {
+                assert!(
+                    !log.contains(other_path),
+                    "should name only the missing secret's path, not {other_path}: {log}"
+                );
+            }
+        }
     }
     let mut invalid = Prepared::new(&origin.base_url);
     invalid.data["publisher"]["origin_url"] = json!("not-a-valid-url");
     invalid.publish();
     invalid
         .spawn(false)
-        .rejected("Trusted Server initialization failed");
+        .unavailable("Trusted Server initialization failed");
     let mut invalid = Prepared::new(&origin.base_url);
     invalid
         .secrets
-        .insert("native_ec".to_owned(), "short".to_owned());
+        .insert("native_ec".to_owned(), SHORT_EC_PASSPHRASE.to_owned());
     invalid
         .spawn(false)
-        .rejected("Trusted Server initialization failed");
+        .unavailable("Trusted Server initialization failed");
 }
 
 #[test]
@@ -702,14 +803,19 @@ fn managed_post_bodies_reach_buffered_api_handlers_and_keep_their_limits() {
         .json(&json!({"adUnits": []}))
         .send()
         .expect("should submit a lazy managed auction body");
-    assert_eq!(auction.status().as_u16(), 200);
+    assert_eq!(
+        auction.status().as_u16(),
+        200,
+        "should buffer and answer the managed auction body"
+    );
     let auction: Value = auction
         .json()
         .expect("should receive a real OpenRTB no-bid response");
     assert!(
         auction
             .get("seatbid")
-            .is_none_or(|bids| bids.as_array().is_some_and(Vec::is_empty))
+            .is_none_or(|bids| bids.as_array().is_some_and(Vec::is_empty)),
+        "should return no bids without configured providers: {auction}"
     );
     let signed = client
         .post(format!("{}/first-party/sign", app.base_url()))
@@ -736,7 +842,11 @@ fn managed_post_bodies_reach_buffered_api_handlers_and_keep_their_limits() {
         .json(&json!({"payload": "x".repeat(4096), "signature": "invalid", "kid": "fixture"}))
         .send()
         .expect("should reject the bounded API upload");
-    assert_eq!(oversized.status().as_u16(), 413);
+    assert_eq!(
+        oversized.status().as_u16(),
+        413,
+        "should reject an API body over its buffer limit"
+    );
 }
 
 #[test]
@@ -747,7 +857,10 @@ fn running_snapshot_is_immutable_and_restart_adopts_config_and_secret() {
     let mut app = fixture.spawn(false);
     app.ready();
     let client = client();
-    assert!(page(&client, &app.base_url()).contains("snapshot-first"));
+    assert!(
+        page(&client, &app.base_url()).contains("snapshot-first"),
+        "should serve the first prepared origin"
+    );
     fixture.data["publisher"]["origin_url"] = json!(second.base_url);
     fixture.secrets.insert(
         "native_admin".to_owned(),
@@ -767,17 +880,22 @@ fn running_snapshot_is_immutable_and_restart_adopts_config_and_secret() {
             .expect("should authorize old snapshot password")
             .status()
             .as_u16(),
-        200
+        200,
+        "should keep authorizing the startup password"
     );
     assert_eq!(
         client
             .get(&protected)
             .basic_auth("admin", fixture.secrets.get("native_admin"))
             .send()
-            .expect("should reject unpublished child secret change")
+            .expect("should send the replacement password")
             .status()
             .as_u16(),
-        401
+        401,
+        // A running child's environment cannot change, so this half only sets
+        // up restart adoption below. Provider acceptance in
+        // scripts/test-native-providers.mjs covers running secret immutability.
+        "should not know the replacement password before restart"
     );
     drop(app);
     let mut app = fixture.spawn(false);
@@ -795,7 +913,8 @@ fn running_snapshot_is_immutable_and_restart_adopts_config_and_secret() {
             .expect("should reject superseded password")
             .status()
             .as_u16(),
-        401
+        401,
+        "should reject the superseded password after restart"
     );
     assert_eq!(
         client
@@ -805,7 +924,8 @@ fn running_snapshot_is_immutable_and_restart_adopts_config_and_secret() {
             .expect("should authorize restarted secret")
             .status()
             .as_u16(),
-        200
+        200,
+        "should adopt the replacement password after restart"
     );
 }
 
@@ -829,7 +949,10 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
         .expect("should send untrusted forwarding assertions");
     let body = successful_body(response);
     assert_rewrite(&body, &app.base_url(), &origin.base_url);
-    assert!(!body.contains("https://spoof.example.com/asset"));
+    assert!(
+        !body.contains("https://spoof.example.com/asset"),
+        "should ignore a direct spoofed public origin"
+    );
     drop(app);
 
     let mut app = fixture.spawn(true);
@@ -893,8 +1016,14 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
             "https://beta.publisher.example.com",
             &origin.base_url,
         );
-        assert!(!alpha_body.contains("https://beta.publisher.example.com/asset"));
-        assert!(!beta_body.contains("https://alpha.publisher.example.com/asset"));
+        assert!(
+            !alpha_body.contains("https://beta.publisher.example.com/asset"),
+            "should not leak beta's public origin to alpha"
+        );
+        assert!(
+            !beta_body.contains("https://alpha.publisher.example.com/asset"),
+            "should not leak alpha's public origin to beta"
+        );
     });
     assert_rewrite(
         &page(&alpha_client, &alpha.base_url),
@@ -1051,7 +1180,11 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
             .body("[\"synthetic-action\"]")
             .send()
             .expect("should forward action after truncated POST");
-        assert_eq!(successful_body(response), "0:{\"accepted\":true}\n");
+        assert_eq!(
+            successful_body(response),
+            "0:{\"accepted\":true}\n",
+            "should return the origin's action result"
+        );
         let body = successful_body(
             client
                 .get(format!("{}/api/data", app.base_url()))
@@ -1060,7 +1193,8 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
         );
         assert_eq!(
             serde_json::from_str::<Value>(&body).expect("should retain API JSON"),
-            json!({"native": "transport-sequence"})
+            json!({"native": "transport-sequence"}),
+            "should return the origin's API body after the action"
         );
     }
     let received = origin
@@ -1077,6 +1211,17 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
         3,
         "should deliver three complete action bodies despite preceding truncated POST"
     );
+    // The truncated upload must not reach the origin as a complete body either.
+    assert_eq!(
+        received
+            .iter()
+            .filter(|request| request.path == "/action")
+            .count(),
+        3,
+        "should never deliver the aborted upload as a complete action"
+    );
+    drop(received);
+    app.stop_and_assert_no_secret_logs();
 }
 
 /// The ordinary origin above checks wire contracts, not a real Next.js runtime.
@@ -1144,7 +1289,8 @@ fn real_nextjs_action_and_api_after_truncated_post() {
             .expect("should redirect from action")
             .to_str()
             .expect("should read action redirect")
-            .contains("action=accepted")
+            .contains("action=accepted"),
+        "should redirect to the accepted action page"
     );
     let body = successful_body(
         client
@@ -1154,6 +1300,7 @@ fn real_nextjs_action_and_api_after_truncated_post() {
     );
     assert_eq!(
         serde_json::from_str::<Value>(&body).expect("should parse real API response"),
-        json!({"native": "real-nextjs-api"})
+        json!({"native": "real-nextjs-api"}),
+        "should return the real Next.js API body"
     );
 }
