@@ -65,11 +65,7 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     // Prune first so an expired record frees its slot for browser ingest.
     // Pruning alone never triggers a write; it rides along with a real change.
     let mut entry = base;
-    for record in entry.ids.values_mut() {
-        record.prune_expired(input.now);
-    }
-    entry.prune_opt_outs(input.now);
-    entry.ids.retain(|_, record| !record.uid.is_empty());
+    prune_for_write(&mut entry, input.now);
     let pruned = entry.clone();
 
     let lookups_apply = input.lookups.is_for(input.ec_id);
@@ -95,6 +91,16 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
         Some(_) if !changed => None,
         Some(expected) => Some(RowChange::Update { entry, expected }),
     }
+}
+
+/// Prunes `entry` as the planner does before applying a navigation's
+/// changes: drops expired UIDs and opt-outs, then records left empty.
+pub(crate) fn prune_for_write(entry: &mut KvEntry, now: UnixSeconds) {
+    for record in entry.ids.values_mut() {
+        record.prune_expired(now);
+    }
+    entry.prune_opt_outs(now);
+    entry.ids.retain(|_, record| !record.uid.is_empty());
 }
 
 /// Fills missing sources from the browser, skipping sources an enabled
@@ -203,13 +209,14 @@ fn apply_lookups(
     written
 }
 
-fn serialized_len(entry: &KvEntry) -> usize {
+/// Serialized bytes of `entry`, or `usize::MAX` when it cannot serialize.
+pub(crate) fn serialized_len(entry: &KvEntry) -> usize {
     serde_json::to_vec(entry).map_or(usize::MAX, |bytes| bytes.len())
 }
 
 /// Serialized bytes one `ids` member adds to the row: its record, its
 /// escaped key, the colon and a separating comma.
-fn member_len(source: &str, record: &KvPartnerId) -> usize {
+pub(crate) fn member_len(source: &str, record: &KvPartnerId) -> usize {
     let key = serde_json::to_vec(source).map_or(usize::MAX, |bytes| bytes.len());
     let value = serde_json::to_vec(record).map_or(usize::MAX, |bytes| bytes.len());
     key.saturating_add(value).saturating_add(2)

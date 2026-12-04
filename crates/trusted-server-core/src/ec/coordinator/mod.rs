@@ -24,9 +24,13 @@ use crate::consent::jurisdiction::Jurisdiction;
 use crate::consent::{allows_eid_persistence, tcf_vendor_consent_denied};
 use crate::ec::EcKvSnapshot;
 use crate::ec::consent::ec_consent_granted;
-use crate::ec::eid_types::{EidFields, Expiry, ProviderId, SourceDomain, UnixSeconds};
+use crate::ec::eid_types::{
+    AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue, UnixSeconds,
+};
 use crate::ec::generation::ec_hash;
-use crate::ec::kv_types::{KvEid, KvEntry, KvUid, opt_out_uid_hash};
+use crate::ec::kv_types::{
+    KvEid, KvEntry, KvPartnerId, KvUid, MAX_ENTRY_BYTES, MAX_UID_LENGTH, opt_out_uid_hash,
+};
 use crate::ec::provider::{
     ClientSignals, CookieRead, HashedEmail, IdentityProvider, LookupInput, LookupOutcome,
     OwnedEntries, ProviderConfigError, ProviderEid, ProviderRequest, ProviderResponse,
@@ -34,6 +38,7 @@ use crate::ec::provider::{
 };
 use crate::ec::rate_limiter::RateLimiter;
 use crate::ec::registry::{PULL_SYNC_KIND, PartnerRegistry};
+use crate::ec::write_plan::{member_len, prune_for_write, serialized_len};
 
 use crate::settings::{
     HashedEmailHeader, HashedEmailMethod, HashedEmailSource, IdentityProviderConfig,
@@ -202,6 +207,12 @@ struct ProviderPolicy {
     /// Whether this is a pull-sync partner, counted against
     /// [`ProviderCoordinator::with_pull_sync_concurrency`].
     pull_sync: bool,
+    /// For a pull-sync partner, the bytes reserved for its UID: a record
+    /// holding the longest UID pull sync accepts, needing no JSON escaping.
+    /// A row without that room is never sent to the partner: the write
+    /// planner would drop the UID for size, and the empty source would be
+    /// pulled again on every navigation.
+    pull_uid_reserve: Option<usize>,
 }
 
 /// The production coordinator, built once at startup.
@@ -424,8 +435,17 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                 config.id
             )));
         }
+        let id = ProviderId::new(&config.id);
+        let pull_sync = config.kind() == PULL_SYNC_KIND;
+        let pull_uid_reserve = pull_sync.then(|| {
+            sources
+                .iter()
+                .map(|source| pull_uid_reserve(&id, source))
+                .max()
+                .unwrap_or(0)
+        });
         Ok(Registered {
-            id: ProviderId::new(&config.id),
+            id,
             policy: ProviderPolicy {
                 sources,
                 allowed_domains: config
@@ -435,7 +455,8 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                     .collect(),
                 tcf_vendor_id: config.tcf_vendor_id,
                 rate_limit_per_hour: config.rate_limit_per_hour,
-                pull_sync: config.kind() == PULL_SYNC_KIND,
+                pull_sync,
+                pull_uid_reserve,
             },
             provider,
         })
@@ -519,6 +540,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         let capabilities = registered.provider.capabilities();
         let mut held = Vec::new();
         let mut due = Vec::new();
+        let mut pruned = None;
         for source in &registered.policy.sources {
             let record = entry.and_then(|entry| entry.ids.get(source.as_str()));
             // A UID whose provider asked for a refresh makes its source due;
@@ -541,6 +563,25 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             });
             if holds_uid {
                 continue;
+            }
+            // A row too full to take the partner's UID is not pulled for: the
+            // planner would drop the UID for size, leaving the source empty,
+            // so the partner would be called again on every navigation. The
+            // row is measured as the planner will see it, after pruning, so
+            // expired UIDs never keep the source from being pulled.
+            if let (Some(reserve), Some(entry)) = (registered.policy.pull_uid_reserve, entry) {
+                let pruned = pruned.get_or_insert_with(|| {
+                    let mut row = entry.clone();
+                    prune_for_write(&mut row, now);
+                    row
+                });
+                if !has_room_for_pull(pruned, source.as_str(), reserve) {
+                    log::debug!(
+                        "Identity lookup: provider={} skips '{source}' (row has no room for its UID)",
+                        registered.id
+                    );
+                    continue;
+                }
             }
             let needs_input = capabilities
                 .sources
@@ -1261,6 +1302,58 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
         results.set_known_uids(known_uids);
         results
     }
+}
+
+/// Bytes a pull-sync partner's record for `source` adds to a row when it
+/// holds the longest UID pull sync accepts and that UID needs no escaping.
+///
+/// Measures the record pull sync stores for the longest UID it accepts
+/// ([`MAX_UID_LENGTH`] bytes needing no JSON escaping), with the widest agent
+/// type and no expiry.
+fn pull_uid_reserve(owner: &ProviderId, source: &SourceDomain) -> usize {
+    let uid = UidValue::try_from("x".repeat(MAX_UID_LENGTH))
+        .expect("should accept a UID at the pull-sync length limit");
+    let atype = AgentType::try_from(i32::MAX).expect("should accept a non-negative agent type");
+    let stored = KvUid::new(uid, atype, None, Some(owner.clone()), Expiry::Never);
+    KvPartnerId::from_eids(
+        vec![KvEid::new(EidFields::default(), vec![stored])],
+        UnixSeconds::new(0),
+    )
+    .map_or(usize::MAX, |record| member_len(source.as_str(), &record))
+}
+
+/// Bytes the first `ids` member adds beyond [`member_len`]: an empty map is
+/// not serialized, so the first insertion writes `,"ids":{}` around the
+/// member, which has no separating comma.
+const FIRST_IDS_MEMBER_BYTES: usize = r#","ids":{}"#.len() - 1;
+
+/// Whether the write planner would keep a pulled UID for `source` that adds
+/// at most `reserve` bytes to `pruned`, the row after
+/// [`prune_for_write`].
+///
+/// A row already over [`MAX_ENTRY_BYTES`] was written before the cap; the
+/// planner drops its largest other records so the pulled UID lands, so it
+/// has room.
+fn has_room_for_pull(pruned: &KvEntry, source: &str, reserve: usize) -> bool {
+    let len = serialized_len(pruned);
+    if len > MAX_ENTRY_BYTES {
+        return true;
+    }
+    // The pulled record replaces the source's current one.
+    let without_len = if pruned.ids.contains_key(source) {
+        let mut row = pruned.clone();
+        row.ids.remove(source);
+        serialized_len(&row)
+    } else {
+        len
+    };
+    let first_member = pruned.ids.keys().all(|key| key == source);
+    let added = if first_member {
+        reserve.saturating_add(FIRST_IDS_MEMBER_BYTES)
+    } else {
+        reserve
+    };
+    without_len.saturating_add(added) <= MAX_ENTRY_BYTES
 }
 
 /// Hashes of the UIDs in `eids`, without duplicates.
@@ -2244,14 +2337,7 @@ mod tests {
 
     #[test]
     fn pull_sync_drops_oversized_uid() {
-        let config: IdentityProviderConfig = toml::from_str(&format!(
-            "id = \"pull-sync:ids.example.com\"\nkind = \"{PULL_SYNC_KIND}\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]"
-        ))
-        .expect("should parse config");
-        let coordinator = coordinator_with(RegisteredProvider::new(
-            config,
-            echo_provider(SourceInput::Anonymous),
-        ));
+        let coordinator = single_pull_sync_coordinator();
         let transport = CannedTransport::new(|| {
             Ok(TransportResponse {
                 status: http::StatusCode::OK,
@@ -2271,6 +2357,368 @@ mod tests {
             "should treat a pull with only an oversized UID as no match"
         );
         assert!(lookup.entries.is_empty(), "should store no oversized UID");
+    }
+
+    fn single_pull_sync_coordinator() -> ProviderCoordinator<EchoProvider> {
+        let config: IdentityProviderConfig = toml::from_str(&format!(
+            "id = \"pull-sync:ids.example.com\"\nkind = \"{PULL_SYNC_KIND}\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]"
+        ))
+        .expect("should parse config");
+        coordinator_with(RegisteredProvider::new(
+            config,
+            echo_provider(SourceInput::Anonymous),
+        ))
+    }
+
+    #[test]
+    fn pull_uid_reserve_covers_the_longest_pulled_uid() {
+        // Arrange
+        let coordinator = single_pull_sync_coordinator();
+        let reserve = coordinator.providers[0]
+            .policy
+            .pull_uid_reserve
+            .expect("should reserve room for a pull-sync partner");
+        let transport = CannedTransport::new(|| {
+            Ok(TransportResponse {
+                status: http::StatusCode::OK,
+                headers: http::HeaderMap::new(),
+                body: bytes::Bytes::from("x".repeat(MAX_UID_LENGTH)),
+            })
+        });
+
+        // Act
+        let results = run(&coordinator, &transport, &live_row(), &granting());
+
+        // Assert
+        let lookup = results.iter().next().expect("should report the provider");
+        let (source, eids) = lookup
+            .entries
+            .first()
+            .cloned()
+            .expect("should return the pulled UID");
+        let record =
+            KvPartnerId::from_eids(eids, UnixSeconds::new(1000)).expect("should hold a live UID");
+        assert!(
+            member_len(source.as_str(), &record) <= reserve,
+            "should reserve at least the bytes the longest pulled UID adds to the row"
+        );
+    }
+
+    #[test]
+    fn pull_sync_does_not_recall_a_partner_for_a_full_row() {
+        // Arrange
+        let coordinator = single_pull_sync_coordinator();
+        let reserve = coordinator.providers[0]
+            .policy
+            .pull_uid_reserve
+            .expect("should reserve room for a pull-sync partner");
+        let transport = CannedTransport::new(ok_reply);
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        let mut filler = 0;
+        while serialized_len(&entry) + reserve <= MAX_ENTRY_BYTES {
+            entry.ids.insert(
+                format!("filler-{filler}.example.com"),
+                KvPartnerId::single("f".repeat(256)),
+            );
+            filler += 1;
+        }
+        assert!(
+            serialized_len(&entry) <= MAX_ENTRY_BYTES,
+            "should build a row within the size cap"
+        );
+        let snapshot = seeded_snapshot(&entry);
+
+        // Act
+        let navigations: Vec<LookupStatus> = (0..2)
+            .map(|_| only_status(&run(&coordinator, &transport, &snapshot, &granting())))
+            .collect();
+
+        // Assert
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should not call the partner for a row with no room for its UID"
+        );
+        assert_eq!(
+            navigations,
+            vec![LookupStatus::Skipped(SkipReason::NotDue); 2],
+            "should report the source as not due on every navigation"
+        );
+        assert!(
+            !coordinator.any_due(Some(&entry), UnixSeconds::new(1000)),
+            "should let the caller skip the row read for a full row"
+        );
+    }
+
+    /// A consented row filled with `filler` records until one more pulled
+    /// UID would pass the cap, or, with `over_cap`, past the cap itself.
+    fn full_row(filler_expiry: Expiry, reserve: usize, over_cap: bool) -> KvEntry {
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        let limit = if over_cap {
+            MAX_ENTRY_BYTES
+        } else {
+            MAX_ENTRY_BYTES - reserve
+        };
+        let mut filler = 0;
+        while serialized_len(&entry) <= limit {
+            let uid = UidValue::try_from("f".repeat(256)).expect("should accept the filler UID");
+            let stored = KvUid::new(
+                uid,
+                AgentType::try_from(1).expect("should accept the agent type"),
+                None,
+                None,
+                filler_expiry,
+            );
+            let record = KvPartnerId::from_eids(
+                vec![KvEid::new(EidFields::default(), vec![stored])],
+                UnixSeconds::new(0),
+            )
+            .expect("should hold a live filler UID");
+            entry
+                .ids
+                .insert(format!("filler-{filler}.example.com"), record);
+            filler += 1;
+        }
+        if !over_cap {
+            let last = format!("filler-{}.example.com", filler - 1);
+            entry.ids.remove(&last);
+            while serialized_len(&entry) + reserve <= MAX_ENTRY_BYTES {
+                entry.ids.insert(
+                    format!("pad-{filler}.example.com"),
+                    KvPartnerId::single("p"),
+                );
+                filler += 1;
+            }
+        }
+        entry
+    }
+
+    #[test]
+    fn pull_sync_pulls_once_expired_uids_free_the_row() {
+        // Arrange
+        let coordinator = single_pull_sync_coordinator();
+        let reserve = coordinator.providers[0]
+            .policy
+            .pull_uid_reserve
+            .expect("should reserve room for a pull-sync partner");
+        let entry = full_row(Expiry::At(UnixSeconds::new(500)), reserve, false);
+        assert!(
+            serialized_len(&entry) + reserve > MAX_ENTRY_BYTES,
+            "should store a row that is full before pruning"
+        );
+        let snapshot = seeded_snapshot(&entry);
+        let transport = CannedTransport::new(ok_reply);
+
+        // Act
+        let status = only_status(&run(&coordinator, &transport, &snapshot, &granting()));
+
+        // Assert
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should pull once the stored UIDs have expired"
+        );
+        assert!(
+            matches!(status, LookupStatus::Found { kept: 1, .. }),
+            "should keep the pulled UID, got {status:?}"
+        );
+        assert!(
+            coordinator.any_due(Some(&entry), UnixSeconds::new(1000)),
+            "should not let the caller skip the row read"
+        );
+    }
+
+    #[test]
+    fn pull_sync_pulls_for_a_row_over_the_cap() {
+        // Arrange
+        let coordinator = single_pull_sync_coordinator();
+        let reserve = coordinator.providers[0]
+            .policy
+            .pull_uid_reserve
+            .expect("should reserve room for a pull-sync partner");
+        let entry = full_row(Expiry::Never, reserve, true);
+        assert!(
+            serialized_len(&entry) > MAX_ENTRY_BYTES,
+            "should store a row written before the cap"
+        );
+        // The store refuses to write an over-cap row, so the legacy row is
+        // read as if stored before the cap existed.
+        let snapshot = EcKvSnapshot::Present {
+            ec_id: EC_ID.to_owned(),
+            entry: Box::new(entry),
+            generation: Some(1),
+        };
+        let transport = CannedTransport::new(ok_reply);
+
+        // Act
+        let status = only_status(&run(&coordinator, &transport, &snapshot, &granting()));
+
+        // Assert
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should pull so the planner can trim the legacy row"
+        );
+        assert!(
+            matches!(status, LookupStatus::Found { kept: 1, .. }),
+            "should keep the pulled UID, got {status:?}"
+        );
+    }
+
+    #[test]
+    fn has_room_for_pull_counts_the_first_ids_member() {
+        // Arrange
+        let source = SourceDomain::try_from("ids.example.com").expect("should parse source");
+        let reserve = pull_uid_reserve(&ProviderId::new("pull-sync:ids.example.com"), &source);
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        let uid = UidValue::try_from("x".repeat(MAX_UID_LENGTH)).expect("should accept the UID");
+        let stored = KvUid::new(
+            uid,
+            AgentType::try_from(i32::MAX).expect("should accept the agent type"),
+            None,
+            Some(ProviderId::new("pull-sync:ids.example.com")),
+            Expiry::Never,
+        );
+        let record = KvPartnerId::from_eids(
+            vec![KvEid::new(EidFields::default(), vec![stored])],
+            UnixSeconds::new(0),
+        )
+        .expect("should hold a live UID");
+        let mut filled = entry.clone();
+        filled.ids.insert(source.as_str().to_owned(), record);
+
+        // Act
+        let added = serialized_len(&filled) - serialized_len(&entry);
+
+        // Assert
+        assert_eq!(
+            added,
+            reserve + FIRST_IDS_MEMBER_BYTES,
+            "should count the bytes the first ids member adds"
+        );
+        let mut padded = entry;
+        let pad = MAX_ENTRY_BYTES - reserve - serialized_len(&padded);
+        padded.geo.country.push_str(&"d".repeat(pad));
+        assert_eq!(
+            serialized_len(&padded) + reserve,
+            MAX_ENTRY_BYTES,
+            "should leave exactly the reserve free"
+        );
+        assert!(
+            !has_room_for_pull(&padded, source.as_str(), reserve),
+            "should reject a row with exactly the reserve and an empty ids map"
+        );
+    }
+
+    /// A pull-sync coordinator whose partner's default `atype` is the widest
+    /// the reserve allows for, so a pulled 512-byte UID fills the reserve
+    /// exactly.
+    fn widest_pull_sync_coordinator() -> ProviderCoordinator<EchoProvider> {
+        let config: IdentityProviderConfig = toml::from_str(&format!(
+            "id = \"pull-sync:ids.example.com\"\nkind = \"{PULL_SYNC_KIND}\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]"
+        ))
+        .expect("should parse config");
+        let partner: EcPartner = serde_json::from_value(serde_json::json!({
+            "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true,
+            "openrtb_atype": i32::MAX
+        }))
+        .expect("should build partner");
+        ProviderCoordinator::new(
+            vec![RegisteredProvider::new(
+                config,
+                echo_provider(SourceInput::Anonymous),
+            )],
+            Arc::new(PartnerRegistry::from_config(&[partner]).expect("should build registry")),
+            Duration::from_millis(200),
+        )
+        .expect("should build coordinator")
+    }
+
+    /// A consented row with exactly `free` bytes left under the cap, holding
+    /// one other partner's record when `with_other`.
+    fn row_with_free_bytes(free: usize, with_other: bool) -> KvEntry {
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        if with_other {
+            entry
+                .ids
+                .insert("other.example.com".to_owned(), KvPartnerId::single("o"));
+        }
+        let pad = MAX_ENTRY_BYTES - free - serialized_len(&entry);
+        entry.geo.country.push_str(&"d".repeat(pad));
+        entry
+    }
+
+    #[test]
+    fn pull_gate_agrees_with_the_planner_at_the_reserve_boundary() {
+        // Arrange
+        let coordinator = widest_pull_sync_coordinator();
+        let reserve = coordinator.providers[0]
+            .policy
+            .pull_uid_reserve
+            .expect("should reserve room for a pull-sync partner");
+        let cases = [
+            ("exact reserve", reserve, true, true),
+            ("one byte short", reserve - 1, true, false),
+            (
+                "exact reserve, first ids member",
+                reserve + FIRST_IDS_MEMBER_BYTES,
+                false,
+                true,
+            ),
+            (
+                "one byte short, first ids member",
+                reserve + FIRST_IDS_MEMBER_BYTES - 1,
+                false,
+                false,
+            ),
+        ];
+        for (label, free, with_other, pulls) in cases {
+            let snapshot = seeded_snapshot(&row_with_free_bytes(free, with_other));
+            let transport = CannedTransport::new(|| {
+                Ok(TransportResponse {
+                    status: http::StatusCode::OK,
+                    headers: http::HeaderMap::new(),
+                    body: bytes::Bytes::from("x".repeat(MAX_UID_LENGTH)),
+                })
+            });
+
+            // Act
+            let results = run(&coordinator, &transport, &snapshot, &granting());
+            let change = planned_change(&snapshot, &results);
+
+            // Assert
+            if pulls {
+                assert_eq!(transport.sent.borrow().len(), 1, "should pull with {label}");
+                let Some(crate::ec::page_load::RowChange::Update { entry, .. }) = change else {
+                    panic!("should plan an update with {label}, got {change:?}");
+                };
+                assert_eq!(
+                    entry
+                        .ids
+                        .get("ids.example.com")
+                        .map(|record| record.uid.len()),
+                    Some(MAX_UID_LENGTH),
+                    "should keep the pulled UID with {label}"
+                );
+                assert!(
+                    serialized_len(&entry) <= MAX_ENTRY_BYTES,
+                    "should keep the row within the cap with {label}"
+                );
+            } else {
+                assert!(
+                    transport.sent.borrow().is_empty(),
+                    "should not pull with {label}"
+                );
+                assert_eq!(
+                    only_status(&results),
+                    LookupStatus::Skipped(SkipReason::NotDue),
+                    "should report the source as not due with {label}"
+                );
+            }
+        }
     }
 
     #[test]
