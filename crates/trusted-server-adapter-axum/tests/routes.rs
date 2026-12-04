@@ -789,6 +789,24 @@ async fn identify_and_batch_sync_answer_other_methods_405_locally() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrouted_trusted_server_path_answers_404_locally() {
+    let origin = ScriptedHttpClient::new(&TestClock::new());
+    origin.respond_to(
+        edgezero_core::http::Method::POST,
+        "https://origin.test-publisher.example.com/_ts/api/v1/unknown",
+        ScriptedReply::status(edgezero_core::http::StatusCode::OK)
+            .header("content-type", "text/plain")
+            .body("served by origin"),
+    );
+    let server = TestServer::with_origin(test_settings(), origin).await;
+
+    let status = send_partner_api_request(&server, "POST", "/_ts/api/v1/unknown").await;
+
+    assert_eq!(status, 404, "should answer the unrouted /_ts/ path locally");
+    server.assert_no_outbound_requests();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_route_without_credentials_includes_www_authenticate_header() {
     let server = TestServer::with_test_settings().await;
     let resp = send(
