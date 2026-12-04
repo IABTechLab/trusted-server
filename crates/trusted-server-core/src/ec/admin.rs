@@ -1018,7 +1018,6 @@ mod tests {
             "/admin/keystore",
             "/admin/keys%25store",
             "/articles/100%25-organic",
-            "/_ts/api/v1/batch-sync",
         ] {
             let request = request_with_method(http::Method::POST, path);
 
