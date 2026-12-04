@@ -9587,6 +9587,66 @@ mod tests {
     }
 
     #[test]
+    fn publisher_targeting_honors_prebid_optout_without_a_partner_registry() {
+        let ec_id = format!("{}.optout", "a".repeat(64));
+        let eids = serde_json::json!([
+            {"source":"pubcid.org","uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1}]},
+            {"source":"other.example.com","uids":[{"id":"example-id","atype":1}]}
+        ]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(eids.to_string());
+        for opted_out in [false, true] {
+            let mut request = http::Request::builder()
+                .header(header::COOKIE, format!("ts-ec={ec_id}; ts-eids={encoded}"))
+                .body(EdgeBody::empty())
+                .expect("should build targeting request");
+            if opted_out {
+                request.headers_mut().append(
+                    header::COOKIE,
+                    "_pbjs_id_optout="
+                        .parse()
+                        .expect("should add empty opt-out in later field"),
+                );
+            }
+            let services = noop_services();
+            let context = EcContext::read_from_request_with_geo(
+                &create_test_settings(),
+                &request,
+                &services,
+                Some(&crate::platform::GeoInfo::country_region("AU", None)),
+            )
+            .expect("should read actual request cookie policy");
+            let jar = handle_request_cookies(&request).expect("should read EIDs cookie");
+            let mut auction = test_auction_request();
+            apply_auction_eids_and_device(
+                &mut auction,
+                &AuctionEidTargeting {
+                    cookie_jar: jar.as_ref(),
+                    sharedid_opted_out: sharedid_opted_out(&request),
+                    ec_id: Some(&ec_id),
+                    kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
+                    partner_registry: None,
+                    ec_context: &context,
+                    services: &services,
+                    geo: None,
+                    path_label: "Server-side",
+                },
+            );
+            if opted_out {
+                assert!(
+                    auction.user.eids.is_none(),
+                    "should withhold all EIDs in shared publisher targeting"
+                );
+            } else {
+                assert_eq!(
+                    auction.user.eids.expect("should retain control EIDs").len(),
+                    2,
+                    "should preserve targeting without opt-out"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn publisher_targeting_honors_sharedid_optout_from_later_cookie_field() {
         let eids = serde_json::json!([
             {"source":"pubcid.org","uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1}]},

@@ -6,8 +6,9 @@
 //! `integrations.prebid.managed_user_ids[].storage.name` for the `sharedId`
 //! (or `pubCommonId`) module; without one it reads `_sharedid`, then the
 //! legacy `_pubcid`. It is sent as a device-based (agent type 1) EID under
-//! `pubcid.org` unless another source is configured. The opt-out cookie
-//! `_pubcid_optout` reports an opt-out, which removes a stored `SharedID`.
+//! `pubcid.org` unless another source is configured. Either `_pubcid_optout`
+//! or `_pbjs_id_optout` reports an opt-out, including an empty value, which
+//! removes a stored `SharedID`.
 //! No server call is made.
 //!
 //! `SharedID` is a publisher first-party ID with no vendor server. With
@@ -21,7 +22,7 @@
 //! value, so it stays stable for as long as the row lives.
 //! Generation is off by default: Prebid may keep its opt-out in localStorage,
 //! which the server cannot see, so only a publisher who knows its opt-out
-//! lives in the `_pubcid_optout` cookie should turn it on.
+//! lives in a `_pubcid_optout` or `_pbjs_id_optout` cookie should turn it on.
 
 use std::borrow::Cow;
 
@@ -33,6 +34,7 @@ use trusted_server_core::ec::provider::{
     ProviderConfigError, ProviderEid, ProviderError, ProviderKind, ProviderRequest,
     ProviderResponse, RequestCookies,
 };
+use trusted_server_core::ec::sharedid::SHAREDID_OPTOUT_COOKIES;
 use uuid::Uuid;
 
 use crate::common::{
@@ -44,9 +46,6 @@ pub const COOKIE_NAMES_SETTING: &str = "cookie_names";
 
 /// Settings key turning on `SharedID` generation.
 pub const GENERATE_SETTING: &str = "generate";
-
-/// Cookie Prebid sets when the user opts out of `SharedID`.
-const OPT_OUT_COOKIE: &str = "_pubcid_optout";
 
 /// The Prebid `SharedID` provider kind.
 pub struct SharedId;
@@ -132,7 +131,10 @@ impl IdentityProvider for SharedIdProvider {
         &self,
         cookies: RequestCookies<'cookie>,
     ) -> CookieRead<'cookie> {
-        if cookies.get(OPT_OUT_COOKIE).is_some() {
+        if SHAREDID_OPTOUT_COOKIES
+            .iter()
+            .any(|name| cookies.contains(name))
+        {
             return CookieRead::OptedOut;
         }
         let Some(id) = self
@@ -251,6 +253,20 @@ mod tests {
 
         assert_eq!(eids[0].source, "pubcid.org", "should default to pubcid.org");
         assert_eq!(eids[0].uids[0].atype, Some(1), "should be device-based");
+    }
+
+    #[test]
+    fn prebid_user_id_optout_overrides_a_provider_cookie() {
+        for value in ["1", "yes", "0", ""] {
+            let header = format!("_sharedid=example-id; _pbjs_id_optout={value}");
+            assert!(
+                matches!(
+                    provider().read_request_cookies(RequestCookies::new(&header)),
+                    CookieRead::OptedOut
+                ),
+                "should report any Prebid opt-out value: {value}"
+            );
+        }
     }
 
     #[test]
