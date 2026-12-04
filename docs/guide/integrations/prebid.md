@@ -1003,8 +1003,12 @@ Default EID transmission accepts a qualifying purpose and vendor basis from any
 of Purposes 2–10. Publishers can require Purpose 4 specifically by enabling
 Prebid's `eidsRequireP4Consent` setting. These are the generated bundle's TCF
 defaults; equivalent GPP/US-state browser activity-control modules are not
-bundled, so US-state opt-outs remain enforced at Trusted Server's forwarding
-gate.
+bundled. In configured US-state jurisdictions, Trusted Server enforces decoded
+GPP sale, sharing, targeted-advertising and known-child refusals, plus GPC
+subsections, through EC consent eligibility. A refusal blocks EC creation,
+counts as withdrawal of a held EC, and withholds EC/partner identifiers and
+browser EIDs from server-side auctions. The separate EID forwarding filter
+also enforces TCF/GDPR consent.
 
 When entries are configured, Trusted Server owns one deterministic entry per
 configured `name` for publisher configuration applied through the public

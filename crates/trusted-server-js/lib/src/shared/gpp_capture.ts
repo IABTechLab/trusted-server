@@ -14,9 +14,13 @@ export function isCookieSafeGppString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && !/[^A-Za-z0-9._~=-]/.test(value);
 }
 
-/** Whether a section ID fits the GPP unsigned 16-bit range. */
+/**
+ * Whether a value is a valid GPP `applicableSections` entry: a section ID up
+ * to 65535, `-1` when the CMP determined that no section applies, or `0`
+ * while the CMP is a stub or still loading.
+ */
 export function isApplicableGppSection(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 65535;
+  return typeof value === 'number' && Number.isInteger(value) && value >= -1 && value <= 65535;
 }
 
 function record(value: unknown): value is Record<string, unknown> {

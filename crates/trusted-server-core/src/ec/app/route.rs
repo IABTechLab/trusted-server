@@ -294,7 +294,7 @@ async fn prepare_snapshot(
         .applicable_sections
         .as_ref()
         .is_some_and(|sections| {
-            sections.len() > 32 || sections.iter().any(|id| !(1..=65535).contains(id))
+            sections.len() > 32 || sections.iter().any(|id| !(-1..=65535).contains(id))
         })
     {
         return Err(Box::new(response(StatusCode::BAD_REQUEST)));
@@ -446,6 +446,14 @@ mod tests {
                 "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=1,65535",
             ),
             (
+                json!({"applicableSections": [-1]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=-1",
+            ),
+            (
+                json!({"applicableSections": [0]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=0",
+            ),
+            (
                 json!({"gppString": "DBABLA~BVQqAAAAAgA.QA"}),
                 "euconsent-v2=old-tcf; __gpp_sid=7; unrelated=keep; other=keep-too; __gpp=DBABLA~BVQqAAAAAgA.QA",
             ),
@@ -484,9 +492,8 @@ mod tests {
             json!({"tcString": null}),
             json!({"gppString": null}),
             json!({"applicableSections": null}),
-            json!({"applicableSections": [0]}),
             json!({"applicableSections": [65536]}),
-            json!({"applicableSections": [-1]}),
+            json!({"applicableSections": [-2]}),
             json!({"applicableSections": [1.5]}),
             json!({"applicableSections": vec![7; 33]}),
         ] {

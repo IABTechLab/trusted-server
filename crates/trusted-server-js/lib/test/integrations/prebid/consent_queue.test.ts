@@ -72,7 +72,16 @@ describe('requestBody', () => {
 
   it('drops a GPP reading that is not cookie-safe', () => {
     expect(requestBody(gpp('DBA;evil'))).toBeUndefined();
-    expect(requestBody(gpp('DBA', [0]))).toBeUndefined();
+    expect(requestBody(gpp('DBA', [-2]))).toBeUndefined();
+  });
+
+  it('sends the GPP sentinel applicableSections the route accepts', () => {
+    for (const sentinel of [-1, 0]) {
+      expect(JSON.parse(requestBody(gpp('DBA', [sentinel]))!)).toEqual({
+        gppString: 'DBA',
+        applicableSections: [sentinel],
+      });
+    }
   });
 });
 

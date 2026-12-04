@@ -56,9 +56,6 @@ use crate::geo::GeoInfo;
 /// Number of deciseconds in one day (86 400 seconds × 10).
 const DECISECONDS_PER_DAY: u64 = 86_400 * 10;
 
-/// GPP section ID for EU TCF v2.
-const GPP_SECTION_ID_TCF_EU_V2: u16 = 2;
-
 static MISSING_GEO_WARNING_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Inputs to the consent processing pipeline.
@@ -104,16 +101,22 @@ pub fn build_consent_context(input: &ConsentPipelineInput<'_>) -> ConsentContext
     // In proxy mode, skip decoding entirely.
     if input.config.mode == ConsentMode::Proxy {
         let jur = jurisdiction::detect_jurisdiction(input.geo, input.config);
-        let gpp_section_ids = signals
+        let applicable_sections = signals
             .raw_gpp_sid
             .as_deref()
             .and_then(gpp::parse_gpp_sid_cookie);
+        // Proxy mode never decodes `__gpp`, so there is no header to fall back
+        // to; normalize the CMP list the same way decode mode does.
+        let applicability = gpp::classify_applicable_sections(applicable_sections.as_deref());
+        let gpp_section_ids =
+            gpp::resolve_gpp_section_ids(&applicability, applicable_sections.as_deref(), None);
         let gdpr_applies =
             has_eu_tcf_signal(signals.raw_tc_string.is_some(), gpp_section_ids.as_deref());
         log::debug!("Consent proxy mode: jurisdiction={jur}, skipping decode");
         return ConsentContext {
             raw_tc_string: signals.raw_tc_string,
             raw_gpp_string: signals.raw_gpp_string,
+            applicable_sections,
             gpp_section_ids,
             raw_us_privacy: signals.raw_us_privacy,
             raw_ac_string: None,
@@ -198,7 +201,7 @@ fn apply_gpc_us_privacy(ctx: &mut ConsentContext, config: &ConsentConfig) {
 fn decode_or_warn<T, E: core::fmt::Display>(
     raw: Option<&str>,
     label: &str,
-    decode: fn(&str) -> Result<T, E>,
+    decode: impl FnOnce(&str) -> Result<T, E>,
 ) -> Option<T> {
     let s = raw?;
     match decode(s) {
@@ -227,33 +230,36 @@ pub fn build_context_from_signals(signals: &RawConsentSignals) -> ConsentContext
         "TC String",
         tcf::decode_tc_string,
     );
-    let decoded_gpp = decode_or_warn(
-        signals.raw_gpp_string.as_deref(),
-        "GPP string",
-        gpp::decode_gpp_string,
+
+    // Parse and classify `__gpp_sid` before decoding `__gpp` so GPP TCF and US
+    // evaluation only inspect the governing sections declared by the CMP.
+    let applicable_sections = signals
+        .raw_gpp_sid
+        .as_deref()
+        .and_then(gpp::parse_gpp_sid_cookie);
+    let applicability = gpp::classify_applicable_sections(applicable_sections.as_deref());
+
+    let decoded_gpp = decode_or_warn(signals.raw_gpp_string.as_deref(), "GPP string", |raw| {
+        gpp::decode_gpp_string_with_applicability(raw, &applicability)
+    });
+
+    // Resolve governing GPP section IDs from `__gpp_sid`, falling back to the
+    // decoded GPP header when `__gpp_sid` is absent or `[0]`.
+    let gpp_section_ids = gpp::resolve_gpp_section_ids(
+        &applicability,
+        applicable_sections.as_deref(),
+        decoded_gpp.as_ref().map(|g| g.section_ids.as_slice()),
     );
 
-    // Resolve GPP section IDs:
-    // - Prefer decoded GPP section IDs (authoritative).
-    // - Fall back to __gpp_sid cookie (transport hint).
-    let gpp_section_ids = decoded_gpp
-        .as_ref()
-        .map(|g| g.section_ids.clone())
-        .or_else(|| {
-            signals
-                .raw_gpp_sid
-                .as_deref()
-                .and_then(gpp::parse_gpp_sid_cookie)
-        });
-
     // GDPR applies when an EU TCF signal is present via standalone TC string
-    // or via GPP section ID 2.
+    // or via governing GPP section ID 2.
     let gdpr_applies =
         has_eu_tcf_signal(signals.raw_tc_string.is_some(), gpp_section_ids.as_deref());
 
     ConsentContext {
         raw_tc_string: signals.raw_tc_string.clone(),
         raw_gpp_string: signals.raw_gpp_string.clone(),
+        applicable_sections,
         gpp_section_ids,
         raw_us_privacy: signals.raw_us_privacy.clone(),
         // AC string extraction not yet implemented — will be added when
@@ -273,10 +279,44 @@ pub fn build_context_from_signals(signals: &RawConsentSignals) -> ConsentContext
     }
 }
 
-/// Resolves whether an EU TCF signal is present from raw signal hints.
+/// Resolves whether an EU TCF signal is present from standalone or governing
+/// GPP section signals.
 #[must_use]
-fn has_eu_tcf_signal(raw_tc_present: bool, gpp_section_ids: Option<&[u16]>) -> bool {
-    raw_tc_present || gpp_section_ids.is_some_and(|ids| ids.contains(&GPP_SECTION_ID_TCF_EU_V2))
+fn has_eu_tcf_signal(raw_tc_present: bool, gpp_section_ids: Option<&[i32]>) -> bool {
+    raw_tc_present
+        || gpp_section_ids
+            .is_some_and(|ids| ids.contains(&i32::from(gpp::GPP_SECTION_ID_TCF_EU_V2)))
+}
+
+/// Returns the `(regs.gpp, regs.gpp_sid)` values to forward in `OpenRTB` regs.
+///
+/// When the outgoing `regs.gdpr` signal is `1` outside a US-state jurisdiction
+/// but the governing GPP sections exclude EU TCF (for example `[7]`, `[-1]`, or
+/// `[0]`), both GPP fields are omitted. Prebid Server (PBS-Go `gdpr.GetGDPR`)
+/// treats a non-empty `regs.gpp_sid` as authoritative and would otherwise
+/// report "GDPR does not apply", skipping per-vendor TCF enforcement. Dropping
+/// `regs.gpp` as well prevents PBS from substituting a GPP-embedded TCF section
+/// for `user.consent`.
+///
+/// US-state requests keep their GPP fields: there `regs.gdpr = 1` only reflects
+/// a standalone TC cookie from a CMP that uses TCF in the US, and the CMP's
+/// declared US section is the governing signal PBS should apply.
+#[must_use]
+pub(crate) fn regs_gpp_fields(
+    ctx: &ConsentContext,
+    gdpr: Option<bool>,
+) -> (Option<String>, Option<Vec<i32>>) {
+    if gdpr == Some(true)
+        && !matches!(ctx.jurisdiction, jurisdiction::Jurisdiction::UsState(_))
+        && gpp::gpp_sid_excludes_tcf_eu(ctx.gpp_section_ids.as_deref())
+    {
+        log::debug!(
+            "Omitting regs.gpp and regs.gpp_sid: governing GPP sections {:?} exclude TCF EU while GDPR applies",
+            ctx.gpp_section_ids
+        );
+        return (None, None);
+    }
+    (ctx.raw_gpp_string.clone(), ctx.gpp_section_ids.clone())
 }
 
 /// Returns the effective decoded TCF consent for enforcement decisions.
@@ -536,7 +576,7 @@ pub(crate) fn allows_proxy_ec_disclosure(ctx: &ConsentContext) -> bool {
 ///   information on a device) must be explicitly consented. If no TCF data is
 ///   available under GDPR, consent is assumed absent and EC is blocked.
 /// - **US state privacy**: opt-out model — EC is allowed unless the user has
-///   explicitly opted out via Global Privacy Control, GPP US sale opt-out, or
+///   explicitly opted out via Global Privacy Control, GPP US opt-out, or
 ///   the US Privacy string. Explicit US opt-out signals take precedence over
 ///   TCF storage consent.
 /// - **Non-regulated**: EC is allowed (no consent requirement).
@@ -560,7 +600,7 @@ pub fn allows_ec_creation(ctx: &ConsentContext) -> bool {
             }
             // Explicit US opt-out signals take precedence over TCF storage
             // consent in US-state jurisdictions.
-            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_sale_opt_out) == Some(true) {
+            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_opt_out) == Some(true) {
                 return false;
             }
             if ctx
@@ -575,9 +615,9 @@ pub fn allows_ec_creation(ctx: &ConsentContext) -> bool {
             if let Some(tcf) = effective_tcf(ctx) {
                 return tcf.has_storage_consent();
             }
-            // GPP US sale_opt_out=false is an explicit non-opt-out signal.
+            // A decoded GPP US section without an explicit refusal permits EC creation.
             if let Some(gpp) = &ctx.gpp
-                && let Some(opted_out) = gpp.us_sale_opt_out
+                && let Some(opted_out) = gpp.us_opt_out
             {
                 return !opted_out;
             }
@@ -614,7 +654,7 @@ pub fn has_explicit_ec_withdrawal(ctx: &ConsentContext) -> bool {
             if ctx.gpc {
                 return true;
             }
-            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_sale_opt_out) == Some(true) {
+            if ctx.gpp.as_ref().and_then(|gpp| gpp.us_opt_out) == Some(true) {
                 return true;
             }
             if ctx
@@ -893,7 +933,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf(gpp_last_updated_ds, gpp_allows_eids)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         }
@@ -905,7 +945,7 @@ mod tests {
             version: 1,
             section_ids: vec![2],
             eu_tcf: Some(make_tcf(0, allows_eids)),
-            us_sale_opt_out: None,
+            us_opt_out: None,
         };
         let cases = [
             (
@@ -1065,7 +1105,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(TcfBuilder::new().with_storage(true).build()),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         };
@@ -1289,7 +1329,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf(0, true)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             ..ConsentContext::default()
         };
@@ -1402,7 +1442,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: Some(make_tcf_with_storage(true)),
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             gdpr_applies: true,
             ..ConsentContext::default()
@@ -1617,7 +1657,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             ..ConsentContext::default()
         };
@@ -1635,7 +1675,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(true),
+                us_opt_out: Some(true),
             }),
             ..ConsentContext::default()
         };
@@ -1645,7 +1685,7 @@ mod tests {
         );
         assert!(
             has_explicit_ec_withdrawal(&ctx),
-            "GPP US sale opt-out should be treated as an explicit withdrawal"
+            "GPP US opt-out should be treated as an explicit withdrawal"
         );
     }
 
@@ -1658,7 +1698,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             ..ConsentContext::default()
         };
@@ -1677,7 +1717,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(true),
+                us_opt_out: Some(true),
             }),
             ..ConsentContext::default()
         };
@@ -1699,7 +1739,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![7],
                 eu_tcf: None,
-                us_sale_opt_out: Some(false),
+                us_opt_out: Some(false),
             }),
             us_privacy: Some(UsPrivacy {
                 version: 1,
@@ -1727,7 +1767,7 @@ mod tests {
                 version: 1,
                 section_ids: vec![2],
                 eu_tcf: None,
-                us_sale_opt_out: None,
+                us_opt_out: None,
             }),
             us_privacy: Some(UsPrivacy {
                 version: 1,
@@ -1740,6 +1780,382 @@ mod tests {
         assert!(
             allows_ec_creation(&ctx),
             "GPP without US section should fall through to us_privacy"
+        );
+    }
+
+    #[test]
+    fn us_request_with_tcf_and_usnat_header_uses_only_applicable_usnat() {
+        let gpp_string = super::gpp::tests::gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+        let signals = RawConsentSignals {
+            raw_gpp_string: Some(gpp_string),
+            raw_gpp_sid: Some("7".to_owned()),
+            ..RawConsentSignals::default()
+        };
+
+        let mut ctx = build_context_from_signals(&signals);
+        ctx.jurisdiction = Jurisdiction::UsState("CA".to_owned());
+
+        assert_eq!(
+            ctx.applicable_sections,
+            Some(vec![7]),
+            "should preserve parsed applicable_sections"
+        );
+        assert_eq!(
+            ctx.gpp_section_ids,
+            Some(vec![7]),
+            "should resolve gpp_section_ids from __gpp_sid instead of header"
+        );
+        assert!(
+            !ctx.gdpr_applies,
+            "should not set gdpr_applies when section 2 is not applicable"
+        );
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|g| g.eu_tcf.is_none()),
+            "should not decode EU TCF when section 2 is not applicable"
+        );
+        assert_eq!(
+            ctx.gpp.as_ref().and_then(|g| g.us_opt_out),
+            Some(false),
+            "should evaluate only US National section 7"
+        );
+        assert!(
+            consent_allows_server_side_auction(&ctx),
+            "US request with __gpp_sid=7 should not hit GDPR auction gate"
+        );
+        assert!(
+            allows_eid_persistence(&ctx),
+            "US request with __gpp_sid=7 should not hit GDPR EID gate"
+        );
+        assert!(
+            allows_ec_creation(&ctx),
+            "US request with non-opt-out section 7 should allow EC creation"
+        );
+        assert!(
+            !has_explicit_ec_withdrawal(&ctx),
+            "US request with non-opt-out section 7 should not withdraw EC"
+        );
+    }
+
+    #[test]
+    fn us_request_with_multi_us_header_uses_only_applicable_us_section() {
+        let gpp_string =
+            super::gpp::tests::gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (9, "BVVVVVVVVWA.AA")]);
+
+        let mut allow_ctx = build_context_from_signals(&RawConsentSignals {
+            raw_gpp_string: Some(gpp_string.clone()),
+            raw_gpp_sid: Some("7".to_owned()),
+            ..RawConsentSignals::default()
+        });
+        allow_ctx.jurisdiction = Jurisdiction::UsState("CA".to_owned());
+        assert_eq!(allow_ctx.gpp_section_ids, Some(vec![7]));
+        assert_eq!(
+            allow_ctx.gpp.as_ref().and_then(|g| g.us_opt_out),
+            Some(false),
+            "applicable section 7 should ignore opted-out section 9"
+        );
+        assert!(
+            allows_ec_creation(&allow_ctx),
+            "applicable non-opt-out section 7 should allow EC creation"
+        );
+        assert!(
+            !has_explicit_ec_withdrawal(&allow_ctx),
+            "applicable non-opt-out section 7 should not withdraw EC"
+        );
+
+        let mut block_ctx = build_context_from_signals(&RawConsentSignals {
+            raw_gpp_string: Some(gpp_string),
+            raw_gpp_sid: Some("9".to_owned()),
+            ..RawConsentSignals::default()
+        });
+        block_ctx.jurisdiction = Jurisdiction::UsState("VA".to_owned());
+        assert_eq!(block_ctx.gpp_section_ids, Some(vec![9]));
+        assert_eq!(
+            block_ctx.gpp.as_ref().and_then(|g| g.us_opt_out),
+            Some(true),
+            "applicable section 9 should report opt-out"
+        );
+        assert!(
+            !allows_ec_creation(&block_ctx),
+            "applicable opted-out section 9 should block EC creation"
+        );
+        assert!(
+            has_explicit_ec_withdrawal(&block_ctx),
+            "applicable opted-out section 9 should signal explicit withdrawal"
+        );
+    }
+
+    #[test]
+    fn gpp_sid_minus_one_lets_geolocation_decide_without_gpp_signal() {
+        let gpp_string = super::gpp::tests::gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (9, "BVVVVVVVVWA.AA"),
+        ]);
+        let signals = RawConsentSignals {
+            raw_gpp_string: Some(gpp_string),
+            raw_gpp_sid: Some("-1".to_owned()),
+            ..RawConsentSignals::default()
+        };
+
+        let base_ctx = build_context_from_signals(&signals);
+        assert_eq!(base_ctx.applicable_sections, Some(vec![-1]));
+        assert_eq!(base_ctx.gpp_section_ids, Some(vec![-1]));
+        assert!(
+            !base_ctx.gdpr_applies,
+            "[-1] should not mark GDPR applicable"
+        );
+        assert!(
+            base_ctx.gpp.as_ref().is_some_and(|g| g.eu_tcf.is_none()),
+            "[-1] should omit GPP EU TCF"
+        );
+        assert_eq!(
+            base_ctx.gpp.as_ref().and_then(|g| g.us_opt_out),
+            None,
+            "[-1] should omit GPP US opt-out"
+        );
+
+        let non_regulated = ConsentContext {
+            jurisdiction: Jurisdiction::NonRegulated,
+            ..base_ctx.clone()
+        };
+        assert!(
+            allows_ec_creation(&non_regulated),
+            "NonRegulated geo with [-1] should allow EC creation"
+        );
+        assert!(
+            consent_allows_server_side_auction(&non_regulated),
+            "NonRegulated geo with [-1] should allow server-side auction"
+        );
+
+        let us_state = ConsentContext {
+            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+            ..base_ctx.clone()
+        };
+        assert!(
+            !allows_ec_creation(&us_state),
+            "UsState geo with [-1] and no other signal should fail closed"
+        );
+        assert!(
+            !has_explicit_ec_withdrawal(&us_state),
+            "UsState geo with [-1] should not treat ignored section 9 as withdrawal"
+        );
+
+        let gdpr = ConsentContext {
+            jurisdiction: Jurisdiction::Gdpr,
+            ..base_ctx
+        };
+        assert!(
+            !allows_ec_creation(&gdpr),
+            "Gdpr geo with [-1] and no standalone TCF should fail closed"
+        );
+        assert!(
+            !consent_allows_server_side_auction(&gdpr),
+            "Gdpr geo with [-1] and no standalone TCF should block auction"
+        );
+    }
+
+    #[test]
+    fn gpp_sid_zero_and_absent_fall_back_to_header() {
+        let gpp_string = super::gpp::tests::gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+
+        for (raw_gpp_sid, expected_applicable) in
+            [(Some("0".to_owned()), Some(vec![0])), (None, None)]
+        {
+            let signals = RawConsentSignals {
+                raw_gpp_string: Some(gpp_string.clone()),
+                raw_gpp_sid,
+                ..RawConsentSignals::default()
+            };
+
+            let ctx = build_context_from_signals(&signals);
+            assert_eq!(
+                ctx.applicable_sections, expected_applicable,
+                "should retain raw parsed applicable_sections"
+            );
+            assert_eq!(
+                ctx.gpp_section_ids,
+                Some(vec![2, 7]),
+                "should fall back to decoded GPP header section IDs"
+            );
+            assert!(
+                ctx.gdpr_applies,
+                "header fallback with section 2 should set gdpr_applies"
+            );
+            assert!(
+                ctx.gpp.as_ref().is_some_and(|g| g.eu_tcf.is_some()),
+                "header fallback should decode EU TCF"
+            );
+            assert_eq!(
+                ctx.gpp.as_ref().and_then(|g| g.us_opt_out),
+                Some(false),
+                "header fallback should evaluate US section"
+            );
+        }
+    }
+
+    #[test]
+    fn undecodable_gpp_handles_zero_and_contradictory_sentinels() {
+        let zero_ctx = build_context_from_signals(&RawConsentSignals {
+            raw_gpp_string: Some("invalid-gpp".to_owned()),
+            raw_gpp_sid: Some("0".to_owned()),
+            ..RawConsentSignals::default()
+        });
+        assert_eq!(zero_ctx.applicable_sections, Some(vec![0]));
+        assert_eq!(zero_ctx.gpp_section_ids, Some(vec![0]));
+        assert!(!zero_ctx.gdpr_applies);
+
+        let mixed_ctx = build_context_from_signals(&RawConsentSignals {
+            raw_gpp_string: Some("invalid-gpp".to_owned()),
+            raw_gpp_sid: Some("-1,0".to_owned()),
+            ..RawConsentSignals::default()
+        });
+        assert_eq!(mixed_ctx.applicable_sections, Some(vec![-1, 0]));
+        assert_eq!(
+            mixed_ctx.gpp_section_ids, None,
+            "contradictory [-1, 0] with undecodable __gpp should resolve to None"
+        );
+        assert!(!mixed_ctx.gdpr_applies);
+    }
+
+    #[test]
+    fn proxy_mode_normalizes_gpp_sid_like_decode_mode() {
+        let req = build_request();
+        let config = ConsentConfig {
+            mode: ConsentMode::Proxy,
+            ..ConsentConfig::default()
+        };
+
+        for (cookie, expected_applicable, expected_sids, expected_gdpr) in [
+            ("__gpp_sid=-1", Some(vec![-1]), Some(vec![-1]), false),
+            ("__gpp_sid=0", Some(vec![0]), Some(vec![0]), false),
+            ("__gpp_sid=7", Some(vec![7]), Some(vec![7]), false),
+            ("__gpp_sid=2,6", Some(vec![2, 6]), Some(vec![2, 6]), true),
+            ("__gpp_sid=-1,7", Some(vec![-1, 7]), Some(vec![7]), false),
+            ("__gpp_sid=-1,2", Some(vec![-1, 2]), Some(vec![2]), true),
+            ("__gpp_sid=-1,0", Some(vec![-1, 0]), None, false),
+            (
+                "euconsent-v2=CPXxGfAPXxGfA; __gpp_sid=7",
+                Some(vec![7]),
+                Some(vec![7]),
+                true,
+            ),
+        ] {
+            let jar = parse_cookies_to_jar(cookie);
+            let ctx = build_consent_context(&ConsentPipelineInput {
+                jar: Some(&jar),
+                req: &req,
+                config: &config,
+                geo: None,
+            });
+            assert_eq!(
+                ctx.applicable_sections, expected_applicable,
+                "proxy mode should store raw applicable_sections for {cookie:?}"
+            );
+            assert_eq!(
+                ctx.gpp_section_ids, expected_sids,
+                "proxy mode should normalize gpp_section_ids for {cookie:?}"
+            );
+            assert_eq!(
+                ctx.gdpr_applies, expected_gdpr,
+                "proxy mode gdpr_applies mismatch for {cookie:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_tcf_ignores_inapplicable_gpp_tcf_during_conflict_resolution() {
+        // Standalone TC string grants Purpose 1 + Purpose 4; GPP header has
+        // section 2 denying Purpose 1, but __gpp_sid=7 excludes section 2.
+        let gpp_string = super::gpp::tests::gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+        let mut ctx = build_context_from_signals(&RawConsentSignals {
+            raw_tc_string: Some("CPXxRfAPXxRfAAfKABENB-CgAAAAAAAAAAYgAAAAAAAA".to_owned()),
+            raw_gpp_string: Some(gpp_string),
+            raw_gpp_sid: Some("7".to_owned()),
+            ..RawConsentSignals::default()
+        });
+        ctx.tcf = Some(make_tcf(0, true));
+
+        let config = ConsentConfig::default();
+        apply_tcf_conflict_resolution(&mut ctx, &config);
+
+        assert!(
+            ctx.gdpr_applies,
+            "standalone euconsent-v2 should still mark gdpr_applies"
+        );
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|g| g.eu_tcf.is_none()),
+            "inapplicable GPP section 2 should not be decoded"
+        );
+        assert!(
+            ctx.tcf
+                .as_ref()
+                .is_some_and(TcfConsent::has_personalized_ads_consent),
+            "restrictive conflict resolution should not overwrite standalone TCF with inapplicable GPP section 2"
+        );
+    }
+
+    #[test]
+    fn applicable_tcf_section_missing_from_gpp_header_fails_closed() {
+        let gpp_string = super::gpp::tests::gpp_with_sections(&[(7, "BVQqAAAAAgA.QA")]);
+        let mut ctx = build_context_from_signals(&RawConsentSignals {
+            raw_gpp_string: Some(gpp_string),
+            raw_gpp_sid: Some("2".to_owned()),
+            ..RawConsentSignals::default()
+        });
+        ctx.jurisdiction = Jurisdiction::UsState("CA".to_owned());
+
+        assert_eq!(ctx.gpp_section_ids, Some(vec![2]));
+        assert!(
+            ctx.gdpr_applies,
+            "applicable section 2 should set gdpr_applies even when absent from header"
+        );
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|g| g.eu_tcf.is_none()),
+            "missing section 2 should leave eu_tcf as None"
+        );
+        assert!(
+            !consent_allows_server_side_auction(&ctx),
+            "applicable section 2 with no decoded TCF should fail closed on auction"
+        );
+        assert!(
+            !allows_eid_persistence(&ctx),
+            "applicable section 2 with no decoded TCF should fail closed on EIDs"
+        );
+    }
+
+    #[test]
+    fn stale_gpp_sid_disjoint_from_header_governs_and_fails_closed_under_gdpr_geo() {
+        // A stale `__gpp_sid=7` left behind after a CMP migration overrides a
+        // fresh TCF-only GPP header. The mismatch is logged; EU traffic fails
+        // closed rather than silently using the inapplicable header section.
+        let gpp_string = super::gpp::tests::gpp_with_sections(&[(
+            2,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )]);
+        let mut ctx = build_context_from_signals(&RawConsentSignals {
+            raw_gpp_string: Some(gpp_string),
+            raw_gpp_sid: Some("7".to_owned()),
+            ..RawConsentSignals::default()
+        });
+        ctx.jurisdiction = Jurisdiction::Gdpr;
+
+        assert_eq!(ctx.gpp_section_ids, Some(vec![7]));
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|g| g.eu_tcf.is_none()),
+            "disjoint __gpp_sid should skip header TCF section"
+        );
+        assert!(!ctx.gdpr_applies);
+        assert!(
+            !consent_allows_server_side_auction(&ctx),
+            "Gdpr geo with no applicable TCF should block auction"
         );
     }
 }
