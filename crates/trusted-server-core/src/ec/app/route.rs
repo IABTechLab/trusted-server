@@ -109,7 +109,8 @@ impl IdentityApp {
             .get::<edgezero_core::after_response::AfterResponseHandle>()
             .cloned();
         self.ec_route_with_after_response(services, request, |context, lookups, _response| {
-            self.schedule_after_response(
+            // Registration failures are logged inside; the response is sent either way.
+            let _registered = self.schedule_after_response(
                 context,
                 lookups,
                 scheduler,
