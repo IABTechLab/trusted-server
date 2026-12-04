@@ -28,6 +28,9 @@ use trusted_server_core::platform::{
 };
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::nextjs_auction::{self, NextJsAuctionOrigin};
+use trusted_server_core::test_support::scripted_client::{
+    ScriptedHttpClient, ScriptedReply, TestClock,
+};
 
 #[cfg(feature = "celld-ec")]
 #[path = "support/celld.rs"]
@@ -1151,6 +1154,321 @@ async fn ec_withdrawal_storage_failure_is_not_acknowledged_as_success() {
         row["consent"]["ok"], true,
         "should prove the failed store left a live authoritative row"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sliding_ec_renews_only_the_held_identity_on_publisher_documents_without_storage() {
+    let identity = format!("{}.test01", "a".repeat(64));
+    let cookie = format!("ts-ec={identity}");
+    for sliding in [false, true] {
+        let mut configured = serde_json::to_value(settings()).expect("should serialize settings");
+        configured["ec"]["sliding_refresh"] = json!(sliding);
+        configured["ec"]["max_age_days"] = json!(30);
+        configured["ec"]["ec_store"] = serde_json::Value::Null;
+        configured["ec"]["storage"] = serde_json::Value::Null;
+        let settings: Settings = serde_json::from_value(configured)
+            .expect("should configure sliding EC without storage");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        for (path, content_type) in [("/article", "text/html"), ("/asset.css", "text/css")] {
+            origin.respond_to(
+                Method::GET,
+                &format!("{}{path}", settings.publisher.origin_url),
+                ScriptedReply::status(axum::http::StatusCode::OK)
+                    .header("content-type", content_type)
+                    .header("cache-control", "public, max-age=600")
+                    .body("<html><head></head><body>Example article</body></html>"),
+            );
+        }
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(Geo(Some(GeoInfo::country_region("AU", None)))))
+            .client_info(ClientInfo {
+                client_ip: Some("198.51.100.42".parse().expect("should parse fixture IP")),
+                ..ClientInfo::default()
+            })
+            .build();
+        let app = TrustedServerApp::routes_with_settings_and_services(settings, services)
+            .expect("should construct router without identity storage");
+        let page = call(&app, request(Method::GET, "/article", Some(&cookie))).await;
+        assert_eq!(
+            page.status(),
+            200,
+            "should serve the actual publisher document"
+        );
+        assert_eq!(
+            ec_cookie(&page).as_deref(),
+            sliding.then_some(identity.as_str()),
+            "should renew the same held identity only when enabled"
+        );
+        if sliding {
+            let emitted: Vec<_> = page.headers().get_all(header::SET_COOKIE).iter().collect();
+            assert_eq!(emitted.len(), 1, "should emit exactly one EC renewal");
+            assert_eq!(
+                emitted[0].to_str().expect("should encode cookie"),
+                format!(
+                    "ts-ec={identity}; Domain=.test-publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=2592000; HttpOnly"
+                ),
+                "should use the full configured duration and preserve attributes"
+            );
+            assert_eq!(
+                page.headers()[header::CACHE_CONTROL],
+                "private, max-age=0",
+                "should apply cookie privacy after late EC finalization"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "/asset.css"),
+            (Method::GET, "/_ts/api/v1/ec"),
+            (Method::POST, "/_ts/api/v1/ec"),
+            (Method::GET, "/health"),
+            (Method::POST, "/_ts/api/v1/identify"),
+        ] {
+            let mut req = request(method, path, Some(&cookie));
+            if path.ends_with(".css") {
+                req.headers_mut().insert(
+                    "sec-fetch-dest",
+                    "style".parse().expect("should mark asset request"),
+                );
+            }
+            let response = call(&app, req).await;
+            if path == "/_ts/api/v1/ec" {
+                assert_eq!(
+                    response.status(),
+                    501,
+                    "should preserve unsupported EC route"
+                );
+            }
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "should not renew on {path}, enabled={sliding}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn operator_cache_headers_preserve_cookieless_origin_field_privacy() {
+    let identity = format!("{}.test01", "a".repeat(64));
+    let cookie = format!("ts-ec={identity}");
+    let policy = "max-age=600, private=\"X-Reader-Hint\"";
+    for sliding in [false, true] {
+        let mut configured = serde_json::to_value(settings()).expect("should serialize settings");
+        configured["ec"]["sliding_refresh"] = json!(sliding);
+        configured["ec"]["storage"] = serde_json::Value::Null;
+        configured["ec"]["ec_store"] = serde_json::Value::Null;
+        configured["response_headers"]["cache-control"] = json!("public, max-age=3600");
+        configured["response_headers"]["surrogate-control"] = json!("max-age=3600");
+        configured["response_headers"]["x-operator"] = json!("present");
+        let settings: Settings =
+            serde_json::from_value(configured).expect("should configure operator cache regression");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            &format!("{}/asset.css", settings.publisher.origin_url),
+            ScriptedReply::status(axum::http::StatusCode::OK)
+                .header("content-type", "text/css")
+                .header("cache-control", policy)
+                .header("x-reader-hint", "reader-specific")
+                .body("body { color: black; }"),
+        );
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(Geo(Some(GeoInfo::country_region("AU", None)))))
+            .client_info(ClientInfo::default())
+            .build();
+        let app = TrustedServerApp::routes_with_settings_and_services(settings, services)
+            .expect("should construct operator cache regression router");
+        let mut req = request(Method::GET, "/asset.css", Some(&cookie));
+        req.headers_mut().insert(
+            "sec-fetch-dest",
+            "style".parse().expect("should mark non-document request"),
+        );
+
+        let response = call(&app, req).await;
+
+        assert_eq!(response.status(), 200, "should serve the origin response");
+        assert_eq!(
+            response.headers()["x-operator"],
+            "present",
+            "should exercise operator finalization on the actual routed response"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            policy,
+            "should preserve field-level privacy with renewal enabled={sliding}"
+        );
+        assert_eq!(
+            response.headers()["x-reader-hint"],
+            "reader-specific",
+            "should retain the protected origin field"
+        );
+        assert!(
+            !response.headers().contains_key("surrogate-control"),
+            "should reject operator shared-cache overrides"
+        );
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should reach the cookieless guard regardless of renewal configuration"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sliding_ec_preserves_origin_mutations_operator_cookies_and_whole_response_privacy() {
+    let identity = format!("{}.test01", "a".repeat(64));
+    let cookie = format!("ts-ec={identity}");
+    for (status, policy, origin_cookie, operator_cookie, renews) in [
+        (
+            200,
+            "max-age=600, private=\"X-Reader-Hint\"",
+            None,
+            None,
+            true,
+        ),
+        (
+            304,
+            "max-age=600, private=\"X-Reader-Hint, X-Other\"",
+            None,
+            None,
+            true,
+        ),
+        (200, "no-store, private=\"X-Reader-Hint\"", None, None, true),
+        (
+            200,
+            "private, max-age=60",
+            None,
+            Some("operator=present; Path=/"),
+            true,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec=; Domain=.test-publisher.example.com; Path=/; Max-Age=0"),
+            None,
+            false,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec=origin-value; Path=/"),
+            None,
+            false,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec-other=present; Path=/"),
+            None,
+            true,
+        ),
+    ] {
+        let mut configured = serde_json::to_value(settings()).expect("should serialize settings");
+        configured["ec"]["sliding_refresh"] = json!(true);
+        configured["ec"]["storage"] = serde_json::Value::Null;
+        configured["ec"]["ec_store"] = serde_json::Value::Null;
+        if let Some(value) = operator_cookie {
+            configured["response_headers"]["set-cookie"] = json!(value);
+        }
+        let settings: Settings =
+            serde_json::from_value(configured).expect("should configure renewal regression");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        let mut reply = ScriptedReply::status(
+            axum::http::StatusCode::from_u16(status).expect("should parse fixture status"),
+        )
+        .header("cache-control", policy)
+        .header("etag", "fixture-validator")
+        .header("surrogate-control", "max-age=600");
+        if status != 304 {
+            reply = reply.header("content-type", "text/html");
+        }
+        if let Some(value) = origin_cookie {
+            reply = reply.header("set-cookie", value);
+        }
+        origin.respond_to(
+            Method::GET,
+            &format!("{}/article", settings.publisher.origin_url),
+            reply,
+        );
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(Geo(Some(GeoInfo::country_region("AU", None)))))
+            .client_info(ClientInfo {
+                client_ip: Some("198.51.100.42".parse().expect("should parse fixture IP")),
+                ..ClientInfo::default()
+            })
+            .build();
+        let app = TrustedServerApp::routes_with_settings_and_services(settings, services)
+            .expect("should construct regression router");
+        let response = call(&app, request(Method::GET, "/article", Some(&cookie))).await;
+        assert_eq!(
+            response.status().as_u16(),
+            status,
+            "should preserve origin status"
+        );
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().expect("should encode fixture cookie"))
+            .collect();
+        let renewals = cookies
+            .iter()
+            .filter(|value| value.starts_with(&format!("ts-ec={identity};")))
+            .count();
+        assert_eq!(
+            renewals,
+            usize::from(renews),
+            "should preserve renewal alongside unrelated cookies and skip origin EC mutations"
+        );
+        for expected in [origin_cookie, operator_cookie].into_iter().flatten() {
+            assert_eq!(
+                cookies.iter().filter(|value| **value == expected).count(),
+                1,
+                "should preserve each unrelated or origin cookie exactly once"
+            );
+        }
+        let actual_policy = response.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .expect("should encode cache policy");
+        assert!(
+            actual_policy
+                .split(',')
+                .any(|part| matches!(part.trim(), "private" | "no-store")),
+            "should forbid whole-response shared storage: {actual_policy}"
+        );
+        assert!(
+            !response.headers().contains_key("surrogate-control"),
+            "should strip independent shared-cache policy"
+        );
+        if status == 304 {
+            assert_eq!(
+                response.headers()[header::ETAG],
+                "fixture-validator",
+                "should preserve revalidation validator"
+            );
+        }
+        if policy.starts_with("no-store") {
+            assert_eq!(
+                actual_policy, policy,
+                "should preserve stricter origin cache policy"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

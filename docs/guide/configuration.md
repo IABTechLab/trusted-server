@@ -882,6 +882,8 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | Field                               | Type           | Required | Description                                                                           |
 | ----------------------------------- | -------------- | -------- | ------------------------------------------------------------------------------------- |
 | `passphrase`                        | String         | Yes      | Publisher passphrase used as HMAC key                                                 |
+| `max_age_days`                      | Integer        | No       | Positive EC cookie lifetime, 1–400 days; default 365                                  |
+| `sliding_refresh`                   | Boolean        | No       | Same-value renewal on every eligible visit; default false                             |
 | `ec_store`                          | String or null | No       | Legacy Fastly-only logical record-store reference; cannot be combined with `storage`  |
 | `storage`                           | Table          | No       | Explicit `provider = "records"` and declared logical `store` for Fastly/Axum identity |
 | `pull_sync_concurrency`             | Integer        | No       | Maximum pull-sync lookups dispatched per navigation (0 = no limit)                    |
@@ -958,6 +960,60 @@ TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
 TRUSTED_SERVER__EC__STORAGE__PROVIDER=records
 TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
+
+### Configurable EC lifetime and sliding expiration proposal
+
+**Proposal for DEC-13; off by default. Do not merge until DEC-13 is formally
+recorded as decided and #1595's returning-reader no-Set-Cookie rule is adjusted.**
+
+`ec.max_age_days` defaults to 365 and accepts only integers from 1 through 400.
+It controls positive `ts-ec` issuance on creation, rotation and optional renewal;
+withdrawal remains Max-Age=0. Omitted defaults produce the existing one-year
+cookie attributes and configuration payload. Publish settings through app config
+and `ts config push`; no new serving environment read is added.
+
+`ec.sliding_refresh = true` renews the same held EC with its full configured
+lifetime on each eligible, consented Fastly/Axum publisher document. The configured
+browser gate, including trusted JA4 and strict-mode checks, and the existing
+method/status/304 and asset/API eligibility rules are retained. Renewal adds no
+record reads or writes; unread/unavailable state permits it, while known missing,
+revoked, failed or write-failed state suppresses it. **An out-of-band revocation
+of an unread record is not observed until a later request reads that record.**
+
+An origin `ts-ec` mutation suppresses optional renewal for that response, so
+renewal cannot undo an origin deletion or replacement.
+
+Every renewing final response is private and non-storable by shared caches.
+Some returning pages are already private because of assembly or ad synthesis;
+other otherwise-shareable pages lose that cacheability when renewed. A neutral,
+cookie-free raw template may still be cached independently. EC renewal does not
+extend backing-record retention. SharedID, its consent companion and the EID
+mirror keep their independent lifetimes and unchanged-value suppression.
+
+Cloudflare and Spin do not issue EC cookies today; neither switch value enables
+issuance or renewal there. Shared egress hardening applies to all four adapters
+with renewal on or off: cookie-bearing responses require whole-response cache
+privacy, unrelated configured cookies preserve existing cookies, and operator
+cache headers cannot weaken origin field-qualified `private` policies. These
+shared corrections can change responses independently of the renewal setting.
+Enabling renewal on Cloudflare or Spin is follow-up work. With no new setting,
+renewal stays disabled and cookie lifetime attributes preserve the live #1661
+baseline, including its trusted JA4 contradiction checks. Shared cookie-privacy
+and response-cookie preservation fixes also protect responses when renewal is
+disabled. Explicitly changing the lifetime affects
+positive issuance even when renewal is disabled. Browser retention can still be
+shorter than requested; local tests do not qualify Safari/ITP behavior.
+
+The repository proposal is
+`docs/superpowers/specs/2026-11-23-ec-sliding-expiration-proposal-design.md`.
+It is intentionally outside the published documentation site.
+
+::: warning Upgrade sequencing and rollback
+Older binaries reject unknown EC fields. Upgrade every reader of the shared
+config store before publishing either non-default key through `ts config push`.
+Before rolling back, remove both keys and their environment overrides and
+republish the config while the newer binary is still running.
+:::
 
 ### Identity providers
 
@@ -3150,9 +3206,9 @@ restore the origin freshness policy. This includes an absent
 `[creative_opportunities]` section, `enabled = false`, no slot matching the
 path, or a disabled auction. The `private` directive prevents shared caches
 that use `Cache-Control` from storing the document. The policy replaces the
-origin browser cache policy except when the origin sends `private` or
-`no-store`, which are preserved. Bot, prefetch, and consent-denied requests
-also retain the origin policy because they can produce a request-specific
+origin browser cache policy except when the origin sends whole-response
+`private` or `no-store`, which are preserved. Bot, prefetch, and consent-denied
+requests also retain the origin policy because they can produce a request-specific
 representation for the same URL. Error responses and non-document requests
 retain the origin policy.
 
