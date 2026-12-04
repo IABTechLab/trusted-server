@@ -69,8 +69,10 @@ authority, scheme, and client-address headers in the innermost middleware.
 
 `real`, `unsupported`, `guarded`, `publisher fallback`, `startup error`, and
 `exits with status 1` are distinct observable dispositions. An em dash means
-that the adapter has no local route; the publisher fallback can therefore
-receive that path. The startup rows show what each path answers when app assembly fails,
+that the adapter has no local route, so the path reaches the publisher
+fallback. Outside `/_ts/` the fallback can forward it to the publisher origin.
+A `/_ts/` path gets a local `404` instead, as the publisher fallback contract
+below describes. The startup rows show what each path answers when app assembly fails,
 in place of every normal route. Fastly answers `/health` before it assembles
 the app, and Axum exits with status 1 before it listens.
 
@@ -1029,6 +1031,16 @@ the origin response plus personalization, cookie, template, and rewrite
 effects. CORS is therefore the sanitized publisher-origin policy, not a global
 Trusted Server policy. There is no built-in endpoint rate limiter. Example:
 `curl -i https://edge.example.com/article`.
+
+Trusted Server owns the `/_ts/` namespace: a request for a `/_ts/` path that
+no route handles is answered locally on every adapter and never reaches the
+publisher origin. The rule applies to the percent-decoded path, so `/_ts`,
+`/_ts/unknown`, `/%5Fts/unknown` and `/_ts%2Funknown` all get a local `404`
+with the JSON body `{"error":"not found"}` and
+`Cache-Control: no-store, private`. Publisher paths that only look similar,
+such as `/_tsx`, `/_ts-foo` and `/articles/_ts/x`, still reach the origin.
+Integration and asset routes configured under `/_ts/` are routes, so they keep
+working.
 
 The request body streams to the origin under a 16 MiB cap, and a larger upload
 returns `413`. A `GET` or `HEAD` that carries body bytes returns `400`, and so
