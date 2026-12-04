@@ -66,6 +66,40 @@ and cannot prevent workspace removal or replace an existing failure status;
 retention failure after an otherwise successful smoke still fails the run.
 The health/startup CI workflow uploads these captures on failure.
 
+## Request-store runtime checks
+
+The retained examples compile the production adapter modules and build request
+services through the real EdgeZero dispatch path. Build them from the repository
+root, then use the pinned runtimes:
+
+```bash
+cargo build --locked -p trusted-server-adapter-spin --example store-runtime --target wasm32-wasip1 --features spin
+node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"
+cargo build --locked -p trusted-server-adapter-cloudflare --example store-runtime --target wasm32-unknown-unknown --features cloudflare
+node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)"
+node --test scripts/test-runtime-stores.test.mjs
+```
+
+Cloudflare also requires the Cargo.lock `wasm-bindgen` executable. Pass
+`--wasm-bindgen <executable>` or `--target-dir <directory>` when these are outside
+the default paths. The worker-runtime CI matrix builds, lints and runs both
+examples; the production startup smokes remain separate artifact checks.
+
+The runner checks configuration reads, encoded secrets and their absence,
+unavailable generic KV, real publisher and readiness routes, discovery, and
+signature verification. Spin additionally
+requires a 100 ms suspended host read to complete through its synchronous
+config bridge, and independently verifies a real outbound auction signature.
+Missing metadata and private-key controls preserve their distinct failures.
+Cloudflare keeps its unsupported request-signing behavior. All credentials and
+keys are synthetic, and only local runtime state is created.
+
+The runner stops its owned process group and removes its temporary workspace.
+The launcher-double test checks cleanup of a descendant that ignores SIGTERM
+after its parent exits; it does not qualify store behavior. `--only-bridge` and
+`--artifact <path>` support an explicit old-executor control and are not the
+complete runtime check.
+
 ## Creative proxy policy runtime checks
 
 The origin fixture runs with Node 24.20.0, the Rust WASM target, and

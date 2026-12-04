@@ -206,7 +206,7 @@ fn edgezero_manifest_loads_and_resolves_spin_stores() {
 
     assert!(
         manifest.stores.config.is_some(),
-        "Spin EdgeZero manifest must enable config store injection"
+        "edgezero.toml should declare the config store that `ts config push` targets"
     );
     assert_eq!(
         manifest
@@ -216,11 +216,11 @@ fn edgezero_manifest_loads_and_resolves_spin_stores() {
             .expect("should declare a KV store")
             .default_id(),
         "trusted_server_kv",
-        "Spin KV declaration must expose its default logical store id"
+        "edgezero.toml should declare the `trusted_server_kv` store"
     );
     assert!(
         manifest.secret_store_enabled(edgezero_core::app::SPIN_ADAPTER),
-        "Spin EdgeZero manifest must enable secret handle injection"
+        "edgezero.toml should enable the secret store for Spin"
     );
 }
 

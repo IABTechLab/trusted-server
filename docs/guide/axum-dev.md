@@ -122,13 +122,22 @@ sessions.
 ## Runtime boundaries
 
 Axum implements the read-only `/_ts/admin/eids` diagnostic. EC record lookup
-and key rotation are registered but return not-supported responses because the
-adapter has no request-time KV implementation. Its startup snapshots hold only
-the Trusted Server config and the secrets it references, not a JWKS or signing
-key store, so `/.well-known/trusted-server.json` answers the shared `500` and
-`/verify-signature` always reports `verified: false`. It sanitizes forwarded client-IP
-headers but does not resolve `[trusted_client_ip]`; see the
-[adapter matrix](./api-reference#adapter-and-startup-support).
+and key rotation are registered but return not-supported responses, because
+the adapter has no EC record store or key-management stores. Its startup
+snapshots hold only the Trusted Server config and the secrets it references,
+not a JWKS or signing key store, so `/.well-known/trusted-server.json` answers
+the shared `500` and `/verify-signature` always reports `verified: false`. It
+sanitizes forwarded client-IP headers but does not resolve `[trusted_client_ip]`;
+see the [adapter matrix](./api-reference#adapter-and-startup-support).
+
+Generic runtime KV is unavailable, as on every adapter: reads and writes return
+`KvError::Unavailable`, a warning is logged once per process, and publisher
+pages continue to be served. Identity records are a separate concern: the Axum
+adapter does not declare their logical store `trusted_server_kv`. It will use
+EdgeZero in #1587 (shared record backend), then #1574 (Axum identity); there is
+no adapter-local file store. Config and required secrets are loaded once at
+startup from prepared stores, independently of KV.
+See the [store inventory](./edgezero#store-inventory).
 
 For an edge deployment, use the [Fastly](./fastly),
 [Cloudflare](./cloudflare), or [Spin](./spin) guide.

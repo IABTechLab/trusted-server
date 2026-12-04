@@ -2024,6 +2024,80 @@ mod tests {
         );
     }
 
+    /// `EdgeZero` registers the KV store [`TrustedServerApp::stores`] declares
+    /// in every production request. That store is reserved for identity
+    /// records, so generic runtime KV must stay unavailable instead of falling
+    /// through to the registry default.
+    #[test]
+    fn per_request_services_never_reach_the_declared_kv_store() {
+        let state = build_state_from_settings(test_settings()).expect("should build test state");
+        let declared = TrustedServerApp::stores()
+            .kv
+            .expect("should declare the `trusted_server_kv` store");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = edgezero_core::store_registry::KvRegistry::new(
+            std::collections::BTreeMap::from([(
+                declared.default.to_owned(),
+                edgezero_core::key_value_store::KvHandle::new(Arc::new(TraceCountingKv(
+                    Arc::clone(&calls),
+                ))),
+            )]),
+            declared.default.to_owned(),
+        );
+        let mut request = empty_request(Method::GET, "/article");
+        request.extensions_mut().insert(registry);
+        let context = context_with_client(
+            request,
+            HttpClient::with_client(ScriptedHttpClient::forbidding()),
+        );
+
+        let services = build_per_request_services(&state, &context)
+            .expect("should build per-request services");
+        let read = block_on(services.kv_store().get_bytes("example-key"));
+        let write = block_on(
+            services
+                .kv_store()
+                .put_bytes("example-key", Bytes::from_static(b"example-value")),
+        );
+
+        assert!(
+            matches!(
+                (&read, &write),
+                (
+                    Err(trusted_server_core::platform::KvError::Unavailable),
+                    Err(trusted_server_core::platform::KvError::Unavailable)
+                )
+            ),
+            "should answer generic KV operations as unavailable, got {read:?} and {write:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "should never reach the store the request registry declares as its default"
+        );
+    }
+
+    #[test]
+    fn per_request_services_without_a_kv_registry_report_kv_unavailable() {
+        let state = build_state_from_settings(test_settings()).expect("should build test state");
+        let context = context_with_client(
+            empty_request(Method::GET, "/article"),
+            HttpClient::with_client(ScriptedHttpClient::forbidding()),
+        );
+
+        let services = build_per_request_services(&state, &context)
+            .expect("should build per-request services");
+        let result = block_on(services.kv_store().get_bytes("example-key"));
+
+        assert!(
+            matches!(
+                result,
+                Err(trusted_server_core::platform::KvError::Unavailable)
+            ),
+            "should fall back to the unavailable KV store, got {result:?}"
+        );
+    }
+
     #[test]
     fn per_request_services_reject_a_request_without_an_outbound_client() {
         let state = build_state_from_settings(test_settings()).expect("should build test state");

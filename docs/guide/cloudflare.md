@@ -34,8 +34,10 @@ Install the Wrangler version pinned in `.tool-versions`, then run:
 ```
 
 The smoke refuses an absent pin or a different Wrangler executable. It creates
-an isolated Worker manifest, maps the EdgeZero config store to
-`TRUSTED_SERVER_KV`, and runs `ts config push --adapter cloudflare --local`.
+an isolated Worker manifest, copies the tool version declarations into its
+temporary workspace so Node and Wrangler shims retain their selected versions,
+maps the EdgeZero config store to `TRUSTED_SERVER_KV`, and runs
+`ts config push --adapter cloudflare --local`.
 It reads `trusted_server_config` back with `wrangler kv key get` using both the
 explicit binding and local mode. The returned envelope becomes the string
 value of `app_config` in a JSON object; that outer JSON is assigned to the
@@ -72,10 +74,27 @@ handler_password`, `wrangler secret put publisher_proxy_secret`, and `wrangler
 secret put ec_passphrase`; do not commit them to a Wrangler manifest. Deploy
 only after all four bindings are present.
 
-A successful `ts config push` alone does not configure this runtime: the
-Worker currently does not open `TRUSTED_SERVER_KV` during startup. Request-time
-store registries are also unwired, so EC KV lookup and key rotation are not
-available. The read-only `/_ts/admin/eids` diagnostic remains available.
+A successful `ts config push` alone does not configure this runtime: startup
+reads only the `TRUSTED_SERVER_CONFIG` variable, never a KV namespace. The
+local smoke's isolated namespace is removed when it exits.
+
+## Runtime stores
+
+- **Generic runtime KV is unavailable.** The Worker opens no KV namespace, so
+  `RuntimeServices::kv_store()` answers `KvError::Unavailable` and every route
+  is still served.
+- **Request-time config is unsupported.** Request signing therefore cannot
+  read its metadata: `/.well-known/trusted-server.json` answers the shared
+  `500`, `/verify-signature` answers `200` with `verified: false`, and a Worker
+  started with `request_signing.enabled = true` cannot sign outbound auction
+  requests. DataDome IP CIDR bypass lists from a config store are unavailable
+  too.
+- **EC lookup and key rotation are unsupported.** They need the EC record
+  store and the key-management stores, which this adapter does not provide.
+  The read-only `/_ts/admin/eids` diagnostic remains available.
+
+See the [store inventory](./edgezero#store-inventory) for every store each
+adapter reads.
 Forwarded client-IP headers are sanitized, but `[trusted_client_ip]` is not
 resolved. See the [API reference](./api-reference) for route-level behavior.
 
