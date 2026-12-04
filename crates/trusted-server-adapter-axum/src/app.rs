@@ -120,6 +120,7 @@ impl AppState {
         self.registry = Arc::new(
             IntegrationRegistry::clone(&self.registry).with_identity_graph_available(true),
         );
+        Arc::make_mut(&mut self.registry).update_ec_route_availability(&self.identity);
     }
 
     fn services_for_request(&self, ctx: &RequestContext) -> Result<RuntimeServices, EdgeError> {

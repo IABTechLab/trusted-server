@@ -10,6 +10,7 @@ use matchit::Router;
 
 use crate::auction::AuctionPlan;
 use crate::constants::HEADER_X_TS_EC;
+use crate::ec::app::IdentityApp;
 use crate::error::TrustedServerError;
 use crate::geo::GeoInfo;
 use crate::platform::RuntimeServices;
@@ -600,6 +601,25 @@ pub trait IntegrationHeadInjector: Send + Sync {
     /// Return HTML snippets to insert at the start of `<head>`.
     fn head_inserts(&self, ctx: &IntegrationHtmlContext<'_>) -> Vec<String>;
 
+    /// Returns head snippets with the page's EC consent-reporting eligibility.
+    ///
+    /// Reporting needs a mounted record-backed route and no other enabled
+    /// consent writer. Integrations that do not report consent retain their
+    /// ordinary snippets.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let inserts = injector.head_inserts_with_ec_route(&context, true);
+    /// ```
+    fn head_inserts_with_ec_route(
+        &self,
+        ctx: &IntegrationHtmlContext<'_>,
+        _ec_route_available: bool,
+    ) -> Vec<String> {
+        self.head_inserts(ctx)
+    }
+
     /// Return attributes to add to the publisher TSJS bundle tag.
     fn tsjs_script_tag_attributes(&self) -> Vec<(&'static str, &'static str)> {
         Vec::new()
@@ -803,6 +823,7 @@ pub struct IntegrationRegistry {
     /// A deployment capability, not a per-request signal, so documents stored
     /// as shared templates carry the same answer for every reader.
     identity_graph_available: bool,
+    ec_route_available: bool,
 }
 
 impl IntegrationRegistry {
@@ -951,9 +972,24 @@ impl IntegrationRegistry {
             inner: Arc::new(inner),
             plan: Some(plan),
             identity_graph_available: false,
+            ec_route_available: false,
         };
         registry.ensure_async_html_finish_allowed(settings)?;
         Ok(registry)
+    }
+
+    /// Updates browser EC route availability from the mounted identity app.
+    ///
+    /// Call after binding the record store and before sharing the registry.
+    /// Without a graph the EC route returns 501 and browser reporting stays off.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// registry.update_ec_route_availability(&identity);
+    /// ```
+    pub fn update_ec_route_availability(&mut self, identity: &IdentityApp) {
+        self.ec_route_available = identity.identity_graph().is_some();
     }
 
     /// Return whether this registry and another consumer share the same plan allocation.
@@ -1182,6 +1218,7 @@ impl IntegrationRegistry {
             }),
             plan: None,
             identity_graph_available: false,
+            ec_route_available: false,
         }
     }
 
@@ -1189,8 +1226,12 @@ impl IntegrationRegistry {
     #[must_use]
     pub fn head_inserts(&self, ctx: &IntegrationHtmlContext<'_>) -> Vec<String> {
         let mut inserts = Vec::new();
+        // Sourcepoint owns consent synchronization even when SDK rewriting is off.
+        // Keep one server-selected writer rather than racing independent queues.
+        let ec_reporting_available =
+            self.ec_route_available && !self.integration_enabled("sourcepoint");
         for injector in &self.inner.head_injectors {
-            let mut next = injector.head_inserts(ctx);
+            let mut next = injector.head_inserts_with_ec_route(ctx, ec_reporting_available);
             if !next.is_empty() {
                 inserts.append(&mut next);
             }
@@ -1344,6 +1385,7 @@ impl IntegrationRegistry {
             inner: Arc::new(IntegrationRegistryInner::default()),
             plan: None,
             identity_graph_available: false,
+            ec_route_available: false,
         }
     }
 
@@ -1374,6 +1416,7 @@ impl IntegrationRegistry {
             }),
             plan: None,
             identity_graph_available: false,
+            ec_route_available: false,
         }
     }
 
@@ -1405,6 +1448,7 @@ impl IntegrationRegistry {
             }),
             plan: None,
             identity_graph_available: false,
+            ec_route_available: false,
         }
     }
 
@@ -1432,6 +1476,7 @@ impl IntegrationRegistry {
             }),
             plan: None,
             identity_graph_available: false,
+            ec_route_available: false,
         }
     }
 
@@ -1499,6 +1544,7 @@ impl IntegrationRegistry {
             }),
             plan: None,
             identity_graph_available: false,
+            ec_route_available: false,
         }
     }
 }

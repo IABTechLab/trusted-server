@@ -1,0 +1,196 @@
+import { describe, expect, it } from 'vitest';
+
+import contract from '../../fixtures/ec-route-contract.json';
+import {
+  classify,
+  ConsentQueue,
+  isKnownWithdrawal,
+  requestBody,
+  type ConsentSnapshot,
+} from '../../../src/integrations/prebid/consent_queue';
+import type { TcfGrantKey } from '../../../src/integrations/prebid/tcf_reader';
+
+const all: TcfGrantKey[] = ['p1', 'p4', 'v755'];
+const tcf = (tcString: string, granted: TcfGrantKey[] = all, gdprApplies = true) => ({
+  tcf: { gdprApplies, tcString, granted },
+});
+const gpp = (gppString: string, applicableSections = [7]) => ({
+  gpp: { gppString, applicableSections },
+});
+
+describe('requestBody', () => {
+  for (const fixture of contract.cases) {
+    it(`matches the shared server request contract: ${fixture.name}`, () => {
+      const body = fixture.body;
+      const snapshot: ConsentSnapshot = {
+        ...('tcString' in body ? tcf(body.tcString!) : {}),
+        ...('gppString' in body ? gpp(body.gppString!, body.applicableSections!) : {}),
+      };
+      expect(requestBody(snapshot)).toBe(fixture.clientPosts ? JSON.stringify(body) : undefined);
+    });
+  }
+
+  it('accepts 32 applicable sections and drops a reading with 33', () => {
+    const sections = Array.from({ length: 32 }, (_, index) => index + 1);
+    expect(JSON.parse(requestBody(gpp('DBA', sections))!)).toEqual({
+      gppString: 'DBA',
+      applicableSections: sections,
+    });
+    expect(requestBody(gpp('DBA', [...sections, 33]))).toBeUndefined();
+    expect(requestBody({ ...tcf('CPa.AA'), ...gpp('DBA', [...sections, 33]) })).toBe(
+      JSON.stringify({ tcString: 'CPa.AA' })
+    );
+  });
+
+  it('sends only the readings present', () => {
+    expect(JSON.parse(requestBody(tcf('CPa.AA'))!)).toEqual({ tcString: 'CPa.AA' });
+    expect(requestBody(tcf('', [], false)), 'out-of-scope TCF leaves the cookie').toBe(undefined);
+    expect(JSON.parse(requestBody({ ...tcf('', [], false), ...gpp('DBA') })!)).toEqual({
+      gppString: 'DBA',
+      applicableSections: [7],
+    });
+    expect(JSON.parse(requestBody(gpp('DBABMA~1YNN', [7, 8]))!)).toEqual({
+      gppString: 'DBABMA~1YNN',
+      applicableSections: [7, 8],
+    });
+    expect(JSON.parse(requestBody({ ...tcf('CPa.AA'), ...gpp('DBA') })!)).toEqual({
+      tcString: 'CPa.AA',
+      gppString: 'DBA',
+      applicableSections: [7],
+    });
+  });
+
+  it('omits an unsendable TCF reading and sends nothing without readings', () => {
+    expect(requestBody(tcf('bad string;'))).toBeUndefined();
+    expect(requestBody(tcf(''))).toBeUndefined();
+    expect(JSON.parse(requestBody({ ...tcf('bad;'), ...gpp('DBA') })!)).toEqual({
+      gppString: 'DBA',
+      applicableSections: [7],
+    });
+    expect(requestBody({})).toBeUndefined();
+  });
+
+  it('drops a GPP reading that is not cookie-safe', () => {
+    expect(requestBody(gpp('DBA;evil'))).toBeUndefined();
+    expect(requestBody(gpp('DBA', [0]))).toBeUndefined();
+  });
+});
+
+describe('classify', () => {
+  it('identifies known withdrawals from Purposes 1 and 4', () => {
+    expect(isKnownWithdrawal(tcf('CPa.AA', ['p4']))).toBe(true);
+    expect(isKnownWithdrawal(tcf('CPa.AA', ['p1']))).toBe(true);
+    expect(isKnownWithdrawal(tcf('CPa.AA'))).toBe(false);
+    expect(isKnownWithdrawal(tcf('', [], false))).toBe(false);
+    expect(isKnownWithdrawal(gpp('DBA'))).toBe(false);
+    expect(classify(tcf('CPa.AA', ['p4']), undefined)).toBe('barrier');
+  });
+
+  it('treats every unverified applicable first reading as a barrier', () => {
+    expect(classify({ ...tcf('CPa.AA'), ...gpp('DBA') }, undefined)).toBe('barrier');
+    expect(classify(tcf('', [], false), undefined)).toBe('grant');
+  });
+
+  it('makes a new reading the navigation could not carry a barrier', () => {
+    expect(classify(tcf('CPa.AA'), undefined)).toBe('barrier');
+    expect(classify(gpp('DBA'), undefined), 'GPP kept outside cookies').toBe('barrier');
+    const previous: ConsentSnapshot = tcf('CPa.AA');
+    expect(
+      classify({ ...tcf('CPa.AA'), ...gpp('DBA') }, previous),
+      'GPP arriving after TCF is unverified'
+    ).toBe('barrier');
+  });
+
+  it('classifies changed TCF readings by lost grants', () => {
+    const previous = tcf('CPa.AA', ['p1', 'p4', 'v755']);
+    expect(classify(tcf('CPb.AA', ['p1', 'p4', 'v755', 'v8']), previous)).toBe('grant');
+    expect(classify(tcf('CPb.AA', ['p1', 'p4']), previous), 'lost vendor').toBe('barrier');
+    expect(classify(tcf('CPb.AA'), tcf('', [], false)), 'GDPR newly applies').toBe('barrier');
+    expect(
+      classify(tcf('', [], false), previous),
+      'GDPR ceasing to apply drops grants, so it stays conservative'
+    ).toBe('barrier');
+  });
+
+  it('treats any changed GPP reading as a barrier', () => {
+    expect(classify(gpp('DBB'), gpp('DBA'))).toBe('barrier');
+    expect(classify(gpp('DBA', [8]), gpp('DBA', [7]))).toBe('barrier');
+    expect(classify(gpp('DBA'), gpp('DBA'))).toBe('grant');
+  });
+});
+
+describe('ConsentQueue', () => {
+  it('sends one call at a time and ignores a repeat of the tail', () => {
+    const queue = new ConsentQueue();
+    expect(queue.offer(tcf('CPa.AA'))?.kind).toBe('barrier');
+    expect(queue.offer(tcf('CPa.AA')), 'should return the identical pending entry').toBeDefined();
+    const first = queue.next();
+    expect(first?.body).toContain('CPa.AA');
+    expect(queue.next(), 'should hold the next call while one is in flight').toBeUndefined();
+    expect(queue.succeeded()).toBe(true);
+    expect(queue.offer(tcf('CPa.AA')), 'should ignore the last sent snapshot').toBe(undefined);
+  });
+
+  it('lets a newer grant replace a waiting grant', () => {
+    const queue = new ConsentQueue();
+    queue.offer(tcf('CPa.AA'));
+    queue.next();
+    queue.offer(tcf('CPb.AA', [...all, 'v8']));
+    queue.offer(tcf('CPc.AA', [...all, 'v8', 'v9']));
+    expect(queue.succeeded(), 'should discard a result overtaken by a waiting change').toBe(false);
+    expect(queue.next()?.body).toContain('CPc.AA');
+    expect(queue.succeeded()).toBe(true);
+    expect(queue.next()).toBeUndefined();
+  });
+
+  it('sends grant A, withdrawal B and grant C in order', () => {
+    const queue = new ConsentQueue();
+    queue.offer(tcf('CPa.AA'));
+    const sent = [queue.next()!.body];
+    expect(queue.offer(tcf('CPb.AA', ['v755']))?.kind).toBe('barrier');
+    expect(queue.offer(tcf('CPc.AA'))?.kind).toBe('grant');
+    expect(queue.succeeded()).toBe(false);
+    sent.push(queue.next()!.body);
+    expect(queue.succeeded()).toBe(false);
+    sent.push(queue.next()!.body);
+    expect(queue.succeeded()).toBe(true);
+    expect(sent.map((body) => JSON.parse(body).tcString)).toEqual(['CPa.AA', 'CPb.AA', 'CPc.AA']);
+  });
+
+  it('sends a regrant equal to an earlier grant behind a withdrawal', () => {
+    const queue = new ConsentQueue();
+    queue.offer(tcf('CPa.AA'));
+    queue.next();
+    queue.offer(tcf('CPb.AA', ['v755']));
+    expect(queue.offer(tcf('CPa.AA')), 'A, B, A must send three calls').toBeDefined();
+  });
+
+  it('never replaces a waiting barrier', () => {
+    const queue = new ConsentQueue();
+    queue.offer(tcf('CPa.AA'));
+    queue.next();
+    queue.offer(tcf('CPb.AA', ['p1']));
+    queue.offer(tcf('CPc.AA'));
+    queue.offer(tcf('CPd.AA', [...all, 'v1']));
+    queue.succeeded();
+    expect(JSON.parse(queue.next()!.body).tcString).toBe('CPb.AA');
+    queue.succeeded();
+    expect(JSON.parse(queue.next()!.body).tcString, 'grants behind it still coalesce').toBe(
+      'CPd.AA'
+    );
+  });
+
+  it('keeps a failed barrier at the head and drops a failed grant', () => {
+    const queue = new ConsentQueue();
+    queue.offer(tcf('CPa.AA', ['p1']));
+    expect(queue.next()?.kind).toBe('barrier');
+    queue.failed();
+    queue.offer(tcf('CPb.AA'));
+    expect(JSON.parse(queue.next()!.body).tcString, 'barrier resent first').toBe('CPa.AA');
+    queue.succeeded();
+    expect(JSON.parse(queue.next()!.body).tcString).toBe('CPb.AA');
+    queue.failed();
+    expect(queue.next(), 'a failed grant is not resent on a trigger').toBeUndefined();
+    expect(queue.offer(tcf('CPb.AA')), 'a new identical reading sends again').toBeDefined();
+  });
+});
