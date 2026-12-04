@@ -78,7 +78,7 @@ Provider preparation and runtime operations use EdgeZero's bounded, single-attem
 
 ## Eligibility and route boundaries
 
-Persistence does not grant consent. Native eligibility uses trusted client metadata, consent and the shared navigation policy. Missing JA4 does not block creation; no User-Agent-only gate or fabricated TLS signal is used. Health checks, static assets, preflights and rejected authentication must not mint identities. Missing qualifying consent remains blocking. Synthetic local fixtures are not real publisher CMP acceptance.
+Persistence does not grant consent. Native eligibility uses trusted client metadata, consent and the shared navigation policy. Under the default `ec.browser_gate = "lenient"`, missing JA4 does not block creation; no User-Agent-only gate or fabricated TLS signal is used. Health checks, static assets, preflights and rejected authentication must not mint identities. Missing qualifying consent remains blocking. Synthetic local fixtures are not real publisher CMP acceptance.
 
 Without a selected record store, Axum issues and persists no identities, but it still finalizes EC routes, so consent-driven cookie expiry applies as it does on Fastly without KV. Identify `GET` then answers 501 locally.
 
