@@ -69,6 +69,7 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
         record.prune_expired(input.now);
     }
     entry.prune_opt_outs(input.now);
+    entry.prune_retry_after(input.now);
     entry.ids.retain(|_, record| !record.uid.is_empty());
     let pruned = entry.clone();
 
@@ -150,6 +151,7 @@ fn apply_lookups(
             );
             continue;
         }
+        entry.record_lookup_outcome(&lookup.provider, lookup.status, now);
         for (source, eids) in &lookup.entries {
             if let Some(record) = KvPartnerId::from_eids(eids.clone(), now) {
                 entry.ids.insert(source.as_str().to_owned(), record);
@@ -187,7 +189,8 @@ fn member_len(source: &str, record: &KvPartnerId) -> usize {
 
 /// Shrinks `entry` until it serializes within [`MAX_ENTRY_BYTES`].
 ///
-/// `base` is the stored row before this navigation's changes. A row that was
+/// `base` is the stored row before this navigation's changes.
+/// Retry memory is discarded before any UIDs are trimmed. A row that was
 /// already over the cap (written before the cap existed) loses its largest
 /// stored records first, so the change that triggered the write still lands.
 /// This navigation's provider UIDs then compete with the stored row only, and
@@ -207,6 +210,28 @@ fn enforce_size_cap(
     ingested: &[String],
 ) {
     let mut size = serialized_len(entry);
+    if size <= MAX_ENTRY_BYTES {
+        return;
+    }
+    // First discard this navigation's new or extended retry hints. Keep
+    // existing deadlines when they still fit, so a retry-only result does
+    // not write just to remove another provider's useful backoff.
+    entry.retry_after.retain(|provider, until| {
+        if let Some(previous) = base.retry_after.get(provider) {
+            *until = *previous;
+            true
+        } else {
+            false
+        }
+    });
+    size = serialized_len(entry);
+    if size <= MAX_ENTRY_BYTES {
+        return;
+    }
+    // Stored retry memory must also yield before any IDs, including fresh
+    // provider results and browser ingest.
+    entry.retry_after.clear();
+    size = serialized_len(entry);
     if size <= MAX_ENTRY_BYTES {
         return;
     }
@@ -332,10 +357,12 @@ fn drop_largest_records(entry: &mut KvEntry, size: &mut usize, droppable: impl F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ec::after_response::{AfterResponseOutcome, commit_after_response_lookups};
     use crate::ec::coordinator::results::{DropCounts, LookupStatus, ProviderLookup, SkipReason};
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
+    use crate::ec::page_load::AfterResponseWrite;
     use crate::settings::EcPartner;
 
     const EC_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123";
@@ -630,6 +657,278 @@ mod tests {
                 cleared: Vec::new(),
             }],
         )
+    }
+
+    fn row_with_retry_after() -> KvEntry {
+        let mut json = serde_json::to_value(live_entry()).expect("should serialize");
+        json["retry_after"] = serde_json::json!({"example-provider": 5000, "other-provider": 6000});
+        let entry: KvEntry = serde_json::from_value(json).expect("should read retry state");
+        assert_eq!(
+            serde_json::to_value(&entry).expect("should serialize")["retry_after"]["example-provider"],
+            5000,
+            "should retain retry state on read"
+        );
+        entry
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn success_and_opt_out_clear_only_their_providers_retry_after() {
+        let registry = registry(&["ids.example.com"]);
+        for lookups in [
+            found("ids.example.com", &["p-1"]),
+            failed_lookup(LookupStatus::OptedOut),
+        ] {
+            // Arrange
+            let snapshot = present(&row_with_retry_after()).await;
+            // Act
+            let Some(RowChange::Update { entry, .. }) =
+                plan_write(&input(&snapshot, None, &[], &lookups, &registry))
+            else {
+                panic!("should update the provider's state")
+            };
+            // Assert
+            let json = serde_json::to_value(entry).expect("should serialize");
+            assert!(
+                json["retry_after"].get("example-provider").is_none(),
+                "should forget only this provider's retry state"
+            );
+            assert_eq!(
+                json["retry_after"]["other-provider"], 6000,
+                "should preserve another provider's retry state"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn skipped_lookup_keeps_retry_after_without_renewing_it() {
+        let registry = registry(&["ids.example.com"]);
+        let snapshot = present(&row_with_retry_after()).await;
+        for reason in [
+            SkipReason::NotDue,
+            SkipReason::RetryPending,
+            SkipReason::Consent,
+            SkipReason::RateLimited,
+        ] {
+            let lookups = failed_lookup(LookupStatus::Skipped(reason));
+            assert!(
+                plan_write(&input(&snapshot, None, &[], &lookups, &registry)).is_none(),
+                "should neither clear nor renew retry state on a skip"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_retry_after_is_pruned_only_alongside_a_real_write() {
+        let registry = registry(&["ids.example.com"]);
+        let snapshot = present(&row_with_retry_after()).await;
+        let lookups = LookupResults::default();
+        let mut request = input(&snapshot, None, &[], &lookups, &registry);
+        request.now = UnixSeconds::new(5000);
+        assert!(
+            plan_write(&request).is_none(),
+            "should not write solely to prune retry state"
+        );
+        let ingest = [PartnerIdUpdate::new("browser.example.com", "b-1")];
+        request.browser_ingest = &ingest;
+        let Some(RowChange::Update { entry, .. }) = plan_write(&request) else {
+            panic!("should persist browser ingest");
+        };
+        assert!(
+            !entry
+                .retry_after
+                .contains_key(&ProviderId::new("example-provider")),
+            "should prune a deadline at its exact expiry"
+        );
+        assert_eq!(
+            entry.retry_after[&ProviderId::new("other-provider")],
+            6000,
+            "should preserve live retry state during unrelated writes"
+        );
+    }
+
+    fn nearly_full_entry() -> KvEntry {
+        let mut entry = fill_to(provider_entry(&["p-1"]), MAX_ENTRY_BYTES - 600);
+        entry
+            .ids
+            .insert("filler.example.com".to_owned(), KvPartnerId::single(""));
+        let room = MAX_ENTRY_BYTES - serialized_len(&entry) - 20;
+        entry
+            .ids
+            .get_mut("filler.example.com")
+            .expect("should hold filler")
+            .uid = "u".repeat(room);
+        assert_eq!(
+            serialized_len(&entry),
+            MAX_ENTRY_BYTES - 20,
+            "should exercise a nearly full row"
+        );
+        entry
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_after_metadata_never_evicts_stored_ids() {
+        // Arrange
+        let registry = registry(&["ids.example.com"]);
+        let original = nearly_full_entry();
+        let graph = KvIdentityGraph::in_memory("full-retry");
+        graph
+            .create(EC_ID, &original)
+            .await
+            .expect("should seed row");
+        let snapshot = graph.load_snapshot(EC_ID).await;
+        let lookups = failed_lookup(LookupStatus::NoMatch);
+
+        // Act and assert: a retry-only navigation has nothing worth writing.
+        assert!(
+            plan_write(&input(&snapshot, None, &[], &lookups, &registry)).is_none(),
+            "should discard retry metadata rather than any stored ID"
+        );
+        let outcome = commit_after_response_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry,
+            EC_ID,
+            &lookups,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should also skip a retry-only follow-up write on a full row"
+        );
+        let snapshot = graph.load_snapshot(EC_ID).await;
+        assert_eq!(
+            snapshot.entry_for(EC_ID),
+            Some(&original),
+            "should preserve every stored record"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_only_full_row_preserves_existing_backoff_without_writing() {
+        // Arrange: a live deadline already fits alongside all stored IDs.
+        let registry = registry(&["ids.example.com"]);
+        let mut original = nearly_full_entry();
+        original
+            .retry_after
+            .insert(ProviderId::new("other-provider"), 6000);
+        let excess = serialized_len(&original) - (MAX_ENTRY_BYTES - 20);
+        let filler = &mut original
+            .ids
+            .get_mut("filler.example.com")
+            .expect("should hold filler")
+            .uid;
+        filler.truncate(filler.len() - excess);
+        let snapshot = present(&original).await;
+        let lookups = failed_lookup(LookupStatus::NoMatch);
+
+        // Act and assert
+        assert!(
+            plan_write(&input(&snapshot, None, &[], &lookups, &registry)).is_none(),
+            "should keep existing backoff and skip a write when new retry memory cannot fit"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_after_yields_to_a_new_provider_uid() {
+        let mut registry =
+            PartnerRegistry::from_config(&[partner("ids.example.com"), partner("new.example.com")])
+                .expect("should build registry");
+        for source in ["ids.example.com", "new.example.com"] {
+            assert!(
+                registry.mark_provider_owned(source, None),
+                "should mark provider source"
+            );
+        }
+        let found = found("new.example.com", &["p-new"]);
+        let new_record = found
+            .iter()
+            .next()
+            .expect("should hold found result")
+            .entries[0]
+            .1
+            .clone();
+        let new_record =
+            KvPartnerId::from_eids(new_record, UnixSeconds::new(2000)).expect("should hold UID");
+        for stored_retry in [false, true] {
+            // Arrange: either existing or newly added retry memory competes with a new ID.
+            let mut original = nearly_full_entry();
+            let room = member_len("new.example.com", &new_record);
+            original
+                .ids
+                .get_mut("filler.example.com")
+                .expect("should hold filler")
+                .uid
+                .truncate(500);
+            // Fill to exactly enough space for the new record, but not the retry deadline.
+            let missing = MAX_ENTRY_BYTES - 10 - room - serialized_len(&original);
+            original
+                .ids
+                .get_mut("filler.example.com")
+                .expect("should hold filler")
+                .uid
+                .push_str(&"u".repeat(missing));
+            let provider = ProviderId::new("other-provider");
+            let mut lookups: Vec<_> = found.iter().cloned().collect();
+            if stored_retry {
+                original.retry_after.insert(provider, 6000);
+            } else {
+                lookups.push(ProviderLookup {
+                    provider,
+                    status: LookupStatus::NoMatch,
+                    entries: Vec::new(),
+                    cleared: Vec::new(),
+                });
+            }
+            assert!(
+                serialized_len(&original) <= MAX_ENTRY_BYTES,
+                "should seed a valid row"
+            );
+            let snapshot = present(&original).await;
+            let lookups = LookupResults::new(EC_ID, lookups);
+
+            // Act
+            let Some(RowChange::Update { entry, .. }) =
+                plan_write(&input(&snapshot, None, &[], &lookups, &registry))
+            else {
+                panic!("should store the new provider UID");
+            };
+
+            // Assert
+            assert_eq!(
+                entry.ids["new.example.com"], new_record,
+                "should prefer a found UID over retry memory"
+            );
+            for (source, record) in &original.ids {
+                assert_eq!(
+                    entry.ids.get(source),
+                    Some(record),
+                    "should preserve stored source {source}"
+                );
+            }
+            assert!(
+                entry.retry_after.is_empty(),
+                "should discard retry state before trimming UIDs"
+            );
+            assert_fits(&entry);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_failure_records_the_short_retry_after() {
+        let registry = registry(&["ids.example.com"]);
+        let snapshot = present(&live_entry()).await;
+        let lookups = failed_lookup(LookupStatus::RequestFailed);
+        let Some(RowChange::Update { entry, .. }) =
+            plan_write(&input(&snapshot, None, &[], &lookups, &registry))
+        else {
+            panic!("should persist a request-build failure")
+        };
+        assert_eq!(
+            serde_json::to_value(entry).expect("should serialize")["retry_after"]["example-provider"],
+            2000 + 5 * 60,
+            "should use the short failure interval"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -939,10 +1238,15 @@ mod tests {
             let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry));
 
             // Assert
-            assert!(
-                change.is_none(),
-                "should not store a browser UID for a provider-owned source"
-            );
+            if let Some(change) = change {
+                let RowChange::Update { entry, .. } = change else {
+                    panic!("should update an existing row");
+                };
+                assert!(
+                    !entry.ids.contains_key("ids.example.com"),
+                    "should not store a browser UID for a provider-owned source"
+                );
+            }
         }
     }
 
@@ -1017,9 +1321,15 @@ mod tests {
         let ingest = ingest_owned();
         let lookups = failed_lookup(LookupStatus::NoMatch);
 
-        assert!(
-            plan_write(&input(&snapshot, None, &ingest, &lookups, &registry)).is_none(),
-            "should leave the live provider uid untouched"
+        let Some(RowChange::Update { entry, .. }) =
+            plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
+        else {
+            panic!("should persist retry memory");
+        };
+        assert_eq!(
+            entry.ids,
+            snapshot.entry_for(EC_ID).expect("should hold row").ids,
+            "should leave the live provider UID untouched"
         );
     }
 
@@ -1034,9 +1344,15 @@ mod tests {
         let ingest = ingest_owned();
         let lookups = failed_lookup(LookupStatus::NoMatch);
 
-        assert!(
-            plan_write(&input(&snapshot, None, &ingest, &lookups, &registry)).is_none(),
-            "should not overwrite an existing browser uid"
+        let Some(RowChange::Update { entry, .. }) =
+            plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
+        else {
+            panic!("should persist retry memory");
+        };
+        assert_eq!(
+            entry.ids,
+            snapshot.entry_for(EC_ID).expect("should hold row").ids,
+            "should not overwrite an existing browser UID"
         );
     }
 

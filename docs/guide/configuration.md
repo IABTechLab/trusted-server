@@ -928,7 +928,8 @@ TRUSTED_SERVER__EC__EC_STORE=ec_identity_store
 server on publisher page navigations. Lookups start before the origin fetch,
 share the `identity_budget_ms` budget, and are collected before the response is
 finalized. Results go into the navigation's single EC row write. A lookup that
-times out or fails leaves the row unchanged.
+times out or fails preserves the stored provider IDs and records a retry
+deadline, subject to the pruning and row-size limits described below.
 
 Lookups run only when consent allows EID persistence, and, when
 `tcf_vendor_id` is set and TCF applies to the request, only with TCF vendor
@@ -966,6 +967,22 @@ provider cleared on an opt-out is not refilled from the browser.
 When a provider reports an opt-out, its sources are cleared and the row
 remembers the opt-out for 30 days. The provider is not called for that EC
 again until the 30 days pass.
+
+A `NoMatch` result (including 404/204 in the core framework) records a
+per-provider retry-after for one hour. A request-build, transport, HTTP or
+parse failure, or a timeout, records five minutes instead. Five minutes allows
+recovery from transient failures; an hour reduces repeated anonymous misses,
+at the cost of delaying discovery of a newly available ID. These intervals
+apply to both page and after-response collection. The lookup outcome itself
+does not clear stored IDs. Retry memory is discarded before any IDs are
+trimmed to fit the row-size cap, so a full row may not retain backoff.
+Existing expiry pruning still applies. While the retry-after is live the provider is skipped, including refresh
+lookups. At its deadline the provider becomes eligible again. A successful
+result or a fresh opt-out clears that provider's retry-after; ordinary skips
+never renew it.
+
+The optional `rate_limit_per_hour` default remains unlimited; it is a
+separate traffic control, shared by ECs behind one IP.
 
 | Field                 | Type    | Required | Description                                                             |
 | --------------------- | ------- | -------- | ----------------------------------------------------------------------- |
@@ -1039,7 +1056,10 @@ budget to a non-default value, cannot be loaded by a build from before
 identity providers. Roll the runtime back only with a blob that leaves them
 out. Rows holding a provider UID over 512 bytes also fail to load on such a
 build, and an older writer drops a row's `eids` and provider opt-outs when it
-rewrites the row.
+rewrites the row. Rows without `retry_after` load with empty retry state.
+Builds from before the retry-after fix ignore the new field and discard it
+when rewriting a row, so rollback or mixed-version writers lose retry
+suppression even though the row remains readable.
 :::
 
 ### Field Details

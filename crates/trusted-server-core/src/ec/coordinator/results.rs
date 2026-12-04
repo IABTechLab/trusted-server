@@ -1,7 +1,7 @@
 //! Per-provider outcomes of one navigation's lookups.
 
 use crate::ec::eid_types::{EidValidationError, ProviderId, SourceDomain};
-use crate::ec::kv_types::KvEid;
+use crate::ec::kv_types::{FAILURE_RETRY_SECONDS, KvEid, NO_MATCH_RETRY_SECONDS};
 
 /// Validation drops for one response, by reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,6 +57,8 @@ pub enum SkipReason {
     Consent,
     /// None of its sources is due.
     NotDue,
+    /// A retry deadline after a miss or failure has not lapsed.
+    RetryPending,
     /// Every due source needs input V1 never has (hashed email).
     Input,
     /// The built URL is not `https` or not allowlisted.
@@ -98,6 +100,20 @@ pub enum LookupStatus {
 }
 
 impl LookupStatus {
+    /// Retry interval for a fresh miss or failure; skipped providers never
+    /// establish or renew retry memory.
+    pub(crate) fn retry_delay_seconds(self) -> Option<u64> {
+        match self {
+            Self::NoMatch => Some(NO_MATCH_RETRY_SECONDS),
+            Self::Timeout
+            | Self::HttpError(_)
+            | Self::RequestFailed
+            | Self::TransportFailed
+            | Self::InvalidResponse => Some(FAILURE_RETRY_SECONDS),
+            Self::Found { .. } | Self::OptedOut | Self::Skipped(_) => None,
+        }
+    }
+
     /// Metric name for logs (spec §12.2).
     #[must_use]
     pub fn metric_name(&self) -> &'static str {
@@ -113,6 +129,7 @@ impl LookupStatus {
             Self::Skipped(SkipReason::NoRow) => "skipped_no_row",
             Self::Skipped(SkipReason::Consent) => "skipped_consent",
             Self::Skipped(SkipReason::NotDue) => "skipped_not_due",
+            Self::Skipped(SkipReason::RetryPending) => "skipped_retry_after",
             Self::Skipped(SkipReason::Input) => "skipped_input",
             Self::Skipped(SkipReason::RateLimited) => "skipped_rate_limited",
             Self::Skipped(SkipReason::Destination) => "destination_rejected",
