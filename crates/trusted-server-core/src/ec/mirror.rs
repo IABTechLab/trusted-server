@@ -1,5 +1,7 @@
 //! The JS-readable mirror of provider-owned bidstream UIDs (spec §10).
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use serde_json::{Map, Value};
 
@@ -19,7 +21,10 @@ pub const MAX_MIRROR_BYTES: usize = 3584;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 /// Longest a mirrored UID stays valid on the page, counted from the start of
-/// the current UTC day: 30 days (WB-4).
+/// the current UTC day, unless its source has a lifetime of its own
+/// ([`PartnerConfig::uid_lifetime`]): 30 days (WB-4).
+///
+/// [`PartnerConfig::uid_lifetime`]: crate::ec::registry::PartnerConfig::uid_lifetime
 const MIRROR_MAX_EXPIRY_SECS: u64 = 30 * SECONDS_PER_DAY;
 
 /// How close a carried mirror UID's `exp` may come before the mirror is
@@ -68,7 +73,9 @@ impl MirrorValue {
 /// opt-out for it, in partner config order, as unpadded base64url JSON
 /// `{"v":1,"eids":[...]}`. Every UID carries `exp`: its stated expiry,
 /// capped at the start of `now`'s UTC day plus 30 days, or that cap when it
-/// states none. Every mirrored UID therefore expires within 30 days (WB-4).
+/// states none. A source with a UID lifetime of its own uses that lifetime
+/// in place of the 30 days. Every mirrored UID therefore expires within 30
+/// days, or within its source's lifetime (WB-4).
 /// A value built from an unchanged row changes at most once per UTC day;
 /// [`current_carried_mirror`] keeps the carried cookie across those changes
 /// until a UID nears its `exp`. UIDs that would push the value past
@@ -92,7 +99,6 @@ pub fn build_mirror(
     let Some(row) = row.filter(|row| row.consent.ok && mirror_consent(consent)) else {
         return MirrorCookie::Expire;
     };
-    let max_exp = max_exp(now);
     let mut mirror = MirrorBuilder::default();
     // A partner opts in with `mirror_enabled`, and a UID never reaches the
     // page while a TCF vendor gating its source (that of any configured
@@ -114,6 +120,7 @@ pub fn build_mirror(
             continue;
         };
         let source = partner.source_domain.as_str();
+        let max_exp = max_exp(now, partner.uid_lifetime());
         // Only provider-written UIDs carry an owner. Ownerless records come
         // from browser ingest, batch sync or legacy pull sync, so they are
         // never mirrored.
@@ -149,7 +156,7 @@ pub fn build_mirror(
 /// the same order, apart from `exp`. Each carried UID's `exp` must equal the
 /// rebuilt one, or be no later than it (so it stays within the cap and any
 /// shortened stated expiry) and at least [`MIRROR_REFRESH_WINDOW_SECS`] after
-/// `now`. Every kept UID therefore still expires within 30 days (WB-4), and
+/// `now`. Every kept UID therefore still expires within its cap (WB-4), and
 /// an unchanged returning reader gets a mirror `Set-Cookie` only when a UID
 /// nears its `exp`. Returns `None` when the carried value does not qualify or
 /// does not decode as a mirror.
@@ -326,12 +333,13 @@ fn eid_json(source: &str, eid: &KvEid) -> Value {
     Value::Object(object)
 }
 
-/// The latest mirror `exp`: the start of `now`'s UTC day plus
-/// [`MIRROR_MAX_EXPIRY_SECS`], so at most 30 days ahead and stable within
-/// the day.
-fn max_exp(now: UnixSeconds) -> UnixSeconds {
+/// The latest mirror `exp` for a source: the start of `now`'s UTC day plus
+/// the source's UID `lifetime`, or plus [`MIRROR_MAX_EXPIRY_SECS`] when it
+/// has none, so at most that far ahead and stable within the day.
+fn max_exp(now: UnixSeconds, lifetime: Option<Duration>) -> UnixSeconds {
     let day_start = now.get() - now.get() % SECONDS_PER_DAY;
-    UnixSeconds::new(day_start).saturating_add_secs(MIRROR_MAX_EXPIRY_SECS)
+    let cap = lifetime.map_or(MIRROR_MAX_EXPIRY_SECS, |lifetime| lifetime.as_secs());
+    UnixSeconds::new(day_start).saturating_add_secs(cap)
 }
 
 fn uid_json(uid: &KvUid, max_exp: UnixSeconds) -> Value {
@@ -465,6 +473,56 @@ mod tests {
         assert!(
             exp > now.get() && exp <= now.get() + MIRROR_MAX_EXPIRY_SECS,
             "should expire within 30 days of now"
+        );
+    }
+
+    #[test]
+    fn caps_each_source_at_its_own_uid_lifetime() {
+        // Arrange: a partner that keeps its UIDs for 365 days, holding one UID
+        // with no stated expiry, one stated past the lifetime and one within
+        // it.
+        let partner = serde_json::from_value(json!({
+            "name": "ids", "source_domain": "ids.example.com",
+            "bidstream_enabled": true, "mirror_enabled": true,
+            "uid_lifetime_days": 365
+        }))
+        .expect("should build partner");
+        let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let day_start = 1_767_225_600;
+        let now = UnixSeconds::new(day_start + 13 * 60 * 60);
+        let far = now.saturating_add_secs(400 * SECONDS_PER_DAY);
+        let near = now.saturating_add_secs(200 * SECONDS_PER_DAY);
+        let entry = row(vec![
+            uid("never", Expiry::Never),
+            uid("far", Expiry::At(far)),
+            uid("near", Expiry::At(near)),
+        ]);
+
+        // Act
+        let MirrorCookie::Set(value) =
+            build_mirror(Some(&entry), &context(granting()), &registry, now)
+        else {
+            panic!("should set the mirror");
+        };
+
+        // Assert
+        let mirror = decode(&value);
+        let uids = &mirror["eids"][0]["uids"];
+        let cap = day_start + 365 * SECONDS_PER_DAY;
+        assert_eq!(
+            uids[0]["exp"].as_u64(),
+            Some(cap),
+            "should give a UID with no stated expiry the source's 365-day lifetime"
+        );
+        assert_eq!(
+            uids[1]["exp"].as_u64(),
+            Some(cap),
+            "should cap a stated expiry past the lifetime at the lifetime"
+        );
+        assert_eq!(
+            uids[2]["exp"].as_u64(),
+            Some(near.get()),
+            "should keep a stated expiry past 30 days that is within the lifetime"
         );
     }
 
