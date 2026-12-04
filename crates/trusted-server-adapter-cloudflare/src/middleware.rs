@@ -75,6 +75,11 @@ impl FinalizeResponseMiddleware {
 #[async_trait(?Send)]
 impl Middleware for FinalizeResponseMiddleware {
     async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        let creative_error_privacy =
+            trusted_server_core::response_privacy::CreativeProxyErrorPrivacy::for_request(
+                ctx.method(),
+                ctx.uri(),
+            );
         let geo_available = ctx
             .headers()
             .get("cf-ipcountry")
@@ -86,6 +91,7 @@ impl Middleware for FinalizeResponseMiddleware {
             Ok(response) => response,
             Err(error) => handler_error_response(error)?,
         };
+        creative_error_privacy.apply(&mut response);
         apply_finalize_headers(&self.settings, geo_available, &mut response);
         Ok(response)
     }
