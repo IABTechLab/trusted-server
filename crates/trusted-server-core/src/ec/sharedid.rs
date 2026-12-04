@@ -690,8 +690,10 @@ fn expire_sharedid_cookies(
 /// reported, sentinels included, so the GPP part uses
 /// [`ConsentContext::applicable_sections`] verbatim and falls back to the
 /// header's sections only without `__gpp_sid`.
-/// The selected format controls whether TCF includes Additional Consent and
-/// whether disabled COPPA contributes literal `0` or the hash of JSON `false`.
+/// The selected format controls whether TCF includes Additional Consent,
+/// whether disabled COPPA contributes literal `0` or the hash of JSON `false`,
+/// and what a handler without data contributes; see
+/// [`consent_handler_hash`].
 fn prebid_consent_hash(consent: &ConsentContext, format: PrebidConsentHashFormat) -> String {
     let gdpr = consent.raw_tc_string.as_ref().map_or_else(
         || serde_json::Value::Null,
@@ -699,7 +701,7 @@ fn prebid_consent_hash(consent: &ConsentContext, format: PrebidConsentHashFormat
             PrebidConsentHashFormat::Legacy | PrebidConsentHashFormat::WithCoppa => {
                 serde_json::json!([consent.gdpr_applies, tc])
             }
-            PrebidConsentHashFormat::WithAddtlConsent => {
+            PrebidConsentHashFormat::WithAddtlConsent | PrebidConsentHashFormat::WithNullHash => {
                 serde_json::json!([consent.gdpr_applies, tc, consent.raw_ac_string])
             }
         },
@@ -720,17 +722,34 @@ fn prebid_consent_hash(consent: &ConsentContext, format: PrebidConsentHashFormat
         },
     );
     let handlers = [
-        cyrb53(&gdpr.to_string()).to_string(),
-        cyrb53(&usp.to_string()).to_string(),
-        cyrb53(&gpp.to_string()).to_string(),
+        consent_handler_hash(&gdpr, format),
+        consent_handler_hash(&usp, format),
+        consent_handler_hash(&gpp, format),
         match format {
             PrebidConsentHashFormat::Legacy => "0".to_owned(),
-            PrebidConsentHashFormat::WithCoppa | PrebidConsentHashFormat::WithAddtlConsent => {
-                cyrb53("false").to_string()
-            }
+            PrebidConsentHashFormat::WithCoppa
+            | PrebidConsentHashFormat::WithAddtlConsent
+            | PrebidConsentHashFormat::WithNullHash => cyrb53("false").to_string(),
         },
     ];
     encode_consent_hash(cyrb53(&handlers.join(":")))
+}
+
+/// Returns one consent handler's contribution to Prebid's combined hash.
+///
+/// Prebid.js 11.14 through 11.53 resolve a handler without consent data
+/// before `userId` first reads its hash. That resolution leaves the cached
+/// hash unset, so the combined hash joins an empty string for it. Earlier
+/// releases and 11.54 onward hash JSON `null` instead.
+fn consent_handler_hash(data: &serde_json::Value, format: PrebidConsentHashFormat) -> String {
+    let empty_without_data = matches!(
+        format,
+        PrebidConsentHashFormat::WithCoppa | PrebidConsentHashFormat::WithAddtlConsent
+    );
+    if data.is_null() && empty_without_data {
+        return String::new();
+    }
+    cyrb53(&data.to_string()).to_string()
 }
 
 fn encode_consent_hash(hash: u64) -> String {
@@ -934,11 +953,19 @@ mod tests {
 
     #[test]
     fn consent_hash_formats_match_tagged_prebid() {
+        // Prebid.js 11.14 through 11.53 contribute an empty string for each
+        // handler without data, so these vectors differ from 11.54 onward
+        // even where the handler inputs are identical.
         for (format, expected_tcf, expected_empty) in [
             (PrebidConsentHashFormat::Legacy, "FpjVEA==", "znv0HA=="),
-            (PrebidConsentHashFormat::WithCoppa, "vatWaA==", "WqQzgg=="),
+            (PrebidConsentHashFormat::WithCoppa, "S0Rasw==", "166wsg=="),
             (
                 PrebidConsentHashFormat::WithAddtlConsent,
+                "kH3xXg==",
+                "166wsg==",
+            ),
+            (
+                PrebidConsentHashFormat::WithNullHash,
                 "rW19lA==",
                 "WqQzgg==",
             ),
@@ -964,9 +991,12 @@ mod tests {
     #[test]
     fn consent_hash_formats_preserve_raw_gpp_sections() {
         for (sections, expected) in [
-            (vec![0], ["fTQ4RA==", "0k/0jg==", "bI8SRQ=="]),
-            (vec![-1], ["iJXWuA==", "tp1hMw==", "uf4Djg=="]),
-            (vec![-1, 7], ["K+fw0w==", "01SY0w==", "rUI9Kg=="]),
+            (vec![0], ["fTQ4RA==", "cnUHuw==", "AsdswQ==", "bI8SRQ=="]),
+            (vec![-1], ["iJXWuA==", "8UabPg==", "8fPaBA==", "uf4Djg=="]),
+            (
+                vec![-1, 7],
+                ["K+fw0w==", "FtqRSQ==", "201OCw==", "rUI9Kg=="],
+            ),
         ] {
             let consent = ConsentContext {
                 raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
@@ -980,6 +1010,7 @@ mod tests {
                 PrebidConsentHashFormat::Legacy,
                 PrebidConsentHashFormat::WithCoppa,
                 PrebidConsentHashFormat::WithAddtlConsent,
+                PrebidConsentHashFormat::WithNullHash,
             ]
             .into_iter()
             .zip(expected)

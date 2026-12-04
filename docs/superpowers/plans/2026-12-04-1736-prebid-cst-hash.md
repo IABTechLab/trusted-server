@@ -1,8 +1,9 @@
 # Prebid consent hash implementation plan
 
-**Goal:** Match Prebid.js 11.41 TCF hashing without changing legacy defaults.
+**Goal:** Match Prebid.js 11.x consent hashing without changing legacy defaults.
 
-**Architecture:** A typed Prebid setting selects the TCF field list and COPPA hash behavior. The
+**Architecture:** A typed Prebid setting selects the TCF field list, COPPA hash and
+contribution of a consent handler without data. The
 identity application resolves it at startup and passes it to request-local
 SharedID write-back; consent enforcement and GPP normalization stay unchanged.
 
@@ -32,8 +33,12 @@ independent upstream vectors and runtime probes.
 - [x] Independently review the complete change against base `80d1ee52f` and
       #1736's acceptance criteria; fix substantive findings and reverify.
 - [x] Run Axum with temporary fictional config and a local origin; compare
-      all three formats with tagged Prebid calculations and replay cookies for a
+      the original three formats with tagged Prebid calculations and replay cookies for a
       second navigation. Retain exact evidence outside the repository.
+- [x] Round 3: add `with-null-hash` for 11.54 onward and make
+      `with-coppa` and `with-addtl-consent` contribute an empty string for a
+      handler without data, matching tagged 11.14 through 11.53 handler
+      caching. Recompute unit, GPP and application write-back vectors.
 - [ ] Present verified changes and a proposed signed commit for approval.
       Do not commit, push, create a PR, or post comments before explicit approval.
 
@@ -68,3 +73,9 @@ independent upstream vectors and runtime probes.
 - The complete CI suite, other adapter runtimes and deployed pages were not
   exercised. Nonempty AC, enabled GCM and publisher COPPA=true remain outside
   the supported parity cases.
+- Round 3 recomputed vectors with a port of each regime's tagged handler
+  caching. Its legacy and 11.54 results reproduce the earlier vectors. Native
+  core consent-hash, startup and application write-back tests pass; disabling
+  the empty contribution fails the unit, GPP and application vectors. The
+  earlier Axum runtime comparison used the original formula and is not
+  repeated for the corrected intermediate formats.

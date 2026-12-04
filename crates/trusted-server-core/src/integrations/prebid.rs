@@ -534,20 +534,27 @@ pub enum PrebidMode {
     Identity,
 }
 
-/// Prebid's consent-hash field lists and disabled-COPPA representation.
+/// Prebid's consent-hash field lists, disabled-COPPA representation and
+/// contribution of a consent handler without data.
+///
+/// Request transport for Additional Consent and Google Consent Mode is not
+/// supported; publishers enabling those signals can still differ.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PrebidConsentHashFormat {
-    /// Prebid.js through 11.13: two TCF fields and literal `0` for COPPA.
+    /// Prebid.js through 11.13: two TCF fields, literal `0` for COPPA, and
+    /// the hash of JSON `null` for a handler without data.
     #[default]
     Legacy,
-    /// Prebid.js 11.14 through 11.40: two TCF fields and hashed COPPA `false`.
+    /// Prebid.js 11.14 through 11.40: two TCF fields, hashed COPPA `false`,
+    /// and an empty contribution for a handler without data.
     WithCoppa,
-    /// Prebid.js 11.41 onward: three TCF fields and hashed COPPA `false`.
-    ///
-    /// Request transport for Additional Consent and Google Consent Mode is
-    /// not supported; publishers enabling those signals can still differ.
+    /// Prebid.js 11.41 through 11.53: three TCF fields, hashed COPPA `false`,
+    /// and an empty contribution for a handler without data.
     WithAddtlConsent,
+    /// Prebid.js 11.54 onward: three TCF fields, hashed COPPA `false`, and
+    /// the hash of JSON `null` for a handler without data.
+    WithNullHash,
 }
 
 /// Browser Prebid integration and companion-cookie compatibility settings.
@@ -5571,7 +5578,12 @@ external_bundle_sri = "sha384-AAAA"
             json!("legacy"),
             "should preserve the legacy hash format by default"
         );
-        for format in ["legacy", "with-coppa", "with-addtl-consent"] {
+        for format in [
+            "legacy",
+            "with-coppa",
+            "with-addtl-consent",
+            "with-null-hash",
+        ] {
             let config: PrebidIntegrationConfig =
                 serde_json::from_value(json!({"consent_hash_format": format}))
                     .expect("should parse a supported consent hash format");

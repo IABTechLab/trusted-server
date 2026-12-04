@@ -193,8 +193,9 @@ When Prebid stores the SharedID in a cookie (`storage.type` `cookie` or `cookie&
 
 SharedID companion hashes default to Prebid.js's legacy format. For newer
 publisher bundles, select `[integrations.prebid].consent_hash_format`:
-`with-coppa` for 11.14–11.40 or `with-addtl-consent` for 11.41 onward.
-The latter includes a null Additional Consent field when none is available.
+`with-coppa` for 11.14–11.40, `with-addtl-consent` for 11.41–11.53, or
+`with-null-hash` for 11.54 onward. The last two include a null Additional
+Consent field when none is available.
 Nonempty CMP Additional Consent, enabled Google Consent Mode, and publisher
 `coppa = true` remain known mismatches. See
 [SharedID consent-hash compatibility](./integrations/prebid.md#sharedid-consent-hash-compatibility)

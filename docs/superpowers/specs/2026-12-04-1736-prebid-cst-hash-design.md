@@ -8,24 +8,37 @@ for disabled COPPA; both 11.40 and 11.41 instead contribute the cyrb53 hash
 of JSON `false`. The issue's modern vectors isolate the TCF field change
 while retaining legacy COPPA, so they do not equal a stock 11.41 hash.
 
+A later review found a second upstream difference. Prebid.js 11.14
+replaced the consent handler class with a factory whose `resolve` sets the
+cached hash's dirty flag to whether the data changed. A handler without
+consent data (module absent, or resolved to null) is resolved before
+`userId` first reads `allConsent.hash`. Its data does not change from the
+initial null, so the cached hash stays unset and `Array.join` contributes an
+empty string. Prebid.js 11.54 changed the flag to `dirty || changed`,
+restoring the hash of JSON `null`. A fingerprint of the hash-relevant lines
+of every 11.x tag shows exactly four regimes: 11.0–11.13, 11.14–11.40,
+11.41–11.53 and 11.54 onward.
+
 For the existing TCF fixture, with no other consent signals:
 
 | Calculation                                    | Companion cookie |
 | ---------------------------------------------- | ---------------- |
-| Actual 10.26                                   | `FpjVEA==`       |
-| Actual 11.40                                   | `vatWaA==`       |
-| Actual 11.41, no AC                            | `rW19lA==`       |
-| Actual 11.41, AC reference                     | `efIszA==`       |
+| Actual 10.26 through 11.13                     | `FpjVEA==`       |
+| Actual 11.14 through 11.40                     | `S0Rasw==`       |
+| Actual 11.41 through 11.53, no AC              | `kH3xXg==`       |
+| Actual 11.54 onward, no AC or enabled GCM      | `rW19lA==`       |
 | New TCF fields with legacy COPPA, no AC        | `IuPFqQ==`       |
 | New TCF fields with legacy COPPA, AC reference | `2Bt6SA==`       |
 
-The design uses three explicitly selected formats: `legacy`,
-`with-coppa` (updated COPPA, two TCF fields), and `with-addtl-consent`
-(updated COPPA, three TCF fields). Preserve legacy as the default. Tagged
-11.13.0 retains legacy COPPA, and 11.14.0 introduces the new hash.
-Use `legacy` for 10.26 through 11.13, `with-coppa` for 11.14 through
-11.40, and `with-addtl-consent` for 11.41 onward without enabled GCM. Publisher
-`coppa = true` requires a separate input and remains a documented mismatch.
+The design uses four explicitly selected formats: `legacy`, `with-coppa`
+(updated COPPA, two TCF fields, empty contribution without data),
+`with-addtl-consent` (updated COPPA, three TCF fields, empty contribution
+without data) and `with-null-hash` (updated COPPA, three TCF fields, hash of
+JSON `null` without data). Preserve legacy as the default. Use `legacy` for
+10.26 through 11.13, `with-coppa` for 11.14 through 11.40,
+`with-addtl-consent` for 11.41 through 11.53 and `with-null-hash` for 11.54
+onward without enabled GCM. Publisher `coppa = true` requires a separate
+input and remains a documented mismatch.
 
 ## Problem and scope
 
@@ -38,7 +51,8 @@ on #1722, preserving #1735's raw GPP applicable-section hashing.
 ## Configuration and behavior
 
 Add `consent_hash_format` to `[integrations.prebid]`, represented by a typed
-enum with `legacy`, `with-coppa`, and `with-addtl-consent` values.
+enum with `legacy`, `with-coppa`, `with-addtl-consent`, and `with-null-hash`
+values.
 Omission selects `legacy`; unknown values fail typed configuration parsing. The default preserves the
 existing vectors and matches the repository's locked Prebid.js 10.26.0.
 The package range `^10.26.0` excludes 11.x. A format enum avoids parsing
@@ -51,12 +65,13 @@ constructors retain legacy behavior unless the application selects a format.
 No adapter-specific policy or EdgeZero changes are needed: Fastly, Axum,
 Cloudflare and Spin use the shared application.
 
-Legacy and `with-coppa` hash `[gdprApplies, consentString]`. The newest
-format hashes `[gdprApplies, consentString, addtlConsent]`, using null for
-unavailable AC. An absent TCF handler remains null. Legacy contributes
-literal `0` for COPPA; both newer formats contribute the hash of JSON
-`false`. US Privacy, GPP, handler order, cyrb53 and final encoding remain
-unchanged. GPP uses the CMP's original applicable sections, including sentinels, with the existing header fallback.
+Legacy and `with-coppa` hash `[gdprApplies, consentString]`. The two newest
+formats hash `[gdprApplies, consentString, addtlConsent]`, using null for
+unavailable AC. Legacy contributes literal `0` for COPPA; the newer formats
+contribute the hash of JSON `false`. A TCF, US Privacy or GPP handler without
+data contributes the hash of JSON `null` under `legacy` and `with-null-hash`
+and an empty string under `with-coppa` and `with-addtl-consent`. Handler
+inputs, handler order, cyrb53 and final encoding remain unchanged. GPP uses the CMP's original applicable sections, including sentinels, with the existing header fallback.
 Consent enforcement, identity eligibility and record writes do not change.
 
 ## Deliberate limits
@@ -79,9 +94,10 @@ nonempty AC or enabled GCM parity are outside this change's guarantee.
 
 ## Verification
 
-Reproduce vectors using the exact tagged Prebid cyrb53 implementation and
-field lists in an isolated script: legacy `FpjVEA==`, modern without AC
-`rW19lA==`, intermediate `vatWaA==`, and AC reference `efIszA==`. Also
+Reproduce vectors using the exact tagged Prebid cyrb53 implementation, field
+lists and handler hash caching in an isolated script: `FpjVEA==`,
+`S0Rasw==`, `kH3xXg==` and `rW19lA==` for the four formats, and an AC
+reference of `efIszA==` for 11.54 onward. Also
 reproduce the issue's isolated TCF vectors `IuPFqQ==` and `2Bt6SA==` to
 explain their difference. The AC reference does not certify request
 transport. Preserve existing vectors and test combined TCF/GPP sentinels
@@ -111,3 +127,14 @@ review concern outside this fix.
   formats, tagged hash encoding, GPP inputs and shared application wiring.
   No blocking findings. Explicitly cover no-TCF modern hashes, disabled
   integration semantics and startup rejection in implementation tests.
+
+- Round 3: found that the three-format design hashed a handler without data
+  as JSON `null` for every newer format, which matches only 11.54 onward.
+  Tagged 11.14 through 11.53 contribute an empty string because their
+  handler resolution leaves the cached hash unset; 11.54 restored the
+  previous behavior. A TCF-only page on 11.41 therefore received `rW19lA==`
+  from the server but wrote `kH3xXg==` itself. Added `with-null-hash` for
+  11.54 onward, narrowed `with-addtl-consent` to 11.41 through 11.53, and
+  made both intermediate formats contribute an empty string without data.
+  Vectors were recomputed with a port of the tagged handler caching; its
+  legacy and 11.54 results reproduce every earlier vector unchanged.

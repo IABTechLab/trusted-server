@@ -329,8 +329,9 @@ async fn ec_route_uses_configured_consent_hash_format_without_rewriting_matching
     let initial = format!("{tcf_cookie}; _pubcid=11111111-2222-4333-8444-555555555555");
     for (format, expected) in [
         ("legacy", "pDG1vw=="),
-        ("with-coppa", "yhpLDA=="),
-        ("with-addtl-consent", "miBFnA=="),
+        ("with-coppa", "Msemug=="),
+        ("with-addtl-consent", "T78XhQ=="),
+        ("with-null-hash", "miBFnA=="),
     ] {
         let mut settings = create_test_settings();
         // This static fixture tests transport, not consent-age policy.
