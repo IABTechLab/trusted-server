@@ -974,14 +974,14 @@ parse failure, or a timeout, records five minutes instead. Five minutes allows
 recovery from transient failures; an hour reduces repeated anonymous misses,
 at the cost of delaying discovery of a newly available ID. These intervals
 apply to both page and after-response collection. The lookup outcome itself
-does not clear stored IDs; existing expiry pruning and the row-size cap still
-apply. While the retry-after is live the provider is skipped, including refresh
+does not clear stored IDs. Retry memory is discarded before any IDs are
+trimmed to fit the row-size cap, so a full row may not retain backoff.
+Existing expiry pruning still applies. While the retry-after is live the provider is skipped, including refresh
 lookups. At its deadline the provider becomes eligible again. A successful
 result or a fresh opt-out clears that provider's retry-after; ordinary skips
 never renew it.
 
-The first vendor implementation PR (#1488) is gated on the retry-after fix
-(#1547). The optional `rate_limit_per_hour` default remains unlimited; it is a
+The optional `rate_limit_per_hour` default remains unlimited; it is a
 separate traffic control, shared by ECs behind one IP.
 
 | Field                 | Type    | Required | Description                                                             |

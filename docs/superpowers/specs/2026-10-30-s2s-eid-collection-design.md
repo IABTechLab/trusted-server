@@ -1276,8 +1276,10 @@ For each provider with a `Found` outcome and each source in its response:
   `NoMatch`. Five minutes allows recovery from transient failures, while an
   hour reduces repeated anonymous misses at the cost of slower discovery of
   a newly available ID. Both collection phases persist this state. These
-  outcomes do not clear stored IDs themselves; existing expiry pruning and
-  the row-size cap still apply. A live deadline suppresses every source of that
+  outcomes do not clear stored IDs themselves. Retry memory, including stored
+  deadlines, is discarded before any UIDs are trimmed under the row-size cap;
+  a full row may therefore lose backoff. Existing expiry pruning still applies.
+  A live deadline suppresses every source of that
   provider, refreshes included; the provider becomes due again at expiry.
   `Found` and fresh `OptedOut` clear its retry state. Skips neither create nor
   renew it. Rows without the field default to empty state; older readers
@@ -1537,7 +1539,7 @@ examples use placeholders.
 
 Per provider and navigation, one outcome: `found`, `no_match`, `timeout`,
 `http_error`, `transport_error`, `request_error`, `invalid_response`, `opted_out`, `skipped_no_row`, `skipped_consent`,
-`skipped_not_due`, `skipped_input`, `skipped_rate_limited`, `skipped_opted_out`,
+`skipped_not_due`, `skipped_retry_after`, `skipped_input`, `skipped_rate_limited`, `skipped_opted_out`,
 `destination_rejected`; plus the totals of UIDs kept and dropped. The page-load write emits no
 outcome label in PR A: a skipped write is logged with its error (a conflict,
 an existing row or a store error), and an update without a generation is

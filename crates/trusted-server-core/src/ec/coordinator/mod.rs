@@ -280,13 +280,6 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         entry: Option<&KvEntry>,
         now: UnixSeconds,
     ) -> (Vec<SourceDomain>, bool) {
-        // A failed refresh must also wait, even while its stored UID is live.
-        if entry
-            .and_then(|entry| entry.retry_after.get(&registered.id))
-            .is_some_and(|until| *until > now.get())
-        {
-            return (Vec::new(), false);
-        }
         let capabilities = registered.provider.capabilities();
         let mut input_blocked = false;
         let mut due = Vec::new();
@@ -526,6 +519,11 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 });
                 continue;
             }
+            // A failed refresh waits even while its stored UID is live.
+            if entry.is_some_and(|entry| entry.retry_pending(&registered.id, lookup.now)) {
+                pending.early.push(skip(SkipReason::RetryPending));
+                continue;
+            }
             let (due, input_blocked) = Self::due_sources(registered, entry, lookup.now);
             if due.is_empty() {
                 pending.early.push(skip(if input_blocked {
@@ -659,11 +657,13 @@ mod tests {
     use super::*;
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::TcfConsent;
+    use crate::ec::after_response::{AfterResponseOutcome, commit_after_response_lookups};
     use crate::ec::coordinator::transport::OutboundLookupTransport;
+    use crate::ec::current_timestamp;
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, UidValue};
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvRefresh, KvUid};
-    use crate::ec::page_load::{NavigationPermit, RowChange};
+    use crate::ec::page_load::{AfterResponseWrite, NavigationPermit, RowChange};
     use crate::ec::provider::{
         EidLevelFields, EidShape, ProviderCapabilities, ProviderEid, ProviderError, ProviderExpiry,
         ProviderRequest, ProviderUid, SourceCapability,
@@ -1038,8 +1038,13 @@ mod tests {
             UnixSeconds::new(1000 + seconds - 1),
         );
         assert_eq!(
+            only_status(&skipped).metric_name(),
+            "skipped_retry_after",
+            "should distinguish backoff from healthy stored IDs"
+        );
+        assert_eq!(
             only_status(&skipped),
-            LookupStatus::Skipped(SkipReason::NotDue),
+            LookupStatus::Skipped(SkipReason::RetryPending),
             "should suppress the next navigation while retry-after is live"
         );
         assert_eq!(
@@ -1166,7 +1171,7 @@ mod tests {
         let results = run(&coordinator, &transport, &snapshot, &granting());
         assert_eq!(
             only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
+            LookupStatus::Skipped(SkipReason::RetryPending),
             "should suppress even a refresh-due live UID"
         );
         assert_eq!(
@@ -1193,30 +1198,30 @@ mod tests {
             .drive(graph.create(EC_ID, initial.entry_for(EC_ID).expect("should hold row")))
             .expect("should seed row");
         let snapshot = clock.drive(graph.load_snapshot(EC_ID));
-        let now = UnixSeconds::new(crate::ec::current_timestamp());
+        let now = UnixSeconds::new(current_timestamp());
         let results = retry_navigation(&coordinator, &transport, &clock, &snapshot, now);
         assert_eq!(
             only_status(&results),
             LookupStatus::NoMatch,
             "should exercise a real miss"
         );
-        let outcome = clock.drive(crate::ec::after_response::commit_after_response_lookups(
+        let outcome = clock.drive(commit_after_response_lookups(
             &graph,
-            crate::ec::page_load::AfterResponseWrite::for_test(),
+            AfterResponseWrite::for_test(),
             &partners(),
             EC_ID,
             &results,
         ));
         assert_eq!(
             outcome,
-            crate::ec::after_response::AfterResponseOutcome::Written,
+            AfterResponseOutcome::Written,
             "should persist retry memory in the follow-up write"
         );
         let snapshot = clock.drive(graph.load_snapshot(EC_ID));
         let results = retry_navigation(&coordinator, &transport, &clock, &snapshot, now);
         assert_eq!(
             only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
+            LookupStatus::Skipped(SkipReason::RetryPending),
             "should suppress a later navigation after an after-response miss"
         );
         assert_eq!(

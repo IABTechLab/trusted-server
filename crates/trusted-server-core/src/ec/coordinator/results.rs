@@ -57,6 +57,8 @@ pub enum SkipReason {
     Consent,
     /// None of its sources is due.
     NotDue,
+    /// A retry deadline after a miss or failure has not lapsed.
+    RetryPending,
     /// Every due source needs input V1 never has (hashed email).
     Input,
     /// The built URL is not `https` or not allowlisted.
@@ -127,6 +129,7 @@ impl LookupStatus {
             Self::Skipped(SkipReason::NoRow) => "skipped_no_row",
             Self::Skipped(SkipReason::Consent) => "skipped_consent",
             Self::Skipped(SkipReason::NotDue) => "skipped_not_due",
+            Self::Skipped(SkipReason::RetryPending) => "skipped_retry_after",
             Self::Skipped(SkipReason::Input) => "skipped_input",
             Self::Skipped(SkipReason::RateLimited) => "skipped_rate_limited",
             Self::Skipped(SkipReason::Destination) => "destination_rejected",
