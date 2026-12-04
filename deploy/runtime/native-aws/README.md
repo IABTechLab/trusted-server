@@ -14,6 +14,12 @@ two input digests, not the whole image. The build updates and installs Debian
 packages from the mirror at build time, so two builds from the same inputs can
 differ. Review and deploy the built wrapper image by its own digest.
 
+For the [unified AWS example](../../examples/native-aws-workload/README.md), the
+provider binary must include
+`aws-appconfig-agent,aws-secrets-manager,geo-cloudfront,aws-dynamodb-ec`. The
+wrapper does not compile or enable those providers. EC storage comes from the
+published app-config `[ec.storage]`, not the wrapper's store-binding TOML.
+
 The image runs as UID/GID 10001. `/run/trusted-server` must be an owned,
 writable private mount. Its declared volume does not establish ownership on an
 ECS task volume; that remains a deployment check. Keep the root filesystem
