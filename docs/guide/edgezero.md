@@ -79,11 +79,13 @@ There is no generic runtime KV store. `RuntimeServices::kv_store()` never
 resolves to `trusted_server_kv` or another declared store, so every KV
 operation answers `KvError::Unavailable` on every adapter.
 
-Axum declares config and secrets in `Hooks::stores()`. Its `axum.toml`
-contains application and logging metadata, with no store declarations. Axum
-identity storage is deferred to #1587 (shared backend over EdgeZero `KvStore`)
-then #1574 (Axum identity). Axum snapshot writes fail; publish prepared inputs
-and restart to change config or secrets.
+Axum declares config and secrets in `Hooks::stores()`, and declares
+`trusted_server_kv` with the shared EC record layout for identity records;
+generic runtime KV stays unavailable. Its `axum.toml` contains application and
+logging metadata, with no store declarations. Identity records reach
+`trusted_server_kv` through #1587 (shared backend over EdgeZero `KvStore`) and
+#1574 (Axum identity). Axum snapshot writes fail; publish prepared inputs and
+restart to change config or secrets.
 
 `cloudflare.toml` is a reference manifest: the Worker runtime does not read
 it. The integration Viceroy template
