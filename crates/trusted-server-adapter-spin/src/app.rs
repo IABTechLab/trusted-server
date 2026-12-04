@@ -200,8 +200,9 @@ fn publisher_fallback_methods() -> [Method; 7] {
 }
 
 // Named routes paired with the methods they handle directly. Every other
-// publisher-fallback method on these paths is routed to the fallback so it
-// reaches the publisher origin rather than a router-level 405.
+// publisher-fallback method on these paths is routed to the fallback rather
+// than a router-level 405. The fallback forwards it to the publisher origin,
+// except that a `/_ts/` path is answered locally.
 const LEGACY_ADMIN_DENY_METHODS: &[Method] = &[
     Method::GET,
     Method::POST,
@@ -958,7 +959,8 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         // Mirror the Fastly/Axum publisher fallback: every supported method that is
         // not a named route's primary method falls through to the publisher origin
         // (e.g. HEAD /, OPTIONS /page preflight, HEAD /first-party/proxy) instead of
-        // returning a router-level 405. tsjs handling stays GET-only (see dispatch).
+        // returning a router-level 405, and a `/_ts/` path is answered locally.
+        // tsjs handling stays GET-only (see dispatch).
         for (path, primary_methods) in named_fallback_paths() {
             for method in publisher_fallback_methods() {
                 if !primary_methods.contains(&method) {
