@@ -309,6 +309,25 @@ impl<'a> RequestCookies<'a> {
         self.now
     }
 
+    /// Returns whether cookie `name` is present, including an empty value.
+    ///
+    /// Presence-only opt-out markers must not use [`Self::get`], which skips
+    /// empty values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::ec::provider::RequestCookies;
+    /// assert!(RequestCookies::new("optout=").contains("optout"));
+    /// ```
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.header
+            .split(';')
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(key, _)| key.trim() == name)
+    }
+
     /// Returns the first non-empty value of cookie `name`, undecoded and
     /// unquoted.
     ///
@@ -1213,6 +1232,22 @@ mod tests {
             Some(&json!(3)),
             "should keep provider settings"
         );
+    }
+
+    #[test]
+    fn cookie_presence_includes_empty_optout_markers() {
+        for header in ["marker=", "other=1; marker=", "marker=\"\"", "marker=yes"] {
+            assert!(
+                RequestCookies::new(header).contains("marker"),
+                "should detect {header}"
+            );
+        }
+        for header in ["", "other=1", "not_marker=1", "marker"] {
+            assert!(
+                !RequestCookies::new(header).contains("marker"),
+                "should require exact cookie presence: {header}"
+            );
+        }
     }
 
     #[test]

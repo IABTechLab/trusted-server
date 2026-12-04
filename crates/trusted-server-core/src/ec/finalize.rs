@@ -135,7 +135,7 @@ fn apply_mirror(
     now: Option<UnixSeconds>,
     response: &mut Response<EdgeBody>,
 ) {
-    let decision = if !mirror_consent(ec_context.consent()) {
+    let decision = if ec_context.partner_ids_opted_out() || !mirror_consent(ec_context.consent()) {
         MirrorCookie::Expire
     } else if navigation
         && let Some(row) = mirror_row(ec_context)
@@ -164,13 +164,17 @@ fn apply_mirror(
                 value.as_str()
             ),
         ),
-        MirrorCookie::Expire if ec_context.mirror_cookie_present() => {
-            append_cookie(
-                response,
-                &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
-            );
-        }
-        MirrorCookie::Expire => {}
+        MirrorCookie::Expire => expire_mirror_cookie(ec_context, response),
+    }
+}
+
+/// Expires a carried mirror without reading a record or creating identity.
+pub(crate) fn expire_mirror_cookie(ec_context: &EcContext, response: &mut Response<EdgeBody>) {
+    if ec_context.mirror_cookie_present() {
+        append_cookie(
+            response,
+            &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
+        );
     }
 }
 
@@ -345,7 +349,9 @@ async fn finalize_response_inner(
     }
 
     if let (Some(graph), Some(ec_id)) = (kv, ec_context.ec_value().map(str::to_owned)) {
-        let collected = if ec_context.eid_sync_source().is_some() || ec_context.ec_generated() {
+        let collected = if !ec_context.partner_ids_opted_out()
+            && (ec_context.eid_sync_source().is_some() || ec_context.ec_generated())
+        {
             drop_opted_out_sharedid_updates(
                 collect_eid_updates(
                     eids_cookie,

@@ -5,8 +5,9 @@
 //! browser cookie the server reads. Prebid sends the ID under source
 //! `pubcid.org` with agent type 1, so the server stores and sends it that way
 //! too, and re-files a record still holding it under the legacy `sharedid.org`
-//! source on the record's next write. A `_pubcid_optout` cookie stops the
-//! server reading, storing and sending it.
+//! source on the record's next write. Either `_pubcid_optout` or
+//! `_pbjs_id_optout`, with any value, stops the server reading, storing and sending it. The latter also withholds every
+//! partner ID from auctions and the browser mirror.
 //!
 //! When Prebid keeps the `SharedID` in a cookie, a document navigation with EC
 //! and EID consent writes the cookie back from the EC record if the request
@@ -16,7 +17,7 @@
 //! server creates one when generation is enabled, a UUID v4 as Prebid writes,
 //! in the navigation's one
 //! page-load write: itself, or through the `sharedid` identity provider when
-//! one owns the source. A `_pubcid_optout` cookie or a denied EC consent
+//! one owns the source. Either opt-out cookie or a denied EC consent
 //! expires both cookies. A matching record's active enabled-owner opt-out
 //! also expires carried managed cookies instead of refreshing their companion.
 
@@ -54,6 +55,13 @@ pub const SHAREDID_ATYPE: i32 = 1;
 
 /// Cookie Prebid's `SharedID` module reads as the reader's opt-out.
 pub const SHAREDID_OPTOUT_COOKIE: &str = "_pubcid_optout";
+
+/// Cookie opting the reader out of every Prebid user ID, regardless of value.
+pub const PREBID_USER_ID_OPTOUT_COOKIE: &str = "_pbjs_id_optout";
+
+/// Cookie markers that suppress `SharedID` ingestion, generation and write-back.
+pub const SHAREDID_OPTOUT_COOKIES: &[&str] =
+    &[SHAREDID_OPTOUT_COOKIE, PREBID_USER_ID_OPTOUT_COOKIE];
 
 /// Cookie the server read before it followed Prebid's `storage.name`, still
 /// read when Prebid configures no `SharedID` storage.
@@ -157,7 +165,14 @@ impl WriteBackCookies {
 
 /// Returns whether any Cookie field carries the `SharedID` opt-out marker.
 pub(crate) fn sharedid_opted_out<B>(request: &Request<B>) -> bool {
-    cookie_value_all_fields(request, SHAREDID_OPTOUT_COOKIE).is_some()
+    SHAREDID_OPTOUT_COOKIES
+        .iter()
+        .any(|name| cookie_value_all_fields(request, name).is_some())
+}
+
+/// Returns whether any Cookie field carries Prebid's global user-ID opt-out.
+pub(crate) fn prebid_user_ids_opted_out<B>(request: &Request<B>) -> bool {
+    cookie_value_all_fields(request, PREBID_USER_ID_OPTOUT_COOKIE).is_some()
 }
 
 impl SharedIdRequest {
@@ -217,7 +232,7 @@ impl SharedIdRequest {
         self.value.is_some()
     }
 
-    /// Returns whether the request carried `_pubcid_optout`.
+    /// Returns whether the request carried either `SharedID` opt-out marker.
     #[must_use]
     pub fn opted_out(&self) -> bool {
         self.opted_out
@@ -1618,6 +1633,21 @@ mod tests {
             SharedIdWriteBack::ExpireBoth,
             "should expire both held cookies after the split-field optout"
         );
+    }
+
+    #[test]
+    fn prebid_user_id_optout_suppresses_sharedid_for_any_cookie_value() {
+        for value in ["1", "yes", "0", ""] {
+            let mut req = request("_pubcid=example-id");
+            req.headers_mut().append(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("_pbjs_id_optout={value}"))
+                    .expect("should build opt-out cookie"),
+            );
+            let read = SharedIdRequest::from_request(Some("_pubcid"), &req);
+            assert!(read.opted_out(), "should honor any opt-out value: {value}");
+            assert_eq!(read.readable_value(), None, "should withhold SharedID");
+        }
     }
 
     #[test]
