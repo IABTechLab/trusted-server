@@ -1204,3 +1204,40 @@ fn named_sign_route_buffers_guarded_streamed_json_under_its_existing_cap() {
         trusted_server_core::test_support::named_route_inputs::assert_sign_inputs(&router),
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrouted_trusted_server_path_answers_404_locally() {
+    let origin = ScriptedHttpClient::new(&TestClock::new());
+    origin.respond_to(
+        Method::POST,
+        &format!("{ORIGIN}/_ts/api/v1/unknown"),
+        ScriptedReply::status(StatusCode::OK)
+            .header("content-type", "text/plain")
+            .body("served by origin"),
+    );
+
+    let response = route_to_origin(
+        test_router(),
+        partner_api_request(Method::POST, "/_ts/api/v1/unknown"),
+        &origin,
+    )
+    .await;
+
+    let (parts, body) = response.into_parts();
+    assert_eq!(
+        (
+            parts.status,
+            parts.headers.get(header::CONTENT_TYPE).cloned(),
+            parts.headers.get(header::CACHE_CONTROL).cloned(),
+            body.into_bytes().as_deref(),
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            Some(HeaderValue::from_static("application/json")),
+            Some(HeaderValue::from_static("no-store, private")),
+            Some(br#"{"error":"not found"}"#.as_slice()),
+        ),
+        "should answer the unrouted /_ts/ path with a local JSON 404"
+    );
+    origin.assert_no_requests();
+}
