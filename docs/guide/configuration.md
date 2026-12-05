@@ -924,9 +924,13 @@ bidstream_enabled = true
 
 ```bash
 TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
-TRUSTED_SERVER__EC__STORAGE__PROVIDER=records
 TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
+
+An override replaces only a key the TOML already sets; it cannot add one. The
+starter `[ec.storage]` table has no `provider`, so set `provider = "records"` in
+the TOML for Axum rather than through
+`TRUSTED_SERVER__EC__STORAGE__PROVIDER`.
 
 ### Identity providers
 
