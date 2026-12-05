@@ -1805,7 +1805,8 @@ fn prepared_managed_sharedid(origin: &str) -> Prepared {
         .push(json!("assets.example"));
     prepared.data["integrations"]["prebid"] = json!({"enabled":true,
         "external_bundle_url":"https://assets.example/prebid/trusted-prebid.js",
-        "bundle":{"modules":{"bidder":["exampleBidderBidAdapter"],"user_id":["sharedIdSystem"]}},
+        "external_bundle_sha256": "a".repeat(64),
+        "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
         "managed_user_ids":[{"name":"sharedId","storage":{"type":"cookie","name":"_pubcid"}}]
     });
     prepared.publish();

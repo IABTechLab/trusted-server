@@ -2423,26 +2423,12 @@ mod tests {
     }
 
     #[test]
-    fn js_module_ids_defer_prebid_and_include_core_js_only_modules() {
+    fn js_module_ids_exclude_packaged_prebid_and_include_core_js_only_modules() {
         let settings = crate::test_support::tests::create_test_settings();
-        let mut settings_with_prebid = settings;
-        settings_with_prebid
-            .integrations
-            .insert_config(
-                "prebid",
-                &serde_json::json!({
-                    "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
-                    "timeout_ms": 1000,
-                    "debug": false
-                }),
-            )
-            .expect("should insert prebid config");
-
         let registry = IntegrationRegistry::with_plan(
-            &settings_with_prebid,
+            &settings,
             Arc::new(
-                crate::auction::compile_auction_plan(&settings_with_prebid)
+                crate::auction::compile_auction_plan(&settings)
                     .expect("should compile auction plan"),
             ),
         )
@@ -2453,8 +2439,8 @@ mod tests {
         let deferred = registry.js_module_ids_deferred();
 
         assert!(
-            all.contains(&"prebid"),
-            "should include the prebid shim in embedded TSJS module IDs"
+            !all.contains(&"prebid"),
+            "should not serve the packaged installer as a TSJS module"
         );
         assert!(
             immediate.contains(&"creative"),
@@ -2469,8 +2455,8 @@ mod tests {
             "should not include prebid in immediate IDs"
         );
         assert!(
-            deferred.contains(&"prebid"),
-            "should serve the prebid shim as a deferred module"
+            !deferred.contains(&"prebid"),
+            "should not serve a separate deferred Prebid shim"
         );
     }
 
@@ -2575,18 +2561,8 @@ mod tests {
     }
 
     #[test]
-    fn js_module_ids_defer_prebid_shim_when_external_bundle_is_configured() {
-        let mut settings = crate::test_support::tests::create_test_settings();
-        settings
-            .integrations
-            .insert_config(
-                "prebid",
-                &serde_json::json!({
-                    "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js"
-                }),
-            )
-            .expect("should update prebid config");
+    fn registry_preserves_prebid_bundle_route_without_serving_installer() {
+        let settings = crate::test_support::tests::create_test_settings();
 
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -2598,16 +2574,16 @@ mod tests {
         .expect("should create registry");
 
         assert!(
-            registry.js_module_ids().contains(&"prebid"),
-            "external bundle mode should include the prebid shim in embedded TSJS modules"
+            trusted_server_js::module_bundle("prebid").is_some(),
+            "packager should still have an embedded installer"
         );
         assert!(
             !registry.js_module_ids_immediate().contains(&"prebid"),
             "the prebid shim should not load in the immediate TSJS bundle"
         );
         assert!(
-            registry.js_module_ids_deferred().contains(&"prebid"),
-            "the prebid shim should load as a deferred TSJS module"
+            !registry.js_module_ids_deferred().contains(&"prebid"),
+            "the installer must not be served separately"
         );
         assert!(
             registry.has_route(&Method::GET, "/integrations/prebid/bundle.js"),
@@ -2618,24 +2594,10 @@ mod tests {
     #[test]
     fn js_module_ids_split_is_exhaustive() {
         let settings = crate::test_support::tests::create_test_settings();
-        let mut settings_with_prebid = settings;
-        settings_with_prebid
-            .integrations
-            .insert_config(
-                "prebid",
-                &serde_json::json!({
-                    "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
-                    "timeout_ms": 1000,
-                    "debug": false
-                }),
-            )
-            .expect("should insert prebid config");
-
         let registry = IntegrationRegistry::with_plan(
-            &settings_with_prebid,
+            &settings,
             Arc::new(
-                crate::auction::compile_auction_plan(&settings_with_prebid)
+                crate::auction::compile_auction_plan(&settings)
                     .expect("should compile auction plan"),
             ),
         )

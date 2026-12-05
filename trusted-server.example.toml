@@ -868,8 +868,8 @@ auction_timeout_ms = 500
 
 # Browser-side Prebid.js integration. Server-side bidder routing belongs under
 # [auction.providers] and [auction.bidders]. When enabled,
-# `external_bundle_url` is required and its host must be listed in
-# [proxy].allowed_domains. Kept active but disabled.
+# the packaged asset URL, SHA-256 and SRI are required. Allowlist the asset
+# host in [proxy].allowed_domains. Kept active but disabled.
 [integrations.prebid]
 enabled = false
 # Use "identity" to capture and merge IDs without the browser auction shim.
@@ -877,7 +877,7 @@ mode = "auction"
 # SharedID _cst format: legacy (through Prebid.js 11.13), with-coppa
 # (11.14-11.40), with-addtl-consent (11.41-11.53), or with-null-hash
 # (11.54+). Nonempty Additional Consent and enabled GCM are not supported.
-# The locked generated bundle uses 10.26.0; keep legacy unless replacing it.
+# Choose the format that matches the publisher's Prebid.js build.
 # Publisher coppa=true is not supported by these server hash formats.
 consent_hash_format = "legacy"
 timeout_ms = 1000
@@ -886,31 +886,22 @@ client_side_bidders = []          # bidders running via native Prebid.js adapter
 # Keep selected GAM inventory out of Trusted Server's Prebid refresh auctions.
 # Matching slots still refresh through GAM.
 # excluded_gam_ad_unit_path_suffixes = ["/trackingonly"]
-# Runtime bundle metadata — set after running `ts prebid client` and uploading:
+# Set the metadata after `ts prebid client --from-bundle ./publisher-prebid.js`
+# and upload the resulting script:
 # external_bundle_url = "https://assets.example.com/prebid/trusted-prebid-<sha256>.js"
 # external_bundle_sha256 = "<manifest sha256>"
 # external_bundle_sri = "<manifest sri>"
-# Bundle build inputs consumed by `ts prebid client`, not by the edge runtime.
-# Values are exact upstream module stems without `.js`.
-# [integrations.prebid.bundle.modules]
-# bidder = ["rubiconBidAdapter"]
-# Omit user_id for the curated default preset; use [] to select none.
-# user_id = ["sharedIdSystem"]
-# Omitted or empty analytics selects no analytics adapters.
-# analytics = ["atsAnalyticsAdapter"]
 
-# Prebid User ID modules that Trusted Server installs and keeps installed, so
-# operators can manage identity centrally without publisher JavaScript changes.
+# Entries Trusted Server configures for User ID modules already present in the
+# publisher's Prebid bundle.
 # Each entry is forwarded to Prebid.js verbatim: `name` is a
 # `userSync.userIds` entry name, `params` and `storage` are whatever that module
 # documents. Trusted Server does not interpret them; supported names come from
 # the checked-in User ID registry. Each `name` must appear only once.
 #
-# The module must be present in the built bundle: name it under
-# [integrations.prebid.bundle.modules].user_id, or omit that list to take the
-# generator's default preset. `ts prebid client` resolves every managed name
-# through the checked-in User ID registry and fails if the generated manifest
-# omits its required module without updating the configured hash or SRI.
+# Include the managed provider, userId, consentManagementTcf and tcfControl
+# in the publisher's Prebid build. The installer checks registered modules
+# before seeding managed entries.
 #
 # Persisting a resolved ID into the EC identity graph additionally needs a
 # matching partner under [[ec.partners]] whose source_domain equals the module's

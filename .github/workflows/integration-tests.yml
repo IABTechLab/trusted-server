@@ -296,7 +296,7 @@ jobs:
         run: |
           npm ci
           npm run build
-          npm run build:prebid-external -- --modules-json '{"bidder":["rubiconBidAdapter"]}'
+          bash ../../../scripts/build-prebid-browser-fixture.sh
 
       - name: Install Playwright
         working-directory: crates/trusted-server-integration-tests/browser
@@ -310,6 +310,10 @@ jobs:
       - name: Build browser config generator
         run: cargo build --package trusted-server-integration-tests --bin generate-viceroy-config
 
+      - name: Test packaged Prebid queue, routing, and integrity
+        working-directory: crates/trusted-server-integration-tests/browser
+        run: node --test prebid-rehost.test.cjs
+
       - name: Test initial render fixture escaping
         working-directory: crates/trusted-server-integration-tests/browser
         run: node --test initial-render/pages.test.cjs
@@ -320,9 +324,7 @@ jobs:
 
       - name: Test initial render ownership
         working-directory: crates/trusted-server-integration-tests/browser
-        # Let the runner build its Rubicon + Shared ID artifact; the bidder-only
-        # artifact above belongs to the existing Playwright tests.
-        run: node initial-render/run.cjs --out "$RUNNER_TEMP/initial-render-evidence"
+        run: node initial-render/run.cjs --prebid ../../trusted-server-js/dist/prebid --out "$RUNNER_TEMP/initial-render-evidence"
 
       - name: Upload initial render evidence
         uses: actions/upload-artifact@v4

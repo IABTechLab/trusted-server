@@ -3060,10 +3060,7 @@ password = "production-admin-password-32-bytes"
             .insert_config(
                 "prebid",
                 &serde_json::json!({
-                    "enabled": true,
-                    "bundle": {
-                        "modules": { "bidder": ["exampleBidderBidAdapter"] }
-                    }
+                    "enabled": true
                 }),
             )
             .expect("should insert enabled Prebid config");
@@ -3134,11 +3131,29 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn deploy_validation_accepts_typed_prebid_bundle_build_table() {
-        let settings = valid_settings();
-
-        validate_settings_for_deploy(&settings)
-            .expect("test config with typed Prebid bundle build table should validate");
+    fn deploy_validation_requires_prebid_artifact_integrity() {
+        for field in ["external_bundle_sha256", "external_bundle_sri"] {
+            let mut settings = valid_settings();
+            let mut prebid = serde_json::json!({
+                "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            });
+            prebid
+                .as_object_mut()
+                .expect("should have Prebid config")
+                .remove(field);
+            settings
+                .integrations
+                .insert_config("prebid", &prebid)
+                .expect("should insert Prebid config");
+            let error = validate_settings_for_deploy(&settings)
+                .expect_err("should require both digest values");
+            assert!(
+                error.to_string().contains(field),
+                "should name missing field {field}"
+            );
+        }
     }
 
     #[test]
@@ -3209,7 +3224,11 @@ password = "production-admin-password-32-bytes"
             ),
             (
                 "prebid",
-                serde_json::json!({ "external_bundle_url": "https://cdn.example.com/prebid.js" }),
+                serde_json::json!({
+                    "external_bundle_url": "https://cdn.example.com/prebid.js",
+                    "external_bundle_sha256": "0".repeat(64),
+                    "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
+                }),
             ),
             ("sourcepoint", serde_json::json!({})),
             (
@@ -3297,6 +3316,8 @@ password = "production-admin-password-32-bytes"
             serde_json::json!({
                 "enabled": true,
                 "external_bundle_url": "https://cdn.example.com/prebid.js",
+                "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 "managed_user_ids": [{ "name": "sharedId", "params": { "example_option": true } }]
             }),
         );

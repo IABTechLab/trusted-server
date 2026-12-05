@@ -16,11 +16,10 @@ node --test crates/trusted-server-integration-tests/browser/initial-render/pages
 node crates/trusted-server-integration-tests/browser/initial-render/run.cjs
 ```
 
-The runner builds external Prebid in a temporary directory with the existing
-builder. To reuse an artifact, supply `--prebid /path/to/artifact-directory`; that
-directory must contain its `manifest.json` and corresponding bundle. The selected
-Rubicon adapter and Shared ID module match the existing production artifact tests;
-no real bidder endpoint is contacted during browser scenarios.
+The runner builds a fictional publisher file in a temporary directory and
+packages it with the real CLI. Use `--prebid /path/to/artifact-directory` to reuse
+a packaged fixture with its `manifest.json`. The fixture includes Rubicon and
+Shared ID; it does not contact real bidder endpoints.
 
 By default both runtime-only and bootstrap-before-runtime variants run. Select
 one using `--variant runtime` or `--variant bootstrap`. The bootstrap variant loads
@@ -74,9 +73,7 @@ verify that script-closing tags and HTML in labels/ad IDs remain data.
 The `browser integration tests` job in `.github/workflows/integration-tests.yml`
 runs both the page-construction tests and this regression against freshly built
 production TSJS bundles. The runner uses its default fixed expectations and runs
-both runtime and bootstrap variants. It builds its own Rubicon + Shared ID
-Prebid artifact rather than reusing the bidder-only artifact for other browser
-tests.
+both runtime and bootstrap variants using the shared packaged Prebid fixture.
 
 Evidence is written under `$RUNNER_TEMP/initial-render-evidence` and uploaded as
 the `initial-render-evidence` artifact even when a test fails, with seven-day
