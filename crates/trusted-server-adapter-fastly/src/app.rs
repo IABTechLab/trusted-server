@@ -5,13 +5,16 @@
 //! [`AuthMiddleware`] (inner). [`assemble_app`] builds the [`AppState`] and
 //! the [`App`] once per sandbox through [`App::from_router`].
 //!
-//! `EdgeZero`'s current Fastly request context exposes client IP but not TLS
-//! protocol or cipher metadata. The entry point injects a trusted `fastly-ssl`
-//! header after stripping client-spoofable headers, so [`detect_request_scheme`]
-//! in `http_util` can still derive the correct scheme for HTTPS traffic.
-//! It also captures the full [`ClientInfo`] (TLS, JA4, H2 fingerprint, server
-//! metadata) into the request extensions, which [`build_per_request_services`]
-//! reads back so integration bot protection sees the authoritative signals.
+//! `EdgeZero`'s Fastly request context captures the client IP, TLS metadata
+//! and JA4, but not the H2 fingerprint, the server metadata, or the client IP
+//! that `[trusted_client_ip]` resolves. So the entry point reads the full
+//! [`ClientInfo`] (resolved client IP, TLS, JA4, H2 fingerprint, server
+//! metadata) from the SDK client request into the request extensions, which
+//! [`build_per_request_services`] reads back so integration bot protection
+//! sees the authoritative signals. It also injects a trusted `fastly-ssl`
+//! header after stripping client-spoofable headers, the fallback
+//! [`detect_request_scheme`] in `http_util` reads for a request without
+//! captured TLS metadata.
 //!
 //! # Route inventory
 //!
@@ -28,6 +31,8 @@
 //! | GET | `/_ts/clear-tester` | [`handle_clear_tester`] |
 //! | OPTIONS | `/_ts/api/v1/identify` | [`IdentityApp::identify`] (CORS preflight) |
 //! | other | `/_ts/api/v1/identify`, `/_ts/api/v1/batch-sync` | `405` with `Allow` |
+//! | GET, POST | `/_ts/api/v1/ec` | [`IdentityApp::ec_route`] |
+//! | HEAD, OPTIONS, PUT, PATCH, DELETE, TRACE, CONNECT | `/_ts/api/v1/ec` | [`IdentityApp::ec_route`] (`405` with `Allow`) |
 //! | POST | `/auction` | [`handle_auction`] |
 //! | GET | `/first-party/proxy` | [`handle_first_party_proxy`] |
 //! | GET | `/first-party/click` | [`handle_first_party_click`] |
@@ -39,8 +44,9 @@
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | `/` and `/{*rest}` | integration proxy or publisher fallback |
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | named paths above | publisher fallback (legacy parity for non-primary methods; a `/_ts/` path is answered locally) |
 //!
-//! > **Note:** Methods not in the list above (e.g. `TRACE`, `CONNECT`, WebDAV verbs) return a
-//! > router-level 405. Legacy routing proxied *every* method through to the publisher origin.
+//! > **Note:** Methods a path does not claim (for example `TRACE` and `CONNECT` outside the
+//! > paths that list them, or WebDAV verbs) return a router-level 405. Legacy routing proxied
+//! > *every* method through to the publisher origin.
 //! > This is a known intentional restriction of the EdgeZero router; the entry point's
 //! > `finalize` step still adds TS headers to those 405 responses.
 //!
@@ -108,6 +114,7 @@ use trusted_server_core::auction::{
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::DEFAULT_SECRET_STORE_ID;
 use trusted_server_core::constants::ENV_FASTLY_SERVICE_VERSION;
+use trusted_server_core::ec::EcContext;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
 pub(crate) use trusted_server_core::ec::app::AfterResponseLookups;
 #[cfg(test)]
@@ -121,7 +128,6 @@ use trusted_server_core::ec::page_load::NavigationPermit;
 use trusted_server_core::ec::record_backend::{EcRecordLayout, LazyRecordEcKvStore};
 use trusted_server_core::ec::sharedid::SharedIdRequest;
 use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
-use trusted_server_core::ec::{EcContext, EidSyncSource};
 use trusted_server_core::edge_app::install_edge_policies;
 use trusted_server_core::error::{TrustedServerError, http_error, startup_error};
 use trusted_server_core::health::{ProbePreDispatchHook, StartupState};
@@ -141,6 +147,7 @@ use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
     handle_page_bids, handle_publisher_request, handle_tsjs_dynamic, page_bids_preflight_denied,
     publisher_owner_error, publisher_response_into_streaming_response,
+    reaches_trusted_server_namespace,
 };
 use trusted_server_core::request_signing::{
     handle_deactivate_key, handle_rotate_key, handle_trusted_server_discovery,
@@ -592,6 +599,31 @@ async fn run_pre_route_filters(
     }
 }
 
+/// Attaches non-empty request-filter response effects for the entry point to
+/// settle.
+fn attach_filter_effects(response: &mut Response, effects: RequestFilterEffects) {
+    if !effects.response_headers.is_empty() {
+        response.extensions_mut().insert(effects);
+    }
+}
+
+/// Runs the integration request filters for the EC route, which creates
+/// identities outside the named-route dispatch.
+async fn run_ec_route_filters(
+    state: &AppState,
+    services: &RuntimeServices,
+    req: &mut Request,
+) -> PreRoute {
+    let geo_info = services
+        .geo()
+        .lookup(services.client_info().client_ip)
+        .unwrap_or_else(|error| {
+            log::warn!("EC route geo lookup fails: {error}");
+            None
+        });
+    run_pre_route_filters(state, services, req, geo_info.as_ref()).await
+}
+
 /// Attaches the EC finalize state and any non-empty request-filter response
 /// effects to a dispatched response via extensions, so the entry point's
 /// `finalize` step can settle filter effects before EC eligibility and retain
@@ -602,9 +634,7 @@ fn attach_dispatch_extensions(
     effects: RequestFilterEffects,
 ) -> Response {
     response.extensions_mut().insert(ec.into_finalize_state());
-    if !effects.response_headers.is_empty() {
-        response.extensions_mut().insert(effects);
-    }
+    attach_filter_effects(&mut response, effects);
     response
 }
 
@@ -710,10 +740,10 @@ async fn run_named_route(
         NamedRouteHandler::ClearTester => handle_clear_tester(&state.settings),
         NamedRouteHandler::Auction => {
             // A turned-off `/auction` serves no auction: `handle_auction` answers
-            // it with the turned-off `404`, so the request must not authorize EID
-            // persistence and needs no partner registry.
+            // it with the turned-off `404`, so it needs no partner registry.
+            // Body EIDs are saved by the endpoint itself; finalization ingests
+            // no EID cookies for `/auction`.
             let registry_ref = if state.orchestrator.is_enabled() {
-                ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
                 Some(state.identity.partners().as_ref())
             } else {
                 None
@@ -800,12 +830,6 @@ async fn dispatch_fallback(
     services: &RuntimeServices,
     mut req: Request,
 ) -> Response {
-    if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
-        return match IdentityApp::prepare_consent_update(services, req).await {
-            Ok(req) => state.identity.consent_update(&req),
-            Err(response) => *response,
-        };
-    }
     if let Some(response) = deny_admin_diagnostic_fallback(&req) {
         return response;
     }
@@ -874,10 +898,14 @@ async fn dispatch_fallback(
             return dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
         }
 
-        state
-            .identity
-            .prepare_navigation(&mut ec.ec_context, &req, ec.is_real_browser)
-            .await;
+        // An unrouted path in the Trusted Server namespace is answered locally
+        // below and is no page load, so it gets no identity work.
+        if !reaches_trusted_server_namespace(&path) {
+            state
+                .identity
+                .prepare_navigation(&mut ec.ec_context, &req, ec.is_real_browser)
+                .await;
+        }
         let is_publisher_navigation = ec.is_real_browser && ec.ec_context.has_navigation_permit();
 
         // Identity lookups run beside the origin fetch, joined with it below;
@@ -1357,8 +1385,19 @@ impl TrustedServerApp {
                     let state = Arc::clone(&ec_state);
                     async move {
                         let services = build_per_request_services(&state, &context)?;
-                        let request = context.into_request()?;
-                        let response = state
+                        let mut request = context.into_request()?;
+                        let effects =
+                            match run_ec_route_filters(&state, &services, &mut request).await {
+                                PreRoute::ShortCircuit {
+                                    mut response,
+                                    effects,
+                                } => {
+                                    attach_filter_effects(&mut response, effects);
+                                    return Ok::<_, EdgeError>(response);
+                                }
+                                PreRoute::Continue { effects } => effects,
+                            };
+                        let mut response = state
                             .identity
                             .ec_route_with_after_response(
                                 &services,
@@ -1376,6 +1415,7 @@ impl TrustedServerApp {
                                 },
                             )
                             .await;
+                        attach_filter_effects(&mut response, effects);
                         Ok::<_, EdgeError>(response)
                     }
                 },
@@ -1496,8 +1536,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, EidSyncSource, FASTLY_PLATFORM,
-        HandlerFuture, NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
+        App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, FASTLY_PLATFORM, HandlerFuture,
+        NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
         PublisherOriginOptions, RuntimeStoreConfig, TrustedServerApp, assemble_app,
         build_orchestrator_with_plan, build_per_request_services, build_state_from_settings,
         compile_auction_plan, handle_publisher_request, load_settings_from_config_store,
@@ -1527,6 +1567,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use trusted_server_core::auction::AuctionEventBatch;
     use trusted_server_core::constants::{ENV_FASTLY_SERVICE_VERSION, HEADER_X_GEO_INFO_AVAILABLE};
+    use trusted_server_core::ec::EidSyncSource;
     use trusted_server_core::ec::app::IdentityProviders;
     use trusted_server_core::ec::coordinator::{ProviderCoordinator, RegisteredProvider};
     #[cfg(test)]
@@ -3414,7 +3455,11 @@ mod tests {
         );
 
         let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
-        assert_eq!(eid_sync_source_of(&auction), Some(EidSyncSource::Auction));
+        assert_eq!(
+            eid_sync_source_of(&auction),
+            None,
+            "should mark no browser EID ingestion for /auction, whose endpoint saves body EIDs"
+        );
 
         let mut page_bids_request = browser_request(Method::GET, "/_ts/page-bids", "empty");
         page_bids_request
@@ -4141,8 +4186,22 @@ mod tests {
         bool,
         Option<super::AfterResponseLookups>,
     ) {
+        finalized_navigation_to(fixture, "/article", ec_id, client_ip)
+    }
+
+    /// Like [`finalized_navigation_with_page`], for a navigation to `path`.
+    fn finalized_navigation_to(
+        fixture: &AfterResponseFixture,
+        path: &str,
+        ec_id: Option<&str>,
+        client_ip: IpAddr,
+    ) -> (
+        super::EcFinalizeState,
+        bool,
+        Option<super::AfterResponseLookups>,
+    ) {
         let router = TrustedServerApp::routes_for_state(&fixture.state);
-        let mut request = navigation_request("/article");
+        let mut request = navigation_request(path);
         request.extensions_mut().insert(ClientInfo {
             client_ip: Some(client_ip),
             ..ClientInfo::default()
@@ -4169,6 +4228,30 @@ mod tests {
             &mut response,
         ));
         (ec_state, page_dispatched, lookups)
+    }
+
+    #[test]
+    fn unrouted_namespace_navigation_runs_no_identity_lookups() {
+        // Arrange
+        let fixture = identity_fixture(false);
+        let ec_id = format!("{}.ns0001", "d".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (_, dispatched, after_response) = finalized_navigation_to(
+            &fixture,
+            "/_ts/unknown",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+
+        // Assert
+        assert!(!dispatched, "should dispatch no page-phase lookup");
+        assert!(
+            after_response.is_none(),
+            "should capture no after-response lookups"
+        );
+        assert_eq!(fixture.sends(), 0, "should call no identity provider");
     }
 
     #[test]
@@ -5840,9 +5923,8 @@ mod tests {
     }
 
     #[test]
-    fn turned_off_auction_is_not_eligible_for_eid_persistence() {
-        // A turned-off `/auction` serves no auction, so, like a challenged
-        // request, it must not authorize EID persistence.
+    fn turned_off_auction_answers_the_local_404() {
+        // A turned-off `/auction` serves no auction.
         let mut settings = test_settings();
         settings.auction.enabled = false;
         let state = build_state_from_settings(settings)
@@ -5855,11 +5937,6 @@ mod tests {
             auction.status(),
             StatusCode::NOT_FOUND,
             "a turned-off auction should answer 404"
-        );
-        assert_eq!(
-            eid_sync_source_of(&auction),
-            None,
-            "a turned-off auction must not authorize EID persistence"
         );
         let body = auction
             .into_body()
@@ -6466,6 +6543,34 @@ mod tests {
     }
 
     #[test]
+    fn ec_route_runs_request_filters() {
+        let router = router_with_request_filters(vec![Arc::new(ChallengeRequestFilter)]);
+        let response = route(&router, empty_request(Method::POST, "/_ts/api/v1/ec"));
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should let a request filter answer the EC route"
+        );
+        let effects = response
+            .extensions()
+            .get::<RequestFilterEffects>()
+            .expect("should carry the filter's response effects");
+        assert!(
+            effects
+                .response_headers
+                .iter()
+                .any(|mutation| mutation.name == "x-challenge"),
+            "should thread the filter's response-header effect out of the EC route"
+        );
+        assert_eq!(
+            response.into_body().into_bytes().as_deref(),
+            Some(&b"blocked"[..]),
+            "should return the filter's own response body"
+        );
+    }
+
+    #[test]
     fn dispatch_short_circuits_when_request_filter_responds() {
         // Regression guard: a request filter that responds (a DataDome
         // challenge/block) must short-circuit routing before the publisher
@@ -6612,11 +6717,6 @@ mod tests {
             auction.status(),
             StatusCode::FORBIDDEN,
             "the challenge filter should short-circuit auction routing"
-        );
-        assert_eq!(
-            eid_sync_source_of(&auction),
-            None,
-            "a challenged auction must not authorize EID persistence"
         );
     }
 
