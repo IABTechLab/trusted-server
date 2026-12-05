@@ -4306,7 +4306,9 @@ server_url = "https://prebid.example/openrtb2/auction"
                     origin_host: "origin.example",
                     document_state: &document_state,
                 };
-                registry.update_ec_route_availability(&identity);
+                registry = registry
+                    .clone()
+                    .with_identity_graph_available(identity.identity_graph().is_some());
                 assert!(
                     !registry.head_inserts(&context).join("").contains("ecRoute"),
                     "should omit route when the app returns 501, even in identity mode"
@@ -4314,7 +4316,9 @@ server_url = "https://prebid.example/openrtb2/auction"
                 Arc::get_mut(&mut identity)
                     .expect("should own identity app")
                     .bind_record_store(Arc::new(InMemoryEcKv::new("prebid-injection")));
-                registry.update_ec_route_availability(&identity);
+                registry = registry
+                    .clone()
+                    .with_identity_graph_available(identity.identity_graph().is_some());
                 let inserts = registry.head_inserts(&context);
                 let route = inserts.iter().position(|insert| insert.contains("ecRoute"));
                 assert_eq!(

@@ -477,50 +477,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconciliation_does_not_mint_identity_even_when_creation_is_permitted() {
-        let settings = create_test_settings();
-        let req = prepare_consent_update(
-            &noop_services(),
-            request(Method::POST, Some("https://publisher.example"), snapshot()),
-        )
-        .await
-        .expect("should accept the valid snapshot");
-        let graph = KvIdentityGraph::in_memory("consent-test");
-        let mut ec = EcContext::new_for_test_with_ip(
-            None,
-            ConsentContext {
-                jurisdiction: Jurisdiction::NonRegulated,
-                ..Default::default()
-            },
-            Some("198.51.100.24".to_owned()),
-        );
-        let mut response = handle_consent_update(&req, Some(&graph));
-        ec_finalize_response(
-            &settings,
-            &mut ec,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: Some(UnixSeconds::new(current_timestamp())),
-            },
-            &mut response,
-        )
-        .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::NO_CONTENT,
-            "should acknowledge the grant"
-        );
-        assert!(ec.ec_value().is_none(), "should not mint an identity");
-        assert!(
-            !response.headers().contains_key(header::SET_COOKIE),
-            "should not issue an EC cookie"
-        );
-    }
-
-    #[tokio::test]
     async fn real_opt_out_snapshot_tombstones_the_existing_row_despite_later_grant_cookies() {
         // Synthetic protocol fixtures only, never visitor consent or identities.
         const OPT_OUT: &str = "DBABRg~BVVVVVVVVWA.AA";

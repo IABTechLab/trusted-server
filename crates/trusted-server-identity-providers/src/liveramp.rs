@@ -322,7 +322,7 @@ impl IdentityProvider for LiveRampProvider {
         lookup: &LookupInput<'_>,
     ) -> Result<ProviderRequest, Report<ProviderError>> {
         let Some(envelope_lookup) = &self.lookup else {
-            return Err(Report::new(ProviderError::Request)
+            return Err(Report::new(ProviderError::NoLookup)
                 .attach("liveramp looks up only with an endpoint"));
         };
         // LiveRamp requires the visitor's IP on server-to-server calls.
@@ -331,7 +331,7 @@ impl IdentityProvider for LiveRampProvider {
             .ip
             .filter(|ip| is_routable_ip(*ip))
             .ok_or_else(|| {
-                Report::new(ProviderError::Request).attach("liveramp needs a routable client IP")
+                Report::new(ProviderError::NoLookup).attach("liveramp needs a routable client IP")
             })?;
         // A live envelope whose refresh is due is refreshed; otherwise the
         // visitor is looked up by hashed email.
@@ -355,7 +355,7 @@ impl IdentityProvider for LiveRampProvider {
                     None,
                 ),
                 (None, None) => {
-                    return Err(Report::new(ProviderError::Request)
+                    return Err(Report::new(ProviderError::NoLookup)
                         .attach("liveramp needs a hashed email or an envelope due for refresh"));
                 }
             };

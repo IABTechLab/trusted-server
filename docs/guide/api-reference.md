@@ -48,9 +48,13 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/admin/keys/rotate`               | `POST`                                                     | literal        | `always`                                     | real                  | unsupported           | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/ec`                       | `GET`, `POST`                                              | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/ec`                       | `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`                | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/api/v1/ec`                       | `CONNECT`, `TRACE`                                         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
+| normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled`        | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
@@ -226,8 +230,9 @@ While `[auction].enabled = false`, the default, the endpoint returns `404` with
 the plain-text body `This endpoint is turned off` and
 `Cache-Control: no-store, private` instead. It answers before any body size
 or parse check, so an oversized or malformed body also gets this `404`. It
-calls no provider, emits no telemetry event and, on Fastly, records none of the
-browser's EID cookies. See [Route availability](#route-availability).
+calls no provider, emits no telemetry event and saves no body EIDs. An enabled
+`/auction` saves only body EIDs; no adapter records the browser's EID cookies
+from it. See [Route availability](#route-availability).
 
 **Request Body:**
 
@@ -385,8 +390,9 @@ The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
 Fastly conformance tests POST each case through their real routes. An empty
 client snapshot makes no call; the fixture also covers a server-only `{}` POST.
-The `window.__tsjs_prebid.ecRoute` injection is still owed by the browser
-consent script work in #1622; this PR supplies the server contract.
+In Prebid identity mode, the server injects this route as
+`window.__tsjs_prebid.ecRoute`; see
+[Consent reporting to the EC route](./integrations/prebid.md#consent-reporting-to-the-ec-route).
 
 With consent and no EC, the app creates the record before setting `ts-ec`.
 SharedID and mirror cookies follow their existing consent, configuration and
@@ -1504,7 +1510,8 @@ handler.
 
 `/_ts/api/v1/batch-sync` is the only endpoint in this reference with a
 built-in request-rate limiter. Its limit is per partner and configured with
-`ec.partners[].batch_rate_limit`. Other limits must be implemented with the
+`ec.partners[].batch_rate_limit`, and only Fastly enforces it: on Axum batch
+sync runs with no built-in limit and never answers `429`. Other limits must be implemented with the
 deployment platform or an upstream service; this project does not prescribe
 universal numeric limits.
 
