@@ -40,7 +40,6 @@ toml = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 trusted-server-core = { workspace = true }
 trusted-server-identity-providers = { workspace = true }
-url = { workspace = true }
 
 [dev-dependencies]
 edgezero-store-celld = { workspace = true, features = ["records"] }
@@ -57,7 +56,7 @@ base64 = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 rustls = { workspace = true, features = ["ring"] }
-edgezero-store-aws = { git = "https://github.com/IABTechLab/edgezero", rev = "ef5cbf30878e0c6cdb8c706117c02add75493531", default-features = false, features = ["dynamodb-records"] }
+edgezero-store-aws = { workspace = true, features = ["dynamodb-records"] }
 temp-env = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 tokio-rustls = { workspace = true }
