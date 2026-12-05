@@ -36,6 +36,7 @@ use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
     buffer_publisher_response_async, handle_page_bids, handle_publisher_request,
     handle_tsjs_dynamic, page_bids_preflight_denied, publisher_input_cap, publisher_owner_error,
+    reaches_trusted_server_namespace,
 };
 use trusted_server_core::request_signing::{
     handle_trusted_server_discovery, handle_verify_signature,
@@ -305,10 +306,14 @@ async fn dispatch_ec_route(
                 }))
             }),
         EcRoute::Publisher => {
-            state
-                .identity
-                .prepare_navigation(&mut ec.context, &req, ec.creation_allowed)
-                .await;
+            // An unrouted path in the Trusted Server namespace is answered
+            // locally below and is no page load, so it gets no identity work.
+            if !reaches_trusted_server_namespace(&path) {
+                state
+                    .identity
+                    .prepare_navigation(&mut ec.context, &req, ec.creation_allowed)
+                    .await;
+            }
             let eligible =
                 ec.context.has_navigation_permit() && ec.creation_allowed && graph.is_some();
             let page_identity = if eligible {

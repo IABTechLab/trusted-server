@@ -141,6 +141,7 @@ use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
     handle_page_bids, handle_publisher_request, handle_tsjs_dynamic, page_bids_preflight_denied,
     publisher_owner_error, publisher_response_into_streaming_response,
+    reaches_trusted_server_namespace,
 };
 use trusted_server_core::request_signing::{
     handle_deactivate_key, handle_rotate_key, handle_trusted_server_discovery,
@@ -871,10 +872,14 @@ async fn dispatch_fallback(
             return dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
         }
 
-        state
-            .identity
-            .prepare_navigation(&mut ec.ec_context, &req, ec.is_real_browser)
-            .await;
+        // An unrouted path in the Trusted Server namespace is answered locally
+        // below and is no page load, so it gets no identity work.
+        if !reaches_trusted_server_namespace(&path) {
+            state
+                .identity
+                .prepare_navigation(&mut ec.ec_context, &req, ec.is_real_browser)
+                .await;
+        }
         let is_publisher_navigation = ec.is_real_browser && ec.ec_context.has_navigation_permit();
 
         // Identity lookups run beside the origin fetch, joined with it below;
@@ -4094,8 +4099,22 @@ mod tests {
         bool,
         Option<super::AfterResponseLookups>,
     ) {
+        finalized_navigation_to(fixture, "/article", ec_id, client_ip)
+    }
+
+    /// Like [`finalized_navigation_with_page`], for a navigation to `path`.
+    fn finalized_navigation_to(
+        fixture: &AfterResponseFixture,
+        path: &str,
+        ec_id: Option<&str>,
+        client_ip: IpAddr,
+    ) -> (
+        super::EcFinalizeState,
+        bool,
+        Option<super::AfterResponseLookups>,
+    ) {
         let router = TrustedServerApp::routes_for_state(&fixture.state);
-        let mut request = navigation_request("/article");
+        let mut request = navigation_request(path);
         request.extensions_mut().insert(ClientInfo {
             client_ip: Some(client_ip),
             ..ClientInfo::default()
@@ -4122,6 +4141,30 @@ mod tests {
             &mut response,
         ));
         (ec_state, page_dispatched, lookups)
+    }
+
+    #[test]
+    fn unrouted_namespace_navigation_runs_no_identity_lookups() {
+        // Arrange
+        let fixture = identity_fixture(false);
+        let ec_id = format!("{}.ns0001", "d".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (_, dispatched, after_response) = finalized_navigation_to(
+            &fixture,
+            "/_ts/unknown",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+
+        // Assert
+        assert!(!dispatched, "should dispatch no page-phase lookup");
+        assert!(
+            after_response.is_none(),
+            "should capture no after-response lookups"
+        );
+        assert_eq!(fixture.sends(), 0, "should call no identity provider");
     }
 
     #[test]

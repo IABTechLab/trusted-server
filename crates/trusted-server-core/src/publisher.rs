@@ -4468,7 +4468,21 @@ const MAX_NAMESPACE_DECODE_ROUNDS: usize = 4;
 /// Decoding works on bytes, so an escape elsewhere in the path that is not
 /// valid UTF-8 does not hide the prefix. Publisher paths that only look
 /// similar, such as `/_tsx`, `/_ts-foo`, and `/articles/_ts/x`, do not match.
-fn reaches_trusted_server_namespace(path: &str) -> bool {
+///
+/// Adapters use it to keep an unrouted namespace path, which
+/// [`handle_publisher_request`] answers locally, out of page-load work.
+///
+/// # Examples
+///
+/// ```
+/// use trusted_server_core::publisher::reaches_trusted_server_namespace;
+///
+/// assert!(reaches_trusted_server_namespace("/_ts/unknown"));
+/// assert!(reaches_trusted_server_namespace("/%5Fts/unknown"));
+/// assert!(!reaches_trusted_server_namespace("/articles/_ts/x"));
+/// ```
+#[must_use]
+pub fn reaches_trusted_server_namespace(path: &str) -> bool {
     let mut current = Cow::Borrowed(path.as_bytes());
     for _ in 0..MAX_NAMESPACE_DECODE_ROUNDS {
         if is_trusted_server_namespace(&current) {
@@ -4513,7 +4527,10 @@ fn unrouted_namespace_response() -> Response<EdgeBody> {
 /// that no route handles is answered locally on every adapter and never
 /// reaches the publisher origin. Such a path, matched on its percent-decoded
 /// form, returns the local `404` without dispatching an auction, reading the
-/// template cache, or contacting the origin.
+/// template cache, or contacting the origin. Adapters check
+/// [`reaches_trusted_server_namespace`] before this call too, so such a path
+/// also skips navigation identity work: no EC is prepared and no identity
+/// provider is called.
 ///
 /// Returns a [`PublisherResponse`] indicating how the response should be sent:
 /// - [`PublisherResponse::Stream`]: processable content with supported
