@@ -383,7 +383,7 @@ Every PR must pass:
 16. Release producer checks: `node --test scripts/release/phase1.test.mjs && shellcheck scripts/release/phase1-build.sh`
 17. Fastly response diff script: `node --test scripts/fastly-response-diff.test.mjs` with the `.tool-versions` Node
 18. Core executor lint: `scripts/lint-core-block-on.sh` (core production code must await, never call `futures::executor::block_on`; adapters bridge at their entry points)
-19. Native provider acceptance script helpers: `node --test 'scripts/tests/*.test.mjs'` with the `.tool-versions` Node (the full Docker run, `node scripts/test-native-providers.mjs <absolute binary path>`, stays local)
+19. Native provider acceptance script helpers: `node --test 'scripts/tests/*.test.mjs'` with the `.tool-versions` Node. CI runs only these helper tests and never starts Axum against the AppConfig Agent or Secrets Manager, so run the full Docker acceptance, `node scripts/test-native-providers.mjs <absolute binary path>` against a build with `aws-appconfig-agent,aws-secrets-manager`, locally before changing provider-selected startup
 20. Production health/startup contract (`health-startup-contract.yml`): `./scripts/smoke-fastly.sh`, `./scripts/smoke-axum.sh`, `./scripts/smoke-cloudflare.sh`, and `./scripts/smoke-spin.sh`, using the pinned runtimes from `.tool-versions` and Python 3.11 or newer. These build production artifacts without `test-utils`; any explicit artifact override must point to a fresh build of the tested revision. See `scripts/README.md` for prerequisites and retained diagnostics.
 
 CI also runs these HTML EOF checks. Run them locally only when changing EOF
