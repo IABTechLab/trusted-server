@@ -76,6 +76,7 @@ mod reserved_path;
 pub(crate) mod response_header_rewrite;
 pub mod response_privacy;
 pub mod rsc_flight;
+mod runtime_env;
 pub(crate) mod s3_sigv4;
 pub mod secret_resolution;
 pub mod settings;
