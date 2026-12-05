@@ -27,6 +27,12 @@ ECS task volume; that remains a deployment check. Keep the root filesystem
 read-only and provide required writable temporary storage when selecting that
 runtime mode.
 
+`TS_NATIVE_BINDINGS_TOML` and `TS_NATIVE_GEO_PROFILE_TOML` are inputs of this
+wrapper only, outside the application's `TRUSTED_SERVER__` naming rule. The
+wrapper publishes their contents as files and hands the application only the
+file pointers `EDGEZERO__STORE_BINDINGS_FILE` and
+`TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE`, then unsets both inputs.
+
 `TS_NATIVE_BINDINGS_TOML` contains provider identifiers/references, never secret
 values. The entrypoint publishes it as a literal 0600 file under the private
 runtime directory and requires `EDGEZERO__STORE_BINDINGS_FILE` to name that
