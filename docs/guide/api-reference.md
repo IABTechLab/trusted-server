@@ -1458,7 +1458,8 @@ handler.
 
 `/_ts/api/v1/batch-sync` is the only endpoint in this reference with a
 built-in request-rate limiter. Its limit is per partner and configured with
-`ec.partners[].batch_rate_limit`. Other limits must be implemented with the
+`ec.partners[].batch_rate_limit`, and only Fastly enforces it: on Axum batch
+sync runs with no built-in limit and never answers `429`. Other limits must be implemented with the
 deployment platform or an upstream service; this project does not prescribe
 universal numeric limits.
 

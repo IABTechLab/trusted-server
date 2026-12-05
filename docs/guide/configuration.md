@@ -1057,6 +1057,12 @@ IP, so ECs behind one IP (a NAT or carrier gateway) share the budget. On
 Fastly it is enforced as a per-minute budget rounded up to at least one lookup
 per minute, so any value below 60 behaves like 60 per hour. Values of 60 and
 above are enforced as `ceil(value / 60)` per minute.
+
+Only Fastly enforces Trusted Server's built-in limits. On Axum,
+`rate_limit_per_hour`, `pull_sync_rate_limit` and
+`ec.partners[].batch_rate_limit` are accepted but not enforced: identity
+providers, pull sync and batch sync run with no built-in limit, and batch sync
+never answers `429`. Apply limits at the deployment edge.
 :::
 
 **Validation**: configuration validation fails when an enabled provider's
