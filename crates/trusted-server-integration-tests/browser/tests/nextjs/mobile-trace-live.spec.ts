@@ -110,7 +110,9 @@ test('captures a real zero-bid SSAT auction and carries its GPT cycle through th
     base.href = 'https://other.example/'
     document.head.prepend(base)
   })
-  expect(await page.evaluate(() => document.baseURI)).toBe('https://other.example/')
+  expect(await page.evaluate(() => document.baseURI)).toBe(
+    'https://other.example/'
+  )
   await clickTraceHandoff(page)
   await page.waitForURL(traceRuntimeUrl('/_ts/trace'))
   await expect(
@@ -470,8 +472,14 @@ test('captures the pinned real Prebid adapter /auction response without a GPT jo
   expect(createHash('sha256').update(external).digest('hex')).toBe(
     manifest.sha256
   )
+  await page.evaluate((rehostProtocolVersion) => {
+    const config = Reflect.get(window, '__tsjs_prebid') ?? {}
+    Reflect.set(window, '__tsjs_prebid', { ...config, rehostProtocolVersion })
+  }, manifest.rehostProtocolVersion)
   await page.addScriptTag({ content: external.toString('utf8') })
-  await page.addScriptTag({ path: resolve(dist, 'tsjs-prebid.js') })
+  await page.waitForFunction(
+    () => Reflect.get(window, '__tsjsPrebidShimInstalled') === true
+  )
   expect(
     await page.evaluate(() => typeof Reflect.get(window, 'pbjs').onEvent)
   ).toBe('function')

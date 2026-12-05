@@ -46,7 +46,7 @@ commands are shown explicitly.
 | `ts dev proxy ca uninstall`      | macOS only    | Remove the CA from the OS trust store                                                            | `ts dev proxy ca uninstall`                                                                                    |
 | `ts healthcheck`                 | Linux + macOS | Probe a deployed version until it reports healthy                                                | `ts healthcheck [OPTIONS] --adapter <ADAPTER> --domain <DOMAIN> --service-id <SERVICE_ID> --version <VERSION>` |
 | `ts prebid`                      | Linux + macOS | Trusted Server Prebid commands                                                                   | `ts prebid <COMMAND>`                                                                                          |
-| `ts prebid client`               | Linux + macOS | Generate a local external Prebid client bundle and update config metadata                        | `ts prebid client [OPTIONS]`                                                                                   |
+| `ts prebid client`               | Linux + macOS | Package a publisher's Prebid script with the TS installer                                        | `ts prebid client [OPTIONS]`                                                                                   |
 | `ts prebid server`               | Linux + macOS | Configure and operate a self-hosted Prebid Server deployment                                     | `ts prebid server [OPTIONS] <COMMAND>`                                                                         |
 | `ts prebid server inspect`       | Linux + macOS | Inspect local Trusted Server configuration without modifying it or contacting AWS                | `ts prebid server inspect [OPTIONS]`                                                                           |
 | `ts prebid server check`         | Linux + macOS | Validate declared PBS inputs and regional YAML merges locally, without AWS access                | `ts prebid server check [OPTIONS] --deployment <DEPLOYMENT>`                                                   |
@@ -762,53 +762,22 @@ injected ahead of publisher scripts and records each slot as it is defined.
 it does not provision resources, push config, build, deploy, or contact platform
 APIs.
 
-## Generate an external Prebid bundle
-
-`ts prebid client` builds the local external Prebid browser bundle configured in
-`trusted-server.toml`.
-
-> This command was previously `ts prebid bundle`. Update scripts and runbooks to
-> use `ts prebid client` with the same arguments. The old spelling is retired and
-> is not accepted as an alias.
-
-```toml
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter", "kargoBidAdapter"]
-user_id = ["sharedIdSystem"]
-analytics = ["atsAnalyticsAdapter"]
-```
-
-Module values are exact upstream Prebid filename stems without `.js`. The
-`bidder` list is required and cannot be empty. Omit `user_id` to use the curated
-default preset, or set it to `[]` to select none. Omitted and empty `analytics`
-lists both select no analytics adapters.
-
-Run the command after installing JS dependencies:
+## Package an external Prebid bundle
 
 ```bash
-cd crates/trusted-server-js/lib && npm ci
-cd ../../..
-ts prebid client
+ts prebid client --from-bundle ./publisher-prebid.min.js --out dist/prebid
 ```
 
-By default, generated artifacts are written to `dist/prebid/`. The versioned
-manifest records effective module selections, bidder and analytics runtime
-codes, the content-addressed filename, SHA-256, and SRI. The command copies the
-hash and SRI into `integrations.prebid` only after the generator and manifest
-both pass validation.
+`--from-bundle` takes a local, already-built publisher file. `--out` defaults
+to `dist/prebid`. The command prepends the TS installer and writes
+`trusted-prebid-<sha256>.js` and a manifest with the source, installer and
+combined digests plus SRI. It doesn't need npm, fetch a URL, upload a file or
+edit config.
 
-Upload the generated JavaScript file yourself, set `external_bundle_url` to its
-HTTPS asset URL, and include that host plus any redirect targets in
-`proxy.allowed_domains` before running `ts config validate` or `ts config push`.
-
-Use custom paths when needed:
-
-```bash
-ts prebid client --config publisher-a.toml --out build/prebid
-```
-
-`ts prebid client` is local-only. It has no `--adapter` option and does not
-upload, provision, deploy, or push config.
+Upload the file yourself. Copy its URL, SHA-256 and SRI to
+`[integrations.prebid]` together and allowlist the asset host and any redirect
+targets. Follow the [Prebid cutover instructions](/guide/integrations/prebid#cut-over-from-the-old-generator)
+when replacing the old generator on an existing deployment.
 
 ## Operate a self-hosted Prebid Server
 

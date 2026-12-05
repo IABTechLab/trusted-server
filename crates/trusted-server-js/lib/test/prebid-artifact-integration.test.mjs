@@ -4,7 +4,6 @@
 // window.pbjs; this suite proves registration and queue behavior in the actual
 // generated IIFE and the server-served shim.
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,11 +13,16 @@ import { JSDOM, requestInterceptor } from 'jsdom';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { moduleBuildOptions } from '../build-module-options.mjs';
-import { main, verifyPrebidPackageVersion } from '../build-prebid-external.mjs';
+import {
+  buildPublisherPrebid,
+  prebidFixtureConsentModules,
+  wrapPublisherFixture,
+} from './fixtures/publisher-prebid.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const libDir = path.resolve(__dirname, '..');
-const prebidVersion = verifyPrebidPackageVersion();
+const prebidVersion = JSON.parse(fs.readFileSync(path.join(libDir, 'package-lock.json'), 'utf8'))
+  .packages['node_modules/prebid.js'].version;
 
 let outputDirectory;
 let analyticsArtifact;
@@ -27,33 +31,18 @@ let managedUserIdArtifact;
 let shimCode;
 let coreCode;
 
-async function buildArtifact(modules) {
-  await main(['--modules-json', JSON.stringify(modules), '--out', outputDirectory]);
-  const manifest = JSON.parse(fs.readFileSync(path.join(outputDirectory, 'manifest.json'), 'utf8'));
-  const bundlePath = path.join(outputDirectory, manifest.filename);
-  return {
-    manifest,
-    bundleCode: fs.readFileSync(bundlePath, 'utf8'),
-    bundleBytes: fs.readFileSync(bundlePath),
-  };
-}
-
 beforeAll(async () => {
   outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-server-prebid-artifacts-'));
-
-  analyticsArtifact = await buildArtifact({
-    bidder: ['rubiconBidAdapter'],
-    userId: ['sharedIdSystem'],
-    analytics: ['atsAnalyticsAdapter'],
-  });
-  noAnalyticsArtifact = await buildArtifact({
-    bidder: ['rubiconBidAdapter'],
-    userId: ['sharedIdSystem'],
-  });
-  managedUserIdArtifact = await buildArtifact({
-    bidder: ['rubiconBidAdapter'],
-    userId: ['sharedIdSystem', 'identityLinkIdSystem'],
-  });
+  const modules = [...prebidFixtureConsentModules, 'rubiconBidAdapter', 'sharedIdSystem'];
+  analyticsArtifact = await buildPublisherPrebid(outputDirectory, 'analytics', [
+    ...modules,
+    'atsAnalyticsAdapter',
+  ]);
+  noAnalyticsArtifact = await buildPublisherPrebid(outputDirectory, 'basic', modules);
+  managedUserIdArtifact = await buildPublisherPrebid(outputDirectory, 'managed', [
+    ...modules,
+    'identityLinkIdSystem',
+  ]);
 
   const { build } = await import('vite');
   await build(
@@ -226,6 +215,7 @@ function expectNoUnexpectedNetworkActivity(stubs) {
 function installServerState(pageWindow, { analytics = false, managedUserIds } = {}) {
   pageWindow.eval('window.pbjs = { que: [], cmd: [] };');
   pageWindow.__tsjs_prebid = {
+    rehostProtocolVersion: 1,
     clientSideBidders: [],
     serverSideBidders: ['appnexus'],
     ...(managedUserIds ? { managedUserIds } : {}),
@@ -308,29 +298,18 @@ async function runAuction(pageWindow, fetchSpy) {
   expect(generated.bids[0].params).toEqual({ bidderParams: {}, storedRequest: false });
 }
 
-function expectManifest(manifest, analytics) {
-  expect(manifest).toMatchObject({
-    schemaVersion: 1,
-    prebidVersion,
-    modules: {
-      bidder: ['rubiconBidAdapter'],
-      userId: ['sharedIdSystem'],
-      analytics: analytics ? ['atsAnalyticsAdapter'] : [],
-    },
-    runtimeCodes: {
-      bidder: ['rubicon'],
-      analytics: analytics ? ['atsAnalytics'] : [],
-    },
-  });
+function loadBundle(pageWindow, publisher, release = null) {
+  pageWindow.eval(coreCode);
+  pageWindow.eval(wrapPublisherFixture(publisher, shimCode, release));
 }
 
 describe('tsjs-prebid production artifacts', () => {
   it('keeps the served shim Prebid-free', () => {
-    expect(analyticsArtifact.bundleCode).toContain(analyticsArtifact.manifest.prebidVersion);
-    expect(analyticsArtifact.bundleCode).toContain('_pbjsGlobals');
-    expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
+    expect(analyticsArtifact).toContain(prebidVersion);
+    expect(analyticsArtifact).toContain('_pbjsGlobals');
+    expect(shimCode).not.toContain(prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
-    expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
+    expect(analyticsArtifact.length).toBeGreaterThan(200_000);
     // The original shim measures 40,354 characters. Shared strict trace JSON
     // validation, request-ID hook association, and bounded pending lifecycle add
     // 11,676 characters (52,030 total). Keep a narrow 52.5 KB guard: Prebid remains a separate artifact above 200 KB, and importing
@@ -339,66 +318,69 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
-  it('registers ATS before the shim processes publisher callbacks', async () => {
-    const dom = createPage();
-    try {
-      const pageWindow = dom.window;
-      const stubs = installNetworkAndConsoleStubs(pageWindow);
-      installServerState(pageWindow, { analytics: true });
+  it.each([true, false])(
+    'installs before publisher callbacks with yield=%s',
+    async (yieldQueue) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        const stubs = installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow, { analytics: true });
 
-      pageWindow.eval(analyticsArtifact.bundleCode);
-      expect(pageWindow.__tsjs_prebid_bundle).toEqual({
-        schemaVersion: 1,
-        modules: {
-          bidder: ['rubiconBidAdapter'],
-          userId: ['sharedIdSystem'],
-          analytics: ['atsAnalyticsAdapter'],
-        },
-        runtimeCodes: {
-          bidder: ['rubicon'],
-          analytics: ['atsAnalytics'],
-        },
-      });
+        pageWindow.pbjs.yield = yieldQueue;
+        pageWindow.__tsjs_prebid.tsGitVersion = 'example-server-release';
+        let readyAtFirstCallback = false;
+        pageWindow.pbjs.que.unshift(() => {
+          readyAtFirstCallback = pageWindow.__tsjsPrebidShimInstalled === true;
+        });
+        let registerSpy;
+        pageWindow.__beforePublisherQueue = () => {
+          const register = pageWindow.pbjs.registerBidAdapter.bind(pageWindow.pbjs);
+          registerSpy = vi.fn(register);
+          pageWindow.pbjs.registerBidAdapter = registerSpy;
+        };
+        loadBundle(pageWindow, analyticsArtifact, 'example-package-release');
+        await vi.waitFor(() => {
+          const state = pageWindow.__analyticsLifecycle;
+          expect(state.error).toBeUndefined();
+          expect(state.completed).toBe(true);
+        });
 
-      const originalRegisterBidAdapter = pageWindow.pbjs.registerBidAdapter.bind(pageWindow.pbjs);
-      const registerSpy = vi.fn(originalRegisterBidAdapter);
-      pageWindow.pbjs.registerBidAdapter = registerSpy;
+        expect(readyAtFirstCallback).toBe(true);
+        expect(
+          stubs.consoleWarnings.some((message) =>
+            message.includes('bundle and server TS versions differ')
+          )
+        ).toBe(true);
+        expect(pageWindow.__analyticsLifecycle.started).toBe(true);
+        expect(
+          stubs.consoleErrors.some((message) =>
+            message.includes("no analytics adapter found in registry for 'atsAnalytics'")
+          )
+        ).toBe(false);
+        expect(
+          [...stubs.consoleErrors, ...stubs.consoleWarnings].some((message) =>
+            message.includes('Error processing command')
+          )
+        ).toBe(false);
 
-      pageWindow.eval(shimCode);
-      const wrappedRequestBids = pageWindow.pbjs.requestBids;
-      pageWindow.eval(shimCode);
+        const trustedServerRegistrations = registerSpy.mock.calls.filter(
+          ([, bidderCode]) => bidderCode === 'trustedServer'
+        );
+        expect(trustedServerRegistrations).toHaveLength(1);
+        const wrappedRequestBids = pageWindow.pbjs.requestBids;
+        pageWindow.eval(wrapPublisherFixture(analyticsArtifact, shimCode));
+        expect(pageWindow.pbjs.requestBids).toBe(wrappedRequestBids);
+        expect(pageWindow.__tsjsPrebidShimInstalled).toBe(true);
 
-      await vi.waitFor(() => {
-        const state = pageWindow.__analyticsLifecycle;
-        expect(state.error).toBeUndefined();
-        expect(state.completed).toBe(true);
-      });
-
-      expect(pageWindow.__analyticsLifecycle.started).toBe(true);
-      expect(
-        stubs.consoleErrors.some((message) =>
-          message.includes("no analytics adapter found in registry for 'atsAnalytics'")
-        )
-      ).toBe(false);
-      expect(
-        [...stubs.consoleErrors, ...stubs.consoleWarnings].some((message) =>
-          message.includes('Error processing command')
-        )
-      ).toBe(false);
-
-      const trustedServerRegistrations = registerSpy.mock.calls.filter(
-        ([, bidderCode]) => bidderCode === 'trustedServer'
-      );
-      expect(trustedServerRegistrations).toHaveLength(1);
-      expect(pageWindow.pbjs.requestBids).toBe(wrappedRequestBids);
-      expect(pageWindow.__tsjsPrebidShimInstalled).toBe(true);
-
-      await runAuction(pageWindow, stubs.fetchSpy);
-      expectNoUnexpectedNetworkActivity(stubs);
-    } finally {
-      dom.window.close();
-    }
-  }, 60_000);
+        await runAuction(pageWindow, stubs.fetchSpy);
+        expectNoUnexpectedNetworkActivity(stubs);
+      } finally {
+        dom.window.close();
+      }
+    },
+    60_000
+  );
 
   it('owns the managed User ID entry against publisher setConfig and mergeConfig', async () => {
     const dom = createPage();
@@ -420,13 +402,11 @@ describe('tsjs-prebid production artifacts', () => {
         ],
       });
 
-      pageWindow.eval(managedUserIdArtifact.bundleCode);
-      expect(pageWindow.__tsjs_prebid_bundle.modules.userId).toEqual([
-        'sharedIdSystem',
-        'identityLinkIdSystem',
-      ]);
-
-      pageWindow.eval(shimCode);
+      pageWindow.pbjs.yield = false;
+      loadBundle(pageWindow, managedUserIdArtifact);
+      expect(pageWindow.pbjs.installedModules).toEqual(
+        expect.arrayContaining(['sharedIdSystem', 'identityLinkIdSystem'])
+      );
 
       pageWindow.pbjs.setConfig({ userSync: { userIds: [{ name: 'sharedId' }] } });
 
@@ -509,11 +489,9 @@ describe('tsjs-prebid production artifacts', () => {
       const stubs = installNetworkAndConsoleStubs(pageWindow);
       installServerState(pageWindow);
 
-      pageWindow.eval(noAnalyticsArtifact.bundleCode);
-      pageWindow.eval(shimCode);
-
-      expect(pageWindow.__tsjs_prebid_bundle.modules.analytics).toEqual([]);
-      expect(pageWindow.__tsjs_prebid_bundle.runtimeCodes.analytics).toEqual([]);
+      pageWindow.pbjs.yield = false;
+      loadBundle(pageWindow, noAnalyticsArtifact);
+      expect(pageWindow.pbjs.installedModules).not.toContain('atsAnalyticsAdapter');
       await runAuction(pageWindow, stubs.fetchSpy);
       expectNoUnexpectedNetworkActivity(stubs);
     } finally {
@@ -521,55 +499,65 @@ describe('tsjs-prebid production artifacts', () => {
     }
   }, 60_000);
 
-  it('drains the publisher queue through the watchdog when the shim is absent', async () => {
-    vi.useFakeTimers();
+  it.each([undefined, 99])('does not stall the publisher queue for protocol %s', (protocol) => {
     const dom = createPage();
     try {
       const pageWindow = dom.window;
       const stubs = installNetworkAndConsoleStubs(pageWindow);
-      pageWindow.setTimeout = globalThis.setTimeout;
-      pageWindow.clearTimeout = globalThis.clearTimeout;
       installServerState(pageWindow);
-      pageWindow.__watchdogCallbackRan = false;
-      pageWindow.eval(
-        'window.pbjs.que.push(function () { window.__watchdogCallbackRan = true; });'
-      );
-
-      pageWindow.eval(noAnalyticsArtifact.bundleCode);
-      const originalProcessQueue = pageWindow.pbjs.processQueue.bind(pageWindow.pbjs);
-      const processQueueSpy = vi.fn(originalProcessQueue);
-      pageWindow.pbjs.processQueue = processQueueSpy;
-
-      await vi.advanceTimersByTimeAsync(4999);
-      expect(pageWindow.__watchdogCallbackRan).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(processQueueSpy).toHaveBeenCalledTimes(1);
-      expect(pageWindow.__watchdogCallbackRan).toBe(true);
-      expect(pageWindow.__tsjs_prebid_bundle.modules.analytics).toEqual([]);
-      expect(pageWindow.__tsjs_prebid_bundle.runtimeCodes.analytics).toEqual([]);
-      expectNoUnexpectedNetworkActivity(stubs);
+      pageWindow.pbjs.yield = false;
+      pageWindow.__tsjs_prebid.rehostProtocolVersion = protocol;
+      const callback = vi.fn();
+      pageWindow.pbjs.que.push(callback);
+      loadBundle(pageWindow, noAnalyticsArtifact);
+      expect(callback).toHaveBeenCalledTimes(1);
+      expect(pageWindow.__tsjsPrebidShimInstalled).toBeUndefined();
+      expect(
+        stubs.consoleWarnings.some((message) =>
+          message.includes('incompatible server rehost protocol')
+        )
+      ).toBe(true);
     } finally {
-      vi.useRealTimers();
       dom.window.close();
     }
   });
 
-  it('records both manifests and validates the no-analytics artifact hash and SRI', () => {
-    expectManifest(analyticsArtifact.manifest, true);
-    expectManifest(noAnalyticsArtifact.manifest, false);
+  it('leaves the publisher script running if its queue cannot be prepended to', () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+      pageWindow.pbjs.que = Object.preventExtensions([]);
+      loadBundle(pageWindow, 'window.publisherSuffixRan = true;');
+      expect(pageWindow.publisherSuffixRan).toBe(true);
+      expect(pageWindow.__tsjsPrebidShimInstalled).toBeUndefined();
+      expect(stubs.consoleWarnings.some((message) => message.includes('cannot prepend'))).toBe(
+        true
+      );
+    } finally {
+      dom.window.close();
+    }
+  });
 
-    const sha256 = crypto
-      .createHash('sha256')
-      .update(noAnalyticsArtifact.bundleBytes)
-      .digest('hex');
-    const sri = `sha384-${crypto
-      .createHash('sha384')
-      .update(noAnalyticsArtifact.bundleBytes)
-      .digest('base64')}`;
-    expect(noAnalyticsArtifact.manifest.sha256).toBe(sha256);
-    expect(noAnalyticsArtifact.manifest.filename).toBe(`trusted-prebid-${sha256}.js`);
-    expect(noAnalyticsArtifact.manifest.sri).toBe(sri);
+  it('reports an already loaded publisher build without installing', () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+      pageWindow.pbjs.yield = false;
+      pageWindow.eval(noAnalyticsArtifact);
+      const original = pageWindow.pbjs.requestBids;
+      loadBundle(pageWindow, noAnalyticsArtifact);
+      expect(pageWindow.pbjs.requestBids).toBe(original);
+      expect(pageWindow.__tsjsPrebidShimInstalled).toBeUndefined();
+      expect(
+        stubs.consoleWarnings.some((message) => message.includes('Prebid already loaded'))
+      ).toBe(true);
+    } finally {
+      dom.window.close();
+    }
   });
 });
 
@@ -581,24 +569,25 @@ describe('active trace through real Prebid 10.26 registered adapters', () => {
     installServerState(pageWindow);
     pageWindow.TextEncoder = TextEncoder;
     pageWindow.__tsjs_trace_active = true;
-    pageWindow.eval(coreCode);
-    pageWindow.eval(noAnalyticsArtifact.bundleCode);
-    pageWindow.pbjs.setConfig({ bidderTimeout: 25 });
-    const register = pageWindow.pbjs.registerBidAdapter.bind(pageWindow.pbjs);
     let spec;
-    pageWindow.pbjs.registerBidAdapter = (adapter, code, registered) => {
-      if (code === 'trustedServer') {
-        spec = registered;
-        if (typeof registered.onTimeout === 'function')
-          registered.onTimeout = vi.fn(registered.onTimeout);
-        if (typeof registered.onBidderError === 'function')
-          registered.onBidderError = vi.fn(registered.onBidderError);
-      }
-      return register(adapter, code, registered);
+    pageWindow.pbjs.yield = false;
+    pageWindow.__beforePublisherQueue = () => {
+      pageWindow.pbjs.setConfig({ bidderTimeout: 25 });
+      const register = pageWindow.pbjs.registerBidAdapter.bind(pageWindow.pbjs);
+      pageWindow.pbjs.registerBidAdapter = (adapter, code, registered) => {
+        if (code === 'trustedServer') {
+          spec = registered;
+          if (typeof registered.onTimeout === 'function')
+            registered.onTimeout = vi.fn(registered.onTimeout);
+          if (typeof registered.onBidderError === 'function')
+            registered.onBidderError = vi.fn(registered.onBidderError);
+        }
+        return register(adapter, code, registered);
+      };
     };
     if (mode === 'timeout') stubs.fetchSpy.mockImplementation(() => new Promise(() => {}));
     if (mode === 'error') stubs.fetchSpy.mockRejectedValue(new Error('private-network-error'));
-    pageWindow.eval(shimCode);
+    loadBundle(pageWindow, noAnalyticsArtifact);
     return { dom, pageWindow, stubs, spec };
   }
   function auction(pageWindow, timeout = 25, bidId) {

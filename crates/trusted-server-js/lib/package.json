@@ -7,7 +7,6 @@
   "scripts": {
     "build": "node build-all.mjs",
     "build:trace-assets": "node build-trace-assets.mjs",
-    "build:prebid-external": "node build-prebid-external.mjs",
     "dev": "vite build --watch",
     "test": "vitest run",
     "test:watch": "vitest",
