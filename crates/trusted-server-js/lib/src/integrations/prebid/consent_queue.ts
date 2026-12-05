@@ -145,6 +145,11 @@ export class ConsentQueue {
     this.lastSent = undefined;
   }
 
+  /** Drops waiting entries for which `keep` is false; the call in flight stays. */
+  dropWaiting(keep: (entry: QueueEntry) => boolean): void {
+    this.waiting = this.waiting.filter(keep);
+  }
+
   /** Moves the head into flight, unless a call is already in flight. */
   next(): QueueEntry | undefined {
     if (this.inFlight || this.waiting.length === 0) return undefined;

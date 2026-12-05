@@ -82,6 +82,9 @@ export class EcRouteClient {
       this.suppress();
       expireMirrorCookie();
       if (!sendableSnapshot(snapshot).tcf) {
+        // Every waiting reading predates this withdrawal. A waiting grant
+        // would otherwise reach the server after it as current consent.
+        this.queue.dropWaiting((entry) => isKnownWithdrawal(entry.snapshot));
         this.fenceEpoch++;
         this.queue.forgetSent();
         this.pump();

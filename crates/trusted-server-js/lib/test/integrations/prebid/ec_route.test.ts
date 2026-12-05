@@ -439,6 +439,15 @@ describe('EcRouteClient', () => {
     ]);
   });
 
+  it('sends no grant queued before an unsendable withdrawal', async () => {
+    client.report(tcf('CPa.AA'));
+    client.report(tcf('CPb.AA', [...all, 'v9']));
+    client.report(tcf('', []));
+    calls[0].resolve(json([]));
+    await settle();
+    expect(sentStrings(calls), 'the waiting grant predates the withdrawal').toEqual(['CPa.AA']);
+  });
+
   it('treats 204 as no IDs and checks expiry at each merge', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(1_000_000_000);
