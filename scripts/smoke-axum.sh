@@ -10,7 +10,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 smoke_require_command cargo
 smoke_require_command curl
 smoke_require_command jq
-smoke_require_python
+smoke_require_command node
 smoke_require_command pgrep
 
 WORKSPACE=$(smoke_make_workspace axum)

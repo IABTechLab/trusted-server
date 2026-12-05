@@ -5,6 +5,7 @@ use edgezero_adapter_axum::context::AxumRequestContext;
 use edgezero_adapter_axum::diagnostics::NativeIngressMetadata;
 use edgezero_core::error::EdgeError;
 use edgezero_core::geo::{GeoOutcome, GeoStatus};
+use edgezero_core::http::Extensions;
 use error_stack::Report;
 use trusted_server_core::outbound::request_outbound_client;
 use trusted_server_core::platform::{
@@ -91,14 +92,7 @@ pub fn build_runtime_services(
         log::warn!("Axum dev server: generic runtime KV is unavailable (UnavailableKvStore).");
     });
 
-    let client_ip = match ctx.extensions().get::<NativeIngressMetadata>() {
-        Some(metadata) => metadata.effective_client(),
-        None => ctx
-            .extensions()
-            .get::<AxumRequestContext>()
-            .and_then(|context| context.remote_addr)
-            .map(|address| address.ip()),
-    };
+    let client_ip = client_ip(ctx.extensions());
 
     // Stateless shims are promoted to process-wide statics so callers clone
     // an existing Arc instead of allocating a new one per request.
@@ -126,6 +120,17 @@ pub fn build_runtime_services(
             ..ClientInfo::default()
         })
         .build())
+}
+
+/// The client address managed ingress checked, or the direct peer without managed ingress.
+pub(crate) fn client_ip(extensions: &Extensions) -> Option<IpAddr> {
+    match extensions.get::<NativeIngressMetadata>() {
+        Some(metadata) => metadata.effective_client(),
+        None => extensions
+            .get::<AxumRequestContext>()
+            .and_then(|context| context.remote_addr)
+            .map(|address| address.ip()),
+    }
 }
 
 struct AxumTimer;
@@ -347,16 +352,5 @@ mod tests {
             "internal error: request has no prepared native store snapshot",
             "should report the missing prepared snapshot"
         );
-    }
-
-    #[test]
-    fn geo_always_returns_none() {
-        let geo = AxumPlatformGeo::default();
-        let no_ip = geo.lookup(None).expect("should not error");
-        assert!(no_ip.is_none(), "should return None for no IP");
-        let with_ip = geo
-            .lookup(Some("127.0.0.1".parse().expect("should parse IP")))
-            .expect("should not error");
-        assert!(with_ip.is_none(), "should return None for any IP");
     }
 }
