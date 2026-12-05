@@ -189,7 +189,7 @@ Current TSJS writers preserve the full OpenRTB-style `{source, uids:[...]}` shap
 
 The SharedID cookie follows a similar path but is written directly by Prebid's SharedID module rather than by TSJS. The server reads the cookie named by the `storage.name` of the `sharedId` entry in [`integrations.prebid.managed_user_ids`](./configuration.md), and reads the legacy `sharedId` cookie when no such entry has storage settings. With `storage.type = "html5"` there is no cookie to read. The ID is stored under the `pubcid.org` partner, the source Prebid sends it under, or under a `sharedid.org` partner when only that one is configured. A record that still holds it under `sharedid.org` is moved to `pubcid.org` on its next write, keeping any SharedID already stored under `pubcid.org`. Bidders receive it once, as source `pubcid.org` with `atype` 1, whichever of the record, the cookies or the `/auction` body carried it. A `_pubcid_optout` cookie keeps the SharedID out of the record and out of bid requests. Active remembered opt-outs also expire carried managed SharedID cookies and their consent-hash companion without refreshing either. A genuinely new valid provider cookie can clear that provider memory when an eligible navigation commits. Legacy single-UID storage for an enabled provider is immediately ineligible and cannot override that new cookie, including when SharedID generation is disabled; a live provider-written UID retains its precedence.
 
-When Prebid stores the SharedID in a cookie (`storage.type` `cookie` or `cookie&html5`), a consented top-level navigation writes an eligible live SharedID back from the EC record if the request carries none or a different value. The cookie uses Prebid's `storage.name` and the EC cookie domain, is not `HttpOnly`, and is `Secure; SameSite=Lax` for one year. The response also keeps Prebid's `<name>_cst` consent-hash companion consistent, so Prebid does not rewrite the cookie from script; an unchanged cookie and companion get no `Set-Cookie`. With cookie storage and generation enabled (the default), a consented navigation from a reader with no SharedID and no `_pubcid_optout` gets a random UUID, stored in the same navigation's page-load write (by the `sharedid` identity provider when one is configured, otherwise as a browser-ingested ID), so it adds no KV write. An eligible live stored SharedID wins over a different cookie value. For an enabled provider, this precedence requires a live provider-written record; an immediately expired legacy single does not block a valid new provider cookie, even with generation disabled. With TCF Purpose 4 denied the cookies are left alone; with EC consent denied or `_pubcid_optout` present both are expired.
+When Prebid stores the SharedID in a cookie (`storage.type` `cookie` or `cookie&html5`), a consented top-level navigation writes an eligible live SharedID back from the EC record if the request carries none or a different value. The cookie uses Prebid's `storage.name` and the EC cookie domain, is not `HttpOnly`, and is `Secure; SameSite=Lax`. It lives for Prebid's `storage.expires` days, or one year when that is unset. The response also keeps Prebid's `<name>_cst` consent-hash companion consistent, so Prebid does not rewrite the cookie from script; an unchanged cookie and companion get no `Set-Cookie`. With cookie storage, a consented navigation from a reader with no SharedID and no `_pubcid_optout` gets a random UUID, stored in the same navigation's page-load write (by the `sharedid` identity provider when one is enabled, otherwise as a browser-ingested ID), so it adds no KV write. Without an enabled `sharedid` provider this creation is always on and has no switch; with one, its `generate` setting decides, on by default with cookie storage. An eligible live stored SharedID wins over a different cookie value. For an enabled provider, this precedence requires a live provider-written record; an immediately expired legacy single does not block a valid new provider cookie, even with generation disabled. With TCF Purpose 4 denied the cookies are left alone; on a navigation whose consent does not allow the EC, whether the reader refused or has not decided yet, or that carries `_pubcid_optout`, both are expired. That differs from `ts-ec`, which only an explicit withdrawal expires: a reader whose consent is merely undecided keeps the EC cookie but loses the SharedID cookies.
 
 Browser EID record persistence runs on eligible HTML document navigations through the publisher proxy and admitted EC POSTs. Navigation eligibility is method-neutral and includes HTML error documents and cached-document `304` responses without Content-Type. These operations carry one record-write permit, consumed by finalization; redirect statuses 301, 302, 303, 307 and 308 lose that permit. The shared application captures `ts-eids` from the first matching cookie across all Cookie header fields, preserving split-header input. Withdrawal tombstones, after-response provider updates and explicit auction-body updates have separate write authority. Auction-body updates require an existing live row and use one conditional write without retry or resurrection. A newly minted EC is persisted with the eligible page-phase provider results before its cookie is issued; failed creation drops those results. Providers that need an existing EC wait for a later eligible request. See [Identity providers](/guide/configuration#identity-providers). Authenticated batch sync is a separate authoritative mapping-write channel.
 
@@ -240,34 +240,34 @@ The relevant OpenRTB structure forwarded to Prebid Server and downstream partner
 {
   "user": {
     "id": "<ec-id-when-forwarding-is-allowed>",
-    "ext": {
-      "eids": [
-        {
-          "source": "id5-sync.com",
-          "uids": [
-            {
-              "id": "ID5-abc123",
-              "atype": 1
+    "eids": [
+      {
+        "source": "id5-sync.com",
+        "uids": [
+          {
+            "id": "ID5-abc123",
+            "atype": 1
+          }
+        ]
+      },
+      {
+        "source": "liveramp.com",
+        "uids": [
+          {
+            "id": "LR-xyz789",
+            "atype": 3,
+            "ext": {
+              "rtiPartner": "idl"
             }
-          ]
-        },
-        {
-          "source": "liveramp.com",
-          "uids": [
-            {
-              "id": "LR-xyz789",
-              "atype": 3,
-              "ext": {
-                "rtiPartner": "idl"
-              }
-            }
-          ]
-        }
-      ]
-    }
+          }
+        ]
+      }
+    ]
   }
 }
 ```
+
+Every request profile carries EIDs in OpenRTB 2.6 `user.eids`. Only APS requests also repeat them in `user.ext.eids`.
 
 Server-resolved EIDs and current-request Prebid EIDs are deduplicated by `source + uid.id`. Browser-supplied EIDs from cookies and explicit auction bodies only fill partner UIDs missing from eligible live record data; a different eligible stored UID is kept, as described in [Prebid EID Flow](#prebid-eid-flow).
 
@@ -291,7 +291,7 @@ Trusted Server can mirror provider-written UIDs into a JavaScript-readable cooki
 - **Expiry**: every mirrored UID carries `exp`, at most 30 days ahead. The cap is the start of the current UTC day plus 30 days: a UID with a stated expiry gets the earlier of that expiry and the cap, and a UID with no stated expiry gets the cap. The cap moves each UTC day, but a carried mirror that holds the same UIDs is kept while every `exp` it carries is no later than the current one and at least 7 days away. An unchanged returning reader therefore gets no mirror `Set-Cookie` until a UID nears its `exp`, about once every 23 days for UIDs at the cap; a changed record or a shortened stated expiry re-sets it at once. The 10-digit `exp` adds about 17 bytes to each UID, so a mirror near the 3584-byte budget may hold fewer UIDs than it would without it; UIDs that do not fit are left out as before.
 - **Clock**: the page-load write and the mirror share one request time, read only for a navigation with an eligible response. Other steps, such as provider lookups, read the clock separately. If the clock cannot be read, the navigation writes no identity record and neither sets nor re-sets the mirror from a live record; a missing or withdrawn record still expires it, and so can the consent rules below. A non-document request with a carried mirror and relevant enabled-owner opt-out memory in its already-read matching row may read one checked time to decide expiry. Turning off mirroring or bidstream delivery does not remove that enabled owner's authority over an older carried mirror; disabling the provider does. Failure expires only that carried mirror. Unrelated mirrors, missing or mismatched rows, and disabled owners do not trigger that read; a navigation clock failure is never retried and likewise conservatively expires only a carried mirror with that matching enabled-owner memory. Managed SharedID write-back reuses that navigation time; when it is unavailable, write-back issues no positive cookie and conservatively expires carried managed cookies only for known matching enabled-owner memory. EC GET checks time lazily for a matching stored candidate or relevant owner memory. These limits concern identity write-back and mirror policy; other request steps can have their own clocks.
 - **Contents source**: live UIDs written by an identity provider. Ownerless UIDs, from browser ingest, batch sync or legacy pull sync, are never mirrored.
-- **Pull-sync UIDs**: pull sync writes provider-owned UIDs, so a pull-sync partner with `mirror_enabled = true` has its UIDs mirrored. Any script on the page can read them, and the cookie is sent on every same-origin request, including to the publisher origin. Leave `mirror_enabled` off for a partner whose UIDs must not reach the page; its UIDs still reach the bidstream when `bidstream_enabled` is set.
+- **Pull-sync UIDs**: pull sync writes provider-owned UIDs, so a pull-sync partner with `mirror_enabled = true` has its UIDs mirrored. Any script on the page can read them, and the browser sends the cookie on every same-origin request. Trusted Server strips it from the requests it forwards to the publisher origin. Leave `mirror_enabled` off for a partner whose UIDs must not reach the page; its UIDs still reach the bidstream when `bidstream_enabled` is set.
 - **Vendor consent**: a source's UIDs are left out while the request's TCF string denies the `tcf_vendor_id` of any configured provider claiming that source, enabled or disabled, or while a provider excludes that source where GDPR applies and the visit is in a GDPR jurisdiction, as they are from the bidstream. They are also left out while a provider's own cookies on the request record an opt-out for that source, even before the row is cleared.
 - **Updates** (best effort): eligible HTML document and EC responses may rebuild or expire the mirror. Any finalized response may carry a core-generated mirror expiry when EC/EID consent is missing. An eligible response also expires an existing mirror when no live provider UID qualifies. If rebuilding is unavailable, a denied vendor, GDPR exclusion or cookie opt-out can still expire a mirror containing that source, or an undecodable mirror while any mirrored partner is withheld. Browsers without a mirror never receive an expiring mirror cookie. Otherwise, a KV read failure leaves the mirror untouched, and a mirror that cannot be built is skipped without failing the response.
 

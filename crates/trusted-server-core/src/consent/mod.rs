@@ -293,7 +293,7 @@ fn effective_tcf(ctx: &ConsentContext) -> Option<&types::TcfConsent> {
 ///
 /// Returns `false` when no TCF string applies.
 #[must_use]
-pub fn has_tcf_vendor_consent(ctx: &ConsentContext, vendor_id: NonZeroU16) -> bool {
+fn has_tcf_vendor_consent(ctx: &ConsentContext, vendor_id: NonZeroU16) -> bool {
     effective_tcf(ctx).is_some_and(|tcf| tcf.has_vendor_consent(vendor_id.get()))
 }
 
@@ -302,7 +302,7 @@ pub fn has_tcf_vendor_consent(ctx: &ConsentContext, vendor_id: NonZeroU16) -> bo
 /// Returns `false` when no TCF string applies and GDPR does not, so a TCF
 /// vendor requirement only gates traffic that TCF governs.
 #[must_use]
-pub fn tcf_vendor_consent_denied(ctx: &ConsentContext, vendor_id: NonZeroU16) -> bool {
+pub(crate) fn tcf_vendor_consent_denied(ctx: &ConsentContext, vendor_id: NonZeroU16) -> bool {
     (ctx.gdpr_applies || effective_tcf(ctx).is_some()) && !has_tcf_vendor_consent(ctx, vendor_id)
 }
 
