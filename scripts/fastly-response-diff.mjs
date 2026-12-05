@@ -21,6 +21,12 @@
 //
 //   { "head-root": { "header content-length": 7 } }
 //
+// It lists only the cutover's differences. Behavior changed on purpose after
+// the cutover is not listed, for example the sharedid_opted_out field the
+// /_ts/admin/eids preview gained, so a diff from a pre-cutover base to a later
+// head reports such changes as unexpected. Compare revisions on either side
+// of the cutover alone.
+//
 // A difference is "status", "body", or "header <lower-case name>". An entry
 // can also pin the value head must show, as { "item": <n>, "head": <value> }:
 // a number for "status", the sorted list of normalized values for a header
