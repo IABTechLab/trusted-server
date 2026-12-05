@@ -109,8 +109,8 @@ cargo test-axum        # Axum dev server adapter (native)
 cargo test-cloudflare  # Cloudflare Workers adapter (native host)
 cargo test-spin        # Spin adapter route tests (native host)
 
-# Core build-digest filesystem tests are native-only.
-cargo test -p trusted-server-core --test template_build_digest
+# Core build-digest filesystem and AWS example config tests are native-only.
+cargo test -p trusted-server-core --test template_build_digest --test aws_example_config
 
 # Run host-target CLI tests (workspace default target is wasm32-wasip1)
 # Use your host triple, for example x86_64-unknown-linux-gnu on CI/Linux
@@ -139,8 +139,8 @@ cargo clippy-spin-wasm
 cargo clippy-cli
 cargo clippy-codegen
 
-# The native-only core build-digest tests are outside the adapter lint aliases.
-cargo clippy -p trusted-server-core --test template_build_digest -- -D warnings
+# The native-only core build-digest and AWS example tests are outside the adapter lint aliases.
+cargo clippy -p trusted-server-core --test template_build_digest --test aws_example_config -- -D warnings
 
 # Check compilation (per-target aliases — bare `cargo check` fails at the workspace root)
 cargo check-fastly && cargo check-axum && cargo check-cloudflare
@@ -373,7 +373,7 @@ Every PR must pass:
 6. JS format (`cd crates/trusted-server-js/lib && npm run format`)
 7. Docs format (`cd docs && npm run format`)
 8. Markdown format outside `docs/` (requires `cd docs && npm ci` first): `docs/node_modules/.bin/prettier --config docs/.prettierrc --check "*.md" ".claude/**/*.md" ".github/**/*.md" "crates/**/*.md" "scripts/**/*.md" "tinybird/**/*.md"`; fix with `--write` in place of `--check`
-9. Native core build-digest test and lint (`cargo test -p trusted-server-core --test template_build_digest` and `cargo clippy -p trusted-server-core --test template_build_digest -- -D warnings`)
+9. Native core build-digest and AWS example config tests and lint (`cargo test -p trusted-server-core --test template_build_digest --test aws_example_config` and `cargo clippy -p trusted-server-core --test template_build_digest --test aws_example_config -- -D warnings`)
 10. Wasm clock lint: `scripts/lint-wasm-clock.sh` (crates built into the Cloudflare Worker must use `web_time`, not the `std::time::{Instant,SystemTime}` `now`/`elapsed` methods, which panic there)
 11. Documentation proposal scripts: `shellcheck scripts/docs-proposal/*.sh && node --test scripts/docs-proposal/hunks.test.mjs && scripts/docs-proposal/test.sh`
 12. URL-host linter on lines the PR adds (`lint-domains` job, PRs only); run it locally with `cargo run --manifest-path crates/trusted-server-cli/Cargo.toml --target <host-triple> --bin ts -- dev lint domains --changed-vs origin/main`, using the PR's base branch in place of `main` when it targets another branch
