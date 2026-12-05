@@ -510,10 +510,7 @@ mod tests {
         let mut ec = EcContext::read_from_request_with_geo(&settings, &req, &services, Some(&geo))
             .expect("should build the consent context");
         assert_eq!(
-            ec.consent()
-                .gpp
-                .as_ref()
-                .and_then(|gpp| gpp.us_sale_opt_out),
+            ec.consent().gpp.as_ref().and_then(|gpp| gpp.us_opt_out),
             Some(true),
             "should read the opt-out from the snapshot, not the later cookies"
         );
