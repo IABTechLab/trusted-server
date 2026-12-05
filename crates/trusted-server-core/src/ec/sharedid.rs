@@ -18,7 +18,9 @@
 //! one owns the source. Without an enabled `sharedid` provider, creation is
 //! always on with cookie storage and has no switch; a provider's `generate`
 //! setting (on by default with cookie storage) decides otherwise. A
-//! `_pubcid_optout` cookie or a denied EC consent expires both cookies.
+//! `_pubcid_optout` cookie, or a navigation whose consent does not allow the
+//! EC, expires both cookies. Unlike the EC cookie, which only an explicit
+//! withdrawal expires, that includes consent that is merely undecided.
 
 use std::borrow::Cow;
 
