@@ -7,7 +7,6 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 const execute = promisify(execFile)
@@ -227,10 +226,9 @@ export async function runFixture({
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+// `import.meta.main` holds through a symlinked path, where comparing the
+// module URL with `process.argv[1]` would skip the fixture and exit 0.
+if (import.meta.main) {
   const [viceroy, binary, ...extra] = process.argv.slice(2)
   assert(
     viceroy && !extra.length,
