@@ -225,8 +225,8 @@ identity, bypass, and response-privacy requirements. This keeps those requiremen
 coordinated. Raw ambiguous redirect paths withhold identity; a resolved known
 event destination still bypasses upstream caching and makes the chain private.
 
-`ProxyRequestConfig::new` becomes identity-disabled. Keep `without_ec_id()` as an
-identity-disabled convenience so existing explicit callers retain meaning. The
+`ProxyRequestConfig::new` becomes identity-disabled, so `without_ec_id()`, which
+only disabled identity, is removed with its calls. The
 creative handler alone selects `CreativeEndpoints`. Call sites are migrated and
 tested explicitly; this is a documented Rust helper API change, not a change to
 the click handler or integration-owned JSON identity.
