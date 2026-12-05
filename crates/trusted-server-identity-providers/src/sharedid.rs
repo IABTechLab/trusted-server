@@ -113,7 +113,7 @@ impl IdentityProvider for SharedIdProvider {
         &self,
         _lookup: &LookupInput<'_>,
     ) -> Result<ProviderRequest, Report<ProviderError>> {
-        Err(Report::new(ProviderError::Request).attach("sharedid makes no lookup"))
+        Err(Report::new(ProviderError::NoLookup).attach("sharedid makes no lookup"))
     }
 
     fn parse_response<'body>(
