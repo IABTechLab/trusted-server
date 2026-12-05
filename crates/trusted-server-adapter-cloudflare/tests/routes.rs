@@ -14,7 +14,10 @@ use edgezero_core::body::Body;
 use edgezero_core::http::{
     HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
 };
-use edgezero_core::ingress::{IngressDispatchOutcome, IngressFraming, IngressHeadAccounting};
+use edgezero_core::ingress::{
+    CapturedTarget, HeaderFidelity, InboundOrigin, IngressDispatchOutcome, IngressFraming,
+    IngressHeadAccounting, OriginSource, RequestIngress, TargetUnavailable,
+};
 use edgezero_core::ja4::Ja4Source;
 use edgezero_core::outbound::{ResponseDecoding, ResponseMode};
 use edgezero_core::response_egress_framing::ResponseEgressFramingMode;
@@ -1451,5 +1454,93 @@ async fn unrouted_trusted_server_path_answers_404_locally() {
         ),
         "should answer the unrouted /_ts/ path with a local JSON 404"
     );
+    origin.assert_no_requests();
+}
+
+/// Public origin of the test publisher, as the Worker's ingress records it.
+const PUBLISHER_ORIGIN: &str = "https://test-publisher.example.com";
+
+/// A `/_ts/consent` request with `method`, sent by a page on `page_origin`.
+///
+/// It carries the ingress origin `EdgeZero` records for a Worker request, so
+/// the same-origin check compares `page_origin` with the public HTTPS origin.
+fn consent_update_request(method: Method, page_origin: &str) -> Request {
+    let mut request = request_builder()
+        .method(method)
+        .uri(format!("{PUBLISHER_ORIGIN}/_ts/consent"))
+        .header(header::HOST, "test-publisher.example.com")
+        .header(header::ORIGIN, page_origin)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"gppString":null,"applicableSections":[]}"#))
+        .expect("should build consent update request");
+    request.extensions_mut().insert(RequestIngress::new(
+        CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+        Some(
+            InboundOrigin::parse(
+                "https",
+                "test-publisher.example.com",
+                OriginSource::RuntimeUri,
+            )
+            .expect("should parse the ingress origin"),
+        ),
+        HeaderFidelity::default(),
+    ));
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_update_answers_locally_without_record_store() {
+    let origin = ScriptedHttpClient::forbidding();
+
+    let same_origin = route_to_origin(
+        test_router(),
+        consent_update_request(Method::POST, PUBLISHER_ORIGIN),
+        &origin,
+    )
+    .await;
+    let cross_origin = route_to_origin(
+        test_router(),
+        consent_update_request(Method::POST, "https://foreign.example.com"),
+        &origin,
+    )
+    .await;
+
+    assert_eq!(
+        same_origin.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "should not acknowledge a consent snapshot it cannot persist"
+    );
+    assert!(
+        same_origin.headers().get(header::SET_COOKIE).is_none(),
+        "should not set cookies for an unpersisted consent snapshot"
+    );
+    assert_eq!(
+        cross_origin.status(),
+        StatusCode::FORBIDDEN,
+        "should reject a consent snapshot from another origin"
+    );
+    for method in [
+        Method::GET,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+    ] {
+        let response = route_to_origin(
+            test_router(),
+            consent_update_request(method.clone(), PUBLISHER_ORIGIN),
+            &origin,
+        )
+        .await;
+        assert_eq!(
+            (response.status(), response.headers().get(header::ALLOW)),
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Some(&HeaderValue::from_static("POST"))
+            ),
+            "should answer {method} with a local 405 that allows only POST"
+        );
+    }
     origin.assert_no_requests();
 }
