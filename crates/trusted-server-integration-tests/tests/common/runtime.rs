@@ -52,6 +52,9 @@ pub enum TestError {
     #[display("JSON field assertion failed: {field}")]
     JsonFieldMismatch { field: String },
 
+    #[display("Response header `{name}` is missing or empty")]
+    MissingHeader { name: String },
+
     // Resource/config errors
     #[display("Failed to generate runtime configuration")]
     ConfigGeneration,
@@ -96,11 +99,6 @@ pub trait RuntimeEnvironment: Send + Sync {
     /// Returns [`TestError::RuntimeSpawn`] if the process cannot be started.
     /// Returns [`TestError::RuntimeNotReady`] if the health check times out.
     fn spawn(&self, wasm_path: &Path) -> TestResult<RuntimeProcess>;
-
-    /// Health check endpoint (may differ by platform)
-    fn health_check_path(&self) -> &str {
-        "/health"
-    }
 
     /// Platform-specific environment variables
     // Provided for future runtime implementations; not yet called in-tree.
