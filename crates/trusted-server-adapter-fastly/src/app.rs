@@ -1137,14 +1137,6 @@ async fn dispatch_fallback(
     services: &RuntimeServices,
     mut req: Request,
 ) -> Response {
-    if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
-        return match trusted_server_core::ec::consent_update::prepare_consent_update(services, req)
-            .await
-        {
-            Ok(req) => trusted_server_core::ec::consent_update::handle_consent_update(&req, None),
-            Err(response) => *response,
-        };
-    }
     if let Some(response) = deny_admin_diagnostic_fallback(&req) {
         return response;
     }
