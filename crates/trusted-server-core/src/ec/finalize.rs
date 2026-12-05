@@ -30,11 +30,11 @@ use super::page_load::{PageLoadWrite, RowChange};
 use super::prebid_eids::collect_eid_updates;
 use super::registry::{PartnerConfig, PartnerRegistry};
 use super::sharedid::{
-    SharedIdRequest, apply_sharedid_write_back, created_sharedid_update,
-    drop_opted_out_sharedid_updates, expire_sharedid_on_denied_consent,
+    SharedIdRequest, SharedIdWriteBackTime, apply_sharedid_write_back, created_sharedid_update,
+    drop_opted_out_sharedid_updates, expire_sharedid_on_denied_consent, is_sharedid_source,
 };
 use super::write_plan::{WritePlanInput, plan_write};
-use super::{EcKvSnapshot, log_id};
+use super::{EcKvSnapshot, checked_current_timestamp, log_id};
 
 /// TS-managed response headers tied to EC identity output.
 const EC_RESPONSE_HEADERS: &[&str] = &[
@@ -88,7 +88,9 @@ pub struct FinalizeRequest<'a> {
     /// with an eligible response. The page-load write and the mirror use it.
     /// `None` when it was not read or the clock could not be read: the
     /// navigation then writes no row, and its mirror is only expired, never
-    /// set (see [`ec_finalize_response`]).
+    /// set (see [`ec_finalize_response`]). A nonnavigation may independently
+    /// read time only to expire a carried mirror for known matching-row
+    /// provider opt-out memory; failure expires that mirror, never sets it.
     pub now: Option<UnixSeconds>,
 }
 
@@ -119,7 +121,13 @@ pub struct FinalizeRequest<'a> {
 /// is expired when the request denies TCF vendor consent to a vendor gating
 /// any mirrored partner it holds, when a provider excludes such a partner's
 /// source on this GDPR visit, or when a provider's cookies on this request
-/// record an opt-out for it; otherwise it is left untouched.
+/// record an opt-out for it. A known matching row also expires a carried
+/// mirror containing an enabled owner's remembered opt-out, even if delivery
+/// or mirroring has since been disabled. Nonnavigations
+/// read checked time only for that case; clock failure expires that carried
+/// mirror. A navigation's failed clock expires the same relevant carried mirror
+/// without retrying time. Otherwise the
+/// mirror is left untouched.
 fn apply_mirror(
     ec_context: &EcContext,
     registry: &PartnerRegistry,
@@ -134,7 +142,7 @@ fn apply_mirror(
         && let Some(decision) = rebuild_mirror(row, ec_context, registry, now)
     {
         decision
-    } else if mirror_vendor_denied(ec_context, registry) {
+    } else if mirror_provider_policy_denied(ec_context, registry, navigation, now) {
         // The mirror cannot be rebuilt here, and it may hold UIDs of a
         // provider whose TCF vendor consent is now denied, whose source is
         // excluded on this GDPR visit or whose cookies now record an opt-out.
@@ -184,33 +192,87 @@ fn rebuild_mirror(
     }
 }
 
-/// Whether the request carries a mirror that holds UIDs of a mirrored partner
-/// with a denied gating TCF vendor (that of any configured provider claiming
-/// its source, enabled or disabled), a source excluded where GDPR applies
-/// for this visitor or a source a provider's cookies on this request opt out
-/// of, so those UIDs must no longer reach the page.
+/// Whether a carried mirror holds a source withheld by provider policy.
 ///
-/// A carried value that does not decode as a mirror may hold anything, so it
-/// counts as holding denied UIDs whenever any mirrored partner is denied.
-fn mirror_vendor_denied(ec_context: &EcContext, registry: &PartnerRegistry) -> bool {
+/// Existing request consent, region and cookie denials need no row or clock.
+/// Remembered opt-outs use only the matching snapshot already held by this
+/// request. A relevant nonnavigation may read the clock once to expire a
+/// carried mirror; failed navigation time is never retried. Either clock
+/// failure expires only this carried mirror once the relevant matching-row
+/// enabled-owner memory has been established.
+fn mirror_provider_policy_denied(
+    ec_context: &EcContext,
+    registry: &PartnerRegistry,
+    navigation: bool,
+    now: Option<UnixSeconds>,
+) -> bool {
+    mirror_provider_policy_denied_with_clock(ec_context, registry, navigation, now, || {
+        checked_current_timestamp().map(UnixSeconds::new)
+    })
+}
+
+fn mirror_provider_policy_denied_with_clock(
+    ec_context: &EcContext,
+    registry: &PartnerRegistry,
+    navigation: bool,
+    now: Option<UnixSeconds>,
+    read_clock: impl FnOnce() -> Option<UnixSeconds>,
+) -> bool {
     let Some(value) = ec_context.mirror_cookie() else {
         return false;
     };
+    let row = ec_context
+        .ec_value()
+        .and_then(|id| ec_context.kv_snapshot().entry_for(id));
+    let mirrored = |partner: &PartnerConfig| partner.bidstream_enabled && partner.mirror_enabled;
     let denied = |partner: &PartnerConfig| {
-        partner.bidstream_enabled
-            && partner.mirror_enabled
+        mirrored(partner)
             && (partner.owner_vendor_consent_denied(ec_context.consent())
                 || partner.excluded_for(ec_context.consent())
                 || ec_context.source_opted_out_in_cookies(&partner.source_domain))
     };
-    if !registry.in_config_order().any(denied) {
+    let request_denied = registry.in_config_order().any(denied);
+    if !request_denied && row.is_none_or(|row| row.opt_outs.is_empty()) {
         return false;
     }
-    mirror_sources(value).is_none_or(|sources| {
-        sources
-            .iter()
-            .any(|source| registry.find_by_source_domain(source).is_some_and(denied))
-    })
+    let sources = mirror_sources(value);
+    if request_denied
+        && sources.as_ref().is_none_or(|sources| {
+            sources
+                .iter()
+                .any(|source| registry.find_by_source_domain(source).is_some_and(denied))
+        })
+    {
+        return true;
+    }
+    let Some(row) = row else {
+        return false;
+    };
+    let holds_source = |partner: &PartnerConfig| {
+        sources.as_ref().is_none_or(|sources| {
+            sources.iter().any(|source| {
+                registry
+                    .get(source)
+                    .is_some_and(|held| held.source_domain == partner.source_domain)
+                    || (is_sharedid_source(source.trim().trim_end_matches('.'))
+                        && is_sharedid_source(&partner.source_domain))
+            })
+        })
+    };
+    let deadline = registry
+        .in_config_order()
+        .filter(|partner| holds_source(partner))
+        .filter_map(|partner| registry.source_owner_opt_out_until(&partner.source_domain, row))
+        .filter(|until| until.get() > 0)
+        .max();
+    let Some(deadline) = deadline else {
+        return false;
+    };
+    match now {
+        Some(now) => deadline > now,
+        None if navigation => true,
+        None => read_clock().is_none_or(|now| deadline > now),
+    }
 }
 
 /// The row the mirror is built from.
@@ -342,8 +404,16 @@ async fn finalize_response_inner(
         }
         // Write-back reads the row as the page-load write left it.
         if navigation && !sharedid.opted_out() {
-            apply_sharedid_write_back(settings, ec_context, graph, registry, sharedid, response)
-                .await;
+            apply_sharedid_write_back(
+                settings,
+                ec_context,
+                graph,
+                registry,
+                sharedid,
+                SharedIdWriteBackTime::Finalize(now),
+                response,
+            )
+            .await;
         }
     } else if ec_context.ec_generated() {
         // Do not emit a generated EC when there is no KV graph: that would
@@ -810,6 +880,7 @@ mod tests {
 
     use base64::Engine as _;
 
+    use std::cell::Cell;
     use std::num::NonZeroU16;
     use std::rc::Rc;
     use std::sync::Mutex;
@@ -2338,7 +2409,11 @@ mod tests {
         let mut registry = PartnerRegistry::from_config(&[make_partner("id5-sync.com")])
             .expect("should build registry");
         assert!(
-            registry.mark_provider_owned("id5-sync.com", None),
+            registry.mark_provider_owned(
+                "id5-sync.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
             "should mark the provider source"
         );
         let mut response = empty_response();
@@ -2389,7 +2464,11 @@ mod tests {
         let mut registry = PartnerRegistry::from_config(&[make_partner("sharedid.org")])
             .expect("should build registry");
         assert!(
-            registry.mark_provider_owned("sharedid.org", None),
+            registry.mark_provider_owned(
+                "sharedid.org",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
             "should mark the provider source"
         );
         let mut response = empty_response();
@@ -2952,7 +3031,11 @@ mod tests {
                 None
             }
         };
-        registry.mark_provider_owned("ids.example.com", owner_vendor);
+        registry.mark_provider_owned(
+            "ids.example.com",
+            crate::ec::eid_types::ProviderId::new("example-provider"),
+            owner_vendor,
+        );
         let mut response = empty_response();
 
         ec_finalize_response(
@@ -3000,6 +3083,755 @@ mod tests {
             mirror_cookies(&response).len(),
             1,
             "should mirror a provider-owned pull-sync UID"
+        );
+    }
+
+    fn carried_mirror_for(sources: &[&str]) -> String {
+        let eids: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                serde_json::json!({
+                    "source": source,
+                    "uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1,"exp":u64::MAX}]
+                })
+            })
+            .collect();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({"v":1,"eids":eids}))
+                .expect("should encode the carried mirror"),
+        )
+    }
+
+    fn remembered_mirror_fixture() -> (EcContext, PartnerRegistry) {
+        remembered_mirror_fixture_with_delivery(true, true, true)
+    }
+
+    fn remembered_mirror_fixture_with_delivery(
+        bidstream: bool,
+        mirror: bool,
+        owner_enabled: bool,
+    ) -> (EcContext, PartnerRegistry) {
+        let mut ec = create_test_settings().ec;
+        ec.partners = ["pubcid.org", "sharedid.org", "other.example.com"]
+            .map(|source| {
+                let mut partner = make_partner(source);
+                partner.bidstream_enabled = bidstream;
+                partner.mirror_enabled = mirror;
+                partner
+            })
+            .to_vec();
+        ec.identity_providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id":"sharedid", "kind":"test", "sources":["pubcid.org"], "enabled":owner_enabled
+            }))
+            .expect("should configure owner"),
+        ];
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        let ec_id = sample_ec_id("memrow");
+        let mut row = KvEntry::tombstone(1000);
+        row.consent.ok = true;
+        row.opt_outs.insert(ProviderId::new("sharedid"), 2000);
+        let mut context = returning_user_context(
+            &ec_id,
+            EcKvSnapshot::Present {
+                ec_id: ec_id.clone(),
+                entry: Box::new(row),
+                generation: None,
+            },
+            false,
+        );
+        context.set_mirror_cookie_for_test(Some(&carried_mirror_for(&["pubcid.org"])));
+        (context, registry)
+    }
+
+    #[tokio::test]
+    async fn finalizer_expires_remembered_carried_mirror_after_delivery_is_disabled() {
+        // mirror=true without bidstream is rejected by registry startup validation.
+        for (bidstream, mirror) in [(true, true), (true, false), (false, false)] {
+            for active in [true, false] {
+                let (mut context, registry) =
+                    remembered_mirror_fixture_with_delivery(bidstream, mirror, true);
+                let ec_id = context
+                    .ec_value()
+                    .expect("should retain identity")
+                    .to_owned();
+                let mut snapshot = context.kv_snapshot().clone();
+                if let EcKvSnapshot::Present { entry, .. } = &mut snapshot {
+                    entry.opt_outs.insert(
+                        ProviderId::new("sharedid"),
+                        if active { u64::MAX } else { 1 },
+                    );
+                }
+                context.set_kv_snapshot(snapshot.clone());
+                let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let graph =
+                    KvIdentityGraph::counting("delivery-toggle", std::sync::Arc::clone(&reads));
+                graph
+                    .create(
+                        &ec_id,
+                        snapshot
+                            .entry_for(&ec_id)
+                            .expect("should hold matching row"),
+                    )
+                    .await
+                    .expect("should seed existing graph state");
+                let mut response = empty_response();
+                ec_finalize_response(
+                    &create_test_settings(),
+                    &mut context,
+                    Some(&graph),
+                    &registry,
+                    &FinalizeRequest {
+                        eids_cookie: None,
+                        sharedid: &SharedIdRequest::default(),
+                        now: None,
+                    },
+                    &mut response,
+                )
+                .await;
+                let cookies = mirror_cookies(&response);
+                assert_eq!(
+                    cookies.len(),
+                    usize::from(active),
+                    "should expire carried mirror for active owner independent of delivery: bidstream={bidstream}, mirror={mirror}"
+                );
+                assert!(
+                    cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
+                    "should never positively rewrite a nonnavigation mirror"
+                );
+                assert_eq!(
+                    reads.load(std::sync::atomic::Ordering::Relaxed),
+                    0,
+                    "should reuse the already-known row after delivery changes"
+                );
+                assert_eq!(
+                    context.kv_snapshot(),
+                    &snapshot,
+                    "should leave identity state unchanged after expiry"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_without_time_expires_only_a_relevant_remembered_mirror() {
+        for (bidstream, mirror) in [(true, true), (true, false), (false, false)] {
+            for case in [
+                "relevant memory",
+                "past memory cannot be judged",
+                "disabled owner",
+                "unknown owner",
+                "unrelated mirror",
+                "mismatched row",
+                "no memory",
+                "no mirror",
+            ] {
+                let (mut context, registry) = remembered_mirror_fixture_with_delivery(
+                    bidstream,
+                    mirror,
+                    case != "disabled owner",
+                );
+                context.set_navigation_permit(NavigationPermit::for_test());
+                let mut snapshot = context.kv_snapshot().clone();
+                if let EcKvSnapshot::Present { ec_id, entry, .. } = &mut snapshot {
+                    match case {
+                        "past memory cannot be judged" => {
+                            entry.opt_outs.insert(ProviderId::new("sharedid"), 1);
+                        }
+                        "unknown owner" | "no memory" => {
+                            entry.opt_outs.clear();
+                            if case == "unknown owner" {
+                                entry.opt_outs.insert(ProviderId::new("unknown"), 2000);
+                            }
+                        }
+                        "mismatched row" => *ec_id = sample_ec_id("other1"),
+                        _ => {}
+                    }
+                }
+                context.set_kv_snapshot(snapshot.clone());
+                if case == "unrelated mirror" {
+                    context.set_mirror_cookie_for_test(Some(&carried_mirror_for(&[
+                        "other.example.com",
+                    ])));
+                } else if case == "no mirror" {
+                    context.set_mirror_cookie_for_test(None);
+                }
+                let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let graph = KvIdentityGraph::counting(
+                    "navigation-clock-policy",
+                    std::sync::Arc::clone(&reads),
+                );
+                let mut response = empty_response();
+                ec_finalize_response(
+                    &create_test_settings(),
+                    &mut context,
+                    Some(&graph),
+                    &registry,
+                    &FinalizeRequest {
+                        eids_cookie: None,
+                        sharedid: &SharedIdRequest::default(),
+                        now: None,
+                    },
+                    &mut response,
+                )
+                .await;
+                let should_expire =
+                    matches!(case, "relevant memory" | "past memory cannot be judged");
+                let cookies = mirror_cookies(&response);
+                assert_eq!(
+                    cookies.len(),
+                    usize::from(should_expire),
+                    "should expire only relevant navigation memory without time: {case}, delivery={bidstream}/{mirror}"
+                );
+                assert!(
+                    cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
+                    "should never positively rewrite a navigation mirror without time"
+                );
+                assert_eq!(
+                    reads.load(std::sync::atomic::Ordering::Relaxed),
+                    0,
+                    "should not load another row for navigation clock failure: {case}"
+                );
+                assert_eq!(
+                    context.kv_snapshot(),
+                    &snapshot,
+                    "should not change the known row without navigation time: {case}"
+                );
+                assert!(
+                    !ec_cookie_emitted(&response),
+                    "should not issue or refresh the EC without navigation time"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_with_time_uses_the_remembered_mirror_deadline_exactly() {
+        for (now, should_expire) in [(1000, true), (2000, false), (2001, false)] {
+            let (mut context, registry) = remembered_mirror_fixture();
+            context.set_navigation_permit(NavigationPermit::for_test());
+            let mut snapshot = context.kv_snapshot().clone();
+            if let EcKvSnapshot::Present { entry, .. } = &mut snapshot {
+                let uid = KvUid::new(
+                    UidValue::try_from("11111111-1111-4111-8111-111111111111")
+                        .expect("should build valid SharedID"),
+                    AgentType::try_from(1).expect("should build agent type"),
+                    None,
+                    Some(ProviderId::new("sharedid")),
+                    Expiry::Never,
+                );
+                entry.ids.insert(
+                    "pubcid.org".to_owned(),
+                    KvPartnerId::from_eids(
+                        vec![KvEid::new(EidFields::default(), vec![uid])],
+                        UnixSeconds::new(1000),
+                    )
+                    .expect("should build live provider-written record"),
+                );
+            }
+            context.set_kv_snapshot(snapshot);
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let graph = KvIdentityGraph::counting(
+                "navigation-clock-deadline",
+                std::sync::Arc::clone(&reads),
+            );
+            let mut response = empty_response();
+            ec_finalize_response(
+                &create_test_settings(),
+                &mut context,
+                Some(&graph),
+                &registry,
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: Some(UnixSeconds::new(now)),
+                },
+                &mut response,
+            )
+            .await;
+            let cookies = mirror_cookies(&response);
+            assert_eq!(
+                cookies.len(),
+                1,
+                "should decide the carried mirror at {now}"
+            );
+            assert_eq!(
+                cookies[0].contains("Max-Age=0"),
+                should_expire,
+                "should expire only strictly before the remembered deadline at {now}"
+            );
+            if !should_expire {
+                let sources = mirror_sources(mirror_value(&cookies[0]))
+                    .expect("should emit a valid provider mirror after memory expires");
+                assert!(
+                    sources.iter().any(|source| source == "pubcid.org"),
+                    "should preserve positive provider delivery at deadline equality or later"
+                );
+            }
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "should reuse the matching row with supplied navigation time"
+            );
+        }
+    }
+
+    #[test]
+    fn remembered_mirror_clock_follows_ownership_after_delivery_changes() {
+        for (bidstream, mirror) in [(true, true), (true, false), (false, false)] {
+            for (clock, expected) in [
+                (Some(1000), true),
+                (Some(2000), false),
+                (Some(2001), false),
+                (None, true),
+            ] {
+                let (context, registry) =
+                    remembered_mirror_fixture_with_delivery(bidstream, mirror, true);
+                let calls = Cell::new(0);
+                assert_eq!(
+                    mirror_provider_policy_denied_with_clock(
+                        &context,
+                        &registry,
+                        false,
+                        None,
+                        || {
+                            calls.set(calls.get() + 1);
+                            clock.map(UnixSeconds::new)
+                        }
+                    ),
+                    expected,
+                    "should use owner memory after delivery changes at {clock:?}"
+                );
+                assert_eq!(
+                    calls.get(),
+                    1,
+                    "should check time exactly once for relevant owner memory"
+                );
+            }
+            for case in ["disabled owner", "unrelated mirror", "mismatched row"] {
+                let (mut context, registry) = remembered_mirror_fixture_with_delivery(
+                    bidstream,
+                    mirror,
+                    case != "disabled owner",
+                );
+                if case == "unrelated mirror" {
+                    context.set_mirror_cookie_for_test(Some(&carried_mirror_for(&[
+                        "other.example.com",
+                    ])));
+                } else if case == "mismatched row" {
+                    let mut snapshot = context.kv_snapshot().clone();
+                    if let EcKvSnapshot::Present { ec_id, .. } = &mut snapshot {
+                        *ec_id = sample_ec_id("other1");
+                    }
+                    context.set_kv_snapshot(snapshot);
+                }
+                let calls = Cell::new(0);
+                assert!(
+                    !mirror_provider_policy_denied_with_clock(
+                        &context,
+                        &registry,
+                        false,
+                        None,
+                        || {
+                            calls.set(calls.get() + 1);
+                            None
+                        }
+                    ),
+                    "should preserve {case} after delivery changes"
+                );
+                assert_eq!(calls.get(), 0, "should read no clock for {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_mirror_clock_is_lazy_and_navigation_failure_is_not_retried() {
+        for (label, navigation, supplied, checked, expected, calls) in [
+            (
+                "active supplied time",
+                false,
+                Some(1000),
+                Some(1000),
+                true,
+                0,
+            ),
+            ("expiry equality", false, Some(2000), Some(1000), false, 0),
+            (
+                "expired supplied time",
+                false,
+                Some(2001),
+                Some(1000),
+                false,
+                0,
+            ),
+            ("active checked time", false, None, Some(1000), true, 1),
+            ("checked equality", false, None, Some(2000), false, 1),
+            ("checked time failure", false, None, None, true, 1),
+            ("navigation time failure", true, None, Some(1000), true, 0),
+        ] {
+            let (context, registry) = remembered_mirror_fixture();
+            let count = Cell::new(0);
+            let denied = mirror_provider_policy_denied_with_clock(
+                &context,
+                &registry,
+                navigation,
+                supplied.map(UnixSeconds::new),
+                || {
+                    count.set(count.get() + 1);
+                    checked.map(UnixSeconds::new)
+                },
+            );
+            assert_eq!(
+                denied, expected,
+                "should apply remembered mirror policy for {label}"
+            );
+            assert_eq!(
+                count.get(),
+                calls,
+                "should read checked time only when needed for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn irrelevant_mirror_policy_does_not_read_the_clock() {
+        for case in [
+            "no mirror",
+            "unrelated mirror",
+            "not read",
+            "missing",
+            "failed",
+            "mismatched",
+            "unknown owner",
+            "disabled owner",
+            "no memory",
+        ] {
+            let (mut context, mut registry) = remembered_mirror_fixture();
+            let ec_id = context.ec_value().expect("should have EC").to_owned();
+            match case {
+                "no mirror" => context.set_mirror_cookie_for_test(None),
+                "unrelated mirror" => context
+                    .set_mirror_cookie_for_test(Some(&carried_mirror_for(&["other.example.com"]))),
+                "not read" => context.set_kv_snapshot(EcKvSnapshot::NotRead),
+                "missing" => context.set_kv_snapshot(EcKvSnapshot::Missing { ec_id }),
+                "failed" => context.set_kv_snapshot(EcKvSnapshot::Failed { ec_id }),
+                "mismatched" => {
+                    let mut snapshot = context.kv_snapshot().clone();
+                    if let EcKvSnapshot::Present { ec_id, .. } = &mut snapshot {
+                        *ec_id = sample_ec_id("other1");
+                    }
+                    context.set_kv_snapshot(snapshot);
+                }
+                "unknown owner" | "no memory" => {
+                    let mut snapshot = context.kv_snapshot().clone();
+                    if let EcKvSnapshot::Present { entry, .. } = &mut snapshot {
+                        entry.opt_outs.clear();
+                        if case == "unknown owner" {
+                            entry.opt_outs.insert(ProviderId::new("unknown"), u64::MAX);
+                        }
+                    }
+                    context.set_kv_snapshot(snapshot);
+                }
+                "disabled owner" => {
+                    let mut ec = create_test_settings().ec;
+                    ec.partners = ["pubcid.org", "sharedid.org"]
+                        .map(|source| {
+                            let mut partner = make_partner(source);
+                            partner.mirror_enabled = true;
+                            partner
+                        })
+                        .to_vec();
+                    ec.identity_providers = vec![serde_json::from_value(serde_json::json!({"id":"sharedid","kind":"test","sources":["pubcid.org"],"enabled":false})).expect("should configure disabled owner")];
+                    registry = PartnerRegistry::from_ec_with_kinds(&ec, |_| true)
+                        .expect("should build disabled registry");
+                }
+                _ => unreachable!("should use a listed case"),
+            }
+            for navigation in [false, true] {
+                let count = Cell::new(0);
+                assert!(
+                    !mirror_provider_policy_denied_with_clock(
+                        &context,
+                        &registry,
+                        navigation,
+                        None,
+                        || {
+                            count.set(count.get() + 1);
+                            None
+                        }
+                    ),
+                    "should preserve the carried value for {case}, navigation={navigation}"
+                );
+                assert_eq!(count.get(), 0, "should not read time for {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_mirror_policy_covers_both_sharedid_alias_directions() {
+        for owner_source in ["pubcid.org", "sharedid.org"] {
+            for mirror_source in ["pubcid.org", "sharedid.org", "PUBCID.ORG.", "SHAREDID.ORG."] {
+                let (mut context, _) = remembered_mirror_fixture();
+                let mut ec = create_test_settings().ec;
+                ec.partners = ["pubcid.org", "sharedid.org"]
+                    .map(|source| {
+                        let mut partner = make_partner(source);
+                        partner.mirror_enabled = true;
+                        partner
+                    })
+                    .to_vec();
+                ec.identity_providers = vec![
+                    serde_json::from_value(
+                        serde_json::json!({"id":"sharedid","kind":"test","sources":[owner_source]}),
+                    )
+                    .expect("should configure alias owner"),
+                ];
+                let registry = PartnerRegistry::from_ec_with_kinds(&ec, |_| true)
+                    .expect("should build registry");
+                context.set_mirror_cookie_for_test(Some(&carried_mirror_for(&[mirror_source])));
+                assert!(
+                    mirror_provider_policy_denied_with_clock(
+                        &context,
+                        &registry,
+                        false,
+                        None,
+                        || Some(UnixSeconds::new(1000))
+                    ),
+                    "should expire {mirror_source} for active owner of {owner_source}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finalizer_expires_carried_sharedid_for_remembered_owner_opt_out() {
+        let mut settings = create_test_settings();
+        settings.ec.partners = vec![make_partner("pubcid.org")];
+        settings.ec.identity_providers = vec![
+            serde_json::from_value(
+                serde_json::json!({"id":"sharedid","kind":"test","sources":["pubcid.org"]}),
+            )
+            .expect("should configure owner"),
+        ];
+        let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+            .expect("should build registry");
+        let ec_id = sample_ec_id("carmem");
+        let mut row = KvEntry::tombstone(NOW_SECS);
+        row.consent.ok = true;
+        row.opt_outs.insert(ProviderId::new("sharedid"), u64::MAX);
+        let graph = KvIdentityGraph::in_memory("carried-sharedid");
+        graph
+            .create(&ec_id, &row)
+            .await
+            .expect("should seed remembered row");
+        let mut context = returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
+        let request = http::Request::builder()
+            .header(
+                "cookie",
+                "_pubcid=11111111-1111-4111-8111-111111111111; _pubcid_cst=old; unrelated=keep",
+            )
+            .body(())
+            .expect("should build carried cookies");
+        let sharedid = SharedIdRequest::for_write_back(
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
+            &request,
+        );
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut context,
+            Some(&graph),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &sharedid,
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("_pubcid=;") && cookie.contains("Max-Age=0")),
+            "should expire the carried managed UID under remembered opt-out"
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("_pubcid_cst=;") && cookie.contains("Max-Age=0")),
+            "should expire its carried companion without refreshing it"
+        );
+        assert!(
+            cookies
+                .iter()
+                .all(|cookie| !cookie.starts_with("unrelated=")),
+            "should not mutate unrelated publisher cookies"
+        );
+        assert!(
+            context
+                .kv_snapshot()
+                .entry_for(&ec_id)
+                .expect("should retain matching row")
+                .opted_out(&ProviderId::new("sharedid"), UnixSeconds::new(NOW_SECS)),
+            "should preserve active memory rather than delete the row"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalizer_does_not_retry_failed_time_for_managed_cookie_policy() {
+        let mut settings = create_test_settings();
+        settings.ec.partners = vec![make_partner("pubcid.org")];
+        settings.ec.identity_providers = vec![
+            serde_json::from_value(
+                serde_json::json!({"id":"sharedid","kind":"test","sources":["pubcid.org"]}),
+            )
+            .expect("should configure owner"),
+        ];
+        let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+            .expect("should build registry");
+        let ec_id = sample_ec_id("carmem");
+        let mut row = KvEntry::tombstone(NOW_SECS);
+        row.consent.ok = true;
+        row.opt_outs.insert(ProviderId::new("sharedid"), 1);
+        let graph = KvIdentityGraph::in_memory("carried-sharedid");
+        graph
+            .create(&ec_id, &row)
+            .await
+            .expect("should seed remembered row");
+        let mut context = returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
+        let request = http::Request::builder()
+            .header(
+                "cookie",
+                "_pubcid=11111111-1111-4111-8111-111111111111; _pubcid_cst=old; unrelated=keep",
+            )
+            .body(())
+            .expect("should build carried cookies");
+        let sharedid = SharedIdRequest::for_write_back(
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
+            &request,
+        );
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut context,
+            Some(&graph),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &sharedid,
+                now: None,
+            },
+            &mut response,
+        )
+        .await;
+
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("_pubcid=;") && cookie.contains("Max-Age=0")),
+            "should expire the carried managed UID under remembered opt-out"
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("_pubcid_cst=;") && cookie.contains("Max-Age=0")),
+            "should expire its carried companion without refreshing it"
+        );
+        assert!(
+            cookies
+                .iter()
+                .all(|cookie| !cookie.starts_with("unrelated=")),
+            "should not mutate unrelated publisher cookies"
+        );
+        assert_eq!(
+            cookies.len(),
+            2,
+            "should emit only the configured managed-cookie expiry pair"
+        );
+        assert!(
+            cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
+            "should never append a positive identity cookie after navigation time failed"
+        );
+        assert_eq!(
+            context
+                .kv_snapshot()
+                .entry_for(&ec_id)
+                .expect("should retain matching row")
+                .opt_outs
+                .get(&ProviderId::new("sharedid")),
+            Some(&1),
+            "should leave remembered state unchanged when navigation time failed"
+        );
+    }
+
+    #[test]
+    fn remembered_opt_out_expires_a_carried_mirror_without_navigation_time() {
+        let mut ec = create_test_settings().ec;
+        let mut partner = make_partner("ids.example.com");
+        partner.mirror_enabled = true;
+        ec.partners = vec![partner];
+        ec.identity_providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id":"example-provider", "kind":"test", "sources":["ids.example.com"]
+            }))
+            .expect("should configure the enabled owner"),
+        ];
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build the registry");
+        let ec_id = sample_ec_id("optout");
+        let mut entry = KvEntry::tombstone(NOW_SECS);
+        entry.consent.ok = true;
+        entry
+            .opt_outs
+            .insert(ProviderId::new("example-provider"), u64::MAX);
+        let mut context = returning_user_context(
+            &ec_id,
+            EcKvSnapshot::Present {
+                ec_id: ec_id.clone(),
+                entry: Box::new(entry),
+                generation: None,
+            },
+            false,
+        );
+        let mirror = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({"v":1,"eids":[{
+                "source":"ids.example.com", "uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1,"exp":u64::MAX}]
+            }]})).expect("should encode the old carried mirror")
+        );
+        context.set_mirror_cookie_for_test(Some(&mirror));
+        let mut response = empty_response();
+
+        apply_mirror(&context, &registry, false, None, &mut response);
+
+        assert_eq!(
+            mirror_cookies(&response),
+            [format!(
+                "{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"
+            )],
+            "should expire only the carried mirror from the known remembered opt-out"
         );
     }
 
@@ -3097,8 +3929,16 @@ mod tests {
             partner
         });
         let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        registry.mark_provider_owned("a.example.com", NonZeroU16::new(1111));
-        registry.mark_provider_owned("b.example.com", NonZeroU16::new(9999));
+        registry.mark_provider_owned(
+            "a.example.com",
+            crate::ec::eid_types::ProviderId::new("example-provider"),
+            NonZeroU16::new(1111),
+        );
+        registry.mark_provider_owned(
+            "b.example.com",
+            crate::ec::eid_types::ProviderId::new("example-provider"),
+            NonZeroU16::new(9999),
+        );
         let mut response = empty_response();
 
         ec_finalize_response(
