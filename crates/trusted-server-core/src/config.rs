@@ -25,7 +25,7 @@ use crate::integrations::{
     google_tag_manager::GoogleTagManagerConfig,
     gpt::GptConfig,
     gpt_diagnostics::{GPT_DIAGNOSTICS_INTEGRATION_ID, GptDiagnosticsConfig},
-    js_asset_proxy::{JS_ASSET_PROXY_INTEGRATION_ID, JsAssetProxyConfig},
+    js_asset_proxy::{JS_ASSET_PROXY_INTEGRATION_ID, JsAssetProxyConfig, JsAssetProxyMode},
     lockr::LockrConfig,
     nextjs::NextJsIntegrationConfig,
     osano::OsanoConfig,
@@ -338,6 +338,7 @@ pub fn validate_settings_for_deploy(settings: &Settings) -> Result<(), Report<Tr
     reject_disabled_certificate_check(settings)?;
     reject_origin_readthrough(settings)?;
     reject_origin_url_userinfo(settings)?;
+    reject_hashed_email_endpoint_scope(settings)?;
     reject_forbidden_operator_response_headers(settings)?;
     validate_js_asset_proxy_config(settings)?;
     validate_gpt_diagnostics_config(settings)?;
@@ -367,6 +368,7 @@ pub fn validate_settings_for_runtime(
     warn_ignored_certificate_check(settings);
     warn_ignored_origin_readthrough(settings);
     warn_origin_url_userinfo(settings);
+    warn_hashed_email_endpoint_scope(settings);
     for id in unknown_integration_ids(settings) {
         log::warn!(
             "Unknown integration ID '{id}' is ignored; check the integration name or remove its configuration"
@@ -443,6 +445,59 @@ fn reject_origin_url_userinfo(settings: &Settings) -> Result<(), Report<TrustedS
 fn origin_url_has_userinfo(settings: &Settings) -> bool {
     url::Url::parse(&settings.publisher.origin_url)
         .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+}
+
+/// Rejects an `[ec.hashed_email]` endpoint that would receive the visitor's
+/// cookies outside the publisher's cookie scope, or that carries userinfo.
+///
+/// The status call sends the visitor's whole `Cookie` header, which the
+/// browser only ever sends to `publisher.domain` and its subdomains. The
+/// error never echoes the URL, which may hold credentials.
+///
+/// # Errors
+///
+/// Returns [`TrustedServerError::Configuration`] when the endpoint's host is
+/// outside that scope or the URL has a username or password.
+fn reject_hashed_email_endpoint_scope(
+    settings: &Settings,
+) -> Result<(), Report<TrustedServerError>> {
+    match hashed_email_endpoint_problem(settings) {
+        None => Ok(()),
+        Some(problem) => Err(Report::new(TrustedServerError::Configuration {
+            message: format!("ec.hashed_email.endpoint {problem}"),
+        })),
+    }
+}
+
+/// Why the `[ec.hashed_email]` endpoint must not receive the visitor's
+/// cookies, if it must not. An endpoint that does not parse is left to field
+/// validation.
+fn hashed_email_endpoint_problem(settings: &Settings) -> Option<&'static str> {
+    let source = settings.ec.hashed_email.as_ref()?;
+    let url = url::Url::parse(&source.endpoint).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some("must not contain a username or password");
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let domain = settings.publisher.domain.to_ascii_lowercase();
+    let in_cookie_scope = host == domain
+        || host
+            .strip_suffix(&domain)
+            .is_some_and(|prefix| prefix.ends_with('.'));
+    (!in_cookie_scope).then_some(
+        "must be on publisher.domain or one of its subdomains, because it receives the visitor's whole Cookie header",
+    )
+}
+
+/// Warns that a live `[ec.hashed_email]` endpoint receives cookies it should not.
+///
+/// A config that predates the rejection keeps loading, and its status call
+/// still carries the visitor's cookies there. The warning never echoes the
+/// URL.
+fn warn_hashed_email_endpoint_scope(settings: &Settings) {
+    if let Some(problem) = hashed_email_endpoint_problem(settings) {
+        log::warn!("ec.hashed_email.endpoint {problem}; correct it and push the config again");
+    }
 }
 
 /// Warns that a live `publisher.origin_url` with userinfo fails every publisher request.
@@ -598,7 +653,46 @@ fn validate_js_asset_proxy_config(settings: &Settings) -> Result<(), Report<Trus
                 "integration startup failed for `{JS_ASSET_PROXY_INTEGRATION_ID}`: {error}"
             ),
         })
-    })
+    })?;
+    validate_js_asset_proxy_prebid_overlap(settings, &config)
+}
+
+/// Rejects `enabled` JS assets that Prebid's script interception would remove.
+///
+/// Prebid removes publisher Prebid.js tags to keep a single Prebid instance next
+/// to the managed bundle. JS Asset Proxy decides first and its replacement is
+/// terminal, so an `enabled` asset for such a URL would load a second Prebid.js
+/// copy. Every conflicting asset is reported in one error.
+fn validate_js_asset_proxy_prebid_overlap(
+    settings: &Settings,
+    config: &JsAssetProxyConfig,
+) -> Result<(), Report<TrustedServerError>> {
+    if !config.enabled {
+        return Ok(());
+    }
+    let Some(prebid_config) =
+        settings.integration_config::<prebid::PrebidIntegrationConfig>("prebid")?
+    else {
+        return Ok(());
+    };
+    let conflicts: Vec<String> = config
+        .assets
+        .iter()
+        .filter(|asset| {
+            asset.proxy == JsAssetProxyMode::Enabled
+                && prebid_config.matches_script_url(&asset.origin_url)
+        })
+        .map(|asset| format!("`{}` (origin_url `{}`)", asset.path, asset.origin_url))
+        .collect();
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    Err(Report::new(TrustedServerError::Configuration {
+        message: format!(
+            "integration startup failed for `{JS_ASSET_PROXY_INTEGRATION_ID}`: assets {} have proxy = \"enabled\" in [[integrations.js_asset_proxy.assets]], but [integrations.prebid] script_patterns intercept those URLs to prevent duplicate Prebid instances; set proxy = \"disabled\" to keep Prebid's interception, set proxy = \"blocked\" to remove the script, or remove the matching pattern from [integrations.prebid] script_patterns (not recommended; may duplicate the managed bundle)",
+            conflicts.join(", ")
+        ),
+    }))
 }
 
 fn validate_enabled_integrations(
@@ -2088,6 +2182,69 @@ password = "production-admin-password-32-bytes"
         }
     }
 
+    fn with_hashed_email_endpoint(endpoint: &str) -> Settings {
+        let mut settings = valid_settings();
+        settings.publisher.domain = "publisher.example.com".to_owned();
+        settings.publisher.cookie_domain = ".publisher.example.com".to_owned();
+        settings.ec.hashed_email = Some(
+            serde_json::from_value(serde_json::json!({ "endpoint": endpoint }))
+                .expect("should parse the hashed-email source"),
+        );
+        settings
+    }
+
+    #[test]
+    fn validate_accepts_a_hashed_email_endpoint_in_the_publisher_cookie_scope() {
+        for endpoint in [
+            "https://publisher.example.com/api/user/status",
+            "https://www.publisher.example.com/api/user/status",
+            "https://ACCOUNTS.Publisher.Example.com/status",
+        ] {
+            validate_settings_for_deploy(&with_hashed_email_endpoint(endpoint))
+                .expect("should accept an endpoint the visitor's cookies are scoped to");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_a_hashed_email_endpoint_outside_the_publisher_cookie_scope() {
+        for endpoint in [
+            "https://status.vendor.example/check",
+            "https://publisher.example.com.vendor.example/check",
+            "https://evilpublisher.example.com/check",
+            "https://example-user:example-pass@www.publisher.example.com/status",
+        ] {
+            let error = validate_settings_for_deploy(&with_hashed_email_endpoint(endpoint))
+                .expect_err("should reject an endpoint that would receive cookies it should not");
+            assert!(
+                format!("{error:?}").contains("ec.hashed_email.endpoint"),
+                "should name the rejected setting: {error:?}"
+            );
+            assert!(
+                !format!("{error:?}").contains("example-pass"),
+                "should never echo the credentials: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_warns_once_about_an_out_of_scope_hashed_email_endpoint() {
+        let settings = with_hashed_email_endpoint("https://status.vendor.example/check");
+        let capture = LogCapture::start();
+
+        validate_settings_for_runtime(&settings)
+            .expect("should keep loading a live config that predates the rejection");
+
+        let records = capture.take_all();
+        let warnings: Vec<_> = records
+            .iter()
+            .filter(|record| record.message.contains("ec.hashed_email.endpoint"))
+            .collect();
+        assert!(
+            matches!(warnings.as_slice(), [record] if record.level == log::Level::Warn),
+            "should warn once about the out-of-scope endpoint"
+        );
+    }
+
     #[test]
     fn runtime_warns_once_about_origin_url_userinfo_without_echoing_it() {
         let mut settings = valid_settings();
@@ -2533,6 +2690,130 @@ password = "production-admin-password-32-bytes"
         assert!(
             message.contains("empty_assets") || message.contains("assets"),
             "error should mention the missing assets"
+        );
+    }
+
+    fn settings_with_prebid_script_asset(mode: &str) -> Settings {
+        // `valid_settings` enables `[integrations.prebid]` with the default
+        // `script_patterns`, which match `/prebid.min.js`.
+        let mut settings = valid_settings();
+        settings
+            .integrations
+            .insert_config(
+                JS_ASSET_PROXY_INTEGRATION_ID,
+                &serde_json::json!({
+                    "enabled": true,
+                    "assets": [{
+                        "path": "/assets/vendor-pb.js",
+                        "origin_url": "https://cdn.example.com/prebid.min.js",
+                        "proxy": mode
+                    }]
+                }),
+            )
+            .expect("should insert JS asset proxy config");
+        settings
+    }
+
+    #[test]
+    fn validation_rejects_enabled_js_asset_intercepted_by_prebid() {
+        let settings = settings_with_prebid_script_asset("enabled");
+
+        for result in [
+            validate_settings_for_deploy(&settings),
+            validate_settings_for_runtime(&settings),
+        ] {
+            let message = result
+                .expect_err("should reject enabled asset intercepted by Prebid")
+                .to_string();
+            assert!(
+                message.contains("[[integrations.js_asset_proxy.assets]]")
+                    && message.contains("[integrations.prebid]"),
+                "error should name both tables: {message}"
+            );
+            assert!(
+                message.contains("/assets/vendor-pb.js"),
+                "error should name the conflicting asset: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_accepts_disabled_and_blocked_js_assets_intercepted_by_prebid() {
+        for mode in ["disabled", "blocked"] {
+            let settings = settings_with_prebid_script_asset(mode);
+
+            validate_settings_for_deploy(&settings)
+                .expect("should accept non-enabled asset intercepted by Prebid");
+        }
+    }
+
+    #[test]
+    fn validation_accepts_enabled_prebid_script_asset_when_prebid_disabled() {
+        let mut settings = settings_with_prebid_script_asset("enabled");
+        settings
+            .integrations
+            .insert_config("prebid", &serde_json::json!({ "enabled": false }))
+            .expect("should insert disabled prebid config");
+
+        validate_settings_for_deploy(&settings)
+            .expect("should accept enabled asset when Prebid interception is off");
+    }
+
+    #[test]
+    fn validation_accepts_enabled_prebid_script_asset_when_js_asset_proxy_disabled() {
+        let mut settings = valid_settings();
+        settings
+            .integrations
+            .insert_config(
+                JS_ASSET_PROXY_INTEGRATION_ID,
+                &serde_json::json!({
+                    "enabled": false,
+                    "assets": [{
+                        "path": "/assets/vendor-pb.js",
+                        "origin_url": "https://cdn.example.com/prebid.min.js",
+                        "proxy": "enabled"
+                    }]
+                }),
+            )
+            .expect("should insert disabled JS asset proxy config");
+
+        validate_settings_for_deploy(&settings)
+            .expect("should accept a staged enabled asset while JS asset proxy is disabled");
+    }
+
+    #[test]
+    fn validation_reports_every_enabled_js_asset_intercepted_by_prebid() {
+        let mut settings = valid_settings();
+        settings
+            .integrations
+            .insert_config(
+                JS_ASSET_PROXY_INTEGRATION_ID,
+                &serde_json::json!({
+                    "enabled": true,
+                    "assets": [
+                        {
+                            "path": "/assets/vendor-pb.js",
+                            "origin_url": "https://cdn.example.com/prebid.js",
+                            "proxy": "enabled"
+                        },
+                        {
+                            "path": "/assets/vendor-pb-min.js",
+                            "origin_url": "https://cdn.example.com/prebid.min.js",
+                            "proxy": "enabled"
+                        }
+                    ]
+                }),
+            )
+            .expect("should insert JS asset proxy config");
+
+        let message = validate_settings_for_deploy(&settings)
+            .expect_err("should reject enabled assets intercepted by Prebid")
+            .to_string();
+
+        assert!(
+            message.contains("/assets/vendor-pb.js")
+                && message.contains("/assets/vendor-pb-min.js"),
+            "error should name every conflicting asset: {message}"
         );
     }
 

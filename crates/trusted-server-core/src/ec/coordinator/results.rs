@@ -59,7 +59,9 @@ pub enum SkipReason {
     Consent,
     /// None of its sources is due.
     NotDue,
-    /// Every due source needs input V1 never has (hashed email).
+    /// Every due source needs a hashed email, and none was available: no
+    /// `[ec.hashed_email]` endpoint is configured, the provider does not
+    /// enable the capability, or the status call gave no usable value.
     Input,
     /// The built URL is not `https` or not allowlisted.
     Destination,
@@ -71,6 +73,9 @@ pub enum SkipReason {
     /// Every source of the provider is excluded where GDPR applies; the
     /// provider's stored UIDs are removed.
     Region,
+    /// The provider makes no lookup for this request: its kind only reads
+    /// cookies, or a per-request input it needs is missing.
+    NoLookup,
 }
 
 /// One outcome per provider per navigation.
@@ -137,6 +142,7 @@ impl LookupStatus {
             Self::Skipped(SkipReason::Region) => "skipped_region",
             Self::Skipped(SkipReason::Destination) => "destination_rejected",
             Self::Skipped(SkipReason::OptedOut) => "skipped_opted_out",
+            Self::Skipped(SkipReason::NoLookup) => "skipped_no_lookup",
         }
     }
 }
