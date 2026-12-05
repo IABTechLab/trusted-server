@@ -3,10 +3,9 @@
 use serde::Deserialize;
 use trusted_server_core::ec::generation::is_valid_ec_id;
 
+use crate::ad_templates::output::escape_terminal_text;
 use crate::admin_client::{AdminClient, AdminRequest, UNAUTHORIZED_HINT};
-use crate::commands::ec::{
-    ShowArgs, json_passthrough, terminal_text, unexpected_answer, write_report,
-};
+use crate::commands::ec::{ShowArgs, json_passthrough, unexpected_answer, write_report};
 use crate::error::{CliResult, cli_error};
 
 const ADMIN_EC_PATH: &str = "/_ts/admin/ec";
@@ -85,7 +84,7 @@ pub fn run_show(args: &ShowArgs, out: &mut impl std::io::Write) -> CliResult<()>
         return cli_error(format!(
             "EC lookup failed: {}{explanation}\n{}",
             response.status,
-            terminal_text(&response.error_text())
+            escape_terminal_text(&response.error_text())
         ));
     }
 
@@ -105,10 +104,10 @@ pub fn run_show(args: &ShowArgs, out: &mut impl std::io::Write) -> CliResult<()>
 /// Render the lookup as an operator-readable summary.
 fn render(lookup: &LookupResponse) -> String {
     let mut lines = vec![
-        format!("EC ID:      {}", terminal_text(&lookup.ec_id)),
+        format!("EC ID:      {}", escape_terminal_text(&lookup.ec_id)),
         format!(
             "Store:      {} (generation {})",
-            terminal_text(&lookup.store),
+            escape_terminal_text(&lookup.store),
             lookup.generation
         ),
         format!(
@@ -121,10 +120,10 @@ fn render(lookup: &LookupResponse) -> String {
         ),
     ];
     if let Some(error) = &lookup.entry_error {
-        lines.push(format!("Entry error: {}", terminal_text(error)));
+        lines.push(format!("Entry error: {}", escape_terminal_text(error)));
     }
     if let Some(error) = &lookup.metadata_error {
-        lines.push(format!("Metadata error: {}", terminal_text(error)));
+        lines.push(format!("Metadata error: {}", escape_terminal_text(error)));
     }
 
     match &lookup.auction {
@@ -142,7 +141,7 @@ fn render(lookup: &LookupResponse) -> String {
             lines.extend(auction.skipped.iter().map(|skipped| {
                 format!(
                     "  {}: {}",
-                    terminal_text(&skipped.source_domain),
+                    escape_terminal_text(&skipped.source_domain),
                     skipped_reason(&skipped.reason)
                 )
             }));
@@ -167,13 +166,13 @@ pub(super) fn render_eids(eids: &[EidView]) -> Vec<String> {
             eid.uids.iter().map(|uid| match uid.atype {
                 Some(atype) => format!(
                     "  {}: {} (atype {atype})",
-                    terminal_text(&eid.source),
-                    terminal_text(&uid.id)
+                    escape_terminal_text(&eid.source),
+                    escape_terminal_text(&uid.id)
                 ),
                 None => format!(
                     "  {}: {}",
-                    terminal_text(&eid.source),
-                    terminal_text(&uid.id)
+                    escape_terminal_text(&eid.source),
+                    escape_terminal_text(&uid.id)
                 ),
             })
         })
@@ -186,7 +185,7 @@ fn skipped_reason(reason: &str) -> String {
         "empty_uid" => "the stored UID is empty",
         "not_in_registry" => "no configured partner has this source domain",
         "bidstream_disabled" => "the partner has bidstream_enabled = false",
-        _ => return terminal_text(reason).into_owned(),
+        _ => return escape_terminal_text(reason).into_owned(),
     };
     format!("{reason} ({explanation})")
 }
@@ -285,16 +284,16 @@ mod tests {
             "id", "store", "entry", "metadata", "source", "skipped", "reason",
         ] {
             assert!(
-                report.contains(&format!("{prefix}\\nforged")),
+                report.contains(&format!("{prefix}\\u{{000A}}forged")),
                 "should keep {prefix} on one display line, got: {report:?}"
             );
         }
         assert!(
-            report.contains(r"uid\u{1b}[2J\r\n\t\u{7f}\u{85} (atype 1)"),
+            report.contains(r"uid\u{001B}[2J\u{000D}\u{000A}\u{0009}\u{007F}\u{0085} (atype 1)"),
             "should escape C0, DEL, and C1 controls, got: {report:?}"
         );
         assert!(
-            report.contains(r"other\u{1b}[H"),
+            report.contains(r"other\u{001B}[H"),
             "should escape UIDs without an atype, got: {report:?}"
         );
     }

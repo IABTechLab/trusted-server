@@ -483,7 +483,9 @@ fn eids_escapes_cookie_controls_through_the_real_admin_handler() {
 
     outcome.expect("should inspect a valid encoded cookie");
     assert!(
-        rendered.contains(r"example.com\u{1b}[2J\nsource: uid\u{1b}[H\nforged (atype 1)"),
+        rendered.contains(
+            r"example.com\u{001B}[2J\u{000A}source: uid\u{001B}[H\u{000A}forged (atype 1)"
+        ),
         "should render decoded values as text, got: {rendered:?}"
     );
     assert!(
@@ -507,7 +509,7 @@ fn both_commands_escape_control_characters_in_refusal_messages() {
             let (outcome, rendered) = run_to_string(command);
             let error = outcome.expect_err("should report the refusal");
             assert!(
-                error.contains(r"refused\u{1b}[2J\nforged"),
+                error.contains(r"refused\u{001B}[2J\u{000A}forged"),
                 "should escape server text before logging, got: {error:?}"
             );
             assert!(rendered.is_empty(), "should print no success report");

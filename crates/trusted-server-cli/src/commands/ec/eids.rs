@@ -4,11 +4,10 @@ use serde::Deserialize;
 use trusted_server_core::constants::COOKIE_TS_EIDS;
 use trusted_server_core::ec::sharedid::LEGACY_SHAREDID_COOKIE;
 
+use crate::ad_templates::output::escape_terminal_text;
 use crate::admin_client::{AdminClient, AdminRequest, UNAUTHORIZED_HINT};
 use crate::commands::ec::show::{EidView, render_eids};
-use crate::commands::ec::{
-    EidsArgs, json_passthrough, terminal_text, unexpected_answer, write_report,
-};
+use crate::commands::ec::{EidsArgs, json_passthrough, unexpected_answer, write_report};
 use crate::error::{CliResult, cli_error};
 
 const ADMIN_EIDS_PATH: &str = "/_ts/admin/eids";
@@ -66,7 +65,7 @@ pub fn run_eids(args: &EidsArgs, out: &mut impl std::io::Write) -> CliResult<()>
         return cli_error(format!(
             "EIDs preview failed: {}{explanation}\n{}",
             response.status,
-            terminal_text(&response.error_text())
+            escape_terminal_text(&response.error_text())
         ));
     }
 
@@ -120,7 +119,7 @@ fn cookie_header(ts_eids: Option<&str>, shared_id: Option<&str>) -> CliResult<St
 fn render(preview: &EidsResponse) -> String {
     let ts_eids = match (preview.cookie_present, &preview.parse_error, &preview.eids) {
         (false, _, _) => "not received by the service".to_owned(),
-        (true, Some(error), _) => format!("received, not parsed: {}", terminal_text(error)),
+        (true, Some(error), _) => format!("received, not parsed: {}", escape_terminal_text(error)),
         (true, None, eids) => format!(
             "received, {} EID source(s) parsed",
             eids.as_ref().map_or(0, Vec::len)
@@ -153,8 +152,8 @@ fn render(preview: &EidsResponse) -> String {
     lines.extend(preview.ingest.matched.iter().map(|matched| {
         format!(
             "  {}: {}",
-            terminal_text(&matched.source_domain),
-            terminal_text(&matched.uid)
+            escape_terminal_text(&matched.source_domain),
+            escape_terminal_text(&matched.uid)
         )
     }));
     lines.push(String::new());
@@ -165,7 +164,7 @@ fn render(preview: &EidsResponse) -> String {
     lines.extend(preview.ingest.unmatched.iter().map(|dropped| {
         format!(
             "  {}: {}",
-            terminal_text(&dropped.source),
+            escape_terminal_text(&dropped.source),
             unmatched_reason(&dropped.reason)
         )
     }));
@@ -187,7 +186,7 @@ fn unmatched_reason(reason: &str) -> String {
     let explanation = match reason {
         "no_partner" => "no configured partner recognizes this source",
         "no_valid_uid" => "every UID is empty or exceeds the storage limit",
-        _ => return terminal_text(reason).into_owned(),
+        _ => return escape_terminal_text(reason).into_owned(),
     };
     format!("{reason} ({explanation})")
 }
@@ -290,7 +289,7 @@ mod tests {
 
         assert!(
             report.contains(
-                r"received, not parsed: failed to parse ts-eids cookie: bad base64\u{1b}[2J\nforged"
+                r"received, not parsed: failed to parse ts-eids cookie: bad base64\u{001B}[2J\u{000A}forged"
             ),
             "should escape diagnostic text, got: {report:?}"
         );
@@ -316,11 +315,11 @@ mod tests {
         let report = render(&preview);
 
         assert!(
-            report.contains(r"matched\nforged: uid\u{1b}[2J"),
+            report.contains(r"matched\u{000A}forged: uid\u{001B}[2J"),
             "should escape both matched fields, got: {report:?}"
         );
         assert!(
-            report.contains(r"unmatched\nforged: reason\nforged"),
+            report.contains(r"unmatched\u{000A}forged: reason\u{000A}forged"),
             "should escape both unmatched fields, got: {report:?}"
         );
     }
