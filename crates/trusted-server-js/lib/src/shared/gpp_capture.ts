@@ -44,8 +44,9 @@ export class GppConsentCapture {
   /**
    * @param target Window carrying `__gpp`.
    * @param onConsent Called with each valid snapshot from a ready CMP.
-   * @param onUnavailable Called only when a ready or loaded CMP holds no valid
-   *   GPP data, a GPP command fails or throws, or the API is removed.
+   * @param onUnavailable Called only when a ready or loaded CMP holds no
+   *   cookie-safe GPP string, a GPP command fails or throws, or the API is
+   *   removed. A valid string with unusable sections is reported without them.
    */
   constructor(
     private readonly target: GppWindow,
@@ -240,19 +241,17 @@ export class GppConsentCapture {
   }
 
   private consume(data: Record<string, unknown>): void {
-    if (
-      !isCookieSafeGppString(data.gppString) ||
-      !Array.isArray(data.applicableSections) ||
-      data.applicableSections.length === 0 ||
-      !data.applicableSections.every(isApplicableGppSection)
-    ) {
+    if (!isCookieSafeGppString(data.gppString)) {
       this.onUnavailable();
       return;
     }
-    this.onConsent({
-      gppString: data.gppString,
-      applicableSections: [...data.applicableSections] as number[],
-    });
+    // Absent, empty or out-of-range sections name no governing section, but
+    // the string is still the CMP's reading: report it without sections, so
+    // the server uses the sections in the GPP header.
+    const sections = data.applicableSections;
+    const applicableSections =
+      Array.isArray(sections) && sections.every(isApplicableGppSection) ? [...sections] : [];
+    this.onConsent({ gppString: data.gppString, applicableSections });
   }
 
   private unsubscribe(): void {
