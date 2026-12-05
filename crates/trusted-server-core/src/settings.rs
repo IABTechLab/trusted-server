@@ -85,12 +85,13 @@ pub struct Publisher {
     /// rather than replaced with a 5xx.
     ///
     /// The async HTML EOF driver also caps cumulative raw and decoded input on
-    /// every adapter. Other buffered responses use the post-rewrite output cap.
-    /// There it additionally bounds how much decoded gzip output may sit in the
-    /// heap at once, so a bomb is rejected mid-decode instead of after its full
-    /// expansion; that bound is per-step, never cumulative, so a gzip-encoded
-    /// body is judged by the same post-rewrite total as an identity, deflate or
-    /// brotli one.
+    /// every adapter. Other buffered responses cap cumulative raw and decoded
+    /// origin input too, at the adapter's input cap where the adapter collects
+    /// the origin body before egress and at this value otherwise, and then cap
+    /// the post-rewrite output at this value. The decoded total is charged
+    /// during decompression, so a bomb is rejected mid-decode instead of after
+    /// its full expansion, and a body whose decoded size exceeds the input cap
+    /// fails even when the rewrite would shrink it.
     ///
     /// Must be at least 1: a zero-byte cap fails every non-empty buffered
     /// publisher response at request time, so it is rejected at config
