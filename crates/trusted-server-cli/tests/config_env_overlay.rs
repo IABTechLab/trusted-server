@@ -809,7 +809,7 @@ placement_id = 14
 hashed_email = { enabled = true, path = ".liveramp" }
 
 [ec.hashed_email]
-endpoint = "https://www.example.com/api/user/status"
+endpoint = "https://localhost/api/user/status"
 "#,
     );
     fs::write(&project.config_path, config).expect("should write enabled provider config");

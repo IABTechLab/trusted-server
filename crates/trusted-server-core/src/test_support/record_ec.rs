@@ -23,12 +23,12 @@ use crate::platform::GeoInfo;
 ///
 /// # Panics
 /// Panics if a lifecycle assertion or provider operation fails.
-pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(p: &Store) {
+pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(store: &Store) {
     let ec = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Ab1234";
     let settings = nextjs_auction::settings();
     let origin = NextJsAuctionOrigin::default();
     let services = nextjs_auction::services(&origin);
-    let graph = KvIdentityGraph::new(p.clone());
+    let graph = KvIdentityGraph::new(store.clone());
     graph
         .create(ec, &KvEntry::minimal("initial.example", "initial-uid", 1))
         .await
@@ -39,20 +39,28 @@ pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(p: &
     );
     assert_eq!(
         first.expect("should merge first concurrent UID"),
-        UpsertResult::Written
+        UpsertResult::Written,
+        "should write the first concurrent UID"
     );
     assert_eq!(
         second.expect("should merge second concurrent UID"),
-        UpsertResult::Written
+        UpsertResult::Written,
+        "should write the second concurrent UID"
     );
     let (merged, _) = graph
         .get(ec)
         .await
         .expect("should read merged graph")
         .expect("should retain merged graph");
-    assert_eq!(merged.ids["first.example"].uid, "first-uid");
-    assert_eq!(merged.ids["second.example"].uid, "second-uid");
-    let before_withdrawal = p
+    assert_eq!(
+        merged.ids["first.example"].uid, "first-uid",
+        "should keep the first concurrent UID after both merges"
+    );
+    assert_eq!(
+        merged.ids["second.example"].uid, "second-uid",
+        "should keep the second concurrent UID after both merges"
+    );
+    let before_withdrawal = store
         .lookup(ec)
         .await
         .expect("should read pre-withdrawal row")
@@ -94,37 +102,49 @@ pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(p: &
         ),
         graph.upsert_partner_id_if_exists(ec, "late.example", "late-uid"),
     );
-    assert!(matches!(
-        raced.expect("should resolve partner update racing withdrawal"),
-        UpsertResult::Written | UpsertResult::ConsentWithdrawn
-    ));
+    assert!(
+        matches!(
+            raced.expect("should resolve partner update racing withdrawal"),
+            UpsertResult::Written | UpsertResult::ConsentWithdrawn
+        ),
+        "should either land the racing UID before withdrawal or refuse it after"
+    );
     let (tombstone, _) = graph
         .get(ec)
         .await
         .expect("should read authoritative tombstone")
         .expect("should retain tombstone");
-    assert!(!tombstone.consent.ok);
-    assert!(tombstone.ids.is_empty());
+    assert!(
+        !tombstone.consent.ok,
+        "should store a withdrawal tombstone after the GPC withdrawal"
+    );
+    assert!(
+        tombstone.ids.is_empty(),
+        "should drop every partner UID from the tombstone, the racing one included"
+    );
     assert_eq!(
         graph
             .upsert_partner_id_if_exists(ec, "late.example", "retry-uid")
             .await
             .expect("should reject post-withdrawal UID"),
-        UpsertResult::ConsentWithdrawn
+        UpsertResult::ConsentWithdrawn,
+        "should refuse a partner UID after withdrawal"
     );
     assert_eq!(
-        p.insert(
-            ec,
-            EcKvWrite {
-                body: stale_body,
-                metadata: stale_meta,
-                ttl: Duration::from_secs(60),
-                mode: EcKvWriteMode::IfGenerationMatch(before_withdrawal.generation)
-            }
-        )
-        .await
-        .expect("should reject stale pre-withdrawal CAS"),
-        EcKvWriteOutcome::PreconditionFailed
+        store
+            .insert(
+                ec,
+                EcKvWrite {
+                    body: stale_body,
+                    metadata: stale_meta,
+                    ttl: Duration::from_secs(60),
+                    mode: EcKvWriteMode::IfGenerationMatch(before_withdrawal.generation)
+                }
+            )
+            .await
+            .expect("should reject stale pre-withdrawal CAS"),
+        EcKvWriteOutcome::PreconditionFailed,
+        "should refuse a stale pre-withdrawal write over the tombstone"
     );
     assert!(
         response

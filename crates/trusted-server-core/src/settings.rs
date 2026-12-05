@@ -106,12 +106,13 @@ pub struct Publisher {
     /// rather than replaced with a 5xx.
     ///
     /// The async HTML EOF driver also caps cumulative raw and decoded input on
-    /// every adapter. Other buffered responses use the post-rewrite output cap.
-    /// There it additionally bounds how much decoded gzip output may sit in the
-    /// heap at once, so a bomb is rejected mid-decode instead of after its full
-    /// expansion; that bound is per-step, never cumulative, so a gzip-encoded
-    /// body is judged by the same post-rewrite total as an identity, deflate or
-    /// brotli one.
+    /// every adapter. Other buffered responses cap cumulative raw and decoded
+    /// origin input too, at the adapter's input cap where the adapter collects
+    /// the origin body before egress and at this value otherwise, and then cap
+    /// the post-rewrite output at this value. The decoded total is charged
+    /// during decompression, so a bomb is rejected mid-decode instead of after
+    /// its full expansion, and a body whose decoded size exceeds the input cap
+    /// fails even when the rewrite would shrink it.
     ///
     /// Must be at least 1: a zero-byte cap fails every non-empty buffered
     /// publisher response at request time, so it is rejected at config
@@ -823,9 +824,10 @@ pub enum BrowserGate {
     /// and Axum with `EdgeZero`'s trusted JA4 proxy header, supply trusted JA4
     /// today; other adapters create no identity under this rule.
     ///
-    /// This gates creation only: what an adapter does with an existing EC that
-    /// fails the rule differs (Axum drops its graph for the request; Fastly
-    /// keeps it).
+    /// This gates creation only. Fastly and Axum keep the identity graph for an
+    /// existing EC that fails the rule, so reads still see a consented row,
+    /// and gate that request's store writes on the same rule; a consent
+    /// withdrawal is still written.
     Strict,
 }
 
@@ -887,7 +889,9 @@ pub struct ProviderSecrets {
 #[validate(schema(function = validate_hashed_email_request, skip_on_field_errors = false))]
 pub struct HashedEmailSource {
     /// Status endpoint; must be `https` with a host. Called with `method`,
-    /// the visitor's whole `Cookie` header and the configured `headers`.
+    /// the visitor's whole `Cookie` header and the configured `headers`, so
+    /// deploy validation also requires its host to be `publisher.domain` or a
+    /// subdomain, and the URL to carry no username or password.
     #[validate(custom(function = HashedEmailSource::validate_endpoint))]
     pub endpoint: String,
     /// HTTP method of the status call, `GET` (default) or `POST`.
@@ -934,7 +938,8 @@ pub enum HashedEmailMethod {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum HashedEmailHeader {
-    /// A fixed value.
+    /// A fixed value. It is stored in plain app config, with no secret-store
+    /// reference, so it must never carry a credential.
     Value(String),
     /// The value of the visitor's cookie `cookie`, unquoted.
     Cookie {
