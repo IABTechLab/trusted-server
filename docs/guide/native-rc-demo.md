@@ -192,7 +192,7 @@ located country/subdivision supplies one request-local snapshot to Core and
 response finalization. Missing detail is absent rather than empty text or zero
 coordinates. Complete populated Geo fields retain their existing flat wire
 names. Unselected, untrusted and unavailable outcomes supply no location.
-Country-only US geography retains Core's existing non-regulated fallback; missing
+Country-only US geography uses Core's strict US rules (`UsState("US")`); missing
 geography remains Unknown. Configured GDPR countries and US privacy states keep
 their existing consent rules. This extraction does not change TCF/GPC/identity
 policy.
@@ -209,6 +209,14 @@ renders outside the router carries no Geo/TS headers. Pre-admission failures
 have no managed outcome. The selected serving
 provider is protected CloudFront, not the standalone EdgeZero KV Geo prototype. No
 Geo database, remote lookup or licensed data is imported.
+
+The KV Geo prototype is a development build, not a supported serving provider.
+The `geo-kv` feature, which also enables `celld-kv`, compiles it in. With no TS
+boot profile, `EDGEZERO__ADAPTER__GEO__PROVIDER=kv` selects it, with EdgeZero's
+`EDGEZERO__ADAPTER__GEO__STORE_ID=geo_index`, `PIN`, `READER_IP`,
+`LOOKUP_TIMEOUT_MS` and `MAX_IN_FLIGHT` settings under the same prefix. The app
+then declares a `geo_index` KV store, which `edgezero.toml` does not list, so
+bind it outside the manifest.
 
 The TS boot profile is temporary on this RC baseline. Completing issue #1529
 requires the production startup from #1573 and EdgeZero's manifest Geo binding
