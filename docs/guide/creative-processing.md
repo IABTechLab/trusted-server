@@ -939,7 +939,7 @@ Each integration is built as a separate IIFE at compile time (into Cargo's `OUT_
 
 - `tsjs-core.js` — Core API (always included)
 - `tsjs-creative.js` — Creative click-guard and tracking
-- Prebid is built externally with `build-prebid-external.mjs` and served through `/integrations/prebid/bundle.js`
+- `ts prebid client` prepends `tsjs-prebid.js` to the publisher's Prebid script; TS serves that combined asset through `/integrations/prebid/bundle.js`
 - `tsjs-lockr.js`, `tsjs-permutive.js`, `tsjs-didomi.js`, `tsjs-datadome.js`, `tsjs-testlight.js` — Other integrations
 
 At runtime, the server concatenates `tsjs-core.js` + the modules for enabled integrations.

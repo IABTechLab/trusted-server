@@ -8,10 +8,8 @@
  *   tsjs-core.js          — core API (always included)
  *   tsjs-<integration>.js — one per discovered integration
  *
- * The prebid integration builds here as the tsjs shim only — Prebid.js itself
- * is never bundled into tsjs. Use build-prebid-external.mjs to generate the
- * pure Prebid.js external bundle (core + adapters + user ID modules) that the
- * shim requires at runtime via integrations.prebid.external_bundle_url.
+ * The prebid asset is the installer only. The CLI prepends it to a publisher
+ * Prebid.js script; the server does not serve it as a separate TSJS module.
  *
  * The Rust build script passes `--out-dir` with a private directory under
  * Cargo's OUT_DIR, so concurrent cargo builds never share (or clean) the same

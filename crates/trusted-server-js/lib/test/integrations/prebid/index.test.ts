@@ -16,32 +16,15 @@ function apsRenderer() {
   };
 }
 
-/**
- * Default external-bundle manifest for tests. Mirrors what the real external
- * Prebid.js bundle stamps on `window.__tsjs_prebid_bundle` (see
- * build-prebid-external.mjs). Individual tests override and restore it.
- */
-const DEFAULT_BUNDLE_MANIFEST = {
-  schemaVersion: 1,
-  modules: {
-    bidder: [
-      'rubiconBidAdapter',
-      'openxBidAdapter',
-      'exampleBrowserBidAdapter',
-      'appnexusBidAdapter',
-    ],
-    userId: ['sharedIdSystem'],
-    analytics: [],
-  },
-  runtimeCodes: {
-    bidder: ['rubicon', 'openx', 'exampleBrowser', 'appnexus'],
-    analytics: [],
-  },
-};
+// Exact stems recorded by a publisher build with these modules loaded.
+const INSTALLED_MODULES = [
+  'userId',
+  'sharedIdSystem',
+  'identityLinkIdSystem',
+  'consentManagementTcf',
+  'tcfControl',
+];
 
-// A managed User ID entry is operator configuration, forwarded verbatim. The
-// module named here is sample data: nothing in the shim or the server knows
-// which identity vendor `identityLink` belongs to.
 const MANAGED_USER_ID = {
   name: 'identityLink',
   params: { pid: '999', notUse3P: false },
@@ -196,7 +179,6 @@ interface PrebidTestWindow {
   googletag?: TestGoogletag;
   __tsjs_prebid?: InjectedPrebidTestConfig;
   __tsjsPrebidShimInstalled?: boolean;
-  __tsjs_prebid_bundle?: unknown;
   __tsjs_prebid_diagnostics?: {
     userIdModules?: {
       includedModules: string[];
@@ -283,6 +265,8 @@ const {
     registerBidAdapter: typeof mockRegisterBidAdapter;
     getUserIdsAsEids: typeof mockGetUserIdsAsEids;
     getConfig: typeof mockGetConfig;
+    installedModules?: unknown;
+    que: Array<() => void>;
     removeAdUnit: ReturnType<typeof vi.fn>;
     markWinningBidAsUsed: typeof mockMarkWinningBidAsUsed;
     adUnits: TestAdUnit[];
@@ -305,30 +289,8 @@ const {
     cmd: [] as Array<() => void>,
   };
 
-  // Install the mock global BEFORE the shim module evaluates — the shim
-  // captures `window.pbjs` at module scope.
-  const w = globalThis.window as unknown as {
-    pbjs?: unknown;
-    __tsjs_prebid_bundle?: unknown;
-  };
-  w.pbjs = mockPbjs;
-  w.__tsjs_prebid_bundle = {
-    schemaVersion: 1,
-    modules: {
-      bidder: [
-        'rubiconBidAdapter',
-        'openxBidAdapter',
-        'exampleBrowserBidAdapter',
-        'appnexusBidAdapter',
-      ],
-      userId: ['sharedIdSystem'],
-      analytics: [],
-    },
-    runtimeCodes: {
-      bidder: ['rubicon', 'openx', 'exampleBrowser', 'appnexus'],
-      analytics: [],
-    },
-  };
+  // The installer reads the live publisher global when its IIFE runs.
+  (globalThis.window as unknown as { pbjs?: unknown }).pbjs = mockPbjs;
 
   return {
     mockSetConfig,
@@ -373,15 +335,18 @@ import { installTraceRuntime } from '../../../src/trace/runtime';
 import { gptTransport } from '../../trace/gpt-fixtures';
 import { SLOT_TOKEN } from '../../trace/fixtures';
 
-// installPrebidNpm is a per-page no-op once the sentinel is set (the module
-// self-init above already set it), so every test starts from a clean page.
+// Each test gets a new page's installation state.
 beforeEach(() => {
   delete testWindow.__tsjsPrebidShimInstalled;
   mockPbjs.setConfig = mockSetConfig;
   mockPbjs.mergeConfig = mockMergeConfig;
-  mockPbjs.processQueue = mockProcessQueue;
+  mockPbjs.installedModules = [...INSTALLED_MODULES];
   delete mockPbjs['__tsManagedUserIdsSetConfigInstalled'];
 });
+
+function runPublisherQueue() {
+  for (const callback of mockPbjs.que.splice(0)) callback();
+}
 
 describe('prebid/collectBidders', () => {
   it('returns empty array for empty ad units', () => {
@@ -589,7 +554,6 @@ describe('prebid/installPrebidNpm', () => {
     mockGetUserIdsAsEids.mockReturnValue([]);
     mockGetConfig.mockReset();
     document.cookie = 'ts-eids=; Path=/; Max-Age=0';
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
     delete testWindow.__tsjs_prebid;
     delete testWindow.__tsjs_prebid_diagnostics;
     delete testWindow.__tcfapi;
@@ -1005,9 +969,47 @@ describe('prebid/installPrebidNpm', () => {
     );
   });
 
-  it('calls processQueue after configuration', () => {
+  it('leaves processing the queue to the publisher bundle', () => {
+    const callback = vi.fn();
+    mockPbjs.que.push(callback);
+
     installPrebidNpm();
-    expect(mockProcessQueue).toHaveBeenCalledTimes(1);
+
+    expect(mockProcessQueue).not.toHaveBeenCalled();
+    expect(callback).not.toHaveBeenCalled();
+    expect(mockPbjs.que).toEqual([callback]);
+  });
+
+  it('keeps hooks added after installation on the original requestBids chain', () => {
+    const hooks = new Set<() => void>();
+    const original = Object.assign(
+      vi.fn(() => hooks.forEach((hook) => hook())),
+      {
+        before: vi.fn((hook: () => void) => hooks.add(hook)),
+        after: vi.fn((hook: () => void) => hooks.add(hook)),
+        getHooks: vi.fn(() => [...hooks]),
+        removeAll: vi.fn(() => hooks.clear()),
+      }
+    );
+    mockPbjs.requestBids = original;
+    installPrebidNpm();
+
+    const wrapped = mockPbjs.requestBids as typeof original;
+    const beforeHook = vi.fn();
+    const afterHook = vi.fn();
+    wrapped.before(beforeHook);
+    wrapped.after(afterHook);
+    expect(wrapped.getHooks()).toEqual([beforeHook, afterHook]);
+    wrapped();
+
+    expect(beforeHook).toHaveBeenCalledTimes(1);
+    expect(afterHook).toHaveBeenCalledTimes(1);
+    expect(original).toHaveBeenCalledTimes(1);
+    expect(original.mock.contexts).toEqual([mockPbjs]);
+
+    wrapped.removeAll();
+    expect(wrapped.getHooks()).toEqual([]);
+    expect(original.removeAll.mock.contexts).toEqual([original]);
   });
 
   it('leaves the public config APIs unchanged when no User IDs are managed', () => {
@@ -1022,7 +1024,7 @@ describe('prebid/installPrebidNpm', () => {
     expect(mockSetConfig.mock.calls.some(([value]) => value?.userSync?.userIds)).toBe(false);
   });
 
-  it('activates IAB GDPR consent before managed User IDs and the publisher queue', () => {
+  it('activates IAB GDPR consent before seeding managed User IDs', () => {
     testWindow.__tcfapi = terminalCmp();
     testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID] };
     mockGetConfig.mockImplementation((key?: string) =>
@@ -1042,9 +1044,6 @@ describe('prebid/installPrebidNpm', () => {
       consentManagement: { gdpr: { cmpApi: 'iab' } },
     });
     expect(consentCallIndex).toBeLessThan(managedCallIndex);
-    expect(mockSetConfig.mock.invocationCallOrder[consentCallIndex]).toBeLessThan(
-      mockProcessQueue.mock.invocationCallOrder[0]
-    );
   });
 
   it('does not activate managed consent without a callable TCF API', () => {
@@ -1574,11 +1573,9 @@ describe('prebid/installPrebidNpm', () => {
       key === 'userSync.userIds' ? [] : undefined
     );
     mockPbjs.que = [() => mockPbjs.setConfig({ consentManagement: queuedConsent })];
-    mockProcessQueue.mockImplementation(() => {
-      for (const callback of mockPbjs.que.splice(0)) callback();
-    });
 
     installPrebidNpm();
+    runPublisherQueue();
     mockPbjs.mergeConfig({ consentManagement: lateConsent });
 
     expect(mockSetConfig).toHaveBeenCalledWith({ consentManagement: queuedConsent });
@@ -1970,19 +1967,6 @@ describe('prebid/installPrebidNpm', () => {
     ]);
   });
 
-  it('installs the managed entry before processing the publisher queue', () => {
-    // Managed seeding waits for a settled CMP result; this CMP answers.
-    testWindow.__tcfapi = terminalCmp();
-    testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID] };
-
-    installPrebidNpm();
-
-    const managedCallOrder = mockSetConfig.mock.invocationCallOrder.find(
-      (_, index) => mockSetConfig.mock.calls[index][0]?.userSync?.userIds
-    );
-    expect(managedCallOrder).toBeLessThan(mockProcessQueue.mock.invocationCallOrder[0]);
-  });
-
   it('normalizes queued User ID config before a queued auction observes it', () => {
     // Managed seeding waits for a settled CMP result; this CMP answers.
     testWindow.__tcfapi = terminalCmp();
@@ -2004,11 +1988,8 @@ describe('prebid/installPrebidNpm', () => {
         observedUserIds = mockSetConfig.mock.calls.at(-1)?.[0]?.userSync?.userIds;
       },
     ];
-    mockProcessQueue.mockImplementation(() => {
-      for (const callback of mockPbjs.que.splice(0)) callback();
-    });
-
     installPrebidNpm();
+    runPublisherQueue();
 
     expect(observedUserIds).toEqual([{ name: 'sharedId' }, EXPECTED_MANAGED_USER_ID]);
     const queuedConfig = mockSetConfig.mock.calls.at(-1)?.[0];
@@ -2016,7 +1997,7 @@ describe('prebid/installPrebidNpm', () => {
     expect(queuedConfig.auctionOptions).toEqual({ suppressStaleRender: true });
   });
 
-  it('normalizes publisher identityLink updates after processQueue', () => {
+  it('normalizes publisher identityLink updates after installation', () => {
     // Managed seeding waits for a settled CMP result; this CMP answers.
     testWindow.__tcfapi = terminalCmp();
     testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID] };
@@ -2052,11 +2033,8 @@ describe('prebid/installPrebidNpm', () => {
           },
         }),
     ];
-    mockProcessQueue.mockImplementation(() => {
-      for (const callback of mockPbjs.que.splice(0)) callback();
-    });
-
     installPrebidNpm();
+    runPublisherQueue();
 
     expect(mockMergeConfig.mock.calls.at(-1)?.[0].userSync.userIds).toEqual([
       { name: 'sharedId' },
@@ -2114,30 +2092,42 @@ describe('prebid/installPrebidNpm', () => {
     ]);
   });
 
-  it('skips seeding the managed entry when getConfig is unavailable', () => {
-    // Managed seeding waits for a settled CMP result; this CMP answers.
-    testWindow.__tcfapi = terminalCmp();
-    // Seeding needs the effective User ID entries. Without getConfig they
-    // cannot be read, and installing the managed entry alone would silently
-    // drop every publisher-configured module.
-    const errorSpy = vi.spyOn(log, 'error').mockImplementation(() => {});
-    testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID] };
-    delete (mockPbjs as { getConfig?: unknown }).getConfig;
+  it.each(['registerBidAdapter', 'requestBids', 'setConfig', 'getConfig'] as const)(
+    'declines installation before any mutation when %s is missing',
+    (api) => {
+      const errorSpy = vi.spyOn(log, 'error').mockImplementation(() => {});
+      const original = mockPbjs[api];
+      const originalMergeConfig = mockPbjs.mergeConfig;
+      testWindow.__tcfapi = terminalCmp();
+      testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID] };
+      Reflect.deleteProperty(mockPbjs, api);
 
-    expect(() => installPrebidNpm()).not.toThrow();
+      try {
+        installPrebidNpm();
 
-    expect(mockSetConfig.mock.calls.some(([value]) => value?.userSync?.userIds)).toBe(false);
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[tsjs-prebid] window.pbjs.getConfig is unavailable; managed User ID entries not seeded'
-    );
+        expect(mockRegisterBidAdapter).not.toHaveBeenCalled();
+        expect(mockSetConfig).not.toHaveBeenCalled();
+        expect(mockPbjs.mergeConfig).toBe(originalMergeConfig);
+        expect(testWindow.__tcfapi).not.toHaveBeenCalled();
+        expect(testWindow.__tsjsPrebidShimInstalled).toBeUndefined();
+        expect(errorSpy).toHaveBeenCalledWith(
+          `[tsjs-prebid] window.pbjs is missing required Prebid APIs: ${api}`
+        );
+      } finally {
+        Reflect.set(mockPbjs, api, original);
+      }
+    }
+  );
 
-    // The wrappers are still installed, so the next publisher userIds call
-    // still gets the managed entry.
-    mockPbjs.setConfig({ userSync: { userIds: [{ name: 'sharedId' }] } });
-    expect(mockSetConfig.mock.calls.at(-1)?.[0].userSync.userIds).toEqual([
-      { name: 'sharedId' },
-      EXPECTED_MANAGED_USER_ID,
-    ]);
+  it('does not publish readiness or wrap requestBids before configuration succeeds', () => {
+    mockSetConfig.mockImplementationOnce(() => {
+      expect(testWindow.__tsjsPrebidShimInstalled).toBeUndefined();
+      throw new Error('fixture config failure');
+    });
+
+    expect(() => installPrebidNpm()).toThrow('fixture config failure');
+    expect(mockPbjs.requestBids).toBe(mockRequestBids);
+    expect(testWindow.__tsjsPrebidShimInstalled).toBeUndefined();
   });
 
   it('continues installation when reading effective User ID entries throws', () => {
@@ -2154,7 +2144,6 @@ describe('prebid/installPrebidNpm', () => {
 
     expect(mockSetConfig.mock.calls.some(([value]) => value?.userSync?.userIds)).toBe(false);
     expect(mockRegisterBidAdapter).toHaveBeenCalledTimes(1);
-    expect(mockProcessQueue).toHaveBeenCalledTimes(1);
     expect(errorSpy).toHaveBeenCalledWith(
       '[tsjs-prebid] effective User ID entries could not be read; managed User ID entries not seeded',
       expect.any(Error)
@@ -2214,7 +2203,7 @@ describe('prebid/installPrebidNpm', () => {
     // the page. A shallow copy would leave nested params shared with
     // window.__tsjs_prebid and with every other entry built from it.
     const nestedManagedUserId = {
-      name: 'exampleId',
+      name: 'identityLink',
       params: { pid: '999', ext: { segments: ['a'] } },
     };
     testWindow.__tsjs_prebid = { managedUserIds: [nestedManagedUserId] };
@@ -2232,99 +2221,78 @@ describe('prebid/installPrebidNpm', () => {
     expect(nestedManagedUserId.params.ext.segments).toEqual(['a']);
   });
 
-  it('reports identityLink missing when its bundle module is absent', () => {
-    testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID] };
-    testWindow.__tsjs_prebid_bundle = {
-      ...DEFAULT_BUNDLE_MANIFEST,
-      modules: { ...DEFAULT_BUNDLE_MANIFEST.modules, userId: [] },
-    };
-    mockGetConfig.mockImplementation((key?: string) =>
-      key === 'userSync.userIds' ? [EXPECTED_MANAGED_USER_ID] : {}
+  it.each(['userId', 'consentManagementTcf', 'tcfControl', 'identityLinkIdSystem'])(
+    'does not modify consent or publisher User ID config without %s',
+    (missing) => {
+      mockPbjs.installedModules = INSTALLED_MODULES.filter((module) => module !== missing);
+      const publisherConfig = {
+        userSync: { userIds: [{ name: 'identityLink', params: { pid: 'publisher' } }] },
+      };
+      testWindow.__tcfapi = terminalCmp();
+      testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID] };
+      const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+
+      installPrebidNpm();
+
+      expect(mockSetConfig).toHaveBeenCalledExactlyOnceWith({ debug: false });
+      expect(testWindow.__tcfapi).not.toHaveBeenCalled();
+      expect(mockPbjs.setConfig).toBe(mockSetConfig);
+      expect(mockPbjs.mergeConfig).toBe(mockMergeConfig);
+      mockPbjs.setConfig(publisherConfig);
+      expect(mockSetConfig.mock.calls.at(-1)?.[0]).toBe(publisherConfig);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(missing));
+    }
+  );
+
+  it('manages only verified providers and leaves private publisher User IDs alone', () => {
+    const sharedIdAlias = { ...MANAGED_USER_ID, name: 'PUBCOMMONID' };
+    const unknown = { ...MANAGED_USER_ID, name: 'privatePublisherId' };
+    const publisherIds = [
+      { name: 'sharedId' },
+      { name: 'identityLink', params: { pid: 'publisher' } },
+      { name: 'privatePublisherId', params: { pid: 'publisher' } },
+    ];
+    mockPbjs.installedModules = INSTALLED_MODULES.filter(
+      (module) => module !== 'identityLinkIdSystem'
     );
+    mockGetConfig.mockImplementation((key?: string) =>
+      key === 'userSync.userIds' ? publisherIds : undefined
+    );
+    testWindow.__tcfapi = terminalCmp();
+    testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID, sharedIdAlias, unknown] };
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
 
     installPrebidNpm();
 
-    expect(testWindow.__tsjs_prebid_diagnostics.userIdModules).toEqual({
-      includedModules: [],
-      configuredUserIdNames: ['identityLink'],
+    const seed = mockSetConfig.mock.calls.find(([value]) => value?.userSync?.userIds);
+    expect(seed?.[0].userSync.userIds).toEqual([...publisherIds.slice(1), sharedIdAlias]);
+    expect(testWindow.__tsjs_prebid_diagnostics?.userIdModules).toEqual({
+      includedModules: ['userId', 'sharedIdSystem'],
+      configuredUserIdNames: ['identityLink', 'privatePublisherId', 'sharedId'],
       missingConfiguredUserIdNames: ['identityLink'],
     });
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
-  });
-
-  it('reports the User ID modules selected by the generated bundle', () => {
-    installPrebidNpm();
-
-    expect(testWindow.__tsjs_prebid_diagnostics.userIdModules).toEqual({
-      includedModules: ['sharedIdSystem'],
-      configuredUserIdNames: [],
-      missingConfiguredUserIdNames: [],
-    });
-  });
-
-  it('keeps User ID diagnostics when runtimeCodes is malformed', () => {
-    testWindow.__tsjs_prebid_bundle = {
-      schemaVersion: 1,
-      modules: DEFAULT_BUNDLE_MANIFEST.modules,
-      runtimeCodes: null,
-    };
-
-    installPrebidNpm();
-
-    expect(testWindow.__tsjs_prebid_diagnostics.userIdModules).toEqual({
-      includedModules: ['sharedIdSystem'],
-      configuredUserIdNames: [],
-      missingConfiguredUserIdNames: [],
-    });
-  });
-
-  it('treats a non-object modules container independently from runtime codes', () => {
-    testWindow.__tsjs_prebid_bundle = {
-      schemaVersion: 1,
-      modules: null,
-      runtimeCodes: DEFAULT_BUNDLE_MANIFEST.runtimeCodes,
-    };
-    testWindow.__tsjs_prebid = { clientSideBidders: ['rubicon'] };
-    mockGetConfig.mockImplementation((key?: string) =>
-      key === 'userSync.userIds' ? [{ name: 'sharedId' }] : {}
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[tsjs-prebid] skipping managed User ID "privatePublisherId"; no known Prebid module'
     );
-    const errorSpy = vi.spyOn(log, 'error').mockImplementation(() => {});
-
-    installPrebidNpm();
-
-    expect(testWindow.__tsjs_prebid_diagnostics.userIdModules.includedModules).toEqual([]);
-    expect(errorSpy).not.toHaveBeenCalled();
   });
 
-  it('rejects the whole User ID list while preserving valid bidder runtime codes', () => {
-    testWindow.__tsjs_prebid_bundle = {
-      schemaVersion: 1,
-      modules: {
-        ...DEFAULT_BUNDLE_MANIFEST.modules,
-        userId: ['sharedIdSystem', 42],
-      },
-      runtimeCodes: DEFAULT_BUNDLE_MANIFEST.runtimeCodes,
-    };
-    testWindow.__tsjs_prebid = { clientSideBidders: ['rubicon'] };
+  it('reports installed User ID modules without inferring bidder or analytics codes', () => {
+    mockPbjs.installedModules = [
+      ...INSTALLED_MODULES,
+      'exampleBidAdapter',
+      'exampleAnalyticsAdapter',
+    ];
     mockGetConfig.mockImplementation((key?: string) =>
-      key === 'userSync.userIds' ? [{ name: 'sharedId' }] : {}
+      key === 'userSync.userIds' ? [{ name: 'PubCommonId' }] : undefined
     );
-    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
-    const errorSpy = vi.spyOn(log, 'error').mockImplementation(() => {});
 
     installPrebidNpm();
 
-    expect(testWindow.__tsjs_prebid_diagnostics.userIdModules).toEqual({
-      includedModules: [],
-      configuredUserIdNames: ['sharedId'],
+    expect(testWindow.__tsjs_prebid_diagnostics?.userIdModules).toEqual({
+      includedModules: ['userId', 'sharedIdSystem', 'identityLinkIdSystem'],
+      configuredUserIdNames: ['PubCommonId'],
       missingConfiguredUserIdNames: [],
     });
-    expect(
-      warnSpy.mock.calls.some(([message]) =>
-        String(message).includes('did not stamp a User ID module manifest')
-      )
-    ).toBe(true);
-    expect(errorSpy).not.toHaveBeenCalled();
   });
 
   it('refreshes late User ID config without repeating missing-module warnings', () => {
@@ -2338,7 +2306,7 @@ describe('prebid/installPrebidNpm', () => {
     mockPbjs.requestBids({ adUnits: [] });
 
     expect(testWindow.__tsjs_prebid_diagnostics.userIdModules).toEqual({
-      includedModules: ['sharedIdSystem'],
+      includedModules: ['userId', 'sharedIdSystem', 'identityLinkIdSystem'],
       configuredUserIdNames: ['pairId', 'sharedId'],
       missingConfiguredUserIdNames: ['pairId'],
     });
@@ -2363,32 +2331,33 @@ describe('prebid/installPrebidNpm', () => {
     expect(testWindow.__tsjsPrebidShimInstalled).toBe(true);
   });
 
-  it('warns once about an unstamped User ID manifest instead of once per module', () => {
-    delete testWindow.__tsjs_prebid_bundle;
-    mockGetConfig.mockImplementation((key?: string) =>
-      key === 'userSync.userIds' ? [{ name: 'sharedId' }, { name: 'pairId' }] : {}
-    );
-    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+  it.each([[undefined], [['sharedIdSystem', 42]]])(
+    'skips managed IDs with an unverifiable module inventory (%j)',
+    (installedModules) => {
+      mockPbjs.installedModules = installedModules;
+      testWindow.__tcfapi = terminalCmp();
+      testWindow.__tsjs_prebid = { managedUserIds: [MANAGED_USER_ID] };
+      mockGetConfig.mockImplementation((key?: string) =>
+        key === 'userSync.userIds' ? [{ name: 'sharedId' }, { name: 'pairId' }] : {}
+      );
+      const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
 
-    installPrebidNpm();
-    mockPbjs.requestBids({ adUnits: [] });
+      installPrebidNpm();
+      mockPbjs.requestBids({ adUnits: [] });
 
-    expect(testWindow.__tsjs_prebid_diagnostics.userIdModules).toEqual({
-      includedModules: [],
-      configuredUserIdNames: ['pairId', 'sharedId'],
-      missingConfiguredUserIdNames: [],
-    });
-    const manifestWarnings = warnSpy.mock.calls.filter(([message]) =>
-      String(message).includes('did not stamp a User ID module manifest')
-    );
-    expect(manifestWarnings).toHaveLength(1);
-    const moduleWarnings = warnSpy.mock.calls.filter(([message]) =>
-      String(message).includes('is not included in the external bundle')
-    );
-    expect(moduleWarnings).toHaveLength(0);
-
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
-  });
+      expect(mockSetConfig).toHaveBeenCalledExactlyOnceWith({ debug: false });
+      expect(testWindow.__tcfapi).not.toHaveBeenCalled();
+      expect(testWindow.__tsjs_prebid_diagnostics?.userIdModules).toEqual({
+        includedModules: [],
+        configuredUserIdNames: ['pairId', 'sharedId'],
+        missingConfiguredUserIdNames: [],
+      });
+      expect(warnSpy.mock.calls.map(([message]) => message)).toEqual([
+        '[tsjs-prebid] pbjs.installedModules is unavailable or invalid; skipping managed User IDs',
+        '[tsjs-prebid] pbjs.installedModules is unavailable or invalid; cannot verify configured User ID modules',
+      ]);
+    }
+  );
 
   describe('adapter spec', () => {
     function getAdapterSpec(): TestAdapterSpec {
@@ -3414,7 +3383,6 @@ describe('prebid/installPrebidNpm with server-injected config', () => {
     installPrebidNpm();
 
     expect(mockSetConfig).toHaveBeenCalledWith(expect.objectContaining({ debug: false }));
-    expect(mockProcessQueue).toHaveBeenCalled();
   });
 });
 
@@ -4472,9 +4440,6 @@ describe('prebid publisher snapshots and delivery refreshes', () => {
     mockPbjs.adUnits = [];
     mockGetUserIdsAsEids.mockReset();
     mockGetUserIdsAsEids.mockReturnValue([]);
-    // By default the manifest declares all adapters compiled in.
-    (window as unknown as { __tsjs_prebid_bundle?: unknown }).__tsjs_prebid_bundle =
-      DEFAULT_BUNDLE_MANIFEST;
     mockPbjs.setTargetingForGPTAsync = undefined;
     testWindow.__tsjs_prebid = {
       serverSideBidders: ['exampleServer', 'exampleFallback'],
@@ -7559,8 +7524,6 @@ describe('prebid/client-side bidders', () => {
     mockPbjs.adUnits = [];
     mockGetUserIdsAsEids.mockReset();
     mockGetUserIdsAsEids.mockReturnValue([]);
-    // By default the manifest declares all adapters compiled in.
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
     delete testWindow.__tsjs_prebid;
   });
 
@@ -7723,251 +7686,68 @@ describe('prebid/client-side bidders', () => {
     expect(tsBid).toBeDefined();
     expect(tsBid.params.bidderParams).toEqual({});
   });
-
-  it('logs error when a client-side bidder has no adapter in the external bundle', () => {
-    // rubicon is compiled into the external bundle, but openx is not
-    testWindow.__tsjs_prebid_bundle = {
-      ...DEFAULT_BUNDLE_MANIFEST,
-      modules: {
-        ...DEFAULT_BUNDLE_MANIFEST.modules,
-        bidder: ['rubiconBidAdapter'],
-      },
-      runtimeCodes: {
-        ...DEFAULT_BUNDLE_MANIFEST.runtimeCodes,
-        bidder: ['rubicon'],
-      },
-    };
-    testWindow.__tsjs_prebid = {
-      clientSideBidders: ['rubicon', 'openx'],
-      serverSideBidders: ['appnexus', 'exampleServer'],
-    };
-
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    installPrebidNpm();
-
-    // Should log an error for the missing adapter.
-    // log.error() uses styled console output: console.error('%c[tsjs]%c ...:', style, reset, ...args)
-    // so the actual message is the 4th argument.
-    const errorCalls = errorSpy.mock.calls;
-    const hasOpenxError = errorCalls.some((args) =>
-      args.some(
-        (a) =>
-          typeof a === 'string' &&
-          a.includes('client-side bidder "openx" has no adapter in the external Prebid bundle')
-      )
-    );
-    expect(hasOpenxError).toBe(true);
-
-    // The error should point at the operator surface: the CLI config key,
-    // not the internal build script.
-    const pointsAtBundleConfig = errorCalls.some((args) =>
-      args.some(
-        (a) => typeof a === 'string' && a.includes('[integrations.prebid.bundle.modules].bidder')
-      )
-    );
-    expect(pointsAtBundleConfig).toBe(true);
-
-    // Should NOT log an error for the compiled-in adapter
-    const hasRubiconError = errorCalls.some((args) =>
-      args.some((a) => typeof a === 'string' && a.includes('client-side bidder "rubicon"'))
-    );
-    expect(hasRubiconError).toBe(false);
-
-    errorSpy.mockRestore();
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
-  });
-
-  it('accepts alias bidder runtime codes', () => {
-    // The adfBidAdapter module registers adf plus the adform and
-    // adformOpenRTB aliases. The module stem alone would flag them as missing.
-    testWindow.__tsjs_prebid_bundle = {
-      ...DEFAULT_BUNDLE_MANIFEST,
-      modules: {
-        ...DEFAULT_BUNDLE_MANIFEST.modules,
-        bidder: ['adfBidAdapter'],
-      },
-      runtimeCodes: {
-        ...DEFAULT_BUNDLE_MANIFEST.runtimeCodes,
-        bidder: ['adf', 'adform', 'adformOpenRTB'],
-      },
-    };
-    testWindow.__tsjs_prebid = {
-      clientSideBidders: ['adform'],
-      serverSideBidders: ['appnexus', 'exampleServer'],
-    };
-
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    installPrebidNpm();
-
-    const hasAdapterError = errorSpy.mock.calls.some((args) =>
-      args.some(
-        (a) => typeof a === 'string' && a.includes('has no adapter in the external Prebid bundle')
-      )
-    );
-    expect(hasAdapterError).toBe(false);
-
-    errorSpy.mockRestore();
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
-  });
-
-  it('rejects a module file stem that is not a registered bidder code', () => {
-    // a1MediaBidAdapter.js registers a1media — configuring the file stem
-    // must be flagged even though the module itself is compiled in.
-    testWindow.__tsjs_prebid_bundle = {
-      ...DEFAULT_BUNDLE_MANIFEST,
-      modules: {
-        ...DEFAULT_BUNDLE_MANIFEST.modules,
-        bidder: ['a1MediaBidAdapter'],
-      },
-      runtimeCodes: {
-        ...DEFAULT_BUNDLE_MANIFEST.runtimeCodes,
-        bidder: ['a1media'],
-      },
-    };
-    testWindow.__tsjs_prebid = {
-      clientSideBidders: ['a1Media'],
-      serverSideBidders: ['appnexus', 'exampleServer'],
-    };
-
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    installPrebidNpm();
-
-    const hasAdapterError = errorSpy.mock.calls.some((args) =>
-      args.some(
-        (a) =>
-          typeof a === 'string' &&
-          a.includes('client-side bidder "a1Media" has no adapter in the external Prebid bundle')
-      )
-    );
-    expect(hasAdapterError).toBe(true);
-
-    errorSpy.mockRestore();
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
-  });
-
-  it.each([
-    null,
-    [],
-    {},
-    { schemaVersion: 0 },
-    { schemaVersion: 2 },
-    { schemaVersion: '1' },
-    {
-      adapters: ['rubicon'],
-      bidderCodes: ['rubicon'],
-      userIdModules: ['sharedIdSystem'],
-    },
-    { adapters: 'rubicon', userIdModules: 42 },
-  ])('treats unsupported manifest %# as unstamped instead of throwing', (manifest) => {
-    testWindow.__tsjs_prebid_bundle = manifest;
-    testWindow.__tsjs_prebid = {
-      clientSideBidders: ['rubicon'],
-      serverSideBidders: ['appnexus', 'exampleServer', 'kargo'],
-    };
-
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    expect(() => installPrebidNpm()).not.toThrow();
-
-    const hasManifestWarn = warnSpy.mock.calls.some((args) =>
-      args.some(
-        (a) =>
-          typeof a === 'string' &&
-          a.includes('did not stamp a supported bidder runtime-code manifest')
-      )
-    );
-    expect(hasManifestWarn).toBe(true);
-
-    warnSpy.mockRestore();
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
-  });
-
-  it('rejects a whole mixed bidder list while preserving module lists', () => {
-    testWindow.__tsjs_prebid_bundle = {
-      schemaVersion: 1,
-      modules: DEFAULT_BUNDLE_MANIFEST.modules,
-      runtimeCodes: {
-        ...DEFAULT_BUNDLE_MANIFEST.runtimeCodes,
-        bidder: ['rubicon', 42],
-      },
-    };
-    testWindow.__tsjs_prebid = { clientSideBidders: ['rubicon'] };
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    installPrebidNpm();
-
-    expect(
-      warnSpy.mock.calls.some((args) =>
-        args.some(
-          (value) =>
-            typeof value === 'string' &&
-            value.includes('did not stamp a supported bidder runtime-code manifest')
-        )
-      )
-    ).toBe(true);
-    expect(testWindow.__tsjs_prebid_diagnostics.userIdModules.includedModules).toEqual([
-      'sharedIdSystem',
-    ]);
-  });
-
-  it('warns when the external bundle stamped no bidder runtime-code manifest', () => {
-    delete testWindow.__tsjs_prebid_bundle;
-    testWindow.__tsjs_prebid = {
-      clientSideBidders: ['rubicon'],
-      serverSideBidders: ['appnexus', 'exampleServer', 'kargo'],
-    };
-
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    installPrebidNpm();
-
-    const hasManifestWarn = warnSpy.mock.calls.some((args) =>
-      args.some(
-        (a) =>
-          typeof a === 'string' &&
-          a.includes('did not stamp a supported bidder runtime-code manifest')
-      )
-    );
-    expect(hasManifestWarn).toBe(true);
-
-    warnSpy.mockRestore();
-    testWindow.__tsjs_prebid_bundle = DEFAULT_BUNDLE_MANIFEST;
-  });
-
-  it('does not log errors when all client-side bidders have adapters', () => {
-    testWindow.__tsjs_prebid = {
-      clientSideBidders: ['rubicon'],
-      serverSideBidders: ['appnexus', 'exampleServer', 'kargo'],
-    };
-
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    installPrebidNpm();
-
-    const hasAdapterError = errorSpy.mock.calls.some((args) =>
-      args.some(
-        (a) => typeof a === 'string' && a.includes('has no adapter in the external Prebid bundle')
-      )
-    );
-    expect(hasAdapterError).toBe(false);
-
-    errorSpy.mockRestore();
-  });
 });
 
-describe('prebid/self-init without the external bundle', () => {
-  afterEach(() => {
-    // Restore the module registry and the full mock global for later suites.
-    testWindow.pbjs = mockPbjs;
-    delete testWindow.googletag;
+describe('prebid/rehost installer entry', () => {
+  beforeEach(() => {
     vi.resetModules();
+    testWindow.tsjs = { version: 'fixture-version' };
+    delete testWindow.__tsjs_prebid;
+  });
+
+  afterEach(() => {
+    testWindow.pbjs = mockPbjs;
+    delete testWindow.tsjs;
+    delete testWindow.googletag;
+    vi.restoreAllMocks();
+  });
+
+  it('does not install against the early TSJS stub when the core API is missing', async () => {
+    const registerBidAdapter = vi.fn();
+    testWindow.pbjs = { ...mockPbjs, registerBidAdapter };
+    testWindow.tsjs = { que: [] };
+    const cmdPush = vi.fn();
+    testWindow.googletag = { cmd: { push: cmdPush }, pubads: vi.fn() };
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await import('../../../src/integrations/prebid/index');
+
+    expect(registerBidAdapter).not.toHaveBeenCalled();
+    expect(cmdPush).not.toHaveBeenCalled();
+    expect(testWindow.__tsjsPrebidShimInstalled).toBeUndefined();
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      expect.any(String),
+      '[tsjs-prebid] window.tsjs core API is unavailable; skipping Prebid installation'
+    );
+  });
+
+  it('preserves publisher userSync filters and delays through window load', async () => {
+    const publisherUserSync = {
+      syncEnabled: false,
+      filterSettings: { image: { bidders: ['exampleBidder'], filter: 'exclude' } },
+      auctionDelay: 175,
+      syncDelay: 500,
+    };
+    const publisherConfig = { userSync: publisherUserSync };
+    let effectiveUserSync = publisherUserSync;
+    const setConfig = vi.fn((config: { userSync?: typeof publisherUserSync }) => {
+      if (config.userSync) effectiveUserSync = config.userSync;
+    });
+    const livePbjs = { ...mockPbjs, setConfig, requestBids: vi.fn() };
+    testWindow.pbjs = livePbjs;
+
+    await import('../../../src/integrations/prebid/index');
+    livePbjs.setConfig(publisherConfig);
+    window.dispatchEvent(new Event('load'));
+
+    expect(testWindow.__tsjsPrebidShimInstalled).toBe(true);
+    expect(setConfig.mock.calls).toEqual([[{ debug: false }], [publisherConfig]]);
+    expect(effectiveUserSync).toEqual(publisherUserSync);
   });
 
   it('keeps basic Prebid enabled when only the APS lifecycle API is unavailable', async () => {
-    vi.resetModules();
     const registerBidAdapter = vi.fn();
     const onEvent = vi.fn();
     const originalRequestBids = vi.fn();
@@ -7981,7 +7761,8 @@ describe('prebid/self-init without the external bundle', () => {
       cmd: [] as Array<() => void>,
     };
     testWindow.pbjs = compatiblePbjs;
-    const pubads = { refresh: vi.fn() };
+    const originalRefresh = vi.fn();
+    const pubads = { refresh: originalRefresh };
     const cmdPush = vi.fn((callback: () => void) => callback());
     testWindow.googletag = { cmd: { push: cmdPush }, pubads: () => pubads };
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -7990,6 +7771,8 @@ describe('prebid/self-init without the external bundle', () => {
 
     expect(registerBidAdapter).toHaveBeenCalledTimes(1);
     expect(compatiblePbjs.requestBids).not.toBe(originalRequestBids);
+    expect(cmdPush).toHaveBeenCalledTimes(1);
+    expect(pubads.refresh).not.toBe(originalRefresh);
 
     const adapter = registerBidAdapter.mock.calls[0][2] as TestAdapterSpec;
     const convertedBids = adapter.interpretResponse(
@@ -8051,50 +7834,6 @@ describe('prebid/self-init without the external bundle', () => {
     expect(testWindow.__tsjsPrebidShimInstalled).toBe(true);
 
     warnSpy.mockRestore();
-  });
-});
-
-describe('prebid self-init user ID module timing', () => {
-  const userSyncCallCount = () =>
-    mockSetConfig.mock.calls.filter(([arg]) => arg && typeof arg === 'object' && 'userSync' in arg)
-      .length;
-
-  const setReadyState = (value: DocumentReadyState) => {
-    Object.defineProperty(document, 'readyState', { value, configurable: true });
-  };
-
-  beforeEach(() => {
-    vi.resetModules();
-    mockSetConfig.mockClear();
-  });
-
-  afterEach(() => {
-    setReadyState('complete');
-  });
-
-  it('installs user ID modules immediately when the bundle loads after window load', async () => {
-    // The GPT slim loader appends this bundle from a window.load handler, so
-    // the document is already complete — a load listener would never fire.
-    setReadyState('complete');
-
-    await import('../../../src/integrations/prebid/index');
-
-    expect(userSyncCallCount()).toBeGreaterThan(0);
-  });
-
-  it('defers user ID modules to window load when the document is still loading', async () => {
-    setReadyState('loading');
-
-    await import('../../../src/integrations/prebid/index');
-
-    expect(userSyncCallCount()).toBe(0);
-
-    window.dispatchEvent(new Event('load'));
-    expect(userSyncCallCount()).toBe(1);
-
-    // { once: true } — a second load event must not reinstall.
-    window.dispatchEvent(new Event('load'));
-    expect(userSyncCallCount()).toBe(1);
   });
 });
 

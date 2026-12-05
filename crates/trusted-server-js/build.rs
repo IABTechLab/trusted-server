@@ -38,7 +38,6 @@ fn main() {
         "../../.tool-versions",
         "lib/trace-assets-manifest.json",
         "lib/trace-assets",
-        "lib/build-prebid-external.mjs",
         "lib/package.json",
         "lib/package-lock.json",
         "lib/tsconfig.json",
@@ -127,7 +126,7 @@ fn build_bundles(ts_dir: &Path, bundle_dir: &Path) {
     );
 
     if env::var(TEST_VAR).is_ok_and(|value| value == "1") {
-        for path in ["test", "vitest.config.ts", "build-prebid-external.mjs"] {
+        for path in ["test", "vitest.config.ts"] {
             println!("cargo:rerun-if-changed={}", ts_dir.join(path).display());
         }
         let status = Command::new(&npm)

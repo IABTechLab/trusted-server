@@ -2047,16 +2047,13 @@ overrides, and notification suppression belong under `[auction]`.
 | `excluded_gam_ad_unit_path_suffixes` | Array[String] | `[]`                                                                   | GAM suffixes excluded from Trusted Server refresh auctions                     |
 | `script_patterns`                    | Array[String] | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid script paths intercepted by Trusted Server                    |
 | `external_bundle_url`                | String        | Required when enabled                                                  | HTTPS publisher-specific Prebid.js bundle URL                                  |
-| `external_bundle_sha256` / `*_sri`   | String        | `None`                                                                 | Optional bundle integrity and cache metadata                                   |
-| `bundle.modules.bidder`              | Array[String] | Required and non-empty                                                 | Exact bidder module stems used by `ts prebid client`                           |
-| `bundle.modules.user_id`             | Array[String] | Curated preset when omitted                                            | Exact User ID module stems used by `ts prebid client`                          |
-| `bundle.modules.analytics`           | Array[String] | `[]`                                                                   | Exact analytics module stems used by `ts prebid client`                        |
+| `external_bundle_sha256` / `*_sri`   | String        | Required when enabled                                                  | Combined artifact integrity and cache metadata                                 |
 | `managed_user_ids`                   | Array[Table]  | `[]`                                                                   | Prebid User ID modules Trusted Server installs and keeps installed (see below) |
 
 Server-side bidder codes are derived from validated `[auction.bidders.*]`
 routes and injected into the browser. There is no second server bidder list in
-`[integrations.prebid]`. A browser bidder stays client-side only when named in
-`client_side_bidders` and its adapter is present in the generated bundle.
+`[integrations.prebid]`. Client-side demand needs a native adapter in the
+publisher's build. TS preserves all bidder codes the server plan does not own.
 
 **Example**:
 
@@ -2067,6 +2064,8 @@ timeout_ms = 1000
 debug = false
 client_side_bidders = ["rubicon"]
 external_bundle_url = "https://assets.example.com/prebid/trusted-prebid.js"
+external_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+external_bundle_sri = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 script_patterns = ["/prebid.js", "/prebid.min.js"]
 
 [[integrations.prebid.managed_user_ids]]
@@ -2080,11 +2079,6 @@ refresh_in_seconds = 1800
 
 [proxy]
 allowed_domains = ["assets.example.com"]
-
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter"]
-user_id = ["sharedIdSystem"]
-analytics = ["atsAnalyticsAdapter"]
 
 [auction.providers.pbs-main]
 protocol = "openrtb-2.6"
@@ -2142,17 +2136,11 @@ module uses the same vendor-neutral surface. The managed `name` must match a
 | `storage.expires`            | Integer | Prebid's own default           | Storage lifetime in days; must be at least 1. Any per-module ceiling is the module's |
 | `storage.refresh_in_seconds` | Integer | Prebid's own default           | Seconds before the module may refresh the stored value; must be at least 1           |
 
-The module must be present in the built bundle. Name it under
-`[integrations.prebid.bundle].user_id_modules`, or omit that list to take the
-generator's default preset. `ts prebid client` resolves each managed `name`
-through the checked-in `user_id_modules.json` registry, rejects unknown names,
-ambiguous names, and two names that resolve to the same module, and confirms the
-required modules in the newly generated
-manifest. A failure identifies the managed name or required module and does not
-update the configured bundle hash or SRI. The browser diagnostic remains a
-fallback for externally hosted, stale, or modified bundles. Trusted Server core
-does not interpret module-specific `params`; it forwards them to Prebid.js
-unchanged.
+The publisher's build must include the managed provider, `userId`,
+`consentManagementTcf`, and `tcfControl`. The installer checks registered modules
+before seeding any TS-managed entry. The operator must qualify the bundle with
+the publisher's consent setup. See [Prebid](/guide/integrations/prebid) for the
+hard cutover from the previous bundle configuration.
 
 Persisting a resolved ID into the Edge Cookie identity graph additionally
 requires a matching `[[ec.partners]]` entry whose `source_domain` equals the
