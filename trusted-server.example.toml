@@ -104,10 +104,13 @@ pull_sync_concurrency = 3
 # the Cookie header past the origin's header size limit.
 # forward_eids_cookie_to_origin = false
 
-# Fastly persistence uses this exact physical binding. Provider omission is
-# Fastly-only; native providers require explicit configuration. An ordinary
-# logical KV declaration does not select EC storage. Legacy ec.ec_store remains
-# supported on Fastly, but cannot be combined with this section.
+# EC record store. Without a provider this is the Fastly shorthand: Fastly
+# opens the KV store this resource link names, while Axum, Cloudflare and Spin
+# log a warning and run without EC storage. On Axum, set provider = "records"
+# to persist ECs through the native record binding; Cloudflare and Spin reject
+# an explicit provider. An ordinary logical KV declaration does not select EC
+# storage. Legacy ec.ec_store remains supported on Fastly, but cannot be
+# combined with this section.
 [ec.storage]
 store = "trusted_server_kv"
 

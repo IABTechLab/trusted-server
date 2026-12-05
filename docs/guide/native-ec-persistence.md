@@ -28,7 +28,7 @@ provider = "records"
 store = "trusted_server_kv"
 ```
 
-A configured record reference must already have the declared layout and capability before initialization. A missing declaration or raw binding is an error, not permission to construct a provider late. Legacy `TRUSTED_SERVER__EC_DYNAMODB_ENABLED` selection is rejected with migration guidance. Omitted-provider and `provider="fastly"` compatibility references remain Fastly-only; Cloudflare and Spin reject unsupported EC storage during initialization.
+A configured record reference must already have the declared layout and capability before initialization. A missing declaration or raw binding is an error, not permission to construct a provider late. Legacy `TRUSTED_SERVER__EC_DYNAMODB_ENABLED` selection is rejected with migration guidance. `provider="fastly"` and legacy `ec_store` references remain Fastly-only and fail initialization elsewhere. An omitted-provider `[ec.storage]`, the Fastly shorthand the starter config carries, selects no EC storage on Axum, Cloudflare and Spin: they log a warning and start without it. Cloudflare and Spin reject an explicit provider during initialization.
 
 Add this KV entry to the native store-bindings TOML already used for the application's config and secret stores:
 
