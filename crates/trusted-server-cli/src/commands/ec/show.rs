@@ -76,8 +76,8 @@ pub fn run_show(args: &ShowArgs, out: &mut impl std::io::Write) -> CliResult<()>
                 " — no record for this EC ID, or this service may predate the EC lookup endpoint"
             }
             501 => {
-                " — this deployment has no EC identity graph; only the Fastly adapter holds \
-                 one, and only when an EC store is configured"
+                " — this deployment has no EC identity graph: its config sets no EC store, \
+                 or its adapter supports none"
             }
             _ => "",
         };

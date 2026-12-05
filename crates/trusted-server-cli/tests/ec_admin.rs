@@ -208,7 +208,7 @@ fn show_explains_not_found_unsupported_and_unauthorized() {
             501,
             serde_json::json!({"error": "EC identity graph is not configured on this deployment"})
                 .to_string(),
-            "only the Fastly adapter",
+            "this deployment has no EC identity graph: its config sets no EC store",
         ),
         (
             401,

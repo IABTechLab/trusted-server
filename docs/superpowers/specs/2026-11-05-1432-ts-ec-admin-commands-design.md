@@ -83,9 +83,9 @@ The endpoint-joining and URL-rejection unit tests move with the code they test.
    - `404`: "no record for this EC ID, or this service may predate the EC
      lookup endpoint". The server's own text tells the two apart, and adds that KV
      reads are eventually consistent.
-   - `501`: the deployment has no EC identity graph; only the Fastly adapter
-     holds one, and only when an EC store is configured. Fastly answers `501`
-     too when `ec.ec_store` is unset.
+   - `501`: the deployment has no EC identity graph: its config sets no EC
+     store, or its adapter supports none. The handler answers `501` whenever no
+     EC store is attached, whatever the adapter.
 4. On success, deserializes the body into CLI-local view types that ignore
    unknown fields. This happens in both modes, so a `200` that is not a lookup
    response (a proxy's page, for example) is refused rather than printed as
@@ -140,7 +140,7 @@ The CLI is a host-target binary. It changes no adapter code.
 | Adapter    | `ts ec show`                                   | `ts ec eids` |
 | ---------- | ---------------------------------------------- | ------------ |
 | Fastly     | Real lookup; `501` when `ec.ec_store` is unset | Real preview |
-| Axum       | `501`; the command explains Fastly-only        | Real preview |
+| Axum       | `501` until an EC store is attached            | Real preview |
 | Cloudflare | `501` (same handler as Axum; not run here)     | Real preview |
 | Spin       | `501` (same handler as Axum; not run here)     | Real preview |
 
