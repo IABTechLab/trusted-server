@@ -7,8 +7,21 @@
 //! [`IdentityPlatform`], so no identity route rebuilds that state per request.
 //!
 //! [`IdentityApp::mount`] registers the identity routes the core app owns on
-//! the adapter's router. Today these are the admin lookups; identify and
-//! batch sync stay in the adapters until the EC lifecycle moves into core.
+//! the adapter's router. The shared app owns identity request preparation,
+//! partner dispatch, record persistence and response finalization; adapters
+//! supply platform services and response-delivery scheduling.
+
+mod lookups;
+
+pub use lookups::{
+    AfterResponseLookups, IdentityLookups, PageIdentityDispatch, joined_cookie_header,
+};
+mod lifecycle;
+mod route;
+#[cfg(test)]
+mod route_tests;
+pub use lifecycle::IdentityRequest;
+pub use route::{EC_PATH, EC_ROUTE_METHODS};
 
 use std::sync::Arc;
 
@@ -36,8 +49,11 @@ use super::sharedid::SharedIdStorage;
 ///
 /// An adapter without an EC record store leaves `record_store` and
 /// `rate_limiter` `None`, and the app answers locally. An adapter that
-/// supplies a record store must also supply a rate limiter, so store-backed
-/// sync endpoints are never unlimited by omission.
+/// supplies a record store here must also supply a rate limiter, so
+/// [`IdentityApp::build`] never makes store-backed sync endpoints unlimited by
+/// omission. A store bound later with [`IdentityApp::bind_record_store`] keeps
+/// the limiter the app was built with: the no-op limiter when none was
+/// supplied, which is how Axum runs by default.
 ///
 /// The app holds the record store and the rate limiter across requests, in
 /// state every request handler shares, so both must be `Send` and `Sync`.

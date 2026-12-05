@@ -124,6 +124,19 @@ pub fn extract_cookie_value<B>(req: &Request<B>, name: &str) -> Option<String> {
     })
 }
 
+/// Returns the first named cookie value across every request Cookie field.
+pub(crate) fn cookie_value_all_fields<'a, B>(req: &'a Request<B>, name: &str) -> Option<&'a str> {
+    req.headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| {
+            let (key, value) = pair.trim().split_once('=')?;
+            (key.trim() == name).then(|| value.trim())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use http::HeaderValue;

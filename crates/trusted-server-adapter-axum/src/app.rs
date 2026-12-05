@@ -10,33 +10,19 @@ use edgezero_core::http::{
 use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::router::{RouterBuilder, RouterService};
 use error_stack::Report;
-use trusted_server_core::auction::endpoints::handle_auction;
+use trusted_server_core::auction::endpoints::{AuctionIdentity, handle_auction};
 use trusted_server_core::auction::{
     AuctionOrchestrator, build_orchestrator_with_plan, compile_auction_plan,
 };
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
-use trusted_server_core::constants::COOKIE_TS_EIDS;
-use trusted_server_core::cookies::extract_cookie_value;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
-use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
-use trusted_server_core::ec::batch_sync::answer_batch_sync_locally;
-use trusted_server_core::ec::consent::ec_consent_withdrawn;
-use trusted_server_core::ec::device::DeviceSignals;
-use trusted_server_core::ec::eid_types::UnixSeconds;
-use trusted_server_core::ec::finalize::{FinalizeRequest, ec_finalize_response};
-use trusted_server_core::ec::identify::answer_identify_locally;
-use trusted_server_core::ec::identify::{cors_preflight_identify, handle_identify};
-use trusted_server_core::ec::kv::KvIdentityGraph;
+use trusted_server_core::ec::app::{EC_PATH, EC_ROUTE_METHODS, IdentityApp, IdentityPlatform};
 use trusted_server_core::ec::kv_backend::EcKvStore;
 use trusted_server_core::ec::page_load::NavigationPermit;
-use trusted_server_core::ec::registry::PartnerRegistry;
-use trusted_server_core::ec::sharedid::SharedIdRequest;
-use trusted_server_core::ec::{EcContext, EidSyncSource, checked_current_timestamp};
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
 use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
-use trusted_server_core::http_util::is_navigation_request;
 use trusted_server_core::integrations::{
     IntegrationRegistry, ProxyDispatchInput, RequestFilterRegistryInput,
     RequestFilterRegistryOutcome,
@@ -49,6 +35,7 @@ use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
     buffer_publisher_response_async, handle_page_bids, handle_publisher_request,
     handle_tsjs_dynamic, page_bids_preflight_denied, publisher_input_cap, publisher_owner_error,
+    reaches_trusted_server_namespace,
 };
 use trusted_server_core::request_signing::{
     handle_trusted_server_discovery, handle_verify_signature,
@@ -71,13 +58,10 @@ pub struct AppState {
     pub(crate) settings: Arc<Settings>,
     orchestrator: Arc<AuctionOrchestrator>,
     registry: Arc<IntegrationRegistry>,
-    /// Identity state built once. The dev server has no EC record store and
-    /// applies no rate limit: its deployer limits traffic at the load
-    /// balancer.
+    /// Shared identity application bound to the prepared record service.
+    /// The deployer limits traffic at the load balancer.
     identity: Arc<IdentityApp>,
     services: Option<RuntimeServices>,
-    partners: PartnerRegistry,
-    ec_graph: Option<Arc<dyn Fn() -> KvIdentityGraph + Send + Sync>>,
 }
 
 /// Build the application state from explicit settings.
@@ -99,15 +83,20 @@ fn build_state_with_services(
     settings
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Native)?;
-    trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Axum")?;
     settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
-    let partners = PartnerRegistry::from_config(&settings.ec.partners)?;
 
     let settings = Arc::new(settings);
-    let identity = IdentityApp::build(Arc::clone(&settings), IdentityPlatform::default())?;
+    let providers = trusted_server_identity_providers::identity_providers(&settings)?;
+    let identity = IdentityApp::build(
+        Arc::clone(&settings),
+        IdentityPlatform {
+            providers: Some(providers),
+            ..IdentityPlatform::default()
+        },
+    )?;
 
     Ok(Arc::new(AppState {
         settings,
@@ -115,8 +104,6 @@ fn build_state_with_services(
         registry: Arc::new(registry),
         identity,
         services,
-        partners,
-        ec_graph: None,
     }))
 }
 
@@ -125,16 +112,14 @@ impl AppState {
     where
         S: EcKvStore + Clone + Send + Sync + 'static,
     {
-        self.ec_graph = Some(Arc::new(move || KvIdentityGraph::new(store.clone())));
+        Arc::get_mut(&mut self.identity)
+            .expect("should uniquely own the initializing identity app")
+            .bind_record_store(Arc::new(store));
         // Native persistence arrives after the registry is built; advertise it
         // so the Sourcepoint module enables consent sync.
         self.registry = Arc::new(
             IntegrationRegistry::clone(&self.registry).with_identity_graph_available(true),
         );
-    }
-
-    fn identity_graph(&self) -> Option<KvIdentityGraph> {
-        self.ec_graph.as_ref().map(|factory| factory())
     }
 
     fn services_for_request(&self, ctx: &RequestContext) -> Result<RuntimeServices, EdgeError> {
@@ -177,9 +162,7 @@ where
     let services = state.services_for_request(&ctx)?;
     let mut req = ctx.into_request()?;
     if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
-        req = match trusted_server_core::ec::consent_update::prepare_consent_update(&services, req)
-            .await
-        {
+        req = match IdentityApp::prepare_consent_update(&services, req).await {
             Ok(request) => request,
             Err(response) => return Ok(*response),
         };
@@ -199,116 +182,21 @@ where
 // EC context
 // ---------------------------------------------------------------------------
 
-/// Builds the geo-aware [`EcContext`] for consent-gated endpoints (`/auction`,
-/// `/_ts/page-bids`, and the publisher fallback).
-///
-/// Mirrors the Fastly entry point: `EcContext::default()` leaves jurisdiction
-/// Unknown, which fails the auction consent gate closed even for consented
-/// users. Geo comes from the immutable managed request snapshot. Off, untrusted
-/// or unavailable results remain Unknown unless real consent supplies it.
-/// Consent decoding remains owned by core, which ignores a malformed `ts-ec`
-/// value. `execute_handler` has already run `gpt_diagnostics::prepare_request`,
-/// which drops non-UTF-8 `Cookie` fields, so a cookie read error here is
-/// defensive. It fails closed rather than substituting a context, as on Fastly.
-fn build_ec_context(
-    state: &AppState,
-    services: &RuntimeServices,
-    req: &Request,
-) -> Result<EcContext, Report<TrustedServerError>> {
-    let geo_info = services
-        .geo()
-        .lookup(services.client_info().client_ip)
-        .unwrap_or_else(|e| {
-            log::warn!("geo lookup failed: {e}");
-            None
-        });
-    EcContext::read_from_request_with_geo(&state.settings, req, services, geo_info.as_ref())
-}
-
-/// Native has no trusted TLS/JA4 fingerprint from CloudFront/ALB. Classify only
-/// obvious browser traffic from UA, then require checked client metadata and
-/// shared navigation/consent gates before issuance. This is a heuristic, not
-/// authentication, and forwarded fingerprint headers are deliberately ignored.
-fn native_browser_signals(req: &Request) -> (DeviceSignals, bool) {
-    let ua = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let signals = DeviceSignals::derive(ua, None, None);
-    let browser = signals.platform_class.is_some()
-        && ["Firefox/", "Chrome/", "Safari/"]
-            .iter()
-            .any(|token| ua.contains(token))
-        && !ua.to_ascii_lowercase().contains("bot");
-    (signals, browser)
-}
-
-struct NativeEcRequest {
-    context: EcContext,
-    graph: Option<KvIdentityGraph>,
-    browser: bool,
-    eids_cookie: Option<String>,
-    sharedid: SharedIdRequest,
-}
-
-impl NativeEcRequest {
-    fn read(
-        state: &AppState,
-        services: &RuntimeServices,
-        req: &Request,
-    ) -> Result<Self, Report<TrustedServerError>> {
-        let mut context = build_ec_context(state, services, req)?;
-        let (signals, browser) = native_browser_signals(req);
-        context.set_device_signals(signals);
-        Ok(Self {
-            context,
-            graph: state.identity_graph(),
-            browser,
-            eids_cookie: extract_cookie_value(req, COOKIE_TS_EIDS),
-            sharedid: SharedIdRequest::from_request(
-                state.identity.sharedid_storage().cookie_name(),
-                req,
-            ),
-        })
-    }
-
-    async fn finalize(mut self, state: &AppState, mut response: Response) -> Response {
-        // Revocation must remain writable even for a hardened/non-browser UA.
-        let graph = self
-            .graph
-            .as_ref()
-            .filter(|_| self.browser || ec_consent_withdrawn(self.context.consent()));
-        // Only a navigation with an eligible response uses the request time, so
-        // other responses never read the clock or log its failure.
-        let now = (self.context.has_navigation_permit()
-            && !NavigationPermit::is_redirect(response.status()))
-        .then(checked_current_timestamp)
-        .flatten()
-        .map(UnixSeconds::new);
-        ec_finalize_response(
-            &state.settings,
-            &mut self.context,
-            graph,
-            &state.partners,
-            &FinalizeRequest {
-                eids_cookie: self.eids_cookie.as_deref(),
-                sharedid: &self.sharedid,
-                now,
-            },
-            &mut response,
-        )
-        .await;
-        response
-    }
-}
-
 #[derive(Clone, Copy)]
 enum EcRoute {
     Publisher,
     Auction,
     PageBids,
     ConsentUpdate,
+    /// Routes with no identity work of their own that still take part in the
+    /// identity lifecycle, as on Fastly, so a withdrawal they carry is applied.
+    FirstPartyProxy,
+    FirstPartyClick,
+    FirstPartySign,
+    FirstPartyProxyRebuild,
+    TrustedServerDiscovery,
+    VerifySignature,
+    Tsjs,
 }
 
 // ---------------------------------------------------------------------------
@@ -329,10 +217,47 @@ async fn dispatch_fallback(
     let method = req.method().clone();
 
     if method == Method::GET && path.starts_with("/static/tsjs=") {
-        return handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SMaxageFallback);
+        return dispatch_ec_route(state, services, req, EcRoute::Tsjs).await;
     }
 
     dispatch_ec_route(state, services, req, EcRoute::Publisher).await
+}
+
+/// Serves the EC route after the integration request filters, as every other
+/// identity route runs them.
+async fn ec_route_with_filters(
+    state: &AppState,
+    services: &RuntimeServices,
+    mut req: Request,
+) -> Response {
+    let geo_info = services
+        .geo()
+        .lookup(services.client_info().client_ip)
+        .unwrap_or_else(|error| {
+            log::warn!("EC route geo lookup fails: {error}");
+            None
+        });
+    let effects = match state
+        .registry
+        .filter_request(RequestFilterRegistryInput {
+            settings: &state.settings,
+            services,
+            req: &mut req,
+            geo_info: geo_info.as_ref(),
+        })
+        .await
+    {
+        Ok(RequestFilterRegistryOutcome::Continue(effects)) => effects,
+        Ok(RequestFilterRegistryOutcome::Respond { response, effects }) => {
+            let mut response = *response;
+            effects.apply_to_response(&mut response);
+            return response;
+        }
+        Err(error) => return http_error(&error),
+    };
+    let mut response = state.identity.ec_route(services, req).await;
+    effects.apply_to_response(&mut response);
+    response
 }
 
 async fn dispatch_ec_route(
@@ -341,7 +266,12 @@ async fn dispatch_ec_route(
     mut req: Request,
     route: EcRoute,
 ) -> Result<Response, Report<TrustedServerError>> {
-    let mut ec = NativeEcRequest::read(state, services, &req)?;
+    let scheduler = req
+        .extensions()
+        .get::<edgezero_core::after_response::AfterResponseHandle>()
+        .cloned();
+    let mut ec = state.identity.read_request(services, &req)?;
+    state.identity.apply_cookie_opt_outs(&req, &mut ec.context);
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let effects = match state
@@ -356,31 +286,55 @@ async fn dispatch_ec_route(
     {
         Ok(RequestFilterRegistryOutcome::Continue(effects)) => effects,
         Ok(RequestFilterRegistryOutcome::Respond { response, effects }) => {
-            let mut response = ec.finalize(state, *response).await;
+            let mut response = *response;
             effects.apply_to_response(&mut response);
+            let response = ec.finalize(&state.identity, response).await;
             return Ok(response);
         }
-        Err(error) => return Ok(ec.finalize(state, http_error(&error)).await),
+        Err(error) => return Ok(ec.finalize(&state.identity, http_error(&error)).await),
     };
     // Borrows of the graph and context remain local to this request. Neither
     // the non-Send graph nor a response snapshot enters shared App extensions.
-    let graph = ec.graph.as_ref().filter(|_| ec.browser);
+    // A client refused creation keeps the graph so bidders receive only an EC
+    // with a consented row; its writes are gated separately below.
+    let graph = ec.graph.as_ref();
+    let use_store = ec.store_writes_allowed();
     let auction = AuctionDispatch {
         integration_registry: &state.registry,
         orchestrator: &state.orchestrator,
         slots: state.settings.creative_opportunity_slots(),
-        registry: Some(&state.partners),
+        registry: Some(state.identity.partners()),
     };
+    let mut page_lookups = None;
+    let mut after_response = None;
     let result = match route {
-        EcRoute::ConsentUpdate => Ok(
-            trusted_server_core::ec::consent_update::handle_consent_update(&req, ec.graph.as_ref()),
-        ),
+        EcRoute::ConsentUpdate => Ok(state.identity.consent_update(&req)),
+        EcRoute::FirstPartyProxy => {
+            handle_first_party_proxy(&state.settings, services, &ec.context, req).await
+        }
+        EcRoute::FirstPartyClick => handle_first_party_click(&state.settings, services, req).await,
+        EcRoute::FirstPartySign => {
+            handle_first_party_proxy_sign(&state.settings, services, req).await
+        }
+        EcRoute::FirstPartyProxyRebuild => {
+            handle_first_party_proxy_rebuild(&state.settings, services, req).await
+        }
+        EcRoute::TrustedServerDiscovery => {
+            handle_trusted_server_discovery(&state.settings, services, req)
+        }
+        EcRoute::VerifySignature => handle_verify_signature(&state.settings, services, req).await,
+        EcRoute::Tsjs => {
+            handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SMaxageFallback)
+        }
         EcRoute::Auction => {
             handle_auction(
                 &state.settings,
                 &state.orchestrator,
-                graph,
-                Some(&state.partners),
+                AuctionIdentity {
+                    graph,
+                    registry: Some(state.identity.partners()),
+                    persist_body: ec.creation_allowed,
+                },
                 &mut ec.context,
                 services,
                 req,
@@ -414,24 +368,35 @@ async fn dispatch_ec_route(
                 }))
             }),
         EcRoute::Publisher => {
-            let navigation = method == Method::GET
-                && is_navigation_request(&req)
-                && state.settings.asset_route_for_path(&path).is_none();
-            if navigation {
-                ec.context.set_eid_sync_source(EidSyncSource::Navigation);
-                // The navigation's page-load write creates or updates its row.
-                if let Some(permit) = NavigationPermit::classify(&req) {
-                    ec.context.set_navigation_permit(permit);
-                }
+            // An unrouted path in the Trusted Server namespace is answered
+            // locally below and is no page load, so it gets no identity work.
+            if !reaches_trusted_server_namespace(&path) {
+                state
+                    .identity
+                    .prepare_navigation(&mut ec.context, &req, ec.creation_allowed)
+                    .await;
             }
-            let eligible = navigation && ec.browser && graph.is_some();
-            if eligible
-                && let Err(error) = ec.context.generate_if_needed(&state.settings, graph).await
-            {
-                log::warn!("native EC generation failed: {error:?}");
+            let eligible =
+                ec.context.has_navigation_permit() && ec.creation_allowed && graph.is_some();
+            let page_identity = if eligible {
+                state
+                    .identity
+                    .prepare_identity_lookups(services, &req, &mut ec.context, graph)
+                    .await
+            } else {
+                None
+            };
+            if eligible {
+                after_response = state.identity.prepare_after_response_lookups(
+                    services,
+                    &req,
+                    &ec.context,
+                    graph,
+                    ec.creation_allowed,
+                );
             }
             // Keep errors inside this route result so withdrawal still finalizes.
-            async {
+            let origin = async {
                 let input_cap = publisher_input_cap(&state.settings, u64::MAX);
                 let (publisher_response, owner) = handle_publisher_request(
                     &state.settings,
@@ -459,15 +424,46 @@ async fn dispatch_ec_route(
                 )
                 .await?;
                 owner.attach(response).map_err(publisher_owner_error)
+            };
+            match state
+                .identity
+                .dispatch_with_response(services, page_identity, origin)
+                .await
+            {
+                Ok((response, lookups)) => {
+                    page_lookups = lookups;
+                    Ok(response)
+                }
+                Err(error) => Err(error),
             }
-            .await
         }
     };
-    // Finalize exactly once, including failures, so withdrawal is not lost.
-    let mut response = ec
-        .finalize(state, result.unwrap_or_else(|error| http_error(&error)))
-        .await;
+    let mut response = result.unwrap_or_else(|error| http_error(&error));
+    if let Some(lookups) = page_lookups
+        && !NavigationPermit::is_redirect(response.status())
+    {
+        state
+            .identity
+            .collect_identity_lookups(lookups, &mut ec.context)
+            .await;
+    }
     effects.apply_to_response(&mut response);
+    state
+        .identity
+        .finalize(
+            &mut ec.context,
+            ec.eids_cookie.as_deref(),
+            &ec.sharedid,
+            use_store,
+            &mut response,
+        )
+        .await;
+    state.identity.schedule_after_response(
+        ec.context,
+        after_response,
+        scheduler,
+        services.outbound_client().clone(),
+    );
     Ok(response)
 }
 
@@ -593,8 +589,8 @@ fn named_routes() -> [NamedRoute; 17] {
         },
         // Partner APIs are answered locally so a partner's Bearer token and
         // mapping body never reach the publisher origin. Every method is
-        // claimed: the dev server has no EC record store, so identify and
-        // batch sync answer 501 and any other method answers 405.
+        // claimed: identify and batch sync use the shared record store when
+        // configured, otherwise answer 501. Other methods answer 405.
         NamedRoute {
             path: "/_ts/api/v1/identify",
             primary_methods: LEGACY_ADMIN_DENY_METHODS,
@@ -664,10 +660,11 @@ fn named_route_handler(
             move |state, services, req| async move {
                 match handler {
                     NamedRouteHandler::TrustedServerDiscovery => {
-                        handle_trusted_server_discovery(&state.settings, &services, req)
+                        dispatch_ec_route(&state, &services, req, EcRoute::TrustedServerDiscovery)
+                            .await
                     }
                     NamedRouteHandler::VerifySignature => {
-                        handle_verify_signature(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::VerifySignature).await
                     }
                     NamedRouteHandler::CachePurgeNotSupported => {
                         // The Axum adapter has no template cache to purge. 501 rather
@@ -705,32 +702,8 @@ fn named_route_handler(
                     NamedRouteHandler::ConsentUpdate => {
                         dispatch_ec_route(&state, &services, req, EcRoute::ConsentUpdate).await
                     }
-                    NamedRouteHandler::BatchSync => Ok(answer_batch_sync_locally(&req)),
-                    NamedRouteHandler::Identify => {
-                        // Read-only identity lookup never enters generation or
-                        // response finalization, including cookie ingestion.
-                        // Every method is claimed so a partner's Bearer token never
-                        // reaches the publisher origin. `GET` reads the native EC
-                        // record store when one is selected; without one, and for
-                        // any other method, identify is answered locally.
-                        if req.method() == Method::OPTIONS {
-                            cors_preflight_identify(&state.settings, &req)
-                        } else if let (true, Some(graph)) =
-                            (req.method() == Method::GET, state.identity_graph())
-                        {
-                            let context = build_ec_context(&state, &services, &req)?;
-                            handle_identify(
-                                &state.settings,
-                                &graph,
-                                &state.partners,
-                                &req,
-                                &context,
-                            )
-                            .await
-                        } else {
-                            answer_identify_locally(&state.settings, &req)
-                        }
-                    }
+                    NamedRouteHandler::BatchSync => Ok(state.identity.batch_sync(req).await),
+                    NamedRouteHandler::Identify => state.identity.identify(&services, &req).await,
                     NamedRouteHandler::Auction => {
                         dispatch_ec_route(&state, &services, req, EcRoute::Auction).await
                     }
@@ -744,18 +717,21 @@ fn named_route_handler(
                             dispatch_ec_route(&state, &services, req, EcRoute::PageBids).await
                         }
                     }
+                    // The shared identity read supplies the consented EC
+                    // that proxy disclosure policy may forward, and these
+                    // routes finalize identity, as on Fastly.
                     NamedRouteHandler::FirstPartyProxy => {
-                        let ec = build_ec_context(&state, &services, &req)?;
-                        handle_first_party_proxy(&state.settings, &services, &ec, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxy).await
                     }
                     NamedRouteHandler::FirstPartyClick => {
-                        handle_first_party_click(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyClick).await
                     }
                     NamedRouteHandler::FirstPartySign => {
-                        handle_first_party_proxy_sign(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartySign).await
                     }
                     NamedRouteHandler::FirstPartyProxyRebuild => {
-                        handle_first_party_proxy_rebuild(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxyRebuild)
+                            .await
                     }
                 }
             },
@@ -825,23 +801,18 @@ impl Hooks for TrustedServerApp {
     }
 }
 
-/// Declares the native EC record store and the Geo KV store when selected.
+/// Declares the EC record store and the optional Geo KV store.
 ///
-/// The EC record store is the default when both are selected.
+/// The EC record store is the default; `EdgeZero` selects its prepared provider.
 fn kv_store_metadata() -> Option<StoreMetadata> {
-    let geo = crate::native_geo::kv_selected();
-    match (crate::record_ec::metadata(), geo) {
-        (Some(_), true) => Some(StoreMetadata {
+    Some(if crate::native_geo::kv_selected() {
+        StoreMetadata {
             default: crate::record_ec::STORE_ID,
             ids: &[crate::record_ec::STORE_ID, crate::native_geo::GEO_STORE_ID],
-        }),
-        (Some(ec), false) => Some(ec),
-        (None, true) => Some(StoreMetadata {
-            default: crate::native_geo::GEO_STORE_ID,
-            ids: &[crate::native_geo::GEO_STORE_ID],
-        }),
-        (None, false) => None,
-    }
+        }
+    } else {
+        crate::record_ec::metadata()
+    })
 }
 
 impl TrustedServerApp {
@@ -983,6 +954,18 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
     // without a record store, admin EC lookup answers 501. Their other methods
     // reach the catch-all fallback, which denies admin diagnostics locally.
     router = state.identity.mount(router);
+    for method in EC_ROUTE_METHODS {
+        let ec_state = Arc::clone(state);
+        router = router.route(EC_PATH, method, move |context: RequestContext| {
+            let state = Arc::clone(&ec_state);
+            let services = state.services_for_request(&context);
+            async move {
+                let services = services?;
+                let request = context.into_request()?;
+                Ok::<_, EdgeError>(ec_route_with_filters(&state, &services, request).await)
+            }
+        });
+    }
 
     for route in named_routes() {
         for method in route.primary_methods {
@@ -1049,19 +1032,19 @@ mod trace_dispatch_tests {
     use trusted_server_core::trace::TraceTerminalResponse;
 
     #[test]
-    fn enabled_identity_provider_fails_startup() {
+    fn unknown_identity_provider_fails_startup() {
         let mut settings = trace_settings(false);
         settings.ec.identity_providers =
             vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
 
         let Err(error) = build_state_with_settings(settings) else {
-            panic!("should refuse to start with an enabled identity provider");
+            panic!("should refuse to start with an unknown identity provider");
         };
 
         let message = format!("{error:?}");
         assert!(
-            message.contains("example-provider") && message.contains("Axum"),
-            "should name the provider and the adapter: {message}"
+            message.contains("example-kind"),
+            "should name the unknown provider kind: {message}"
         );
     }
 
@@ -1525,5 +1508,76 @@ mod startup_contract_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trusted_server_core::integrations::{
+        HeaderMutation, IntegrationRequestFilter, RequestFilterDecision, RequestFilterEffects,
+        RequestFilterInput,
+    };
+    use trusted_server_core::test_support::nextjs_auction::{self, NextJsAuctionOrigin};
+
+    /// Short-circuits routing with a 403, as a bot-protection challenge does.
+    struct ChallengeRequestFilter;
+
+    #[async_trait::async_trait(?Send)]
+    impl IntegrationRequestFilter for ChallengeRequestFilter {
+        fn integration_id(&self) -> &'static str {
+            "challenge"
+        }
+
+        async fn filter_request(
+            &self,
+            _input: RequestFilterInput<'_>,
+        ) -> Result<RequestFilterDecision, Report<TrustedServerError>> {
+            let mut response = Response::new(edgezero_core::body::Body::from("blocked"));
+            *response.status_mut() = StatusCode::FORBIDDEN;
+            Ok(RequestFilterDecision::Respond {
+                response: Box::new(response),
+                effects: RequestFilterEffects {
+                    request_headers: Vec::new(),
+                    response_headers: vec![HeaderMutation::set("x-challenge", "1")],
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ec_route_runs_request_filters() {
+        let origin = NextJsAuctionOrigin::default();
+        let services = nextjs_auction::services(&origin);
+        let client = services.outbound_client().clone();
+        let mut state = build_state_with_services(nextjs_auction::settings(), Some(services))
+            .expect("should build app state");
+        Arc::get_mut(&mut state)
+            .expect("should uniquely own new app state")
+            .registry = Arc::new(IntegrationRegistry::from_request_filters(vec![Arc::new(
+            ChallengeRequestFilter,
+        )]));
+        let router = router_builder(&state).with_state(client).build();
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("https://test-publisher.example.com/_ts/api/v1/ec")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build EC route request");
+
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("should route EC request");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should let a request filter answer the EC route"
+        );
+        assert_eq!(
+            response.headers().get("x-challenge"),
+            Some(&HeaderValue::from_static("1")),
+            "should apply the filter's response-header effect"
+        );
     }
 }

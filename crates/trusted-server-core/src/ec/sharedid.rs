@@ -31,7 +31,7 @@ use http::{HeaderValue, Request, Response, header};
 use uuid::Uuid;
 
 use crate::consent::{ConsentContext, allows_eid_persistence};
-use crate::cookies::extract_cookie_value;
+use crate::cookies::cookie_value_all_fields;
 use crate::integrations::prebid::{PrebidManagedUserIdConfig, PrebidUserIdStorageType};
 use crate::openrtb::Eid;
 use crate::settings::Settings;
@@ -190,6 +190,11 @@ impl WriteBackCookies {
     }
 }
 
+/// Returns whether any Cookie field carries the `SharedID` opt-out marker.
+pub(crate) fn sharedid_opted_out<B>(request: &Request<B>) -> bool {
+    cookie_value_all_fields(request, SHAREDID_OPTOUT_COOKIE).is_some()
+}
+
 impl SharedIdRequest {
     /// Reads the `SharedID` cookie named `cookie_name` and the opt-out from
     /// the request.
@@ -198,10 +203,10 @@ impl SharedIdRequest {
     #[must_use]
     pub fn from_request<B>(cookie_name: Option<&str>, req: &Request<B>) -> Self {
         let value = cookie_name
-            .and_then(|name| extract_cookie_value(req, name))
-            .map(|value| decode_cookie_value(&value).into_owned())
+            .and_then(|name| cookie_value_all_fields(req, name))
+            .map(|value| decode_cookie_value(value).into_owned())
             .filter(|value| !value.trim().is_empty());
-        let opted_out = extract_cookie_value(req, SHAREDID_OPTOUT_COOKIE).is_some();
+        let opted_out = sharedid_opted_out(req);
         Self {
             value,
             opted_out,
@@ -223,8 +228,9 @@ impl SharedIdRequest {
                 consent_hash: None,
                 max_age: storage.write_back_max_age(),
             };
-            cookies.consent_hash = extract_cookie_value(req, &cookies.consent_hash_cookie_name())
-                .map(|value| decode_cookie_value(&value).into_owned());
+            cookies.consent_hash =
+                cookie_value_all_fields(req, &cookies.consent_hash_cookie_name())
+                    .map(|value| decode_cookie_value(value).into_owned());
             cookies
         });
         request
@@ -443,17 +449,13 @@ fn decide_write_back(input: &SharedIdDecision<'_>) -> SharedIdWriteBack {
     }
 }
 
-/// Expires the `SharedID` cookies on a navigation whose EC consent is
-/// unusable, when the request carried them and the server writes them.
+/// Expires managed `SharedID` cookies on any finalized response after denial
+/// or opt-out, when the request carried them (S2S design §10, WB-1).
 pub(crate) fn expire_sharedid_on_denied_consent(
     settings: &Settings,
     sharedid: &SharedIdRequest,
-    navigation: bool,
     response: &mut Response<EdgeBody>,
 ) {
-    if !navigation {
-        return;
-    }
     let decision = decide_write_back(&SharedIdDecision {
         request: sharedid,
         stored: None,
@@ -1135,6 +1137,51 @@ mod tests {
             read.readable_value(),
             Some("a-b"),
             "should URL-decode the value"
+        );
+    }
+
+    #[test]
+    fn split_cookie_fields_preserve_sharedid_optout_and_write_back_presence() {
+        let mut req = request("unrelated=present");
+        req.headers_mut().append(
+            header::COOKIE,
+            HeaderValue::from_static("_pubcid=held; _pubcid_cst=hash"),
+        );
+        req.headers_mut()
+            .append(header::COOKIE, HeaderValue::from_static("_pubcid_optout=1"));
+        let read = SharedIdRequest::from_request(Some("_pubcid"), &req);
+        assert!(
+            read.opted_out(),
+            "should honor optout in a later Cookie field"
+        );
+        assert!(
+            read.has_value(),
+            "should recognize held cookie in another field for expiry"
+        );
+        assert_eq!(
+            read.readable_value(),
+            None,
+            "should withhold opted-out SharedID"
+        );
+        let write_back = SharedIdRequest::for_write_back(
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
+            &req,
+        );
+        assert_eq!(
+            write_back
+                .write_back
+                .as_ref()
+                .and_then(|cookies| cookies.consent_hash.as_deref()),
+            Some("hash"),
+            "should retain companion from a later cookie field"
+        );
+        assert_eq!(
+            decide(&write_back, Some(STORED_ID), true, true),
+            SharedIdWriteBack::ExpireBoth,
+            "should expire both held cookies after the split-field optout"
         );
     }
 
