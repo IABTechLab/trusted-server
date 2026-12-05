@@ -18,7 +18,7 @@ use trusted_server_core::auction::{
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
-use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
+use trusted_server_core::ec::app::{EC_PATH, EC_ROUTE_METHODS, IdentityApp, IdentityPlatform};
 use trusted_server_core::ec::kv_backend::EcKvStore;
 use trusted_server_core::ec::page_load::NavigationPermit;
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
@@ -222,6 +222,43 @@ async fn dispatch_fallback(
     }
 
     dispatch_ec_route(state, services, req, EcRoute::Publisher).await
+}
+
+/// Serves the EC route after the integration request filters, as every other
+/// identity route runs them.
+async fn ec_route_with_filters(
+    state: &AppState,
+    services: &RuntimeServices,
+    mut req: Request,
+) -> Response {
+    let geo_info = services
+        .geo()
+        .lookup(services.client_info().client_ip)
+        .unwrap_or_else(|error| {
+            log::warn!("EC route geo lookup fails: {error}");
+            None
+        });
+    let effects = match state
+        .registry
+        .filter_request(RequestFilterRegistryInput {
+            settings: &state.settings,
+            services,
+            req: &mut req,
+            geo_info: geo_info.as_ref(),
+        })
+        .await
+    {
+        Ok(RequestFilterRegistryOutcome::Continue(effects)) => effects,
+        Ok(RequestFilterRegistryOutcome::Respond { response, effects }) => {
+            let mut response = *response;
+            effects.apply_to_response(&mut response);
+            return response;
+        }
+        Err(error) => return http_error(&error),
+    };
+    let mut response = state.identity.ec_route(services, req).await;
+    effects.apply_to_response(&mut response);
+    response
 }
 
 async fn dispatch_ec_route(
@@ -918,10 +955,18 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
     // without a record store, admin EC lookup answers 501. Their other methods
     // reach the catch-all fallback, which denies admin diagnostics locally.
     router = state.identity.mount(router);
-    let ec_state = Arc::clone(state);
-    router = state.identity.mount_ec_route(router, move |context| {
-        ec_state.services_for_request(context)
-    });
+    for method in EC_ROUTE_METHODS {
+        let ec_state = Arc::clone(state);
+        router = router.route(EC_PATH, method, move |context: RequestContext| {
+            let state = Arc::clone(&ec_state);
+            let services = state.services_for_request(&context);
+            async move {
+                let services = services?;
+                let request = context.into_request()?;
+                Ok::<_, EdgeError>(ec_route_with_filters(&state, &services, request).await)
+            }
+        });
+    }
 
     for route in named_routes() {
         for method in route.primary_methods {
@@ -1464,5 +1509,76 @@ mod startup_contract_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trusted_server_core::integrations::{
+        HeaderMutation, IntegrationRequestFilter, RequestFilterDecision, RequestFilterEffects,
+        RequestFilterInput,
+    };
+    use trusted_server_core::test_support::nextjs_auction::{self, NextJsAuctionOrigin};
+
+    /// Short-circuits routing with a 403, as a bot-protection challenge does.
+    struct ChallengeRequestFilter;
+
+    #[async_trait::async_trait(?Send)]
+    impl IntegrationRequestFilter for ChallengeRequestFilter {
+        fn integration_id(&self) -> &'static str {
+            "challenge"
+        }
+
+        async fn filter_request(
+            &self,
+            _input: RequestFilterInput<'_>,
+        ) -> Result<RequestFilterDecision, Report<TrustedServerError>> {
+            let mut response = Response::new(edgezero_core::body::Body::from("blocked"));
+            *response.status_mut() = StatusCode::FORBIDDEN;
+            Ok(RequestFilterDecision::Respond {
+                response: Box::new(response),
+                effects: RequestFilterEffects {
+                    request_headers: Vec::new(),
+                    response_headers: vec![HeaderMutation::set("x-challenge", "1")],
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ec_route_runs_request_filters() {
+        let origin = NextJsAuctionOrigin::default();
+        let services = nextjs_auction::services(&origin);
+        let client = services.outbound_client().clone();
+        let mut state = build_state_with_services(nextjs_auction::settings(), Some(services))
+            .expect("should build app state");
+        Arc::get_mut(&mut state)
+            .expect("should uniquely own new app state")
+            .registry = Arc::new(IntegrationRegistry::from_request_filters(vec![Arc::new(
+            ChallengeRequestFilter,
+        )]));
+        let router = router_builder(&state).with_state(client).build();
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("https://test-publisher.example.com/_ts/api/v1/ec")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build EC route request");
+
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("should route EC request");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should let a request filter answer the EC route"
+        );
+        assert_eq!(
+            response.headers().get("x-challenge"),
+            Some(&HeaderValue::from_static("1")),
+            "should apply the filter's response-header effect"
+        );
     }
 }

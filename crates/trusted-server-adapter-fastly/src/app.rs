@@ -596,6 +596,31 @@ async fn run_pre_route_filters(
     }
 }
 
+/// Attaches non-empty request-filter response effects for the entry point to
+/// settle.
+fn attach_filter_effects(response: &mut Response, effects: RequestFilterEffects) {
+    if !effects.response_headers.is_empty() {
+        response.extensions_mut().insert(effects);
+    }
+}
+
+/// Runs the integration request filters for the EC route, which creates
+/// identities outside the named-route dispatch.
+async fn run_ec_route_filters(
+    state: &AppState,
+    services: &RuntimeServices,
+    req: &mut Request,
+) -> PreRoute {
+    let geo_info = services
+        .geo()
+        .lookup(services.client_info().client_ip)
+        .unwrap_or_else(|error| {
+            log::warn!("EC route geo lookup fails: {error}");
+            None
+        });
+    run_pre_route_filters(state, services, req, geo_info.as_ref()).await
+}
+
 /// Attaches the EC finalize state and any non-empty request-filter response
 /// effects to a dispatched response via extensions, so the entry point's
 /// `finalize` step can settle filter effects before EC eligibility and retain
@@ -606,9 +631,7 @@ fn attach_dispatch_extensions(
     effects: RequestFilterEffects,
 ) -> Response {
     response.extensions_mut().insert(ec.into_finalize_state());
-    if !effects.response_headers.is_empty() {
-        response.extensions_mut().insert(effects);
-    }
+    attach_filter_effects(&mut response, effects);
     response
 }
 
@@ -1335,8 +1358,19 @@ impl TrustedServerApp {
                     let state = Arc::clone(&ec_state);
                     async move {
                         let services = build_per_request_services(&state, &context)?;
-                        let request = context.into_request()?;
-                        let response = state
+                        let mut request = context.into_request()?;
+                        let effects =
+                            match run_ec_route_filters(&state, &services, &mut request).await {
+                                PreRoute::ShortCircuit {
+                                    mut response,
+                                    effects,
+                                } => {
+                                    attach_filter_effects(&mut response, effects);
+                                    return Ok::<_, EdgeError>(response);
+                                }
+                                PreRoute::Continue { effects } => effects,
+                            };
+                        let mut response = state
                             .identity
                             .ec_route_with_after_response(
                                 &services,
@@ -1354,6 +1388,7 @@ impl TrustedServerApp {
                                 },
                             )
                             .await;
+                        attach_filter_effects(&mut response, effects);
                         Ok::<_, EdgeError>(response)
                     }
                 },
@@ -6281,6 +6316,34 @@ mod tests {
                 .iter()
                 .any(|m| m.name == "x-filter-effect"),
             "the filter's response-header effect must be threaded out for the entry point to apply"
+        );
+    }
+
+    #[test]
+    fn ec_route_runs_request_filters() {
+        let router = router_with_request_filters(vec![Arc::new(ChallengeRequestFilter)]);
+        let response = route(&router, empty_request(Method::POST, "/_ts/api/v1/ec"));
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should let a request filter answer the EC route"
+        );
+        let effects = response
+            .extensions()
+            .get::<RequestFilterEffects>()
+            .expect("should carry the filter's response effects");
+        assert!(
+            effects
+                .response_headers
+                .iter()
+                .any(|mutation| mutation.name == "x-challenge"),
+            "should thread the filter's response-header effect out of the EC route"
+        );
+        assert_eq!(
+            response.into_body().into_bytes().as_deref(),
+            Some(&b"blocked"[..]),
+            "should return the filter's own response body"
         );
     }
 
