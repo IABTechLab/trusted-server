@@ -110,7 +110,8 @@ fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
 /// Returns `source` with comments removed and string and character literal
 /// contents blanked, keeping every other character in place.
 ///
-/// Line comments, nested block comments, escaped and raw strings are handled,
+/// Line comments, nested block comments, escaped and raw strings (raw byte and
+/// C strings included) are handled,
 /// so a `//` inside a string literal does not hide the code after it.
 fn strip_comments_and_literals(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
@@ -192,11 +193,21 @@ fn strip_comments_and_literals(source: &str) -> String {
 }
 
 /// Returns the number of `#` marks when a raw string literal starts at `index`.
+///
+/// A raw byte or C string (`br"..."`, `cr#"..."#`) starts with its `b` or `c`
+/// prefix, so the `r` may follow that prefix as long as no identifier runs into
+/// the prefix itself.
 fn raw_string_hashes(chars: &[char], index: usize) -> Option<usize> {
-    if chars[index] != 'r'
-        || index
-            .checked_sub(1)
-            .is_some_and(|before| is_ident(chars[before]))
+    if chars[index] != 'r' {
+        return None;
+    }
+    let start = match index.checked_sub(1).map(|before| chars[before]) {
+        Some('b' | 'c') => index - 1,
+        _ => index,
+    };
+    if start
+        .checked_sub(1)
+        .is_some_and(|before| is_ident(chars[before]))
     {
         return None;
     }
@@ -706,6 +717,20 @@ fn identity_entry_points_cover_the_partner_registry_constructors() {
                 .iter()
                 .any(|symbol| contains_symbol(&code, symbol)),
             "should flag a partner registry built outside the core app in {source:?}"
+        );
+    }
+}
+
+#[test]
+fn non_test_source_skips_raw_byte_and_c_string_contents() {
+    for literal in [r##"br#"a"b"#"##, r##"cr#"a"b"#"##, r#"br"a""#] {
+        let source = format!("fn f() {{ let b = {literal}; }}\nfn g() {{ handle_identify(); }}\n");
+
+        let code = code_of(&source);
+
+        assert!(
+            contains_symbol(&code, "handle_identify"),
+            "should keep code after the raw literal {literal}"
         );
     }
 }
