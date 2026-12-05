@@ -11,6 +11,18 @@ use trusted_server_core::error::{handler_error_response, http_error};
 use trusted_server_core::http_util::sanitize_trusted_client_ip_headers;
 use trusted_server_core::settings::Settings;
 
+use crate::app::AppState;
+
+fn request_settings(
+    explicit: &Option<Arc<Settings>>,
+    ctx: &RequestContext,
+) -> Result<Arc<Settings>, EdgeError> {
+    match explicit {
+        Some(settings) => Ok(Arc::clone(settings)),
+        None => Ok(Arc::clone(&AppState::from_request(ctx)?.settings)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SanitizeRequestMiddleware
 // ---------------------------------------------------------------------------
@@ -25,24 +37,30 @@ use trusted_server_core::settings::Settings;
 /// a shared configuration cannot leak the secret into publisher or integration
 /// request handling.
 pub struct SanitizeRequestMiddleware {
-    settings: Arc<Settings>,
+    settings: Option<Arc<Settings>>,
 }
 
 impl SanitizeRequestMiddleware {
-    /// Creates a new [`SanitizeRequestMiddleware`] with the given settings.
+    /// Creates an explicit-settings middleware for tests.
     #[must_use]
     pub fn new(settings: Arc<Settings>) -> Self {
-        Self { settings }
+        Self {
+            settings: Some(settings),
+        }
+    }
+
+    /// Reads initialized typed application state from each request.
+    #[must_use]
+    pub fn from_request() -> Self {
+        Self { settings: None }
     }
 }
 
 #[async_trait(?Send)]
 impl Middleware for SanitizeRequestMiddleware {
     async fn handle(&self, mut ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
-        sanitize_trusted_client_ip_headers(
-            ctx.parts_mut(),
-            self.settings.trusted_client_ip.as_ref(),
-        );
+        let settings = request_settings(&self.settings, &ctx)?;
+        sanitize_trusted_client_ip_headers(ctx.parts_mut(), settings.trusted_client_ip.as_ref());
         next.run(ctx).await
     }
 }
@@ -62,25 +80,34 @@ impl Middleware for SanitizeRequestMiddleware {
 /// [`AuthMiddleware`] so that every outgoing response — including auth-rejected
 /// ones — carries a consistent set of headers.
 pub struct FinalizeResponseMiddleware {
-    settings: Arc<Settings>,
+    settings: Option<Arc<Settings>>,
 }
 
 impl FinalizeResponseMiddleware {
-    /// Creates a new [`FinalizeResponseMiddleware`] with the given settings.
+    /// Creates an explicit-settings middleware for tests.
     #[must_use]
     pub fn new(settings: Arc<Settings>) -> Self {
-        Self { settings }
+        Self {
+            settings: Some(settings),
+        }
+    }
+
+    /// Reads initialized typed application state from each request.
+    #[must_use]
+    pub fn from_request() -> Self {
+        Self { settings: None }
     }
 }
 
 #[async_trait(?Send)]
 impl Middleware for FinalizeResponseMiddleware {
     async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        let settings = request_settings(&self.settings, &ctx)?;
         let mut response = match next.run(ctx).await {
             Ok(response) => response,
             Err(error) => handler_error_response(error)?,
         };
-        apply_finalize_headers(&self.settings, &mut response);
+        apply_finalize_headers(&settings, &mut response);
         Ok(response)
     }
 }
@@ -96,21 +123,30 @@ impl Middleware for FinalizeResponseMiddleware {
 /// - `Ok(None)` → no auth required or credentials accepted; continue the chain.
 /// - `Err(report)` → internal error; [`http_error`] logs it once and answers 500.
 pub struct AuthMiddleware {
-    settings: Arc<Settings>,
+    settings: Option<Arc<Settings>>,
 }
 
 impl AuthMiddleware {
-    /// Creates a new [`AuthMiddleware`] with the given settings.
+    /// Creates an explicit-settings middleware for tests.
     #[must_use]
     pub fn new(settings: Arc<Settings>) -> Self {
-        Self { settings }
+        Self {
+            settings: Some(settings),
+        }
+    }
+
+    /// Reads initialized typed application state from each request.
+    #[must_use]
+    pub fn from_request() -> Self {
+        Self { settings: None }
     }
 }
 
 #[async_trait(?Send)]
 impl Middleware for AuthMiddleware {
     async fn handle(&self, mut ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
-        match enforce_basic_auth(&self.settings, ctx.parts_mut()) {
+        let settings = request_settings(&self.settings, &ctx)?;
+        match enforce_basic_auth(&settings, ctx.parts_mut()) {
             Ok(Some(response)) => return Ok(response),
             Ok(None) => {}
             Err(report) => return Ok(http_error(&report)),

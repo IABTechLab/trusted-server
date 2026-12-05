@@ -3,35 +3,36 @@ use crate::common::runtime::{
     RuntimeEnvironment, RuntimeProcess, RuntimeProcessHandle, TestError, TestResult, origin_port,
 };
 use error_stack::ResultExt as _;
+use serde_json::json;
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use trusted_server_adapter_axum::platform::config_env_var;
-use trusted_server_core::settings_data::{default_config_key, default_config_store_name};
+use tempfile::TempDir;
+use trusted_server_core::config_payload::{CONFIG_BLOB_KEY, DEFAULT_CONFIG_STORE_ID};
 
-/// Default port the Axum dev server binds to when no `PORT` env var is supplied.
+/// Default port the Axum dev server binds to when no free port is discovered.
 const AXUM_DEFAULT_PORT: u16 = 8787;
 
 /// Secret-store entries referenced by the integration app-config fixture.
 const INTEGRATION_SECRET_ENV: &[(&str, &str)] = &[
     (
-        "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_ADMIN_PASSWORD",
+        "EDGEZERO__SECRETS__INTEGRATION_ADMIN_PASSWORD",
         "integration-admin-password-32-bytes-ok",
     ),
     (
-        "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PROXY_SECRET",
+        "EDGEZERO__SECRETS__INTEGRATION_PROXY_SECRET",
         "integration-test-proxy-secret-32-bytes-ok",
     ),
     (
-        "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_EC_PASSPHRASE",
+        "EDGEZERO__SECRETS__INTEGRATION_EC_PASSPHRASE",
         "integration-test-ec-secret-padded-32",
     ),
     (
-        "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PARTNER_TOKEN_ALPHA",
+        "EDGEZERO__SECRETS__INTEGRATION_PARTNER_TOKEN_ALPHA",
         "integration-test-token-alpha-32-bytes-ok",
     ),
     (
-        "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PARTNER_TOKEN_BRAVO",
+        "EDGEZERO__SECRETS__INTEGRATION_PARTNER_TOKEN_BRAVO",
         "integration-test-token-bravo-32-bytes-ok",
     ),
 ];
@@ -85,8 +86,8 @@ impl AxumDevServer {
         let base_url = format!("http://127.0.0.1:{port}");
         let app_config = envelope_with_public_origin(app_config, &base_url)?;
 
-        let mut child = self
-            .command(&app_config, port)
+        let (mut command, config_dir) = self.command(&app_config, port)?;
+        let mut child = command
             .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -108,7 +109,10 @@ impl AxumDevServer {
             });
         }
 
-        let handle = AxumHandle { child };
+        let handle = AxumHandle {
+            child,
+            _config_dir: config_dir,
+        };
 
         // The Axum dev server returns 403 at root (no publisher config in test env),
         // so we poll until we get any HTTP response rather than a specific status.
@@ -120,21 +124,40 @@ impl AxumDevServer {
         })
     }
 
-    /// The command that runs the binary on `port` with `app_config` and the
-    /// integration secrets.
+    /// The command that runs the binary on `port` with a prepared local config
+    /// directory for `app_config` and the integration secrets.
     ///
-    /// The caller chooses where its output goes.
-    pub(crate) fn command(&self, app_config: &str, port: u16) -> Command {
-        let store_name = default_config_store_name();
-        let config_key = default_config_key();
-        let config_variable = config_env_var(store_name.as_ref(), &config_key);
+    /// Keep the returned [`TempDir`] alive until the spawned child exits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a spawn error if the temporary prepared config directory cannot
+    /// be created or written.
+    pub(crate) fn command(&self, app_config: &str, port: u16) -> TestResult<(Command, TempDir)> {
+        let config_dir = TempDir::new()
+            .change_context(TestError::RuntimeSpawn)
+            .attach("Failed to create prepared Axum config directory")?;
+        let config_path = config_dir
+            .path()
+            .join(format!("local-config-{DEFAULT_CONFIG_STORE_ID}.json"));
+        let payload = serde_json::to_vec(&json!({ CONFIG_BLOB_KEY: app_config }))
+            .change_context(TestError::RuntimeSpawn)
+            .attach("Failed to serialize prepared Axum config map")?;
+        std::fs::write(&config_path, payload)
+            .change_context(TestError::RuntimeSpawn)
+            .attach(format!(
+                "Failed to write prepared Axum config map at {}",
+                config_path.display()
+            ))?;
 
         let mut command = Command::new(self.binary_path());
         command
+            .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
             .env("EDGEZERO__ADAPTER__PORT", port.to_string())
-            .env(config_variable, app_config)
+            .env("EDGEZERO__ADAPTER__CONFIG_DIR", config_dir.path())
+            .env("EDGEZERO__LOGGING__LEVEL", "info")
             .envs(INTEGRATION_SECRET_ENV.iter().copied());
-        command
+        Ok((command, config_dir))
     }
 
     /// Resolve the path to the compiled `trusted-server-axum` binary.
@@ -176,6 +199,7 @@ fn wait_for_any_response(base_url: &str) -> TestResult<()> {
 /// Implements [`Drop`] to ensure the process is killed on test cleanup.
 struct AxumHandle {
     child: Child,
+    _config_dir: TempDir,
 }
 
 impl RuntimeProcessHandle for AxumHandle {}
