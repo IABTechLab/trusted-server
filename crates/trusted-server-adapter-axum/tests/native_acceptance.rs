@@ -13,6 +13,8 @@ use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use edgezero_core::blob_envelope::BlobEnvelope;
@@ -41,6 +43,12 @@ const SECRETS: [&str; 5] = [
     FORWARDER_SECRET,
     SHORT_EC_PASSPHRASE,
 ];
+// These wire diagnostics come from the pinned EdgeZero Axum adapter's
+// dev_server.rs: log_native_lifecycle and the listener bind error mapping.
+// Check both contracts when updating the dependency; HTTP readiness alone
+// cannot prove which child owns a listener after a port-allocation race.
+const READY_EVENT: &str = "event=lifecycle phase=ready reason=ready";
+const BIND_IN_USE: &str = "startup bind: listener: address in use";
 
 struct Prepared {
     workspace: TempDir,
@@ -126,6 +134,10 @@ impl Prepared {
             .local_addr()
             .expect("should read reserved port")
             .port();
+        self.spawn_on_port(trusted_proxy, port)
+    }
+
+    fn spawn_on_port(&self, trusted_proxy: bool, port: u16) -> Running {
         let address = SocketAddr::from(([127, 0, 0, 1], port));
         let root = self
             .workspace
@@ -182,10 +194,13 @@ impl Prepared {
                 .env("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "127.0.0.1/32")
                 .env("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", "forwarded");
         }
+        let child = command
+            .spawn()
+            .expect("should launch real native TS binary");
         Running {
-            child: command
-                .spawn()
-                .expect("should launch real native TS binary"),
+            child,
+            command,
+            root,
             address,
             log_path,
         }
@@ -194,6 +209,8 @@ impl Prepared {
 
 struct Running {
     child: Child,
+    command: Command,
+    root: PathBuf,
     address: SocketAddr,
     log_path: PathBuf,
 }
@@ -207,9 +224,66 @@ impl Running {
         fs::read_to_string(&self.log_path).unwrap_or_default()
     }
 
+    /// Restarts the child on a new port, logging to a new file.
+    fn relaunch_on_free_port(&mut self) {
+        let port = reserve_port()
+            .local_addr()
+            .expect("should read reserved port")
+            .port();
+        let log_path = self.root.join(format!("native-{port}.log"));
+        let log = File::create(&log_path).expect("should create child log");
+        self.child = self
+            .command
+            .env("EDGEZERO__ADAPTER__PORT", port.to_string())
+            .stdout(Stdio::from(
+                log.try_clone().expect("should clone child log"),
+            ))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("should relaunch real native TS binary");
+        self.address = SocketAddr::from(([127, 0, 0, 1], port));
+        self.log_path = log_path;
+    }
+
+    /// Waits for this child's own ready event before any HTTP probe.
+    ///
+    /// Any server on the port answers a probe; only the child's own event
+    /// shows that it holds the listener. A parallel test can bind the dropped
+    /// port reservation first, so a bind conflict relaunches on a new port.
+    fn own_listener(&mut self, deadline: Instant) {
+        let mut relaunches = 0;
+        loop {
+            let exited = self
+                .child
+                .try_wait()
+                .expect("should poll child exit")
+                .is_some();
+            if exited && relaunches < 4 && self.log().contains(BIND_IN_USE) {
+                relaunches += 1;
+                self.relaunch_on_free_port();
+                continue;
+            }
+            assert!(
+                !exited,
+                "should keep running until it listens: {}",
+                self.log()
+            );
+            if self.log().contains(READY_EVENT) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "should log its own ready event within the deadline: {}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn ready(&mut self) {
         let client = client();
         let deadline = Instant::now() + Duration::from_secs(15);
+        self.own_listener(deadline);
         while Instant::now() < deadline {
             assert!(
                 self.child
@@ -361,6 +435,51 @@ fn reserve_port() -> tokio::net::TcpSocket {
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("should reserve isolated port without listening");
     socket
+}
+
+/// Starts a listener that answers every request as a ready TS server would.
+///
+/// Returns its port and the count of requests it has answered.
+fn foreign_ready_listener() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("should occupy a fixture port");
+    let port = listener
+        .local_addr()
+        .expect("should read the occupied port")
+        .port();
+    let answered = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&answered);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0_u8; 4096];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.read(&mut request);
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+        }
+    });
+    (port, answered)
+}
+
+#[test]
+fn foreign_listener_on_the_child_port_cannot_satisfy_readiness() {
+    // A parallel test's server can take a dropped port reservation before the
+    // child binds it, and answer the readiness probe exactly as the child would.
+    let (foreign_port, answered) = foreign_ready_listener();
+    let fixture = Prepared::new("http://127.0.0.1:9");
+    let mut app = fixture.spawn_on_port(false, foreign_port);
+    app.ready();
+    assert_ne!(
+        app.address.port(),
+        foreign_port,
+        "should move the child off a port another listener holds: {}",
+        app.log()
+    );
+    assert_eq!(
+        answered.load(Ordering::SeqCst),
+        0,
+        "should never take the foreign listener's answer as the child's readiness"
+    );
 }
 
 #[test]
@@ -846,6 +965,32 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
             .iter()
             .all(|request| !request.leaked_forwarding),
         "should strip forwarding fields and credentials before contacting the publisher"
+    );
+}
+
+#[test]
+fn trace_page_reports_the_checked_forwarded_client() {
+    let mut fixture = Prepared::new("http://127.0.0.1:9");
+    fixture.data["integrations"]["gpt_diagnostics"] =
+        json!({ "enabled": true, "trace_page_enabled": true });
+    fixture.publish();
+    let mut app = fixture.spawn(true);
+    app.ready();
+    // Managed ingress trusts the loopback gateway, so the checked client is
+    // the address it forwards, as every other handler sees it.
+    let response = client()
+        .get(format!("{}/_ts/trace", app.base_url()))
+        .header("forwarded", "for=198.51.100.24;proto=http")
+        .send()
+        .expect("should request the trace page through the trusted gateway");
+    let body = successful_body(response);
+    assert!(
+        body.contains("198.51.100.0/24"),
+        "should show the forwarded client masked: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.0/24"),
+        "should not show the gateway peer as the client: {body}"
     );
 }
 

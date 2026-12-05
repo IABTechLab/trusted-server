@@ -70,7 +70,7 @@ Native admin EC management, Fastly S2S batch parity and post-send pull-sync inte
 
 ## Executed local acceptance and remaining deployment work
 
-The native lifecycle suite now runs through the shared adapter over real persistent records. It covers persistence-before-cookie, app recreation, consent/route exclusions, withdrawal, orphan recovery, cancellation, metadata/body coherence, stale tokens and native page traversal. The explicit `record_dynamodb` target exercises independent native Add/CAS, allocator-only Query pages, concurrent identity updates and withdrawal through DynamoDB Local.
+The native lifecycle suite now runs through the shared adapter over real persistent records. It covers persistence-before-cookie, app recreation, consent/route exclusions, withdrawal, orphan recovery, cancellation, metadata/body coherence, stale tokens and native page traversal. The `record_dynamodb` target exercises independent native Add/CAS, allocator-only Query pages, concurrent identity updates and withdrawal through DynamoDB Local. It is ignored by default and no CI job runs it, so run it by hand against a DynamoDB Local listener on a loopback port: `TMPDIR="$TMPDIR" EDGEZERO_AWS_TEST_DYNAMODB_ENDPOINT=http://127.0.0.1:<port> cargo test -p trusted-server-adapter-axum --features aws-dynamodb-ec --test record_dynamodb -- --ignored --exact shared_record_ec_dynamodb_local_lifecycle`.
 
 These checks do not qualify a rebuilt application image, retained infrastructure, workload credentials, installed IAM/boundary policies, capacity, fleet failover, restore or real browser consent transport. The historical `test-native-ec-image.mjs` fixture targets the previous TS-owned backend and must be adapted before it can count as new-format image acceptance.
 

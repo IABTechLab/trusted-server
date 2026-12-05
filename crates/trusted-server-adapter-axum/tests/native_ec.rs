@@ -626,8 +626,7 @@ async fn delayed_storage_yields_to_health_and_cancels_without_cookie() {
     let store = Store::default();
     store.pause_writes.store(true, Ordering::SeqCst);
     let app = allowed_router(store.clone());
-    let article = call(&app, request(Method::GET, "/article", None));
-    tokio::pin!(article);
+    let mut article = Box::pin(call(&app, request(Method::GET, "/article", None)));
     tokio::select! {
         _ = store.started.notified() => {},
         _ = &mut article => panic!("storage should remain pending"),
@@ -638,14 +637,25 @@ async fn delayed_storage_yields_to_health_and_cancels_without_cookie() {
     )
     .await
     .expect("health should proceed on the same current thread while storage waits");
-    assert_eq!(health.status(), 200);
-    assert!(ec_cookie(&health).is_none());
+    assert_eq!(
+        health.status(),
+        200,
+        "should answer health while storage waits"
+    );
     assert!(
-        store.is_empty().await,
-        "should retain no persistent identity rows"
+        ec_cookie(&health).is_none(),
+        "should set no identity cookie on the health probe"
     );
     // Dropping the pending request models cancellation before acknowledgement.
-    // No synchronous executor/worker must be joined before this runtime exits.
+    // Releasing storage afterwards must not complete the cancelled write.
+    drop(article);
+    store.resume.notify_one();
+    // A write detached from its request would land within this window.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        store.is_empty().await,
+        "should leave no identity row once the cancelled write is released"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
