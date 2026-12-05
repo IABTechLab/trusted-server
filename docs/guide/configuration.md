@@ -990,7 +990,8 @@ while the state is still held. A failing refresh is retried on later
 navigations, bounded only by `rate_limit_per_hour`.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
-the EC row when the cookies hold none; no cookie is set.
+the EC row when the cookies hold none; only `sharedid` then sets a cookie, by
+writing the ID back to Prebid's SharedID cookie (see below).
 
 | Field                 | Type    | Required | Description                                                                           |
 | --------------------- | ------- | -------- | ------------------------------------------------------------------------------------- |
@@ -1088,7 +1089,7 @@ of each.
 | `liveramp`   | Optional envelope lookup by hashed email, and its refresh | Yes (`it=4`) | `_lr_env`, `idl_env`        | Yes   | 3       | 15 days                                                                   |
 | `connectid`  | None                                                      | No           | `connectId`                 | No    | 3       | Cookie's `lastSynced` + `ttl`, at most 14 days                            |
 | `uid2`       | Optional token refresh                                    | No           | `__uid2_advertising_token`  | Yes   | 3       | Token's `identity_expires`, else 24 hours                                 |
-| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 24 hours; a generated ID 30 days                                          |
+| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 30 days, cookie and generated IDs alike                                   |
 | `criteo`     | None                                                      | No           | `cto_bidid`                 | No    | 1       | 24 hours                                                                  |
 | `unifiedid`  | None                                                      | No           | `pbjs-unifiedid`            | No    | 1       | 24 hours                                                                  |
 

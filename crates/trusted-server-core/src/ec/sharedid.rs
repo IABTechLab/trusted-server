@@ -15,8 +15,10 @@
 //! from script. When neither the record nor the request has a `SharedID`, the
 //! server creates one, a UUID v4 as Prebid writes, in the navigation's one
 //! page-load write: itself, or through the `sharedid` identity provider when
-//! one owns the source. A `_pubcid_optout` cookie or a denied EC consent
-//! expires both cookies.
+//! one owns the source. Without an enabled `sharedid` provider, creation is
+//! always on with cookie storage and has no switch; a provider's `generate`
+//! setting (on by default with cookie storage) decides otherwise. A
+//! `_pubcid_optout` cookie or a denied EC consent expires both cookies.
 
 use std::borrow::Cow;
 
