@@ -968,6 +968,32 @@ async fn unrouted_trusted_server_path_answers_404_locally() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_slash_trusted_server_path_answers_404_locally() {
+    let origin = ScriptedHttpClient::new(&TestClock::new());
+    origin.respond_to(
+        edgezero_core::http::Method::POST,
+        "https://origin.test-publisher.example.com/_ts/api/v1/unknown",
+        ScriptedReply::status(edgezero_core::http::StatusCode::OK)
+            .header("content-type", "text/plain")
+            .body("served by origin"),
+    );
+    let server = TestServer::with_origin(test_settings(), origin).await;
+    let paths = ["//_ts/api/v1/unknown"];
+
+    let mut statuses = Vec::new();
+    for path in paths {
+        statuses.push(send_partner_api_request(&server, "POST", path).await);
+    }
+
+    assert_eq!(
+        statuses,
+        vec![404; paths.len()],
+        "should answer a repeated-slash /_ts/ path locally: {paths:?}"
+    );
+    server.assert_no_outbound_requests();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_route_without_credentials_includes_www_authenticate_header() {
     let server = TestServer::with_test_settings().await;
     let resp = send(

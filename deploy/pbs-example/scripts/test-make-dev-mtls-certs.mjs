@@ -1,7 +1,16 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -82,4 +91,35 @@ test('generates private development files and refuses to overwrite them', (t) =>
   for (const [index, file] of files.entries()) {
     assert(readFileSync(join(output, file), 'utf8') === contents[index], file)
   }
+})
+
+test('refuses an OpenSSL other than 3 before writing anything', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'pbs-dev-mtls-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const bin = join(directory, 'bin')
+  mkdirSync(bin)
+  // A LibreSSL stand-in: it writes the CA key, then fails the next command,
+  // as macOS's /usr/bin/openssl does with these flags.
+  writeFileSync(
+    join(bin, 'openssl'),
+    [
+      '#!/bin/sh',
+      'if [ "$1" = version ]; then echo "LibreSSL 3.3.6"; exit 0; fi',
+      'if [ "$1" = genrsa ]; then : > "$3"; exit 0; fi',
+      'exit 1',
+      '',
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const output = join(directory, 'out')
+
+  const result = spawnSync(script, [output], {
+    cwd: directory,
+    env: { ...env, PATH: `${bin}:${env.PATH ?? ''}` },
+    encoding: 'utf8',
+  })
+
+  assert.equal(result.status, 1, result.stderr)
+  assert.match(result.stderr, /needs OpenSSL 3/)
+  assert.deepEqual(existsSync(output) ? readdirSync(output) : [], [])
 })

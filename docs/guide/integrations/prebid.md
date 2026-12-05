@@ -93,7 +93,9 @@ omit the route, including adapters where it returns 501.
 When Sourcepoint is enabled, it remains the page's only consent reporter through
 `/_ts/consent`, so Prebid receives no `ecRoute`. This holds even when
 `rewrite_sdk = false` or the CMP loads later. Prebid still captures native IDs
-and merges the navigation mirror in identity mode. Sourcepoint's endpoint does
+and merges the navigation mirror in identity mode. A settled TCF refusal of
+Purpose 1 or 4 that Sourcepoint observes deletes the mirror cookie at once, so
+later auctions on that page merge no mirrored IDs. Sourcepoint's endpoint does
 not mint identity: these pages wait for a later eligible navigation to establish
 an EC after consent. A TCF-only server reconciliation can also wait for that
 navigation. A future migration must move both reporters onto one queue and
@@ -1014,6 +1016,14 @@ subsections, through EC consent eligibility. A refusal blocks EC creation,
 counts as withdrawal of a held EC, and withholds EC/partner identifiers and
 browser EIDs from server-side auctions. The separate EID forwarding filter
 also enforces TCF/GDPR consent.
+
+Known-child fields participate when their decoded value is `1` (`NoConsent`).
+Trusted Server does not independently determine the reader's age. If a CMP
+encodes a known-child field as `1` for an adult reader, it therefore causes the
+same minting refusal and withdrawal under the configured US-state rules.
+Publishers should check their CMP's actual encoding before upgrading. This
+explicit-refusal rule does not implement every Prebid MSPA activity control;
+values `0` (Not Applicable) and `2` (Consent) are not known-child refusals here.
 
 When entries are configured, Trusted Server owns one deterministic entry per
 configured `name` for publisher configuration applied through the public

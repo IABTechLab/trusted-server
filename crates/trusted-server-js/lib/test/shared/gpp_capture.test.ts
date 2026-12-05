@@ -240,17 +240,28 @@ describe('GPP API capture', () => {
     { ...ready(), gppString: '' },
     { ...ready(), gppString: 'synthetic-grant; Path=/' },
     { ...ready(), gppString: 'synthetic-grant\n' },
+  ])('does not accept malformed API consent data: %j', (state) => {
+    target.__gpp = cmp(state).api;
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).toHaveBeenCalled();
+  });
+
+  it.each([
     { ...ready(), applicableSections: [70000] },
     { ...ready(), applicableSections: ['7'] },
     { ...ready(), applicableSections: [7.5] },
     { ...ready(), applicableSections: [] },
     { ...ready(), applicableSections: [-2] },
     { ...ready(), applicableSections: undefined },
-  ])('does not accept malformed API consent data: %j', (state) => {
+  ])('keeps a valid string without unusable sections: %j', (state) => {
     target.__gpp = cmp(state).api;
     capture.start();
-    expect(onConsent).not.toHaveBeenCalled();
-    expect(onUnavailable).toHaveBeenCalled();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: state.gppString,
+      applicableSections: [],
+    });
+    expect(onUnavailable).not.toHaveBeenCalled();
   });
 
   it('accepts the 0 applicableSections value a stub or loading CMP reports', () => {

@@ -193,13 +193,18 @@ mod tests {
         DropCounts, LookupStatus, OptOutMemory, ProviderLookup, SkipReason,
     };
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
-    use crate::ec::kv_backend::EcKvStore;
     use crate::ec::kv_backend::test_support::{
         ConflictInjectingEcKv, FailingEcKv, InMemoryEcKv, WriteFailingEcKv,
     };
+    use crate::ec::kv_backend::{
+        EcKvLookup, EcKvStore, EcKvWrite, EcKvWriteMode, EcKvWriteOutcome,
+    };
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid};
+    use crate::error::TrustedServerError;
     use crate::settings::EcPartner;
+    use error_stack::Report;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A graph over `store`, seeded with a live row, sharing the store so a
     /// test can inspect it afterwards.
@@ -701,9 +706,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_store_without_a_conditional_update_writes_last_write_wins() {
+    async fn a_store_without_a_conditional_update_writes_once_under_the_read_generation() {
         // Arrange: the store has no bounded conditional update.
-        let graph = KvIdentityGraph::new(InMemoryEcKv::new("last-write-wins-store"));
+        let graph = KvIdentityGraph::new(InMemoryEcKv::new("single-write-store"));
         graph
             .create(EC_ID, &live_entry())
             .await
@@ -723,7 +728,7 @@ mod tests {
         assert_eq!(
             outcome,
             AfterResponseOutcome::Written,
-            "should fall back to an unconditional overwrite"
+            "should fall back to one write guarded by the read generation"
         );
         assert_eq!(conflicts, 0, "should count no conflict");
         assert_eq!(
@@ -734,9 +739,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn the_last_write_wins_fallback_still_skips_a_withdrawn_row() {
+    async fn the_single_write_fallback_still_skips_a_withdrawn_row() {
         // Arrange: a withdrawn row on a store without a conditional update.
-        let graph = KvIdentityGraph::new(InMemoryEcKv::new("last-write-wins-store"));
+        let graph = KvIdentityGraph::new(InMemoryEcKv::new("single-write-store"));
         graph
             .create(EC_ID, &KvEntry::tombstone(1000))
             .await
@@ -761,6 +766,112 @@ mod tests {
         assert!(
             stored_uid(&graph, "ids.example.com").await.is_none(),
             "should not store the provider UID on the tombstone"
+        );
+    }
+
+    /// A store without a conditional update whose first write is preceded by
+    /// a concurrent withdrawal's tombstone, landing between the follow-up's
+    /// read and its write.
+    struct WithdrawnBeforeWriteEcKv {
+        inner: InMemoryEcKv,
+        withdraw_next_write: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl EcKvStore for WithdrawnBeforeWriteEcKv {
+        fn store_name(&self) -> &str {
+            self.inner.store_name()
+        }
+
+        async fn lookup(
+            &self,
+            key: &str,
+        ) -> Result<Option<EcKvLookup>, Report<TrustedServerError>> {
+            self.inner.lookup(key).await
+        }
+
+        async fn key_exists(&self, key: &str) -> Result<bool, Report<TrustedServerError>> {
+            self.inner.key_exists(key).await
+        }
+
+        async fn insert(
+            &self,
+            key: &str,
+            write: EcKvWrite<'_>,
+        ) -> Result<EcKvWriteOutcome, Report<TrustedServerError>> {
+            if self.withdraw_next_write.swap(false, Ordering::SeqCst) {
+                let (body, metadata) = KvIdentityGraph::serialize_entry_for_test(
+                    &KvEntry::tombstone(1000),
+                    self.store_name(),
+                )
+                .expect("should serialize the withdrawal");
+                self.inner
+                    .insert(
+                        key,
+                        EcKvWrite {
+                            body: &body,
+                            metadata: &metadata,
+                            ttl: write.ttl,
+                            mode: EcKvWriteMode::Overwrite,
+                        },
+                    )
+                    .await?;
+            }
+            self.inner.insert(key, write).await
+        }
+
+        async fn list_keys_with_prefix(
+            &self,
+            prefix: &str,
+            limit: u32,
+        ) -> Result<Vec<String>, Report<TrustedServerError>> {
+            self.inner.list_keys_with_prefix(prefix, limit).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), Report<TrustedServerError>> {
+            self.inner.delete(key).await
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_store_without_a_conditional_update_never_revives_a_concurrent_withdrawal() {
+        // Arrange: a live row on a store without a conditional update, and a
+        // withdrawal that lands between the follow-up's read and its write.
+        let withdraw_next_write = Arc::new(AtomicBool::new(false));
+        let graph = KvIdentityGraph::new(WithdrawnBeforeWriteEcKv {
+            inner: InMemoryEcKv::new("no-update-store"),
+            withdraw_next_write: Arc::clone(&withdraw_next_write),
+        });
+        graph
+            .create(EC_ID, &live_entry())
+            .await
+            .expect("should seed row");
+        withdraw_next_write.store(true, Ordering::SeqCst);
+
+        // Act
+        let (outcome, _conflicts) = write_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry(),
+            EC_ID,
+            &found(EC_ID, "p-1"),
+        )
+        .await;
+
+        // Assert
+        let (row, _generation) = graph
+            .get(EC_ID)
+            .await
+            .expect("should read the row")
+            .expect("should keep the row");
+        assert!(
+            !row.consent.ok,
+            "should keep the concurrent withdrawal's tombstone, outcome {outcome}"
+        );
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Conflict,
+            "should drop the results when the row changed after the read"
         );
     }
 

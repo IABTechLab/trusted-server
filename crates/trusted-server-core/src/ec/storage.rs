@@ -111,8 +111,13 @@ impl Ec {
     /// Acquisition must still validate the prepared handle and layout. This
     /// method never prepares a provider or changes a KV handle's routing.
     ///
+    /// A provider-less `[ec.storage]` is the Fastly shorthand. Outside Fastly it
+    /// selects nothing, with a warning, so the starter config starts on every
+    /// adapter and only Fastly persists ECs from it.
+    ///
     /// # Errors
-    /// Rejects unsupported runtimes and Fastly shorthand outside Fastly.
+    /// Rejects an explicit provider or a legacy `ec_store` that the serving
+    /// runtime does not support.
     pub fn resolve_storage(
         &self,
         runtime: EcRuntime,
@@ -138,7 +143,10 @@ impl Ec {
                 EcRuntime::Fastly,
             ) => Ok(Some(EcStorageSelection::Fastly(&config.store))),
             (EcStorage::Implicit(_), _) => {
-                Err(invalid("ec.storage.provider is required outside Fastly"))
+                log::warn!(
+                    "ec.storage names no provider, the Fastly shorthand; EC storage stays off on {runtime:?}"
+                );
+                Ok(None)
             }
             _ => Err(invalid(
                 "ec.storage.provider is unsupported by the selected serving runtime",

@@ -2,7 +2,7 @@
 
 - Issue: [#1669](https://github.com/IABTechLab/trusted-server/issues/1669)
 - Date: 2026-11-24
-- Status: Proposed
+- Status: Implemented
 
 ## Problem
 
@@ -117,6 +117,7 @@ For the Prebid caller, the two other options were rejected:
 - **Creatives already on a page** keep their rewritten URLs and stop loading proxied assets or redirecting clicks once the matching switch is turned off.
 - **`POST /auction` with auctions off** returns `404` instead of an empty bid list. Pages served after the switch-off send nothing from Prebid. The callers that still reach it are open tabs and cached copies of pages served before this upgrade or the switch-off, where Prebid reports a bidder failure for each call, and `tsjs.requestAds`, whose `sendAuction` treats a non-OK response as no bids: it logs a warning, renders nothing and records an API failure in its own trace. What goes away is the server-side `auction_disabled` telemetry event and the server-side trace evidence for disabled auctions.
 - **No configuration schema change**, so there is no upgrade ordering. Rolling the binary back restores today's behavior.
+- **The Fastly response diff** (`scripts/fastly-response-diff.sh`) reports `post-auction` going from `200` to `404` when its base predates this change. Its expected set cites only the EdgeZero PR 275 cutover's Fastly differences, so this intended difference is recorded here rather than in `scripts/fastly-response-diff.expected.json`.
 
 ## What changes besides the handlers
 

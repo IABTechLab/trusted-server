@@ -85,6 +85,7 @@ fn eids_args(service: String, ts_eids: Option<&str>, shared_id: Option<&str>) ->
         service,
         ts_eids: ts_eids.map(str::to_owned),
         shared_id: shared_id.map(str::to_owned),
+        shared_id_cookie: "sharedId".to_owned(),
         username: "admin".to_owned(),
         json: false,
     }
@@ -207,7 +208,7 @@ fn show_explains_not_found_unsupported_and_unauthorized() {
             501,
             serde_json::json!({"error": "EC identity graph is not configured on this deployment"})
                 .to_string(),
-            "only the Fastly adapter",
+            "this deployment has no EC identity graph: its config sets no EC store",
         ),
         (
             401,
@@ -440,6 +441,54 @@ fn both_commands_refuse_plaintext_remote_services() {
 }
 
 #[test]
+fn eids_sends_the_shared_id_under_the_configured_cookie_name() {
+    let server = FixtureServer::start(|request| {
+        let mut settings = Settings::default();
+        settings
+            .integrations
+            .insert_config(
+                "prebid",
+                &serde_json::json!({
+                    "managed_user_ids": [{
+                        "name": "sharedId",
+                        "storage": {"type": "cookie", "name": "_pubcid"}
+                    }]
+                }),
+            )
+            .expect("should configure Prebid SharedID storage");
+        let request = Request::builder()
+            .uri("https://edge.example.com/_ts/admin/eids")
+            .header(
+                "cookie",
+                request.header("cookie").expect("should send cookies"),
+            )
+            .body(EdgeBody::empty())
+            .expect("should build the admin request");
+        let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
+            .expect("should build the identity app");
+        let router = app.mount(RouterService::builder()).build();
+        let response =
+            block_on(router.oneshot(request)).expect("should dispatch the admin EIDs request");
+        FixtureResponse::html(
+            response
+                .into_body()
+                .into_bytes()
+                .expect("should read the response"),
+        )
+    });
+    let mut args = eids_args(server.url(""), None, Some("shared-fictional"));
+    args.shared_id_cookie = "_pubcid".to_owned();
+
+    let (outcome, rendered) = run_to_string(EcCommand::Eids(args));
+
+    outcome.expect("should preview the configured SharedID cookie");
+    assert!(
+        rendered.contains("SharedID cookie (_pubcid): received"),
+        "should report the SharedID the service read from its configured cookie, got: {rendered}"
+    );
+}
+
+#[test]
 fn eids_escapes_cookie_controls_through_the_real_admin_handler() {
     let cookie = base64::engine::general_purpose::STANDARD.encode(
         serde_json::json!([{
@@ -483,7 +532,9 @@ fn eids_escapes_cookie_controls_through_the_real_admin_handler() {
 
     outcome.expect("should inspect a valid encoded cookie");
     assert!(
-        rendered.contains(r"example.com\u{1b}[2J\nsource: uid\u{1b}[H\nforged (atype 1)"),
+        rendered.contains(
+            r"example.com\u{001B}[2J\u{000A}source: uid\u{001B}[H\u{000A}forged (atype 1)"
+        ),
         "should render decoded values as text, got: {rendered:?}"
     );
     assert!(
@@ -507,7 +558,7 @@ fn both_commands_escape_control_characters_in_refusal_messages() {
             let (outcome, rendered) = run_to_string(command);
             let error = outcome.expect_err("should report the refusal");
             assert!(
-                error.contains(r"refused\u{1b}[2J\nforged"),
+                error.contains(r"refused\u{001B}[2J\u{000A}forged"),
                 "should escape server text before logging, got: {error:?}"
             );
             assert!(rendered.is_empty(), "should print no success report");

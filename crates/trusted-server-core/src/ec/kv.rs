@@ -2,9 +2,9 @@
 //!
 //! This module provides [`KvIdentityGraph`] which implements the
 //! read-modify-write operations for the EC identity graph on top of the
-//! platform-neutral [`EcKvStore`] primitives. The platform adapter supplies
-//! the concrete store backend (e.g. the Fastly KV Store implementation in
-//! `trusted-server-adapter-fastly`).
+//! platform-neutral [`EcKvStore`] primitives. Every adapter backs them with
+//! [`super::record_backend::RecordEcKvStore`] over the `EdgeZero` record
+//! binding it opens.
 //!
 //! All methods return `Result` — callers decide whether to swallow errors
 //! (organic request paths) or propagate them (sync endpoints). See the
@@ -523,8 +523,10 @@ impl KvIdentityGraph {
     /// `EdgeZero`'s; the graph keeps the permit and the plan, so at most one
     /// update lands and the permit never leaves the graph.
     ///
-    /// A store without a conditional update falls back to last-write-wins:
-    /// one read, one plan and one unconditional overwrite.
+    /// A store without a conditional update falls back to one read, one plan
+    /// and one write guarded by that read's generation. A write that lands in
+    /// between, such as a withdrawal's tombstone, makes that write fail, and
+    /// [`AfterResponseRejection::Conflict`] comes back without a retry.
     ///
     /// `plan` returns `Err` with its reason when the row as read needs no
     /// write, such as a missing or withdrawn row; that reason comes back in
@@ -581,6 +583,7 @@ impl KvIdentityGraph {
             .store
             .update(ec_id, MAX_AFTER_RESPONSE_ATTEMPTS, &mut plan_row)
             .await;
+        let mut conflicts = update.conflicts;
         let result = match update.result {
             Ok(EcKvUpdateOutcome::Written) => Ok(()),
             Ok(EcKvUpdateOutcome::Skipped) => Err(declined
@@ -601,24 +604,28 @@ impl KvIdentityGraph {
                 Err(AfterResponseRejection::StaleRead)
             }
             Err(EcKvUpdateError::Store(report)) => Err(AfterResponseRejection::StoreFailed(report)),
-            Err(EcKvUpdateError::Unsupported) => self.overwrite_after_response(ec_id, plan).await,
+            Err(EcKvUpdateError::Unsupported) => {
+                let result = self.write_after_response_once(ec_id, plan).await;
+                if matches!(result, Err(AfterResponseRejection::Conflict)) {
+                    conflicts = conflicts.saturating_add(1);
+                }
+                result
+            }
         };
-        AfterResponseCommit {
-            result,
-            conflicts: update.conflicts,
-        }
+        AfterResponseCommit { result, conflicts }
     }
 
-    /// Writes a follow-up update last-write-wins, for a store without a
-    /// conditional update: reads the row, plans once and overwrites it.
-    async fn overwrite_after_response<S>(
+    /// Writes a follow-up update for a store without a conditional update:
+    /// reads the row, plans once and writes the plan guarded by the read's
+    /// generation, so a concurrent write is never overwritten.
+    async fn write_after_response_once<S>(
         &self,
         ec_id: &str,
         mut plan: impl FnMut(&EcKvSnapshot) -> Result<KvEntry, S>,
     ) -> Result<(), AfterResponseRejection<S>> {
         log::info!(
             "EC store '{}' has no conditional update; the after-response write for '{}' \
-             overwrites the row",
+             makes one write guarded by the read generation",
             self.store_name(),
             log_id(ec_id)
         );
@@ -627,9 +634,23 @@ impl KvIdentityGraph {
             .await
             .map_err(AfterResponseRejection::StoreFailed)?;
         let entry = plan(&snapshot).map_err(AfterResponseRejection::Skipped)?;
-        self.write_row(ec_id, &entry, ENTRY_TTL, EcKvWriteMode::Overwrite)
+        // Without a read generation the write may only create the row, never
+        // replace one written since the read.
+        let mode = match &snapshot {
+            EcKvSnapshot::Present {
+                generation: Some(generation),
+                ..
+            } => EcKvWriteMode::IfGenerationMatch(*generation),
+            _ => EcKvWriteMode::Add,
+        };
+        self.write_row(ec_id, &entry, ENTRY_TTL, mode)
             .await
-            .map_err(AfterResponseRejection::WriteFailed)
+            .map_err(|report| match report.current_context() {
+                KvWriteError::Conflict | KvWriteError::AlreadyExists => {
+                    AfterResponseRejection::Conflict
+                }
+                KvWriteError::Store => AfterResponseRejection::WriteFailed(report),
+            })
     }
 
     /// Saves auction body EIDs to an existing live record using its read generation.
@@ -638,6 +659,8 @@ impl KvIdentityGraph {
     /// ingestion. The caller must first apply identity, EID and vendor consent and
     /// browser opt-outs. Missing rows and tombstones are never created or revived.
     /// A conflicting write is not retried, preserving a concurrent withdrawal.
+    /// Without a readable clock nothing is written, as in finalize: a plan made
+    /// at time 0 would treat every stored UID and opt-out as live.
     ///
     /// # Errors
     ///
@@ -650,6 +673,10 @@ impl KvIdentityGraph {
         updates: &[PartnerIdUpdate],
         registry: &PartnerRegistry,
     ) -> Result<Option<KvEntry>, Report<KvWriteError>> {
+        let Some(now) = checked_current_timestamp() else {
+            log::warn!("Auction body EIDs not saved: the clock cannot be read");
+            return Ok(None);
+        };
         let Some(RowChange::Update { entry, expected }) = plan_write(&WritePlanInput {
             ec_id,
             snapshot,
@@ -657,7 +684,7 @@ impl KvIdentityGraph {
             browser_ingest: updates,
             lookups: &LookupResults::default(),
             registry,
-            now: UnixSeconds::new(current_timestamp()),
+            now: UnixSeconds::new(now),
         }) else {
             return Ok(None);
         };

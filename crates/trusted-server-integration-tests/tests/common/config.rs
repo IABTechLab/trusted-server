@@ -120,9 +120,8 @@ fn app_config_envelope(
             "invalid Trusted Server integration config: {error}"
         ))
     })?;
-    // This builder supplies native and Cloudflare fixtures. Fastly's generator
-    // reads the shared source separately and keeps its explicit binding.
-    table_mut(&mut table, "ec")?.remove("storage");
+    // The source keeps its provider-less [ec.storage]: Fastly runtimes open
+    // that store, and the native, Cloudflare and Spin runtimes run without one.
     customize(&mut table)?;
     let app_config: TrustedServerAppConfig =
         toml::Value::Table(table).try_into().map_err(|error| {
@@ -553,16 +552,33 @@ mod tests {
             "should explicitly enable isolated trace fixture"
         );
     }
+    /// Asserts that an envelope's EC storage opens the store only on Fastly.
+    fn assert_fastly_only_storage(envelope: &str, fixture: &str) {
+        let envelope: edgezero_core::blob_envelope::BlobEnvelope =
+            serde_json::from_str(envelope).expect("should parse fixture envelope");
+        let settings = serde_json::from_value::<TrustedServerAppConfig>(envelope.data)
+            .expect("should read fixture settings")
+            .into_settings();
+        assert!(
+            matches!(
+                settings.ec.resolve_storage(EcRuntime::Fastly),
+                Ok(Some(EcStorageSelection::Fastly("trusted_server_kv")))
+            ),
+            "{fixture} should open the identity graph on Fastly"
+        );
+        for runtime in [EcRuntime::Native, EcRuntime::Cloudflare, EcRuntime::Spin] {
+            assert!(
+                matches!(settings.ec.resolve_storage(runtime), Ok(None)),
+                "{fixture} should run without EC storage on {runtime:?}"
+            );
+        }
+    }
+
     #[test]
-    fn native_and_cloudflare_fixtures_do_not_select_a_fastly_graph() {
+    fn fixtures_select_ec_storage_only_on_fastly() {
         let native = super::integration_app_config_envelope(8888)
             .expect("should generate native fixture envelope");
-        let envelope: edgezero_core::blob_envelope::BlobEnvelope =
-            serde_json::from_str(&native).expect("should parse native envelope");
-        assert!(
-            envelope.data["ec"].get("storage").is_none(),
-            "should retain native unconfigured persistence"
-        );
+        assert_fastly_only_storage(&native, "integration");
         for binding in [
             super::cloudflare_config_json(8888),
             super::cloudflare_auction_config_json(8888),
@@ -573,12 +589,7 @@ mod tests {
             let encoded = binding[trusted_server_core::config_payload::CONFIG_BLOB_KEY]
                 .as_str()
                 .expect("should contain existing envelope");
-            let envelope: edgezero_core::blob_envelope::BlobEnvelope =
-                serde_json::from_str(encoded).expect("should parse Cloudflare envelope");
-            assert!(
-                envelope.data["ec"].get("storage").is_none(),
-                "should retain Cloudflare unconfigured persistence"
-            );
+            assert_fastly_only_storage(encoded, "Cloudflare");
         }
     }
 

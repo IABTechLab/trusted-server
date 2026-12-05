@@ -671,11 +671,9 @@ fn verify_country_only_consent_rules() {
 }
 
 fn verify_deferred_stale_origin_headers(adapter: &mut FastlyAdapter) {
-    // Pin today's deferred response-header behavior, while proving that neither
-    // consent decision consumes these stale origin facts. US/WY would admit a
-    // no-signal auction, unlike Unknown. A future clearing
-    // fix must update this assertion deliberately. Deferral:
-    // https://github.com/IABTechLab/trusted-server/pull/1532#discussion_r4569600903
+    // Stale origin geo headers are cleared from the response, and neither
+    // consent decision consumes them. US/WY would admit a no-signal auction,
+    // unlike Unknown.
     adapter.stale_origin_geo = true;
     for signal in [geo_consent::Signal::None, geo_consent::Signal::Purpose1] {
         let result = geo_consent::Adapter::exchange(
@@ -704,16 +702,16 @@ fn verify_deferred_stale_origin_headers(adapter: &mut FastlyAdapter) {
                 .headers
                 .get("x-geo-country")
                 .and_then(|value| value.to_str().ok()),
-            Some("US"),
-            "should explicitly preserve deferred origin country behavior"
+            None,
+            "should clear the stale origin country"
         );
         assert_eq!(
             result
                 .headers
                 .get("x-geo-region")
                 .and_then(|value| value.to_str().ok()),
-            Some("WY"),
-            "should explicitly preserve deferred origin region behavior"
+            None,
+            "should clear the stale origin region"
         );
         assert!(
             !result.headers.contains_key("set-cookie"),

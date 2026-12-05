@@ -330,13 +330,19 @@ pub mod tests {
 
     /// GDPR consent granting TCF Purposes 1 (storage/EC) and 4 (personalized
     /// ads), so both EC use and EID persistence are allowed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`purpose_one_only_consent`] does not provide TCF consent.
     #[must_use]
     pub fn purpose_one_and_four_consent() -> ConsentContext {
         let mut consent = purpose_one_only_consent();
-        if let Some(tcf) = consent.tcf.as_mut() {
-            // Purpose 4 is index 3.
-            tcf.purpose_consents[3] = true;
-        }
+        let tcf = consent
+            .tcf
+            .as_mut()
+            .expect("should have TCF consent in purpose_one_only_consent");
+        // Purpose 4 is index 3.
+        tcf.purpose_consents[3] = true;
         consent
     }
 

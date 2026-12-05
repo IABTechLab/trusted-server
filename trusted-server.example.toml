@@ -91,14 +91,13 @@ proxy_secret = "publisher_proxy_secret"
 # REQUIRED — Edge Cookie (EC) identity
 # -----------------------------------------------------------------------------
 [ec]
-# Proposal: configurable EC lifetime (1-400 days); default remains one year.
+# Configurable EC lifetime (1-400 days); default one year.
 # max_age_days = 365
-# Proposal for DEC-13: same-value renewal per eligible visit, OFF by default.
-# Do not enable before the decision and returning-reader acceptance rule change.
+# Same-value renewal on each eligible visit (DEC-13), off by default.
 # sliding_refresh = false
 # Secret Store key for the secret used to derive EC identifiers.
 passphrase = "ec_passphrase"
-# Max concurrent partner pull-sync requests.
+# Max partners pulled per navigation (0 = no limit).
 pull_sync_concurrency = 3
 # Optional identity-provider budgets (see [[ec.identity_providers]] below).
 # Every page-phase provider shares one budget (1-1000 ms):
@@ -124,10 +123,13 @@ pull_sync_concurrency = 3
 # browser-engine mismatch still blocks; "all" exempts every contradiction.
 # ja4_contradiction_exempt = "off"
 
-# Fastly persistence uses this exact physical binding. Provider omission is
-# Fastly-only; native providers require explicit configuration. An ordinary
-# logical KV declaration does not select EC storage. Legacy ec.ec_store remains
-# supported on Fastly, but cannot be combined with this section.
+# EC record store. Without a provider this is the Fastly shorthand: Fastly
+# opens the KV store this resource link names, while Axum, Cloudflare and Spin
+# log a warning and run without EC storage. On Axum, set provider = "records"
+# to persist ECs through the native record binding; Cloudflare and Spin reject
+# an explicit provider. An ordinary logical KV declaration does not select EC
+# storage. Legacy ec.ec_store remains supported on Fastly, but cannot be
+# combined with this section.
 [ec.storage]
 store = "trusted_server_kv"
 
@@ -357,20 +359,23 @@ store = "trusted_server_kv"
 # [[integrations.prebid.managed_user_ids]] `storage.name` for the `sharedId`
 # module, or else from `_sharedid`, falling back to the legacy `_pubcid`, and
 # sends it as a device-based (atype 1) ID. `sources` defaults to
-# ["pubcid.org"], which needs a matching [[ec.partners]] entry. Cookie IDs
-# are kept for 24 hours; generated IDs for 30 days. A different cookie ID
-# replaces the stored ID.
+# ["pubcid.org"], which needs a matching [[ec.partners]] entry. Cookie and
+# generated IDs are kept for 30 days, and a live stored ID wins over a
+# different cookie ID.
 # The `_pubcid_optout` cookie suppresses it. With generate = true, when no
 # cookie holds an ID and none is stored, Trusted Server generates a random UUID
-# and stores it in the row only (no cookie is set). Leave it off unless Prebid
-# keeps its opt-out in the `_pubcid_optout` cookie: a localStorage opt-out is
-# invisible to the server. SharedID is the publisher's own ID, so it has no TCF
+# and stores it in the row. When Prebid keeps SharedID in a cookie, generate
+# defaults to true and a navigation writes the stored ID back to Prebid's
+# cookie (and its `<name>_cst` companion). Set generate = false to stop server
+# creation, for example when Prebid keeps its opt-out in localStorage, which
+# the server cannot see. SharedID is the publisher's own ID, so it has no TCF
 # vendor.
 # [[ec.identity_providers]]
 # id = "sharedid"
 # kind = "sharedid"
 # enabled = false
 # [ec.identity_providers.settings]
+# Opt out of the default server-side creation:
 # generate = false
 #
 # Criteo (kind "criteo"): no lookup and no endpoint. Reads Criteo's bid ID

@@ -1,4 +1,5 @@
 import { log } from '../../core/log';
+import { isApplicableGppSection } from '../../shared/gpp_capture';
 
 const MARKER_COOKIE_NAME = '_ts_consent_src';
 const MARKER_COOKIE_VALUE = 'osano';
@@ -150,9 +151,6 @@ function canWriteConsentCookies(): boolean {
   return true;
 }
 
-const MIN_GPP_SECTION_ID = -1;
-const MAX_GPP_SECTION_ID = 65535;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -161,22 +159,13 @@ function isNumberArray(value: unknown): value is number[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'number');
 }
 
-function isValidGppSectionId(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= MIN_GPP_SECTION_ID &&
-    value <= MAX_GPP_SECTION_ID
-  );
-}
-
 function shouldWriteGppSid(
   applicableSections: number[] | undefined
 ): applicableSections is number[] {
   return (
     Array.isArray(applicableSections) &&
     applicableSections.length > 0 &&
-    applicableSections.every(isValidGppSectionId)
+    applicableSections.every(isApplicableGppSection)
   );
 }
 

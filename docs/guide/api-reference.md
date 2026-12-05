@@ -48,9 +48,13 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/admin/keys/rotate`               | `POST`                                                     | literal        | `always`                                     | real                  | unsupported           | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/ec`                       | `GET`, `POST`                                              | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/ec`                       | `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`                | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/api/v1/ec`                       | `CONNECT`, `TRACE`                                         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
+| normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled`        | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
@@ -226,8 +230,9 @@ While `[auction].enabled = false`, the default, the endpoint returns `404` with
 the plain-text body `This endpoint is turned off` and
 `Cache-Control: no-store, private` instead. It answers before any body size
 or parse check, so an oversized or malformed body also gets this `404`. It
-calls no provider, emits no telemetry event and, on Fastly, records none of the
-browser's EID cookies. See [Route availability](#route-availability).
+calls no provider, emits no telemetry event and saves no body EIDs. An enabled
+`/auction` saves only body EIDs; no adapter records the browser's EID cookies
+from it. See [Route availability](#route-availability).
 
 **Request Body:**
 
@@ -375,7 +380,9 @@ reconstructing request cookies, including any TCF supplementary segments.
 
 The body limit is 16 KiB. TCF strings have an effective 4 KiB decoder limit;
 GPP strings are limited to 8 KiB. A posted sections array accepts at most
-32 integer IDs, each in `1..=65535`. The browser client must match this cap.
+32 integer IDs, each in `-1..=65535`: `-1` means no section applies, and `0` is
+the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
+client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
 
@@ -383,8 +390,9 @@ The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
 Fastly conformance tests POST each case through their real routes. An empty
 client snapshot makes no call; the fixture also covers a server-only `{}` POST.
-The `window.__tsjs_prebid.ecRoute` injection is still owed by the browser
-consent script work in #1622; this PR supplies the server contract.
+In Prebid identity mode, the server injects this route as
+`window.__tsjs_prebid.ecRoute`; see
+[Consent reporting to the EC route](./integrations/prebid.md#consent-reporting-to-the-ec-route).
 
 With consent and no EC, the app creates the record before setting `ts-ec`.
 SharedID and mirror cookies follow their existing consent, configuration and
@@ -424,7 +432,13 @@ request consent context. `200` returns the JSON shape below; `204` means there
 is no active EC ID; `401` means the Bearer token is unknown; and `403` means
 consent or the request origin was denied, or the EC record is tombstoned or
 missing. Disclosure requires both EC consent and EID-persistence consent
-(TCF Purposes 1 and 4). Consent and record denials return `{"consent":"denied"}`
+(TCF Purposes 1 and 4). When the partner's source belongs to an identity
+provider, disclosure also requires that provider's TCF vendor consent and no
+opt-out from that provider, whether this request's cookies carry it or the EC
+record remembers it; otherwise identify answers `403`, as Trusted Server makes
+no lookup to that provider either. A source its
+provider excludes where GDPR applies still answers `200` for a GDPR visitor,
+without `uid` and `eid`. Consent and record denials return `{"consent":"denied"}`
 without `ec`. A KV read failure returns `503` with `{"error":"kv_unavailable"}`
 and no `ec`. Every response is `no-store`, varies on `Origin` and
 `Authorization`, and also sends `Pragma: no-cache`. HTTPS origins equal to or
@@ -461,6 +475,9 @@ proxied to the publisher origin.
   "cluster_size": 3
 }
 ```
+
+`degraded` is retained for compatibility and is always `false`; KV read failures
+return `503`.
 
 `uid`, `eid`, and `cluster_size` are optional and omitted when unavailable
 (e.g. no partner UID synced yet or cluster size evaluation failed).
@@ -1114,9 +1131,13 @@ partners, but not on the EC KV store.
 }
 ```
 
-`ts ec eids` sends the values you pass as the request's `ts-eids` and `sharedId`
+`ts ec eids` sends the values you pass as the request's `ts-eids` and SharedID
 cookies and prints the matched and unmatched partner IDs with their reasons. It
-requires at least one of `--ts-eids` and `--shared-id`. Copy each value from the
+requires at least one of `--ts-eids` and `--shared-id`. The SharedID value goes
+under `--shared-id-cookie`, default `sharedId`: set it to the `storage.name` of
+Prebid's `sharedId` module, for example `_pubcid`, because the service reads the
+SharedID from that cookie whenever Prebid configures SharedID storage. The
+summary reports `sharedid_opted_out` as well. Copy each value from the
 browser's cookie storage; a value containing `;` or whitespace is refused. `--json`
 prints the full response unchanged.
 
@@ -1124,7 +1145,8 @@ prints the full response unchanged.
 # Prompts without echoing, so the password stays out of shell history.
 read -rs TRUSTED_SERVER_ADMIN_PASSWORD && export TRUSTED_SERVER_ADMIN_PASSWORD
 ts ec eids --service https://edge.example.com \
-  --ts-eids '<ts-eids-cookie-value>' --shared-id '<sharedId-cookie-value>'
+  --ts-eids '<ts-eids-cookie-value>' \
+  --shared-id '<sharedid-cookie-value>' --shared-id-cookie _pubcid
 ```
 
 With `curl`:
@@ -1550,7 +1572,8 @@ handler.
 
 `/_ts/api/v1/batch-sync` is the only endpoint in this reference with a
 built-in request-rate limiter. Its limit is per partner and configured with
-`ec.partners[].batch_rate_limit`. Other limits must be implemented with the
+`ec.partners[].batch_rate_limit`, and only Fastly enforces it: on Axum batch
+sync runs with no built-in limit and never answers `429`. Other limits must be implemented with the
 deployment platform or an upstream service; this project does not prescribe
 universal numeric limits.
 

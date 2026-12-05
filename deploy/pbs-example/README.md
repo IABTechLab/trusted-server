@@ -23,7 +23,7 @@ Each region has two AZs, one EC2 host per AZ, a public ALB, and one NAT gateway 
 
 ## Safe local walkthrough
 
-These commands do not contact AWS. They require the pinned Terraform, Rust, and Node.js toolchains and Docker with the Compose plugin. The Node.js tests use only built-in modules; no npm install is needed. The development certificate test also needs OpenSSL. On Apple Silicon macOS, replace `cargo run_cli_linux` with `cargo run_cli_macos`. Other hosts can use `cargo run --package trusted-server-cli --target "$(rustc -vV | awk '/host:/ { print $2 }')" --`.
+These commands do not contact AWS. They require the pinned Terraform, Rust, and Node.js toolchains and Docker with the Compose plugin. The Node.js tests use only built-in modules; no npm install is needed. The development certificate script and its test need OpenSSL 3 or newer; on macOS, put Homebrew `openssl@3` first in `PATH`, because the system `openssl` is LibreSSL. On Apple Silicon macOS, replace `cargo run_cli_linux` with `cargo run_cli_macos`. Other hosts can use `cargo run --package trusted-server-cli --target "$(rustc -vV | awk '/host:/ { print $2 }')" --`.
 
 ```bash
 terraform fmt -check -recursive deploy/pbs-example

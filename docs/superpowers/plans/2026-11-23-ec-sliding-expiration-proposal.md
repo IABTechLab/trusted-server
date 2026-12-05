@@ -6,7 +6,7 @@ Implement the proposed configurable lifetime and opt-in every-visit renewal in
 [the spec](../specs/2026-11-23-ec-sliding-expiration-proposal-design.md). Preserve
 the live #1661 baseline record operations and platform capabilities, with the
 shared response-hardening exceptions documented in the spec.
-Do not merge until DEC-13 is recorded and #1595's WB-2/WB-5 wording is updated.
+Status: implemented. DEC-13 is recorded.
 
 ## Tasks
 

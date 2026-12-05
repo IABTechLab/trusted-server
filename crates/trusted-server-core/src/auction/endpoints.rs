@@ -329,12 +329,6 @@ pub async fn handle_auction(
             )
         })
         .flatten();
-    // Retain the parsed request-local EIDs for downstream identity consumers.
-    // The earlier body ingestion persists explicit body data separately from cookies.
-    if let Some(eids) = &client_eids {
-        ec_context.set_client_eids(eids.clone());
-    }
-
     // Read the EC's row whenever an EC store exists: it decides whether the
     // EC may go to bidders as `user.id` (see `bidder_ec_id`), and with a
     // partner registry it supplies the server-side EIDs.
@@ -1273,11 +1267,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auction_endpoint_snapshot_is_reused_by_response_finalization() {
-        // `/auction` loads the identity-graph row to resolve server-side EIDs.
-        // Finalization runs afterwards on the same EC context. It must not pay
-        // for a second lookup or write cookie EIDs. Explicit body ingestion belongs
-        // to the endpoint, not finalization (ID-8); this request has no body updates.
+    async fn auction_endpoint_reads_the_row_once_and_writes_nothing_without_body_eids() {
+        // `/auction` loads the identity-graph row once to resolve server-side
+        // EIDs and hands that snapshot to the request context. Explicit body
+        // ingestion belongs to the endpoint (ID-8); this request has no body
+        // updates, so the row stays unchanged.
         let settings = create_test_settings();
         let orchestrator = orchestrator_with(AuctionConfig {
             enabled: true,
@@ -1343,31 +1337,6 @@ mod tests {
             "the endpoint must hand its snapshot to the request context"
         );
 
-        ec_context.set_eid_sync_source(crate::ec::EidSyncSource::Auction);
-        let mut response = http::Response::new(EdgeBody::empty());
-        crate::ec::finalize::ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &registry,
-            &crate::ec::finalize::FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &crate::ec::sharedid::SharedIdRequest::with_value_for_test(
-                    "shared-cookie-id",
-                ),
-                now: Some(crate::ec::eid_types::UnixSeconds::new(
-                    crate::ec::current_timestamp(),
-                )),
-            },
-            &mut response,
-        )
-        .await;
-
-        assert_eq!(
-            lookups.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "finalization must reuse the endpoint snapshot instead of reading again"
-        );
         let (stored, _) = graph
             .get(&ec_id)
             .await
@@ -1438,15 +1407,6 @@ mod tests {
             req,
         )
         .await;
-
-        assert_eq!(
-            ec_context.client_eids().map(|eids| eids
-                .iter()
-                .map(|eid| eid.source.as_str())
-                .collect::<Vec<_>>()),
-            Some(vec!["id5-sync.com"]),
-            "the endpoint must hand its parsed body EIDs to the request context"
-        );
 
         assert_eq!(
             graph

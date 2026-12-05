@@ -126,26 +126,26 @@ flowchart TD
 Note: `gdpr_applies` is always `raw_tc_string.is_some() || gpp_section_ids.contains(&2)`
 (the table shows the `euconsent-v2` absent case unless noted).
 
-| `__gpp` header   | `__gpp_sid`                      | `applicable_sections` | `gpp_section_ids` (`regs.gpp_sid`) | `gdpr_applies` (with `raw_tc` absent)           | `gpp.eu_tcf`          | `gpp.us_sale_opt_out`      |
-| ---------------- | -------------------------------- | --------------------- | ---------------------------------- | ----------------------------------------------- | --------------------- | -------------------------- |
-| `[2, 7]`         | `"7"`                            | `Some([7])`           | `Some([7])`                        | `false`                                         | `None`                | Section 7 only             |
-| `[7, 9]`         | `"7"`                            | `Some([7])`           | `Some([7])`                        | `false`                                         | `None`                | Section 7 only (9 ignored) |
-| `[2, 7]`         | `"2"`                            | `Some([2])`           | `Some([2])`                        | `true`                                          | Section 2             | `None`                     |
-| `[2, 7]`         | `"-1"`                           | `Some([-1])`          | `Some([-1])`                       | `false`                                         | `None`                | `None` (geo decides)       |
-| `[2, 7]`         | `"0"`                            | `Some([0])`           | `Some([2, 7])`                     | `true`                                          | Section 2             | Section 7                  |
-| `[2, 7]`         | absent / invalid                 | `None`                | `Some([2, 7])`                     | `true`                                          | Section 2             | Section 7                  |
-| `[7]` (no 2)     | `"2"`                            | `Some([2])`           | `Some([2])`                        | `true`                                          | `None` (fails closed) | `None`                     |
-| invalid / absent | `"2,6"`                          | `Some([2, 6])`        | `Some([2, 6])`                     | `true`                                          | `None`                | `None`                     |
-| invalid / absent | `"-1"`                           | `Some([-1])`          | `Some([-1])`                       | `false`                                         | `None`                | `None`                     |
-| invalid / absent | `"0"`                            | `Some([0])`           | `Some([0])`                        | `false`                                         | `None`                | `None`                     |
-| invalid / absent | `"-1,0"`                         | `Some([-1, 0])`       | `None`                             | `false`                                         | `None`                | `None`                     |
-| Proxy mode       | `"7"` / `"-1"` / `"0"` / `"2,6"` | `Some(...)`           | `Some(...)`                        | `raw_tc_string.is_some() \|\| ids.contains(&2)` | `None`                | `None`                     |
-| Proxy mode       | `"-1,7"` / `"-1,0"`              | `Some(...)`           | `Some([7])` / `None`               | `raw_tc_string.is_some() \|\| ids.contains(&2)` | `None`                | `None`                     |
+| `__gpp` header   | `__gpp_sid`                 | `applicable_sections` | `gpp_section_ids` (`regs.gpp_sid`) | `gdpr_applies` (with `raw_tc` absent)           | `gpp.eu_tcf`          | `gpp.us_sale_opt_out`      |
+| ---------------- | --------------------------- | --------------------- | ---------------------------------- | ----------------------------------------------- | --------------------- | -------------------------- |
+| `[2, 7]`         | `"7"`                       | `Some([7])`           | `Some([7])`                        | `false`                                         | `None`                | Section 7 only             |
+| `[7, 9]`         | `"7"`                       | `Some([7])`           | `Some([7])`                        | `false`                                         | `None`                | Section 7 only (9 ignored) |
+| `[2, 7]`         | `"2"`                       | `Some([2])`           | `Some([2])`                        | `true`                                          | Section 2             | `None`                     |
+| `[2, 7]`         | `"-1"`                      | `Some([-1])`          | `Some([-1])`                       | `false`                                         | `None`                | `None` (geo decides)       |
+| `[2, 7]`         | `"0"`                       | `Some([0])`           | `Some([2, 7])`                     | `true`                                          | Section 2             | Section 7                  |
+| `[2, 7]`         | absent / invalid            | `None`                | `Some([2, 7])`                     | `true`                                          | Section 2             | Section 7                  |
+| `[7]` (no 2)     | `"2"`                       | `Some([2])`           | `Some([2])`                        | `true`                                          | `None` (fails closed) | `None`                     |
+| invalid / absent | `"2,6"`                     | `Some([2, 6])`        | `Some([2, 6])`                     | `true`                                          | `None`                | `None`                     |
+| invalid / absent | `"-1"`                      | `Some([-1])`          | `Some([-1])`                       | `false`                                         | `None`                | `None`                     |
+| invalid / absent | `"0"`                       | `Some([0])`           | `None`                             | `false`                                         | `None`                | `None`                     |
+| invalid / absent | `"-1,0"`                    | `Some([-1, 0])`       | `None`                             | `false`                                         | `None`                | `None`                     |
+| Proxy mode       | `"7"` / `"-1"` / `"2,6"`    | `Some(...)`           | `Some(...)`                        | `raw_tc_string.is_some() \|\| ids.contains(&2)` | `None`                | `None`                     |
+| Proxy mode       | `"-1,7"` / `"-1,0"` / `"0"` | `Some(...)`           | `Some([7])` / `None` / `None`      | `raw_tc_string.is_some() \|\| ids.contains(&2)` | `None`                | `None`                     |
 
 Proxy mode never decodes `__gpp`, so it resolves `gpp_section_ids` with the
 same `gpp::resolve_gpp_section_ids` helper as decode mode, with no header to
-fall back to (stray sentinels in mixed lists are dropped; `[0]` is kept as
-received; other sentinel-only lists resolve to `None`).
+fall back to (stray sentinels in mixed lists are dropped; `[0]` and other
+sentinel-only lists resolve to `None`).
 
 ### Scoped GPP decoding
 
@@ -232,7 +232,8 @@ In `crates/trusted-server-core/src/consent/mod.rs`:
    retains `Some(vec![0])` for consumers that need the raw CMP list (such as
    SharedID `_cst` hashing on `rc/identity`). In proxy mode (or when `__gpp` is
    absent/undecodable), no decoded header exists, so `gpp_section_ids`
-   preserves `Some(vec![0])` as received.
+   resolves to `None`, as with no `__gpp_sid`: `0` is the CMP stub value and
+   names no section, so nothing is forwarded.
 
 ### Prebid Server (PBS-Go) `validateRegs` conflict on GDPR + non-TCF `gpp_sid`
 

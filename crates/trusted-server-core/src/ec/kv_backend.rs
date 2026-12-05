@@ -2,9 +2,9 @@
 //!
 //! [`super::kv::KvIdentityGraph`] owns all identity-graph business logic
 //! (CAS retry loops, consent tombstone semantics, entry validation) and
-//! delegates raw store access to an [`EcKvStore`] implementation provided
-//! by the adapter crate (e.g. the Fastly KV Store backend in
-//! `trusted-server-adapter-fastly`).
+//! delegates raw store access to an [`EcKvStore`] implementation. In
+//! production that is [`super::record_backend::RecordEcKvStore`] over an
+//! `EdgeZero` record binding.
 //!
 //! This trait is intentionally narrow: lookup with a generation marker,
 //! conditional insert, a bounded conditional update, strong prefix listing,
@@ -265,7 +265,6 @@ pub trait EcKvStore {
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) mod test_support {
     use std::collections::BTreeMap;
-    #[cfg(test)]
     use std::sync::Arc;
     use std::sync::Mutex;
     #[cfg(test)]
@@ -273,11 +272,8 @@ pub(crate) mod test_support {
     #[cfg(test)]
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    #[cfg(test)]
     use bytes::Bytes;
-    #[cfg(test)]
     use edgezero_core::key_value_store::{KvError, KvHandle, KvPage, KvStore};
-    #[cfg(test)]
     use edgezero_core::record_store::{
         Record, RecordBinding, RecordGeneration, RecordLayout, RecordPartition, RecordWrite,
         RecordWriteMode, RecordWriteOutcome,
@@ -288,16 +284,13 @@ pub(crate) mod test_support {
     use crate::ec::kv::KvIdentityGraph;
     #[cfg(test)]
     use crate::ec::kv_types::KvEntry;
-    #[cfg(test)]
     use crate::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
 
     /// An `EdgeZero` record [`KvStore`] over an [`EcKvStore`] test double, so
     /// [`RecordBackedEcKv`] runs `EdgeZero`'s own `RecordHandle::update` loop
     /// against the double's reads and writes.
-    #[cfg(test)]
     struct EcKvRecords(Arc<dyn EcKvStore + Send + Sync>);
 
-    #[cfg(test)]
     #[async_trait::async_trait(?Send)]
     impl KvStore for EcKvRecords {
         async fn delete(&self, _key: &str) -> Result<(), KvError> {
@@ -391,13 +384,11 @@ pub(crate) mod test_support {
     /// [`EcKvStore::update`]: [`RecordEcKvStore`] over `EdgeZero`'s
     /// `RecordHandle::update`, reading and writing through the double. Every
     /// other operation goes to the double directly.
-    #[cfg(test)]
     pub(crate) struct RecordBackedEcKv {
         inner: Arc<dyn EcKvStore + Send + Sync>,
         records: RecordEcKvStore,
     }
 
-    #[cfg(test)]
     impl RecordBackedEcKv {
         pub(crate) fn new(inner: Arc<dyn EcKvStore + Send + Sync>) -> Self {
             let handle = KvHandle::new(Arc::new(EcKvRecords(Arc::clone(&inner))));
@@ -407,7 +398,6 @@ pub(crate) mod test_support {
         }
     }
 
-    #[cfg(test)]
     #[async_trait::async_trait(?Send)]
     impl EcKvStore for RecordBackedEcKv {
         fn store_name(&self) -> &str {

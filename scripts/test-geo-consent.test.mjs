@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { access, mkdtemp, readFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
@@ -37,6 +38,27 @@ function fixtureRunner(output = passing) {
     },
   }
 }
+
+test('the launcher runs through a symlinked path instead of exiting 0', async () => {
+  // A symlinked checkout, or macOS /tmp, gives the entry module a resolved path.
+  const directory = await mkdtemp(join(tmpdir(), 'geo-consent-link-'))
+  try {
+    const link = join(directory, 'linked.mjs')
+    await symlink(
+      fileURLToPath(new URL('./test-geo-consent.mjs', import.meta.url)),
+      link
+    )
+    const result = spawnSync(process.execPath, [link], { encoding: 'utf8' })
+    assert.equal(
+      result.status,
+      1,
+      'should run the launcher and fail, not skip it'
+    )
+    assert.match(result.stderr, /usage: node scripts\/test-geo-consent\.mjs/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 test('build and runtime commands use the script repository root', async () => {
   const fixture = fixtureRunner()

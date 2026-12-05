@@ -1,11 +1,9 @@
-# DEC-13 proposal: configurable EC lifetime and sliding expiration
+# DEC-13: configurable EC lifetime and sliding expiration
 
-Proposal only; off by default. Do not merge until DEC-13 is formally recorded as
-decided and issue #1595's returning-reader no-Set-Cookie acceptance rule is adjusted.
+Status: implemented; renewal is off by default.
 
-Part of #1595. The team has selected same-value renewal on each eligible visit;
-the formal decision record remains open. This document describes the proposed
-implementation, not authorization to merge or deploy it.
+Part of #1595. DEC-13 records the team's choice of same-value renewal on each
+eligible visit. This document describes that implementation.
 
 ## Configuration and compatibility
 
@@ -175,8 +173,8 @@ the cost of skipping renewal on that visit; unrelated origin cookies still permi
 renewal. Creation and rotation retain their existing issuance rules.
 
 This changes the meaning of #1595's returning-reader acceptance rule when enabled:
-returning readers now intentionally receive Set-Cookie on eligible visits. The
-issue and DEC-13 decision must explicitly acknowledge this before merge.
+returning readers now intentionally receive Set-Cookie on eligible visits, as
+DEC-13 accepts.
 
 ## Verification and rollout
 

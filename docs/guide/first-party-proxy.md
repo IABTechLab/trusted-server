@@ -510,8 +510,10 @@ US opt-outs here apply under the same jurisdiction and consent rules as EC
 creation; see the [Consent Model](/guide/edge-cookies#consent-model).
 
 When disclosure is denied, the redirect preserves the validated signed target
-and its existing query without appending an EC ID. Creative fetches follow the
-endpoint grants above instead.
+and its existing query without appending an EC ID. A `ts-ec` value already
+embedded in that signed target is preserved too; this click gate controls
+insertion of the request's EC, not arbitrary tracking parameters supplied by the
+creative. Creative fetches follow the endpoint grants above instead.
 :::
 
 ## Configuration

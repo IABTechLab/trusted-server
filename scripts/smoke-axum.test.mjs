@@ -21,7 +21,7 @@ function manifestProbe(t, transform = (value) => value) {
   const bin = join(directory, 'bin')
   mkdirSync(join(repository, 'scripts'), { recursive: true })
   mkdirSync(bin)
-  for (const file of ['smoke-axum.sh', 'smoke-common.sh']) {
+  for (const file of ['smoke-axum.sh', 'smoke-common.sh', 'smoke-axum-manifest.mjs']) {
     copyFileSync(join(root, 'scripts', file), join(repository, 'scripts', file))
   }
   const manifest = transform(readFileSync(join(root, 'edgezero.toml'), 'utf8'))
@@ -38,17 +38,21 @@ smoke_initialize_config() { SMOKE_APP_CONFIG="$2/app.toml"; : > "$SMOKE_APP_CONF
     writeFileSync(join(bin, name), source, { mode: 0o755 })
   executable(
     'ts',
-    `#!/usr/bin/env python3
-import pathlib,sys,tomllib
-args=sys.argv[1:]
-assert args[:2] == ['config','push'],args
-path=pathlib.Path(args[args.index('--manifest')+1])
-value=tomllib.loads(path.read_text())
-assert value['adapters']['axum']['commands']['serve'] == 'exec "$AXUM_SMOKE_BINARY"',value
-assert value['stores']['config']['default'] == 'trusted_server_config'
-assert value['adapters']['fastly']['commands']['serve'] == 'fastly compute serve'
-print('actual-smoke-rewrite-reached-publication')
-sys.exit(42)
+    `#!${process.execPath}
+const { readFileSync } = require('node:fs')
+const { stringValues } = require(${JSON.stringify(join(root, 'scripts/smoke-axum-manifest.mjs'))})
+const args = process.argv.slice(2)
+if (args[0] !== 'config' || args[1] !== 'push') throw new Error(args.join(' '))
+const values = stringValues(readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
+for (const [key, expected] of [
+  ['adapters.axum.commands.serve', 'exec "$AXUM_SMOKE_BINARY"'],
+  ['stores.config.default', 'trusted_server_config'],
+  ['adapters.fastly.commands.serve', 'fastly compute serve'],
+]) {
+  if (values.get(key) !== expected) throw new Error(key + ': ' + values.get(key))
+}
+console.log('actual-smoke-rewrite-reached-publication')
+process.exit(42)
 `
   )
   executable('axum', '#!/bin/sh\nexit 99\n')
@@ -134,10 +138,10 @@ function cleanupProbe(t, child, extra = '') {
     source.indexOf('app_is_running() {'),
     source.indexOf('\ncleanup() {')
   )
-  const program = join(directory, 'parent.py')
+  const program = join(directory, 'parent.cjs')
   writeFileSync(
     program,
-    `import os,pathlib,subprocess,sys,time\nos.setsid()\npathlib.Path(sys.argv[1], 'group').write_text(str(os.getpid())+'\\n')\n${child}\n`
+    `const fs = require('node:fs')\nconst path = require('node:path')\nconst { spawn, spawnSync } = require('node:child_process')\nconst directory = process.argv[2]\nfs.writeFileSync(path.join(directory, 'group'), process.pid + '\\n')\n${child}\n`
   )
   return spawnSync(
     '/bin/bash',
@@ -147,8 +151,11 @@ function cleanupProbe(t, child, extra = '') {
       '-c',
       `
 ${functions}
-python3 "$1/parent.py" "$1" &
+# Job control starts the parent as the leader of its own process group.
+set -m
+node "$1/parent.cjs" "$1" &
 APP_PID=$!
+set +m
 APP_PROCESS_GROUP="-$APP_PID"
 APP_GROUP_FILE="$1/group"
 # On any assertion failure, the test still removes its own process group.
@@ -172,11 +179,11 @@ test ! -e "$1/spawned-after-stop"
 test('cleanup prevents a partially launched parent from spawning after its child snapshot', (t) => {
   const result = cleanupProbe(
     t,
-    `directory=pathlib.Path(sys.argv[1])
-directory.joinpath('ready').touch()
-time.sleep(0.5)
-directory.joinpath('spawned-after-stop').touch()
-subprocess.call(['sleep','30'])`,
+    `fs.writeFileSync(path.join(directory, 'ready'), '')
+setTimeout(() => {
+  fs.writeFileSync(path.join(directory, 'spawned-after-stop'), '')
+  spawnSync('sleep', ['30'])
+}, 500)`,
     `
 # Delay after the real snapshot. A running parent could spawn in this gap.
 pgrep() {
@@ -193,9 +200,8 @@ pgrep() {
 test('cleanup escalates an ignored server TERM while its parent can still reap', (t) => {
   const result = cleanupProbe(
     t,
-    `directory=pathlib.Path(sys.argv[1])
-child=subprocess.Popen([sys.executable,'-c',"import pathlib,signal,sys,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); pathlib.Path(sys.argv[1],'ready').touch(); time.sleep(30)",str(directory)])
-child.wait()`
+    `const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(require('node:path').join(process.env.PROBE_DIRECTORY, 'ready'), ''); setTimeout(() => {}, 30000)"], { env: { ...process.env, PROBE_DIRECTORY: directory }, stdio: 'inherit' })
+child.on('exit', () => process.exit(0))`
   )
   assert.equal(result.status, 0, result.stderr)
 })
@@ -203,9 +209,8 @@ child.wait()`
 test('failed STOP confirmation resumes the owned launcher and reports failure', (t) => {
   const result = cleanupProbe(
     t,
-    `directory=pathlib.Path(sys.argv[1])
-directory.joinpath('ready').touch()
-time.sleep(30)`,
+    `fs.writeFileSync(path.join(directory, 'ready'), '')
+setTimeout(() => {}, 30000)`,
     `
 ps() { if [ "$1 $2" = '-o stat=' ]; then echo R; else command ps "$@"; fi; }
 if stop_app; then exit 9; fi
@@ -268,9 +273,8 @@ exit ${initial}
 test('cleanup retains its verified group when the launcher exits before cleanup', (t) => {
   const result = cleanupProbe(
     t,
-    `directory=pathlib.Path(sys.argv[1])
-subprocess.Popen(['sleep','30'])
-directory.joinpath('ready').touch()`,
+    `spawn('sleep', ['30'], { stdio: 'ignore' }).unref()
+fs.writeFileSync(path.join(directory, 'ready'), '')`,
     'wait "$APP_PID"'
   )
   assert.equal(result.status, 0, result.stderr)
@@ -283,9 +287,8 @@ for (const [label, alter] of [
   test(`cleanup does not signal an unverified group receipt: ${label}`, (t) => {
     const result = cleanupProbe(
       t,
-      `directory=pathlib.Path(sys.argv[1])
-subprocess.Popen(['sleep','30'])
-directory.joinpath('ready').touch()`,
+      `spawn('sleep', ['30'], { stdio: 'ignore' }).unref()
+fs.writeFileSync(path.join(directory, 'ready'), '')`,
       `
 wait "$APP_PID"
 ${alter}
@@ -305,11 +308,12 @@ exit 0
 test('cleanup reads a receipt published after it begins but before the launcher exits', (t) => {
   const result = cleanupProbe(
     t,
-    `directory=pathlib.Path(sys.argv[1])
-directory.joinpath('ready').touch()
-time.sleep(0.3)
-directory.joinpath('group').write_text(str(os.getpgrp()))
-subprocess.Popen(['sleep','30'])`,
+    `fs.writeFileSync(path.join(directory, 'ready'), '')
+setTimeout(() => {
+  // The job-control parent leads its own process group.
+  fs.writeFileSync(path.join(directory, 'group'), String(process.pid))
+  spawn('sleep', ['30'], { stdio: 'ignore' }).unref()
+}, 300)`,
     `
 rm "$APP_GROUP_FILE"
 kill() {

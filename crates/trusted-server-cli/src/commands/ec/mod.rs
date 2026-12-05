@@ -8,9 +8,8 @@
 pub mod eids;
 pub mod show;
 
-use std::borrow::Cow;
-
 use clap::Subcommand;
+use trusted_server_core::ec::sharedid::LEGACY_SHAREDID_COOKIE;
 
 use crate::error::CliResult;
 
@@ -19,7 +18,7 @@ use crate::error::CliResult;
 pub enum EcCommand {
     /// Show the identity-graph record stored for an EC ID and its auction EID preview.
     Show(ShowArgs),
-    /// Preview which configured partners would match `ts-eids` and `sharedId` cookie values.
+    /// Preview which configured partners would match `ts-eids` and `SharedID` cookie values.
     Eids(EidsArgs),
 }
 
@@ -62,9 +61,15 @@ pub struct EidsArgs {
     #[arg(long)]
     pub ts_eids: Option<String>,
 
-    /// Value of the `sharedId` cookie.
+    /// Value of the `SharedID` cookie.
     #[arg(long)]
     pub shared_id: Option<String>,
+
+    /// Name of the `SharedID` cookie the service reads: the `storage.name` of Prebid's
+    /// `sharedId` module, for example `_pubcid`. The default `sharedId` is the cookie the
+    /// service reads only when Prebid configures no `SharedID` storage.
+    #[arg(long, default_value = LEGACY_SHAREDID_COOKIE)]
+    pub shared_id_cookie: String,
 
     /// Admin username for the service's `^/_ts/admin` basic auth.
     #[arg(long, default_value = "admin")]
@@ -110,44 +115,6 @@ fn json_passthrough(body: &str) -> String {
     }
 }
 
-/// Escape response control and invisible formatting characters before placing a value in
-/// a terminal report.
-///
-/// Escape only data fields, so the report's own line breaks and JSON passthrough stay
-/// unchanged. Cookie decoding can produce controls even when the cookie itself is ASCII.
-/// Bidirectional controls, zero-width and invisible characters, line separators and soft
-/// hyphens are not controls, but they can reorder, hide or break part of a UID on screen,
-/// so they are escaped too.
-fn terminal_text(value: &str) -> Cow<'_, str> {
-    if !value.chars().any(needs_terminal_escape) {
-        return Cow::Borrowed(value);
-    }
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        if needs_terminal_escape(character) {
-            escaped.extend(character.escape_debug());
-        } else {
-            escaped.push(character);
-        }
-    }
-    Cow::Owned(escaped)
-}
-
-/// Whether a character could change terminal state or how a value reads on screen.
-fn needs_terminal_escape(character: char) -> bool {
-    character.is_control()
-        || matches!(
-            character,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
 /// Write the rendered report, mapping an I/O failure to a CLI error.
 fn write_report(out: &mut impl std::io::Write, report: &str) -> CliResult<()> {
     out.write_all(report.as_bytes())
@@ -189,42 +156,5 @@ mod tests {
             "{}\n",
             "should not double the newline"
         );
-    }
-
-    #[test]
-    fn terminal_text_escapes_bidi_overrides_and_invisible_characters() {
-        for character in [
-            '\u{00AD}', '\u{061C}', '\u{200B}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}',
-            '\u{202E}', '\u{2060}', '\u{2064}', '\u{2066}', '\u{2069}', '\u{FEFF}',
-        ] {
-            let value = format!("uid{character}cba");
-
-            let escaped = terminal_text(&value);
-
-            assert_eq!(
-                escaped,
-                format!("uid\\u{{{:x}}}cba", u32::from(character)),
-                "should escape U+{:04X} as text",
-                u32::from(character)
-            );
-        }
-    }
-
-    #[test]
-    fn terminal_text_escapes_controls_and_borrows_plain_text() {
-        assert_eq!(
-            terminal_text("uid\n\u{1b}[2J"),
-            r"uid\n\u{1b}[2J",
-            "should escape controls"
-        );
-        for plain in [
-            "uid-fictional",
-            "café\u{00AC}\u{061B}\u{200A}\u{2010}\u{2027}\u{202F}\u{205F}\u{2065}",
-        ] {
-            assert!(
-                matches!(terminal_text(plain), Cow::Borrowed(_)),
-                "should leave characters outside the escaped ranges unchanged: {plain:?}"
-            );
-        }
     }
 }
