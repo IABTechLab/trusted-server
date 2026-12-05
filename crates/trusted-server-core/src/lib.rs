@@ -69,6 +69,7 @@ pub mod proxy;
 pub mod publisher;
 pub mod redacted;
 pub mod request_signing;
+mod reserved_path;
 pub(crate) mod response_header_rewrite;
 pub mod response_privacy;
 pub mod rsc_flight;
