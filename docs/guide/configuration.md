@@ -1352,18 +1352,19 @@ consent decision comes from its live signals.
 
 ### `[consent]`
 
-| Field                                          | Type          | Default                     | Contract                                                    |
-| ---------------------------------------------- | ------------- | --------------------------- | ----------------------------------------------------------- |
-| `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings |
-| `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                        |
-| `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                       |
-| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent             |
-| `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws        |
-| `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                 |
-| `us_privacy_defaults.lspa_covered`             | Boolean       | `false`                     | Publisher LSPA posture                                      |
-| `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                          |
-| `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                    |
-| `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                         |
+| Field                                          | Type          | Default                     | Contract                                                              |
+| ---------------------------------------------- | ------------- | --------------------------- | --------------------------------------------------------------------- |
+| `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings           |
+| `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                                  |
+| `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                                 |
+| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent                       |
+| `us_states.all_states`                         | Boolean       | `false`                     | Apply US state rules to every US reader, including unresolved regions |
+| `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws                  |
+| `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                           |
+| `us_privacy_defaults.lspa_covered`             | Boolean       | `false`                     | Publisher LSPA posture                                                |
+| `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                                    |
+| `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
+| `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                                   |
 
 In `proxy` mode Trusted Server does not decode the TC string, so it cannot
 confirm TCF Purpose 1 + 4. When a TC cookie is present, it fails closed:
@@ -1380,6 +1381,30 @@ max_consent_age_days = 395
 mode = "restrictive"
 freshness_threshold_days = 30
 ```
+
+With `consent.us_states.all_states = true`, every US reader uses the US state
+EC rules, even when the region is absent or is outside `privacy_states`.
+Without a signal, those rules block EC creation. With the default `false`,
+only listed US regions use those rules; a US request without a region currently
+falls back to `NonRegulated`.
+
+The default `false` is omitted when serializing configuration, so a new CLI
+can still push the default policy to a binary that predates this option.
+Deploy supporting binaries before publishing `all_states = true`; older
+strict readers reject the enabled key. Before rolling back to an older
+binary, publish configuration with the option disabled or omitted. Allow the
+managed store's propagation window and verify availability of the compatible
+payload across the serving group before activating older binaries. Older
+tools reading TOML directly require the new key to be removed, even if it is
+set to `false`.
+
+In `NonRegulated` jurisdictions, no signal still permits EC creation. A decoded
+TCF Purpose 1 refusal (including an effective GPP EU TCF section), GPC, decoded
+GPP US opt-out, or US Privacy sale opt-out blocks creation and withdraws a held
+EC. The same explicit signals withdraw a held EC when jurisdiction is unknown;
+missing geo alone continues to block creation without withdrawing it. Malformed
+or absent decoded consent is not an explicit refusal. Proxy mode skips decoding,
+so only the directly extracted GPC signal can establish these refusals there.
 
 `applies_in` and `privacy_states` are policy inputs. Review them against the
 publisher's operating jurisdictions instead of assuming the built-in lists are
