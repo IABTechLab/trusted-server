@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::ec::eid_types::{EidValidationError, ProviderId, SourceDomain};
-use crate::ec::kv_types::KvEid;
+use crate::ec::kv_types::{FAILURE_RETRY_SECONDS, KvEid, NO_MATCH_RETRY_SECONDS};
 
 /// Validation drops for one response, by reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,6 +108,20 @@ pub enum LookupStatus {
 }
 
 impl LookupStatus {
+    /// Default retry action for a lookup or generated result.
+    pub(crate) fn retry_action(self) -> RetryAction {
+        match self {
+            Self::NoMatch => RetryAction::NoMatch,
+            Self::Timeout
+            | Self::HttpError(_)
+            | Self::RequestFailed
+            | Self::TransportFailed
+            | Self::InvalidResponse => RetryAction::Failure,
+            Self::Found { .. } | Self::OptedOut => RetryAction::Clear,
+            Self::Skipped(_) => RetryAction::Preserve,
+        }
+    }
+
     /// Metric name for logs (spec §12.2).
     #[must_use]
     pub fn metric_name(&self) -> &'static str {
@@ -147,6 +161,30 @@ pub enum OptOutMemory {
     Forget,
 }
 
+/// How a result changes the provider's persisted retry deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAction {
+    /// Keep the existing deadline, as cookie-only results and skips do.
+    Preserve,
+    /// Remove the deadline after lookup success or a fresh opt-out.
+    Clear,
+    /// Record the one-hour delay for a lookup with no matching ID.
+    NoMatch,
+    /// Record the five-minute delay for a failed lookup.
+    Failure,
+}
+
+impl RetryAction {
+    /// Interval for a fresh miss or failure; other actions record no deadline.
+    pub(crate) fn delay_seconds(self) -> Option<u64> {
+        match self {
+            Self::NoMatch => Some(NO_MATCH_RETRY_SECONDS),
+            Self::Failure => Some(FAILURE_RETRY_SECONDS),
+            Self::Preserve | Self::Clear => None,
+        }
+    }
+}
+
 /// One provider's outcome and validated entries.
 #[derive(Debug, Clone)]
 pub struct ProviderLookup {
@@ -154,6 +192,11 @@ pub struct ProviderLookup {
     pub provider: ProviderId,
     /// What happened.
     pub status: LookupStatus,
+    /// Retry scheduling, independent of IDs found in the provider's cookies.
+    ///
+    /// A cookie ID can be kept while another source's lookup fails. Filtering
+    /// those IDs later must not change the lookup's retry interval.
+    pub retry: RetryAction,
     /// Validated entries per returned source; empty unless `Found`.
     pub entries: Vec<(SourceDomain, Vec<KvEid>)>,
     /// Sources whose stored records are removed, because the user opted

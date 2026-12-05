@@ -323,6 +323,9 @@ impl From<MatchMethod> for i32 {
     }
 }
 
+/// Maximum lifetime of any provider UID, including one without a stated expiry.
+pub(crate) const MAX_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// When a stored UID stops being served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Expiry {

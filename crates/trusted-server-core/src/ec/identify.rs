@@ -16,7 +16,7 @@ use crate::openrtb::Eid;
 use crate::settings::Settings;
 
 use super::eid_types::UnixSeconds;
-use super::eids::source_views;
+use super::eids::{StoredUidPolicy, source_views};
 use super::kv::KvIdentityGraph;
 use super::log_id;
 use super::registry::PartnerRegistry;
@@ -97,16 +97,25 @@ pub async fn handle_identify(
                 // where GDPR applies is withheld for a GDPR visitor, as in the
                 // bidstream.
                 let now = UnixSeconds::new(current_timestamp());
-                let vendor_denied = partner.owner_vendor_consent_denied(ec_context.consent())
-                    || partner.excluded_for(ec_context.consent())
+                let vendor_denied = partner.excluded_for(ec_context.consent())
                     || ec_context.source_opted_out_in_cookies(&partner.source_domain);
                 eid = entry
                     .ids
                     .get(&partner.source_domain)
                     .filter(|_| !vendor_denied)
                     .and_then(|record| {
-                        source_views(&partner.source_domain, record, partner.openrtb_atype, now)
-                            .next()
+                        source_views(
+                            &partner.source_domain,
+                            record,
+                            partner.openrtb_atype,
+                            StoredUidPolicy::new(
+                                registry,
+                                ec_context.consent(),
+                                entry.created,
+                                now,
+                            ),
+                        )
+                        .next()
                     })
                     .map(Eid::from);
 
@@ -982,7 +991,8 @@ mod tests {
             None,
             Some(ProviderId::new("example-provider")),
             expiry,
-        );
+        )
+        .with_acquired_at(UnixSeconds::new(current_timestamp()));
         let fields = EidFields {
             inserter: Some("inserter.example.com".into()),
             ..EidFields::default()
@@ -992,9 +1002,12 @@ mod tests {
     }
 
     async fn identify_body_for_record(record: KvPartnerId) -> serde_json::Value {
-        let registry =
+        let mut registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
                 .expect("should build registry");
+        registry.providers = super::super::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ssp.example.com"], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
+        ]);
         let consent = ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
             source: ConsentSource::Cookie,
@@ -1059,6 +1072,9 @@ mod tests {
             registry.mark_provider_owned("ssp.example.com", NonZeroU16::new(9999)),
             "should mark the source provider-owned"
         );
+        registry.providers = super::super::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ssp.example.com"], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
+        ]);
         let record = || provider_record("live", Expiry::Never);
 
         let denied =
@@ -1085,6 +1101,9 @@ mod tests {
             registry.exclude_where_gdpr_applies("ssp.example.com"),
             "should mark the source excluded where GDPR applies"
         );
+        registry.providers = super::super::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ssp.example.com"], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
+        ]);
         let record = || provider_record("live", Expiry::Never);
         let non_regulated = ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
@@ -1108,10 +1127,13 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handle_identify_withholds_a_source_its_provider_cookies_opted_out_of() {
         // Arrange
-        let registry =
+        let mut registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
                 .expect("should build registry");
         let record = || provider_record("held-id", Expiry::Never);
+        registry.providers = super::super::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ssp.example.com"], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
+        ]);
         let consent = || ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
             source: ConsentSource::Cookie,
@@ -1172,6 +1194,26 @@ mod tests {
         assert_eq!(
             body["eid"]["uids"][0]["atype"], 1,
             "should use the provider atype"
+        );
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn identify_does_not_export_a_removed_owners_uid_or_eid() {
+        let registry =
+            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
+                .expect("should build registry without providers");
+        let body = identify_body_with(
+            provider_record("removed-owner-uid", Expiry::Never),
+            &registry,
+            ConsentContext {
+                jurisdiction: Jurisdiction::NonRegulated,
+                source: ConsentSource::Cookie,
+                ..ConsentContext::default()
+            },
+        )
+        .await;
+        assert!(
+            body.get("uid").is_none() && body.get("eid").is_none(),
+            "should withhold both UID representations after owner removal"
         );
     }
 }
