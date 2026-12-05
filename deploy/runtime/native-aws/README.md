@@ -17,14 +17,29 @@ differ. Review and deploy the built wrapper image by its own digest.
 For the [unified AWS example](../../examples/native-aws-workload/README.md), the
 provider binary must include
 `aws-appconfig-agent,aws-secrets-manager,geo-cloudfront,aws-dynamodb-ec`. The
-wrapper does not compile or enable those providers. EC storage comes from the
-published app-config `[ec.storage]`, not the wrapper's store-binding TOML.
+wrapper does not compile or enable those providers. Published `[ec.storage]`
+selects the logical `trusted_server_kv` store; the store-binding TOML this
+wrapper publishes carries its `aws-dynamodb-records` connector.
+
+CI does not build this image. The native container workflow builds only the
+root `Dockerfile`, and the `native-aws-wrapper` job runs `entrypoint.sh` on
+the host with a stub application and checks this `Dockerfile` as text. Before
+a deployment first uses a wrapper image, build it from the reviewed provider and
+runtime digests, run it as UID 10001 with a read-only root filesystem and a
+writable `/run/trusted-server`, and check that `/health` answers and that
+SIGTERM stops the application.
 
 The image runs as UID/GID 10001. `/run/trusted-server` must be an owned,
 writable private mount. Its declared volume does not establish ownership on an
 ECS task volume; that remains a deployment check. Keep the root filesystem
 read-only and provide required writable temporary storage when selecting that
 runtime mode.
+
+`TS_NATIVE_BINDINGS_TOML` and `TS_NATIVE_GEO_PROFILE_TOML` are inputs of this
+wrapper only, outside the application's `TRUSTED_SERVER__` naming rule. The
+wrapper publishes their contents as files and hands the application only the
+file pointers `EDGEZERO__STORE_BINDINGS_FILE` and
+`TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE`, then unsets both inputs.
 
 `TS_NATIVE_BINDINGS_TOML` contains provider identifiers/references, never secret
 values. The entrypoint publishes it as a literal 0600 file under the private
@@ -34,16 +49,16 @@ way. Empty explicitly selected Geo input fails rather than selecting Off. With
 no profile content, inherited pointers cannot enable Geo. The application owns
 validation of both formats.
 
-For shared EC records, supply `TRUSTED_SERVER__EC_RECORDS_ENABLED=true` before
-the application starts. The wrapper passes this declaration through unchanged;
-it does not infer or enable it by parsing the binding file. The application
-declares the stable layout before EdgeZero prepares `kv.trusted_server_kv`.
+For shared EC records, the application declares the stable layout itself before
+EdgeZero prepares `kv.trusted_server_kv`; no environment switch selects it, and
+the wrapper does not infer anything from the binding file.
 Published application configuration then selects `ec.storage.provider="records"`
 and logical `store="trusted_server_kv"`, while the native binding selects
 `aws-dynamodb-records` or `celld-records`. Endpoint, table/namespace and access
 configuration belong to the binding, not to `ec.storage` or image arguments.
-Legacy `TRUSTED_SERVER__EC_DYNAMODB_ENABLED` selection is obsolete and the app
-rejects it.
+The obsolete `TRUSTED_SERVER__EC_RECORDS_ENABLED` and
+`TRUSTED_SERVER__EC_DYNAMODB_ENABLED` switches are no longer read: the app
+ignores both, and setting either selects nothing.
 
 After publication the wrapper removes those input-content variables and any
 task-supplied local-provider directories, then execs the application. The
