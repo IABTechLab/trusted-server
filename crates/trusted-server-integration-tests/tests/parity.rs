@@ -1,12 +1,19 @@
 //! Cross-adapter parity tests: Axum vs Cloudflare vs Spin on host.
 //!
-//! Each adapter's app is assembled from shared test settings under its own
-//! platform metadata, with its production `configure` policies, and served on
-//! `EdgeZero`'s Axum test server over loopback TCP. Every request therefore
-//! passes the same ingress, admission, and egress as production Axum. A
+//! Most cases assemble each adapter's app from shared test settings under its
+//! own platform metadata, with its production `configure` policies, and serve
+//! it on `EdgeZero`'s Axum test server over loopback TCP, so their requests
+//! pass the same ingress, admission, and egress as production Axum. A
 //! scripted client that fails every request sits in router state, so no real
 //! `EdgeZero` transport starts. Provider request contexts are absent, as the
 //! test server documents.
+//!
+//! Cases that inject runtime services, such as the trace cases and the
+//! asynchronous HTML and Next.js output cases, instead dispatch on each
+//! adapter's router with `RouterService::oneshot`. Router middleware still
+//! runs for them, but ingress admission and the policies `configure` adds do
+//! not, such as the response-write deadline and the synthesized headers on
+//! responses `EdgeZero` generates itself.
 //!
 //! The suite sends identical requests to all host-runnable adapters and asserts that:
 //! - Response status codes match
