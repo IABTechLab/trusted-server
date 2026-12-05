@@ -21,6 +21,14 @@ wrapper does not compile or enable those providers. Published `[ec.storage]`
 selects the logical `trusted_server_kv` store; the store-binding TOML this
 wrapper publishes carries its `aws-dynamodb-records` connector.
 
+CI does not build this image. The native container workflow builds only the
+root `Dockerfile`, and the `native-aws-wrapper` job runs `entrypoint.sh` on
+the host with a stub application and checks this `Dockerfile` as text. Before
+a deployment first uses a wrapper image, build it from the reviewed provider and
+runtime digests, run it as UID 10001 with a read-only root filesystem and a
+writable `/run/trusted-server`, and check that `/health` answers and that
+SIGTERM stops the application.
+
 The image runs as UID/GID 10001. `/run/trusted-server` must be an owned,
 writable private mount. Its declared volume does not establish ownership on an
 ECS task volume; that remains a deployment check. Keep the root filesystem
