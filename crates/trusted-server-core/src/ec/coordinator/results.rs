@@ -59,7 +59,9 @@ pub enum SkipReason {
     Consent,
     /// None of its sources is due.
     NotDue,
-    /// Every due source needs input V1 never has (hashed email).
+    /// Every due source needs a hashed email, and none was available: no
+    /// `[ec.hashed_email]` endpoint is configured, the provider does not
+    /// enable the capability, or the status call gave no usable value.
     Input,
     /// The built URL is not `https` or not allowlisted.
     Destination,
