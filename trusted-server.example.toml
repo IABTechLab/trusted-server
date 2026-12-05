@@ -340,20 +340,23 @@ store = "trusted_server_kv"
 # [[integrations.prebid.managed_user_ids]] `storage.name` for the `sharedId`
 # module, or else from `_sharedid`, falling back to the legacy `_pubcid`, and
 # sends it as a device-based (atype 1) ID. `sources` defaults to
-# ["pubcid.org"], which needs a matching [[ec.partners]] entry. Cookie IDs
-# are kept for 24 hours; generated IDs for 30 days. A different cookie ID
-# replaces the stored ID.
+# ["pubcid.org"], which needs a matching [[ec.partners]] entry. Cookie and
+# generated IDs are kept for 30 days, and a live stored ID wins over a
+# different cookie ID.
 # The `_pubcid_optout` cookie suppresses it. With generate = true, when no
 # cookie holds an ID and none is stored, Trusted Server generates a random UUID
-# and stores it in the row only (no cookie is set). Leave it off unless Prebid
-# keeps its opt-out in the `_pubcid_optout` cookie: a localStorage opt-out is
-# invisible to the server. SharedID is the publisher's own ID, so it has no TCF
+# and stores it in the row. When Prebid keeps SharedID in a cookie, generate
+# defaults to true and a navigation writes the stored ID back to Prebid's
+# cookie (and its `<name>_cst` companion). Set generate = false to stop server
+# creation, for example when Prebid keeps its opt-out in localStorage, which
+# the server cannot see. SharedID is the publisher's own ID, so it has no TCF
 # vendor.
 # [[ec.identity_providers]]
 # id = "sharedid"
 # kind = "sharedid"
 # enabled = false
 # [ec.identity_providers.settings]
+# Opt out of the default server-side creation:
 # generate = false
 #
 # Criteo (kind "criteo"): no lookup and no endpoint. Reads Criteo's bid ID

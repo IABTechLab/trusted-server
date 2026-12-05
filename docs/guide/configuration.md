@@ -1000,7 +1000,8 @@ off, and `rate_limit_per_hour` counts lookups per EC hash, not per vendor, so it
 does not slow the calls during a vendor-wide outage or quota breach.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
-the EC row when the cookies hold none; no cookie is set.
+the EC row when the cookies hold none; only `sharedid` then sets a cookie, by
+writing the ID back to Prebid's SharedID cookie (see below).
 
 | Field                 | Type    | Required | Description                                                                           |
 | --------------------- | ------- | -------- | ------------------------------------------------------------------------------------- |
@@ -1098,7 +1099,7 @@ of each.
 | `liveramp`   | Optional envelope lookup by hashed email, and its refresh | Yes (`it=4`) | `_lr_env`, `idl_env`        | Yes   | 3       | 15 days                                                                   |
 | `connectid`  | None                                                      | No           | `connectId`                 | No    | 3       | Cookie's `lastSynced` + `ttl`, at most 14 days                            |
 | `uid2`       | Optional token refresh                                    | No           | `__uid2_advertising_token`  | Yes   | 3       | Token's `identity_expires`, else 24 hours                                 |
-| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 24 hours; a generated ID 30 days                                          |
+| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 30 days, cookie and generated IDs alike                                   |
 | `criteo`     | None                                                      | No           | `cto_bidid`                 | No    | 1       | 24 hours                                                                  |
 | `unifiedid`  | None                                                      | No           | `pbjs-unifiedid`            | No    | 1       | 24 hours                                                                  |
 
@@ -1248,11 +1249,13 @@ earlier Custom ID lookup and its `custom_id_namespace` setting are removed.
 
 Cookie-only kinds: no endpoint and no server call; each takes exactly one
 source. `connectid` reads Yahoo's `connectId` JSON cookie. `sharedid` reads
-the cookie Prebid's SharedID module is configured to use (its
-`managed_user_ids` `storage.name`), else `_sharedid`, falling back to `_pubcid`; with `generate = true` and no
-cookie or stored ID it stores a random UUID in the row only (no cookie is
-set). Leave `generate` off unless Prebid keeps its opt-out in the
-`_pubcid_optout` cookie. `criteo` reads Prebid's `cto_bidid`,
+Prebid's `_sharedid`, falling back to `_pubcid`; when Prebid's SharedID uses
+cookie storage, it reads the cookie Prebid's SharedID module is configured to
+use (its `managed_user_ids` `storage.name`) instead and `generate` defaults to
+`true`. With `generate = true` and no cookie or stored ID it stores a random
+UUID in the row, and a navigation writes it back to Prebid's cookie. A stored
+ID wins over a different cookie value. When Prebid keeps the SharedID in local
+storage only, `generate` is forced off. `criteo` reads Prebid's `cto_bidid`,
 percent-decoded. `unifiedid` reads the `TDID` field of Prebid's
 `pbjs-unifiedid` cookie and stores it with UID `ext` `{"rtiPartner":"TDID"}`.
 
