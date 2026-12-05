@@ -27,6 +27,7 @@ use super::mirror::{MirrorCookie, build_mirror, mirror_consent, mirror_sources};
 use super::page_load::{PageLoadWrite, RowChange};
 use super::prebid_eids::collect_eid_updates;
 use super::registry::{PartnerConfig, PartnerRegistry};
+use super::sharedid::{SharedIdRequest, drop_opted_out_sharedid_updates};
 use super::write_plan::{WritePlanInput, plan_write};
 use super::{EcKvSnapshot, log_id};
 
@@ -75,8 +76,9 @@ pub struct FinalizeRequest<'a> {
     /// The raw value of the `ts-eids` cookie, extracted from the request
     /// *before* routing consumes it.
     pub eids_cookie: Option<&'a str>,
-    /// The raw value of the `SharedID` cookie.
-    pub sharedid_cookie: Option<&'a str>,
+    /// The request's `SharedID` cookies. An opt-out drops every `SharedID`
+    /// update read from the request.
+    pub sharedid: &'a SharedIdRequest,
     /// The request time, read once per request and only for a navigation
     /// with an eligible response. The page-load write and the mirror use it.
     /// `None` when it was not read or the clock could not be read: the
@@ -248,7 +250,7 @@ async fn finalize_response_inner(
 ) -> bool {
     let FinalizeRequest {
         eids_cookie,
-        sharedid_cookie,
+        sharedid,
         now,
     } = *request;
     let (permit, after_response) = ec_context
@@ -274,11 +276,14 @@ async fn finalize_response_inner(
 
     if let (Some(graph), Some(ec_id)) = (kv, ec_context.ec_value().map(str::to_owned)) {
         let collected = if ec_context.eid_sync_source().is_some() || ec_context.ec_generated() {
-            collect_eid_updates(
-                eids_cookie,
-                sharedid_cookie,
-                ec_context.client_eids(),
-                registry,
+            drop_opted_out_sharedid_updates(
+                collect_eid_updates(
+                    eids_cookie,
+                    sharedid.readable_value(),
+                    ec_context.client_eids(),
+                    registry,
+                ),
+                sharedid,
             )
         } else {
             Vec::new()
@@ -931,7 +936,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -989,7 +994,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1050,7 +1055,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1099,7 +1104,7 @@ mod tests {
             &test_registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1155,7 +1160,7 @@ mod tests {
             &test_registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1193,7 +1198,7 @@ mod tests {
             &test_registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1231,7 +1236,7 @@ mod tests {
             &test_registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1277,7 +1282,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1344,7 +1349,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1398,7 +1403,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: Some("shared-cookie-id"),
+                sharedid: &SharedIdRequest::with_value_for_test("shared-cookie-id"),
                 now: NOW,
             },
             &mut response,
@@ -1462,7 +1467,7 @@ mod tests {
                 &registry,
                 &FinalizeRequest {
                     eids_cookie: None,
-                    sharedid_cookie: Some(cookie_id),
+                    sharedid: &SharedIdRequest::with_value_for_test(cookie_id),
                     now: NOW,
                 },
                 &mut response,
@@ -1508,7 +1513,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: Some("generated-cookie-id"),
+                sharedid: &SharedIdRequest::with_value_for_test("generated-cookie-id"),
                 now: NOW,
             },
             &mut response,
@@ -1563,7 +1568,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: Some("shared-cookie-id"),
+                sharedid: &SharedIdRequest::with_value_for_test("shared-cookie-id"),
                 now: NOW,
             },
             &mut response,
@@ -1645,7 +1650,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: Some(&eids_cookie),
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1660,6 +1665,115 @@ mod tests {
         assert!(
             stored.ids.is_empty(),
             "should persist neither the auction body nor the cookie EIDs"
+        );
+    }
+
+    /// Runs a returning navigation's finalize against a live record and
+    /// returns the `SharedID` it stores under `pubcid.org`.
+    async fn stored_sharedid_after_navigation(
+        consent: ConsentContext,
+        sharedid: &SharedIdRequest,
+        client_eids: Vec<Eid>,
+    ) -> Option<String> {
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("shrdid");
+        let graph = KvIdentityGraph::in_memory("test_store");
+        let live = KvEntry::new(&consent, None, NOW_SECS, &settings.publisher.domain);
+        graph
+            .create(&ec_id, &live)
+            .await
+            .expect("should seed the live row");
+        let mut ec_context = EcContext::new_for_test_with_cookie(
+            Some(ec_id.clone()),
+            Some(ec_id.clone()),
+            true,
+            false,
+            consent,
+        );
+        ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        ec_context.set_navigation_permit(NavigationPermit::for_test());
+        ec_context.set_client_eids(client_eids);
+        let registry = PartnerRegistry::from_config(&[make_partner("pubcid.org")])
+            .expect("should build registry");
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid,
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        let (stored, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read store")
+            .expect("should keep the row");
+        stored.ids.get("pubcid.org").map(|id| id.uid.clone())
+    }
+
+    fn sharedid_body_eid(id: &str) -> Eid {
+        Eid::new(
+            "pubcid.org",
+            vec![Uid {
+                id: id.to_owned(),
+                atype: Some(1),
+                ext: None,
+            }],
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_stores_the_sharedid_cookie_under_pubcid() {
+        let stored = stored_sharedid_after_navigation(
+            granting_consent(),
+            &SharedIdRequest::with_value_for_test("cookie-shared"),
+            Vec::new(),
+        )
+        .await;
+
+        assert_eq!(
+            stored.as_deref(),
+            Some("cookie-shared"),
+            "should store the SharedID cookie under pubcid.org"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_stores_no_sharedid_for_an_opted_out_reader() {
+        let stored = stored_sharedid_after_navigation(
+            granting_consent(),
+            &SharedIdRequest::opted_out_for_test("cookie-shared"),
+            vec![sharedid_body_eid("body-shared")],
+        )
+        .await;
+
+        assert_eq!(
+            stored, None,
+            "should store no SharedID from the cookie or the request EIDs after an opt-out"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_stores_no_sharedid_when_purpose_four_is_denied() {
+        let stored = stored_sharedid_after_navigation(
+            purpose_one_only_consent(),
+            &SharedIdRequest::with_value_for_test("cookie-shared"),
+            vec![sharedid_body_eid("body-shared")],
+        )
+        .await;
+
+        assert_eq!(
+            stored, None,
+            "should store no SharedID with Purpose 1 granted and Purpose 4 denied"
         );
     }
 
@@ -1713,7 +1827,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1783,7 +1897,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1834,7 +1948,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: Some("fallback-cookie-id"),
+                sharedid: &SharedIdRequest::with_value_for_test("fallback-cookie-id"),
                 now: NOW,
             },
             &mut response,
@@ -1879,7 +1993,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: Some("shared-cookie-id"),
+                sharedid: &SharedIdRequest::with_value_for_test("shared-cookie-id"),
                 now: NOW,
             },
             &mut response,
@@ -1932,7 +2046,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -1984,7 +2098,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -2048,7 +2162,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -2101,7 +2215,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -2136,7 +2250,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -2163,7 +2277,7 @@ mod tests {
             &test_registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -2203,7 +2317,7 @@ mod tests {
             &test_registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -2394,7 +2508,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now,
             },
             &mut response,
@@ -2540,7 +2654,7 @@ mod tests {
             &registry,
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -2818,7 +2932,7 @@ mod tests {
                 &registry,
                 &FinalizeRequest {
                     eids_cookie: None,
-                    sharedid_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
                     now: None,
                 },
                 &mut response,
@@ -2891,7 +3005,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -2924,7 +3038,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3006,7 +3120,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3037,7 +3151,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3067,7 +3181,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3099,7 +3213,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3148,7 +3262,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3213,7 +3327,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3252,7 +3366,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut repeated_response,
@@ -3312,7 +3426,7 @@ mod tests {
                 &PartnerRegistry::empty(),
                 &FinalizeRequest {
                     eids_cookie: None,
-                    sharedid_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
                     now: NOW,
                 },
                 &mut response,
@@ -3344,7 +3458,7 @@ mod tests {
                 &PartnerRegistry::empty(),
                 &FinalizeRequest {
                     eids_cookie: None,
-                    sharedid_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
                     now: NOW,
                 },
                 &mut response,
@@ -3394,7 +3508,7 @@ mod tests {
                 &PartnerRegistry::empty(),
                 &FinalizeRequest {
                     eids_cookie: None,
-                    sharedid_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
                     now: NOW,
                 },
                 &mut response,
@@ -3439,7 +3553,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3488,7 +3602,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3521,7 +3635,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3579,7 +3693,7 @@ mod tests {
             &registry_for("partner.example.com"),
             &FinalizeRequest {
                 eids_cookie: Some(&cookie),
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3620,7 +3734,7 @@ mod tests {
             &registry_for("partner.example.com"),
             &FinalizeRequest {
                 eids_cookie: Some(&cookie),
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3666,7 +3780,7 @@ mod tests {
             &registry_for("partner.example.com"),
             &FinalizeRequest {
                 eids_cookie: Some(&cookie),
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3704,7 +3818,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3745,7 +3859,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3788,7 +3902,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: None,
             },
             &mut response,
@@ -3830,7 +3944,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3875,7 +3989,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3946,7 +4060,7 @@ mod tests {
             &registry_for("provider.example.com"),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -3989,7 +4103,7 @@ mod tests {
             &registry_for("provider.example.com"),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -4056,7 +4170,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -4092,7 +4206,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -4126,7 +4240,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -4171,7 +4285,7 @@ mod tests {
             &registry_for("partner.example.com"),
             &FinalizeRequest {
                 eids_cookie: Some(&cookie),
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -4207,7 +4321,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -4241,7 +4355,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -4276,7 +4390,7 @@ mod tests {
             &PartnerRegistry::empty(),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
@@ -4344,7 +4458,7 @@ mod tests {
             &registry_for("provider.example.com"),
             &FinalizeRequest {
                 eids_cookie: None,
-                sharedid_cookie: None,
+                sharedid: &SharedIdRequest::default(),
                 now: NOW,
             },
             &mut response,
