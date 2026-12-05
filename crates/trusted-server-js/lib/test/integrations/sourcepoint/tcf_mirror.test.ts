@@ -1,5 +1,5 @@
-import { JSDOM } from 'jsdom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CookieJar, JSDOM } from 'jsdom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { installSourcepointTcfMirror } from '../../../src/integrations/sourcepoint/tcf_mirror';
 
@@ -9,9 +9,12 @@ type Callback = Parameters<Api>[2];
 type Decision = NonNullable<Parameters<Callback>[0]>;
 
 const COOKIE = '__Host-ts-tcf';
+const WRITTEN_AT = '__Host-ts-tcf-at';
 const ATTRIBUTES = 'Path=/; Secure; SameSite=Lax';
+// Since the Dec 2021 TCF revision, Created and LastUpdated hold the UTC day.
+const DAY = Math.round(Date.UTC(2026, 0, 15) / 100);
 
-function consentString(timestamp: number, storage: boolean, personalized = false): string {
+function consentString(storage: boolean, personalized = false, timestamp = DAY): string {
   // Construct a fictional TCF v2 core segment with LastUpdated and purpose bits.
   const bytes = Buffer.alloc(32);
   bytes[0] = 2 << 2;
@@ -24,61 +27,173 @@ function consentString(timestamp: number, storage: boolean, personalized = false
   return bytes.toString('base64url');
 }
 
+function decision(value: string, data: Partial<Decision> = {}): Decision {
+  return {
+    cmpStatus: 'loaded',
+    eventStatus: 'tcloaded',
+    gdprApplies: true,
+    listenerId: 7,
+    tcString: value,
+    ...data,
+  };
+}
+
+/** A CMP that hands every event to the most recently registered listener. */
 function cmp() {
   let listener: Callback | undefined;
   const api = vi.fn<Api>((command, version, callback) => {
     if (command === 'addEventListener' && version === 2) listener = callback;
   });
-  const emit = (value: string, storage: boolean, data: Partial<Decision> = {}, success = true) =>
-    listener?.(
-      {
-        cmpStatus: 'loaded',
-        eventStatus: 'tcloaded',
-        gdprApplies: true,
-        listenerId: 7,
-        tcString: value,
-        purpose: { consents: { 1: storage } },
-        ...data,
-      },
-      success
-    );
+  const emit = (value: string, data: Partial<Decision> = {}, success = true) =>
+    listener?.(decision(value, data), success);
   return { api, emit };
+}
+
+/** The IAB stub: answers ping synchronously and queues everything else. */
+function iabStub() {
+  const queue: Parameters<Api>[] = [];
+  const api = vi.fn<Api>((...args) => {
+    if (args[0] === 'ping') {
+      args[2]({ cmpStatus: 'stub' }, true);
+    } else {
+      queue.push(args);
+    }
+  });
+  return { api, queue };
+}
+
+/** A live CMP that owns listener IDs and replays its state on registration. */
+function liveCmp(initial: Decision) {
+  const listeners = new Map<number, Callback>();
+  let current = initial;
+  let nextId = 1;
+  const api = vi.fn<Api>((command, _version, callback, listenerId) => {
+    if (command === 'ping') {
+      callback({ cmpStatus: 'loaded' }, true);
+    } else if (command === 'addEventListener') {
+      const id = nextId++;
+      listeners.set(id, callback);
+      callback({ ...current, listenerId: id }, true);
+    } else if (command === 'removeEventListener') {
+      callback(null, listenerId !== undefined && listeners.delete(listenerId));
+    }
+  });
+  const update = (next: Decision) => {
+    current = next;
+    for (const [id, callback] of listeners) callback({ ...next, listenerId: id }, true);
+  };
+  const drain = (queue: Parameters<Api>[]) => {
+    for (const args of queue.splice(0)) api(...args);
+  };
+  return { api, listeners, update, drain };
 }
 
 const pages: JSDOM[] = [];
 const disposers: Array<() => void> = [];
 
-function page(url = 'https://publisher.example/') {
-  const dom = new JSDOM('', { url });
+function page(url = 'https://publisher.example/', cookieJar = new CookieJar()) {
+  const dom = new JSDOM('', { url, cookieJar });
   pages.push(dom);
   const target = dom.window as unknown as Target;
+  let dispose: (() => void) | undefined;
   return {
     target,
-    install: () => disposers.push(installSourcepointTcfMirror(target)),
+    cookieJar,
+    install: () => {
+      dispose = installSourcepointTcfMirror(target);
+      disposers.push(dispose);
+    },
+    dispose: () => dispose?.(),
     cookie: () => target.document.cookie,
+    mirror: () =>
+      target.document.cookie
+        .split('; ')
+        .find((pair) => pair.startsWith(`${COOKIE}=`))
+        ?.slice(COOKIE.length + 1),
   };
 }
+
+/** Installs the mirror at `time` in a new document sharing `cookieJar`. */
+function tab(time: number, cookieJar: CookieJar) {
+  vi.setSystemTime(time);
+  const view = page(undefined, cookieJar);
+  const cmpApi = cmp();
+  view.target.__tcfapi = cmpApi.api;
+  view.install();
+  return { ...view, ...cmpApi };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(1_000);
+});
 
 afterEach(() => {
   for (const dispose of disposers.splice(0)) dispose();
   for (const dom of pages.splice(0)) dom.window.close();
+  vi.useRealTimers();
 });
 
 describe('Sourcepoint TCF mirror', () => {
-  const grant = consentString(100, true);
-  const deny = consentString(101, false);
+  const grant = consentString(true);
+  const deny = consentString(false);
 
   it('mirrors a settled grant and then carries withdrawal as the original denial string', () => {
-    const { target, install, cookie } = page();
+    const { target, install, mirror } = page();
     const { api, emit } = cmp();
     target.__tcfapi = api;
     install();
 
-    emit(grant, true);
-    expect(cookie()).toBe(`${COOKIE}=${grant}`);
+    emit(grant);
+    expect(mirror()).toBe(grant);
 
-    emit(deny, false, { eventStatus: 'useractioncomplete' });
-    expect(cookie()).toBe(`${COOKIE}=${deny}`);
+    emit(deny, { eventStatus: 'useractioncomplete' });
+    expect(mirror()).toBe(deny);
+  });
+
+  it('writes host-only cookies with the attributes a __Host- prefix requires', () => {
+    const { target, install } = page();
+    const { api, emit } = cmp();
+    target.__tcfapi = api;
+    const setter = vi.spyOn(Object.getPrototypeOf(target.document), 'cookie', 'set');
+    install();
+
+    vi.setSystemTime(1_234);
+    emit(grant);
+
+    expect(setter.mock.calls).toEqual([
+      [`${COOKIE}=${grant}; ${ATTRIBUTES}`],
+      [`${WRITTEN_AT}=1234; ${ATTRIBUTES}`],
+    ]);
+  });
+
+  it('carries a same-day storage denial over a mirrored grant', () => {
+    const { target, install, mirror } = page();
+    const { api, emit } = cmp();
+    target.__tcfapi = api;
+    install();
+    vi.setSystemTime(2_000);
+    emit(grant);
+
+    // This document's own earlier write does not make its snapshot stale.
+    vi.setSystemTime(3_000);
+    emit(deny);
+
+    expect(mirror()).toBe(deny);
+  });
+
+  it('carries a user action even when the mirror holds a later-dated string', () => {
+    // The day stamp comes from whichever clock built the string.
+    const { target, install, mirror } = page();
+    const { api, emit } = cmp();
+    target.__tcfapi = api;
+    install();
+    emit(consentString(true, false, DAY + 864_000));
+
+    emit(deny, { eventStatus: 'cmpuishown' });
+    emit(deny, { eventStatus: 'useractioncomplete' });
+
+    expect(mirror()).toBe(deny);
   });
 
   it('preserves the publisher cookie and discards a stale fallback when it appears', () => {
@@ -86,41 +201,92 @@ describe('Sourcepoint TCF mirror', () => {
     const { api, emit } = cmp();
     target.__tcfapi = api;
     install();
-    emit(grant, true);
+    emit(grant);
 
     target.document.cookie = `euconsent-v2=${deny}; ${ATTRIBUTES}`;
-    emit(grant, true);
+    emit(grant);
 
     expect(cookie()).toBe(`euconsent-v2=${deny}`);
   });
 
-  it('does not let a stale or tied grant replace a newer withdrawal', () => {
-    const { target, install, cookie } = page();
-    const { api, emit } = cmp();
-    target.__tcfapi = api;
-    install();
+  it.each([
+    { name: 'a narrower grant', before: consentString(true, true), after: grant },
+    { name: 'a grant after denial', before: deny, after: grant },
+    { name: 'a denial after grant', before: grant, after: deny },
+  ])('takes the same-day CMP decision on the next navigation: $name', ({ before, after }) => {
+    const jar = new CookieJar();
+    const first = tab(1_000, jar);
+    first.emit(before);
+    first.dispose();
 
-    emit(deny, false);
-    emit(grant, true);
-    emit(consentString(101, true), true);
+    const next = tab(2_000, jar);
+    next.emit(after);
 
-    expect(cookie()).toBe(`${COOKIE}=${deny}`);
-    emit(consentString(102, true), true);
-    expect(cookie()).toBe(`${COOKIE}=${consentString(102, true)}`);
+    expect(next.mirror()).toBe(after);
   });
 
-  it('carries a same-tick user action withdrawing a purpose other than storage', () => {
-    const { target, install, cookie } = page();
-    const { api, emit } = cmp();
-    target.__tcfapi = api;
-    install();
-    const personalized = consentString(100, true, true);
-    emit(personalized, true);
+  it.each([
+    { name: 'stale grant against a newer withdrawal', stale: grant, newer: deny },
+    { name: 'stale denial against a newer grant', stale: deny, newer: grant },
+    {
+      name: 'stale purpose grant against a narrower choice',
+      stale: consentString(true, true),
+      newer: grant,
+    },
+  ])('ignores a snapshot from a tab loaded before another tab wrote: $name', ({ stale, newer }) => {
+    const jar = new CookieJar();
+    const older = tab(1_000, jar);
+    const other = tab(1_500, jar);
 
-    emit(grant, true, { eventStatus: 'useractioncomplete' });
-    emit(personalized, true);
+    vi.setSystemTime(2_000);
+    other.emit(newer, { eventStatus: 'cmpuishown' });
+    other.emit(newer, { eventStatus: 'useractioncomplete' });
+    vi.setSystemTime(3_000);
+    older.emit(stale);
 
-    expect(cookie()).toBe(`${COOKIE}=${grant}`);
+    expect(older.mirror()).toBe(newer);
+  });
+
+  it("carries a stale tab's own later user action", () => {
+    const jar = new CookieJar();
+    const older = tab(1_000, jar);
+    const other = tab(1_500, jar);
+    vi.setSystemTime(2_000);
+    other.emit(deny, { eventStatus: 'cmpuishown' });
+    other.emit(deny, { eventStatus: 'useractioncomplete' });
+    vi.setSystemTime(3_000);
+    older.emit(grant);
+
+    vi.setSystemTime(4_000);
+    older.emit(grant, { eventStatus: 'cmpuishown' });
+    older.emit(grant, { eventStatus: 'useractioncomplete' });
+
+    expect(older.mirror()).toBe(grant);
+  });
+
+  it('treats a re-registration replaying an earlier user action as a snapshot', () => {
+    const jar = new CookieJar();
+    vi.setSystemTime(1_000);
+    const older = page(undefined, jar);
+    const first = liveCmp(decision(grant, { eventStatus: 'cmpuishown' }));
+    older.target.__tcfapi = first.api;
+    older.install();
+    vi.setSystemTime(1_500);
+    first.update(decision(grant, { eventStatus: 'useractioncomplete' }));
+    expect(older.mirror()).toBe(grant);
+
+    const other = tab(2_000, jar);
+    other.emit(deny, { eventStatus: 'cmpuishown' });
+    other.emit(deny, { eventStatus: 'useractioncomplete' });
+
+    // The older tab's CMP is replaced and replays its earlier user action.
+    vi.setSystemTime(3_000);
+    const replacement = liveCmp(decision(grant, { eventStatus: 'useractioncomplete' }));
+    older.target.__tcfapi = replacement.api;
+    older.target.dispatchEvent(new Event('focus'));
+
+    expect(replacement.listeners.size).toBe(1);
+    expect(older.mirror()).toBe(deny);
   });
 
   it('ignores pending and failed callbacks without inferring a choice', () => {
@@ -129,10 +295,10 @@ describe('Sourcepoint TCF mirror', () => {
     target.__tcfapi = api;
     install();
 
-    emit(grant, true, { eventStatus: 'cmpuishown' });
-    emit(grant, true, { cmpStatus: 'stub' });
-    emit(grant, true, {}, false);
-    emit(grant, true, { gdprApplies: undefined });
+    emit(grant, { eventStatus: 'cmpuishown' });
+    emit(grant, { cmpStatus: 'stub' });
+    emit(grant, {}, false);
+    emit(grant, { gdprApplies: undefined });
 
     expect(cookie()).toBe('');
   });
@@ -147,51 +313,77 @@ describe('Sourcepoint TCF mirror', () => {
     const { api, emit } = cmp();
     target.__tcfapi = api;
     install();
-    emit(grant, true);
+    emit(grant);
     target.document.cookie = `__gpp=example-gpp; ${ATTRIBUTES}`;
 
-    emit(grant, true, data);
+    emit(grant, data);
 
     expect(cookie()).toBe('__gpp=example-gpp');
   });
 
   it('attaches when a CMP loads late and ignores callbacks from a replaced API', () => {
-    const { target, install, cookie } = page();
+    const { target, install, mirror } = page();
     const first = cmp();
     const second = cmp();
     install();
 
     target.__tcfapi = first.api;
     target.document.dispatchEvent(new Event('DOMContentLoaded'));
-    first.emit(grant, true);
-    expect(cookie()).toBe(`${COOKIE}=${grant}`);
+    first.emit(grant);
+    expect(mirror()).toBe(grant);
 
     target.__tcfapi = second.api;
     // A queued callback can reveal an asynchronously replaced API even
     // without another script-load or focus event.
-    first.emit(consentString(102, true), true);
-    second.emit(deny, false);
-    first.emit(consentString(102, true), true);
+    first.emit(consentString(true, true));
+    second.emit(deny);
+    first.emit(consentString(true, true));
 
+    // An independently replaced CMP keeps ownership of its listener IDs.
     expect(first.api).toHaveBeenCalledWith('removeEventListener', 2, expect.any(Function), 7);
-    expect(cookie()).toBe(`${COOKIE}=${deny}`);
+    expect(second.api).not.toHaveBeenCalledWith('removeEventListener', 2, expect.any(Function), 7);
+    expect(mirror()).toBe(deny);
   });
 
-  it('cleans up a replaced stub that reports its ID after retirement', () => {
-    const { target, install, cookie } = page();
-    const stub = cmp();
-    const live = cmp();
+  it('adopts a listener the IAB stub hands to the live CMP', () => {
+    const { target, install, dispose, mirror } = page();
+    const stub = iabStub();
+    const live = liveCmp(decision(grant));
     target.__tcfapi = stub.api;
     install();
+
     target.__tcfapi = live.api;
+    live.drain(stub.queue);
     target.dispatchEvent(new Event('pageshow'));
+    target.dispatchEvent(new Event('focus'));
 
-    stub.emit(grant, true);
+    expect(live.listeners.size).toBe(1);
+    expect(mirror()).toBe(grant);
+    live.update(decision(deny, { eventStatus: 'useractioncomplete' }));
+    expect(mirror()).toBe(deny);
 
-    expect(stub.api).toHaveBeenCalledWith('removeEventListener', 2, expect.any(Function), 7);
-    expect(cookie()).toBe('');
-    live.emit(grant, true);
-    expect(cookie()).toBe(`${COOKIE}=${grant}`);
+    dispose();
+    expect(live.listeners.size).toBe(0);
+    expect(stub.queue).toEqual([]);
+  });
+
+  it('removes a handed-off stub listener through the live CMP after re-subscribing', () => {
+    const { target, install, dispose, mirror } = page();
+    const stub = iabStub();
+    const live = liveCmp(decision(grant));
+    target.__tcfapi = stub.api;
+    install();
+
+    // The live CMP replaces the stub but drains its queue only later.
+    target.__tcfapi = live.api;
+    target.document.dispatchEvent(new Event('load'));
+    live.drain(stub.queue);
+
+    expect(live.listeners.size).toBe(1);
+    expect(mirror()).toBe(grant);
+    dispose();
+    expect(live.listeners.size).toBe(0);
+    expect(stub.queue).toEqual([]);
   });
 
   it('does not subscribe in an insecure page', () => {
@@ -202,5 +394,23 @@ describe('Sourcepoint TCF mirror', () => {
     install();
 
     expect(api).not.toHaveBeenCalled();
+  });
+
+  it('does not subscribe in a framed page', () => {
+    const { target } = page();
+    const { api } = cmp();
+    const framed = {
+      location: target.location,
+      top: target,
+      document: target.document,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      __tcfapi: api,
+    } as unknown as Target;
+
+    disposers.push(installSourcepointTcfMirror(framed));
+
+    expect(api).not.toHaveBeenCalled();
+    expect(framed.addEventListener).not.toHaveBeenCalled();
   });
 });
