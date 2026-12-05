@@ -1414,6 +1414,16 @@ async fn identify_and_batch_sync_answer_other_methods_405_locally() {
     origin.assert_no_requests();
 }
 
+#[test]
+fn named_sign_route_buffers_guarded_streamed_json_under_its_existing_cap() {
+    let settings = trusted_server_core::test_support::named_route_inputs::sign_settings();
+    let router = TrustedServerApp::routes_with_settings(settings)
+        .expect("should build streamed-input routes");
+    futures::executor::block_on(
+        trusted_server_core::test_support::named_route_inputs::assert_sign_inputs(&router),
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrouted_trusted_server_path_answers_404_locally() {
     let origin = ScriptedHttpClient::new(&TestClock::new());
