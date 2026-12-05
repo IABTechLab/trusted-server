@@ -2,7 +2,7 @@
 
 - Issue: [#1669](https://github.com/IABTechLab/trusted-server/issues/1669)
 - Date: 2026-11-24
-- Status: Proposed
+- Status: Implemented
 
 ## Problem
 
