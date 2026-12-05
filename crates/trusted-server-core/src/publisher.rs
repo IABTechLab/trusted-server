@@ -24,6 +24,7 @@ mod html_finalization;
 
 use std::borrow::Cow;
 use std::io::Write;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -3301,6 +3302,33 @@ fn should_preload_ec_snapshot(input: &EcSnapshotPreloadInput) -> bool {
     eligible
 }
 
+/// Writes the resolved client IP into the configured publisher-origin header.
+///
+/// Every client-supplied copy is removed first, so the origin only sees the
+/// address Trusted Server resolved. Without a resolved address the header is
+/// omitted rather than left holding a client-chosen value.
+fn set_origin_client_ip_header(
+    req: &mut Request<EdgeBody>,
+    header_name: Option<&str>,
+    client_ip: Option<IpAddr>,
+) {
+    let Some(header_name) = header_name else {
+        return;
+    };
+    // Settings validation rejects invalid names, so this only guards a blob
+    // that skipped validation.
+    let Ok(header_name) = header::HeaderName::from_bytes(header_name.as_bytes()) else {
+        log::warn!("Skips invalid publisher.origin_client_ip_header `{header_name}`");
+        return;
+    };
+    req.headers_mut().remove(&header_name);
+    if let Some(client_ip) = client_ip {
+        let value = HeaderValue::from_str(&client_ip.to_string())
+            .expect("should format an IP address as a header value");
+        req.headers_mut().insert(header_name, value);
+    }
+}
+
 /// Build a minimal [`AuctionContext`] for the collect phase.
 ///
 /// See [`AuctionContext::request`]: the orchestrator's collect path runs
@@ -4883,6 +4911,16 @@ pub async fn handle_publisher_request(
     // it built the EC context, so it never reaches the origin, where it would
     // add up to its full size to the origin's `Cookie` header.
     strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS_MIRROR);
+    // Write the configured client-IP header before the template cache key reads
+    // `req.headers()` below. A key built from the client's copy, or from its absence,
+    // would let readers with different resolved addresses share a template whose
+    // origin response varies on this header. This stays after `request_head_snapshot`,
+    // so the auction request never carries it.
+    set_origin_client_ip_header(
+        &mut req,
+        settings.publisher.origin_client_ip_header.as_deref(),
+        services.client_info().client_ip,
+    );
     // The template cache key is built here, before the request is consumed, because every field
     // is request-derived and this is the last point where the request is in hand.
     //
@@ -7709,6 +7747,7 @@ fn mark_deprecated_alias(response: &mut Response<EdgeBody>, is_legacy_alias: boo
 mod tests {
     use std::future::Future as _;
     use std::io::{self, Read as _};
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use brotli::Decompressor;
@@ -12662,6 +12701,68 @@ mod tests {
                         "x-ts-forwarder-auth" | "x-forwarded-host" | "x-forwarded-proto"
                     )),
                     "should not forward public-origin inputs"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn origin_client_ip_header_keys_shared_templates_by_resolved_ip() {
+            for name in ["fastly-client-ip", "x-real-ip"] {
+                let upstream = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let mut settings = settings_with_mode("esi");
+                settings.publisher.origin_client_ip_header = Some(name.to_owned());
+                settings
+                    .creative_opportunities
+                    .as_mut()
+                    .expect("should configure creative opportunities")
+                    .template_cache_vary = Some(vec![name.to_owned()]);
+                let settings = Arc::new(settings);
+                for marker in ["page-for-reader-a", "page-for-reader-b"] {
+                    upstream.queue_origin(
+                        200,
+                        format!("<html><head></head><body>{marker}</body></html>").into_bytes(),
+                        vec![
+                            ("content-type", "text/html; charset=utf-8"),
+                            ("cache-control", "public, max-age=300"),
+                            ("vary", name),
+                        ],
+                    );
+                }
+
+                // Both readers send the same client-supplied copy, so a key read
+                // before replacement would match and serve reader A's page to B.
+                for (client_ip, marker) in [
+                    (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), "page-for-reader-a"),
+                    (
+                        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+                        "page-for-reader-b",
+                    ),
+                ] {
+                    let reader_services = RuntimeServices {
+                        client_info: ClientInfo {
+                            client_ip: Some(client_ip),
+                            ..ClientInfo::default()
+                        },
+                        ..services(&upstream, Arc::clone(&cache))
+                    };
+                    let mut request = navigation_request();
+                    request.headers_mut().insert(
+                        header::HeaderName::from_static(name),
+                        HeaderValue::from_static("203.0.113.50"),
+                    );
+
+                    let body = body_of(run(&settings, &reader_services, request).await).await;
+
+                    assert!(
+                        String::from_utf8_lossy(&body).contains(marker),
+                        "should serve {marker} when {name} carries the resolved IP"
+                    );
+                }
+                assert_eq!(
+                    upstream.origin_uris().len(),
+                    2,
+                    "should fetch the origin once per resolved IP for {name}"
                 );
             }
         }
@@ -18626,6 +18727,141 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             .header("fastly-ssl", "1")
             .body(EdgeBody::empty())
             .expect("should build request")
+    }
+
+    fn header_values(req: &Request<EdgeBody>, name: &str) -> Vec<String> {
+        req.headers()
+            .get_all(name)
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .expect("should read ASCII header value")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn origin_client_ip_header_is_left_alone_when_unconfigured() {
+        let mut req = publisher_page_request();
+        req.headers_mut().insert(
+            "fastly-client-ip",
+            HeaderValue::from_static("198.51.100.20"),
+        );
+
+        set_origin_client_ip_header(
+            &mut req,
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+        );
+
+        assert_eq!(
+            header_values(&req, "fastly-client-ip"),
+            vec!["198.51.100.20"],
+            "should not touch the request when no header is configured"
+        );
+    }
+
+    #[test]
+    fn origin_client_ip_header_replaces_every_client_supplied_copy() {
+        let mut req = publisher_page_request();
+        req.headers_mut().append(
+            "fastly-client-ip",
+            HeaderValue::from_static("198.51.100.20"),
+        );
+        req.headers_mut().append(
+            "fastly-client-ip",
+            HeaderValue::from_static("198.51.100.21"),
+        );
+
+        set_origin_client_ip_header(
+            &mut req,
+            Some("fastly-client-ip"),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+        );
+
+        assert_eq!(
+            header_values(&req, "fastly-client-ip"),
+            vec!["192.0.2.7"],
+            "should send exactly one value holding the resolved client IP"
+        );
+    }
+
+    #[test]
+    fn origin_client_ip_header_carries_ipv6_addresses() {
+        let mut req = publisher_page_request();
+
+        set_origin_client_ip_header(
+            &mut req,
+            Some("x-forwarded-for"),
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7))),
+        );
+
+        assert_eq!(
+            header_values(&req, "x-forwarded-for"),
+            vec!["2001:db8::7"],
+            "should write the bare IPv6 address"
+        );
+    }
+
+    #[test]
+    fn origin_client_ip_header_is_removed_without_a_resolved_ip() {
+        let mut req = publisher_page_request();
+        req.headers_mut().insert(
+            "fastly-client-ip",
+            HeaderValue::from_static("198.51.100.20"),
+        );
+
+        set_origin_client_ip_header(&mut req, Some("fastly-client-ip"), None);
+
+        assert!(
+            header_values(&req, "fastly-client-ip").is_empty(),
+            "should drop a client-supplied value when no client IP was resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn publisher_origin_request_carries_configured_client_ip_header() {
+        let mut settings = create_test_settings();
+        settings.publisher.origin_client_ip_header = Some("fastly-client-ip".to_owned());
+        let upstream = PublisherUpstream::new();
+        upstream.queue_origin(
+            200,
+            b"png".to_vec(),
+            vec![(header::CONTENT_TYPE.as_str(), "image/png")],
+        );
+        let services = RuntimeServices {
+            client_info: crate::platform::ClientInfo {
+                client_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+                ..Default::default()
+            },
+            ..upstream.services()
+        };
+        let request = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("https://publisher.example/assets/logo.png")
+            .header(header::HOST, "publisher.example")
+            .header("fastly-client-ip", "198.51.100.20")
+            .body(EdgeBody::empty())
+            .expect("should build request");
+
+        run_publisher_proxy(&settings, &services, request).await;
+
+        let origin_headers = upstream.origin_headers();
+        let first = origin_headers
+            .first()
+            .expect("should send one origin request");
+        let client_ip_values: Vec<&str> = first
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("fastly-client-ip"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            client_ip_values,
+            vec!["192.0.2.7"],
+            "should forward the resolved client IP, not the client-supplied value"
+        );
     }
 
     #[tokio::test]
