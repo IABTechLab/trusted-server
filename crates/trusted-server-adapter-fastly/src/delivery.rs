@@ -63,7 +63,7 @@ pub(crate) fn delivery_action<S>(
                     "request head conversion failed ({cause:?}); sending a native 500{context}"
                 ),
                 FastlyNoAttemptReason::RequiredStore(reason) => log::error!(
-                    "required store failed to open ({reason:?}), although Trusted Server declares none; sending a native 500{context}"
+                    "required store `trusted_server_kv` failed to open ({reason:?}); sending a native 500{context}"
                 ),
                 reason => log::error!(
                     "request was not attempted: {}; sending a native 500{context}",
