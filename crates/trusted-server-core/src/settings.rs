@@ -813,7 +813,8 @@ pub enum HashedEmailMethod {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum HashedEmailHeader {
-    /// A fixed value.
+    /// A fixed value. It is stored in plain app config, with no secret-store
+    /// reference, so it must never carry a credential.
     Value(String),
     /// The value of the visitor's cookie `cookie`, unquoted.
     Cookie {

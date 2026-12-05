@@ -1142,7 +1142,10 @@ LiveRamp envelope, so the source stays due and every navigation with a cookie
 calls the endpoint and spends up to `timeout_ms` of the lookups' budget.
 `rate_limit_per_hour` does not cover this call. `headers` cannot
 set `Cookie`, `Host`, `Content-Length` or `Transfer-Encoding`, and `body` is
-rejected without `method = "POST"`.
+rejected without `method = "POST"`. A fixed header value, like `body`, is plain
+app config: `ts config push` publishes it and `ts config diff` can print it, and
+no secret-store reference exists for it. Never put an API key or other
+credential in a fixed value or in `body`.
 
 Trusted Server calls it at most once per collection phase (`page` and
 `after_response` providers each make their own call), and only when an enabled
