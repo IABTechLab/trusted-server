@@ -28,6 +28,8 @@
 //! | GET | `/_ts/clear-tester` | [`handle_clear_tester`] |
 //! | OPTIONS | `/_ts/api/v1/identify` | [`IdentityApp::identify`] (CORS preflight) |
 //! | other | `/_ts/api/v1/identify`, `/_ts/api/v1/batch-sync` | `405` with `Allow` |
+//! | GET, POST | `/_ts/api/v1/ec` | [`IdentityApp::ec_route`] |
+//! | HEAD, OPTIONS, PUT, PATCH, DELETE, TRACE, CONNECT | `/_ts/api/v1/ec` | [`IdentityApp::ec_route`] (`405` with `Allow`) |
 //! | POST | `/auction` | [`handle_auction`] |
 //! | GET | `/first-party/proxy` | [`handle_first_party_proxy`] |
 //! | GET | `/first-party/click` | [`handle_first_party_click`] |
@@ -39,8 +41,9 @@
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | `/` and `/{*rest}` | integration proxy or publisher fallback |
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | named paths above | publisher fallback (legacy parity for non-primary methods; a `/_ts/` path is answered locally) |
 //!
-//! > **Note:** Methods not in the list above (e.g. `TRACE`, `CONNECT`, WebDAV verbs) return a
-//! > router-level 405. Legacy routing proxied *every* method through to the publisher origin.
+//! > **Note:** Methods a path does not claim (for example `TRACE` and `CONNECT` outside the
+//! > paths that list them, or WebDAV verbs) return a router-level 405. Legacy routing proxied
+//! > *every* method through to the publisher origin.
 //! > This is a known intentional restriction of the EdgeZero router; the entry point's
 //! > `finalize` step still adds TS headers to those 405 responses.
 //!
