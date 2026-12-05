@@ -456,7 +456,10 @@ mod tests {
 
         assert_eq!(
             app.sharedid_storage(),
-            &SharedIdStorage::Cookie("_pubcid".to_owned()),
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
             "should resolve the SharedID cookie named by Prebid's storage.name"
         );
     }

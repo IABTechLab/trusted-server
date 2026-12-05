@@ -35,7 +35,7 @@ fn every_runtime_resolves_only_supported_record_references() {
         ),
         (
             "[ec.storage]\nstore='exact-fixture-binding'",
-            ["fastly", "error", "error", "error"],
+            ["fastly", "none", "none", "none"],
         ),
         (
             "[ec.storage]\nprovider='fastly'\nstore='exact-fixture-binding'",

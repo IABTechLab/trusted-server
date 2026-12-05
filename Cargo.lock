@@ -7183,7 +7183,6 @@ dependencies = [
  "toml",
  "trusted-server-core",
  "trusted-server-identity-providers",
- "url",
 ]
 
 [[package]]

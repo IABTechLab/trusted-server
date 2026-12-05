@@ -1450,3 +1450,79 @@ async fn unrouted_trusted_server_path_answers_404_locally() {
     );
     origin.assert_no_requests();
 }
+
+/// Public origin of the test publisher, as Spin's runtime URL carries it.
+const PUBLISHER_ORIGIN: &str = "https://test-publisher.example.com";
+
+/// A `/_ts/consent` request with `method`, sent by a page on `page_origin`.
+///
+/// Like a Spin request, it has a path-only URI and the runtime's
+/// `spin-full-url`, which the adapter turns into the trusted request origin
+/// the same-origin check compares `page_origin` with.
+fn consent_update_request(method: Method, page_origin: &str) -> Request {
+    request_builder()
+        .method(method)
+        .uri("/_ts/consent")
+        .header("spin-full-url", format!("{PUBLISHER_ORIGIN}/_ts/consent"))
+        .header(header::ORIGIN, page_origin)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"gppString":null,"applicableSections":[]}"#))
+        .expect("should build consent update request")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_update_answers_locally_without_record_store() {
+    let origin = ScriptedHttpClient::forbidding();
+
+    let same_origin = route_to_origin(
+        test_router(),
+        consent_update_request(Method::POST, PUBLISHER_ORIGIN),
+        &origin,
+    )
+    .await;
+    let cross_origin = route_to_origin(
+        test_router(),
+        consent_update_request(Method::POST, "https://foreign.example.com"),
+        &origin,
+    )
+    .await;
+
+    assert_eq!(
+        same_origin.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "should not acknowledge a consent snapshot it cannot persist"
+    );
+    assert!(
+        same_origin.headers().get(header::SET_COOKIE).is_none(),
+        "should not set cookies for an unpersisted consent snapshot"
+    );
+    assert_eq!(
+        cross_origin.status(),
+        StatusCode::FORBIDDEN,
+        "should reject a consent snapshot from another origin"
+    );
+    for method in [
+        Method::GET,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+    ] {
+        let response = route_to_origin(
+            test_router(),
+            consent_update_request(method.clone(), PUBLISHER_ORIGIN),
+            &origin,
+        )
+        .await;
+        assert_eq!(
+            (response.status(), response.headers().get(header::ALLOW)),
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Some(&HeaderValue::from_static("POST"))
+            ),
+            "should answer {method} with a local 405 that allows only POST"
+        );
+    }
+    origin.assert_no_requests();
+}

@@ -17,14 +17,29 @@ differ. Review and deploy the built wrapper image by its own digest.
 For the [unified AWS example](../../examples/native-aws-workload/README.md), the
 provider binary must include
 `aws-appconfig-agent,aws-secrets-manager,geo-cloudfront,aws-dynamodb-ec`. The
-wrapper does not compile or enable those providers. EC storage comes from the
-published app-config `[ec.storage]`, not the wrapper's store-binding TOML.
+wrapper does not compile or enable those providers. Published `[ec.storage]`
+selects the logical `trusted_server_kv` store; the store-binding TOML this
+wrapper publishes carries its `aws-dynamodb-records` connector.
+
+CI does not build this image. The native container workflow builds only the
+root `Dockerfile`, and the `native-aws-wrapper` job runs `entrypoint.sh` on
+the host with a stub application and checks this `Dockerfile` as text. Before
+a deployment first uses a wrapper image, build it from the reviewed provider and
+runtime digests, run it as UID 10001 with a read-only root filesystem and a
+writable `/run/trusted-server`, and check that `/health` answers and that
+SIGTERM stops the application.
 
 The image runs as UID/GID 10001. `/run/trusted-server` must be an owned,
 writable private mount. Its declared volume does not establish ownership on an
 ECS task volume; that remains a deployment check. Keep the root filesystem
 read-only and provide required writable temporary storage when selecting that
 runtime mode.
+
+`TS_NATIVE_BINDINGS_TOML` and `TS_NATIVE_GEO_PROFILE_TOML` are inputs of this
+wrapper only, outside the application's `TRUSTED_SERVER__` naming rule. The
+wrapper publishes their contents as files and hands the application only the
+file pointers `EDGEZERO__STORE_BINDINGS_FILE` and
+`TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE`, then unsets both inputs.
 
 `TS_NATIVE_BINDINGS_TOML` contains provider identifiers/references, never secret
 values. The entrypoint publishes it as a literal 0600 file under the private
