@@ -58,15 +58,13 @@ use crate::middleware::{
 };
 use crate::platform::build_runtime_services;
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
-use crate::platform::{ConfigStoreHandleAdapter, SpinSecretStoreAdapter};
+use crate::platform::{
+    ConfigStoreHandleAdapter, SPIN_DEFAULT_CONFIG_LABEL, SpinSecretStoreAdapter,
+};
 
 // ---------------------------------------------------------------------------
 // AppState
 // ---------------------------------------------------------------------------
-
-/// Spin auto-provides this key-value store label without runtime configuration.
-#[cfg(all(feature = "spin", target_arch = "wasm32"))]
-const SPIN_DEFAULT_CONFIG_STORE: &str = "default";
 
 /// Application state built once at startup and shared across all requests.
 pub struct AppState {
@@ -91,7 +89,7 @@ fn build_state() -> Result<Arc<AppState>, Report<TrustedServerError>> {
 
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
 fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
-    let config_store_name = StoreName::from(SPIN_DEFAULT_CONFIG_STORE);
+    let config_store_name = StoreName::from(SPIN_DEFAULT_CONFIG_LABEL);
     let config_key = default_config_key();
     // `for_label` defers open failures to the first read, which the
     // read error branch below reports.
