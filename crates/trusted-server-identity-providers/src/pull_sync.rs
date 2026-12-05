@@ -1,5 +1,5 @@
 //! The `pull-sync` provider: the existing per-partner pull sync, run as an
-//! identity provider on page-load navigations.
+//! identity provider after a navigation's response has been sent.
 
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
