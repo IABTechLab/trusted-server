@@ -1385,8 +1385,8 @@ freshness_threshold_days = 30
 With `consent.us_states.all_states = true`, every US reader uses the US state
 EC rules, even when the region is absent or is outside `privacy_states`.
 Without a signal, those rules block EC creation. With the default `false`,
-only listed US regions use those rules; a US request without a region currently
-falls back to `NonRegulated`.
+only listed US regions use those rules among readable regions; a US request
+with a missing or unreadable region still uses the strict US rules.
 
 The default `false` is omitted when serializing configuration, so a new CLI
 can still push the default policy to a binary that predates this option.

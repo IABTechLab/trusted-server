@@ -121,6 +121,14 @@ gates and their fail-closed defaults are built in.
 - Missing signals fail closed in regulated and unknown jurisdictions.
   Resolution of conflicting signals is configurable (restrictive,
   newest, or permissive).
+- A request with country `US` and a missing or unreadable region uses the
+  strict US rules (`UsState("US")`). Without a consent signal, no new EC is
+  created. A valid US GPP non-opt-out signal can permit creation; GPC and
+  explicit US opt-outs block it. The fallback does not assert a particular
+  state, change GDPR applicability, or invent a GPP section ID.
+- Readable US regions outside `consent.us_states.privacy_states` retain the
+  non-regulated rules. With no geolocation data, jurisdiction remains unknown
+  and EC creation fails closed.
 - Audit logging records the consent decision per gated activity.
 - Regional rules are applied per detected jurisdiction. Set
   `consent.us_states.all_states = true` to apply the US rules to all US readers,
