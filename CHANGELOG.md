@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (consent):** A request located in the US whose region is missing or unreadable now uses the strict US-state rules (`UsState("US")`) instead of the non-regulated fallback (#1705). Without a consent signal it creates no EC; a valid US GPP non-opt-out signal can permit creation, and GPC or an explicit US opt-out blocks it. See [GDPR compliance](docs/guide/gdpr-compliance.md#operational-behavior).
 - **Breaking:** With `[integrations.prebid]` enabled, JS asset entries with
   `proxy = "enabled"` whose `origin_url` matches Prebid `script_patterns`
   now fail deploy validation and runtime startup. Before upgrading the
