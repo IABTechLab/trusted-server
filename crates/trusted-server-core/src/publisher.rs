@@ -63,7 +63,7 @@ use crate::cache_policy::{
     CachePolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
 };
 use crate::consent::{consent_allows_server_side_auction, gate_eids_by_consent};
-use crate::constants::{COOKIE_TS_EIDS, HEADER_X_COMPRESS_HINT};
+use crate::constants::{COOKIE_TS_EIDS, COOKIE_TS_EIDS_MIRROR, HEADER_X_COMPRESS_HINT};
 use crate::cookies::template_cache_policy::{TemplateCookieDecision, evaluate_cookie_policy};
 use crate::cookies::{handle_request_cookies, strip_cookie_by_name};
 use crate::creative_opportunities::{
@@ -87,6 +87,7 @@ use crate::platform::{
     ClientInfo, GeoInfo, RuntimeServices, VarySpec, contains_publisher_esi_directive,
 };
 use crate::price_bucket::{PriceGranularity, price_bucket};
+use crate::reserved_path::reaches_reserved_path;
 use crate::response_header_rewrite::{OriginHeaderRewrite, rewrite_origin_urls_in_headers};
 use crate::response_privacy::{
     apply_inactive_ad_stack_browser_cache_policy, cache_control_forbids_shared_storage,
@@ -4454,37 +4455,31 @@ fn origin_fetch_error(error: EdgeError) -> Report<TrustedServerError> {
 /// Path of the namespace Trusted Server owns on every publisher host.
 const TRUSTED_SERVER_NAMESPACE: &[u8] = b"/_ts";
 
-/// Maximum percent-decoding rounds [`reaches_trusted_server_namespace`] applies.
-///
-/// Bounds the work a `%25`-chained path can force while still reaching the
-/// fixed point of any separator encoding a proxy chain would plausibly decode.
-const MAX_NAMESPACE_DECODE_ROUNDS: usize = 4;
-
 /// Returns whether `path` is [`TRUSTED_SERVER_NAMESPACE`] itself or lies
-/// beneath it, as sent or after any bounded number of percent-decoding rounds.
+/// beneath it, in any form a later hop may act on.
 ///
-/// A proxy or origin may decode the path, so `/%5Fts/x` and `/_ts%2Fx` are
-/// judged by what they decode to, and `/_ts%252Fx` by its second decoding.
-/// Decoding works on bytes, so an escape elsewhere in the path that is not
-/// valid UTF-8 does not hide the prefix. Publisher paths that only look
-/// similar, such as `/_tsx`, `/_ts-foo`, and `/articles/_ts/x`, do not match.
-fn reaches_trusted_server_namespace(path: &str) -> bool {
-    let mut current = Cow::Borrowed(path.as_bytes());
-    for _ in 0..MAX_NAMESPACE_DECODE_ROUNDS {
-        if is_trusted_server_namespace(&current) {
-            return true;
-        }
-        if !current.contains(&b'%') {
-            return false;
-        }
-        let decoded = urlencoding::decode_binary(&current).into_owned();
-        // Remaining `%` sequences that are not escapes make this a fixed point.
-        if decoded == *current {
-            return false;
-        }
-        current = Cow::Owned(decoded);
-    }
-    is_trusted_server_namespace(&current)
+/// The forms judged are the path as sent, its bounded percent-decodings and
+/// each with dot segments resolved and repeated slashes merged, so
+/// `/%5Fts/x`, `/_ts%252Fx`, `/x/../_ts/x` and `//_ts/x` all match. Publisher
+/// paths that only look similar, such as `/_tsx`, `/_ts-foo`, and
+/// `/articles/_ts/x`, do not.
+///
+/// Adapters use it to keep an unrouted namespace path, which
+/// [`handle_publisher_request`] answers locally, out of page-load work.
+///
+/// # Examples
+///
+/// ```
+/// use trusted_server_core::publisher::reaches_trusted_server_namespace;
+///
+/// assert!(reaches_trusted_server_namespace("/_ts/unknown"));
+/// assert!(reaches_trusted_server_namespace("/%5Fts/unknown"));
+/// assert!(reaches_trusted_server_namespace("/x/../_ts/unknown"));
+/// assert!(!reaches_trusted_server_namespace("/articles/_ts/x"));
+/// ```
+#[must_use]
+pub fn reaches_trusted_server_namespace(path: &str) -> bool {
+    reaches_reserved_path(path, is_trusted_server_namespace)
 }
 
 /// Returns whether `path`, as given, is [`TRUSTED_SERVER_NAMESPACE`] itself or
@@ -4513,7 +4508,10 @@ fn unrouted_namespace_response() -> Response<EdgeBody> {
 /// that no route handles is answered locally on every adapter and never
 /// reaches the publisher origin. Such a path, matched on its percent-decoded
 /// form, returns the local `404` without dispatching an auction, reading the
-/// template cache, or contacting the origin.
+/// template cache, or contacting the origin. Adapters check
+/// [`reaches_trusted_server_namespace`] before this call too, so such a path
+/// also skips navigation identity work: no EC is prepared and no identity
+/// provider is called.
 ///
 /// Returns a [`PublisherResponse`] indicating how the response should be sent:
 /// - [`PublisherResponse::Stream`]: processable content with supported
@@ -4881,6 +4879,10 @@ pub async fn handle_publisher_request(
     if !settings.ec.forward_eids_cookie_to_origin {
         strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS);
     }
+    // The EID mirror is for page scripts only, and Trusted Server read it when
+    // it built the EC context, so it never reaches the origin, where it would
+    // add up to its full size to the origin's `Cookie` header.
+    strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS_MIRROR);
     // The template cache key is built here, before the request is consumed, because every field
     // is request-derived and this is the last point where the request is in hand.
     //
@@ -13361,6 +13363,19 @@ mod tests {
         async fn origin_cookies_with_eids_cookie(
             forward_eids_cookie_to_origin: bool,
         ) -> Vec<String> {
+            origin_cookies_for(
+                "session=1; ts-eids=W10; euconsent-v2=example",
+                forward_eids_cookie_to_origin,
+            )
+            .await
+        }
+
+        /// The `Cookie` fields the origin receives for a request carrying
+        /// `cookie`.
+        async fn origin_cookies_for(
+            cookie: &'static str,
+            forward_eids_cookie_to_origin: bool,
+        ) -> Vec<String> {
             let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut settings = settings_with_mode("inline");
@@ -13369,10 +13384,9 @@ mod tests {
             let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             let mut request = navigation_request();
-            request.headers_mut().insert(
-                header::COOKIE,
-                HeaderValue::from_static("session=1; ts-eids=W10; euconsent-v2=example"),
-            );
+            request
+                .headers_mut()
+                .insert(header::COOKIE, HeaderValue::from_static(cookie));
 
             run(&settings, &services, request).await;
 
@@ -13392,6 +13406,21 @@ mod tests {
                 vec!["session=1; euconsent-v2=example"],
                 "should strip ts-eids from the origin request and keep the other cookies"
             );
+        }
+
+        #[tokio::test]
+        async fn origin_request_omits_the_eids_mirror_cookie_whatever_the_forwarding_setting() {
+            for forward_eids_cookie_to_origin in [false, true] {
+                assert_eq!(
+                    origin_cookies_for(
+                        "session=1; __Host-ts-eids-mirror=W10; euconsent-v2=example",
+                        forward_eids_cookie_to_origin,
+                    )
+                    .await,
+                    vec!["session=1; euconsent-v2=example"],
+                    "should strip the EID mirror cookie from the origin request"
+                );
+            }
         }
 
         #[tokio::test]
@@ -30182,6 +30211,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 "/%255Fts/api/v1/unknown",
                 "/%5Fts/api/v1/unknown%FF",
                 "/_ts%2Fapi/v1/unknown%FF",
+                "/x/../_ts/api/v1/unknown",
+                "/./_ts/api/v1/unknown",
+                "/x/%2e%2e/_ts/api/v1/unknown",
+                "/x/%2E%2E/_ts/api/v1/unknown",
+                "/x/.%2e/_ts/api/v1/unknown",
+                "/x/y/../../_ts",
+                "//_ts/api/v1/unknown",
+                "///_ts/api/v1/unknown",
+                "/%2F_ts/api/v1/unknown",
             ] {
                 let response = fixture
                     .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)

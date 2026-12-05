@@ -151,10 +151,9 @@ fn smoke_setup_replaces_the_template_with_the_selected_listener() {
             config["publisher"]["origin_url"], "http://127.0.0.1:19999",
             "should keep the smoke upstream independent of the listener"
         );
-        assert_eq!(
+        assert!(
             config["ec"].get("storage").is_some(),
-            adapter == "fastly",
-            "should retain the Fastly storage template only for its serving runtime"
+            "should keep the starter storage template, which every runtime now loads"
         );
     }
 }
