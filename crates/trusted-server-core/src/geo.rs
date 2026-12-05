@@ -17,6 +17,24 @@ use crate::constants::{
     HEADER_X_GEO_INFO_AVAILABLE, HEADER_X_GEO_METRO_CODE, HEADER_X_GEO_REGION,
 };
 
+/// Removes the geographic detail headers from a response.
+///
+/// An origin response may already carry them. Only the request's own geo
+/// lookup may supply them, so a response must not keep a location from
+/// upstream, whether or not that lookup found one.
+pub fn remove_geo_detail_headers(headers: &mut http::HeaderMap) {
+    for name in [
+        HEADER_X_GEO_CITY,
+        HEADER_X_GEO_COUNTRY,
+        HEADER_X_GEO_CONTINENT,
+        HEADER_X_GEO_COORDINATES,
+        HEADER_X_GEO_METRO_CODE,
+        HEADER_X_GEO_REGION,
+    ] {
+        headers.remove(name);
+    }
+}
+
 impl GeoInfo {
     /// Sets geo information headers on the response.
     ///
@@ -26,18 +44,9 @@ impl GeoInfo {
     /// only when positive, and invalid header values are skipped.
     pub fn set_response_headers(&self, response: &mut Response<EdgeBody>) {
         let headers = response.headers_mut();
-        // An origin response may already carry geo headers. Missing request
-        // detail must not retain a different location from that response.
-        for name in [
-            HEADER_X_GEO_CITY,
-            HEADER_X_GEO_COUNTRY,
-            HEADER_X_GEO_CONTINENT,
-            HEADER_X_GEO_COORDINATES,
-            HEADER_X_GEO_METRO_CODE,
-            HEADER_X_GEO_REGION,
-        ] {
-            headers.remove(name);
-        }
+        // Missing request detail must not retain a different location from
+        // the origin response.
+        remove_geo_detail_headers(headers);
 
         if let Some(ref city) = self.city {
             insert_geo_header(headers, HEADER_X_GEO_CITY, city);
