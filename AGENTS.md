@@ -368,7 +368,7 @@ Every PR must pass:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy-fastly && cargo clippy-axum && cargo clippy-cloudflare && cargo clippy-cloudflare-wasm && cargo clippy-spin-native && cargo clippy-spin-wasm && cargo clippy-cli && cargo clippy-codegen`
 3. `cargo test-fastly && cargo test-fastly-reuse && cargo test-axum && cargo test-cloudflare && cargo test-spin`
-4. `cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity`
+4. `cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity --test adapter_identity_guard`
 5. JS build and test (`cd crates/trusted-server-js/lib && npx vitest run`)
 6. JS format (`cd crates/trusted-server-js/lib && npm run format`)
 7. Docs format (`cd docs && npm run format`)
@@ -383,7 +383,7 @@ Every PR must pass:
 16. Release producer checks: `node --test scripts/release/phase1.test.mjs && shellcheck scripts/release/phase1-build.sh`
 17. Fastly response diff script: `node --test scripts/fastly-response-diff.test.mjs` with the `.tool-versions` Node
 18. Core executor lint: `scripts/lint-core-block-on.sh` (core production code must await, never call `futures::executor::block_on`; adapters bridge at their entry points)
-19. Production health/startup contract (`health-startup-contract.yml`): `./scripts/smoke-fastly.sh`, `./scripts/smoke-axum.sh`, `./scripts/smoke-cloudflare.sh`, and `./scripts/smoke-spin.sh`, using the pinned runtimes from `.tool-versions` and Python 3.11 or newer. These build production artifacts without `test-utils`; any explicit artifact override must point to a fresh build of the tested revision. See `scripts/README.md` for prerequisites and retained diagnostics.
+19. Production health/startup contract (`health-startup-contract.yml`): `./scripts/smoke-fastly.sh`, `./scripts/smoke-axum.sh`, `./scripts/smoke-cloudflare.sh`, and `./scripts/smoke-spin.sh`, using the pinned runtimes and Node from `.tool-versions`; `node --test scripts/smoke-fixtures.test.mjs` checks their Node fixtures. These build production artifacts without `test-utils`; any explicit artifact override must point to a fresh build of the tested revision. See `scripts/README.md` for prerequisites and retained diagnostics.
 
 CI also runs these HTML EOF checks. Run them locally only when changing EOF
 finalization, publisher or HTML-processor code:

@@ -33,6 +33,11 @@ const FIXTURE_SECRETS: [&str; 4] = [
 /// the TSJS handler answers an unknown bundle hash with `404`.
 const GEO_ROUTE: &str = "/static/tsjs=0000000000000000";
 
+// This wire diagnostic comes from the pinned EdgeZero Axum adapter's
+// dev_server.rs log_native_lifecycle. HTTP answers alone cannot prove which
+// child owns a listener after a port-allocation race.
+const READY_EVENT: &str = "event=lifecycle phase=ready reason=ready";
+
 struct ServerFixture {
     root: PathBuf,
     addr: SocketAddr,
@@ -264,6 +269,13 @@ impl ServerFixture {
         assert!(
             diagnostic.contains(expected),
             "should explain startup failure: {diagnostic}"
+        );
+        // A parallel test's server on the dropped reservation could have
+        // answered the probes above; only this child's ready event shows that
+        // it held the listener.
+        assert!(
+            diagnostic.contains(READY_EVENT),
+            "should serve the failure router from this child's own listener: {diagnostic}"
         );
         assert!(
             !diagnostic.contains("poisoned-legacy"),

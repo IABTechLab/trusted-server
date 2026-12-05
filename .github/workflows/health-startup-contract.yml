@@ -38,7 +38,7 @@ jobs:
           target: ${{ matrix.adapter == 'cloudflare' && 'wasm32-unknown-unknown' || 'wasm32-wasip1' }}
           cache-key: health-startup-${{ matrix.adapter }}
       - name: Install fixture prerequisites
-        run: sudo apt-get update && sudo apt-get install --yes curl jq python3 procps shellcheck
+        run: sudo apt-get update && sudo apt-get install --yes curl jq procps shellcheck
       - name: Install JS dependencies
         working-directory: crates/trusted-server-js/lib
         run: npm ci
@@ -46,6 +46,7 @@ jobs:
         run: |
           shellcheck scripts/smoke-{common,fastly,axum,cloudflare,spin}.sh
           for script in scripts/smoke-{common,fastly,axum,cloudflare,spin}.sh; do bash -n "$script"; done
+          node --test scripts/smoke-fixtures.test.mjs
       - name: Build current operator CLI
         run: cargo build --locked -p trusted-server-cli --bin ts
       - name: Install pinned Fastly tools
