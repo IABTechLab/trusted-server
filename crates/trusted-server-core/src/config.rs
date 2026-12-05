@@ -338,6 +338,7 @@ pub fn validate_settings_for_deploy(settings: &Settings) -> Result<(), Report<Tr
     reject_disabled_certificate_check(settings)?;
     reject_origin_readthrough(settings)?;
     reject_origin_url_userinfo(settings)?;
+    reject_hashed_email_endpoint_scope(settings)?;
     reject_forbidden_operator_response_headers(settings)?;
     validate_js_asset_proxy_config(settings)?;
     validate_gpt_diagnostics_config(settings)?;
@@ -349,28 +350,10 @@ pub fn validate_settings_for_deploy(settings: &Settings) -> Result<(), Report<Tr
     let plan = crate::auction::compile_auction_plan(settings)?;
     validate_enabled_integrations(settings, &plan, false)?;
     PartnerRegistry::validate_config_for_deploy(&settings.ec.partners)?;
+    // Provider kinds are registered outside core, so `ts config` refuses an
+    // enabled provider whose kind is not registered by building it.
     validate_identity_providers(&with_placeholder_partner_tokens(&settings.ec))?;
-    reject_providers_without_a_kind(&settings.ec)?;
     Ok(())
-}
-
-/// Rejects every enabled identity provider at deploy time.
-///
-/// This release registers no provider kind, so every runtime refuses to start
-/// with an enabled provider. Rejecting it here keeps a config push from
-/// taking a running service down. The provider-kind PR replaces this with a
-/// check of the registered kinds and the target adapter.
-fn reject_providers_without_a_kind(ec: &Ec) -> Result<(), Report<TrustedServerError>> {
-    match ec.identity_providers.iter().find(|config| config.enabled) {
-        Some(config) => Err(Report::new(TrustedServerError::Configuration {
-            message: format!(
-                "ec.identity_providers: provider `{}` is enabled, but this release registers no \
-                 provider kinds; set `enabled = false`",
-                config.id
-            ),
-        })),
-        None => Ok(()),
-    }
 }
 
 /// Runs Trusted Server runtime validation after secret references are resolved.
@@ -385,6 +368,7 @@ pub fn validate_settings_for_runtime(
     warn_ignored_certificate_check(settings);
     warn_ignored_origin_readthrough(settings);
     warn_origin_url_userinfo(settings);
+    warn_hashed_email_endpoint_scope(settings);
     for id in unknown_integration_ids(settings) {
         log::warn!(
             "Unknown integration ID '{id}' is ignored; check the integration name or remove its configuration"
@@ -461,6 +445,59 @@ fn reject_origin_url_userinfo(settings: &Settings) -> Result<(), Report<TrustedS
 fn origin_url_has_userinfo(settings: &Settings) -> bool {
     url::Url::parse(&settings.publisher.origin_url)
         .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+}
+
+/// Rejects an `[ec.hashed_email]` endpoint that would receive the visitor's
+/// cookies outside the publisher's cookie scope, or that carries userinfo.
+///
+/// The status call sends the visitor's whole `Cookie` header, which the
+/// browser only ever sends to `publisher.domain` and its subdomains. The
+/// error never echoes the URL, which may hold credentials.
+///
+/// # Errors
+///
+/// Returns [`TrustedServerError::Configuration`] when the endpoint's host is
+/// outside that scope or the URL has a username or password.
+fn reject_hashed_email_endpoint_scope(
+    settings: &Settings,
+) -> Result<(), Report<TrustedServerError>> {
+    match hashed_email_endpoint_problem(settings) {
+        None => Ok(()),
+        Some(problem) => Err(Report::new(TrustedServerError::Configuration {
+            message: format!("ec.hashed_email.endpoint {problem}"),
+        })),
+    }
+}
+
+/// Why the `[ec.hashed_email]` endpoint must not receive the visitor's
+/// cookies, if it must not. An endpoint that does not parse is left to field
+/// validation.
+fn hashed_email_endpoint_problem(settings: &Settings) -> Option<&'static str> {
+    let source = settings.ec.hashed_email.as_ref()?;
+    let url = url::Url::parse(&source.endpoint).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some("must not contain a username or password");
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let domain = settings.publisher.domain.to_ascii_lowercase();
+    let in_cookie_scope = host == domain
+        || host
+            .strip_suffix(&domain)
+            .is_some_and(|prefix| prefix.ends_with('.'));
+    (!in_cookie_scope).then_some(
+        "must be on publisher.domain or one of its subdomains, because it receives the visitor's whole Cookie header",
+    )
+}
+
+/// Warns that a live `[ec.hashed_email]` endpoint receives cookies it should not.
+///
+/// A config that predates the rejection keeps loading, and its status call
+/// still carries the visitor's cookies there. The warning never echoes the
+/// URL.
+fn warn_hashed_email_endpoint_scope(settings: &Settings) {
+    if let Some(problem) = hashed_email_endpoint_problem(settings) {
+        log::warn!("ec.hashed_email.endpoint {problem}; correct it and push the config again");
+    }
 }
 
 /// Warns that a live `publisher.origin_url` with userinfo fails every publisher request.
@@ -567,7 +604,8 @@ fn validate_gpt_diagnostics_config(settings: &Settings) -> Result<(), Report<Tru
 /// Deploy validation runs before secret references are resolved, so partner
 /// tokens still hold secret key names that would fail the runtime length
 /// check when the partner registry is built.
-fn with_placeholder_partner_tokens(ec: &Ec) -> Ec {
+#[must_use]
+pub fn with_placeholder_partner_tokens(ec: &Ec) -> Ec {
     let mut ec = ec.clone();
     for (index, partner) in ec.partners.iter_mut().enumerate() {
         if partner.api_token.is_some() {
@@ -1812,16 +1850,11 @@ gam_network_id = "99999"
     }
 
     #[test]
-    fn deploy_validation_rejects_an_enabled_provider_while_no_kind_is_registered() {
+    fn deploy_validation_accepts_an_enabled_provider() {
         let settings = settings_with_identity_provider(serde_json::json!({}));
 
-        let err = validate_settings_for_deploy(&settings)
-            .expect_err("should reject an enabled provider at deploy time");
-
-        assert!(
-            err.to_string().contains("registers no provider kinds"),
-            "should explain why the provider is rejected: {err:?}"
-        );
+        validate_settings_for_deploy(&settings)
+            .expect("should leave the registered-kind check to the provider crate");
     }
 
     #[test]
@@ -2147,6 +2180,69 @@ password = "production-admin-password-32-bytes"
                 "should name the rejected setting on validate and push: {error:?}"
             );
         }
+    }
+
+    fn with_hashed_email_endpoint(endpoint: &str) -> Settings {
+        let mut settings = valid_settings();
+        settings.publisher.domain = "publisher.example.com".to_owned();
+        settings.publisher.cookie_domain = ".publisher.example.com".to_owned();
+        settings.ec.hashed_email = Some(
+            serde_json::from_value(serde_json::json!({ "endpoint": endpoint }))
+                .expect("should parse the hashed-email source"),
+        );
+        settings
+    }
+
+    #[test]
+    fn validate_accepts_a_hashed_email_endpoint_in_the_publisher_cookie_scope() {
+        for endpoint in [
+            "https://publisher.example.com/api/user/status",
+            "https://www.publisher.example.com/api/user/status",
+            "https://ACCOUNTS.Publisher.Example.com/status",
+        ] {
+            validate_settings_for_deploy(&with_hashed_email_endpoint(endpoint))
+                .expect("should accept an endpoint the visitor's cookies are scoped to");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_a_hashed_email_endpoint_outside_the_publisher_cookie_scope() {
+        for endpoint in [
+            "https://status.vendor.example/check",
+            "https://publisher.example.com.vendor.example/check",
+            "https://evilpublisher.example.com/check",
+            "https://example-user:example-pass@www.publisher.example.com/status",
+        ] {
+            let error = validate_settings_for_deploy(&with_hashed_email_endpoint(endpoint))
+                .expect_err("should reject an endpoint that would receive cookies it should not");
+            assert!(
+                format!("{error:?}").contains("ec.hashed_email.endpoint"),
+                "should name the rejected setting: {error:?}"
+            );
+            assert!(
+                !format!("{error:?}").contains("example-pass"),
+                "should never echo the credentials: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_warns_once_about_an_out_of_scope_hashed_email_endpoint() {
+        let settings = with_hashed_email_endpoint("https://status.vendor.example/check");
+        let capture = LogCapture::start();
+
+        validate_settings_for_runtime(&settings)
+            .expect("should keep loading a live config that predates the rejection");
+
+        let records = capture.take_all();
+        let warnings: Vec<_> = records
+            .iter()
+            .filter(|record| record.message.contains("ec.hashed_email.endpoint"))
+            .collect();
+        assert!(
+            matches!(warnings.as_slice(), [record] if record.level == log::Level::Warn),
+            "should warn once about the out-of-scope endpoint"
+        );
     }
 
     #[test]
