@@ -5,9 +5,11 @@
 //! navigation's single page-load write ([`KvIdentityGraph::commit_page_load`]),
 //! so a request without a navigation permit never writes. The exceptions are a
 //! consent withdrawal, whose tombstone is written on any request, the
-//! navigation's after-response follow-up write, and the EIDs an `/auction`
+//! navigation's after-response follow-up write, the EIDs an `/auction`
 //! request body carries, which fill a live row in one conditional write of
-//! their own in the shared auction endpoint.
+//! their own in the shared auction endpoint, and partner identify's lazy
+//! cluster evaluation, which saves `cluster_size` to a live row in one
+//! best-effort conditional write that also renews the row's TTL.
 
 use std::collections::BTreeSet;
 

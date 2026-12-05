@@ -6,7 +6,7 @@
 //! Neither type is `Clone`, so one navigation makes at most one write before
 //! its response.
 //!
-//! Three writes fall outside this rule. [`AfterResponseWrite`], confirmed
+//! Four writes fall outside this rule. [`AfterResponseWrite`], confirmed
 //! alongside the page load's permit, allows one follow-up update after the
 //! response has been sent, carrying only the results of after-response
 //! identity lookups. The graph spends it once and makes its one bounded
@@ -14,7 +14,10 @@
 //! withdrawal's tombstone is a privacy write on any request that carries the
 //! EC cookie, and takes no permit. Auction body EIDs use a separate
 //! conditional update of an existing live row; that operation cannot create
-//! or recover identity and never receives a navigation permit.
+//! or recover identity and never receives a navigation permit. Partner
+//! identify, which holds no navigation permit, saves a lazily
+//! evaluated `cluster_size` to a live row in one best-effort conditional
+//! write that also renews the row's TTL.
 //!
 //! [`KvIdentityGraph::commit_page_load`]: super::kv::KvIdentityGraph::commit_page_load
 
