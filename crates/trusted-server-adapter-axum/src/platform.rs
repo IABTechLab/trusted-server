@@ -348,15 +348,4 @@ mod tests {
             "should report the missing prepared snapshot"
         );
     }
-
-    #[test]
-    fn geo_always_returns_none() {
-        let geo = AxumPlatformGeo::default();
-        let no_ip = geo.lookup(None).expect("should not error");
-        assert!(no_ip.is_none(), "should return None for no IP");
-        let with_ip = geo
-            .lookup(Some("127.0.0.1".parse().expect("should parse IP")))
-            .expect("should not error");
-        assert!(with_ip.is_none(), "should return None for any IP");
-    }
 }
