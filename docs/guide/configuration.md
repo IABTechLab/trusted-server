@@ -615,13 +615,12 @@ Integration-owned allocations are outside the framework's bound.
 **Usage**:
 
 - On **buffered adapters without async HTML processing** (Axum, Cloudflare, Spin)
-  it caps the _decoded,
-  post-rewrite_ output buffer for a publisher response processed in full. It
-  also bounds how much decoded gzip output may sit in the heap at any one
-  moment, so a decompression bomb is rejected mid-decode rather than after its
-  full expansion. That second bound is per-step, not a total: a gzip-encoded
-  response passes or fails on the same post-rewrite output size as the identity,
-  deflate and brotli versions of the same body.
+  it caps the _decoded, post-rewrite_ output buffer for a publisher response
+  processed in full. The decoder also charges a cumulative total of _decoded_
+  input against the adapter's input cap (see the Axum, Cloudflare and Spin item
+  below), so a decompression bomb is rejected mid-decode rather than after its
+  full expansion. A compressed response whose decoded size exceeds that input
+  cap fails even when the rewrite would shrink it below this value.
 - On the **Fastly streaming path** the origin body is preserved as a stream, so
   the same value caps the stream twice over: the cumulative _raw_ (still
   compressed) bytes pulled from origin, and the cumulative _decoded_ bytes
@@ -890,6 +889,12 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | `identity_budget_ms`                | Integer        | No       | Shared identity lookup budget, 1–1000 ms (default 200)                  |
 | `identity_after_response_budget_ms` | Integer        | No       | After-response lookup budget, 1–5000 ms (default 2000)                  |
 | `identity_providers`                | Array          | No       | Server-side identity providers (see below)                              |
+| `forward_eids_cookie_to_origin`     | Boolean        | No       | Forward the `ts-eids` cookie to the publisher origin (default `false`)  |
+
+With `forward_eids_cookie_to_origin` unset or `false`, Trusted Server still reads
+`ts-eids` but strips it from the publisher-origin request, so a large EID cookie
+cannot push the origin's `Cookie` header past its size limit. Set it to `true`
+only for an origin that reads `ts-eids` itself.
 
 ::: tip Partner keying
 `source_domain` is the canonical partner key. It matches incoming OpenRTB EID `source` values and is also used as the EC KV `ids` map key.

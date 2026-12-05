@@ -119,8 +119,13 @@ pub async fn ec_finalize_response(
             false
         };
         // The follow-up write is allowed only once consent allows the EC and
-        // the page-load write succeeded or had nothing to change.
-        if page_write_ok && let Some(after_response) = after_response {
+        // the page-load write succeeded or had nothing to change. An EC minted
+        // on this navigation gets none: after-response lookups never run for
+        // it, so the runner need not read its row to refuse them.
+        if page_write_ok
+            && !ec_context.ec_generated()
+            && let Some(after_response) = after_response
+        {
             ec_context.set_after_response_permit(after_response);
         }
     } else if ec_context.ec_generated() {
@@ -2824,6 +2829,44 @@ mod tests {
         assert!(
             get_header(&response, "set-cookie").is_some(),
             "should issue the EC"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generated_ec_gets_no_after_response_permit() {
+        let settings = create_test_settings();
+        let graph = KvIdentityGraph::in_memory("finalize");
+        let mut ec_context = EcContext::new_for_test_with_ip(
+            None,
+            granting_consent(),
+            Some("192.0.2.10".to_owned()),
+        );
+        ec_context
+            .generate_if_needed(&settings, Some(&graph))
+            .await
+            .expect("should mint");
+        ec_context.set_navigation_permit(NavigationPermit::for_test());
+        let ec_id = ec_context.ec_value().expect("should mint").to_owned();
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &PartnerRegistry::empty(),
+            None,
+            None,
+            &mut response,
+        )
+        .await;
+
+        assert!(
+            graph.get(&ec_id).await.expect("should read").is_some(),
+            "should create the row"
+        );
+        assert!(
+            ec_context.take_after_response_permit().is_none(),
+            "should not allow after-response lookups for an EC minted on this navigation"
         );
     }
 
