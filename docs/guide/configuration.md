@@ -1146,8 +1146,11 @@ request carries cookies. Each provider reads the string at its own `path` in
 the JSON reply. A path uses jq path syntax limited to `.key`, `."quoted key"`
 and `[index]`, for example `.user.hashes.sha256`. The value is sent as
 returned: return what the vendor expects, for LiveRamp and ID5 the lowercase
-hex SHA-256 of the normalised email. A non-`2xx` reply, a timeout, a body that
-is not JSON or a missing path means no hashed email: a `liveramp` lookup is
+hex SHA-256 of the normalised email. A value holding `@` or whitespace cannot
+be a digest, so Trusted Server refuses it as a likely plain email address and
+logs a warning that names the provider, never the value. A non-`2xx` reply, a
+timeout, a body that is not JSON, a missing path or a refused value means no
+hashed email: a `liveramp` lookup is
 skipped and an `id5` fetch is sent without one. The hashed email is used for
 that request only; it is never stored in KV, cookies, headers or logs. The
 call and the lookups after it run beside the origin fetch and share the

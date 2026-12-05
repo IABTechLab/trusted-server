@@ -1025,7 +1025,16 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 .hashed_email_path()
                 .zip(status.as_ref())
                 .and_then(|(path, body)| path.read(body))
-                .and_then(HashedEmail::new);
+                .and_then(|value| {
+                    let hashed_email = HashedEmail::new(value);
+                    if hashed_email.is_none() {
+                        log::warn!(
+                            "Identity lookup: provider={} ignores the status endpoint's value at its hashed email path: it is empty, too long, or holds @ or whitespace",
+                            registered.id
+                        );
+                    }
+                    hashed_email
+                });
             if hashed_email.is_none() && !held.is_empty() {
                 due.retain(|source| !held.contains(source));
                 if due.is_empty() {

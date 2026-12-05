@@ -470,20 +470,28 @@ pub const MAX_HASHED_EMAIL_BYTES: usize = 512;
 /// A visitor's hashed email, as the publisher's status endpoint returned it
 /// (spec §8.7).
 ///
-/// The value is opaque: Trusted Server neither normalises, hashes nor
-/// validates it beyond its length. It lives for one request and is never
-/// stored or logged, so `Debug` hides it.
+/// The value is opaque: Trusted Server neither normalises nor hashes it, and
+/// checks only its length and that it cannot be a plain email address. It
+/// lives for one request and is never stored or logged, so `Debug` hides it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HashedEmail(Box<str>);
 
 impl HashedEmail {
     /// Wraps a value returned by the publisher's status endpoint.
     ///
-    /// Returns `None` for an empty value or one longer than
-    /// [`MAX_HASHED_EMAIL_BYTES`].
+    /// Returns `None` for an empty value, one longer than
+    /// [`MAX_HASHED_EMAIL_BYTES`], or one holding `@` or whitespace. No
+    /// digest the vendors take holds either, so such a value is most likely a
+    /// plain email address read from the wrong `path`, which must never leave
+    /// the server.
     #[must_use]
     pub fn new(value: &str) -> Option<Self> {
-        (!value.is_empty() && value.len() <= MAX_HASHED_EMAIL_BYTES).then(|| Self(Box::from(value)))
+        let digest_shaped = !value.is_empty()
+            && value.len() <= MAX_HASHED_EMAIL_BYTES
+            && !value
+                .chars()
+                .any(|character| character == '@' || character.is_whitespace());
+        digest_shaped.then(|| Self(Box::from(value)))
     }
 
     /// Returns the value.
@@ -1062,6 +1070,20 @@ mod tests {
             format!("{value:?}"),
             "HashedEmail(..)",
             "should hide the value in Debug"
+        );
+    }
+
+    #[test]
+    fn hashed_email_refuses_a_plain_email_address() {
+        for value in ["reader@example.com", "ab cd", "abcd\n", "\tabcd"] {
+            assert!(
+                HashedEmail::new(value).is_none(),
+                "should refuse {value:?}, which is not a digest"
+            );
+        }
+        assert!(
+            HashedEmail::new("ab+c/=d").is_some(),
+            "should keep accepting an opaque digest"
         );
     }
 
