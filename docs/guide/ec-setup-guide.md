@@ -26,7 +26,9 @@ The `replace-with-*` values below are intentionally rejected placeholders:
 ```toml
 [ec]
 passphrase = "ec_passphrase"
-ec_store = "ec_identity_store"
+
+[ec.storage]
+store = "trusted_server_kv"
 
 [[ec.partners]]
 name = "Mocktioneer SSP"
@@ -51,8 +53,8 @@ fills a source that holds no UID. See
 Required behavior assumptions:
 
 - The value stored under `ec_passphrase` is long-lived HMAC-SHA256 keying material for EC ID derivation; use a high-entropy random value of at least 32 characters
-- `ec_store` is linked to the active Fastly service version
-- `ec_store` is the only KV-backed EC lifecycle store; it contains identity graph state, minimal consent metadata, source-domain keyed partner UIDs, and withdrawal tombstones
+- The KV store selected for logical ID `trusted_server_kv` is linked to the active Fastly service version (see [Create EC KV Store](/guide/fastly#create-ec-kv-store))
+- The `[ec.storage]` store is the only KV-backed EC lifecycle store; it contains identity graph state, minimal consent metadata, source-domain keyed partner UIDs, and withdrawal tombstones
 - Live consent is interpreted from request cookies, headers, geolocation, and policy defaults rather than a separate consent KV store
 - Partners are configured statically in `[[ec.partners]]` and loaded into an in-memory registry at startup
 - `source_domain` is the canonical key used for stored IDs and controls EID source matching during ingestion
