@@ -55,7 +55,7 @@ See [Prebid integration](./prebid) and [GDPR compliance](/guide/gdpr-compliance)
 
 The table describes raw `Cookie` headers. Some upstream contracts also carry selected identity values separately:
 
-- The `/first-party/proxy` creative proxy adds the request's EC ID, read from the `x-ts-ec` header or else the `ts-ec` cookie, as a `ts-ec` query parameter. GTM, GPT, Testlight, the JS asset proxy, and the Prebid bundle fetch turn this off in code; it is not an operator setting.
+- The `/first-party/proxy` creative proxy discloses only a valid canonical `ts-ec` cookie, with affirmative current-request consent, to an explicitly configured HTTPS identity endpoint. Header-provided identity is not eligible. The default sends no EC. See the [creative disclosure policy](/guide/first-party-proxy#ec-id-disclosure). Integration proxy requests (including GTM, GPT, Testlight, JS assets and the Prebid bundle) do not use this creative identity contract.
 - Click redirects add the request's EC ID as a `ts-ec` query parameter on the target URL.
 - Testlight puts the `ts-ec` cookie value into its rewritten request body as `user.id`.
 - EC partner pull sync sends the EC ID to the partner as an `ec_id` query parameter.
