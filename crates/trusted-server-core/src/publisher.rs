@@ -63,7 +63,7 @@ use crate::cache_policy::{
     CachePolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
 };
 use crate::consent::{consent_allows_server_side_auction, gate_eids_by_consent};
-use crate::constants::{COOKIE_SHAREDID, COOKIE_TS_EIDS, HEADER_X_COMPRESS_HINT};
+use crate::constants::{COOKIE_TS_EIDS, COOKIE_TS_EIDS_MIRROR, HEADER_X_COMPRESS_HINT};
 use crate::cookies::template_cache_policy::{TemplateCookieDecision, evaluate_cookie_policy};
 use crate::cookies::{handle_request_cookies, strip_cookie_by_name};
 use crate::creative_opportunities::{
@@ -3278,9 +3278,7 @@ struct EcSnapshotPreloadInput {
     has_navigation_permit: bool,
     has_ec_id: bool,
     has_kv: bool,
-    marker_valid: bool,
     auction_needs_row: bool,
-    eid_cookie_may_need_persistence: bool,
     privacy_needs_row: bool,
     snapshot_already_read: bool,
 }
@@ -3294,18 +3292,12 @@ fn should_preload_ec_snapshot(input: &EcSnapshotPreloadInput) -> bool {
     }
     let eligible = input.is_navigation && input.is_get && input.has_ec_id && input.has_kv;
     // Without a permit (no Fetch Metadata, or a prefetch) the navigation
-    // cannot write, so browser EID persistence no longer needs the row; the
-    // auction, a withdrawal and pull sync (unless the marker proves it
-    // complete) still do.
+    // cannot write and pull sync does not run, so only the auction's stored
+    // EIDs and a withdrawal still need the row.
     if !input.has_navigation_permit {
-        return eligible
-            && (input.auction_needs_row || input.privacy_needs_row || !input.marker_valid);
+        return eligible && (input.auction_needs_row || input.privacy_needs_row);
     }
-    let marker_can_skip = input.marker_valid
-        && !input.auction_needs_row
-        && !input.eid_cookie_may_need_persistence
-        && !input.privacy_needs_row;
-    eligible && !marker_can_skip
+    eligible
 }
 
 /// Build a minimal [`AuctionContext`] for the collect phase.
@@ -4604,9 +4596,6 @@ pub async fn handle_publisher_request(
         .filter(|_| ec_allowed && !ec_context.ec_generated());
     let ec_id = ec_id_owned.as_deref();
     let cookie_jar = handle_request_cookies(&req)?;
-    if let Some(registry) = auction.registry {
-        ec_context.validate_pull_sync_marker(settings, registry);
-    }
     let geo = ec_context.geo_info().cloned();
 
     let parsed_origin = url::Url::parse(&settings.publisher.origin_url).change_context(
@@ -4869,6 +4858,10 @@ pub async fn handle_publisher_request(
     if !settings.ec.forward_eids_cookie_to_origin {
         strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS);
     }
+    // The EID mirror is for page scripts only, and Trusted Server read it when
+    // it built the EC context, so it never reaches the origin, where it would
+    // add up to its full size to the origin's `Cookie` header.
+    strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS_MIRROR);
     // The template cache key is built here, before the request is consumed, because every field
     // is request-derived and this is the last point where the request is in hand.
     //
@@ -4933,25 +4926,16 @@ pub async fn handle_publisher_request(
         origin,
     )?);
     let origin_client = services.outbound_client();
-    let eid_cookie_may_need_persistence = cookie_jar
-        .as_ref()
-        .is_some_and(|jar| jar.get(COOKIE_TS_EIDS).is_some() || jar.get(COOKIE_SHAREDID).is_some());
-    // This decision also gates the overlapped origin request below. A marker skip
-    // cannot currently delay the origin behind an auction because marker
-    // validation requires a non-empty registry, and every such auction sets
-    // `auction_needs_row` and retains the preload.
     let should_preload_ec = should_preload_ec_snapshot(&EcSnapshotPreloadInput {
         is_navigation,
         is_get,
         has_navigation_permit: ec_context.has_navigation_permit(),
         has_ec_id: active_ec_id.is_some(),
         has_kv: kv.is_some(),
-        marker_valid: ec_context.pull_sync_marker().is_valid(),
         auction_needs_row: should_run_auction
             && auction
                 .registry
                 .is_some_and(|registry| !registry.is_empty()),
-        eid_cookie_may_need_persistence,
         privacy_needs_row: crate::ec::consent::ec_consent_withdrawn(&consent_context),
         // A freshly generated EC already holds an authoritative `Missing`
         // snapshot: its row is only created by this navigation's write.
@@ -8179,9 +8163,7 @@ mod tests {
             has_navigation_permit: true,
             has_ec_id: true,
             has_kv: true,
-            marker_valid: false,
             auction_needs_row: false,
-            eid_cookie_may_need_persistence: false,
             privacy_needs_row: false,
             snapshot_already_read: false,
         };
@@ -8212,16 +8194,14 @@ mod tests {
     }
 
     #[test]
-    fn ec_snapshot_preload_without_a_permit_ignores_browser_eid_persistence() {
+    fn ec_snapshot_preload_without_a_permit_reads_only_for_auction_or_withdrawal() {
         let no_permit = EcSnapshotPreloadInput {
             is_navigation: true,
             is_get: true,
             has_navigation_permit: false,
             has_ec_id: true,
             has_kv: true,
-            marker_valid: true,
             auction_needs_row: false,
-            eid_cookie_may_need_persistence: true,
             privacy_needs_row: false,
             snapshot_already_read: false,
         };
@@ -8244,43 +8224,8 @@ mod tests {
             }),
             "should read the row for a withdrawal"
         );
-        assert!(
-            should_preload_ec_snapshot(&EcSnapshotPreloadInput {
-                marker_valid: false,
-                ..no_permit
-            }),
-            "should read the row for pull sync while the marker is not valid"
-        );
     }
 
-    #[test]
-    fn valid_marker_skips_only_when_no_other_consumer_needs_snapshot() {
-        let marker_only = EcSnapshotPreloadInput {
-            is_navigation: true,
-            is_get: true,
-            has_navigation_permit: true,
-            has_ec_id: true,
-            has_kv: true,
-            marker_valid: true,
-            auction_needs_row: false,
-            eid_cookie_may_need_persistence: false,
-            privacy_needs_row: false,
-            snapshot_already_read: false,
-        };
-        assert!(!should_preload_ec_snapshot(&marker_only));
-        assert!(should_preload_ec_snapshot(&EcSnapshotPreloadInput {
-            auction_needs_row: true,
-            ..marker_only
-        }));
-        assert!(should_preload_ec_snapshot(&EcSnapshotPreloadInput {
-            eid_cookie_may_need_persistence: true,
-            ..marker_only
-        }));
-        assert!(should_preload_ec_snapshot(&EcSnapshotPreloadInput {
-            privacy_needs_row: true,
-            ..marker_only
-        }));
-    }
     use crate::auction::types::{AdFormat, AdSlot, MediaType};
     use crate::consent::ConsentContext;
     use crate::ec::kv_backend::test_support::InMemoryEcKv;
@@ -8610,173 +8555,6 @@ mod tests {
             datadome_tag_suppressed,
             ok,
         }
-    }
-
-    #[derive(Clone, Copy)]
-    enum MarkerProbe {
-        Valid,
-        Malformed,
-        WrongEc,
-        Expired,
-        PartnerSetMismatch,
-    }
-
-    fn marker_partner(source_domain: &str) -> crate::settings::EcPartner {
-        crate::settings::EcPartner {
-            name: format!("Marker partner {source_domain}"),
-            source_domain: source_domain.to_owned(),
-            openrtb_atype: crate::settings::EcPartner::default_openrtb_atype(),
-            bidstream_enabled: true,
-            api_token: Some(crate::redacted::Redacted::new(format!(
-                "marker-{source_domain}-api-token-32-bytes-minimum"
-            ))),
-            batch_rate_limit: crate::settings::EcPartner::default_batch_rate_limit(),
-            pull_sync_enabled: true,
-            pull_sync_url: Some(format!("https://sync.{source_domain}/pull")),
-            pull_sync_allowed_domains: vec![format!("sync.{source_domain}")],
-            pull_sync_ttl_sec: crate::settings::EcPartner::default_pull_sync_ttl_sec(),
-            pull_sync_rate_limit: crate::settings::EcPartner::default_pull_sync_rate_limit(),
-            ts_pull_token: Some(crate::redacted::Redacted::new("pull-token".to_owned())),
-        }
-    }
-
-    async fn run_marker_lookup_probe(
-        probe: MarkerProbe,
-        has_eid_cookie: bool,
-        has_matched_auction_slot: bool,
-    ) -> usize {
-        let mut settings = if has_matched_auction_slot {
-            scheduling_settings()
-        } else {
-            create_test_settings()
-        };
-        settings.ec.partners = vec![marker_partner("ssp.example.com")];
-        let registry =
-            PartnerRegistry::from_ec(&settings.ec).expect("should build pull partner registry");
-        let http = PublisherUpstream::new();
-        http.queue_origin(200, b"<html><body>ok</body></html>".to_vec(), Vec::new());
-        let lookups = Arc::new(AtomicUsize::new(0));
-        let graph = KvIdentityGraph::new(OrderRecordingKv {
-            inner: InMemoryEcKv::new("marker-store"),
-            http: http.clone(),
-            http_calls_at_lookup: Arc::new(AtomicUsize::new(0)),
-            lookups: Arc::clone(&lookups),
-        });
-        let services = http.services();
-        let ec_id = format!("{}.CkId01", "b".repeat(64));
-        let marker = match probe {
-            MarkerProbe::Valid => {
-                crate::ec::pull_sync_marker::create_marker_for_test(&settings, &registry, &ec_id)
-            }
-            MarkerProbe::Malformed => "not-a-marker".to_owned(),
-            MarkerProbe::WrongEc => crate::ec::pull_sync_marker::create_marker_for_test(
-                &settings,
-                &registry,
-                &format!("{}.Other1", "c".repeat(64)),
-            ),
-            MarkerProbe::Expired => {
-                crate::ec::pull_sync_marker::create_marker_for_test_with_expiry(
-                    &settings,
-                    &registry,
-                    &ec_id,
-                    crate::ec::current_timestamp().saturating_sub(1),
-                )
-            }
-            MarkerProbe::PartnerSetMismatch => {
-                let other_registry =
-                    PartnerRegistry::from_config(&[marker_partner("other.example.com")])
-                        .expect("should build alternate registry");
-                crate::ec::pull_sync_marker::create_marker_for_test(
-                    &settings,
-                    &other_registry,
-                    &ec_id,
-                )
-            }
-        };
-        let mut ec_context = EcContext::new_for_test_with_ip(
-            Some(ec_id),
-            scheduling_consent(),
-            Some("203.0.113.7".to_owned()),
-        );
-        ec_context.set_navigation_permit(crate::ec::page_load::NavigationPermit::for_test());
-        ec_context.set_pull_sync_marker_for_test(
-            crate::ec::pull_sync_marker::PullSyncMarkerState::from_cookie(Some(marker)),
-        );
-        let orchestrator = crate::auction::build_orchestrator(&settings)
-            .expect("should build the auction orchestrator");
-        let slots = has_matched_auction_slot
-            .then(scheduling_slot)
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut request = navigation_request();
-        if has_eid_cookie {
-            request
-                .headers_mut()
-                .insert(header::COOKIE, HeaderValue::from_static("ts-eids=present"));
-        }
-
-        let result = handle_publisher_request(
-            &settings,
-            &services,
-            Some(&graph),
-            &mut ec_context,
-            AuctionDispatch {
-                integration_registry: &IntegrationRegistry::empty_for_tests(),
-                orchestrator: &orchestrator,
-                slots: &slots,
-                registry: Some(&registry),
-            },
-            request,
-            PublisherOriginOptions {
-                edge_header: EdgeCacheHeader::SurrogateControl,
-                input_cap: None,
-                response_decoding: ResponseDecoding::Original,
-            },
-        )
-        .await;
-
-        assert!(result.is_ok(), "should proxy the origin response");
-        lookups.load(Ordering::SeqCst)
-    }
-
-    #[tokio::test]
-    async fn valid_completeness_marker_skips_pull_only_snapshot_lookup() {
-        assert_eq!(
-            run_marker_lookup_probe(MarkerProbe::Valid, false, false).await,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_markers_fall_back_to_snapshot_lookup() {
-        for probe in [
-            MarkerProbe::Malformed,
-            MarkerProbe::WrongEc,
-            MarkerProbe::Expired,
-            MarkerProbe::PartnerSetMismatch,
-        ] {
-            assert_eq!(
-                run_marker_lookup_probe(probe, false, false).await,
-                1,
-                "invalid marker should retain the normal preload"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn valid_marker_does_not_skip_eid_cookie_persistence_lookup() {
-        assert_eq!(
-            run_marker_lookup_probe(MarkerProbe::Valid, true, false).await,
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn valid_marker_does_not_skip_auction_snapshot_lookup() {
-        assert_eq!(
-            run_marker_lookup_probe(MarkerProbe::Valid, false, true).await,
-            1
-        );
     }
 
     #[tokio::test]
@@ -13398,6 +13176,19 @@ mod tests {
         async fn origin_cookies_with_eids_cookie(
             forward_eids_cookie_to_origin: bool,
         ) -> Vec<String> {
+            origin_cookies_for(
+                "session=1; ts-eids=W10; euconsent-v2=example",
+                forward_eids_cookie_to_origin,
+            )
+            .await
+        }
+
+        /// The `Cookie` fields the origin receives for a request carrying
+        /// `cookie`.
+        async fn origin_cookies_for(
+            cookie: &'static str,
+            forward_eids_cookie_to_origin: bool,
+        ) -> Vec<String> {
             let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut settings = settings_with_mode("inline");
@@ -13406,10 +13197,9 @@ mod tests {
             let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             let mut request = navigation_request();
-            request.headers_mut().insert(
-                header::COOKIE,
-                HeaderValue::from_static("session=1; ts-eids=W10; euconsent-v2=example"),
-            );
+            request
+                .headers_mut()
+                .insert(header::COOKIE, HeaderValue::from_static(cookie));
 
             run(&settings, &services, request).await;
 
@@ -13429,6 +13219,21 @@ mod tests {
                 vec!["session=1; euconsent-v2=example"],
                 "should strip ts-eids from the origin request and keep the other cookies"
             );
+        }
+
+        #[tokio::test]
+        async fn origin_request_omits_the_eids_mirror_cookie_whatever_the_forwarding_setting() {
+            for forward_eids_cookie_to_origin in [false, true] {
+                assert_eq!(
+                    origin_cookies_for(
+                        "session=1; __Host-ts-eids-mirror=W10; euconsent-v2=example",
+                        forward_eids_cookie_to_origin,
+                    )
+                    .await,
+                    vec!["session=1; euconsent-v2=example"],
+                    "should strip the EID mirror cookie from the origin request"
+                );
+            }
         }
 
         #[tokio::test]
@@ -15657,8 +15462,13 @@ mod tests {
                         &mut ec_context,
                         Some(&graph),
                         &partners,
-                        None,
-                        None,
+                        &crate::ec::finalize::FinalizeRequest {
+                            eids_cookie: None,
+                            sharedid_cookie: None,
+                            now: Some(crate::ec::eid_types::UnixSeconds::new(
+                                crate::ec::current_timestamp(),
+                            )),
+                        },
                         &mut response,
                     )
                     .await;
@@ -29504,6 +29314,10 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     },
                     Some("203.0.113.9".to_owned()),
                 );
+                // Only a navigation that may write its row preloads the
+                // snapshot, which is what overlaps the origin request.
+                ec_context
+                    .set_navigation_permit(crate::ec::page_load::NavigationPermit::for_test());
                 handle_publisher_request(
                     &self.settings,
                     &self.services,
