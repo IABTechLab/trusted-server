@@ -86,6 +86,10 @@ proxy_secret = "publisher_proxy_secret"
 # REQUIRED — Edge Cookie (EC) identity
 # -----------------------------------------------------------------------------
 [ec]
+# Configurable EC lifetime (1-400 days); default one year.
+# max_age_days = 365
+# Same-value renewal on each eligible visit (DEC-13), off by default.
+# sliding_refresh = false
 # Secret Store key for the secret used to derive EC identifiers.
 passphrase = "ec_passphrase"
 # Max partners pulled per navigation (0 = no limit).
@@ -665,8 +669,9 @@ provider = "pbs-main"
 # Set false to disable server-side ad templates while keeping slot definitions
 # and direct POST /auction callers. Structurally inactive templates fall back to
 # the browser-only `Cache-Control: private, max-age=60` policy (this is one
-# cause of it). Origin private/no-store policies, and bot/prefetch/consent-denied
-# requests, retain their origin policy; CDN-specific cache headers are unchanged.
+# cause of it). Whole-response origin private/no-store policies, and
+# bot/prefetch/consent-denied requests, retain their origin policy;
+# CDN-specific cache headers are unchanged.
 # Restore true, re-push, and finalize before rolling back to a binary that
 # predates this setting.
 enabled = true
