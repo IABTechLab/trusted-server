@@ -1,6 +1,6 @@
 //! KV identity graph schema types.
 //!
-//! These types define the JSON schema stored in the Fastly KV Store for the
+//! These types define the JSON schema stored in the EC record store for the
 //! EC identity graph. Each EC ID (`{64hex}.{6alnum}`) maps to a [`KvEntry`]
 //! containing consent state, geo location, and accumulated partner IDs.
 //!
@@ -601,8 +601,8 @@ pub struct KvNetwork {
 
 /// Compact metadata stored alongside the KV entry body.
 ///
-/// Fastly KV metadata is limited to 2048 bytes and can be read without
-/// streaming the full body. Used by batch sync for fast consent checks.
+/// Kept small so it fits stores that bound metadata, such as Fastly KV at
+/// 2048 bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KvMetadata {
     /// Mirrors [`KvConsent::ok`] — `false` means tombstone.
