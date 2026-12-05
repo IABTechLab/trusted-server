@@ -5,13 +5,16 @@
 //! [`AuthMiddleware`] (inner). [`assemble_app`] builds the [`AppState`] and
 //! the [`App`] once per sandbox through [`App::from_router`].
 //!
-//! `EdgeZero`'s current Fastly request context exposes client IP but not TLS
-//! protocol or cipher metadata. The entry point injects a trusted `fastly-ssl`
-//! header after stripping client-spoofable headers, so [`detect_request_scheme`]
-//! in `http_util` can still derive the correct scheme for HTTPS traffic.
-//! It also captures the full [`ClientInfo`] (TLS, JA4, H2 fingerprint, server
-//! metadata) into the request extensions, which [`build_per_request_services`]
-//! reads back so integration bot protection sees the authoritative signals.
+//! `EdgeZero`'s Fastly request context captures the client IP, TLS metadata
+//! and JA4, but not the H2 fingerprint, the server metadata, or the client IP
+//! that `[trusted_client_ip]` resolves. So the entry point reads the full
+//! [`ClientInfo`] (resolved client IP, TLS, JA4, H2 fingerprint, server
+//! metadata) from the SDK client request into the request extensions, which
+//! [`build_per_request_services`] reads back so integration bot protection
+//! sees the authoritative signals. It also injects a trusted `fastly-ssl`
+//! header after stripping client-spoofable headers, the fallback
+//! [`detect_request_scheme`] in `http_util` reads for a request without
+//! captured TLS metadata.
 //!
 //! # Route inventory
 //!
