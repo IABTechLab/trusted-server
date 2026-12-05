@@ -95,7 +95,8 @@ jobs:
         run: docker load --input "$DOCKER_ARTIFACT_PATH"
 
       - name: Install wrangler
-        run: npm install -g wrangler
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
 
       - name: Run integration tests
         run: >-
@@ -203,7 +204,7 @@ jobs:
           npm ci --prefix crates/trusted-server-integration-tests/browser
           cd crates/trusted-server-integration-tests/browser
           npx playwright install --with-deps chromium
-          npm install -g wrangler@4.83.0
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
 
       - name: Install the verified Spin runtime
         run: |
