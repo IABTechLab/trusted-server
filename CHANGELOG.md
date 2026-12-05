@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An Edge Cookie identity row with one invalid stored value now loads, without that value, instead of failing whole (#1554). An unknown `mm`, or an `ext`, `inserter` or `matcher` this build rejects, reads as absent; any other invalid UID is skipped; an EID entry or partner record that cannot be read, or that is left without a readable UID, is removed. The read logs one warning that counts the skipped records, EID entries, UIDs and fields, and the next write of the row persists it without them. Invalid top-level fields, consent and geo included, still fail the read. The admin EC lookup builds its auction view the same way.
 - **Breaking:** With `[integrations.prebid]` enabled, JS asset entries with
   `proxy = "enabled"` whose `origin_url` matches Prebid `script_patterns`
   now fail deploy validation and runtime startup. Before upgrading the
