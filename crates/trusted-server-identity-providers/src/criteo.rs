@@ -85,7 +85,7 @@ impl IdentityProvider for CriteoProvider {
         &self,
         _lookup: &LookupInput<'_>,
     ) -> Result<ProviderRequest, Report<ProviderError>> {
-        Err(Report::new(ProviderError::Request).attach("criteo makes no lookup"))
+        Err(Report::new(ProviderError::NoLookup).attach("criteo makes no lookup"))
     }
 
     fn parse_response<'body>(
