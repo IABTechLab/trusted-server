@@ -169,7 +169,7 @@ describe('EcRouteClient', () => {
       client.pump();
       expect(calls).toHaveLength(2);
       expect(client.mirrorSource()).toEqual([]);
-      calls[1].resolve(new Response(null, { status: 204 }));
+      calls[1].resolve(json([]));
       await settle();
       expect(client.mirrorSource()).toEqual([]);
     }
@@ -186,7 +186,7 @@ describe('EcRouteClient', () => {
       await settle();
       expect(sentStrings(calls)).toEqual([invalid, withdrawal]);
       expect(client.mirrorSource()).toEqual([]);
-      calls[1].resolve(new Response(null, { status: 204 }));
+      calls[1].resolve(json([]));
       await settle();
       client.pump();
       expect(calls).toHaveLength(2);
@@ -209,7 +209,7 @@ describe('EcRouteClient', () => {
       client.report(tcf(tcfWithdrawal, []));
       expect(calls).toHaveLength(1);
       expect(JSON.parse(calls[0].body)).toEqual({ tcString: tcfWithdrawal });
-      calls[0].resolve(new Response(null, { status: 204 }));
+      calls[0].resolve(json([]));
       await settle();
       expect(client.mirrorSource()).toEqual([]);
     }
@@ -234,7 +234,7 @@ describe('EcRouteClient', () => {
       applicableSections: gppOptOut.applicableSections,
     });
     expect(client.mirrorSource()).toEqual([]);
-    calls[1].resolve(new Response(null, { status: 204 }));
+    calls[1].resolve(json([]));
     await settle();
     expect(client.mirrorSource()).toEqual([]);
   });
@@ -265,10 +265,10 @@ describe('EcRouteClient', () => {
       first,
       first,
     ]);
-    calls[1].resolve(new Response(null, { status: 204 }));
+    calls[1].resolve(json([]));
     await settle();
     expect(sentStrings(calls)).toEqual([first, first, tcfWithdrawal]);
-    calls[2].resolve(new Response(null, { status: 204 }));
+    calls[2].resolve(json([]));
     await settle();
     expect(client.mirrorSource()).toEqual([]);
   });
@@ -391,7 +391,7 @@ describe('EcRouteClient', () => {
     client.report(tcf('CPa.AA'));
     calls[0].resolve(json([routeId]));
     await settle();
-    calls[1].resolve(new Response(null, { status: 204 }));
+    calls[1].resolve(json([]));
     await settle();
     calls[2].resolve(json([cookieId]));
     await settle();
@@ -416,7 +416,7 @@ describe('EcRouteClient', () => {
     calls[0].resolve(Response.json({ v: 1, eids: [], sharedId: 'shared-a' }));
     await settle();
     expect(client.mirrorSource()).toEqual([]);
-    calls[1].resolve(new Response(null, { status: 204 }));
+    calls[1].resolve(json([]));
     await settle();
     expect(client.mirrorSource()).toEqual([]);
   });
@@ -448,7 +448,7 @@ describe('EcRouteClient', () => {
     expect(sentStrings(calls), 'the waiting grant predates the withdrawal').toEqual(['CPa.AA']);
   });
 
-  it('treats 204 as no IDs and checks expiry at each merge', async () => {
+  it('treats an empty route answer as no IDs and checks expiry at each merge', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(1_000_000_000);
     client.report(tcf('CPa.AA'));
@@ -460,9 +460,19 @@ describe('EcRouteClient', () => {
     vi.useRealTimers();
 
     client.report(tcf('CPb.AA', [...all, 'v9']));
-    calls[1].resolve(new Response(null, { status: 204 }));
+    calls[1].resolve(json([]));
     await settle();
     expect(client.mirrorSource()).toEqual([]);
+    client.report(tcf('CPb.AA', [...all, 'v9']));
+    expect(calls, 'a confirmed answer deduplicates the same reading').toHaveLength(2);
+  });
+
+  it('does not treat a 204 as a confirmed answer', async () => {
+    client.report(tcf('CPa.AA'));
+    calls[0].resolve(new Response(null, { status: 204 }));
+    await settle();
+    client.report(tcf('CPa.AA'));
+    expect(calls, 'the route answers a POST with JSON, never 204').toHaveLength(2);
   });
 
   it('withdraws while a grant is in flight: clears, suppresses and orders A, B, C', async () => {
@@ -481,7 +491,7 @@ describe('EcRouteClient', () => {
     await settle();
     expect(client.mirrorSource(), 'suppressed until the barrier is answered').toEqual([]);
 
-    calls[1].resolve(new Response(null, { status: 204 }));
+    calls[1].resolve(json([]));
     await settle();
     expect(client.mirrorSource(), 'still suppressed while C waits').toEqual([]);
     calls[2].resolve(json([cookieId]));
@@ -504,7 +514,7 @@ describe('EcRouteClient', () => {
     });
     calls[1].resolve(json([routeId]));
     await settle();
-    calls[2].resolve(new Response(null, { status: 204 }));
+    calls[2].resolve(json([]));
     await settle();
     expect(client.mirrorSource(), 'the discarded answer never revives older IDs').toEqual([]);
   });
@@ -534,7 +544,7 @@ describe('EcRouteClient', () => {
     await settle();
     expect(sentStrings(calls), 'the withdrawal must not stall').toEqual(['CPa.AA', 'CPb.AA']);
 
-    calls[1].resolve(new Response(null, { status: 204 }));
+    calls[1].resolve(json([]));
     await settle();
     client.report(tcf('CPc.AA'));
     client.report(tcf('CPd.AA', [...all, 'v9']));

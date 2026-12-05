@@ -431,7 +431,7 @@ describe('EC route consent reporting through the Prebid integration', () => {
 
     expect(calls.map((call) => JSON.parse(call.body).tcString)).toEqual(['CPa.AA', 'CPb.AA']);
     document.cookie = `${mirrorName}=; Path=/; Secure; Max-Age=0`;
-    calls[1].resolve(new Response(null, { status: 204 }));
+    calls[1].resolve(Response.json({ v: 1, eids: [] }));
     await settle();
     wrapped.requestBids({});
     expect(lastAuctionEids(), 'no ID after the withdrawal is answered').toBeUndefined();

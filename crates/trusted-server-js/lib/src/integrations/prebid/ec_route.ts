@@ -37,8 +37,9 @@ export function validEcRoute(value: unknown, location: Location): string | undef
   }
 }
 
+// The route answers every accepted POST with `200` and JSON, an empty mirror
+// included; any other status leaves delivery unconfirmed.
 async function readResult(response: Response): Promise<MirrorEid[] | undefined> {
-  if (response.status === 204) return [];
   if (response.status !== 200) return undefined;
   const declared = Number(response.headers.get('Content-Length'));
   if (declared > MAX_RESPONSE_BYTES) return undefined;
