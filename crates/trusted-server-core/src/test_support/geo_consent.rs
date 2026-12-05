@@ -230,7 +230,7 @@ pub struct Observed {
     pub bids: Vec<Value>,
 }
 
-/// Adapter hook for future Cloudflare/Spin runners.
+/// The runner the shared geo consent matrix drives; Axum and Fastly implement it.
 pub trait Adapter {
     /// Drives real middleware, routing, source resolution and finalization.
     fn exchange(&mut self, request: &Exchange<'_>) -> Observed;
