@@ -1045,7 +1045,10 @@ fn absolute_request_target_cannot_override_checked_public_scheme() {
 #[test]
 fn managed_post_bodies_reach_buffered_api_handlers_and_keep_their_limits() {
     let origin = origin::Origin::start("buffered-api");
-    let fixture = Prepared::new(&origin.base_url);
+    let mut fixture = Prepared::new(&origin.base_url);
+    // A turned-off `/auction` answers before it reads the body.
+    fixture.data["auction"]["enabled"] = json!(true);
+    fixture.publish();
     let mut app = fixture.spawn(false);
     app.ready();
     let client = client();

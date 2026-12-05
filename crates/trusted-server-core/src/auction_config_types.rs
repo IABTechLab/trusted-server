@@ -16,7 +16,11 @@ pub use crate::auction::plan::{
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct AuctionConfig {
-    /// Enable the auction orchestrator
+    /// Enable the auction orchestrator.
+    ///
+    /// While this is `false`, `POST /auction` answers the turned-off `404`
+    /// ([`crate::http_util::endpoint_turned_off_response`]) and the Prebid
+    /// integration tells the browser shim the auction is off.
     #[serde(default)]
     pub enabled: bool,
 
@@ -45,6 +49,11 @@ pub struct AuctionConfig {
     /// `POST /auction`, creative TSJS injection run whenever this or click
     /// rewriting ([`Self::rewrites_auction_clicks`]) is on.
     ///
+    /// It is also the switch for `/first-party/proxy` and `/first-party/sign`,
+    /// which answer the turned-off `404` while it is `false`, and for the
+    /// creative pass that proxy finalization runs on HTML and CSS from proxy
+    /// callers that do not stream.
+    ///
     /// The default stays omitted from serialized config blobs to avoid adding
     /// this field when it has no effect. Any rollback across schema versions
     /// still requires restoring the matching old-schema blob with the old
@@ -61,7 +70,10 @@ pub struct AuctionConfig {
     /// Unset keeps each path's existing behavior: auction creatives follow
     /// [`Self::rewrite_creatives`], and HTML fetched through
     /// `/first-party/proxy` keeps wrapping. An explicit value applies to every
-    /// path. Unset is omitted from serialized config blobs, so older binaries
+    /// path where rewriting runs; proxied HTML is rewritten only while
+    /// [`Self::rewrite_creatives`] is on. [`Self::rewrites_auction_clicks`]
+    /// also turns `/first-party/click` and `/first-party/proxy-rebuild` on or
+    /// off. Unset is omitted from serialized config blobs, so older binaries
     /// keep loading them; any explicit value is serialized and rejected by
     /// binaries that predate this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,7 +204,8 @@ impl AuctionConfig {
     /// links.
     ///
     /// Unset [`Self::rewrite_clicks`] keeps wrapping, as before the setting
-    /// existed.
+    /// existed. It applies only while proxy finalization runs the creative pass,
+    /// which needs [`Self::rewrite_creatives`].
     #[must_use]
     pub fn rewrites_proxied_clicks(&self) -> bool {
         self.rewrite_clicks.unwrap_or(true)

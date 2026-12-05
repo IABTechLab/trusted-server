@@ -172,6 +172,9 @@ Expected shape:
 
 Endpoint: `POST /auction`
 
+This step needs `[auction].enabled = true`. Otherwise `POST /auction` is turned
+off and answers `404` without the headers below.
+
 ```bash
 curl -si -X POST "${TS_BASE_URL}/auction" \
   -H "Cookie: ts-ec=${EC_ID}; euconsent-v2=${TCF_CONSENT}" \
