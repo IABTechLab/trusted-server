@@ -726,8 +726,9 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             async move {
                 let services = s.services_for_request(&ctx)?;
                 let req = ctx.into_request()?;
+                let ec_context = build_ec_context(&s.settings, &services, &req);
                 Ok::<Response, EdgeError>(
-                    handle_first_party_click(&s.settings, &services, req)
+                    handle_first_party_click(&s.settings, &services, &ec_context, req)
                         .await
                         .unwrap_or_else(|e| http_error(&e)),
                 )

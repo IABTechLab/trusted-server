@@ -626,13 +626,16 @@ Click tracking redirect endpoint.
 **Response:**
 
 - **Status:** `302 Found`
-- **Location:** Reconstructed target URL with EC ID injected
+- **Location:** Reconstructed target URL, with an available EC ID injected only
+  when current-request consent permits disclosure
 
 **Behavior:**
 
 - Validates `tstoken` against reconstructed URL
-- Injects `ts-ec` query parameter
-- Logs click metadata (tsurl, referer, user agent)
+- Injects `ts-ec` only when current-request consent permits both EC use and EID
+  disclosure; denial preserves the validated target and its existing query
+- Logs parameter presence and a redacted EC ID, omitting target URLs, referer
+  and user agent
 - Does not proxy content (redirect only)
 
 **Contract:** Auth: signed query token. A valid request returns `302` with
