@@ -17,8 +17,9 @@ differ. Review and deploy the built wrapper image by its own digest.
 For the [unified AWS example](../../examples/native-aws-workload/README.md), the
 provider binary must include
 `aws-appconfig-agent,aws-secrets-manager,geo-cloudfront,aws-dynamodb-ec`. The
-wrapper does not compile or enable those providers. EC storage comes from the
-published app-config `[ec.storage]`, not the wrapper's store-binding TOML.
+wrapper does not compile or enable those providers. Published `[ec.storage]`
+selects the logical `trusted_server_kv` store; the store-binding TOML this
+wrapper publishes carries its `aws-dynamodb-records` connector.
 
 The image runs as UID/GID 10001. `/run/trusted-server` must be an owned,
 writable private mount. Its declared volume does not establish ownership on an
