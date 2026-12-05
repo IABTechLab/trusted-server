@@ -982,7 +982,8 @@ for a newly minted EC; they reach auctions from the next page load. The same ven
 egress of the provider's `sources`, even while the provider is disabled: while
 it is withheld, every ID for those sources, whether a provider stored it or the
 browser sent it in `ts-eids` or the `/auction` body, is left out of auction
-`user.eids`, `x-ts-eids` and `/_ts/api/v1/identify`. Removing the provider's
+`user.eids` and `x-ts-eids`, and `/_ts/api/v1/identify` answers the source's
+partner `403` without the EC. Removing the provider's
 entry removes that gate, so keep a provider with `enabled = false` while its
 stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
 the EID-persistence purposes alone, so set it for any provider that has a TCF
@@ -1024,8 +1025,9 @@ again once the 30 days pass. An opt-out read from the vendor's cookies is not
 remembered, because the cookies are read again on every navigation. It also
 applies to the request it arrives on: on every route, the vendor's cookies are
 read before any ID leaves the server, and the provider's sources are withheld
-from the publisher auction, `/_ts/page-bids`, `/auction` and identify, whether
-the ID comes from the row or from the browser. No lookup is made to do so.
+from the publisher auction, `/_ts/page-bids` and `/auction`, whether the ID
+comes from the row or from the browser, and identify answers the source's
+partner `403` without the EC. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
 a slower lookup dispatched before it cannot restore the source.
 

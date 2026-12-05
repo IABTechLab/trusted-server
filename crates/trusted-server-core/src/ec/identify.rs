@@ -58,8 +58,18 @@ pub async fn handle_identify(
         );
     };
 
-    // TODO(#1684): Also enforce the authenticated partner's TCF vendor consent.
+    // TODO(#1684): Also enforce TCF vendor consent for the authenticated
+    // partner's own vendor ID. Only its owning provider's vendor is checked.
     if !ec_consent_granted(ec_context.consent()) || !allows_eid_persistence(ec_context.consent()) {
+        return consent_denied(allowed_origin.as_deref());
+    }
+    // The coordinator never contacts a provider whose TCF vendor the reader
+    // refused, or whose own cookie on this request records an opt-out,
+    // because a lookup discloses the EC. Identify must not disclose it to
+    // that provider's partner either.
+    if partner.owner_vendor_consent_denied(ec_context.consent())
+        || ec_context.source_opted_out_in_cookies(&partner.source_domain)
+    {
         return consent_denied(allowed_origin.as_deref());
     }
 
@@ -100,21 +110,22 @@ pub async fn handle_identify(
         return consent_denied(allowed_origin.as_deref());
     }
 
-    // Extract only this partner's first live entry. A
-    // provider-owned source is withheld while its owner lacks TCF
-    // vendor consent or while the provider's cookies on this
-    // request record an opt-out, and a source a provider excludes
-    // where GDPR applies is withheld for a GDPR visitor, as in the
-    // bidstream.
+    // An opt-out from the partner's own provider that the row remembers
+    // refuses the EC, as the same opt-out in this request's cookies does.
     let now = UnixSeconds::new(current_timestamp());
-    let vendor_denied = partner.owner_vendor_consent_denied(ec_context.consent())
-        || partner.excluded_for(ec_context.consent())
-        || ec_context.source_opted_out_in_cookies(&partner.source_domain);
+    if registry.source_owner_opted_out(&partner.source_domain, &entry, now) {
+        return consent_denied(allowed_origin.as_deref());
+    }
+
+    // Extract only this partner's first live entry. A source a provider
+    // excludes where GDPR applies is withheld for a GDPR visitor, as in the
+    // bidstream, while the EC is still returned.
+    let source_excluded = partner.excluded_for(ec_context.consent());
     let eid = entry
         .ids
         .get(&partner.source_domain)
         .filter(|record| {
-            !vendor_denied
+            !source_excluded
                 && stored_record_policy(&partner.source_domain, record, &entry, registry, now)
                     == StoredRecordPolicy::Eligible
         })
@@ -1167,6 +1178,32 @@ mod tests {
         consent: ConsentContext,
         cookie_opted_out_sources: &[&str],
     ) -> serde_json::Value {
+        let response =
+            identify_entry_response_with(entry, registry, consent, cookie_opted_out_sources).await;
+        assert_eq!(response.status(), StatusCode::OK, "should return 200");
+        serde_json::from_slice::<serde_json::Value>(
+            &response.into_body().into_bytes().unwrap_or_default(),
+        )
+        .expect("should decode identify response JSON")
+    }
+
+    async fn identify_record_response_with(
+        record: KvPartnerId,
+        registry: &PartnerRegistry,
+        consent: ConsentContext,
+        cookie_opted_out_sources: &[&str],
+    ) -> Response<EdgeBody> {
+        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1);
+        entry.ids.insert("ssp.example.com".to_owned(), record);
+        identify_entry_response_with(&entry, registry, consent, cookie_opted_out_sources).await
+    }
+
+    async fn identify_entry_response_with(
+        entry: &KvEntry,
+        registry: &PartnerRegistry,
+        consent: ConsentContext,
+        cookie_opted_out_sources: &[&str],
+    ) -> Response<EdgeBody> {
         let settings = create_test_settings();
         let kv = KvIdentityGraph::in_memory("identify_store");
         let ec_id = format!("{}.ABC123", "a".repeat(64));
@@ -1187,19 +1224,13 @@ mod tests {
                 .collect(),
         );
 
-        let response = handle_identify(&settings, &kv, registry, &req, &ec_context)
+        handle_identify(&settings, &kv, registry, &req, &ec_context)
             .await
-            .expect("should construct identify response");
-
-        assert_eq!(response.status(), StatusCode::OK, "should return 200");
-        serde_json::from_slice::<serde_json::Value>(
-            &response.into_body().into_bytes().unwrap_or_default(),
-        )
-        .expect("should decode identify response JSON")
+            .expect("should construct identify response")
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_withholds_owned_legacy_and_opted_out_provider_records() {
+    async fn handle_identify_withholds_legacy_records_and_denies_a_remembered_provider_opt_out() {
         let mut settings = create_test_settings();
         settings.ec.partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
         settings.ec.identity_providers =
@@ -1235,15 +1266,12 @@ mod tests {
         entry
             .opt_outs
             .insert(ProviderId::new("example-provider"), u64::MAX);
-        let opted_out = identify_entry_body_with(&entry, &registry, consent(), &[]).await;
-        assert!(
-            opted_out.get("uid").is_none() && opted_out.get("eid").is_none(),
-            "should withhold provider records while their owner's opt-out is active"
-        );
+        let opted_out = identify_entry_response_with(&entry, &registry, consent(), &[]).await;
+        assert_withheld(opted_out, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_withholds_a_source_whose_owner_lacks_vendor_consent() {
+    async fn handle_identify_denies_a_partner_whose_owner_lacks_vendor_consent() {
         let mut registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
                 .expect("should build registry");
@@ -1257,15 +1285,17 @@ mod tests {
         );
         let record = || provider_record("live", Expiry::Never);
 
-        let denied =
-            identify_body_with(record(), &registry, consent_granting_vendors(vec![1])).await;
+        let denied = identify_record_response_with(
+            record(),
+            &registry,
+            consent_granting_vendors(vec![1]),
+            &[],
+        )
+        .await;
         let granted =
             identify_body_with(record(), &registry, consent_granting_vendors(vec![9999])).await;
 
-        assert!(
-            denied.get("uid").is_none(),
-            "should withhold the UID without the owner's vendor consent"
-        );
+        assert_withheld(denied, StatusCode::FORBIDDEN);
         assert_eq!(
             granted["uid"], "live",
             "should return the UID with the owner's vendor consent"
@@ -1302,7 +1332,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_withholds_a_source_its_provider_cookies_opted_out_of() {
+    async fn handle_identify_denies_a_partner_whose_provider_cookies_opted_out() {
         // Arrange
         let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
@@ -1315,13 +1345,9 @@ mod tests {
         };
 
         // Act
-        let opted_out = identify_body_with_cookie_opt_outs(
-            record(),
-            &registry,
-            consent(),
-            &["ssp.example.com"],
-        )
-        .await;
+        let opted_out =
+            identify_record_response_with(record(), &registry, consent(), &["ssp.example.com"])
+                .await;
         let other_opted_out = identify_body_with_cookie_opt_outs(
             record(),
             &registry,
@@ -1331,10 +1357,7 @@ mod tests {
         .await;
 
         // Assert
-        assert!(
-            opted_out.get("uid").is_none() && opted_out.get("eid").is_none(),
-            "should withhold the stored UID while the provider's cookies opt out"
-        );
+        assert_withheld(opted_out, StatusCode::FORBIDDEN);
         assert_eq!(
             other_opted_out["uid"], "held-id",
             "should return the source when another provider opted out"

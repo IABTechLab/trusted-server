@@ -408,7 +408,13 @@ request consent context. `200` returns the JSON shape below; `204` means there
 is no active EC ID; `401` means the Bearer token is unknown; and `403` means
 consent or the request origin was denied, or the EC record is tombstoned or
 missing. Disclosure requires both EC consent and EID-persistence consent
-(TCF Purposes 1 and 4). Consent and record denials return `{"consent":"denied"}`
+(TCF Purposes 1 and 4). When the partner's source belongs to an identity
+provider, disclosure also requires that provider's TCF vendor consent and no
+opt-out from that provider, whether this request's cookies carry it or the EC
+record remembers it; otherwise identify answers `403`, as Trusted Server makes
+no lookup to that provider either. A source its
+provider excludes where GDPR applies still answers `200` for a GDPR visitor,
+without `uid` and `eid`. Consent and record denials return `{"consent":"denied"}`
 without `ec`. A KV read failure returns `503` with `{"error":"kv_unavailable"}`
 and no `ec`. Every response is `no-store`, varies on `Origin` and
 `Authorization`, and also sends `Pragma: no-cache`. HTTPS origins equal to or
