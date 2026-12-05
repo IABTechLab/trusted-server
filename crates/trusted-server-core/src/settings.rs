@@ -764,7 +764,9 @@ pub struct ProviderSecrets {
 #[validate(schema(function = validate_hashed_email_request, skip_on_field_errors = false))]
 pub struct HashedEmailSource {
     /// Status endpoint; must be `https` with a host. Called with `method`,
-    /// the visitor's whole `Cookie` header and the configured `headers`.
+    /// the visitor's whole `Cookie` header and the configured `headers`, so
+    /// deploy validation also requires its host to be `publisher.domain` or a
+    /// subdomain, and the URL to carry no username or password.
     #[validate(custom(function = HashedEmailSource::validate_endpoint))]
     pub endpoint: String,
     /// HTTP method of the status call, `GET` (default) or `POST`.

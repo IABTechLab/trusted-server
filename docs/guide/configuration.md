@@ -1128,6 +1128,11 @@ timeout_ms = 100
 # x-session = { cookie = "session" }
 ```
 
+The endpoint receives the cookies a browser sends to `publisher.domain`, so it
+must be on `publisher.domain` or one of its subdomains, with no username or
+password in the URL. `ts config validate` and `ts config push` reject any other
+endpoint, and a live config that still has one logs a warning at startup.
+
 An endpoint that authenticates with a header rather than the `Cookie` header
 can take that header from a cookie. When the named cookie is missing, the
 visitor cannot be signed in, so Trusted Server makes no call. Set such a
