@@ -20,6 +20,7 @@ const ADAPTER_CRATES: &[&str] = &[
 const IDENTITY_ENTRY_POINTS: &[&str] = &[
     "PartnerRegistry::from_config",
     "PartnerRegistry::from_ec",
+    "PartnerRegistry::from_ec_with_kinds",
     "answer_batch_sync_locally",
     "answer_identify_locally",
     "commit_after_response_lookups",
@@ -27,6 +28,7 @@ const IDENTITY_ENTRY_POINTS: &[&str] = &[
     "generate_if_needed",
     "handle_batch_sync",
     "handle_identify",
+    "trusted_server_identity_providers::partner_registry",
 ];
 
 /// Adapter uses that remain until the EC lifecycle and the identify and
@@ -689,4 +691,21 @@ fn contains_symbol_matches_whole_paths_only() {
         ),
         "should match a path"
     );
+}
+
+#[test]
+fn identity_entry_points_cover_the_partner_registry_constructors() {
+    for source in [
+        "fn f(ec: &Ec) { let r = PartnerRegistry::from_ec_with_kinds(ec, |_| true); }\n",
+        "fn f(ec: &Ec) { let r = trusted_server_identity_providers::partner_registry(ec); }\n",
+    ] {
+        let code = code_of(source);
+
+        assert!(
+            IDENTITY_ENTRY_POINTS
+                .iter()
+                .any(|symbol| contains_symbol(&code, symbol)),
+            "should flag a partner registry built outside the core app in {source:?}"
+        );
+    }
 }
