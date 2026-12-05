@@ -1858,205 +1858,223 @@ fn prepared_legacy_sharedid_is_replaced_by_valid_cookie_without_generation() {
     ignore = "requires Linux process-local TLS trust"
 )]
 fn prepared_https_provider_opt_out_is_remembered_before_cookie_free_auction() {
-    for trusted in [false, true] {
-        let provider = https_provider::HttpsProvider::start();
-        let origin = origin::Origin::start("https-provider-memory");
-        let mut prepared = Prepared::new(&origin.base_url);
-        prepared.data["ec"]["storage"] = json!({"provider":"records","store":"trusted_server_kv"});
-        prepared.data["ec"]["partners"] = json!([{"name":"HTTPS fixture","source_domain":"ids.example.com","bidstream_enabled":true,"mirror_enabled":true}]);
-        prepared.data["ec"]["identity_providers"] = json!([{
-            "id":"id5","kind":"id5","collect":"after_response",
-            "endpoint":provider.endpoint,"allowed_domains":["127.0.0.1"],
-            "sources":["ids.example.com"],"settings":{"partner_id":123}
-        }]);
-        prepared.data["auction"] = json!({"enabled":true,"providers":{"fixture":{"protocol":"openrtb-2.6","profile":"standard","endpoint":format!("{}/bid", origin.base_url),"routing":"all_eligible"}}});
-        prepared.publish();
-        let ca = provider.ca_file();
-        let mut running = prepared.spawn_with_ca(true, None, true, trusted.then_some(ca.as_path()));
-        running.ready();
-        let client = client();
-        let ingress = |request: reqwest::blocking::RequestBuilder| {
-            request
-                .header("host", "publisher.example.com")
-                .header("forwarded", "for=198.51.100.24;proto=https;host=publisher.example.com")
-                .header("cloudfront-viewer-country", "AU")
-                .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
-                .header("user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36")
+    assert_https_provider_opt_out_memory(true);
+}
+
+/// Refuses an untrusted provider certificate before any HTTP request, records
+/// no opt-out from that failure and keeps the carried EID for the bidder.
+///
+/// The child trusts nothing extra here, so this half needs no process-local
+/// trust and runs on every host.
+#[cfg(feature = "geo-cloudfront")]
+#[test]
+fn prepared_https_provider_untrusted_tls_leaves_no_opt_out_memory() {
+    assert_https_provider_opt_out_memory(false);
+}
+
+#[cfg(feature = "geo-cloudfront")]
+fn assert_https_provider_opt_out_memory(trusted: bool) {
+    let provider = https_provider::HttpsProvider::start();
+    let origin = origin::Origin::start("https-provider-memory");
+    let mut prepared = Prepared::new(&origin.base_url);
+    prepared.data["ec"]["storage"] = json!({"provider":"records","store":"trusted_server_kv"});
+    prepared.data["ec"]["partners"] = json!([{"name":"HTTPS fixture","source_domain":"ids.example.com","bidstream_enabled":true,"mirror_enabled":true}]);
+    prepared.data["ec"]["identity_providers"] = json!([{
+        "id":"id5","kind":"id5","collect":"after_response",
+        "endpoint":provider.endpoint,"allowed_domains":["127.0.0.1"],
+        "sources":["ids.example.com"],"settings":{"partner_id":123}
+    }]);
+    prepared.data["auction"] = json!({"enabled":true,"providers":{"fixture":{"protocol":"openrtb-2.6","profile":"standard","endpoint":format!("{}/bid", origin.base_url),"routing":"all_eligible"}}});
+    prepared.publish();
+    let ca = provider.ca_file();
+    let mut running = prepared.spawn_with_ca(true, None, true, trusted.then_some(ca.as_path()));
+    running.ready();
+    let client = client();
+    let ingress = |request: reqwest::blocking::RequestBuilder| {
+        request
+            .header("host", "publisher.example.com")
+            .header(
+                "forwarded",
+                "for=198.51.100.24;proto=https;host=publisher.example.com",
+            )
+            .header("cloudfront-viewer-country", "AU")
+            .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+            )
+    };
+    let navigate = |cookies: &str| {
+        ingress(client.get(format!("{}/article", running.base_url())))
+            .header("accept", "text/html")
+            .header("sec-fetch-dest", "document")
+            .header("cookie", cookies)
+            .send()
+            .expect("should navigate through actual protected production ingress")
+    };
+    let issued = navigate("");
+    assert_eq!(
+        issued.status().as_u16(),
+        200,
+        "should reach eligible publisher document"
+    );
+    let ec = ec_response_cookie(&issued).expect("should mint through supported protected ingress");
+    assert!(
+        provider.receipts("requests.jsonl").is_empty(),
+        "should not collect after-response providers on the minting navigation"
+    );
+    assert_eq!(
+        navigate(&format!("ts-ec={ec}")).status().as_u16(),
+        200,
+        "should collect after-response provider on the returning navigation"
+    );
+    let inspect = || {
+        let response = client
+            .get(format!("{}/_ts/admin/ec/{ec}", running.base_url()))
+            .header("host", "publisher.example.com")
+            .basic_auth("admin", Some(ADMIN_PASSWORD))
+            .send()
+            .expect("should inspect actual provider-produced record");
+        serde_json::from_str::<Value>(&successful_body(response))
+            .expect("should decode authenticated persisted record")
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let record = loop {
+        let record = inspect();
+        let observed = if trusted {
+            record["entry"]["opt_outs"]["id5"].as_u64().is_some()
+                && !provider.receipts("responses.jsonl").is_empty()
+        } else {
+            !provider.receipts("handshakes.jsonl").is_empty()
         };
-        let navigate = |cookies: &str| {
-            ingress(client.get(format!("{}/article", running.base_url())))
-                .header("accept", "text/html")
-                .header("sec-fetch-dest", "document")
-                .header("cookie", cookies)
-                .send()
-                .expect("should navigate through actual protected production ingress")
-        };
-        let issued = navigate("");
-        assert_eq!(
-            issued.status().as_u16(),
-            200,
-            "should reach eligible publisher document"
+        if observed {
+            break record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "should observe actual HTTPS provider result before deadline: {}",
+            running.log()
         );
-        let ec =
-            ec_response_cookie(&issued).expect("should mint through supported protected ingress");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if trusted {
+        assert_eq!(
+            provider.receipts("requests.jsonl")[0]["path"],
+            "/gs/v2/123.json",
+            "should reach the real ID5 request path"
+        );
+        assert_eq!(
+            provider.receipts("responses.jsonl")[0],
+            json!({"status":200,"body":{"universal_uid":"0"}}),
+            "should witness provider OptedOut response independently"
+        );
+        assert!(
+            record["entry"]["opt_outs"]["id5"]
+                .as_u64()
+                .is_some_and(|until| until > trusted_server_core::ec::current_timestamp()),
+            "should persist a live owner opt-out from the actual HTTPS reply"
+        );
+    } else {
         assert!(
             provider.receipts("requests.jsonl").is_empty(),
-            "should not collect after-response providers on the minting navigation"
+            "should reject untrusted TLS before HTTP dispatch"
         );
+        assert!(
+            record["entry"]["opt_outs"].get("id5").is_none(),
+            "should not manufacture opt-out memory from TLS failure"
+        );
+    }
+    let offered = json!([
+        {"source":"ids.example.com","uids":[{"id":"carried-owned-uid","atype":1}]},
+        {"source":"other.example.com","uids":[{"id":"unrelated-client-uid","atype":1}]}
+    ]);
+    let mut mirror_eids = offered.clone();
+    for eid in mirror_eids.as_array_mut().expect("should hold mirror EIDs") {
+        for uid in eid["uids"].as_array_mut().expect("should hold mirror UIDs") {
+            uid["exp"] = json!(trusted_server_core::ec::current_timestamp() + 24 * 60 * 60);
+        }
+    }
+    let mirror = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({"v":1,"eids":mirror_eids}))
+            .expect("should encode carried mirror control"),
+    );
+    for client_eids in [false, true] {
+        let before = origin
+            .received
+            .lock()
+            .expect("should inspect bidder receipt count")
+            .iter()
+            .filter(|request| request.path == "/bid")
+            .count();
+        let mut body = json!({"adUnits":[{"code":"fixture-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]});
+        if client_eids {
+            body["eids"] = offered.clone();
+        }
+        let response = ingress(client.post(format!("{}/auction", running.base_url())))
+            .header("referer", "https://publisher.example.com/article")
+            .header("sec-fetch-site", "same-origin")
+            // No provider opt-out cookie is supplied on this later request.
+            .header(
+                "cookie",
+                format!("ts-ec={ec}; __Host-ts-eids-mirror={mirror}"),
+            )
+            .json(&body)
+            .send()
+            .expect("should dispatch later cookie-free-of-opt-out auction");
         assert_eq!(
-            navigate(&format!("ts-ec={ec}")).status().as_u16(),
+            response.status().as_u16(),
             200,
-            "should collect after-response provider on the returning navigation"
+            "should preserve actual auction response"
         );
-        let inspect = || {
-            let response = client
-                .get(format!("{}/_ts/admin/ec/{ec}", running.base_url()))
-                .header("host", "publisher.example.com")
-                .basic_auth("admin", Some(ADMIN_PASSWORD))
-                .send()
-                .expect("should inspect actual provider-produced record");
-            serde_json::from_str::<Value>(&successful_body(response))
-                .expect("should decode authenticated persisted record")
-        };
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let record = loop {
-            let record = inspect();
-            let observed = if trusted {
-                record["entry"]["opt_outs"]["id5"].as_u64().is_some()
-                    && !provider.receipts("responses.jsonl").is_empty()
-            } else {
-                !provider.receipts("handshakes.jsonl").is_empty()
-            };
-            if observed {
-                break record;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "should observe actual HTTPS provider result before deadline: {}",
-                running.log()
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        };
-        if trusted {
-            assert_eq!(
-                provider.receipts("requests.jsonl")[0]["path"],
-                "/gs/v2/123.json",
-                "should reach the real ID5 request path"
-            );
-            assert_eq!(
-                provider.receipts("responses.jsonl")[0],
-                json!({"status":200,"body":{"universal_uid":"0"}}),
-                "should witness provider OptedOut response independently"
-            );
-            assert!(
-                record["entry"]["opt_outs"]["id5"]
-                    .as_u64()
-                    .is_some_and(|until| until > trusted_server_core::ec::current_timestamp()),
-                "should persist a live owner opt-out from the actual HTTPS reply"
-            );
-        } else {
-            assert!(
-                provider.receipts("requests.jsonl").is_empty(),
-                "should reject untrusted TLS before HTTP dispatch"
-            );
-            assert!(
-                record["entry"]["opt_outs"].get("id5").is_none(),
-                "should not manufacture opt-out memory from TLS failure"
-            );
-        }
-        let offered = json!([
-            {"source":"ids.example.com","uids":[{"id":"carried-owned-uid","atype":1}]},
-            {"source":"other.example.com","uids":[{"id":"unrelated-client-uid","atype":1}]}
-        ]);
-        let mut mirror_eids = offered.clone();
-        for eid in mirror_eids.as_array_mut().expect("should hold mirror EIDs") {
-            for uid in eid["uids"].as_array_mut().expect("should hold mirror UIDs") {
-                uid["exp"] = json!(trusted_server_core::ec::current_timestamp() + 24 * 60 * 60);
-            }
-        }
-        let mirror = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&json!({"v":1,"eids":mirror_eids}))
-                .expect("should encode carried mirror control"),
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("__Host-ts-eids-mirror=;")
+                    && cookie.contains("Max-Age=0")),
+            trusted,
+            "should expire carried mirror exactly when actual provider memory denies its source"
         );
-        for client_eids in [false, true] {
-            let before = origin
+        if client_eids {
+            let received = origin
                 .received
                 .lock()
-                .expect("should inspect bidder receipt count")
+                .expect("should inspect actual bidder requests");
+            let bids: Vec<_> = received
                 .iter()
                 .filter(|request| request.path == "/bid")
-                .count();
-            let mut body = json!({"adUnits":[{"code":"fixture-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]});
-            if client_eids {
-                body["eids"] = offered.clone();
-            }
-            let response = ingress(client.post(format!("{}/auction", running.base_url())))
-                .header("referer", "https://publisher.example.com/article")
-                .header("sec-fetch-site", "same-origin")
-                // No provider opt-out cookie is supplied on this later request.
-                .header(
-                    "cookie",
-                    format!("ts-ec={ec}; __Host-ts-eids-mirror={mirror}"),
-                )
-                .json(&body)
-                .send()
-                .expect("should dispatch later cookie-free-of-opt-out auction");
-            assert_eq!(
-                response.status().as_u16(),
-                200,
-                "should preserve actual auction response"
-            );
-            let cookies: Vec<_> = response
-                .headers()
-                .get_all("set-cookie")
-                .iter()
-                .filter_map(|value| value.to_str().ok())
                 .collect();
             assert_eq!(
-                cookies
-                    .iter()
-                    .any(|cookie| cookie.starts_with("__Host-ts-eids-mirror=;")
-                        && cookie.contains("Max-Age=0")),
-                trusted,
-                "should expire carried mirror exactly when actual provider memory denies its source"
+                bids.len(),
+                before + 1,
+                "should prove the supported bidder path was reached"
             );
-            if client_eids {
-                let received = origin
-                    .received
-                    .lock()
-                    .expect("should inspect actual bidder requests");
-                let bids: Vec<_> = received
-                    .iter()
-                    .filter(|request| request.path == "/bid")
-                    .collect();
-                assert_eq!(
-                    bids.len(),
-                    before + 1,
-                    "should prove the supported bidder path was reached"
-                );
-                let payload: Value = serde_json::from_slice(
-                    &bids.last().expect("should capture bidder request").body,
-                )
-                .expect("should decode actual bidder payload");
-                let sources: Vec<_> = payload["user"]["eids"]
-                    .as_array()
-                    .expect("should preserve unrelated client EID")
-                    .iter()
-                    .filter_map(|eid| eid["source"].as_str())
-                    .collect();
-                assert_eq!(
-                    sources.contains(&"ids.example.com"),
-                    !trusted,
-                    "should enforce persisted memory without an opt-out cookie and preserve negative control"
-                );
-                assert!(
-                    sources.contains(&"other.example.com"),
-                    "should preserve unrelated EID through actual bidder delivery"
-                );
-            }
+            let payload: Value =
+                serde_json::from_slice(&bids.last().expect("should capture bidder request").body)
+                    .expect("should decode actual bidder payload");
+            let sources: Vec<_> = payload["user"]["eids"]
+                .as_array()
+                .expect("should preserve unrelated client EID")
+                .iter()
+                .filter_map(|eid| eid["source"].as_str())
+                .collect();
+            assert_eq!(
+                sources.contains(&"ids.example.com"),
+                !trusted,
+                "should enforce persisted memory without an opt-out cookie and preserve negative control"
+            );
+            assert!(
+                sources.contains(&"other.example.com"),
+                "should preserve unrelated EID through actual bidder delivery"
+            );
         }
-        running.stop_and_assert_no_secret_logs();
     }
+    running.stop_and_assert_no_secret_logs();
 }
 
 /// Validates portable fixture certificates and receipts without claiming adapter trust.
