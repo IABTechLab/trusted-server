@@ -10,6 +10,7 @@
 // not cover, and it reads the bodies the adapters already buffered.
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::Read as _;
 
@@ -42,6 +43,11 @@ const ORIGIN_LINKS: usize = 512;
 
 /// Bytes a failing origin sends before its body fails.
 const PARTIAL_BODY: &[u8] = b"example-partial-origin-bytes";
+
+/// Length of the origin byte runs a 502 body must not contain.
+///
+/// A relay of at least twice this many contiguous origin bytes contains one whole run.
+const ORIGIN_RUN_BYTES: usize = 32;
 
 /// What an adapter served for one publisher GET.
 pub struct Served {
@@ -93,8 +99,11 @@ enum Expected {
         content_encoding: Option<&'static str>,
         page: Vec<u8>,
     },
-    /// The publisher's 502, carrying no origin bytes.
-    BadGateway,
+    /// The publisher's 502, carrying none of the bytes in `origin`.
+    ///
+    /// `origin` holds each form of the body the origin sent: as sent, and decoded when the
+    /// adapter may decode it.
+    BadGateway { origin: Vec<Vec<u8>> },
 }
 
 /// Runs spec test 21's input-cap and error matrix against one adapter.
@@ -154,7 +163,8 @@ pub async fn assert_input_cap_matrix<F, Fut>(
     ] {
         let body = raw_body(cap + 1);
         origin.respond_to(Method::GET, &uri(path), raw_reply(status, None, &body));
-        assert_served(path, &fetch(path).await, Expected::BadGateway, cap);
+        let expected = Expected::BadGateway { origin: vec![body] };
+        assert_served(path, &fetch(path).await, expected, cap);
     }
 
     for (path, len) in [
@@ -169,7 +179,9 @@ pub async fn assert_input_cap_matrix<F, Fut>(
             raw_reply(StatusCode::OK, Some("gzip"), &encoded),
         );
         let expected = match (decoded, len > cap) {
-            (true, true) => Expected::BadGateway,
+            (true, true) => Expected::BadGateway {
+                origin: vec![body, encoded],
+            },
             (true, false) => Expected::Relayed {
                 status: 200,
                 content_encoding: None,
@@ -185,7 +197,8 @@ pub async fn assert_input_cap_matrix<F, Fut>(
     }
 
     let path = "/gzip-encoded-over-cap.bin";
-    let encoded = gzip(&incompressible_body(cap - 1));
+    let body = incompressible_body(cap - 1);
+    let encoded = gzip(&body);
     assert!(
         encoded.len() > cap,
         "should encode the incompressible body over the cap, though it decodes under it"
@@ -195,7 +208,10 @@ pub async fn assert_input_cap_matrix<F, Fut>(
         &uri(path),
         raw_reply(StatusCode::OK, Some("gzip"), &encoded),
     );
-    assert_served(path, &fetch(path).await, Expected::BadGateway, cap);
+    let expected = Expected::BadGateway {
+        origin: vec![body, encoded],
+    };
+    assert_served(path, &fetch(path).await, expected, cap);
 
     for (path, content_encoding) in [
         ("/identity-at-cap.html", None),
@@ -215,21 +231,23 @@ pub async fn assert_input_cap_matrix<F, Fut>(
     }
 
     let path = "/identity-over-cap.html";
-    origin.respond_to(
-        Method::GET,
-        &uri(path),
-        html_reply(None, &html_page(cap + 1, ORIGIN_LINKS)),
-    );
-    assert_served(path, &fetch(path).await, Expected::BadGateway, cap);
+    let page = html_page(cap + 1, ORIGIN_LINKS);
+    origin.respond_to(Method::GET, &uri(path), html_reply(None, &page));
+    let expected = Expected::BadGateway { origin: vec![page] };
+    assert_served(path, &fetch(path).await, expected, cap);
 
     let path = "/gzip-over-cap.html";
-    let encoded = gzip(&html_page(cap + 1, ORIGIN_LINKS));
+    let page = html_page(cap + 1, ORIGIN_LINKS);
+    let encoded = gzip(&page);
     assert!(
         encoded.len() < cap,
         "should encode the over-cap page under the cap, so only its decoded size fails it"
     );
     origin.respond_to(Method::GET, &uri(path), html_reply(Some("gzip"), &encoded));
-    assert_served(path, &fetch(path).await, Expected::BadGateway, cap);
+    let expected = Expected::BadGateway {
+        origin: vec![page, encoded],
+    };
+    assert_served(path, &fetch(path).await, expected, cap);
 
     for (path, status, content_type) in [
         (
@@ -244,18 +262,19 @@ pub async fn assert_input_cap_matrix<F, Fut>(
         ),
         ("/processed-source-error.html", StatusCode::OK, "text/html"),
     ] {
+        let head = Bytes::from_static(b"<html><head></head><body>");
         origin.respond_to(
             Method::GET,
             &uri(path),
             ScriptedReply::status(status)
                 .header("content-type", content_type)
-                .chunks(vec![
-                    Bytes::from_static(b"<html><head></head><body>"),
-                    Bytes::from_static(PARTIAL_BODY),
-                ])
+                .chunks(vec![head.clone(), Bytes::from_static(PARTIAL_BODY)])
                 .body_error(EdgeError::bad_gateway("example origin reset")),
         );
-        assert_served(path, &fetch(path).await, Expected::BadGateway, cap);
+        let expected = Expected::BadGateway {
+            origin: vec![[head.as_ref(), PARTIAL_BODY].concat()],
+        };
+        assert_served(path, &fetch(path).await, expected, cap);
     }
 }
 
@@ -290,17 +309,10 @@ where
     assert_served(path, &fetch(path).await, expected, OUTPUT_BOUND_BYTES);
 
     let path = "/output-bound.html";
-    origin.respond_to(
-        Method::GET,
-        &uri(path),
-        html_reply(None, &html_page(len, 0)),
-    );
-    assert_served(
-        path,
-        &fetch(path).await,
-        Expected::BadGateway,
-        OUTPUT_BOUND_BYTES,
-    );
+    let page = html_page(len, 0);
+    origin.respond_to(Method::GET, &uri(path), html_reply(None, &page));
+    let expected = Expected::BadGateway { origin: vec![page] };
+    assert_served(path, &fetch(path).await, expected, OUTPUT_BOUND_BYTES);
 }
 
 fn uri(path: &str) -> String {
@@ -409,7 +421,7 @@ fn assert_served(path: &str, served: &Served, expected: Expected, cap: usize) {
             );
             assert_same_bytes(path, without_scripts(&document).as_bytes(), &page);
         }
-        Expected::BadGateway => {
+        Expected::BadGateway { origin } => {
             assert_eq!(
                 served.status, 502,
                 "{path} should fail with the publisher's 502 before egress"
@@ -420,6 +432,17 @@ fn assert_served(path: &str, served: &Served, expected: Expected, cap: usize) {
                     .windows(PARTIAL_BODY.len())
                     .any(|window| window == PARTIAL_BODY),
                 "{path} should serve none of the origin's partial body"
+            );
+            let served_runs: HashSet<&[u8]> = served.body.windows(ORIGIN_RUN_BYTES).collect();
+            let relayed = origin
+                .iter()
+                .flat_map(|form| form.as_chunks::<ORIGIN_RUN_BYTES>().0)
+                .position(|run| served_runs.contains(run.as_slice()));
+            assert!(
+                relayed.is_none(),
+                "{path} should serve none of the origin's bytes in its 502, but its {}-byte body \
+                 carries origin run {relayed:?}",
+                served.body.len()
             );
         }
     }

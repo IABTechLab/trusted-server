@@ -191,7 +191,7 @@ terraform -chdir="$TF_RETAINED" apply "$TS_WORK/retained.tfplan"
 terraform -chdir="$TF_RETAINED" output -json ec_storage > "$TS_WORK/ec-storage.json"
 ```
 
-The table has deletion protection and `prevent_destroy`. Reserve both `ec:<namespace>` and `ec-allocator:<namespace>`. Keep the allocator's non-TTL history with the identity dataset through restore and migration. Stopping ECS must not reset it. See [native persistence](../../../docs/guide/native-ec-persistence.md).
+The table has deletion protection and `prevent_destroy`. Reserve the record groups named by the retained `record_partition_pattern` output; values and their non-TTL allocator rows share those partitions. Keep the allocator's non-TTL history with the identity dataset through restore and migration. Stopping ECS must not reset it. See [native persistence](../../../docs/guide/native-ec-persistence.md).
 
 ## 6. Export the exact application envelope
 
