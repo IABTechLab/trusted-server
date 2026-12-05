@@ -1,0 +1,449 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { log } from '../../src/core/log';
+import { GppConsentCapture, type GppApi, type GppWindow } from '../../src/shared/gpp_capture';
+import { cmp, ready, type Callback } from '../helpers/gpp_cmp';
+
+describe('GPP API capture', () => {
+  const target = window as GppWindow;
+  let capture: GppConsentCapture;
+  let onConsent: ReturnType<typeof vi.fn>;
+  let onUnavailable: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    delete target.__gpp;
+    onConsent = vi.fn();
+    onUnavailable = vi.fn();
+    capture = new GppConsentCapture(target, onConsent, onUnavailable);
+  });
+
+  afterEach(() => {
+    capture.stop();
+    delete target.__gpp;
+    vi.useRealTimers();
+  });
+
+  it('does not re-ping active capture for resource events but preserves explicit refresh', () => {
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    capture.start();
+    const attempts = vi.mocked(vendor.api).mock.calls.length;
+    document.dispatchEvent(new Event('load'));
+    document.dispatchEvent(new Event('DOMContentLoaded'));
+    expect(vendor.api).toHaveBeenCalledTimes(attempts);
+    capture.refresh();
+    expect(vi.mocked(vendor.api).mock.calls.length).toBeGreaterThan(attempts);
+  });
+
+  it.each(['ping', 'subscription'])(
+    'keeps replacement capture after the previous API throws during %s',
+    (phase) => {
+      const replacement = cmp(ready('synthetic-replacement-gpp'));
+      target.__gpp = (command, callback) => {
+        if (command === 'ping') {
+          if (phase === 'ping') {
+            target.__gpp = replacement.api;
+            throw new Error('synthetic retired ping failure');
+          }
+          callback(ready(), true);
+        } else if (command === 'addEventListener') {
+          callback({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+          target.__gpp = replacement.api;
+          throw new Error('synthetic retired subscription failure');
+        }
+      };
+      capture.start();
+      expect(onConsent).toHaveBeenLastCalledWith({
+        gppString: 'synthetic-replacement-gpp',
+        applicableSections: [7],
+      });
+      expect(
+        onUnavailable,
+        'a retired command cannot invalidate its replacement'
+      ).not.toHaveBeenCalled();
+      expect(replacement.listeners.size).toBe(1);
+    }
+  );
+
+  it('keeps a listener accepted by the replacement while its forwarding stub unwinds', () => {
+    const replacement = cmp(ready('synthetic-transferred-gpp'));
+    target.__gpp = (command, callback) => {
+      if (command === 'ping') callback(ready(), true);
+      else if (command === 'addEventListener') {
+        target.__gpp = replacement.api;
+        replacement.api('addEventListener', callback);
+        throw new Error('synthetic retired forwarding stub failure');
+      }
+    };
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-transferred-gpp',
+      applicableSections: [7],
+    });
+    expect(
+      onUnavailable,
+      'an accepted transferred registration owns the reading'
+    ).not.toHaveBeenCalled();
+    expect(replacement.listeners.size).toBe(1);
+    capture.stop();
+    expect(replacement.listeners.size).toBe(0);
+    expect(
+      vi.mocked(replacement.api).mock.calls.filter(([command]) => command === 'removeEventListener')
+    ).toHaveLength(1);
+  });
+
+  it('warns once per failed API across lifecycle retries and A-to-B-to-A replacement', () => {
+    const warning = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const first = vi.fn(() => {
+      throw new Error('synthetic first CMP unavailable');
+    });
+    const second = vi.fn(() => {
+      throw new Error('synthetic second CMP unavailable');
+    });
+    try {
+      target.__gpp = first;
+      capture.start();
+      capture.discover(true);
+      capture.discover(true);
+      target.__gpp = second;
+      target.__gpp = first;
+      capture.discover(true);
+      expect(first).toHaveBeenCalledTimes(5);
+      expect(second).toHaveBeenCalledOnce();
+      expect(warning).toHaveBeenCalledTimes(2);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('uses callback ping and listener registration rather than unsupported getGPPData', () => {
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+    expect(vendor.listeners.size).toBe(1);
+    expect(vi.mocked(vendor.api).mock.calls.map(([command]) => command)).not.toContain(
+      'getGPPData'
+    );
+  });
+
+  it('captures an API published long after the old startup retry without polling', () => {
+    vi.useFakeTimers();
+    capture.start();
+    vi.advanceTimersByTime(60_000);
+    expect(onConsent).not.toHaveBeenCalled();
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not publish a grant when the event subscription failed', () => {
+    target.__gpp = (command, callback) => {
+      if (command === 'addEventListener') callback(undefined, false);
+      if (command === 'ping') callback(ready(), true);
+    };
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).toHaveBeenCalled();
+  });
+
+  it('requires the registration data flag, not just a successful command', () => {
+    target.__gpp = (command, callback) => {
+      if (command === 'addEventListener')
+        callback({ eventName: 'listenerRegistered', listenerId: 0, data: false }, true);
+      if (command === 'ping') callback(ready(), true);
+    };
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).toHaveBeenCalled();
+  });
+
+  it('preserves the window receiver when invoking the publisher API', () => {
+    const vendor = cmp();
+    const receivers: unknown[] = [];
+    target.__gpp = function (this: unknown, ...args) {
+      receivers.push(this);
+      vendor.api(...args);
+    };
+    capture.start();
+    capture.stop();
+    expect(receivers.length).toBeGreaterThan(0);
+    expect(receivers.every((receiver) => receiver === window)).toBe(true);
+  });
+
+  it('reports a not-applicable section list as unavailable, not as a decision', () => {
+    const vendor = cmp(ready('DBABMA~-1', [-1]));
+    target.__gpp = vendor.api;
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).toHaveBeenCalled();
+  });
+
+  it('waits for real readiness rather than accepting an unready snapshot', () => {
+    const vendor = cmp({ ...ready(), signalStatus: 'not ready' });
+    target.__gpp = vendor.api;
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
+    vendor.change(ready(), 'signalStatus');
+    expect(onConsent).toHaveBeenCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+    expect(onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it('captures same-tab restrictive changes without focus or reload', () => {
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    capture.start();
+    vendor.change(ready('synthetic-gpp-opt-out', [7, 22]));
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-opt-out',
+      applicableSections: [7, 22],
+    });
+  });
+
+  it('reports unavailable state instead of keeping an earlier permissive snapshot', () => {
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    capture.start();
+    onConsent.mockClear();
+    onUnavailable.mockClear();
+    vendor.change(ready('', []));
+    expect(onUnavailable).toHaveBeenCalledOnce();
+    expect(onConsent).not.toHaveBeenCalled();
+  });
+
+  it('keeps the last decision when a ready CMP transitions to not ready', () => {
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    capture.start();
+    onConsent.mockClear();
+    onUnavailable.mockClear();
+    vendor.change({ ...ready(), signalStatus: 'not ready' });
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...ready(), gppString: '' },
+    { ...ready(), gppString: 'synthetic-grant; Path=/' },
+    { ...ready(), gppString: 'synthetic-grant\n' },
+    { ...ready(), applicableSections: [70000] },
+    { ...ready(), applicableSections: ['7'] },
+    { ...ready(), applicableSections: [7.5] },
+    { ...ready(), applicableSections: [] },
+    { ...ready(), applicableSections: [-1] },
+    { ...ready(), applicableSections: undefined },
+  ])('does not accept malformed API consent data: %j', (state) => {
+    target.__gpp = cmp(state).api;
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).toHaveBeenCalled();
+  });
+
+  it('transfers a queued stub subscription without registering twice', () => {
+    const queued: Array<[string, Callback, number | undefined]> = [];
+    target.__gpp = (command, callback, parameter) => queued.push([command, callback, parameter]);
+    capture.start();
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    for (const [command, callback, parameter] of queued) vendor.api(command, callback, parameter);
+    expect(vendor.listeners.size).toBe(1);
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+  });
+
+  it('handles the synchronous acknowledgment in the published 1.1 stub without granting from it', () => {
+    target.__gpp = (command) => {
+      if (command === 'ping') return { ...ready(), cmpStatus: 'stub' };
+      if (command === 'addEventListener')
+        return { eventName: 'listenerRegistered', listenerId: 1, data: true };
+    };
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
+    target.__gpp = cmp().api;
+    expect(onConsent).toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it('waits without reporting unavailable while listener registration is pending', () => {
+    let listener: Callback | undefined;
+    target.__gpp = (command, callback) => {
+      if (command === 'ping') callback(ready(), true);
+      if (command === 'addEventListener') listener = callback;
+    };
+    capture.start();
+    expect(onConsent).not.toHaveBeenCalled();
+    expect(onUnavailable).not.toHaveBeenCalled();
+    listener!({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+    expect(onConsent).toHaveBeenCalledOnce();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+    expect(onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it('hands off a pending stub subscription to the real CMP without reporting unavailable', () => {
+    const queued: Array<[string, Callback, number | undefined]> = [];
+    target.__gpp = (command, callback, parameter) => {
+      if (command === 'ping') {
+        callback({ ...ready(), cmpStatus: 'stub', signalStatus: 'not ready' }, true);
+      } else {
+        queued.push([command, callback, parameter]);
+      }
+    };
+    capture.start();
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    for (const [command, callback, parameter] of queued) vendor.api(command, callback, parameter);
+    expect(onUnavailable).not.toHaveBeenCalled();
+    expect(vendor.listeners.size).toBe(1);
+    expect(onConsent).toHaveBeenCalledOnce();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+  });
+
+  it.each(['stub', 'loading', 'error'] as const)(
+    'waits without reporting unavailable when GPP 1.0 cmpStatus is %s',
+    (initialStatus) => {
+      let cmpStatus: string = initialStatus;
+      let listener: Callback | undefined;
+      const getGppData = vi.fn(() => ({
+        gppString: 'synthetic-legacy-gpp',
+        applicableSections: [7],
+      }));
+      target.__gpp = (command, callback) => {
+        if (command === 'ping') return { gppVersion: '1.0', cmpStatus };
+        if (command === 'getGPPData') return getGppData();
+        if (command === 'addEventListener') {
+          listener = callback;
+          return { eventName: 'listenerRegistered', listenerId: 1, data: true };
+        }
+      };
+      capture.start();
+      expect(onConsent).not.toHaveBeenCalled();
+      expect(onUnavailable).not.toHaveBeenCalled();
+      expect(getGppData).not.toHaveBeenCalled();
+      cmpStatus = 'loaded';
+      listener!({ eventName: 'cmpStatus' });
+      expect(onConsent).toHaveBeenCalledOnce();
+      expect(onConsent).toHaveBeenLastCalledWith({
+        gppString: 'synthetic-legacy-gpp',
+        applicableSections: [7],
+      });
+      expect(onUnavailable).not.toHaveBeenCalled();
+    }
+  );
+
+  it('uses synchronous API 1.0 getGPPData only after discovering that version', () => {
+    let state = { gppString: 'synthetic-legacy-gpp', applicableSections: [7] };
+    let listener: Callback | undefined;
+    target.__gpp = (command, callback) => {
+      if (command === 'ping') return { gppVersion: '1.0', cmpStatus: 'loaded' };
+      if (command === 'getGPPData') return state;
+      if (command === 'addEventListener') {
+        listener = callback;
+        return { eventName: 'listenerRegistered', listenerId: 1, data: true };
+      }
+    };
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith(state);
+    state = { gppString: 'synthetic-legacy-opt-out', applicableSections: [7] };
+    listener!({ eventName: 'sectionChange' });
+    expect(onConsent).toHaveBeenLastCalledWith(state);
+  });
+
+  it('discards an older ping callback after a newer decision event', () => {
+    const pending: Callback[] = [];
+    let listener: Callback | undefined;
+    target.__gpp = (command, callback) => {
+      if (command === 'ping') pending.push(callback);
+      if (command === 'addEventListener') {
+        listener = callback;
+        callback({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+      }
+    };
+    capture.start();
+    pending[0](ready(), true);
+    const obsolete = pending[1];
+    listener!({ eventName: 'sectionChange' }, true);
+    pending[2](ready('synthetic-current-opt-out'), true);
+    obsolete(ready('synthetic-obsolete-allow'), true);
+    expect(onConsent).toHaveBeenCalledOnce();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-current-opt-out',
+      applicableSections: [7],
+    });
+  });
+
+  it('removes the old listener when an installed CMP API is replaced', () => {
+    const old = cmp();
+    const next = cmp(ready('synthetic-current-gpp'));
+    target.__gpp = old.api;
+    capture.start();
+    target.__gpp = next.api;
+    expect(old.listeners.size).toBe(0);
+    expect(next.listeners.size).toBe(1);
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-current-gpp',
+      applicableSections: [7],
+    });
+    old.change(ready('synthetic-stale-gpp'));
+    expect(onConsent).not.toHaveBeenLastCalledWith({
+      gppString: 'synthetic-stale-gpp',
+      applicableSections: [7],
+    });
+  });
+
+  it('keeps the publisher API identity and descriptor semantics after disposal', () => {
+    const vendor = cmp();
+    capture.start();
+    target.__gpp = vendor.api;
+    capture.stop();
+    expect(vendor.listeners.size).toBe(0);
+    expect(target.__gpp).toBe(vendor.api);
+    expect(Object.getOwnPropertyDescriptor(target, '__gpp')).toMatchObject({
+      value: vendor.api,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+  });
+
+  it('observes SDK replacement through a custom accessor at resource completion', () => {
+    let published: GppApi | undefined = undefined;
+    const getter = () => published;
+    Object.defineProperty(target, '__gpp', { configurable: true, get: getter });
+    capture.start();
+    published = cmp().api;
+    document.dispatchEvent(new Event('load'));
+    expect(onConsent).toHaveBeenCalled();
+    expect(Object.getOwnPropertyDescriptor(target, '__gpp')?.get).toBe(getter);
+  });
+
+  it('leaves a publisher custom accessor intact', () => {
+    const vendor = cmp();
+    const getter = () => vendor.api;
+    Object.defineProperty(target, '__gpp', { configurable: true, get: getter });
+    capture.start();
+    expect(Object.getOwnPropertyDescriptor(target, '__gpp')?.get).toBe(getter);
+    expect(onConsent).toHaveBeenCalled();
+    capture.stop();
+    expect(Object.getOwnPropertyDescriptor(target, '__gpp')?.get).toBe(getter);
+  });
+});

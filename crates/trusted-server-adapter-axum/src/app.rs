@@ -116,9 +116,10 @@ impl AppState {
             .expect("should uniquely own the initializing identity app")
             .bind_record_store(Arc::new(store));
         // Native persistence arrives after the registry is built; advertise it
-        // so the Sourcepoint module enables consent sync.
+        // so the browser consent writer, Sourcepoint or the EC route, turns on.
         self.registry = Arc::new(
-            IntegrationRegistry::clone(&self.registry).with_identity_graph_available(true),
+            IntegrationRegistry::clone(&self.registry)
+                .with_identity_graph_available(self.identity.identity_graph().is_some()),
         );
     }
 

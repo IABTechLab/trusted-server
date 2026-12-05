@@ -388,8 +388,9 @@ The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
 Fastly conformance tests POST each case through their real routes. An empty
 client snapshot makes no call; the fixture also covers a server-only `{}` POST.
-The `window.__tsjs_prebid.ecRoute` injection is still owed by the browser
-consent script work in #1622; this PR supplies the server contract.
+In Prebid identity mode, the server injects this route as
+`window.__tsjs_prebid.ecRoute`; see
+[Consent reporting to the EC route](./integrations/prebid.md#consent-reporting-to-the-ec-route).
 
 With consent and no EC, the app creates the record before setting `ts-ec`.
 SharedID and mirror cookies follow their existing consent, configuration and
