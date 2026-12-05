@@ -986,7 +986,12 @@ a slower lookup dispatched before it cannot restore the source.
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
 while the state is still held. A failing refresh is retried on later
-navigations, bounded only by `rate_limit_per_hour`.
+navigations, bounded only by `rate_limit_per_hour`. A failing lookup is the
+same: a timeout, a transport error or any non-`2xx` reply, `429` and `5xx`
+included, leaves nothing behind, so the next navigation that finds the source
+due calls the vendor again. Trusted Server does not read `Retry-After` or back
+off, and `rate_limit_per_hour` counts lookups per EC hash, not per vendor, so it
+does not slow the calls during a vendor-wide outage or quota breach.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; no cookie is set.
