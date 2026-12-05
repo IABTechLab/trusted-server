@@ -3,13 +3,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
-use edgezero_core::http::{HeaderValue, Response};
+use edgezero_core::http::{HeaderValue, Response, StatusCode};
 use edgezero_core::middleware::{Middleware, Next};
 use trusted_server_core::auth::enforce_basic_auth;
-use trusted_server_core::constants::HEADER_X_GEO_INFO_AVAILABLE;
+use trusted_server_core::constants::{
+    HEADER_X_GEO_CITY, HEADER_X_GEO_CONTINENT, HEADER_X_GEO_COORDINATES, HEADER_X_GEO_COUNTRY,
+    HEADER_X_GEO_INFO_AVAILABLE, HEADER_X_GEO_METRO_CODE, HEADER_X_GEO_REGION,
+};
 use trusted_server_core::error::{handler_error_response, http_error};
 use trusted_server_core::http_util::sanitize_trusted_client_ip_headers;
+use trusted_server_core::platform::GeoInfo;
 use trusted_server_core::settings::Settings;
+
+use crate::platform::geo_from_outcome;
 
 // ---------------------------------------------------------------------------
 // SanitizeRequestMiddleware
@@ -53,8 +59,10 @@ impl Middleware for SanitizeRequestMiddleware {
 
 /// Response-finalization middleware: injects all standard TS response headers.
 ///
-/// Geo lookup is unavailable in the Axum dev server — `X-Geo-Info-Available: false`
-/// is always emitted. `X-TS-Version` carries the compiled-in git version. The
+/// Geo headers reflect the same immutable managed outcome used by handlers,
+/// without resolving the provider during finalization. Missing detail is omitted.
+/// 401 responses carry no Geo (see [`resolve_geo_for_response`]).
+/// `X-TS-Version` carries the compiled-in git version. The
 /// Fastly-specific headers (`X-TS-Fastly-Version`, `X-TS-ENV`) are skipped
 /// because the corresponding env vars are not set in a local dev context.
 ///
@@ -76,12 +84,31 @@ impl FinalizeResponseMiddleware {
 #[async_trait(?Send)]
 impl Middleware for FinalizeResponseMiddleware {
     async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        let geo = geo_from_outcome(ctx.geo());
         let mut response = match next.run(ctx).await {
             Ok(response) => response,
             Err(error) => handler_error_response(error)?,
         };
-        apply_finalize_headers(&self.settings, &mut response);
+        let geo = resolve_geo_for_response(&response, geo.as_ref());
+        apply_finalize_headers(&self.settings, geo, &mut response);
         Ok(response)
+    }
+}
+
+/// The geo a response's headers report: none for a 401, the request's `geo` otherwise.
+///
+/// Authentication rejections (401) carry no geo, so geo data never reaches an
+/// unauthenticated caller. The rule applies by status, so origin-forwarded and
+/// handler-produced 401s are covered as well as [`AuthMiddleware`] challenges.
+/// This matches the Fastly adapter's rule of the same name.
+pub(crate) fn resolve_geo_for_response<'geo>(
+    response: &Response,
+    geo: Option<&'geo GeoInfo>,
+) -> Option<&'geo GeoInfo> {
+    if response.status() == StatusCode::UNAUTHORIZED {
+        None
+    } else {
+        geo
     }
 }
 
@@ -126,16 +153,34 @@ impl Middleware for AuthMiddleware {
 
 /// Applies standard Trusted Server response headers to the given response.
 ///
-/// Unlike the Fastly variant, geo is always unavailable so `X-Geo-Info-Available: false`
-/// is unconditionally emitted, followed by the compiled-in `X-TS-Version`.
-/// Fastly-specific headers are omitted.
+/// Clear stale upstream geographic headers, then emit only detail present in
+/// the request snapshot. Fastly-specific headers are omitted.
 /// Operator-configured `settings.response_headers` are applied last (with the
 /// shared cookie cache-privacy hardening) and can override any managed header.
-pub(crate) fn apply_finalize_headers(settings: &Settings, response: &mut Response) {
-    response.headers_mut().insert(
+pub(crate) fn apply_finalize_headers(
+    settings: &Settings,
+    geo: Option<&GeoInfo>,
+    response: &mut Response,
+) {
+    for name in [
+        HEADER_X_GEO_CITY,
+        HEADER_X_GEO_COUNTRY,
+        HEADER_X_GEO_CONTINENT,
+        HEADER_X_GEO_COORDINATES,
+        HEADER_X_GEO_METRO_CODE,
+        HEADER_X_GEO_REGION,
         HEADER_X_GEO_INFO_AVAILABLE,
-        HeaderValue::from_static("false"),
-    );
+    ] {
+        response.headers_mut().remove(name);
+    }
+    if let Some(geo) = geo {
+        geo.set_response_headers(response);
+    } else {
+        response.headers_mut().insert(
+            HEADER_X_GEO_INFO_AVAILABLE,
+            HeaderValue::from_static("false"),
+        );
+    }
 
     trusted_server_core::version_header::apply_git_version_header(response);
 
@@ -163,7 +208,7 @@ mod tests {
 
     use edgezero_core::body::Body;
     use edgezero_core::context::RequestContext;
-    use edgezero_core::http::{Method, StatusCode, request_builder, response_builder};
+    use edgezero_core::http::{Method, request_builder, response_builder};
     use edgezero_core::middleware::Next;
     use edgezero_core::params::PathParams;
     use futures::executor::block_on;
@@ -220,7 +265,7 @@ mod tests {
         let mut response = empty_response();
         let capture = LogCapture::start();
 
-        apply_finalize_headers(&settings, &mut response);
+        apply_finalize_headers(&settings, None, &mut response);
 
         let skipped = capture
             .take_warnings()
@@ -242,7 +287,7 @@ mod tests {
         let settings = settings_with_response_headers(vec![]);
         let mut response = empty_response();
 
-        apply_finalize_headers(&settings, &mut response);
+        apply_finalize_headers(&settings, None, &mut response);
 
         assert_eq!(
             response
@@ -260,7 +305,7 @@ mod tests {
             settings_with_response_headers(vec![("X-Geo-Info-Available", "operator-override")]);
         let mut response = empty_response();
 
-        apply_finalize_headers(&settings, &mut response);
+        apply_finalize_headers(&settings, None, &mut response);
 
         assert_eq!(
             response
@@ -277,7 +322,7 @@ mod tests {
         let settings = settings_with_response_headers(vec![("X-Custom-Header", "custom-value")]);
         let mut response = empty_response();
 
-        apply_finalize_headers(&settings, &mut response);
+        apply_finalize_headers(&settings, None, &mut response);
 
         assert_eq!(
             response
@@ -287,6 +332,79 @@ mod tests {
             Some("custom-value"),
             "should apply operator-configured response headers"
         );
+    }
+
+    #[test]
+    fn partial_geo_emits_no_invented_or_stale_detail() {
+        let settings = settings_with_response_headers(vec![]);
+        let mut response = empty_response();
+        response
+            .headers_mut()
+            .insert("x-geo-coordinates", HeaderValue::from_static("0,0"));
+        response
+            .headers_mut()
+            .insert("x-geo-city", HeaderValue::from_static("stale-origin-city"));
+        let geo = GeoInfo::country_region("US", Some("CA".to_owned()));
+        apply_finalize_headers(&settings, Some(&geo), &mut response);
+        assert_eq!(response.headers()["x-geo-info-available"], "true");
+        assert_eq!(response.headers()["x-geo-country"], "US");
+        assert_eq!(response.headers()["x-geo-region"], "CA");
+        for name in [
+            "x-geo-coordinates",
+            "x-geo-city",
+            "x-geo-continent",
+            "x-geo-metro-code",
+        ] {
+            assert!(
+                !response.headers().contains_key(name),
+                "should omit unavailable detail"
+            );
+        }
+        apply_finalize_headers(&settings, None, &mut response);
+        assert_eq!(response.headers()["x-geo-info-available"], "false");
+        assert!(!response.headers().contains_key("x-geo-country"));
+        assert!(!response.headers().contains_key("x-geo-region"));
+    }
+
+    #[test]
+    fn withholds_geo_from_a_401_and_keeps_it_on_other_statuses() {
+        let settings = settings_with_response_headers(vec![]);
+        let geo = GeoInfo::country_region("US", Some("CA".to_owned()));
+
+        let mut unauthorized = empty_response();
+        *unauthorized.status_mut() = StatusCode::UNAUTHORIZED;
+        let resolved = resolve_geo_for_response(&unauthorized, Some(&geo));
+        assert!(
+            resolved.is_none(),
+            "should withhold the request geo from a 401"
+        );
+        apply_finalize_headers(&settings, resolved, &mut unauthorized);
+        assert_eq!(
+            unauthorized.headers()["x-geo-info-available"],
+            "false",
+            "should report geo unavailable on a 401"
+        );
+        for name in ["x-geo-country", "x-geo-region"] {
+            assert!(
+                !unauthorized.headers().contains_key(name),
+                "should omit {name} from a 401"
+            );
+        }
+
+        for status in [
+            StatusCode::OK,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let mut response = empty_response();
+            *response.status_mut() = status;
+            assert_eq!(
+                resolve_geo_for_response(&response, Some(&geo)),
+                Some(&geo),
+                "should keep the request geo on a {status} response"
+            );
+        }
     }
 
     #[test]
@@ -401,7 +519,7 @@ mod tests {
     #[test]
     fn emits_git_version_header() {
         let mut response = empty_response();
-        apply_finalize_headers(&settings_with_response_headers(vec![]), &mut response);
+        apply_finalize_headers(&settings_with_response_headers(vec![]), None, &mut response);
         assert_eq!(
             response
                 .headers()

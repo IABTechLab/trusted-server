@@ -872,6 +872,32 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
     );
 }
 
+#[test]
+fn trace_page_reports_the_checked_forwarded_client() {
+    let mut fixture = Prepared::new("http://127.0.0.1:9");
+    fixture.data["integrations"]["gpt_diagnostics"] =
+        json!({ "enabled": true, "trace_page_enabled": true });
+    fixture.publish();
+    let mut app = fixture.spawn(true);
+    app.ready();
+    // Managed ingress trusts the loopback gateway, so the checked client is
+    // the address it forwards, as every other handler sees it.
+    let response = client()
+        .get(format!("{}/_ts/trace", app.base_url()))
+        .header("forwarded", "for=198.51.100.24;proto=http")
+        .send()
+        .expect("should request the trace page through the trusted gateway");
+    let body = successful_body(response);
+    assert!(
+        body.contains("198.51.100.0/24"),
+        "should show the forwarded client masked: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.0/24"),
+        "should not show the gateway peer as the client: {body}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn production_sigterm_drains_the_admitted_publisher_response() {

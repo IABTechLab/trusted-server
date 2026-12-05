@@ -27,7 +27,7 @@ use trusted_server_core::constants::{
 };
 use trusted_server_core::edge_app::synthesized_response_headers;
 use trusted_server_core::error::{handler_error_response, http_error};
-use trusted_server_core::geo::GeoInfo;
+use trusted_server_core::geo::{GeoInfo, remove_geo_detail_headers};
 use trusted_server_core::response_privacy::{
     apply_response_headers_with_cache_privacy, warn_skipped_operator_response_headers,
 };
@@ -201,6 +201,7 @@ pub(crate) fn apply_finalize_headers(
     if let Some(geo) = geo_info {
         geo.set_response_headers(response);
     } else {
+        remove_geo_detail_headers(response.headers_mut());
         response.headers_mut().insert(
             HEADER_X_GEO_INFO_AVAILABLE,
             HeaderValue::from_static("false"),
@@ -479,6 +480,21 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("false"),
             "should set X-Geo-Info-Available: false when no geo info is available"
+        );
+    }
+
+    #[test]
+    fn strips_origin_geo_detail_when_no_geo_info() {
+        let settings = settings_with_response_headers(vec![]);
+        let mut response =
+            response_with_headers(&[("x-geo-country", "FR"), ("x-geo-city", "Example City")]);
+
+        apply_finalize_headers(&settings, None, &mut response);
+
+        assert!(
+            response.headers().get("x-geo-country").is_none()
+                && response.headers().get("x-geo-city").is_none(),
+            "should not keep the origin's location when the request has no geo"
         );
     }
 
@@ -981,12 +997,14 @@ mod tests {
 
     fn sample_geo(city: &str) -> GeoInfo {
         GeoInfo {
-            city: city.to_owned(),
+            city: Some(city.to_owned()),
             country: "US".to_owned(),
-            continent: "NorthAmerica".to_owned(),
-            latitude: 37.7749,
-            longitude: -122.4194,
-            metro_code: 807,
+            continent: Some("NorthAmerica".to_owned()),
+            coordinates: Some(trusted_server_core::platform::GeoCoordinates {
+                latitude: 37.7749,
+                longitude: -122.4194,
+            }),
+            metro_code: Some(807),
             region: Some("CA".to_owned()),
             asn: None,
         }
