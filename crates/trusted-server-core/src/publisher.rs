@@ -85,6 +85,7 @@ use crate::platform::{
     ClientInfo, GeoInfo, RuntimeServices, VarySpec, contains_publisher_esi_directive,
 };
 use crate::price_bucket::{PriceGranularity, price_bucket};
+use crate::reserved_path::reaches_reserved_path;
 use crate::response_header_rewrite::{OriginHeaderRewrite, rewrite_origin_urls_in_headers};
 use crate::response_privacy::{
     apply_inactive_ad_stack_browser_cache_policy, cache_control_forbids_shared_storage,
@@ -4444,81 +4445,15 @@ fn origin_fetch_error(error: EdgeError) -> Report<TrustedServerError> {
 /// Path of the namespace Trusted Server owns on every publisher host.
 const TRUSTED_SERVER_NAMESPACE: &[u8] = b"/_ts";
 
-/// Maximum percent-decoding rounds [`reaches_trusted_server_namespace`] applies.
-///
-/// Bounds the work a `%25`-chained path can force while still reaching the
-/// fixed point of any separator encoding a proxy chain would plausibly decode.
-const MAX_NAMESPACE_DECODE_ROUNDS: usize = 4;
-
 /// Returns whether `path` is [`TRUSTED_SERVER_NAMESPACE`] itself or lies
-/// beneath it, as sent or after any bounded number of percent-decoding rounds.
+/// beneath it, in any form a later hop may act on.
 ///
-/// A proxy or origin may decode the path, so `/%5Fts/x` and `/_ts%2Fx` are
-/// judged by what they decode to, and `/_ts%252Fx` by its second decoding.
-/// Each form is also judged with its dot segments resolved and its empty
-/// segments dropped. The outbound request builder resolves `.` and `..`
-/// (including `%2e` spellings) before the request leaves for the origin, and
-/// many origins merge repeated slashes, so `/x/../_ts/y`, `/x/%2e%2e/_ts/y`
-/// and `//_ts/y` all reach `/_ts/y` there.
-/// Decoding works on bytes, so an escape elsewhere in the path that is not
-/// valid UTF-8 does not hide the prefix. Publisher paths that only look
-/// similar, such as `/_tsx`, `/_ts-foo`, and `/articles/_ts/x`, do not match.
+/// See [`reaches_reserved_path`] for the forms judged: `/%5Fts/x`,
+/// `/_ts%252Fx`, `/x/../_ts/x` and `//_ts/x` all match. Publisher paths that
+/// only look similar, such as `/_tsx`, `/_ts-foo`, and `/articles/_ts/x`, do
+/// not.
 fn reaches_trusted_server_namespace(path: &str) -> bool {
-    let mut current = Cow::Borrowed(path.as_bytes());
-    for _ in 0..MAX_NAMESPACE_DECODE_ROUNDS {
-        if is_trusted_server_namespace(&current)
-            || normalize_segments(&current)
-                .is_some_and(|resolved| is_trusted_server_namespace(&resolved))
-        {
-            return true;
-        }
-        if !current.contains(&b'%') {
-            return false;
-        }
-        let decoded = urlencoding::decode_binary(&current).into_owned();
-        // Remaining `%` sequences that are not escapes make this a fixed point.
-        if decoded == *current {
-            return false;
-        }
-        current = Cow::Owned(decoded);
-    }
-    is_trusted_server_namespace(&current)
-        || normalize_segments(&current)
-            .is_some_and(|resolved| is_trusted_server_namespace(&resolved))
-}
-
-/// Returns `path` with its `.` and `..` segments resolved and its empty
-/// segments dropped, or `None` when it has neither.
-///
-/// Mirrors the dot-segment removal a URL parser applies to a path and the
-/// slash merging many origins apply, so the namespace check sees the path the
-/// origin will serve.
-fn normalize_segments(path: &[u8]) -> Option<Vec<u8>> {
-    let needs_normalizing =
-        |segment: &[u8]| segment.is_empty() || segment == b"." || segment == b"..";
-    if !path
-        .split(|byte| *byte == b'/')
-        .skip(1)
-        .any(needs_normalizing)
-    {
-        return None;
-    }
-    let mut segments: Vec<&[u8]> = Vec::new();
-    for segment in path.split(|byte| *byte == b'/').skip(1) {
-        match segment {
-            b"" | b"." => {}
-            b".." => {
-                segments.pop();
-            }
-            _ => segments.push(segment),
-        }
-    }
-    let mut resolved = Vec::with_capacity(path.len());
-    for segment in segments {
-        resolved.push(b'/');
-        resolved.extend_from_slice(segment);
-    }
-    Some(resolved)
+    reaches_reserved_path(path, is_trusted_server_namespace)
 }
 
 /// Returns whether `path`, as given, is [`TRUSTED_SERVER_NAMESPACE`] itself or
