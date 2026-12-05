@@ -614,13 +614,12 @@ Integration-owned allocations are outside the framework's bound.
 **Usage**:
 
 - On **buffered adapters without async HTML processing** (Axum, Cloudflare, Spin)
-  it caps the _decoded,
-  post-rewrite_ output buffer for a publisher response processed in full. It
-  also bounds how much decoded gzip output may sit in the heap at any one
-  moment, so a decompression bomb is rejected mid-decode rather than after its
-  full expansion. That second bound is per-step, not a total: a gzip-encoded
-  response passes or fails on the same post-rewrite output size as the identity,
-  deflate and brotli versions of the same body.
+  it caps the _decoded, post-rewrite_ output buffer for a publisher response
+  processed in full. The decoder also charges a cumulative total of _decoded_
+  input against the adapter's input cap (see the Axum, Cloudflare and Spin item
+  below), so a decompression bomb is rejected mid-decode rather than after its
+  full expansion. A compressed response whose decoded size exceeds that input
+  cap fails even when the rewrite would shrink it below this value.
 - On the **Fastly streaming path** the origin body is preserved as a stream, so
   the same value caps the stream twice over: the cumulative _raw_ (still
   compressed) bytes pulled from origin, and the cumulative _decoded_ bytes
