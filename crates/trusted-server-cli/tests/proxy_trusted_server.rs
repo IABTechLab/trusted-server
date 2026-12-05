@@ -61,6 +61,8 @@ async fn serve_trusted_server(origin: &str, trust: bool) -> AxumTestServer {
             "proxy_secret": "fictional-proxy-signing-secret-0123456789"
         },
         "ec": {"passphrase": "fictional-ec-passphrase-0123456789"},
+        // The creative fixture listens on loopback, which an open proxy refuses.
+        "proxy": {"allowed_domains": ["127.0.0.1", "*.example.com"]},
         "integrations": {
             "gpt_diagnostics": {"enabled": true, "trace_page_enabled": true}
         }

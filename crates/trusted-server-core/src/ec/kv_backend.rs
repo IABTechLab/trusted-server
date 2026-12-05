@@ -2,9 +2,9 @@
 //!
 //! [`super::kv::KvIdentityGraph`] owns all identity-graph business logic
 //! (CAS retry loops, consent tombstone semantics, entry validation) and
-//! delegates raw store access to an [`EcKvStore`] implementation provided
-//! by the adapter crate (e.g. the Fastly KV Store backend in
-//! `trusted-server-adapter-fastly`).
+//! delegates raw store access to an [`EcKvStore`] implementation. In
+//! production that is [`super::record_backend::RecordEcKvStore`] over an
+//! `EdgeZero` record binding.
 //!
 //! This trait is intentionally narrow: lookup with a generation marker,
 //! conditional insert, a bounded conditional update, strong prefix listing,
