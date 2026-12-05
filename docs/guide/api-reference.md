@@ -375,7 +375,9 @@ reconstructing request cookies, including any TCF supplementary segments.
 
 The body limit is 16 KiB. TCF strings have an effective 4 KiB decoder limit;
 GPP strings are limited to 8 KiB. A posted sections array accepts at most
-32 integer IDs, each in `1..=65535`. The browser client must match this cap.
+32 integer IDs, each in `-1..=65535`: `-1` means no section applies, and `0` is
+the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
+client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
 
