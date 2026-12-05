@@ -496,6 +496,8 @@ impl KvIdentityGraph {
     /// ingestion. The caller must first apply identity, EID and vendor consent and
     /// browser opt-outs. Missing rows and tombstones are never created or revived.
     /// A conflicting write is not retried, preserving a concurrent withdrawal.
+    /// Without a readable clock nothing is written, as in finalize: a plan made
+    /// at time 0 would treat every stored UID and opt-out as live.
     ///
     /// # Errors
     ///
@@ -508,6 +510,10 @@ impl KvIdentityGraph {
         updates: &[PartnerIdUpdate],
         registry: &PartnerRegistry,
     ) -> Result<Option<KvEntry>, Report<KvWriteError>> {
+        let Some(now) = checked_current_timestamp() else {
+            log::warn!("Auction body EIDs not saved: the clock cannot be read");
+            return Ok(None);
+        };
         let Some(RowChange::Update { entry, expected }) = plan_write(&WritePlanInput {
             ec_id,
             snapshot,
@@ -515,7 +521,7 @@ impl KvIdentityGraph {
             browser_ingest: updates,
             lookups: &LookupResults::default(),
             registry,
-            now: UnixSeconds::new(current_timestamp()),
+            now: UnixSeconds::new(now),
         }) else {
             return Ok(None);
         };
