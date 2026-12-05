@@ -108,6 +108,7 @@ use trusted_server_core::auction::{
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::DEFAULT_SECRET_STORE_ID;
 use trusted_server_core::constants::ENV_FASTLY_SERVICE_VERSION;
+use trusted_server_core::ec::EcContext;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
 pub(crate) use trusted_server_core::ec::app::AfterResponseLookups;
 #[cfg(test)]
@@ -121,7 +122,6 @@ use trusted_server_core::ec::page_load::NavigationPermit;
 use trusted_server_core::ec::record_backend::{EcRecordLayout, LazyRecordEcKvStore};
 use trusted_server_core::ec::sharedid::SharedIdRequest;
 use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
-use trusted_server_core::ec::{EcContext, EidSyncSource};
 use trusted_server_core::edge_app::install_edge_policies;
 use trusted_server_core::error::{TrustedServerError, http_error, startup_error};
 use trusted_server_core::health::{ProbePreDispatchHook, StartupState};
@@ -710,10 +710,10 @@ async fn run_named_route(
         NamedRouteHandler::ClearTester => handle_clear_tester(&state.settings),
         NamedRouteHandler::Auction => {
             // A turned-off `/auction` serves no auction: `handle_auction` answers
-            // it with the turned-off `404`, so the request must not authorize EID
-            // persistence and needs no partner registry.
+            // it with the turned-off `404`, so it needs no partner registry.
+            // Body EIDs are saved by the endpoint itself; finalization ingests
+            // no EID cookies for `/auction`.
             let registry_ref = if state.orchestrator.is_enabled() {
-                ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
                 Some(state.identity.partners().as_ref())
             } else {
                 None
@@ -1496,8 +1496,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, EidSyncSource, FASTLY_PLATFORM,
-        HandlerFuture, NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
+        App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, FASTLY_PLATFORM, HandlerFuture,
+        NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
         PublisherOriginOptions, RuntimeStoreConfig, TrustedServerApp, assemble_app,
         build_orchestrator_with_plan, build_per_request_services, build_state_from_settings,
         compile_auction_plan, handle_publisher_request, load_settings_from_config_store,
@@ -1527,6 +1527,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use trusted_server_core::auction::AuctionEventBatch;
     use trusted_server_core::constants::{ENV_FASTLY_SERVICE_VERSION, HEADER_X_GEO_INFO_AVAILABLE};
+    use trusted_server_core::ec::EidSyncSource;
     use trusted_server_core::ec::app::IdentityProviders;
     use trusted_server_core::ec::coordinator::{ProviderCoordinator, RegisteredProvider};
     #[cfg(test)]
@@ -3414,7 +3415,11 @@ mod tests {
         );
 
         let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
-        assert_eq!(eid_sync_source_of(&auction), Some(EidSyncSource::Auction));
+        assert_eq!(
+            eid_sync_source_of(&auction),
+            None,
+            "should mark no browser EID ingestion for /auction, whose endpoint saves body EIDs"
+        );
 
         let mut page_bids_request = browser_request(Method::GET, "/_ts/page-bids", "empty");
         page_bids_request
@@ -5840,9 +5845,8 @@ mod tests {
     }
 
     #[test]
-    fn turned_off_auction_is_not_eligible_for_eid_persistence() {
-        // A turned-off `/auction` serves no auction, so, like a challenged
-        // request, it must not authorize EID persistence.
+    fn turned_off_auction_answers_the_local_404() {
+        // A turned-off `/auction` serves no auction.
         let mut settings = test_settings();
         settings.auction.enabled = false;
         let state = build_state_from_settings(settings)
@@ -5855,11 +5859,6 @@ mod tests {
             auction.status(),
             StatusCode::NOT_FOUND,
             "a turned-off auction should answer 404"
-        );
-        assert_eq!(
-            eid_sync_source_of(&auction),
-            None,
-            "a turned-off auction must not authorize EID persistence"
         );
         let body = auction
             .into_body()
@@ -6612,11 +6611,6 @@ mod tests {
             auction.status(),
             StatusCode::FORBIDDEN,
             "the challenge filter should short-circuit auction routing"
-        );
-        assert_eq!(
-            eid_sync_source_of(&auction),
-            None,
-            "a challenged auction must not authorize EID persistence"
         );
     }
 

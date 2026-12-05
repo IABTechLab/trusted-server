@@ -226,8 +226,9 @@ While `[auction].enabled = false`, the default, the endpoint returns `404` with
 the plain-text body `This endpoint is turned off` and
 `Cache-Control: no-store, private` instead. It answers before any body size
 or parse check, so an oversized or malformed body also gets this `404`. It
-calls no provider, emits no telemetry event and, on Fastly, records none of the
-browser's EID cookies. See [Route availability](#route-availability).
+calls no provider, emits no telemetry event and saves no body EIDs. An enabled
+`/auction` saves only body EIDs; no adapter records the browser's EID cookies
+from it. See [Route availability](#route-availability).
 
 **Request Body:**
 
