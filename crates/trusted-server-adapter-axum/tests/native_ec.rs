@@ -1109,6 +1109,54 @@ async fn identify_withdrawal_tombstones_and_expires_browser_ec() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn first_party_route_withdrawal_tombstones_and_expires_browser_ec() {
+    for path in [
+        "/first-party/click?tsurl=https%3A%2F%2Fads.example.com%2Fland",
+        "/first-party/proxy?tsurl=https%3A%2F%2Fads.example.com%2Fpixel.gif",
+        "/first-party/sign?url=https%3A%2F%2Fads.example.com%2Fpixel.gif",
+        "/.well-known/trusted-server.json",
+        "/static/tsjs=tsjs-unified.min.js",
+    ] {
+        let store = Store::default();
+        let created = call(
+            &allowed_router(store.clone()),
+            request(Method::GET, "/article", None),
+        )
+        .await;
+        let ec = ec_cookie(&created).expect("should create live record");
+        let regulated = router(
+            store.clone(),
+            Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
+        );
+        let mut withdrawal = request(Method::GET, path, Some(&format!("ts-ec={ec}")));
+        withdrawal
+            .headers_mut()
+            .insert("sec-gpc", "1".parse().expect("should request withdrawal"));
+
+        let response = call(&regulated, withdrawal).await;
+
+        assert_eq!(
+            ec_cookie(&response).as_deref(),
+            Some(""),
+            "should expire the browser EC on {path}"
+        );
+        let row: serde_json::Value = serde_json::from_slice(
+            &store
+                .lookup(&ec)
+                .await
+                .expect("should read store")
+                .expect("should retain withdrawal record")
+                .body,
+        )
+        .expect("should decode record");
+        assert_eq!(
+            row["consent"]["ok"], false,
+            "should tombstone the withdrawal on {path}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn ec_withdrawal_storage_failure_is_not_acknowledged_as_success() {
     let store = Store::default();
     let created = call(

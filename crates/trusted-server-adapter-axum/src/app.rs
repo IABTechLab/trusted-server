@@ -189,6 +189,15 @@ enum EcRoute {
     Auction,
     PageBids,
     ConsentUpdate,
+    /// Routes with no identity work of their own that still take part in the
+    /// identity lifecycle, as on Fastly, so a withdrawal they carry is applied.
+    FirstPartyProxy,
+    FirstPartyClick,
+    FirstPartySign,
+    FirstPartyProxyRebuild,
+    TrustedServerDiscovery,
+    VerifySignature,
+    Tsjs,
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +218,7 @@ async fn dispatch_fallback(
     let method = req.method().clone();
 
     if method == Method::GET && path.starts_with("/static/tsjs=") {
-        return handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SMaxageFallback);
+        return dispatch_ec_route(state, services, req, EcRoute::Tsjs).await;
     }
 
     dispatch_ec_route(state, services, req, EcRoute::Publisher).await
@@ -264,6 +273,23 @@ async fn dispatch_ec_route(
     let mut after_response = None;
     let result = match route {
         EcRoute::ConsentUpdate => Ok(state.identity.consent_update(&req)),
+        EcRoute::FirstPartyProxy => {
+            handle_first_party_proxy(&state.settings, services, &ec.context, req).await
+        }
+        EcRoute::FirstPartyClick => handle_first_party_click(&state.settings, services, req).await,
+        EcRoute::FirstPartySign => {
+            handle_first_party_proxy_sign(&state.settings, services, req).await
+        }
+        EcRoute::FirstPartyProxyRebuild => {
+            handle_first_party_proxy_rebuild(&state.settings, services, req).await
+        }
+        EcRoute::TrustedServerDiscovery => {
+            handle_trusted_server_discovery(&state.settings, services, req)
+        }
+        EcRoute::VerifySignature => handle_verify_signature(&state.settings, services, req).await,
+        EcRoute::Tsjs => {
+            handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SMaxageFallback)
+        }
         EcRoute::Auction => {
             handle_auction(
                 &state.settings,
@@ -598,10 +624,11 @@ fn named_route_handler(
             move |state, services, req| async move {
                 match handler {
                     NamedRouteHandler::TrustedServerDiscovery => {
-                        handle_trusted_server_discovery(&state.settings, &services, req)
+                        dispatch_ec_route(&state, &services, req, EcRoute::TrustedServerDiscovery)
+                            .await
                     }
                     NamedRouteHandler::VerifySignature => {
-                        handle_verify_signature(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::VerifySignature).await
                     }
                     NamedRouteHandler::CachePurgeNotSupported => {
                         // The Axum adapter has no template cache to purge. 501 rather
@@ -654,20 +681,21 @@ fn named_route_handler(
                             dispatch_ec_route(&state, &services, req, EcRoute::PageBids).await
                         }
                     }
+                    // The shared identity read supplies the consented EC
+                    // that proxy disclosure policy may forward, and these
+                    // routes finalize identity, as on Fastly.
                     NamedRouteHandler::FirstPartyProxy => {
-                        // The shared identity read supplies the consented EC
-                        // that proxy disclosure policy may forward, as on Fastly.
-                        let ec = state.identity.read_request(&services, &req)?;
-                        handle_first_party_proxy(&state.settings, &services, &ec.context, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxy).await
                     }
                     NamedRouteHandler::FirstPartyClick => {
-                        handle_first_party_click(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyClick).await
                     }
                     NamedRouteHandler::FirstPartySign => {
-                        handle_first_party_proxy_sign(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartySign).await
                     }
                     NamedRouteHandler::FirstPartyProxyRebuild => {
-                        handle_first_party_proxy_rebuild(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxyRebuild)
+                            .await
                     }
                 }
             },
