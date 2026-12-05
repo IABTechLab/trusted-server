@@ -10,7 +10,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 smoke_require_command cargo
 smoke_require_command curl
 smoke_require_command jq
-smoke_require_python
+smoke_require_command node
 smoke_require_command pgrep
 smoke_require_command ps
 
@@ -56,7 +56,7 @@ stop_app() {
                         kill -TERM "$child" 2>/dev/null || true
                     done
                 else
-                    # Our Python/CLI launcher leaves TERM at its default and
+                    # Our CLI launcher leaves TERM at its default and
                     # unblocked. Queue it before CONT so it cannot spawn next.
                     kill -TERM "$APP_PID" 2>/dev/null || true
                 fi
@@ -145,73 +145,15 @@ if [ -z "${AXUM_BINARY_PATH:-}" ]; then
     cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p trusted-server-adapter-axum
 fi
 [ -x "$AXUM_BINARY" ] || smoke_die "Axum binary not executable: $AXUM_BINARY"
-AXUM_BINARY=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$AXUM_BINARY")
+AXUM_BINARY=$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.argv[1]))' "$AXUM_BINARY")
 
 smoke_start_origin "$WORKSPACE" "$ORIGIN_PORT"
 ORIGIN_PID=$SMOKE_ORIGIN_PID
 smoke_initialize_config "$REPO_ROOT" "$WORKSPACE" "$ORIGIN_PORT" "$((BASE_PORT + 4))" "axum"
 # Rewrite only the fixture's path fields and Axum launcher. Keep its real
 # declarations, and reject syntax this bounded source editor cannot identify.
-python3 - "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml" "$REPO_ROOT" <<'PY'
-import copy
-import json
-from pathlib import Path
-import re
-import sys
-import tomllib
-
-source = Path(sys.argv[1]).read_text()
-original = tomllib.loads(source)
-expected = copy.deepcopy(original)
-replacements = {}
-
-
-def replace(table, key, value):
-    target = expected
-    for part in table:
-        target = target[part]
-    if key not in target or not isinstance(target[key], str):
-        raise SystemExit('Expected an Axum serve command and string fixture paths')
-    target[key] = value
-    replacements[(*table, key)] = value
-
-
-replace(('adapters', 'axum', 'commands'), 'serve', 'exec "$AXUM_SMOKE_BINARY"')
-repository = Path(sys.argv[3]).resolve()
-replace(('app',), 'entry', str(repository / original['app']['entry']))
-for adapter, settings in original['adapters'].items():
-    for key in ('crate', 'manifest'):
-        value = settings['adapter'][key]
-        replace(('adapters', adapter, 'adapter'), key, str(repository / value))
-
-# This editor supports ordinary, one-line table/key assignments in the tracked
-# fixture. Semantic comparison below prevents a partial or unrelated rewrite.
-table = ()
-seen = set()
-lines = []
-for line in source.splitlines(keepends=True):
-    header = re.fullmatch(r'\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?', line.rstrip('\n'))
-    if header:
-        table = tuple(header[1].split('.'))
-    assignment = re.match(r'^(\s*)([A-Za-z0-9_-]+)\s*=', line)
-    path = (*table, assignment[2]) if assignment else None
-    if path in replacements:
-        if path in seen:
-            raise SystemExit('Ambiguous Axum serve command or fixture path')
-        seen.add(path)
-        # JSON with raw Unicode supplies TOML-compatible string escapes here;
-        # the parsed whole-document equality remains the authority.
-        line = assignment[1] + assignment[2] + ' = ' + json.dumps(
-            replacements[path], ensure_ascii=False
-        ) + '\n'
-    lines.append(line)
-if seen != replacements.keys():
-    raise SystemExit('Unsupported Axum serve command or fixture path syntax')
-result = ''.join(lines)
-if tomllib.loads(result) != expected:
-    raise SystemExit('Fixture rewrite changes unrelated manifest values')
-Path(sys.argv[2]).write_text(result)
-PY
+node "$REPO_ROOT/scripts/smoke-axum-manifest.mjs" \
+    "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml" "$REPO_ROOT"
 (
     cd "$WORKSPACE"
     "$SMOKE_TS_BIN" config push \
@@ -288,18 +230,19 @@ run_case() {
         APP_GROUP_FILE="$WORKSPACE/$case_name.process-group"
         local serve_binary
         serve_binary=$(cd "$(dirname "$SMOKE_TS_BIN")" && pwd -P)/$(basename "$SMOKE_TS_BIN")
+        # Own the launcher and its server descendants as one process group:
+        # with job control on, this background job leads a new group.
+        set -m
+        # The launcher records its own group, then execs the CLI in place.
         (
             cd "$WORKSPACE"
-            # Own the launcher and its server descendants as one process group.
-            exec "${env_args[@]}" "AXUM_SMOKE_BINARY=$AXUM_BINARY" python3 -c \
-                'import os, sys
-os.setsid()
-with open(sys.argv[1], "w") as receipt:
-    receipt.write(str(os.getpgrp()))
-os.execv(sys.argv[2], sys.argv[2:])' \
-                "$APP_GROUP_FILE" "$serve_binary" serve --adapter axum
+            # shellcheck disable=SC2016 # the inner shell expands these
+            exec "${env_args[@]}" "AXUM_SMOKE_BINARY=$AXUM_BINARY" sh -c \
+                'ps -o pgid= -p "$$" | tr -d "[:space:]" >"$1"; shift; exec "$@"' \
+                sh "$APP_GROUP_FILE" "$serve_binary" serve --adapter axum
         ) >"$log_path" 2>&1 &
         APP_PID=$!
+        set +m
         APP_PROCESS_GROUP="-$APP_PID"
     else
         "${env_args[@]}" "$AXUM_BINARY" >"$log_path" 2>&1 &
