@@ -961,10 +961,11 @@ TRUSTED_SERVER__EC__STORAGE__PROVIDER=records
 TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
 
-### Configurable EC lifetime and sliding expiration proposal
+### Configurable EC lifetime and sliding expiration
 
-**Proposal for DEC-13; off by default. Do not merge until DEC-13 is formally
-recorded as decided and #1595's returning-reader no-Set-Cookie rule is adjusted.**
+**Off by default.** DEC-13 records the team's choice of same-value renewal on
+each eligible visit. With renewal on, returning readers receive `Set-Cookie` on
+eligible visits.
 
 `ec.max_age_days` defaults to 365 and accepts only integers from 1 through 400.
 It controls positive `ts-ec` issuance on creation, rotation and optional renewal;
@@ -1004,7 +1005,7 @@ disabled. Explicitly changing the lifetime affects
 positive issuance even when renewal is disabled. Browser retention can still be
 shorter than requested; local tests do not qualify Safari/ITP behavior.
 
-The repository proposal is
+The repository design is
 `docs/superpowers/specs/2026-11-23-ec-sliding-expiration-proposal-design.md`.
 It is intentionally outside the published documentation site.
 
