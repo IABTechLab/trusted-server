@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 const repoRoot = fileURLToPath(new URL('../', import.meta.url))
 
@@ -216,10 +216,9 @@ export async function runSuite(viceroy, suppliedBinary, execute = runCommand) {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+// Node resolves the entry module to its real path, so comparing it with
+// process.argv[1] skips the suite when started through a symlink.
+if (import.meta.main) {
   try {
     const [viceroy, binary, ...extra] = process.argv.slice(2)
     assert(
