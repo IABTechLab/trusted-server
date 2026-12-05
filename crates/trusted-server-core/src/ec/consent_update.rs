@@ -127,16 +127,11 @@ pub async fn prepare_consent_update(
         .map_err(|error| response(error.current_context().status_code()))?;
     let snapshot: ConsentSnapshot =
         serde_json::from_slice(&bytes).map_err(|_| response(StatusCode::BAD_REQUEST))?;
+    // The EC route validates each posted value with the same rules. This
+    // endpoint replaces the GPP pair as a unit, so sections need a string.
     if let Some(gpp) = &snapshot.gpp_string {
-        if gpp.is_empty()
-            || !gpp
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._~-=".contains(&byte))
-            || snapshot
-                .applicable_sections
-                .iter()
-                .any(|id| !(-1..=65535).contains(id))
-            || crate::consent::gpp::decode_gpp_string(gpp).is_err()
+        if !crate::consent::gpp::valid_posted_gpp_string(gpp)
+            || !crate::consent::gpp::valid_posted_gpp_sections(&snapshot.applicable_sections)
         {
             return Err(Box::new(response(StatusCode::BAD_REQUEST)));
         }
@@ -224,6 +219,7 @@ mod tests {
     use edgezero_core::ingress::{InboundOrigin, OriginSource};
 
     const GPP: &str = "DBABLA~BVQqAAAAAgA.QA";
+    const UNDECODABLE_SECTION_GPP: &str = "DBABLA~not-a-valid-usnat-section";
     const EC: &str = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff0000000011111111.abc123";
 
     fn request(
@@ -756,5 +752,55 @@ mod tests {
                     .to_str()
                     .is_ok_and(|value| value.starts_with("ts-ec=") && value.contains("Max-Age=0")))
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn consent_update_rejects_a_gpp_string_whose_section_does_not_decode() {
+        // Arrange: the EC route rejects this exact snapshot.
+        let body =
+            serde_json::json!({"gppString": UNDECODABLE_SECTION_GPP, "applicableSections": [7]});
+
+        // Act
+        let result = prepare_consent_update(
+            &noop_services(),
+            request(Method::POST, Some("https://publisher.example"), body),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            result
+                .expect_err("should reject an undecodable section")
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "should apply the EC route's every-section rule"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn consent_update_rejects_more_than_32_sections() {
+        // Arrange
+        let too_many = serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 33]});
+        let at_cap = serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 32]});
+
+        // Act
+        let rejected = prepare_consent_update(
+            &noop_services(),
+            request(Method::POST, Some("https://publisher.example"), too_many),
+        )
+        .await;
+        let accepted = prepare_consent_update(
+            &noop_services(),
+            request(Method::POST, Some("https://publisher.example"), at_cap),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            rejected.expect_err("should reject 33 sections").status(),
+            StatusCode::BAD_REQUEST,
+            "should apply the EC route's 32-section cap"
+        );
+        assert!(accepted.is_ok(), "should accept exactly 32 sections");
     }
 }
