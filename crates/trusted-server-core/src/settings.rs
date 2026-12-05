@@ -10081,8 +10081,6 @@ source_domain = "partner.example.com"
         );
     }
 
-    /// Helper that returns a settings TOML string WITHOUT any admin handler,
-    /// for tests that need to verify uncovered-admin-endpoint behaviour.
     #[derive(Debug, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct LegacyProxyReader {
@@ -10164,6 +10162,8 @@ source_domain = "partner.example.com"
         }
     }
 
+    /// Helper that returns a settings TOML string WITHOUT any admin handler,
+    /// for tests that need to verify uncovered-admin-endpoint behaviour.
     fn settings_str_without_admin_handler() -> String {
         r#"
             [[handlers]]
