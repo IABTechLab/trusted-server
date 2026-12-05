@@ -233,34 +233,34 @@ The relevant OpenRTB structure forwarded to Prebid Server and downstream partner
 {
   "user": {
     "id": "<ec-id-when-forwarding-is-allowed>",
-    "ext": {
-      "eids": [
-        {
-          "source": "id5-sync.com",
-          "uids": [
-            {
-              "id": "ID5-abc123",
-              "atype": 1
+    "eids": [
+      {
+        "source": "id5-sync.com",
+        "uids": [
+          {
+            "id": "ID5-abc123",
+            "atype": 1
+          }
+        ]
+      },
+      {
+        "source": "liveramp.com",
+        "uids": [
+          {
+            "id": "LR-xyz789",
+            "atype": 3,
+            "ext": {
+              "rtiPartner": "idl"
             }
-          ]
-        },
-        {
-          "source": "liveramp.com",
-          "uids": [
-            {
-              "id": "LR-xyz789",
-              "atype": 3,
-              "ext": {
-                "rtiPartner": "idl"
-              }
-            }
-          ]
-        }
-      ]
-    }
+          }
+        ]
+      }
+    ]
   }
 }
 ```
+
+Every request profile carries EIDs in OpenRTB 2.6 `user.eids`. Only APS requests also repeat them in `user.ext.eids`.
 
 Server-resolved EIDs and current-request Prebid EIDs are deduplicated by `source + uid.id`. Browser-supplied EIDs from the `ts-eids` or SharedID cookie only fill partner UIDs that are missing from KV (the `/auction` request body goes to bidders only and is never stored); a different stored UID is kept, as described in [Prebid EID Flow](#prebid-eid-flow).
 
@@ -282,7 +282,7 @@ Trusted Server can mirror provider-written UIDs into a JavaScript-readable cooki
 - **Expiry**: every mirrored UID carries `exp`, at most 30 days ahead. The cap is the start of the current UTC day plus 30 days: a UID with a stated expiry gets the earlier of that expiry and the cap, and a UID with no stated expiry gets the cap. A mirror whose UIDs all reach the cap stays the same within a UTC day, so an unchanged returning reader gets a mirror `Set-Cookie` at most once per UTC day; a changed record or a stated expiry falling during the day can change it again. The 10-digit `exp` adds about 17 bytes to each UID, so a mirror near the 3584-byte budget may hold fewer UIDs than it would without it; UIDs that do not fit are left out as before.
 - **Clock**: the page-load write and the mirror share one request time, read only for a navigation with an eligible response. Other steps, such as provider lookups, read the clock separately. If the clock cannot be read, the navigation writes no identity record and neither sets nor re-sets the mirror from a live record; a missing or withdrawn record still expires it, and so can the consent rules below.
 - **Contents source**: live UIDs written by an identity provider. Ownerless UIDs, from browser ingest, batch sync or legacy pull sync, are never mirrored.
-- **Pull-sync UIDs**: pull sync writes provider-owned UIDs, so a pull-sync partner with `mirror_enabled = true` has its UIDs mirrored. Any script on the page can read them, and the cookie is sent on every same-origin request, including to the publisher origin. Leave `mirror_enabled` off for a partner whose UIDs must not reach the page; its UIDs still reach the bidstream when `bidstream_enabled` is set.
+- **Pull-sync UIDs**: pull sync writes provider-owned UIDs, so a pull-sync partner with `mirror_enabled = true` has its UIDs mirrored. Any script on the page can read them, and the browser sends the cookie on every same-origin request. Trusted Server strips it from the requests it forwards to the publisher origin. Leave `mirror_enabled` off for a partner whose UIDs must not reach the page; its UIDs still reach the bidstream when `bidstream_enabled` is set.
 - **Vendor consent**: a source's UIDs are left out while the request's TCF string denies the `tcf_vendor_id` of any configured provider claiming that source, enabled or disabled, or while a provider excludes that source where GDPR applies and the visit is in a GDPR jurisdiction, as they are from the bidstream. They are also left out while a provider's own cookies on the request record an opt-out for that source, even before the row is cleared.
 - **Updates** (best effort): page navigations rebuild it from the row after that navigation's write. It is expired only when the request carried it, either because no live provider UID qualifies or because EC and EID consent is missing (on any response). Where it cannot be rebuilt (other responses, or a navigation whose row cannot be read), it is also expired when it holds UIDs of a mirrored partner with such a denied vendor, GDPR exclusion or cookie opt-out, or when its value does not decode while any mirrored partner is so withheld. Responses to browsers without a mirror never get an expiring mirror `Set-Cookie`. Otherwise, when the identity row cannot be read (KV failure), the mirror is left untouched, and a mirror that cannot be built is skipped without failing the response.
 

@@ -92,6 +92,10 @@ local smoke's isolated namespace is removed when it exits.
 - **EC lookup and key rotation are unsupported.** They need the EC record
   store and the key-management stores, which this adapter does not provide.
   The read-only `/_ts/admin/eids` diagnostic remains available.
+- **EC storage is unsupported.** The starter `[ec.storage]` block names no
+  provider, which is the Fastly shorthand: the Worker logs a warning and runs
+  without EC storage, so you can deploy the starter config as written. An
+  explicit `ec.storage.provider` fails startup.
 
 See the [store inventory](./edgezero#store-inventory) for every store each
 adapter reads.

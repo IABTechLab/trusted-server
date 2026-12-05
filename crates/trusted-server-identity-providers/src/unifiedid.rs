@@ -112,7 +112,7 @@ impl IdentityProvider for UnifiedIdProvider {
         &self,
         _lookup: &LookupInput<'_>,
     ) -> Result<ProviderRequest, Report<ProviderError>> {
-        Err(Report::new(ProviderError::Request).attach("unifiedid makes no lookup"))
+        Err(Report::new(ProviderError::NoLookup).attach("unifiedid makes no lookup"))
     }
 
     fn parse_response<'body>(
