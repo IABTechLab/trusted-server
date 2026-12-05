@@ -233,34 +233,34 @@ The relevant OpenRTB structure forwarded to Prebid Server and downstream partner
 {
   "user": {
     "id": "<ec-id-when-forwarding-is-allowed>",
-    "ext": {
-      "eids": [
-        {
-          "source": "id5-sync.com",
-          "uids": [
-            {
-              "id": "ID5-abc123",
-              "atype": 1
+    "eids": [
+      {
+        "source": "id5-sync.com",
+        "uids": [
+          {
+            "id": "ID5-abc123",
+            "atype": 1
+          }
+        ]
+      },
+      {
+        "source": "liveramp.com",
+        "uids": [
+          {
+            "id": "LR-xyz789",
+            "atype": 3,
+            "ext": {
+              "rtiPartner": "idl"
             }
-          ]
-        },
-        {
-          "source": "liveramp.com",
-          "uids": [
-            {
-              "id": "LR-xyz789",
-              "atype": 3,
-              "ext": {
-                "rtiPartner": "idl"
-              }
-            }
-          ]
-        }
-      ]
-    }
+          }
+        ]
+      }
+    ]
   }
 }
 ```
+
+Every request profile carries EIDs in OpenRTB 2.6 `user.eids`. Only APS requests also repeat them in `user.ext.eids`.
 
 Server-resolved EIDs and current-request Prebid EIDs are deduplicated by `source + uid.id`. Browser-supplied EIDs from the `ts-eids` or `sharedId` cookie only fill partner UIDs that are missing from KV (the `/auction` request body goes to bidders only and is never stored); a different stored UID is kept, as described in [Prebid EID Flow](#prebid-eid-flow).
 
