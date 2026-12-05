@@ -275,7 +275,7 @@ fn with_prebid_sharedid_cookie<'config>(
         return Cow::Borrowed(config);
     }
     match settings.sharedid_storage() {
-        SharedIdStorage::Cookie(cookie)
+        SharedIdStorage::Cookie { name: cookie, .. }
             if !config.settings.contains_key(sharedid::COOKIE_NAMES_SETTING)
                 || !config.settings.contains_key(sharedid::GENERATE_SETTING) =>
         {

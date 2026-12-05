@@ -63,14 +63,24 @@ const SHAREDID_MODULE_NAMES: [&str; 2] = ["sharedId", "pubCommonId"];
 /// Suffix of the cookie Prebid stores its consent hash in.
 const CONSENT_HASH_COOKIE_SUFFIX: &str = "_cst";
 
-/// Lifetime of the written `SharedID` cookies: one year in seconds.
+/// Lifetime of the written `SharedID` cookies when Prebid configures no
+/// `storage.expires`: one year in seconds.
 const SHAREDID_COOKIE_MAX_AGE: u32 = 365 * 24 * 60 * 60;
+
+/// Seconds in one day, the unit of Prebid's `storage.expires`.
+const SECONDS_PER_DAY: u32 = 24 * 60 * 60;
 
 /// Where Prebid's configuration says the `SharedID` lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SharedIdStorage {
     /// Prebid stores it in this cookie, possibly with local storage too.
-    Cookie(String),
+    Cookie {
+        /// The cookie's name, Prebid's `storage.name`.
+        name: String,
+        /// How many days Prebid keeps the cookie, its `storage.expires`,
+        /// when configured.
+        expires_days: Option<u16>,
+    },
     /// Prebid stores it only in local storage, which the server cannot read.
     LocalStorageOnly,
     /// Prebid manages no `SharedID` module with storage settings.
@@ -96,7 +106,10 @@ impl SharedIdStorage {
             None => Self::Unconfigured,
             Some(storage) => match storage.storage_type {
                 PrebidUserIdStorageType::Cookie | PrebidUserIdStorageType::CookieAndHtml5 => {
-                    Self::Cookie(storage.name.clone())
+                    Self::Cookie {
+                        name: storage.name.clone(),
+                        expires_days: storage.expires,
+                    }
                 }
                 PrebidUserIdStorageType::Html5 => Self::LocalStorageOnly,
             },
@@ -111,7 +124,7 @@ impl SharedIdStorage {
     #[must_use]
     pub fn cookie_name(&self) -> Option<&str> {
         match self {
-            Self::Cookie(name) => Some(name),
+            Self::Cookie { name, .. } => Some(name),
             Self::LocalStorageOnly => None,
             Self::Unconfigured => Some(LEGACY_SHAREDID_COOKIE),
         }
@@ -123,8 +136,26 @@ impl SharedIdStorage {
     #[must_use]
     pub fn write_back_cookie(&self) -> Option<&str> {
         match self {
-            Self::Cookie(name) => Some(name),
+            Self::Cookie { name, .. } => Some(name),
             Self::LocalStorageOnly | Self::Unconfigured => None,
+        }
+    }
+
+    /// Returns the `Max-Age` of the cookies the server writes back: Prebid's
+    /// `storage.expires` in seconds when configured, else one year, so a
+    /// written cookie never outlives the retention the publisher set.
+    #[must_use]
+    pub fn write_back_max_age(&self) -> u32 {
+        match self {
+            Self::Cookie {
+                expires_days: Some(days),
+                ..
+            } => u32::from(*days).saturating_mul(SECONDS_PER_DAY),
+            Self::Cookie {
+                expires_days: None, ..
+            }
+            | Self::LocalStorageOnly
+            | Self::Unconfigured => SHAREDID_COOKIE_MAX_AGE,
         }
     }
 }
@@ -145,6 +176,8 @@ pub struct SharedIdRequest {
 struct WriteBackCookies {
     name: String,
     consent_hash: Option<String>,
+    /// `Max-Age` of both written cookies.
+    max_age: u32,
 }
 
 impl WriteBackCookies {
@@ -184,6 +217,7 @@ impl SharedIdRequest {
             let mut cookies = WriteBackCookies {
                 name: name.to_owned(),
                 consent_hash: None,
+                max_age: storage.write_back_max_age(),
             };
             cookies.consent_hash = extract_cookie_value(req, &cookies.consent_hash_cookie_name())
                 .map(|value| decode_cookie_value(&value).into_owned());
@@ -532,7 +566,7 @@ fn set_sharedid_cookies(
     let Some(cookies) = &sharedid.write_back else {
         return;
     };
-    let cookie = sharedid_set_cookie(settings, &cookies.name, value, SHAREDID_COOKIE_MAX_AGE);
+    let cookie = sharedid_set_cookie(settings, &cookies.name, value, cookies.max_age);
     append_set_cookie(response, &cookie);
     set_consent_hash_cookie(settings, sharedid, consent_hash, response);
 }
@@ -550,7 +584,7 @@ fn set_consent_hash_cookie(
         settings,
         &cookies.consent_hash_cookie_name(),
         consent_hash,
-        SHAREDID_COOKIE_MAX_AGE,
+        cookies.max_age,
     );
     append_set_cookie(response, &cookie);
 }
@@ -691,7 +725,10 @@ mod tests {
 
     fn write_back_request(cookies: &str) -> SharedIdRequest {
         SharedIdRequest::for_write_back(
-            &SharedIdStorage::Cookie("_pubcid".to_owned()),
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
             &request(cookies),
         )
     }
@@ -935,6 +972,40 @@ mod tests {
             )
             .expect("should configure Prebid");
         settings
+    }
+
+    fn written_max_ages(storage: &serde_json::Value) -> Vec<String> {
+        let settings = settings_with_sharedid_storage(storage);
+        let sharedid =
+            SharedIdRequest::for_write_back(&settings.sharedid_storage(), &request("other=1"));
+        let mut response = Response::new(EdgeBody::empty());
+
+        set_sharedid_cookies(&settings, &sharedid, STORED_ID, CONSENT_HASH, &mut response);
+
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|cookie| cookie.split("Max-Age=").nth(1))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn write_back_keeps_the_configured_prebid_cookie_lifetime() {
+        assert_eq!(
+            written_max_ages(
+                &serde_json::json!({ "type": "cookie", "name": "_pubcid", "expires": 30 })
+            ),
+            vec!["2592000", "2592000"],
+            "should write both cookies for the 30 days Prebid storage.expires configures"
+        );
+        assert_eq!(
+            written_max_ages(&serde_json::json!({ "type": "cookie", "name": "_pubcid" })),
+            vec!["31536000", "31536000"],
+            "should keep one year when Prebid sets no storage.expires"
+        );
     }
 
     #[test]

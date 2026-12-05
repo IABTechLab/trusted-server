@@ -1792,7 +1792,13 @@ mod tests {
             .header(http::header::COOKIE, cookies)
             .body(())
             .expect("should build request");
-        SharedIdRequest::for_write_back(&SharedIdStorage::Cookie("_pubcid".to_owned()), &req)
+        SharedIdRequest::for_write_back(
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
+            &req,
+        )
     }
 
     fn pubcid_set_cookies(response: &Response<EdgeBody>) -> Vec<String> {
