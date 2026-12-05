@@ -124,7 +124,7 @@ flowchart TD
     J -- "Unknown<br/>(no geo data)" --> Deny
 ```
 
-- **GDPR**: Opt-in required. TCF Purpose 1 (store/access device) must be explicitly consented. Writing browser-supplied Prebid EIDs into the identity graph additionally requires TCF Purpose 4 (personalized ads); see [Prebid EID Flow](#prebid-eid-flow). Without Purpose 4, server-side pull sync is also skipped, so the EC ID is not sent to pull-sync partners.
+- **GDPR**: Opt-in required. TCF Purpose 1 (store/access device) must be explicitly consented. Writing browser-supplied Prebid EIDs into the identity graph additionally requires TCF Purpose 4 (personalized ads); see [Prebid EID Flow](#prebid-eid-flow). Without Purpose 4, server-side pull sync is also skipped, so the EC ID is not sent to pull-sync partners, and the built-in auction paths (publisher navigation, `/_ts/page-bids`, and `/auction`) omit `user.id`, so their bidders do not receive the EC ID. Publisher navigation and `/_ts/page-bids` use `ts-req-<random>` for the bid request `id`; `/auction` keeps its random UUID. These request IDs are never derived from the EC ID. The Testlight integration proxy is outside this guarantee and still forwards the `ts-ec` cookie as upstream `user.id` without a consent check.
 - **US State**: Opt-out model with three-tier fallback — GPC always blocks, then TCF if a CMP uses it, then US Privacy string, then fail-closed.
 - **Non-regulated**: EC always allowed.
 - **Unknown**: Fail-closed when jurisdiction cannot be determined.

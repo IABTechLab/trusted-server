@@ -605,12 +605,13 @@ pub(crate) fn resolve_auction_eids(
     )
 }
 
-/// The EC ID bidders may receive, as `user.id` and in a `ts-{ec}` request ID.
+/// The EC ID bidders may receive as `user.id`.
 ///
 /// With an EC store, only an EC whose consented row `snapshot` holds is sent,
 /// the rule identity providers follow: a cookie EC with no row may never have
 /// been issued, and orphan recovery replaces it on the navigation. Without an
 /// EC store no EC has a row or is replaced, so `ec_id` passes unchanged.
+/// [`super::types::UserInfo::for_auction`] then applies the EID consent rule.
 pub(crate) fn bidder_ec_id<'ec>(
     ec_id: Option<&'ec str>,
     kv: Option<&KvIdentityGraph>,
@@ -3367,6 +3368,101 @@ mod tests {
             sent,
             Some(ec_id.as_str()),
             "should keep the EC where no EC store holds rows"
+        );
+    }
+
+    /// Runs `/auction` for an active EC under `consent`, without an EC store,
+    /// and returns the bid request the bidder received.
+    async fn bid_request_under_consent(ec_id: &str, consent: ConsentContext) -> serde_json::Value {
+        let settings = create_test_settings();
+        let orchestrator = orchestrator_with(AuctionConfig {
+            enabled: true,
+            providers: AuctionConfig::legacy_provider_map(&["eid-capture"]),
+            timeout_ms: 2000,
+            mediator: None,
+            ..Default::default()
+        });
+        let clock = TestClock::new();
+        let bidders = ScriptedHttpClient::new(&clock);
+        bidders.respond_to(
+            http::Method::POST,
+            EID_CAPTURE_ENDPOINT,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        );
+        let services = build_services_with_outbound_client(&bidders, &clock);
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.to_owned()), consent);
+        let req = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example.com/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&json!({
+                    "adUnits": [
+                        {
+                            "code": "div-gpt-ad-1",
+                            "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+                        }
+                    ]
+                }))
+                .expect("should serialize body"),
+            ))
+            .expect("should build auction request");
+
+        let _ = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            req,
+        )
+        .await;
+
+        let sent = bidders.requests();
+        assert_eq!(
+            sent.len(),
+            1,
+            "should send the auction request to the bidder"
+        );
+        serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    #[tokio::test]
+    async fn auction_sends_no_ec_to_providers_without_purpose_four_consent() {
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+
+        let sent = bid_request_under_consent(
+            &ec_id,
+            crate::test_support::tests::purpose_one_only_consent(),
+        )
+        .await;
+
+        let encoded = sent.to_string();
+        assert!(
+            !encoded.contains(&"a".repeat(64)),
+            "providers should receive no EC when Purpose 4 is refused: {encoded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auction_sends_ec_only_as_user_id_with_purpose_one_and_four_consent() {
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+
+        let sent = bid_request_under_consent(
+            &ec_id,
+            crate::test_support::tests::purpose_one_and_four_consent(),
+        )
+        .await;
+
+        assert_eq!(
+            sent["user"]["id"],
+            json!(ec_id),
+            "providers should receive the EC as user.id with Purposes 1 and 4"
+        );
+        let encoded = sent.to_string();
+        assert_eq!(
+            encoded.matches(&"a".repeat(64)).count(),
+            1,
+            "providers should receive the EC only in user.id: {encoded}"
         );
     }
 
