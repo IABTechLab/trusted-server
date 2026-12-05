@@ -786,8 +786,11 @@ Common provider fields and defaults:
 | `profile_config`      | `{}`            | Profile-owned typed settings                                                       |
 | `notifications`       | No suppression  | Common `nurl`/`burl` suppression by all bids or returned seats                     |
 
-A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
-`[::1]`.
+HTTPS remains the default. The existing plain-HTTP exception for literal
+`127.0.0.1` and `[::1]` endpoints remains available without the opt-in.
+`localhost` and `127.0.0.2` do not qualify for that exception. Other HTTP endpoints
+require that provider's `allow_insecure_http = true`. Credentials, fragments and
+non-HTTP schemes remain invalid even with the opt-in.
 
 ::: warning Plaintext provider traffic
 `allow_insecure_http = true` sends that provider's requests without TLS. Their
@@ -795,7 +798,7 @@ headers and OpenRTB bodies, including client IP, User-Agent, geo, consent
 signals and identifiers such as the EC ID and EIDs, are readable on the
 network, and bid prices, creatives and notification URLs in its responses can
 be altered in transit. The flag does not restrict which hosts are reachable.
-Plan compilation logs a warning naming each such provider.
+Settings load logs an `INSECURE:` warning naming each such provider.
 :::
 
 APS normally uses `all_eligible`, which sends every compatible banner slot but

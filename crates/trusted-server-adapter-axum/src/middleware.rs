@@ -84,11 +84,17 @@ impl FinalizeResponseMiddleware {
 #[async_trait(?Send)]
 impl Middleware for FinalizeResponseMiddleware {
     async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        let creative_error_privacy =
+            trusted_server_core::response_privacy::CreativeProxyErrorPrivacy::for_request(
+                ctx.method(),
+                ctx.uri(),
+            );
         let geo = geo_from_outcome(ctx.geo());
         let mut response = match next.run(ctx).await {
             Ok(response) => response,
             Err(error) => handler_error_response(error)?,
         };
+        creative_error_privacy.apply(&mut response);
         let geo = resolve_geo_for_response(&response, geo.as_ref());
         apply_finalize_headers(&self.settings, geo, &mut response);
         Ok(response)

@@ -1,12 +1,39 @@
-# Native prepared startup
+# Axum production startup
 
-The native adapter uses the workspace EdgeZero pin,
-`ef5cbf30878e0c6cdb8c706117c02add75493531` on EdgeZero's `rc/identity`
-branch; see [the pinned version](./edgezero#pinned-version). It retains PR
-#1506's direct outbound API and current-main application behavior. Historical
-demo results do not qualify this combination.
+The Axum binary loads its config and secrets once, before it listens, from
+stores that EdgeZero prepares: local files for development, or AWS AppConfig
+and Secrets Manager in production. A store the selected provider cannot prepare
+stops the process with a non-zero exit before the port opens. A missing or
+invalid config value or secret leaves the process listening with the failure
+router: `/health` stays `200`, and `/ready` and ordinary supported routes answer `503`. On
+SIGTERM the server stops accepting connections and finishes in-flight requests
+within a configured grace.
 
-## Prepared startup
+The adapter uses the workspace EdgeZero pin; see
+[the pinned version](./edgezero#pinned-version).
+
+## Run locally
+
+Use a fresh, disposable checkout with `ts` built from that checkout. The commands
+below replace `trusted-server.toml` and publish local state in `.edgezero`; do not
+run them over existing operator configuration. From that checkout’s root:
+
+```sh
+cp trusted-server.example.toml trusted-server.toml
+ts config push --adapter axum --local --no-diff --yes
+EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero" \
+EDGEZERO__SECRETS__HANDLER_PASSWORD="$(openssl rand -base64 32)" \
+EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET="$(openssl rand -base64 32)" \
+EDGEZERO__SECRETS__EC_PASSPHRASE="$(openssl rand -base64 32)" \
+  cargo run -p trusted-server-adapter-axum
+```
+
+Leave one secret variable out to see startup fail: the process listens with the
+failure router, `/ready` answers `503`, and the error log names the config field
+of the missing secret. [Getting started](./getting-started) covers the
+development overlay and port settings.
+
+## Startup sequence
 
 The binary is `trusted-server-axum` in package
 `trusted-server-adapter-axum`. EdgeZero owns provider preparation, the production
@@ -21,14 +48,22 @@ flowchart TD
     D --> E[Install immutable snapshots and application router]
     E --> F[Listen]
     B --> X[Fail before listening]
-    C --> X
-    D --> X
+    C --> Y[Install the failure router]
+    D --> Y
+    E --> Y
+    Y --> F
     F --> G[Stop admission and drain on shutdown]
 ```
 
 The declared identities are `trusted_server_config` and
 `trusted_server_secrets`. The configuration key is `trusted_server_config`.
-Required-provider and required-value failures prevent readiness. Startup bounds
+Required-provider and required-value failures prevent readiness. A provider
+preparation failure stops the process before it listens. A failure to read or
+verify the envelope, load a required secret, validate the runtime settings or
+build the application router installs the failure router instead: the process
+listens, `/health` stays `200`, and `/ready` and every supported route answer
+`503` under the
+[operational probe contract](./api-reference#operational-probe-contract). Startup bounds
 envelope bytes, JSON structure, individual secret bytes, total backend bytes and
 extraction time. Only deduplicated active secret references are loaded. Running
 snapshots are immutable. Restart to adopt changed configuration or secrets.
@@ -39,12 +74,13 @@ validation and publication still reject those entries. The native loader uses
 TS's runtime validation policy, not operator publication validation.
 
 Request-time store management writes, persistent signing-key management and
-automatic key rotation are unavailable. Unsupported configured consumers fail
-at startup. Native EC persistence remains separate. Reader Geo defaults Off;
-the optional protected CloudFront selection below supplies country/subdivision
-facts without granting consent. An AWS region is not visitor geography.
+automatic key rotation are unavailable. Unsupported configured consumers, such
+as enabled request signing, fail at startup. Axum has no Edge Cookie record
+store yet. Reader Geo defaults Off; the optional protected CloudFront selection
+below supplies country/subdivision facts without granting consent. An AWS
+region is not a visitor's geography.
 
-## Prepare local inputs
+## Inputs
 
 Use a disposable project directory containing `edgezero.toml` and an ordinary
 `trusted-server.toml`. Keep secret references in config and private inputs
@@ -78,12 +114,15 @@ configuration overlays remain part of config publication.
 
 Native features `aws-appconfig-agent` and `aws-secrets-manager` independently
 enable EdgeZero providers and default off. CLI features do not enable server
-providers. This startup unit provisions nothing.
+providers. The server creates no AWS resources; provision the AppConfig
+profile and secrets before starting it.
 
 ## Optional protected native Geo
 
 Compile `geo-cloudfront` explicitly and set
 `TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE` to a separately delivered boot
+profile. The environment value must be Unicode, even on Unix filesystems that
+permit non-Unicode filenames. A non-Unicode value is reported as an unavailable
 profile. Compiling the feature does not select it. A supplied profile overrides
 EdgeZero's own native Geo settings. EdgeZero does not read this TS profile from
 publisher AppConfig or store bindings.
@@ -166,7 +205,7 @@ HTTP bridge, pending/select compatibility layer or fallback transport.
 ```sh
 cargo test --locked -p trusted-server-adapter-axum --all-features
 cargo test --locked -p trusted-server-core --lib
-node --test scripts/tests/test-native-providers.test.mjs
+node --test 'scripts/tests/*.test.mjs'
 ```
 
 Process tests use synthetic envelopes, secrets and local origins. They cover
@@ -178,8 +217,9 @@ The ignored real Next.js test requires its local fixture and
 `NATIVE_NEXTJS_ORIGIN`. See the native test fixture README. An ignored result is
 not a pass.
 
-Provider acceptance requires an explicitly built binary and disposable local
-AppConfig Agent and Moto fixtures:
+Provider acceptance needs Docker, a binary built with both provider features,
+and disposable local AppConfig Agent and Moto (an AWS mock) containers. CI runs
+only the helper unit tests above; run the full check locally:
 
 ```sh
 cargo build --locked -p trusted-server-adapter-axum \

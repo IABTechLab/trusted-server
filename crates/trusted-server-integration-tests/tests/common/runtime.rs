@@ -100,11 +100,6 @@ pub trait RuntimeEnvironment: Send + Sync {
     /// Returns [`TestError::RuntimeNotReady`] if the health check times out.
     fn spawn(&self, wasm_path: &Path) -> TestResult<RuntimeProcess>;
 
-    /// Health check endpoint (may differ by platform)
-    fn health_check_path(&self) -> &str {
-        "/health"
-    }
-
     /// Platform-specific environment variables
     // Provided for future runtime implementations; not yet called in-tree.
     #[allow(dead_code)]
