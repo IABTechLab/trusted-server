@@ -42,8 +42,9 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/admin/eids`                      | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/admin/keys/deactivate`           | `POST`                                                     | literal        | `always`                              | real                  | unsupported           | unsupported           | unsupported           |
 | normal  | `/_ts/admin/keys/rotate`               | `POST`                                                     | literal        | `always`                              | real                  | unsupported           | unsupported           | unsupported           |
-| normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                              | real                  | —                     | —                     | —                     |
-| normal  | `/_ts/api/v1/identify`                 | `GET`, `OPTIONS`                                           | literal        | `always`                              | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                              | real                  | unsupported           | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                              | real                  | unsupported           | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                              | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`      | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled` | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
@@ -68,8 +69,10 @@ authority, scheme, and client-address headers in the innermost middleware.
 
 `real`, `unsupported`, `guarded`, `publisher fallback`, `startup error`, and
 `exits with status 1` are distinct observable dispositions. An em dash means
-that the adapter has no local route; the publisher fallback can therefore
-receive that path. The startup rows show what each path answers when app assembly fails,
+that the adapter has no local route, so the path reaches the publisher
+fallback. Outside `/_ts/` the fallback can forward it to the publisher origin.
+A `/_ts/` path gets a local `404` instead, as the publisher fallback contract
+below describes. The startup rows show what each path answers when app assembly fails,
 in place of every normal route. Fastly answers `/health` before it assembles
 the app, and Axum exits with status 1 before it listens.
 
@@ -332,8 +335,14 @@ with `degraded: true`. Every response is `no-store`, varies on `Origin` and
 below `[publisher].domain` receive reflected credentialed CORS for
 `GET, OPTIONS`; every other supplied origin receives `403`. `OPTIONS` returns
 `200` for no origin or an allowed origin. There is no endpoint rate limiter.
-The endpoint is Fastly-only and requires the EC store and a statically
-configured `[[ec.partners]]` token.
+The endpoint requires the EC store and a statically configured
+`[[ec.partners]]` token. Without an EC store, `GET` returns
+`501 {"error":"ec_store_not_configured"}` locally, after the same origin
+policy (`403` for a denied origin, reflected CORS for an allowed one). Only
+Fastly has an EC store today, so Axum, Cloudflare and Spin always answer `501`
+to `GET`; their `OPTIONS` preflight is still answered locally. Every other
+method returns `405` with `Allow: GET, OPTIONS`. No request on this path is
+proxied to the publisher origin.
 
 **Request:**
 
@@ -375,7 +384,11 @@ item reasons are `invalid_ec_id`, `invalid_partner_uid`, `ineligible`, or
 `kv_unavailable`. Authentication failure returns `401 {"error":"invalid_token"}`;
 rate exhaustion returns `429`; an oversized body returns `413`; too many
 mappings returns `400`. The endpoint emits JSON but defines no dedicated cache
-or CORS headers. It is Fastly-only and requires the EC KV store.
+or CORS headers. It requires the EC KV store; without one it returns
+`501 {"error":"ec_store_not_configured"}` locally. Only Fastly has an EC store
+today, so Axum, Cloudflare and Spin always answer `501`. Every method other
+than `POST` returns `405 {"error":"method_not_allowed"}` with `Allow: POST`. No
+request on this path is proxied to the publisher origin.
 
 **Batch processing behavior:**
 
@@ -1016,6 +1029,16 @@ the origin response plus personalization, cookie, template, and rewrite
 effects. CORS is therefore the sanitized publisher-origin policy, not a global
 Trusted Server policy. There is no built-in endpoint rate limiter. Example:
 `curl -i https://edge.example.com/article`.
+
+Trusted Server owns the `/_ts/` namespace: a request for a `/_ts/` path that
+no route handles is answered locally on every adapter and never reaches the
+publisher origin. The rule applies to the percent-decoded path, so `/_ts`,
+`/_ts/unknown`, `/%5Fts/unknown` and `/_ts%2Funknown` all get a local `404`
+with the JSON body `{"error":"not found"}` and
+`Cache-Control: no-store, private`. Publisher paths that only look similar,
+such as `/_tsx`, `/_ts-foo` and `/articles/_ts/x`, still reach the origin.
+Integration and asset routes configured under `/_ts/` are routes, so they keep
+working.
 
 The request body streams to the origin under a 16 MiB cap, and a larger upload
 returns `413`. A `GET` or `HEAD` that carries body bytes returns `400`, and so
