@@ -29,9 +29,6 @@ use trusted_server_core::test_support::scripted_client::{
 const LEGACY_ADMIN_DENY_METHODS: &[&str] =
     &["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"];
 
-/// Environment variable from which the Axum binary reads its app config.
-const AXUM_CONFIG_ENV: &str = "TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG";
-
 /// How long the startup test waits for the binary to exit.
 const STARTUP_EXIT_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -240,11 +237,20 @@ fn read_pipe(pipe: Option<impl std::io::Read>) -> String {
 
 #[test]
 fn axum_main_exits_non_zero_when_settings_fail() {
+    let config_dir = tempfile::tempdir().expect("should create temporary config dir");
+    std::fs::write(
+        config_dir
+            .path()
+            .join("local-config-trusted_server_config.json"),
+        r#"{"trusted_server_config":"not-a-trusted-server-config-envelope"}"#,
+    )
+    .expect("should write invalid config envelope fixture");
+
     // A clean environment keeps developer store-name overrides out of the
     // test. The config value is not a Trusted Server app-config envelope.
     let mut child = Command::new(env!("CARGO_BIN_EXE_trusted-server-axum"))
         .env_clear()
-        .env(AXUM_CONFIG_ENV, "not-a-trusted-server-config-envelope")
+        .env("EDGEZERO__ADAPTER__CONFIG_DIR", config_dir.path())
         .env("EDGEZERO__ADAPTER__PORT", free_loopback_port().to_string())
         .env("EDGEZERO__LOGGING__LEVEL", "info")
         .stdin(Stdio::null())

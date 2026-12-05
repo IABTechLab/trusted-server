@@ -1,154 +1,20 @@
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use async_trait::async_trait;
 use edgezero_adapter_axum::context::AxumRequestContext;
+use edgezero_adapter_axum::diagnostics::NativeIngressMetadata;
+use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
+use edgezero_core::http::{HeaderValue, Request, Uri, header};
 use error_stack::Report;
+use trusted_server_core::http_util::RequestInfo;
 use trusted_server_core::outbound::request_outbound_client;
 use trusted_server_core::platform::{
-    ClientInfo, GeoInfo, PlatformConfigStore, PlatformError, PlatformGeo, PlatformKvStore,
-    PlatformSecretStore, RuntimeServices, StoreId, StoreName,
+    ClientInfo, GeoInfo, PlatformError, PlatformGeo, PlatformKvStore, RuntimeServices,
+    UnavailableKvStore,
 };
 
-// ---------------------------------------------------------------------------
-// Env-var naming helpers
-// ---------------------------------------------------------------------------
-
-/// Normalize a store name or key for use as an environment-variable segment.
-///
-/// Uppercases and replaces hyphens, dots, and spaces with underscores.
-fn normalize_env_segment(s: &str) -> String {
-    s.to_uppercase().replace(['-', '.', ' '], "_")
-}
-
-/// Returns the environment-variable name for a config store entry.
-#[must_use]
-pub fn config_env_var(store_name: &str, key: &str) -> String {
-    format!(
-        "TRUSTED_SERVER_CONFIG_{}_{}",
-        normalize_env_segment(store_name),
-        normalize_env_segment(key),
-    )
-}
-
-fn secret_env_var(store_name: &str, key: &str) -> String {
-    format!(
-        "TRUSTED_SERVER_SECRET_{}_{}",
-        normalize_env_segment(store_name),
-        normalize_env_segment(key),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// PlatformConfigStore
-// ---------------------------------------------------------------------------
-
-/// Environment-variable–backed config store for the Axum dev server.
-///
-/// Reads from `TRUSTED_SERVER_CONFIG_{STORE}_{KEY}` (uppercased, hyphens→underscores).
-/// Write operations are unsupported in local development.
-pub struct AxumPlatformConfigStore;
-
-#[async_trait(?Send)]
-impl PlatformConfigStore for AxumPlatformConfigStore {
-    fn get(&self, store_name: &StoreName, key: &str) -> Result<String, Report<PlatformError>> {
-        let var_name = config_env_var(store_name.as_ref(), key);
-        std::env::var(&var_name).map_err(|_| {
-            Report::new(PlatformError::ConfigStore).attach(format!(
-                "env var '{var_name}' not set — export it to supply this config value"
-            ))
-        })
-    }
-
-    async fn put(
-        &self,
-        store_id: &StoreId,
-        key: &str,
-        _value: &str,
-    ) -> Result<(), Report<PlatformError>> {
-        log::warn!(
-            "AxumPlatformConfigStore: write to store '{}' key '{}' ignored \
-             (config store writes are not supported on the Axum dev server)",
-            store_id.as_ref(),
-            key
-        );
-        Err(Report::new(PlatformError::ConfigStore)
-            .attach("config store writes are not supported on the Axum dev server"))
-    }
-
-    async fn delete(&self, store_id: &StoreId, key: &str) -> Result<(), Report<PlatformError>> {
-        log::warn!(
-            "AxumPlatformConfigStore: delete from store '{}' key '{}' ignored \
-             (config store deletes are not supported on the Axum dev server)",
-            store_id.as_ref(),
-            key
-        );
-        Err(Report::new(PlatformError::ConfigStore)
-            .attach("config store deletes are not supported on the Axum dev server"))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// PlatformSecretStore
-// ---------------------------------------------------------------------------
-
-/// Environment-variable–backed secret store for the Axum dev server.
-///
-/// Reads from `TRUSTED_SERVER_SECRET_{STORE}_{KEY}` as raw UTF-8 bytes.
-/// Write operations are unsupported in local development.
-pub struct AxumPlatformSecretStore;
-
-#[async_trait(?Send)]
-impl PlatformSecretStore for AxumPlatformSecretStore {
-    fn get_bytes(
-        &self,
-        store_name: &StoreName,
-        key: &str,
-    ) -> Result<Vec<u8>, Report<PlatformError>> {
-        let var_name = secret_env_var(store_name.as_ref(), key);
-        std::env::var(&var_name)
-            .map(String::into_bytes)
-            .map_err(|_| {
-                Report::new(PlatformError::SecretStore).attach(format!(
-                    "env var '{var_name}' not set — export it to supply this secret value"
-                ))
-            })
-    }
-
-    async fn create(
-        &self,
-        store_id: &StoreId,
-        name: &str,
-        _value: &str,
-    ) -> Result<(), Report<PlatformError>> {
-        log::warn!(
-            "AxumPlatformSecretStore: create '{}' in store '{}' ignored \
-             (secret store writes are not supported on the Axum dev server)",
-            name,
-            store_id.as_ref()
-        );
-        Err(Report::new(PlatformError::SecretStore)
-            .attach("secret store writes are not supported on the Axum dev server"))
-    }
-
-    async fn delete(&self, store_id: &StoreId, name: &str) -> Result<(), Report<PlatformError>> {
-        log::warn!(
-            "AxumPlatformSecretStore: delete '{}' from store '{}' ignored \
-             (secret store deletes are not supported on the Axum dev server)",
-            name,
-            store_id.as_ref()
-        );
-        Err(Report::new(PlatformError::SecretStore)
-            .attach("secret store deletes are not supported on the Axum dev server"))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// PlatformGeo
-// ---------------------------------------------------------------------------
-
-/// No-op geo implementation — geographic lookup is unavailable in local development.
+/// Reader geography is unavailable on native, regardless of deployment region.
 pub struct AxumPlatformGeo;
 
 impl PlatformGeo for AxumPlatformGeo {
@@ -157,73 +23,97 @@ impl PlatformGeo for AxumPlatformGeo {
     }
 }
 
-// ---------------------------------------------------------------------------
-// build_runtime_services
-// ---------------------------------------------------------------------------
-
-/// Construct [`RuntimeServices`] for an incoming Axum request.
+/// Install checked public URL facts without consuming or replacing the request body.
 ///
-/// # Degraded features in dev
-///
-/// The generic runtime KV slot uses
-/// [`trusted_server_core::platform::UnavailableKvStore`]. A `warn` log is
-/// emitted once per process.
-///
-/// The outbound client is the one the request context carries, with the proxy
-/// marker turned off, and the clock is the context's monotonic clock.
+/// Raw forwarding headers are never consulted. Managed ingress validates proxy
+/// trust and syntax before creating this metadata. Requests outside the native
+/// runner remain unchanged, for explicit-services router tests and other adapters.
 ///
 /// # Errors
 ///
-/// Returns an internal [`EdgeError`] when the request carries no outbound
-/// client.
-pub fn build_runtime_services(
-    ctx: &edgezero_core::context::RequestContext,
-) -> Result<RuntimeServices, EdgeError> {
-    static KV_WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    KV_WARNED.get_or_init(|| {
-        log::warn!("Axum dev server: generic runtime KV is unavailable (UnavailableKvStore).");
-    });
+/// Returns a bad-request error when checked public URI/Host facts cannot be represented.
+pub(crate) fn apply_native_ingress(request: &mut Request) -> Result<(), EdgeError> {
+    let Some(metadata) = request.extensions().get::<NativeIngressMetadata>() else {
+        return Ok(());
+    };
+    let info = RequestInfo {
+        host: metadata
+            .effective_host()
+            .authority()
+            .unwrap_or_default()
+            .to_owned(),
+        scheme: metadata.effective_scheme().as_str().to_owned(),
+    };
+    // Some core consumers read URI/Host directly rather than RequestInfo.
+    // Normalize all three representations from the same checked facts so an
+    // absolute request target cannot override the selected public scheme.
+    let uri = Uri::builder()
+        .scheme(info.scheme.as_str())
+        .authority(info.host.as_str())
+        .path_and_query(
+            request
+                .uri()
+                .path_and_query()
+                .map_or("/", |path| path.as_str()),
+        )
+        .build()
+        .map_err(|_| {
+            EdgeError::bad_request("native request has no representable checked public URI")
+        })?;
+    let host = HeaderValue::from_str(&info.host).map_err(|_| {
+        EdgeError::bad_request("native request has no representable checked public host")
+    })?;
+    *request.uri_mut() = uri;
+    request.headers_mut().insert(header::HOST, host);
+    request.extensions_mut().insert(info);
+    Ok(())
+}
 
+/// Construct request-local runtime services from initialized immutable stores.
+///
+/// The `EdgeZero` outbound client (with the proxy marker turned off) and
+/// monotonic clock come from the incoming request. Only dependency handles are
+/// shared; checked visitor metadata is read afresh.
+///
+/// # Errors
+///
+/// Returns an [`EdgeError`] when startup has not installed the immutable store
+/// snapshot or the request carries no outbound client. There is no environment
+/// fallback.
+pub fn build_runtime_services(ctx: &RequestContext) -> Result<RuntimeServices, EdgeError> {
+    let snapshot = ctx
+        .extensions()
+        .get::<Arc<crate::startup::NativeStoreSnapshot>>()
+        .ok_or_else(|| {
+            EdgeError::service_unavailable(
+                "native prepared-store snapshot is missing; initialize the application before serving",
+            )
+        })?;
+    let outbound_client = request_outbound_client(ctx)?;
     let client_ip = ctx
         .extensions()
-        .get::<AxumRequestContext>()
-        .and_then(|c| c.remote_addr)
-        .map(|addr| addr.ip());
+        .get::<NativeIngressMetadata>()
+        .and_then(NativeIngressMetadata::effective_client)
+        .or_else(|| {
+            ctx.extensions()
+                .get::<AxumRequestContext>()
+                .and_then(|c| c.remote_addr)
+                .map(|addr| addr.ip())
+        });
 
-    // Stateless shims are promoted to process-wide statics so callers clone
-    // an existing Arc instead of allocating a new one per request.
-    static CONFIG_STORE: std::sync::OnceLock<Arc<dyn PlatformConfigStore>> =
-        std::sync::OnceLock::new();
-    static SECRET_STORE: std::sync::OnceLock<Arc<dyn PlatformSecretStore>> =
-        std::sync::OnceLock::new();
-    static KV_STORE: std::sync::OnceLock<Arc<dyn PlatformKvStore>> = std::sync::OnceLock::new();
-    static GEO: std::sync::OnceLock<Arc<dyn PlatformGeo>> = std::sync::OnceLock::new();
-
-    static TIMER: std::sync::OnceLock<Arc<dyn trusted_server_core::platform::PlatformTimer>> =
-        std::sync::OnceLock::new();
-
-    let outbound_client = request_outbound_client(ctx)?;
+    static KV: OnceLock<Arc<dyn PlatformKvStore>> = OnceLock::new();
+    static GEO: OnceLock<Arc<dyn PlatformGeo>> = OnceLock::new();
 
     Ok(RuntimeServices::builder()
-        .timer(Arc::clone(TIMER.get_or_init(|| Arc::new(AxumTimer))))
-        .config_store(Arc::clone(CONFIG_STORE.get_or_init(|| {
-            Arc::new(AxumPlatformConfigStore) as Arc<dyn PlatformConfigStore>
-        })))
-        .secret_store(Arc::clone(SECRET_STORE.get_or_init(|| {
-            Arc::new(AxumPlatformSecretStore) as Arc<dyn PlatformSecretStore>
-        })))
-        .kv_store(Arc::clone(KV_STORE.get_or_init(|| {
-            Arc::new(trusted_server_core::platform::UnavailableKvStore) as Arc<dyn PlatformKvStore>
-        })))
+        .timer(native_timer())
+        .config_store(Arc::clone(&snapshot.config_store))
+        .secret_store(Arc::clone(&snapshot.secret_store))
+        .kv_store(Arc::clone(KV.get_or_init(|| Arc::new(UnavailableKvStore))))
         .outbound_client(outbound_client)
         .clock(ctx.monotonic_clock())
-        .geo(Arc::clone(GEO.get_or_init(|| {
-            Arc::new(AxumPlatformGeo) as Arc<dyn PlatformGeo>
-        })))
+        .geo(Arc::clone(GEO.get_or_init(|| Arc::new(AxumPlatformGeo))))
         .client_info(ClientInfo {
             client_ip,
-            tls_protocol: None,
-            tls_cipher: None,
             ..ClientInfo::default()
         })
         .build())
@@ -233,32 +123,38 @@ struct AxumTimer;
 
 impl trusted_server_core::platform::PlatformTimer for AxumTimer {
     fn delay(&self, duration: std::time::Duration) -> futures::future::LocalBoxFuture<'static, ()> {
-        Box::pin(async move {
-            tokio::time::sleep(duration).await;
-        })
+        Box::pin(async move { tokio::time::sleep(duration).await })
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+fn native_timer() -> Arc<dyn trusted_server_core::platform::PlatformTimer> {
+    static TIMER: OnceLock<Arc<dyn trusted_server_core::platform::PlatformTimer>> = OnceLock::new();
+    Arc::clone(TIMER.get_or_init(|| Arc::new(AxumTimer)))
+}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use edgezero_core::body::Body;
+    use edgezero_core::http::request_builder;
     use trusted_server_core::platform::HttpClient;
     use trusted_server_core::test_support::scripted_client::ScriptedHttpClient;
 
-    /// Builds a context whose request carries `client`, as `EdgeZero`'s Axum
-    /// request conversion installs its default client.
-    fn context_with_client(client: Option<HttpClient>) -> edgezero_core::context::RequestContext {
-        let mut request = edgezero_core::http::request_builder()
-            .body(edgezero_core::body::Body::empty())
+    use super::*;
+
+    fn context_with_snapshot_and_client(
+        snapshot: Option<Arc<crate::startup::NativeStoreSnapshot>>,
+        client: Option<HttpClient>,
+    ) -> RequestContext {
+        let mut request = request_builder()
+            .body(Body::empty())
             .expect("should build a request");
+        if let Some(snapshot) = snapshot {
+            request.extensions_mut().insert(snapshot);
+        }
         if let Some(client) = client {
             request.extensions_mut().insert(client);
         }
-        edgezero_core::context::RequestContext::new(request, Default::default())
+        RequestContext::new(request, edgezero_core::params::PathParams::default())
     }
 
     #[test]
@@ -268,7 +164,10 @@ mod tests {
             client.proxy_marker_enabled(),
             "should start from a client whose marker is on"
         );
-        let context = context_with_client(Some(client));
+        let context = context_with_snapshot_and_client(
+            Some(Arc::new(crate::startup::NativeStoreSnapshot::empty())),
+            Some(client),
+        );
 
         let services = build_runtime_services(&context).expect("should build runtime services");
 
@@ -280,7 +179,10 @@ mod tests {
 
     #[test]
     fn runtime_services_reject_a_request_without_an_outbound_client() {
-        let context = context_with_client(None);
+        let context = context_with_snapshot_and_client(
+            Some(Arc::new(crate::startup::NativeStoreSnapshot::empty())),
+            None,
+        );
 
         let error = build_runtime_services(&context)
             .expect_err("should reject a request with no outbound client");
@@ -299,80 +201,50 @@ mod tests {
 
     #[test]
     fn html_finalization_timer_is_shared_without_an_executor() {
-        let context = context_with_client(Some(ScriptedHttpClient::forbidding().http_client()));
-        let services = build_runtime_services(&context).expect("should build runtime services");
-        let next_services =
-            build_runtime_services(&context).expect("should build runtime services again");
+        let first = native_timer();
+        let second = native_timer();
         assert!(
-            std::ptr::eq(
-                services
-                    .timer()
-                    .expect("should install a cooperative timer"),
-                next_services
-                    .timer()
-                    .expect("should reuse the cooperative timer"),
-            ),
+            std::ptr::eq(first.as_ref(), second.as_ref()),
             "should share the stateless timer without requiring an executor"
         );
     }
 
     #[test]
-    fn config_env_var_normalizes_store_and_key() {
-        assert_eq!(
-            config_env_var("my-store.name", "my key"),
-            "TRUSTED_SERVER_CONFIG_MY_STORE_NAME_MY_KEY",
-            "should normalize environment-variable segments"
+    fn reader_geography_remains_unavailable() {
+        assert!(
+            AxumPlatformGeo
+                .lookup(None)
+                .expect("should look up geography")
+                .is_none()
+        );
+        assert!(
+            AxumPlatformGeo
+                .lookup(Some("192.0.2.1".parse().expect("should parse client IP")))
+                .expect("should look up geography")
+                .is_none()
         );
     }
 
     #[test]
-    fn config_store_reads_from_env_var() {
-        temp_env::with_var(
-            "TRUSTED_SERVER_CONFIG_MY_STORE_MY_KEY",
-            Some("test-value"),
-            || {
-                let store = AxumPlatformConfigStore;
-                let result = store
-                    .get(&StoreName::from("my-store"), "my-key")
-                    .expect("should read env var");
-                assert_eq!(result, "test-value", "should return env var value");
-            },
+    fn missing_prepared_snapshot_fails_without_environment_fallback() {
+        let context = context_with_snapshot_and_client(
+            None,
+            Some(HttpClient::with_client(ScriptedHttpClient::forbidding())),
+        );
+        assert!(
+            build_runtime_services(&context).is_err(),
+            "should require prepared stores"
         );
     }
 
     #[test]
-    fn config_store_returns_error_for_missing_env_var() {
-        let store = AxumPlatformConfigStore;
-        let result = store.get(
-            &StoreName::from("nonexistent-store-zzz"),
-            "nonexistent-key-zzz",
-        );
-        assert!(result.is_err(), "should error for missing env var");
-    }
-
-    #[test]
-    fn secret_store_reads_bytes_from_env_var() {
-        temp_env::with_var(
-            "TRUSTED_SERVER_SECRET_MY_SECRETS_MY_SECRET",
-            Some("hello"),
-            || {
-                let store = AxumPlatformSecretStore;
-                let result = store
-                    .get_bytes(&StoreName::from("my-secrets"), "my-secret")
-                    .expect("should read env var as bytes");
-                assert_eq!(result, b"hello", "should return raw bytes");
-            },
-        );
-    }
-
-    #[test]
-    fn geo_always_returns_none() {
-        let geo = AxumPlatformGeo;
-        let no_ip = geo.lookup(None).expect("should not error");
-        assert!(no_ip.is_none(), "should return None for no IP");
-        let with_ip = geo
-            .lookup(Some("127.0.0.1".parse().expect("should parse IP")))
-            .expect("should not error");
-        assert!(with_ip.is_none(), "should return None for any IP");
+    fn unmanaged_test_request_is_not_rewritten_from_raw_forwarding_headers() {
+        let mut request = request_builder()
+            .header("forwarded", "host=spoof.example.com;proto=https")
+            .body(Body::from("body"))
+            .expect("should build request");
+        apply_native_ingress(&mut request).expect("should retain unmanaged test request");
+        assert!(request.extensions().get::<RequestInfo>().is_none());
+        assert_eq!(request.body().as_bytes(), Some(b"body".as_slice()));
     }
 }
