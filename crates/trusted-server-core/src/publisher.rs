@@ -4455,10 +4455,11 @@ const MAX_NAMESPACE_DECODE_ROUNDS: usize = 4;
 ///
 /// A proxy or origin may decode the path, so `/%5Fts/x` and `/_ts%2Fx` are
 /// judged by what they decode to, and `/_ts%252Fx` by its second decoding.
-/// Each form is also judged with its dot segments resolved, because the
-/// outbound request builder resolves `.` and `..` (including `%2e`
-/// spellings) before the request leaves for the origin, so
-/// `/x/../_ts/y` and `/x/%2e%2e/_ts/y` reach `/_ts/y` there.
+/// Each form is also judged with its dot segments resolved and its empty
+/// segments dropped. The outbound request builder resolves `.` and `..`
+/// (including `%2e` spellings) before the request leaves for the origin, and
+/// many origins merge repeated slashes, so `/x/../_ts/y`, `/x/%2e%2e/_ts/y`
+/// and `//_ts/y` all reach `/_ts/y` there.
 /// Decoding works on bytes, so an escape elsewhere in the path that is not
 /// valid UTF-8 does not hide the prefix. Publisher paths that only look
 /// similar, such as `/_tsx`, `/_ts-foo`, and `/articles/_ts/x`, do not match.
@@ -4466,7 +4467,7 @@ fn reaches_trusted_server_namespace(path: &str) -> bool {
     let mut current = Cow::Borrowed(path.as_bytes());
     for _ in 0..MAX_NAMESPACE_DECODE_ROUNDS {
         if is_trusted_server_namespace(&current)
-            || resolve_dot_segments(&current)
+            || normalize_segments(&current)
                 .is_some_and(|resolved| is_trusted_server_namespace(&resolved))
         {
             return true;
@@ -4482,24 +4483,30 @@ fn reaches_trusted_server_namespace(path: &str) -> bool {
         current = Cow::Owned(decoded);
     }
     is_trusted_server_namespace(&current)
-        || resolve_dot_segments(&current)
+        || normalize_segments(&current)
             .is_some_and(|resolved| is_trusted_server_namespace(&resolved))
 }
 
-/// Returns `path` with its `.` and `..` segments resolved, or `None` when
-/// it has none.
+/// Returns `path` with its `.` and `..` segments resolved and its empty
+/// segments dropped, or `None` when it has neither.
 ///
-/// Mirrors the dot-segment removal a URL parser applies to a path, so the
-/// namespace check sees the path the origin will receive.
-fn resolve_dot_segments(path: &[u8]) -> Option<Vec<u8>> {
-    let is_dot_segment = |segment: &[u8]| segment == b"." || segment == b"..";
-    if !path.split(|byte| *byte == b'/').any(is_dot_segment) {
+/// Mirrors the dot-segment removal a URL parser applies to a path and the
+/// slash merging many origins apply, so the namespace check sees the path the
+/// origin will serve.
+fn normalize_segments(path: &[u8]) -> Option<Vec<u8>> {
+    let needs_normalizing =
+        |segment: &[u8]| segment.is_empty() || segment == b"." || segment == b"..";
+    if !path
+        .split(|byte| *byte == b'/')
+        .skip(1)
+        .any(needs_normalizing)
+    {
         return None;
     }
     let mut segments: Vec<&[u8]> = Vec::new();
     for segment in path.split(|byte| *byte == b'/').skip(1) {
         match segment {
-            b"." => {}
+            b"" | b"." => {}
             b".." => {
                 segments.pop();
             }
@@ -29576,6 +29583,9 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 "/x/%2E%2E/_ts/api/v1/unknown",
                 "/x/.%2e/_ts/api/v1/unknown",
                 "/x/y/../../_ts",
+                "//_ts/api/v1/unknown",
+                "///_ts/api/v1/unknown",
+                "/%2F_ts/api/v1/unknown",
             ] {
                 let response = fixture
                     .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
