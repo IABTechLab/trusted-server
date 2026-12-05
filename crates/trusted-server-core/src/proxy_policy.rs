@@ -277,7 +277,7 @@ impl CompiledProxyPolicy {
             Err(FetchDenial::MissingHost)
         } else if !target.username().is_empty() || target.password().is_some() {
             Err(FetchDenial::Userinfo)
-        } else if !crate::proxy::is_host_permitted(
+        } else if !crate::proxy::is_proxy_host_permitted(
             allowed_domains,
             target.host_str().unwrap_or_default(),
         ) {
