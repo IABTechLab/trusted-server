@@ -2,7 +2,9 @@
 
 **Date:** 2026-11-16
 
-**Status:** Implemented locally; release qualification remains open
+**Status:** Implemented; release qualification remains open: local verification is
+not evidence of production cache reuse, and positive HTTPS identity delivery is
+unqualified (default off)
 
 **Issue:** [#1233](https://github.com/IABTechLab/trusted-server/issues/1233)
 
