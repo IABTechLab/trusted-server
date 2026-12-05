@@ -262,8 +262,12 @@ impl<'a> RequestCookies<'a> {
 
     /// The same cookies, for a request where GDPR does or does not apply.
     ///
-    /// The coordinator sets it from the request consent, for readers whose
-    /// cookie writers stay off where GDPR applies.
+    /// The coordinator sets it from the request consent's EU TCF signal
+    /// ([`crate::consent::types::ConsentContext::gdpr_applies`]), for readers
+    /// whose cookie writers stay off where GDPR applies. That signal is
+    /// present whenever a TC string is, so it is broader than the visitor's
+    /// detected jurisdiction, which decides the sources a provider excludes
+    /// where GDPR applies.
     #[must_use]
     pub fn where_gdpr_applies(self, gdpr_applies: bool) -> Self {
         Self {
