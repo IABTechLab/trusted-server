@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (consent):** An explicit storage refusal now blocks EC creation for a non-regulated reader and expires a held EC there, and also withdraws a held EC when the jurisdiction is unknown (#1708). The refusals are a decoded TCF Purpose 1 refusal, GPC, a decoded GPP US opt-out and a US Privacy sale opt-out; missing signals alone still do not withdraw. The new opt-in `[consent.us_states].all_states` (default `false`) applies the US-state rules to every US reader, including those outside `privacy_states`. See [GDPR compliance](docs/guide/gdpr-compliance.md#operational-behavior).
 - **Breaking:** With `[integrations.prebid]` enabled, JS asset entries with
   `proxy = "enabled"` whose `origin_url` matches Prebid `script_patterns`
   now fail deploy validation and runtime startup. Before upgrading the
