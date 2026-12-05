@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use crate::ec::coordinator::results::DropCounts;
 use crate::ec::eid_types::{
-    AgentType, EidFields, EidValidationError, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId,
-    RawJson, SourceDomain, UidValue, UnixSeconds,
+    AgentType, EidFields, EidValidationError, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS,
+    MatchMethod, ProviderId, RawJson, SourceDomain, UidValue, UnixSeconds,
 };
 use crate::ec::kv_types::{KvEid, KvRefresh, KvUid};
 use crate::ec::provider::{EidLevelFields, EidShape, ProviderEid, ProviderExpiry, ProviderUid};
@@ -13,9 +13,6 @@ use crate::ec::registry::PartnerRegistry;
 
 /// Largest private refresh state a provider may keep with one UID.
 const MAX_REFRESH_STATE_BYTES: usize = 2048;
-/// Longest a provider-stated expiry, absolute or relative, may lie after the
-/// request: 30 days. Cookie- and vendor-supplied times are clamped to it.
-const MAX_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Policy one response is validated against.
 pub(crate) struct ValidationPolicy<'a> {
@@ -134,12 +131,13 @@ fn stored_uid(
     let ext = uid.ext.as_deref().map(RawJson::try_from).transpose()?;
     let expiry = match resolve_expiry(uid.expiry, policy.now) {
         Some(at) => Expiry::At(at),
-        None => Expiry::Never,
+        None => Expiry::At(policy.now.saturating_add_secs(MAX_EXPIRY_SECS)),
     };
     if !expiry.is_live(policy.now) {
         return Err(EidValidationError::Expired);
     }
-    let stored = KvUid::new(id, atype, ext, Some(policy.provider.clone()), expiry);
+    let stored = KvUid::new(id, atype, ext, Some(policy.provider.clone()), expiry)
+        .with_acquired_at(policy.now);
     let Some(refresh) = uid.refresh else {
         return Ok(stored);
     };
@@ -510,6 +508,32 @@ mod tests {
             entries[0].1[0].fields().ext.as_ref().map(RawJson::to_value),
             Some(serde_json::json!({ "segments": ["s1"] })),
             "should keep the built ext"
+        );
+    }
+    #[test]
+    fn unspecified_uid_expiry_is_bounded_without_inventing_a_refresh_time() {
+        let partners = registry();
+        let provider = ProviderId::new("example-provider");
+        let claimed = claimed();
+        let (entries, dropped) = validate(
+            vec![eid("ids.example.com", vec![uid("bounded")])],
+            &policy(&provider, &claimed, &partners),
+        );
+        assert_eq!(dropped, DropCounts::default(), "should retain the UID");
+        let stored = &entries[0].1[0].uids()[0];
+        let deadline = UnixSeconds::new(1000).saturating_add_secs(MAX_EXPIRY_SECS);
+        assert_eq!(
+            stored.expiry(),
+            Expiry::At(deadline),
+            "should bound an unspecified UID to thirty days"
+        );
+        assert!(
+            !stored.is_live(deadline),
+            "should expire at the framework deadline"
+        );
+        assert!(
+            stored.refresh().is_none(),
+            "should not invent refresh state"
         );
     }
 }

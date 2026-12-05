@@ -23,10 +23,12 @@ use super::eid_types::UnixSeconds;
 use super::generation::{generate_ec_id, is_valid_ec_id};
 use super::kv::{KvIdentityGraph, PartnerIdUpdate};
 use super::kv_types::KvEntry;
-use super::mirror::{MirrorCookie, build_mirror, mirror_consent, mirror_sources};
+#[cfg(test)]
+use super::mirror::mirror_sources;
+use super::mirror::{MirrorCookie, build_mirror, mirror_consent};
 use super::page_load::{PageLoadWrite, RowChange};
 use super::prebid_eids::collect_eid_updates;
-use super::registry::{PartnerConfig, PartnerRegistry};
+use super::registry::PartnerRegistry;
 use super::write_plan::{WritePlanInput, plan_write};
 use super::{EcKvSnapshot, log_id};
 
@@ -112,7 +114,9 @@ pub struct FinalizeRequest<'a> {
 /// is expired when the request denies TCF vendor consent to a vendor gating
 /// any mirrored partner it holds, when a provider excludes such a partner's
 /// source on this GDPR visit, or when a provider's cookies on this request
-/// record an opt-out for it; otherwise it is left untouched.
+/// record an opt-out for it. Retaining a carried value additionally requires
+/// a readable row and clock that reproduce the exact allowed mirror: the
+/// cookie contains no owner metadata that could establish this by itself.
 fn apply_mirror(
     ec_context: &EcContext,
     registry: &PartnerRegistry,
@@ -127,10 +131,9 @@ fn apply_mirror(
         && let Some(decision) = rebuild_mirror(row, ec_context, registry, now)
     {
         decision
-    } else if mirror_vendor_denied(ec_context, registry) {
-        // The mirror cannot be rebuilt here, and it may hold UIDs of a
-        // provider whose TCF vendor consent is now denied, whose source is
-        // excluded on this GDPR visit or whose cookies now record an opt-out.
+    } else if !retained_mirror_matches_policy(ec_context, registry, now) {
+        // A carried cookie has no owner metadata. Keep it only when the
+        // current row, consent and clock prove its exact value is allowed.
         MirrorCookie::Expire
     } else {
         if navigation {
@@ -177,33 +180,18 @@ fn rebuild_mirror(
     }
 }
 
-/// Whether the request carries a mirror that holds UIDs of a mirrored partner
-/// with a denied gating TCF vendor (that of any configured provider claiming
-/// its source, enabled or disabled), a source excluded where GDPR applies
-/// for this visitor or a source a provider's cookies on this request opt out
-/// of, so those UIDs must no longer reach the page.
-///
-/// A carried value that does not decode as a mirror may hold anything, so it
-/// counts as holding denied UIDs whenever any mirrored partner is denied.
-fn mirror_vendor_denied(ec_context: &EcContext, registry: &PartnerRegistry) -> bool {
-    let Some(value) = ec_context.mirror_cookie() else {
-        return false;
+/// A carried mirror without owner metadata is retained only when rebuilding
+/// from a readable row and clock proves the exact value is still permitted.
+fn retained_mirror_matches_policy(
+    ec_context: &EcContext,
+    registry: &PartnerRegistry,
+    now: Option<UnixSeconds>,
+) -> bool {
+    let Some(carried) = ec_context.mirror_cookie() else {
+        return true;
     };
-    let denied = |partner: &PartnerConfig| {
-        partner.bidstream_enabled
-            && partner.mirror_enabled
-            && (partner.owner_vendor_consent_denied(ec_context.consent())
-                || partner.excluded_for(ec_context.consent())
-                || ec_context.source_opted_out_in_cookies(&partner.source_domain))
-    };
-    if !registry.in_config_order().any(denied) {
-        return false;
-    }
-    mirror_sources(value).is_none_or(|sources| {
-        sources
-            .iter()
-            .any(|source| registry.find_by_source_domain(source).is_some_and(denied))
-    })
+    matches!(mirror_row(ec_context).and_then(|row| rebuild_mirror(row, ec_context, registry, now)),
+        Some(MirrorCookie::Set(value)) if value.as_str() == carried)
 }
 
 /// The row the mirror is built from.
@@ -763,7 +751,7 @@ mod tests {
     use crate::consent::types::{ConsentContext, ConsentSource};
     use crate::ec::EidSyncSource;
     use crate::ec::coordinator::results::{
-        DropCounts, LookupResults, LookupStatus, OptOutMemory, ProviderLookup,
+        DropCounts, LookupResults, LookupStatus, OptOutMemory, ProviderLookup, RetryAction,
     };
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
     use crate::ec::kv_types::{KvEid, KvUid};
@@ -2260,6 +2248,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from(source).expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -2385,6 +2374,10 @@ mod tests {
             }
         };
         registry.mark_provider_owned("ids.example.com", owner_vendor);
+        registry.providers = crate::ec::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider","kind":"example","sources":["ids.example.com"],"tcf_vendor_id":owner_vendor})).expect("should configure fixture owner"),
+            serde_json::from_value(serde_json::json!({"id":"pull-sync:ids.example.com","kind":"pull-sync","sources":["ids.example.com"]})).expect("should configure pull-sync fixture owner")
+        ]);
         let mut response = empty_response();
 
         ec_finalize_response(
@@ -2518,6 +2511,7 @@ mod tests {
                     kept: 2,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![entry("a.example.com"), entry("b.example.com")],
                 cleared: Vec::new(),
                 opt_out: OptOutMemory::Unchanged,
@@ -2531,6 +2525,31 @@ mod tests {
         let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
         registry.mark_provider_owned("a.example.com", NonZeroU16::new(1111));
         registry.mark_provider_owned("b.example.com", NonZeroU16::new(9999));
+        registry.providers = crate::ec::registry::ConfiguredProviders::new(&[
+            serde_json::from_value(serde_json::json!({"id":"example-provider","kind":"example","sources":["a.example.com"],"tcf_vendor_id":1111})).expect("should configure allowed source"),
+            serde_json::from_value(serde_json::json!({"id":"example-provider","kind":"example","enabled":false,"sources":["b.example.com"],"tcf_vendor_id":9999})).expect("should configure denied source")
+        ]);
+        if !navigation {
+            // This returning request reads the row written by the prior page.
+            let mut stored = live.clone();
+            for source in ["a.example.com", "b.example.com"] {
+                let (_, eids) = entry(source);
+                stored.ids.insert(
+                    source.to_owned(),
+                    crate::ec::kv_types::KvPartnerId::from_eids(
+                        eids,
+                        NOW.expect("should have fixture clock"),
+                    )
+                    .expect("should hold provider IDs"),
+                );
+            }
+            stored.normalize_provider_expiries();
+            ec_context.set_kv_snapshot(EcKvSnapshot::Present {
+                ec_id: ec_id.clone(),
+                entry: Box::new(stored),
+                generation: Some(1),
+            });
+        }
         let mut response = empty_response();
 
         ec_finalize_response(
@@ -2707,7 +2726,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn consented_non_navigation_leaves_the_mirror_untouched() {
+    async fn consented_non_navigation_expires_an_unverifiable_mirror() {
         let response = run_mirror_request(
             provider_found("ids.example.com"),
             Some("stale"),
@@ -2717,8 +2736,10 @@ mod tests {
         .await;
 
         assert!(
-            mirror_cookies(&response).is_empty(),
-            "should neither set nor expire the mirror outside a navigation"
+            mirror_cookies(&response)
+                .iter()
+                .any(|cookie| cookie.contains("Max-Age=0")),
+            "should expire a non-navigation mirror whose owners are unverifiable"
         );
     }
 
@@ -2749,7 +2770,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn clock_failure_leaves_the_mirror_untouched_on_a_navigation() {
+    async fn clock_failure_expires_a_carried_mirror_on_a_navigation() {
         // Act
         let fresh = run_mirror_navigation_at(provider_found("ids.example.com"), None, None).await;
         let carried =
@@ -2770,8 +2791,10 @@ mod tests {
             "should not set the mirror without a clock"
         );
         assert!(
-            mirror_cookies(&carried).is_empty(),
-            "should not re-set a carried mirror without a clock"
+            mirror_cookies(&carried)
+                .iter()
+                .any(|cookie| cookie.contains("Max-Age=0")),
+            "should expire an unverifiable carried mirror without a clock"
         );
         let denied_cookies = mirror_cookies(&denied);
         assert!(
@@ -2862,13 +2885,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn kv_read_failure_leaves_mirror_untouched() {
+    async fn kv_read_failure_expires_an_unverifiable_mirror() {
         let response =
             run_mirror_navigation(provider_found("ids.example.com"), Some("stale"), true).await;
 
         assert!(
-            mirror_cookies(&response).is_empty(),
-            "should leave the mirror untouched when the row could not be read"
+            mirror_cookies(&response)
+                .iter()
+                .any(|cookie| cookie.contains("Max-Age=0")),
+            "should expire the mirror when its stored owners cannot be checked"
         );
     }
 
@@ -3918,6 +3943,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("provider.example.com").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -4326,6 +4352,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("provider.example.com").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -4360,6 +4387,27 @@ mod tests {
         assert!(
             !entry.ids.contains_key("provider.example.com"),
             "should not restore the opted-out provider's UID"
+        );
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn unverifiable_carried_mirror_is_expired_when_the_row_cannot_be_read() {
+        let response = run_mirror_request(
+            LookupResults::default(),
+            Some("unverifiable-old-owner-cookie"),
+            true,
+            false,
+        )
+        .await;
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter(|value| value.starts_with(COOKIE_TS_EIDS_MIRROR))
+            .collect();
+        assert!(
+            cookies.iter().any(|cookie| cookie.contains("Max-Age=0")),
+            "should expire a carried mirror whose owners cannot be verified"
         );
     }
 }

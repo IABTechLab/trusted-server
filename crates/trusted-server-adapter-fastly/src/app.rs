@@ -3805,6 +3805,10 @@ mod tests {
                     .expect("should build registry"),
             )
         };
+        let base_state = Arc::into_inner(app_state_for_settings(settings.clone()))
+            .expect("should own the app state");
+        // The injected coordinator and every graph use the same owner config.
+        settings.ec.identity_providers = vec![provider_config.clone()];
         let provider: Box<dyn IdentityProvider> = Box::new(EchoProvider(
             sends_ec_id,
             ProviderCapabilities {
@@ -3836,7 +3840,8 @@ mod tests {
             partner_registry: partners,
             page_identity,
             after_response_identity,
-            ..Arc::into_inner(app_state_for_settings(settings)).expect("should own the app state")
+            settings: Arc::new(settings),
+            ..base_state
         });
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
