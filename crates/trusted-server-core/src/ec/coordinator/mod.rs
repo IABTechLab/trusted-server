@@ -29,8 +29,9 @@ use crate::ec::generation::ec_hash;
 use crate::ec::kv_types::{KvEid, KvEntry, KvUid, opt_out_uid_hash};
 use crate::ec::provider::{
     ClientSignals, CookieRead, HashedEmail, IdentityProvider, LookupInput, LookupOutcome,
-    OwnedEntries, ProviderConfigError, ProviderEid, ProviderRequest, ProviderResponse,
-    RequestCookies, SourceInput, destination_allowed, parse_sources, validate_enabled_configs,
+    OwnedEntries, ProviderConfigError, ProviderEid, ProviderError, ProviderRequest,
+    ProviderResponse, RequestCookies, SourceInput, destination_allowed, parse_sources,
+    validate_enabled_configs,
 };
 use crate::ec::rate_limiter::RateLimiter;
 use crate::ec::registry::PartnerRegistry;
@@ -1077,6 +1078,16 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             // provider that makes no lookup spends none of its budget.
             let mut request = match registered.provider.build_request(&input) {
                 Ok(request) => request,
+                // A kind that only reads cookies, or a request missing an
+                // input the kind needs, is routine: it is no failure.
+                Err(report) if matches!(report.current_context(), ProviderError::NoLookup) => {
+                    log::debug!(
+                        "Identity lookup: provider={} makes no lookup for this request",
+                        registered.id
+                    );
+                    pending.early.push(skip(SkipReason::NoLookup));
+                    continue;
+                }
                 Err(report) => {
                     log::warn!(
                         "Identity lookup: provider={} request not built: {}",
@@ -4003,7 +4014,7 @@ mod tests {
             &self,
             _lookup: &LookupInput<'_>,
         ) -> Result<ProviderRequest, Report<ProviderError>> {
-            Err(Report::new(ProviderError::Request))
+            Err(Report::new(ProviderError::NoLookup))
         }
 
         fn parse_response<'body>(
@@ -4047,8 +4058,8 @@ mod tests {
 
         assert_eq!(
             only_status(&results),
-            LookupStatus::RequestFailed,
-            "should report a provider that builds no request"
+            LookupStatus::Skipped(SkipReason::NoLookup),
+            "should skip a provider that makes no lookup rather than report a failure"
         );
         assert_eq!(limiter.0.get(), 0, "should not check the rate limit");
     }

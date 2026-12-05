@@ -73,6 +73,9 @@ pub enum SkipReason {
     /// Every source of the provider is excluded where GDPR applies; the
     /// provider's stored UIDs are removed.
     Region,
+    /// The provider makes no lookup for this request: its kind only reads
+    /// cookies, or a per-request input it needs is missing.
+    NoLookup,
 }
 
 /// One outcome per provider per navigation.
@@ -125,6 +128,7 @@ impl LookupStatus {
             Self::Skipped(SkipReason::Region) => "skipped_region",
             Self::Skipped(SkipReason::Destination) => "destination_rejected",
             Self::Skipped(SkipReason::OptedOut) => "skipped_opted_out",
+            Self::Skipped(SkipReason::NoLookup) => "skipped_no_lookup",
         }
     }
 }

@@ -42,7 +42,10 @@ pub trait IdentityProvider: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`ProviderError::Request`] when the input cannot form a request.
+    /// Returns [`ProviderError::NoLookup`] when the provider makes no lookup
+    /// for this request, for example a kind that only reads cookies or one
+    /// missing a per-request input such as a routable client IP, and
+    /// [`ProviderError::Request`] when the input cannot form a request.
     fn build_request(
         &self,
         lookup: &LookupInput<'_>,
@@ -775,6 +778,10 @@ pub enum ProviderExpiry {
 /// Why a provider could not build a request or parse a response.
 #[derive(Debug, derive_more::Display)]
 pub enum ProviderError {
+    /// The provider makes no lookup for this request: its kind never calls a
+    /// server, or a per-request input it needs is missing. Not a failure.
+    #[display("provider makes no lookup for this request")]
+    NoLookup,
     /// The input cannot form a request.
     #[display("provider request could not be built")]
     Request,
