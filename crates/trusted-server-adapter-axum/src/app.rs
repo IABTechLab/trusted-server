@@ -23,6 +23,7 @@ use trusted_server_core::ec::batch_sync::answer_batch_sync_locally;
 use trusted_server_core::ec::identify::answer_identify_locally;
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
+use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
 use trusted_server_core::integrations::{IntegrationRegistry, ProxyDispatchInput};
 use trusted_server_core::proxy::{
     handle_first_party_click, handle_first_party_proxy, handle_first_party_proxy_rebuild,
@@ -542,6 +543,14 @@ fn publisher_fallback_methods() -> [Method; 7] {
     ]
 }
 
+/// Returns a [`RouterService`] that preserves probes and returns generic 503s on ordinary routes.
+///
+/// The native initializer logs the cause before installing this error-independent
+/// policy with the adapter's existing publisher method set.
+pub(crate) fn startup_error_router() -> RouterService {
+    startup_unavailable_router(&publisher_fallback_methods())
+}
+
 // ---------------------------------------------------------------------------
 // TrustedServerApp
 // ---------------------------------------------------------------------------
@@ -559,7 +568,8 @@ impl Hooks for TrustedServerApp {
     }
 
     fn routes() -> Result<RouterService, EdgeError> {
-        // The prepared-store initializer installs the complete router before listening.
+        // The prepared-store initializer installs the complete router, or the
+        // failure router when initialization fails, before listening.
         Ok(RouterService::builder().build())
     }
 
@@ -675,10 +685,13 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
                 );
             }
         })
-        .pre_dispatch_hook_arc(Arc::new(TracePreDispatchHook::new(
-            Arc::clone(&state.settings),
-            Arc::new(move |request| trace_metadata(&trace_state, request)),
-        )))
+        .pre_dispatch_hook(ProbePreDispatchHook::new(
+            StartupState::Ready,
+            Some(Arc::new(TracePreDispatchHook::new(
+                Arc::clone(&state.settings),
+                Arc::new(move |request| trace_metadata(&trace_state, request)),
+            ))),
+        ))
         // Outermost middleware: strips the configured trusted-client-IP
         // headers before anything else sees the request. Must stay first —
         // any middleware registered ahead of it would observe the
@@ -686,16 +699,6 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         .middleware(SanitizeRequestMiddleware::new(Arc::clone(&state.settings)))
         .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
         .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
-
-    router = router.route("/health", Method::GET, |_ctx: RequestContext| async {
-        Ok::<Response, EdgeError>(
-            edgezero_core::http::response_builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))
-                .body(edgezero_core::body::Body::from("ok"))
-                .expect("should build health response"),
-        )
-    });
 
     // The core identity app registers `GET` on the admin EC and EIDs lookups;
     // without a record store, admin EC lookup answers 501. Their other methods
@@ -1177,5 +1180,71 @@ mod trace_dispatch_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_contract_tests {
+    use super::*;
+
+    #[test]
+    fn startup_failure_matrix_preserves_liveness_without_disclosure() {
+        futures::executor::block_on(async {
+            let router = startup_error_router();
+            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            edgezero_core::http::request_builder()
+                                .method(method)
+                                .uri(path)
+                                .body(edgezero_core::body::Body::empty())
+                                .expect("should construct startup request"),
+                        )
+                        .await
+                        .expect("should serve startup response");
+                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                    assert_eq!(
+                        response.status().as_u16(),
+                        if live { 200 } else { 503 },
+                        "should classify {method} {path}"
+                    );
+                    assert_eq!(
+                        response.headers()["cache-control"],
+                        "no-store",
+                        "should prevent startup caching"
+                    );
+                    assert_eq!(
+                        response.headers()["content-type"],
+                        if live {
+                            "text/plain"
+                        } else {
+                            "text/plain; charset=utf-8"
+                        },
+                        "should preserve startup content type"
+                    );
+                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                        assert!(!response.headers().contains_key(name), "should omit {name}");
+                    }
+                    let body = response
+                        .into_body()
+                        .into_bytes()
+                        .expect("should read startup body");
+                    let expected: &[u8] = if method == "HEAD" {
+                        b""
+                    } else if live {
+                        b"ok"
+                    } else {
+                        b"Service Unavailable\n"
+                    };
+                    assert_eq!(
+                        body.as_ref(),
+                        expected,
+                        "should emit exact safe body for {method} {path}"
+                    );
+                }
+            }
+        });
     }
 }

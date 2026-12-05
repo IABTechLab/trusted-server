@@ -12,6 +12,9 @@ smoke_require_command() {
     command -v "$1" >/dev/null 2>&1 || smoke_die "required command not found: $1"
 }
 
+# Node fixtures for the stub origin, envelopes and wire probes.
+SMOKE_FIXTURES="$(cd "${BASH_SOURCE[0]%/*}" && pwd)/smoke-fixtures.mjs"
+
 smoke_require_spin_version() {
     # `.tool-versions` is the single source of truth for the pinned version, so
     # the floor is read from there rather than restated here. spin-sdk 8 imports
@@ -44,7 +47,7 @@ smoke_remove_workspace() {
     local workspace="$1"
     case "$workspace" in
         "${TMPDIR:-/tmp}"/trusted-server-smoke-*) rm -rf -- "$workspace" ;;
-        *) echo "smoke: refusing to remove unexpected workspace: $workspace" >&2 ;;
+        *) echo "smoke: refusing to remove unexpected workspace: $workspace" >&2; return 1 ;;
     esac
 }
 
@@ -92,9 +95,15 @@ smoke_wait_http() {
     local body_path="$3"
     local headers_path="$4"
     local attempt=0
+    local credentials=()
+    if [ "${SMOKE_AUTHENTICATE:-false}" = true ]; then
+        credentials=(--user "admin:$SMOKE_HANDLER_VALUE")
+    fi
     SMOKE_HTTP_STATUS="000"
     while [ "$attempt" -lt 60 ]; do
-        SMOKE_HTTP_STATUS=$(curl --silent --show-error \
+        # Bash 3.2 treats an empty array expansion as unbound under `set -u`,
+        # so expand the credentials only when there are any.
+        SMOKE_HTTP_STATUS=$(curl --silent --show-error --max-time 5 ${credentials[@]+"${credentials[@]}"} \
             --output "$body_path" \
             --dump-header "$headers_path" \
             --write-out '%{http_code}' \
@@ -158,7 +167,7 @@ smoke_start_origin() {
     printf '%s\n' \
         "<!doctype html><html><body>SMOKE_ORIGIN_SENTINEL<a href=\"http://127.0.0.1:$origin_port/asset\">asset</a></body></html>" \
         >"$origin_dir/index.html"
-    python3 -m http.server "$origin_port" --bind 127.0.0.1 --directory "$origin_dir" \
+    node "$SMOKE_FIXTURES" origin "$origin_port" "$origin_dir" \
         >"$workspace/origin.log" 2>&1 &
     SMOKE_ORIGIN_PID=$!
     smoke_wait_http "http://127.0.0.1:$origin_port/" "200" \
@@ -171,8 +180,8 @@ smoke_start_origin() {
 smoke_resolve_ts_binary() {
     local repository="$1"
     local candidate="${TS_BIN:-$repository/target/debug/ts}"
-    if [ ! -x "$candidate" ]; then
-        cargo build --manifest-path "$repository/Cargo.toml" -p trusted-server-cli --bin ts
+    if [ -z "${TS_BIN:-}" ]; then
+        cargo build --locked --manifest-path "$repository/Cargo.toml" -p trusted-server-cli --bin ts
     fi
     [ -x "$candidate" ] || smoke_die "Trusted Server CLI not executable: $candidate"
     SMOKE_TS_BIN="$candidate"
@@ -202,3 +211,136 @@ SMOKE_EC_ENV=TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_EC_PASSPHRASE
 SMOKE_HANDLER_VALUE=smoke-admin-password-32-bytes-ok
 SMOKE_PROXY_VALUE=smoke-publisher-proxy-secret-32-bytes
 SMOKE_EC_VALUE=smoke-edge-cookie-passphrase-32-bytes
+
+# Preserve only synthetic logs and HTTP captures, never runtime config or secrets.
+smoke_preserve_artifacts() {
+    local workspace="$1"
+    [ -n "${SMOKE_ARTIFACT_DIR:-}" ] || return 0
+    mkdir -p "$SMOKE_ARTIFACT_DIR" || return 1
+    node "$SMOKE_FIXTURES" copy-artifacts "$workspace" "$SMOKE_ARTIFACT_DIR"
+}
+
+# The generated fixture contains only ASCII and integer numeric values. Sorting
+# keys and compact JSON therefore matches BlobEnvelope's canonical v1 encoding.
+smoke_mutate_envelope() {
+    local envelope="$1"
+    local mode="$2"
+    SMOKE_ENVELOPE="$envelope" node "$SMOKE_FIXTURES" mutate-envelope "$mode"
+}
+
+smoke_origin_count() {
+    # The stub origin logs one quoted request line per request as it answers.
+    grep -c '"[A-Z]* /' "$1/origin.log" || true
+}
+
+smoke_assert_operational() {
+    local base_url="$1"
+    local state="$2"
+    local prefix="$3"
+    local before after path status expected content_type
+    local workspace
+    workspace=$(dirname "$prefix")
+    before=$(smoke_origin_count "$workspace")
+    local paths=(health ready)
+    [ "$state" != unavailable ] || paths+=(smoke/startup-unavailable)
+    for path in "${paths[@]}"; do
+        status=200
+        expected=ok
+        content_type=text/plain
+        if [ "$path" != health ]; then
+            expected=ready
+            if [ "$state" = unavailable ]; then
+                status=503
+                expected=$'Service Unavailable\n'
+                content_type='text/plain; charset=utf-8'
+            fi
+        fi
+        # Capture arbitrary failure paths in the same flat response directory.
+        local capture_path=${path//\//-}
+        # Keep the publisher status in SMOKE_HTTP_STATUS untouched.
+        local probe_status
+        probe_status=$(curl --silent --show-error --max-time 10 \
+            --output "$prefix-$capture_path.body" --dump-header "$prefix-$capture_path.headers" \
+            --write-out '%{http_code}' "$base_url/$path?smoke=1")
+        [ "$probe_status" = "$status" ] || smoke_die "$path returned $probe_status, expected $status"
+        printf '%s' "$expected" | cmp -s - "$prefix-$capture_path.body" || smoke_die "$path body differs"
+        node "$SMOKE_FIXTURES" head-probe "$base_url/$path?smoke=head" \
+            "$prefix-$capture_path" "$status" "$content_type"
+    done
+    after=$(smoke_origin_count "$workspace")
+    [ "$before" = "$after" ] || smoke_die "probe forwarded to publisher origin"
+}
+
+smoke_assert_unavailable_body() {
+    local body_path="$1"
+    printf 'Service Unavailable\n' | cmp -s - "$body_path" ||
+        smoke_die "startup failure must have the fixed public body"
+}
+
+# Retention is best effort after a failed smoke, but never prevents workspace cleanup.
+smoke_finish_workspace() {
+    local workspace="$1"
+    local status="$2"
+    if ! smoke_preserve_artifacts "$workspace"; then
+        echo "smoke: artifact retention failed: ${SMOKE_ARTIFACT_DIR:-unset}" >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    if ! smoke_remove_workspace "$workspace"; then
+        echo "smoke: workspace cleanup failed: $workspace" >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    return "$status"
+}
+
+# Exercise the same wire, authentication, and publisher controls on every adapter.
+smoke_assert_http_case() {
+    local workspace="$1"
+    local case_name="$2"
+    local port="$3"
+    local expected_status="$4"
+    local origin_port="$5"
+    local body_path="$workspace/$case_name.body"
+    local headers_path="$workspace/$case_name.headers"
+    local startup_state=ready
+    [ "$expected_status" != 503 ] || startup_state=unavailable
+    smoke_wait_http "http://127.0.0.1:$port/health" 200 \
+        "$workspace/$case_name-live.body" "$workspace/$case_name-live.headers"
+    if [ "$startup_state" = ready ]; then
+        smoke_wait_http "http://127.0.0.1:$port/ready" 200 \
+            "$workspace/$case_name-ready-wait.body" "$workspace/$case_name-ready-wait.headers"
+    fi
+    smoke_assert_operational "http://127.0.0.1:$port" "$startup_state" "$workspace/$case_name"
+    local origin_before
+    origin_before=$(smoke_origin_count "$workspace")
+    local SMOKE_AUTHENTICATE=false
+    if [ "$case_name" = hostile ]; then
+        smoke_wait_http "http://127.0.0.1:$port/private" 401 \
+            "$workspace/$case_name-auth.body" "$workspace/$case_name-auth.headers"
+        SMOKE_AUTHENTICATE=true
+    fi
+    smoke_wait_http "http://127.0.0.1:$port/" "$expected_status" \
+        "$body_path" "$headers_path"
+    if [ "$expected_status" = 503 ]; then
+        smoke_assert_unavailable_body "$body_path"
+    else
+        smoke_assert_success "$body_path" "$origin_port" "$port"
+        [ "$(smoke_origin_count "$workspace")" -gt "$origin_before" ] ||
+            smoke_die "publisher control never reached origin"
+    fi
+}
+
+# An otherwise valid legacy envelope emits this ordinary warning during settings load.
+# Its info/off pair proves the selected runtime logging input reaches the logger.
+smoke_assert_log_filter() {
+    local case_name="$1"
+    local log_path="$2"
+    local warning='proxy.certificate_check = false is ignored;'
+    case "$case_name" in
+        logging-info) smoke_wait_log "$log_path" "$warning" ;;
+        logging-off)
+            if grep --fixed-strings --quiet "$warning" "$log_path"; then
+                smoke_die "ordinary warning remained visible with logging Off"
+            fi
+            ;;
+    esac
+}

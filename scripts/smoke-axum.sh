@@ -10,7 +10,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 smoke_require_command cargo
 smoke_require_command curl
 smoke_require_command jq
-smoke_require_command python3
+smoke_require_command node
 smoke_require_command pgrep
 
 WORKSPACE=$(smoke_make_workspace axum)
@@ -43,16 +43,21 @@ stop_app() {
 }
 
 cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
     stop_app
     smoke_stop_process "$ORIGIN_PID"
-    smoke_remove_workspace "$WORKSPACE"
+    smoke_finish_workspace "$WORKSPACE" "$status" || status=$?
+    exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 smoke_resolve_ts_binary "$REPO_ROOT"
 AXUM_BINARY=${AXUM_BINARY_PATH:-$REPO_ROOT/target/debug/trusted-server-axum}
-if [ ! -x "$AXUM_BINARY" ]; then
-    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p trusted-server-adapter-axum
+if [ -z "${AXUM_BINARY_PATH:-}" ]; then
+    cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p trusted-server-adapter-axum
 fi
 [ -x "$AXUM_BINARY" ] || smoke_die "Axum binary not executable: $AXUM_BINARY"
 
@@ -84,11 +89,9 @@ run_case() {
     local handler_value="$4"
     local proxy_value="$5"
     local ec_value="$6"
-    local expected_outcome="$7"
+    local expected_status="$7"
     local expected_diagnostic="${8:-}"
     local log_path="$WORKSPACE/$case_name.log"
-    local body_path="$WORKSPACE/$case_name.body"
-    local headers_path="$WORKSPACE/$case_name.headers"
     local config_dir="$WORKSPACE/$case_name-config"
     local data_dir="$WORKSPACE/$case_name-data"
     mkdir -p "$config_dir" "$data_dir"
@@ -101,7 +104,7 @@ run_case() {
     local env_args=(
         env -i
         "PATH=$PATH"
-        "EDGEZERO__LOGGING__LEVEL=info"
+        "EDGEZERO__LOGGING__LEVEL=${SMOKE_LOGGING_LEVEL:-info}"
         "EDGEZERO__ADAPTER__HOST=127.0.0.1"
         "EDGEZERO__ADAPTER__PORT=$port"
         "EDGEZERO__ADAPTER__CONFIG_DIR=$config_dir"
@@ -122,60 +125,50 @@ run_case() {
 
     "${env_args[@]}" "$AXUM_BINARY" >"$log_path" 2>&1 &
     APP_PID=$!
-    local attempt=0
-    local status="000"
-    if [ "$expected_outcome" = "exit" ]; then
-        while kill -0 "$APP_PID" 2>/dev/null && [ "$attempt" -lt 100 ]; do
-            status=$(curl --silent --max-time 0.2 --output /dev/null \
-                --write-out '%{http_code}' "http://127.0.0.1:$port/health" || true)
-            [ "$status" = "000" ] || smoke_die "$case_name listened before rejecting startup"
-            attempt=$((attempt + 1))
-            sleep 0.05
-        done
-        if kill -0 "$APP_PID" 2>/dev/null; then
-            smoke_die "$case_name did not fail within the startup deadline"
-        fi
-        if wait "$APP_PID"; then
-            smoke_die "$case_name exited successfully instead of rejecting startup"
-        fi
-        APP_PID=""
-        smoke_wait_log "$log_path" "$expected_diagnostic"
-    else
-        while [ "$attempt" -lt 100 ]; do
-            smoke_assert_process_alive "$APP_PID" "Axum" "$log_path"
-            status=$(curl --silent --max-time 0.2 --output "$body_path" \
-                --write-out '%{http_code}' "http://127.0.0.1:$port/health" || true)
-            if [ "$status" = "200" ] && [ "$(<"$body_path")" = "ok" ] && \
-                [ "$(wc -c <"$body_path")" -eq 2 ]; then
-                break
-            fi
-            attempt=$((attempt + 1))
-            sleep 0.1
-        done
-        [ "$attempt" -lt 100 ] || smoke_die "Axum health did not become exactly 200/ok"
-        SMOKE_HTTP_STATUS=$(curl --silent --show-error --max-time 5 \
-            --output "$body_path" --dump-header "$headers_path" \
-            --write-out '%{http_code}' "http://127.0.0.1:$port/")
-        smoke_assert_success "$body_path" "$ORIGIN_PORT" "$port"
-        smoke_assert_process_alive "$APP_PID" "Axum" "$log_path"
-        stop_app
-    fi
+    smoke_assert_http_case "$WORKSPACE" "$case_name" "$port" "$expected_status" "$ORIGIN_PORT"
+    smoke_assert_process_alive "$APP_PID" "Axum" "$log_path"
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
+    stop_app
+
+    if [ -n "$expected_diagnostic" ]; then
+        smoke_assert_failure "$expected_status" "$expected_diagnostic" "$log_path"
+    fi
+    smoke_assert_log_filter "$case_name" "$log_path"
+    echo "axum startup case passed: $case_name"
 }
 
 run_case missing-config "$BASE_PORT" "" \
-    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" exit \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     "Trusted Server config envelope is missing"
 run_case missing-handler "$((BASE_PORT + 1))" "$ENVELOPE" \
-    "" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" exit \
+    "" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     "a required app-config secret is missing"
 run_case missing-proxy "$((BASE_PORT + 2))" "$ENVELOPE" \
-    "$SMOKE_HANDLER_VALUE" "" "$SMOKE_EC_VALUE" exit \
+    "$SMOKE_HANDLER_VALUE" "" "$SMOKE_EC_VALUE" 503 \
     "a required app-config secret is missing"
 run_case missing-ec "$((BASE_PORT + 3))" "$ENVELOPE" \
-    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "" exit \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "" 503 \
     "a required app-config secret is missing"
+INVALID_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" invalid)
+HOSTILE_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" hostile)
+run_case malformed-envelope "$((BASE_PORT + 5))" '{' \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
+    'failed to parse Trusted Server app-config blob envelope'
+SMOKE_LOGGING_LEVEL=off run_case malformed-envelope-off "$((BASE_PORT + 7))" '{' \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
+    'failed to parse Trusted Server app-config blob envelope'
+run_case invalid-settings "$((BASE_PORT + 6))" "$INVALID_ENVELOPE" \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
+    'invalid_publisher_domain'
+run_case hostile "$((BASE_PORT + 4))" "$HOSTILE_ENVELOPE" \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
 run_case positive "$((BASE_PORT + 4))" "$ENVELOPE" \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
+
+LEGACY_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" legacy-tls)
+run_case logging-info "$((BASE_PORT + 4))" "$LEGACY_ENVELOPE" \
+    "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
+SMOKE_LOGGING_LEVEL=off run_case logging-off "$((BASE_PORT + 4))" "$LEGACY_ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
 
 echo "Axum first-success smoke passed"

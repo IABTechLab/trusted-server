@@ -45,10 +45,6 @@ impl RuntimeEnvironment for AxumDevServer {
         let app_config = integration_app_config_envelope(origin_port())?;
         self.spawn_with_app_config(&app_config, &[])
     }
-
-    fn health_check_path(&self) -> &str {
-        "/health"
-    }
 }
 
 impl AxumDevServer {
@@ -89,7 +85,7 @@ impl AxumDevServer {
             child,
             _workspace: workspace,
         };
-        wait_for_health(&base_url, &mut handle.child)?;
+        wait_for_readiness(&base_url, &mut handle.child)?;
         Ok(RuntimeProcess {
             inner: Box::new(handle),
             base_url,
@@ -140,8 +136,14 @@ impl AxumDevServer {
     }
 }
 
-fn wait_for_health(base_url: &str, child: &mut Child) -> TestResult<()> {
+/// Polls `/ready` until it answers a direct `200 ready` without a redirect.
+///
+/// Liveness stays `200` after a caught startup failure, so only readiness
+/// shows that the application router is installed. Fails early when the
+/// process exits.
+fn wait_for_readiness(base_url: &str, child: &mut Child) -> TestResult<()> {
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_millis(300))
         .build()
@@ -155,19 +157,22 @@ fn wait_for_health(base_url: &str, child: &mut Child) -> TestResult<()> {
             return Err(Report::new(TestError::RuntimeNotReady)
                 .attach(format!("Axum exited before readiness: {status}")));
         }
-        if let Ok(response) = client.get(format!("{base_url}/health")).send()
+        if let Ok(response) = client.get(format!("{base_url}/ready")).send()
             && response.status().as_u16() == 200
-            && response.text().is_ok_and(|body| body == "ok")
+            && response.text().is_ok_and(|body| body == "ready")
         {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     Err(Report::new(TestError::RuntimeNotReady).attach(format!(
-        "Axum at {base_url} did not return HTTP 200 /health body ok within 15s"
+        "Axum at {base_url} did not return HTTP 200 /ready body ready within 15s"
     )))
 }
 
+/// Process handle for a running Axum dev-server instance.
+///
+/// Implements [`Drop`] to ensure the process is killed on test cleanup.
 struct AxumHandle {
     child: Child,
     _workspace: tempfile::TempDir,
