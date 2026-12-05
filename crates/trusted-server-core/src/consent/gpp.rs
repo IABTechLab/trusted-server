@@ -91,15 +91,14 @@ pub(crate) fn classify_applicable_sections(sections: Option<&[i32]>) -> GppAppli
 /// - [`GppApplicability::Explicit`] resolves to the positive CMP section IDs
 ///   (stray sentinels already dropped by classification).
 /// - [`GppApplicability::FallbackToHeader`] resolves to the decoded header
-///   section IDs when available, otherwise to an all-`0` CMP list as received,
-///   otherwise `None`.
+///   section IDs when available, otherwise `None`. The `0` stub value names
+///   no section, so it behaves exactly like an absent `__gpp_sid`.
 ///
 /// `header_section_ids` is `None` when `__gpp` is absent, undecodable, or not
 /// decoded (proxy mode).
 #[must_use]
 pub(crate) fn resolve_gpp_section_ids(
     applicability: &GppApplicability,
-    applicable_sections: Option<&[i32]>,
     header_section_ids: Option<&[u16]>,
 ) -> Option<Vec<i32>> {
     match applicability {
@@ -114,13 +113,9 @@ pub(crate) fn resolve_gpp_section_ids(
             }
             Some(ids.iter().copied().map(i32::from).collect())
         }
-        GppApplicability::FallbackToHeader => header_section_ids
-            .map(|header| header.iter().copied().map(i32::from).collect())
-            .or_else(|| {
-                applicable_sections
-                    .filter(|ids| ids.iter().all(|&id| id == 0))
-                    .map(<[i32]>::to_vec)
-            }),
+        GppApplicability::FallbackToHeader => {
+            header_section_ids.map(|header| header.iter().copied().map(i32::from).collect())
+        }
     }
 }
 
@@ -1306,7 +1301,7 @@ pub(crate) mod tests {
     fn resolve_gpp_section_ids_without_header_normalizes_cmp_list() {
         for (raw, expected) in [
             (Some(vec![-1]), Some(vec![-1])),
-            (Some(vec![0]), Some(vec![0])),
+            (Some(vec![0]), None),
             (Some(vec![7]), Some(vec![7])),
             (Some(vec![2, 6]), Some(vec![2, 6])),
             (Some(vec![-1, 7]), Some(vec![7])),
@@ -1316,7 +1311,7 @@ pub(crate) mod tests {
         ] {
             let applicability = classify_applicable_sections(raw.as_deref());
             assert_eq!(
-                resolve_gpp_section_ids(&applicability, raw.as_deref(), None),
+                resolve_gpp_section_ids(&applicability, None),
                 expected,
                 "should resolve {raw:?} without a decoded header"
             );
@@ -1336,7 +1331,7 @@ pub(crate) mod tests {
         ] {
             let applicability = classify_applicable_sections(raw.as_deref());
             assert_eq!(
-                resolve_gpp_section_ids(&applicability, raw.as_deref(), Some(header)),
+                resolve_gpp_section_ids(&applicability, Some(header)),
                 expected,
                 "should resolve {raw:?} against header {header:?}"
             );

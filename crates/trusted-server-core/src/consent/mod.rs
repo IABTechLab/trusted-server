@@ -108,8 +108,7 @@ pub fn build_consent_context(input: &ConsentPipelineInput<'_>) -> ConsentContext
         // Proxy mode never decodes `__gpp`, so there is no header to fall back
         // to; normalize the CMP list the same way decode mode does.
         let applicability = gpp::classify_applicable_sections(applicable_sections.as_deref());
-        let gpp_section_ids =
-            gpp::resolve_gpp_section_ids(&applicability, applicable_sections.as_deref(), None);
+        let gpp_section_ids = gpp::resolve_gpp_section_ids(&applicability, None);
         let gdpr_applies =
             has_eu_tcf_signal(signals.raw_tc_string.is_some(), gpp_section_ids.as_deref());
         log::debug!("Consent proxy mode: jurisdiction={jur}, skipping decode");
@@ -247,7 +246,6 @@ pub fn build_context_from_signals(signals: &RawConsentSignals) -> ConsentContext
     // decoded GPP header when `__gpp_sid` is absent or `[0]`.
     let gpp_section_ids = gpp::resolve_gpp_section_ids(
         &applicability,
-        applicable_sections.as_deref(),
         decoded_gpp.as_ref().map(|g| g.section_ids.as_slice()),
     );
 
@@ -291,8 +289,8 @@ fn has_eu_tcf_signal(raw_tc_present: bool, gpp_section_ids: Option<&[i32]>) -> b
 /// Returns the `(regs.gpp, regs.gpp_sid)` values to forward in `OpenRTB` regs.
 ///
 /// When the outgoing `regs.gdpr` signal is `1` outside a US-state jurisdiction
-/// but the governing GPP sections exclude EU TCF (for example `[7]`, `[-1]`, or
-/// `[0]`), both GPP fields are omitted. Prebid Server (PBS-Go `gdpr.GetGDPR`)
+/// but the governing GPP sections exclude EU TCF (for example `[7]` or `[-1]`),
+/// both GPP fields are omitted. Prebid Server (PBS-Go `gdpr.GetGDPR`)
 /// treats a non-empty `regs.gpp_sid` as authoritative and would otherwise
 /// report "GDPR does not apply", skipping per-vendor TCF enforcement. Dropping
 /// `regs.gpp` as well prevents PBS from substituting a GPP-embedded TCF section
@@ -2006,7 +2004,10 @@ mod tests {
             ..RawConsentSignals::default()
         });
         assert_eq!(zero_ctx.applicable_sections, Some(vec![0]));
-        assert_eq!(zero_ctx.gpp_section_ids, Some(vec![0]));
+        assert_eq!(
+            zero_ctx.gpp_section_ids, None,
+            "the [0] stub with undecodable __gpp should forward no section list"
+        );
         assert!(!zero_ctx.gdpr_applies);
 
         let mixed_ctx = build_context_from_signals(&RawConsentSignals {
@@ -2032,7 +2033,7 @@ mod tests {
 
         for (cookie, expected_applicable, expected_sids, expected_gdpr) in [
             ("__gpp_sid=-1", Some(vec![-1]), Some(vec![-1]), false),
-            ("__gpp_sid=0", Some(vec![0]), Some(vec![0]), false),
+            ("__gpp_sid=0", Some(vec![0]), None, false),
             ("__gpp_sid=7", Some(vec![7]), Some(vec![7]), false),
             ("__gpp_sid=2,6", Some(vec![2, 6]), Some(vec![2, 6]), true),
             ("__gpp_sid=-1,7", Some(vec![-1, 7]), Some(vec![7]), false),

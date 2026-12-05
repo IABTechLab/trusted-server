@@ -123,8 +123,8 @@ pub struct ConsentContext {
     /// explicit (`[-1]` or positive section IDs, with stray sentinels dropped),
     /// falling back to decoded `__gpp` header section IDs when absent or `[0]`.
     /// When no header is available (`__gpp` absent or undecodable, or proxy
-    /// mode), an all-`0` list is kept as received and other sentinel-only
-    /// lists resolve to `None`.
+    /// mode), `[0]` and other sentinel-only lists resolve to `None`, as an
+    /// absent `__gpp_sid` does: the `0` stub value names no section.
     ///
     /// Non-APS `OpenRTB` builders omit this list (and `regs.gpp`) when
     /// `regs.gdpr = 1` outside a US-state jurisdiction but the list excludes
