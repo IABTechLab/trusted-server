@@ -1024,6 +1024,12 @@ async fn axum_test_server_parity_rejects_9000_byte_target_with_414() {
         9000,
         "should build a 9000-byte request target"
     );
+    // Without a compiled-in version there is no synthesized `x-ts-version`,
+    // and a bare router dispatch would pass the header check below.
+    assert!(
+        TS_GIT_VERSION.is_some(),
+        "should build with a git version, so the 414 can prove the app policies ran"
+    );
 
     let (axum_status, axum_headers) = axum_get(&target).await;
     let (cf_status, cf_headers) = cf_get(&target).await;
