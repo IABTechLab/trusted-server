@@ -973,6 +973,11 @@ withdrawal remains Max-Age=0. Omitted defaults produce the existing one-year
 cookie attributes and configuration payload. Publish settings through app config
 and `ts config push`; no new serving environment read is added.
 
+The backing record keeps a fixed 365-day lifetime that only record writes
+refresh, and neither setting changes it. A lifetime above 365 days therefore lets
+a cookie outlive its record: until a navigation replaces that orphaned EC,
+identify answers `403` and bidders receive no stored EIDs for it.
+
 `ec.sliding_refresh = true` renews the same held EC with its full configured
 lifetime on each eligible, consented Fastly/Axum publisher document. The configured
 browser gate, including trusted JA4 and strict-mode checks, and the existing
