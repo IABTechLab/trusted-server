@@ -2458,7 +2458,8 @@ inventory, debug, and creative controls to the `aps` `profile_config`.
 Only bidder codes listed in `[auction.bidders]` are folded into Trusted Server
 requests. Unlisted publisher bids remain native browser demand. All provider
 endpoints must be absolute HTTPS URLs, except plain HTTP to `127.0.0.1` or
-`[::1]` for a local test bidder.
+`[::1]` for a local test bidder, or a provider that sets `allow_insecure_http`
+for an approved demo or test endpoint.
 
 The old and new blobs are mutually incompatible. Activate the new binary and
 map-shaped config together. A binary-first or config-first rolling deployment
@@ -2517,15 +2518,16 @@ endpoint = "https://mediator.example.com/mediate"
 timeout_ms = 500
 ```
 
-| Provider field   | Required | Default         | Description                                                   |
-| ---------------- | -------- | --------------- | ------------------------------------------------------------- |
-| `protocol`       | Yes      | None            | Must be `openrtb-2.6`                                         |
-| `profile`        | No       | `standard`      | `standard`, `prebid-server`, or `aps`                         |
-| `endpoint`       | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment   |
-| `timeout_ms`     | No       | Profile default | Provider logical budget before the remaining-auction cap      |
-| `routing`        | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles            |
-| `profile_config` | No       | `{}`            | Typed object owned by the selected profile                    |
-| `notifications`  | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization |
+| Provider field        | Required | Default         | Description                                                                                             |
+| --------------------- | -------- | --------------- | ------------------------------------------------------------------------------------------------------- |
+| `protocol`            | Yes      | None            | Must be `openrtb-2.6`                                                                                   |
+| `profile`             | No       | `standard`      | `standard`, `prebid-server`, or `aps`                                                                   |
+| `endpoint`            | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment; plain HTTP only with `allow_insecure_http` |
+| `allow_insecure_http` | No       | `false`         | Accept a plain `http://` endpoint for this provider only; approved demo/test endpoints only             |
+| `timeout_ms`          | No       | Profile default | Provider logical budget before the remaining-auction cap                                                |
+| `routing`             | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                                      |
+| `profile_config`      | No       | `{}`            | Typed object owned by the selected profile                                                              |
+| `notifications`       | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization                                           |
 
 A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
 `[::1]`.
@@ -3199,7 +3201,7 @@ Configuration is validated at startup:
 **Error Format**:
 
 ```
-Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], with a host and no credentials or fragment
+Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment
 ```
 
 ## Best Practices

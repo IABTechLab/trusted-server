@@ -138,6 +138,18 @@ pub struct ProviderConfig {
     pub profile: String,
     /// Fixed provider endpoint.
     pub endpoint: String,
+    /// Permit an unencrypted `http` endpoint for this provider only.
+    ///
+    /// Defaults to false. Use only for explicitly approved demo/test endpoints:
+    /// requests to this provider carry client IP, geo, consent signals and
+    /// identifiers in cleartext, and its responses can be altered in transit.
+    ///
+    /// Skipped from serialization while false: [`ProviderConfig`] denies
+    /// unknown fields, so a default blob stays readable by a binary built
+    /// before this field existed. A blob with it enabled requires restoring a
+    /// compatible blob before rolling back.
+    #[serde(default, skip_serializing_if = "crate::settings::is_false")]
+    pub allow_insecure_http: bool,
     /// Optional profile-default timeout override.
     #[serde(default)]
     pub timeout_ms: Option<u32>,
@@ -316,7 +328,18 @@ impl AuctionPlan {
                     "provider `{id}` profile_config must be an object"
                 )));
             }
-            let endpoint = canonicalize_endpoint(&id, registration.id, &raw.endpoint)?;
+            let endpoint = canonicalize_endpoint(
+                &id,
+                registration.id,
+                &raw.endpoint,
+                raw.allow_insecure_http,
+            )?;
+            if endpoint.url().scheme() == "http" && !is_loopback_http_endpoint(endpoint.url()) {
+                // This logs a configured provider identifier, not request data or secrets.
+                log::warn!(
+                    "provider `{id}` uses unencrypted HTTP; its requests carry client IP, geo, consent signals and identifiers in cleartext, and its responses can be altered in transit"
+                );
+            }
             let timeout_ms = raw
                 .timeout_ms
                 .unwrap_or(match registration.default_timeout {
@@ -537,20 +560,23 @@ fn canonicalize_endpoint(
     provider_id: &ProviderId,
     profile_id: &str,
     value: &str,
+    allow_insecure_http: bool,
 ) -> Result<CanonicalProviderEndpoint, Report<TrustedServerError>> {
     let mut endpoint = Url::parse(value).map_err(|error| {
         configuration_error(format!(
-            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1]: {error}"
+            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set: {error}"
         ))
     })?;
-    if !(endpoint.scheme() == "https" || is_loopback_http_endpoint(&endpoint))
+    if !(endpoint.scheme() == "https"
+        || is_loopback_http_endpoint(&endpoint)
+        || (allow_insecure_http && endpoint.scheme() == "http"))
         || endpoint.host_str().is_none()
         || !endpoint.username().is_empty()
         || endpoint.password().is_some()
         || endpoint.fragment().is_some()
     {
         return Err(configuration_error(format!(
-            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], with a host and no credentials or fragment"
+            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment"
         )));
     }
     if profile_id == "aps"
@@ -615,6 +641,7 @@ mod tests {
 
     fn provider(profile: &str) -> ProviderConfig {
         ProviderConfig {
+            allow_insecure_http: false,
             protocol: "openrtb-2.6".to_string(),
             profile: profile.to_string(),
             endpoint: "https://bid.example/openrtb2/auction".to_string(),
@@ -1019,6 +1046,132 @@ mod tests {
                 .to_string()
                 .contains("must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1]"),
             "should state the loopback-aware endpoint rule: {error}"
+        );
+    }
+
+    #[test]
+    fn insecure_http_requires_an_explicit_per_provider_opt_in() {
+        let mut demo = provider("prebid-server");
+        demo.endpoint = "http://pbs.example.com:8000".to_string();
+        assert!(
+            AuctionPlan::compile(config(BTreeMap::from([(id("demo"), demo.clone())]))).is_err(),
+            "should reject HTTP without the provider's explicit opt-in"
+        );
+        demo.allow_insecure_http = true;
+        let plan = AuctionPlan::compile(config(BTreeMap::from([(id("demo"), demo.clone())])))
+            .expect("should compile an explicitly opted-in HTTP provider");
+        assert_eq!(
+            plan.providers()[0].endpoint.as_str(),
+            "http://pbs.example.com:8000/openrtb2/auction",
+            "should normalize the opted-in Prebid Server endpoint"
+        );
+        let url = plan.providers()[0].endpoint.url();
+        assert_eq!(
+            (url.scheme(), url.port_or_known_default()),
+            ("http", Some(8000)),
+            "should dial the opted-in provider without TLS on its configured port"
+        );
+        let mut secure = demo.clone();
+        secure.endpoint = "https://pbs.example.com".to_string();
+        let secure_plan = AuctionPlan::compile(config(BTreeMap::from([(id("demo"), secure)])))
+            .expect("should compile an opted-in HTTPS provider");
+        assert_eq!(
+            secure_plan.providers()[0].endpoint.as_str(),
+            "https://pbs.example.com/openrtb2/auction",
+            "should not downgrade HTTPS when the provider opts in to HTTP"
+        );
+        let mut other = provider("standard");
+        other.endpoint = "http://other.example.com/bid".to_string();
+        assert!(
+            AuctionPlan::compile(config(BTreeMap::from([
+                (id("demo"), demo),
+                (id("other"), other)
+            ])))
+            .is_err(),
+            "should not inherit another provider's HTTP opt-in"
+        );
+    }
+
+    #[test]
+    fn insecure_http_opt_in_warns_only_for_non_loopback_plain_http() {
+        let capture = crate::test_support::logging::LogCapture::start();
+        let mut demo = provider("prebid-server");
+        demo.allow_insecure_http = true;
+        demo.endpoint = "http://pbs.example.com:8000".to_string();
+        AuctionPlan::compile(config(BTreeMap::from([(id("demo"), demo)])))
+            .expect("should compile an opted-in HTTP provider");
+        let warnings = capture.take_warnings();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "should warn once for the plaintext provider"
+        );
+        assert!(
+            warnings[0]
+                .message
+                .starts_with("provider `demo` uses unencrypted HTTP"),
+            "should name the plaintext provider: {}",
+            warnings[0].message
+        );
+
+        for endpoint in ["https://pbs.example.com", "http://127.0.0.1:8000"] {
+            let mut quiet = provider("prebid-server");
+            quiet.allow_insecure_http = true;
+            quiet.endpoint = endpoint.to_string();
+            AuctionPlan::compile(config(BTreeMap::from([(id("quiet"), quiet)])))
+                .unwrap_or_else(|error| panic!("should compile {endpoint}: {error:?}"));
+            assert!(
+                capture.take_warnings().is_empty(),
+                "should not warn for {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn insecure_http_opt_in_does_not_allow_credentials_fragments_or_other_schemes() {
+        for endpoint in [
+            "http://user:pass@pbs.example.com/bid",
+            "http://pbs.example.com/bid#fragment",
+            "ftp://pbs.example.com/bid",
+            "/relative",
+        ] {
+            let mut raw = provider("prebid-server");
+            raw.allow_insecure_http = true;
+            raw.endpoint = endpoint.to_string();
+            assert!(
+                AuctionPlan::compile(config(BTreeMap::from([(id("demo"), raw)]))).is_err(),
+                "should reject {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn insecure_http_default_preserves_existing_provider_wire_shape() {
+        let legacy = serde_json::to_value(provider("prebid-server"))
+            .expect("should serialize the default provider");
+        assert!(
+            legacy.get("allow_insecure_http").is_none(),
+            "should omit the default HTTP opt-in field"
+        );
+        assert!(
+            !serde_json::from_value::<ProviderConfig>(legacy)
+                .expect("should deserialize the default provider")
+                .allow_insecure_http,
+            "should keep HTTP disabled when the field is absent"
+        );
+        let mut opted_in = provider("prebid-server");
+        opted_in.allow_insecure_http = true;
+        let encoded =
+            serde_json::to_value(opted_in).expect("should serialize the opted-in provider");
+        assert_eq!(
+            encoded["allow_insecure_http"], true,
+            "should publish the explicit HTTP opt-in"
+        );
+        assert!(
+            serde_json::from_value::<ProviderConfig>(encoded)
+                .expect("should deserialize the opted-in provider")
+                .allow_insecure_http,
+            "should retain the explicit HTTP opt-in across serialization"
         );
     }
 
