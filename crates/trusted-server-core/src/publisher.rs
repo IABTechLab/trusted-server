@@ -63,7 +63,7 @@ use crate::cache_policy::{
     CachePolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
 };
 use crate::consent::{consent_allows_server_side_auction, gate_eids_by_consent};
-use crate::constants::{COOKIE_TS_EIDS, HEADER_X_COMPRESS_HINT};
+use crate::constants::{COOKIE_TS_EIDS, COOKIE_TS_EIDS_MIRROR, HEADER_X_COMPRESS_HINT};
 use crate::cookies::template_cache_policy::{TemplateCookieDecision, evaluate_cookie_policy};
 use crate::cookies::{handle_request_cookies, strip_cookie_by_name};
 use crate::creative_opportunities::{
@@ -4879,6 +4879,10 @@ pub async fn handle_publisher_request(
     if !settings.ec.forward_eids_cookie_to_origin {
         strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS);
     }
+    // The EID mirror is for page scripts only, and Trusted Server read it when
+    // it built the EC context, so it never reaches the origin, where it would
+    // add up to its full size to the origin's `Cookie` header.
+    strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS_MIRROR);
     // The template cache key is built here, before the request is consumed, because every field
     // is request-derived and this is the last point where the request is in hand.
     //
@@ -13193,6 +13197,19 @@ mod tests {
         async fn origin_cookies_with_eids_cookie(
             forward_eids_cookie_to_origin: bool,
         ) -> Vec<String> {
+            origin_cookies_for(
+                "session=1; ts-eids=W10; euconsent-v2=example",
+                forward_eids_cookie_to_origin,
+            )
+            .await
+        }
+
+        /// The `Cookie` fields the origin receives for a request carrying
+        /// `cookie`.
+        async fn origin_cookies_for(
+            cookie: &'static str,
+            forward_eids_cookie_to_origin: bool,
+        ) -> Vec<String> {
             let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut settings = settings_with_mode("inline");
@@ -13201,10 +13218,9 @@ mod tests {
             let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             let mut request = navigation_request();
-            request.headers_mut().insert(
-                header::COOKIE,
-                HeaderValue::from_static("session=1; ts-eids=W10; euconsent-v2=example"),
-            );
+            request
+                .headers_mut()
+                .insert(header::COOKIE, HeaderValue::from_static(cookie));
 
             run(&settings, &services, request).await;
 
@@ -13224,6 +13240,21 @@ mod tests {
                 vec!["session=1; euconsent-v2=example"],
                 "should strip ts-eids from the origin request and keep the other cookies"
             );
+        }
+
+        #[tokio::test]
+        async fn origin_request_omits_the_eids_mirror_cookie_whatever_the_forwarding_setting() {
+            for forward_eids_cookie_to_origin in [false, true] {
+                assert_eq!(
+                    origin_cookies_for(
+                        "session=1; __Host-ts-eids-mirror=W10; euconsent-v2=example",
+                        forward_eids_cookie_to_origin,
+                    )
+                    .await,
+                    vec!["session=1; euconsent-v2=example"],
+                    "should strip the EID mirror cookie from the origin request"
+                );
+            }
         }
 
         #[tokio::test]
