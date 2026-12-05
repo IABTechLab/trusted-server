@@ -109,7 +109,10 @@ KV operations answer `KvError::Unavailable` and every route is still served.
 needs runtime config for each of them.
 
 EC lookup and key rotation remain unavailable. The read-only
-`/_ts/admin/eids` diagnostic remains available. Forwarded client-IP headers
+`/_ts/admin/eids` diagnostic remains available. EC storage is unsupported:
+the starter `[ec.storage]` block names no provider, which is the Fastly
+shorthand, so the component logs a warning and runs without EC storage, and an
+explicit `ec.storage.provider` fails startup. Forwarded client-IP headers
 are sanitized, and Spin derives its runtime authority, scheme, and
 client-address headers in the innermost normalization layer. See the
 [store inventory](./edgezero#store-inventory) for every store each adapter

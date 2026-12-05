@@ -50,7 +50,10 @@ pub struct IdentityRequest {
 impl IdentityApp {
     /// Binds a prepared record service before the application starts serving.
     ///
-    /// Axum's deployment applies its own rate limits; its default is unlimited.
+    /// The app keeps the rate limiter it was built with. Built without a
+    /// store, that is the no-op limiter, so batch sync and provider lookups
+    /// then run unlimited: Axum's deployment applies its own rate limits, and
+    /// its default is unlimited.
     pub fn bind_record_store(&mut self, store: Arc<dyn EcKvStore + Send + Sync>) {
         self.record_store = Some(store);
     }

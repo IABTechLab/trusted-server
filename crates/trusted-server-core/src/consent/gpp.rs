@@ -551,10 +551,27 @@ mod tests {
             .collect()
     }
 
-    fn encode_header(section_ids: &[u16]) -> String {
+    fn bits_to_base64url(mut bits: String) -> String {
         const BASE64_URL: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+        while !bits.len().is_multiple_of(6) {
+            bits.push('0');
+        }
+        bits.as_bytes()
+            .chunks(6)
+            .map(|chunk| {
+                let value = u8::from_str_radix(
+                    core::str::from_utf8(chunk).expect("should encode fixture bits as UTF-8"),
+                    2,
+                )
+                .expect("should parse a 6-bit fixture chunk");
+                char::from(BASE64_URL[usize::from(value)])
+            })
+            .collect()
+    }
+
+    fn encode_header(section_ids: &[u16]) -> String {
         let mut bits = String::from("000011000001");
         bits.push_str(&format!("{:012b}", section_ids.len()));
 
@@ -565,21 +582,7 @@ mod tests {
             previous = section_id;
         }
 
-        while bits.len() % 6 != 0 {
-            bits.push('0');
-        }
-
-        bits.as_bytes()
-            .chunks(6)
-            .map(|chunk| {
-                let value = u8::from_str_radix(
-                    core::str::from_utf8(chunk).expect("should encode header bits as utf8"),
-                    2,
-                )
-                .expect("should parse 6-bit chunk");
-                char::from(BASE64_URL[value as usize])
-            })
-            .collect()
+        bits_to_base64url(bits)
     }
 
     fn gpp_with_sections(sections: &[(u16, &str)]) -> String {
@@ -722,6 +725,10 @@ mod tests {
         }
     }
 
+    fn us_test_has_gpc(section_id: u16) -> bool {
+        !matches!(section_id, 9 | 11 | 13)
+    }
+
     // Encode version (6 bits), notices, opt-outs, sensitive-data fields,
     // known-child fields, any personal/additional consent, then MSPA fields.
     // Value 2 means did-not-opt-out/consent; only the selected field is 1.
@@ -738,7 +745,6 @@ mod tests {
             _ => 3,
         };
         let personal = matches!(section_id, 7 | 8 | 13..=17 | 19..=23);
-        let gpc = !matches!(section_id, 9 | 11 | 13);
         let opt_outs = us_test_opt_out_fields(section_id);
         let non_refusal = format!("{non_refusal:02b}");
         let mut bits = format!("{version:06b}");
@@ -763,24 +769,9 @@ mod tests {
             bits.push_str("10");
         }
         bits.push_str("101010");
-        while !bits.len().is_multiple_of(6) {
-            bits.push('0');
-        }
-        let encoded: String = bits
-            .as_bytes()
-            .chunks(6)
-            .map(|chunk| {
-                let value = chunk
-                    .iter()
-                    .fold(0_u8, |value, bit| (value << 1) | (bit - b'0'));
-                char::from(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-                        [usize::from(value)],
-                )
-            })
-            .collect();
+        let encoded = bits_to_base64url(bits);
         // Optional subsection type 01, GPC bit, then padding.
-        if gpc {
+        if us_test_has_gpc(section_id) {
             format!(
                 "{encoded}.{}",
                 if refusal == Some("gpc") { "YA" } else { "QA" }
@@ -882,7 +873,7 @@ mod tests {
             let (_, children) = us_test_layout(section_id, 1);
             let mut fields = us_test_opt_out_fields(section_id).to_vec();
             fields.extend_from_slice(children);
-            if !matches!(section_id, 9 | 11 | 13) {
+            if us_test_has_gpc(section_id) {
                 fields.push("gpc");
             }
             assert_us_refusals(section_id, 1, &fields);
@@ -916,6 +907,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn not_applicable_and_invalid_values_keep_existing_non_refusal_behavior() {
         // iab_gpp maps both 0 (Not Applicable) and invalid 3 to NotApplicable.
