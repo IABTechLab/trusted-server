@@ -1,6 +1,28 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath } from "node:url";
 import { runSuite } from "./test-identity-conformance.mjs";
+
+const SCRIPT = fileURLToPath(
+  new URL("./test-identity-conformance.mjs", import.meta.url),
+);
+const scratch = mkdtempSync(path.join(tmpdir(), "identity-conformance-"));
+after(() => rmSync(scratch, { recursive: true, force: true }));
+
+test("the launcher runs through a symlinked path instead of exiting 0", () => {
+  // A symlinked checkout, or macOS /tmp, gives the entry module a resolved path.
+  const link = path.join(scratch, "linked.mjs");
+  symlinkSync(SCRIPT, link);
+  const result = spawnSync(process.execPath, [link, "example"], {
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 1, "should run the suite and fail, not skip it");
+  assert.match(result.stderr, /Unknown adapter: example/);
+});
 
 const testName = "identity_conformance::identity_conformance_fastly";
 

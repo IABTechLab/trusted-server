@@ -141,7 +141,7 @@ impl IdentityProvider for ConnectIdProvider {
         &self,
         _lookup: &LookupInput<'_>,
     ) -> Result<ProviderRequest, Report<ProviderError>> {
-        Err(Report::new(ProviderError::Request).attach("connectid makes no lookup"))
+        Err(Report::new(ProviderError::NoLookup).attach("connectid makes no lookup"))
     }
 
     fn parse_response<'body>(

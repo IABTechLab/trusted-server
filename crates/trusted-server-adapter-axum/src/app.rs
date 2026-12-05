@@ -1,7 +1,6 @@
 use core::future::Future;
 use std::sync::Arc;
 
-use edgezero_adapter_axum::context::AxumRequestContext;
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
@@ -43,7 +42,7 @@ use trusted_server_core::platform::{ClientInfo, HttpClient, RuntimeServices};
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware};
-use crate::platform::build_runtime_services;
+use crate::platform::{build_runtime_services, client_ip};
 use crate::startup::NativeStoreSnapshot;
 
 // ---------------------------------------------------------------------------
@@ -738,14 +737,13 @@ fn trace_metadata(state: &AppState, request: &RequestParts) -> TraceMetadata {
         return TraceMetadata { client_info, geo };
     }
     TraceMetadata {
+        // The same checked client every handler uses, not the gateway peer.
         client_info: ClientInfo {
-            client_ip: request
-                .extensions
-                .get::<AxumRequestContext>()
-                .and_then(|context| context.remote_addr)
-                .map(|peer| peer.ip()),
+            client_ip: client_ip(&request.extensions),
             ..ClientInfo::default()
         },
+        // EdgeZero hands the managed geo outcome to the request context, which
+        // this pre-dispatch hook cannot see, so the trace page shows no geo.
         geo: None,
     }
 }
@@ -754,6 +752,7 @@ fn trace_metadata(state: &AppState, request: &RequestParts) -> TraceMetadata {
 mod trace_dispatch_tests {
     use super::*;
 
+    use edgezero_adapter_axum::context::AxumRequestContext;
     use edgezero_core::ingress::{
         CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
         TargetUnavailable,

@@ -8,7 +8,9 @@ end-to-end publisher behavior. It is not linked into an adapter artifact.
 - `tests/parity.rs` serves the Axum, Cloudflare, and Spin apps on EdgeZero's
   `AxumTestServer`, a loopback listener that applies each app's production
   policies, and compares their shared route behavior. A scripted outbound
-  client in router state answers their upstream calls.
+  client in router state answers their upstream calls. Cases that inject
+  runtime services, such as the trace cases, dispatch on each adapter's router
+  instead, so they skip ingress admission and the app policies.
 - `tests/documentation_snippets.rs` extracts the checked integration-guide
   fixture and compiles it in an isolated offline crate.
 - `tests/integration.rs` exercises the Fastly (Viceroy), Axum, Cloudflare
