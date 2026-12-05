@@ -192,7 +192,7 @@ located country/subdivision supplies one request-local snapshot to Core and
 response finalization. Missing detail is absent rather than empty text or zero
 coordinates. Complete populated Geo fields retain their existing flat wire
 names. Unselected, untrusted and unavailable outcomes supply no location.
-Country-only US geography retains Core's existing non-regulated fallback; missing
+Country-only US geography uses Core's strict US rules (`UsState("US")`); missing
 geography remains Unknown. Configured GDPR countries and US privacy states keep
 their existing consent rules. This extraction does not change TCF/GPC/identity
 policy.
