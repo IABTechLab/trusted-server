@@ -856,6 +856,14 @@ counts as withdrawal of a held EC, and withholds EC/partner identifiers and
 browser EIDs from server-side auctions. The separate EID forwarding filter
 also enforces TCF/GDPR consent.
 
+Known-child fields participate when their decoded value is `1` (`NoConsent`).
+Trusted Server does not independently determine the reader's age. If a CMP
+encodes a known-child field as `1` for an adult reader, it therefore causes the
+same minting refusal and withdrawal under the configured US-state rules.
+Publishers should check their CMP's actual encoding before upgrading. This
+explicit-refusal rule does not implement every Prebid MSPA activity control;
+values `0` (Not Applicable) and `2` (Consent) are not known-child refusals here.
+
 When entries are configured, Trusted Server owns one deterministic entry per
 configured `name` for publisher configuration applied through the public
 `pbjs.setConfig` and `pbjs.mergeConfig` APIs. Other publisher-configured User ID

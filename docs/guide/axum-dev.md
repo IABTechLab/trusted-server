@@ -147,5 +147,11 @@ adapter-local file store. Config and required secrets are loaded once at
 startup from prepared stores, independently of KV. See the
 [store inventory](./edgezero#store-inventory).
 
+Axum enforces none of Trusted Server's built-in rate limits. By default the
+identity app runs with no limiter, so `ec.partners[].batch_rate_limit`, provider
+`rate_limit_per_hour` and `pull_sync_rate_limit` are accepted but not enforced,
+and batch sync never answers `429`. Apply partner and lookup limits at the
+deployment edge, such as a load balancer or WAF in front of Axum.
+
 For an edge deployment, use the [Fastly](./fastly),
 [Cloudflare](./cloudflare), or [Spin](./spin) guide.
