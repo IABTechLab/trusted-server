@@ -48,9 +48,13 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/admin/keys/rotate`               | `POST`                                                     | literal        | `always`                                     | real                  | unsupported           | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/ec`                       | `GET`, `POST`                                              | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/ec`                       | `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`                | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/api/v1/ec`                       | `CONNECT`, `TRACE`                                         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
+| normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled`        | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
@@ -1503,7 +1507,8 @@ handler.
 
 `/_ts/api/v1/batch-sync` is the only endpoint in this reference with a
 built-in request-rate limiter. Its limit is per partner and configured with
-`ec.partners[].batch_rate_limit`. Other limits must be implemented with the
+`ec.partners[].batch_rate_limit`, and only Fastly enforces it: on Axum batch
+sync runs with no built-in limit and never answers `429`. Other limits must be implemented with the
 deployment platform or an upstream service; this project does not prescribe
 universal numeric limits.
 
