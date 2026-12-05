@@ -991,9 +991,13 @@ partners, but not on the EC KV store.
 }
 ```
 
-`ts ec eids` sends the values you pass as the request's `ts-eids` and `sharedId`
+`ts ec eids` sends the values you pass as the request's `ts-eids` and SharedID
 cookies and prints the matched and unmatched partner IDs with their reasons. It
-requires at least one of `--ts-eids` and `--shared-id`. Copy each value from the
+requires at least one of `--ts-eids` and `--shared-id`. The SharedID value goes
+under `--shared-id-cookie`, default `sharedId`: set it to the `storage.name` of
+Prebid's `sharedId` module, for example `_pubcid`, because the service reads the
+SharedID from that cookie whenever Prebid configures SharedID storage. The
+summary reports `sharedid_opted_out` as well. Copy each value from the
 browser's cookie storage; a value containing `;` or whitespace is refused. `--json`
 prints the full response unchanged.
 
@@ -1001,7 +1005,8 @@ prints the full response unchanged.
 # Prompts without echoing, so the password stays out of shell history.
 read -rs TRUSTED_SERVER_ADMIN_PASSWORD && export TRUSTED_SERVER_ADMIN_PASSWORD
 ts ec eids --service https://edge.example.com \
-  --ts-eids '<ts-eids-cookie-value>' --shared-id '<sharedId-cookie-value>'
+  --ts-eids '<ts-eids-cookie-value>' \
+  --shared-id '<sharedid-cookie-value>' --shared-id-cookie _pubcid
 ```
 
 With `curl`:

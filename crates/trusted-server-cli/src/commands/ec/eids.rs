@@ -2,7 +2,6 @@
 
 use serde::Deserialize;
 use trusted_server_core::constants::COOKIE_TS_EIDS;
-use trusted_server_core::ec::sharedid::LEGACY_SHAREDID_COOKIE;
 
 use crate::ad_templates::output::escape_terminal_text;
 use crate::admin_client::{AdminClient, AdminRequest, UNAUTHORIZED_HINT};
@@ -19,6 +18,8 @@ struct EidsResponse {
     eids: Option<Vec<EidView>>,
     parse_error: Option<String>,
     sharedid_present: bool,
+    #[serde(default)]
+    sharedid_opted_out: bool,
     partners_configured: usize,
     ingest: IngestPreview,
 }
@@ -49,7 +50,11 @@ struct DroppedEidSource {
 /// header, the admin password is missing, the service cannot be reached, it answers with
 /// a non-success status, or its answer is not an EIDs preview.
 pub fn run_eids(args: &EidsArgs, out: &mut impl std::io::Write) -> CliResult<()> {
-    let cookie = cookie_header(args.ts_eids.as_deref(), args.shared_id.as_deref())?;
+    let cookie = cookie_header(
+        args.ts_eids.as_deref(),
+        args.shared_id.as_deref(),
+        &args.shared_id_cookie,
+    )?;
     let client = AdminClient::new(&args.service, &args.username)?;
     let response = client.send(AdminRequest::Get {
         path: ADMIN_EIDS_PATH,
@@ -75,22 +80,33 @@ pub fn run_eids(args: &EidsArgs, out: &mut impl std::io::Write) -> CliResult<()>
     let report = if args.json {
         json_passthrough(&response.body)
     } else {
-        render(&preview)
+        render(&preview, &args.shared_id_cookie)
     };
     write_report(out, &report)
 }
 
-/// Build the `Cookie` header carrying the given values.
+/// Build the `Cookie` header carrying the given values, the `SharedID` under
+/// `shared_id_cookie`.
 ///
 /// The service splits the header on `;`, so a value containing one would arrive as a
 /// second, different cookie. Whitespace and control characters are refused for the same
 /// reason, and non-ASCII characters cannot be sent in a header at all: none can appear in
 /// a cookie value a browser sends. The values themselves are never echoed in an error.
-fn cookie_header(ts_eids: Option<&str>, shared_id: Option<&str>) -> CliResult<String> {
+fn cookie_header(
+    ts_eids: Option<&str>,
+    shared_id: Option<&str>,
+    shared_id_cookie: &str,
+) -> CliResult<String> {
+    if !is_cookie_name(shared_id_cookie) {
+        return cli_error(
+            "--shared-id-cookie must be a cookie name: ASCII letters, digits and \
+             !#$%&'*+-.^_`|~ only",
+        );
+    }
     let mut pairs = Vec::new();
     for (flag, name, value) in [
         ("--ts-eids", COOKIE_TS_EIDS, ts_eids),
-        ("--shared-id", LEGACY_SHAREDID_COOKIE, shared_id),
+        ("--shared-id", shared_id_cookie, shared_id),
     ] {
         let Some(value) = value else { continue };
         if value.is_empty() {
@@ -115,8 +131,17 @@ fn cookie_header(ts_eids: Option<&str>, shared_id: Option<&str>) -> CliResult<St
     Ok(pairs.join("; "))
 }
 
-/// Render the preview as an operator-readable summary.
-fn render(preview: &EidsResponse) -> String {
+/// Whether `name` is a cookie name: a non-empty HTTP token.
+fn is_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// Render the preview as an operator-readable summary, naming the `SharedID` cookie
+/// `shared_id_cookie`.
+fn render(preview: &EidsResponse, shared_id_cookie: &str) -> String {
     let ts_eids = match (preview.cookie_present, &preview.parse_error, &preview.eids) {
         (false, _, _) => "not received by the service".to_owned(),
         (true, Some(error), _) => format!("received, not parsed: {}", escape_terminal_text(error)),
@@ -128,11 +153,12 @@ fn render(preview: &EidsResponse) -> String {
     let mut lines = vec![
         format!("ts-eids cookie:  {ts_eids}"),
         format!(
-            "sharedId cookie: {}",
-            if preview.sharedid_present {
-                "received"
-            } else {
-                "not received by the service"
+            "SharedID cookie ({}): {}",
+            escape_terminal_text(shared_id_cookie),
+            match (preview.sharedid_present, preview.sharedid_opted_out) {
+                (false, _) => "not received by the service",
+                (true, false) => "received",
+                (true, true) => "received, but the reader opted out (_pubcid_optout)",
             }
         ),
         format!("Partners configured: {}", preview.partners_configured),
@@ -198,27 +224,38 @@ mod tests {
     #[test]
     fn cookie_header_sends_each_given_value_under_its_cookie_name() {
         assert_eq!(
-            cookie_header(Some("eyJ4Ijoi=="), Some("shared-1")).expect("should build"),
+            cookie_header(Some("eyJ4Ijoi=="), Some("shared-1"), "sharedId").expect("should build"),
             "ts-eids=eyJ4Ijoi==; sharedId=shared-1"
         );
         assert_eq!(
-            cookie_header(None, Some("shared-1")).expect("should build"),
-            "sharedId=shared-1"
+            cookie_header(None, Some("shared-1"), "_pubcid").expect("should build"),
+            "_pubcid=shared-1",
+            "should send the SharedID under the named cookie"
         );
         assert_eq!(
-            cookie_header(Some("abc"), None).expect("should build"),
+            cookie_header(Some("abc"), None, "sharedId").expect("should build"),
             "ts-eids=abc"
         );
     }
 
     #[test]
+    fn cookie_header_refuses_a_shared_id_cookie_that_is_not_a_cookie_name() {
+        for name in ["", "a b", "a;b", "a=b", "é"] {
+            assert!(
+                cookie_header(None, Some("shared-1"), name).is_err(),
+                "should refuse {name:?} as a cookie name"
+            );
+        }
+    }
+
+    #[test]
     fn cookie_header_requires_a_value() {
         assert!(
-            cookie_header(None, None).is_err(),
+            cookie_header(None, None, "sharedId").is_err(),
             "should require a cookie"
         );
         assert!(
-            cookie_header(Some(""), None).is_err(),
+            cookie_header(Some(""), None, "sharedId").is_err(),
             "should refuse empty"
         );
     }
@@ -232,7 +269,7 @@ mod tests {
             "abc\t",
             "abcé",
         ] {
-            let error = cookie_header(Some(value), None)
+            let error = cookie_header(Some(value), None, "sharedId")
                 .expect_err("should refuse a value that splits the header");
             assert!(
                 !error.contains("abc"),
@@ -258,11 +295,11 @@ mod tests {
         }))
         .expect("should parse preview");
 
-        let report = render(&preview);
+        let report = render(&preview, "sharedId");
 
         for expected in [
             "ts-eids cookie:  received, 1 EID source(s) parsed",
-            "sharedId cookie: not received by the service",
+            "SharedID cookie (sharedId): not received by the service",
             "Matched partner IDs (1):\n  configured.example: uid-1",
             "unknown.example: no_partner (no configured partner",
             "empty.example: no_valid_uid (every UID is empty",
@@ -285,7 +322,7 @@ mod tests {
         }))
         .expect("should parse preview");
 
-        let report = render(&preview);
+        let report = render(&preview, "sharedId");
 
         assert!(
             report.contains(
@@ -312,7 +349,7 @@ mod tests {
         }))
         .expect("should parse preview");
 
-        let report = render(&preview);
+        let report = render(&preview, "sharedId");
 
         assert!(
             report.contains(r"matched\u{000A}forged: uid\u{001B}[2J"),

@@ -9,6 +9,7 @@ pub mod eids;
 pub mod show;
 
 use clap::Subcommand;
+use trusted_server_core::ec::sharedid::LEGACY_SHAREDID_COOKIE;
 
 use crate::error::CliResult;
 
@@ -17,7 +18,7 @@ use crate::error::CliResult;
 pub enum EcCommand {
     /// Show the identity-graph record stored for an EC ID and its auction EID preview.
     Show(ShowArgs),
-    /// Preview which configured partners would match `ts-eids` and `sharedId` cookie values.
+    /// Preview which configured partners would match `ts-eids` and `SharedID` cookie values.
     Eids(EidsArgs),
 }
 
@@ -60,9 +61,15 @@ pub struct EidsArgs {
     #[arg(long)]
     pub ts_eids: Option<String>,
 
-    /// Value of the `sharedId` cookie.
+    /// Value of the `SharedID` cookie.
     #[arg(long)]
     pub shared_id: Option<String>,
+
+    /// Name of the `SharedID` cookie the service reads: the `storage.name` of Prebid's
+    /// `sharedId` module, for example `_pubcid`. The default `sharedId` is the cookie the
+    /// service reads only when Prebid configures no `SharedID` storage.
+    #[arg(long, default_value = LEGACY_SHAREDID_COOKIE)]
+    pub shared_id_cookie: String,
 
     /// Admin username for the service's `^/_ts/admin` basic auth.
     #[arg(long, default_value = "admin")]

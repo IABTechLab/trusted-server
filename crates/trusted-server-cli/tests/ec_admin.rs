@@ -85,6 +85,7 @@ fn eids_args(service: String, ts_eids: Option<&str>, shared_id: Option<&str>) ->
         service,
         ts_eids: ts_eids.map(str::to_owned),
         shared_id: shared_id.map(str::to_owned),
+        shared_id_cookie: "sharedId".to_owned(),
         username: "admin".to_owned(),
         json: false,
     }
@@ -437,6 +438,54 @@ fn both_commands_refuse_plaintext_remote_services() {
         assert!(error.contains("HTTPS"), "got: {error}");
         assert!(rendered.is_empty(), "should print nothing");
     }
+}
+
+#[test]
+fn eids_sends_the_shared_id_under_the_configured_cookie_name() {
+    let server = FixtureServer::start(|request| {
+        let mut settings = Settings::default();
+        settings
+            .integrations
+            .insert_config(
+                "prebid",
+                &serde_json::json!({
+                    "managed_user_ids": [{
+                        "name": "sharedId",
+                        "storage": {"type": "cookie", "name": "_pubcid"}
+                    }]
+                }),
+            )
+            .expect("should configure Prebid SharedID storage");
+        let request = Request::builder()
+            .uri("https://edge.example.com/_ts/admin/eids")
+            .header(
+                "cookie",
+                request.header("cookie").expect("should send cookies"),
+            )
+            .body(EdgeBody::empty())
+            .expect("should build the admin request");
+        let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
+            .expect("should build the identity app");
+        let router = app.mount(RouterService::builder()).build();
+        let response =
+            block_on(router.oneshot(request)).expect("should dispatch the admin EIDs request");
+        FixtureResponse::html(
+            response
+                .into_body()
+                .into_bytes()
+                .expect("should read the response"),
+        )
+    });
+    let mut args = eids_args(server.url(""), None, Some("shared-fictional"));
+    args.shared_id_cookie = "_pubcid".to_owned();
+
+    let (outcome, rendered) = run_to_string(EcCommand::Eids(args));
+
+    outcome.expect("should preview the configured SharedID cookie");
+    assert!(
+        rendered.contains("SharedID cookie (_pubcid): received"),
+        "should report the SharedID the service read from its configured cookie, got: {rendered}"
+    );
 }
 
 #[test]
