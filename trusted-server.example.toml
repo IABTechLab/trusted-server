@@ -103,6 +103,11 @@ pull_sync_concurrency = 3
 # Server still reads it, but strips it from origin requests so it cannot push
 # the Cookie header past the origin's header size limit.
 # forward_eids_cookie_to_origin = false
+# Device-signal rule for EC creation. "lenient" (default) blocks only known
+# non-browser fingerprints (none are listed yet, so it blocks no client today);
+# "strict" also requires trusted JA4 and a recognized User-Agent platform, so
+# clients without JA4 create no EC. Only Fastly supplies trusted JA4.
+# browser_gate = "lenient"
 
 # EC record store. Without a provider this is the Fastly shorthand: Fastly
 # opens the KV store this resource link names, while Axum, Cloudflare and Spin
