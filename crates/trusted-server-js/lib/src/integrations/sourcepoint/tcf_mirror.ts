@@ -1,6 +1,8 @@
 import { log } from '../../core/log';
 
 const COOKIE = '__Host-ts-tcf';
+// Prebid identity mode's EID mirror, set by Trusted Server on navigations.
+const IDENTITY_MIRROR_COOKIE = '__Host-ts-eids-mirror';
 const CMP_COOKIE = 'euconsent-v2';
 const BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
@@ -46,6 +48,16 @@ function lastUpdated(value: string): number | undefined {
     timestamp = timestamp * 64 + BASE64URL.indexOf(digit);
   }
   return timestamp;
+}
+
+// Sourcepoint is the page's only consent reporter, so Prebid identity mode has
+// no EC route client to suppress the mirror on a same-page refusal. A Purpose 1
+// or 4 refusal deletes the mirror at once, so no later auction merges its IDs.
+function expireIdentityMirrorOnRefusal(doc: Document, data: TcfData): void {
+  const consents = data.purpose?.consents;
+  if (data.gdprApplies !== true || (consents?.[1] === true && consents?.[4] === true)) return;
+  if (readCookie(doc, IDENTITY_MIRROR_COOKIE) === undefined) return;
+  doc.cookie = `${IDENTITY_MIRROR_COOKIE}=; Path=/; Secure; Max-Age=0`;
 }
 
 function mirrorDecision(doc: Document, data: TcfData): void {
@@ -159,6 +171,7 @@ export function installSourcepointTcfMirror(target: TcfWindow): () => void {
           return;
         }
         try {
+          expireIdentityMirrorOnRefusal(doc, data);
           mirrorDecision(doc, data);
         } catch {
           log.debug('sourcepoint: TCF cookie storage is unavailable');

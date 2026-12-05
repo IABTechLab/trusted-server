@@ -93,7 +93,9 @@ omit the route, including adapters where it returns 501.
 When Sourcepoint is enabled, it remains the page's only consent reporter through
 `/_ts/consent`, so Prebid receives no `ecRoute`. This holds even when
 `rewrite_sdk = false` or the CMP loads later. Prebid still captures native IDs
-and merges the navigation mirror in identity mode. Sourcepoint's endpoint does
+and merges the navigation mirror in identity mode. A settled TCF refusal of
+Purpose 1 or 4 that Sourcepoint observes deletes the mirror cookie at once, so
+later auctions on that page merge no mirrored IDs. Sourcepoint's endpoint does
 not mint identity: these pages wait for a later eligible navigation to establish
 an EC after consent. A TCF-only server reconciliation can also wait for that
 navigation. A future migration must move both reporters onto one queue and
