@@ -163,7 +163,7 @@ pub enum AfterResponseRejection<S> {
     /// Reading or writing the row failed in the store's conditional update,
     /// or the row as read could not be parsed. It was not retried.
     StoreFailed(Report<TrustedServerError>),
-    /// The planned row could not be serialized, or the last-write-wins write
+    /// The planned row could not be serialized, or the single guarded write
     /// of a store without a conditional update failed.
     WriteFailed(Report<KvWriteError>),
 }
