@@ -802,9 +802,10 @@ pub enum BrowserGate {
     /// client without trusted JA4 does not create an identity. Only Fastly
     /// supplies trusted JA4 today, so other adapters create no identity.
     ///
-    /// This gates creation only: what an adapter does with an existing EC that
-    /// fails the rule differs (Axum drops its graph for the request; Fastly
-    /// keeps it).
+    /// This gates creation only. Fastly and Axum keep the identity graph for an
+    /// existing EC that fails the rule, so reads still see a consented row,
+    /// and gate that request's store writes on the same rule; a consent
+    /// withdrawal is still written.
     Strict,
 }
 
