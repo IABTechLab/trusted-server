@@ -5,13 +5,16 @@
 //! [`AuthMiddleware`] (inner). [`assemble_app`] builds the [`AppState`] and
 //! the [`App`] once per sandbox through [`App::from_router`].
 //!
-//! `EdgeZero`'s current Fastly request context exposes client IP but not TLS
-//! protocol or cipher metadata. The entry point injects a trusted `fastly-ssl`
-//! header after stripping client-spoofable headers, so [`detect_request_scheme`]
-//! in `http_util` can still derive the correct scheme for HTTPS traffic.
-//! It also captures the full [`ClientInfo`] (TLS, JA4, H2 fingerprint, server
-//! metadata) into the request extensions, which [`build_per_request_services`]
-//! reads back so integration bot protection sees the authoritative signals.
+//! `EdgeZero`'s Fastly request context captures the client IP, TLS metadata
+//! and JA4, but not the H2 fingerprint, the server metadata, or the client IP
+//! that `[trusted_client_ip]` resolves. So the entry point reads the full
+//! [`ClientInfo`] (resolved client IP, TLS, JA4, H2 fingerprint, server
+//! metadata) from the SDK client request into the request extensions, which
+//! [`build_per_request_services`] reads back so integration bot protection
+//! sees the authoritative signals. It also injects a trusted `fastly-ssl`
+//! header after stripping client-spoofable headers, the fallback
+//! [`detect_request_scheme`] in `http_util` reads for a request without
+//! captured TLS metadata.
 //!
 //! # Route inventory
 //!
@@ -39,7 +42,7 @@
 //! | POST | `/first-party/proxy-rebuild` | [`handle_first_party_proxy_rebuild`] |
 //! | GET | `/` and `/{*rest}` | tsjs (if `/static/tsjs=` prefix), integration proxy, or publisher fallback |
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | `/` and `/{*rest}` | integration proxy or publisher fallback |
-//! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | named paths above | publisher fallback (legacy parity for non-primary methods) |
+//! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | named paths above | publisher fallback (legacy parity for non-primary methods; a `/_ts/` path is answered locally) |
 //!
 //! > **Note:** Methods not in the list above (e.g. `TRACE`, `CONNECT`, WebDAV verbs) return a
 //! > router-level 405. Legacy routing proxied *every* method through to the publisher origin.
@@ -3257,6 +3260,45 @@ mod tests {
             );
             origin.assert_no_requests();
         }
+    }
+
+    #[test]
+    fn unrouted_trusted_server_path_answers_404_locally() {
+        let origin = ScriptedHttpClient::new(&TestClock::new());
+        origin.respond_to(
+            Method::POST,
+            &format!(
+                "{}/_ts/api/v1/unknown",
+                test_settings().publisher.origin_url
+            ),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/plain")
+                .body("served by origin"),
+        );
+
+        let response = route_through(
+            &test_router(),
+            partner_api_request(Method::POST, "/_ts/api/v1/unknown"),
+            &origin,
+        );
+
+        let (parts, body) = response.into_parts();
+        assert_eq!(
+            (
+                parts.status,
+                parts.headers.get(header::CONTENT_TYPE).cloned(),
+                parts.headers.get(header::CACHE_CONTROL).cloned(),
+                body.into_bytes().as_deref(),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                Some(HeaderValue::from_static("application/json")),
+                Some(HeaderValue::from_static("no-store, private")),
+                Some(br#"{"error":"not found"}"#.as_slice()),
+            ),
+            "should answer the unrouted /_ts/ path with a local JSON 404"
+        );
+        origin.assert_no_requests();
     }
 
     #[test]
