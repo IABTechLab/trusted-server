@@ -109,8 +109,8 @@ cargo test-axum        # Axum dev server adapter (native)
 cargo test-cloudflare  # Cloudflare Workers adapter (native host)
 cargo test-spin        # Spin adapter route tests (native host)
 
-# Core build-digest filesystem tests are native-only.
-cargo test -p trusted-server-core --test template_build_digest
+# Core build-digest filesystem and AWS example config tests are native-only.
+cargo test -p trusted-server-core --test template_build_digest --test aws_example_config
 
 # Run host-target CLI tests (workspace default target is wasm32-wasip1)
 # Use your host triple, for example x86_64-unknown-linux-gnu on CI/Linux
@@ -139,8 +139,8 @@ cargo clippy-spin-wasm
 cargo clippy-cli
 cargo clippy-codegen
 
-# The native-only core build-digest tests are outside the adapter lint aliases.
-cargo clippy -p trusted-server-core --test template_build_digest -- -D warnings
+# The native-only core build-digest and AWS example tests are outside the adapter lint aliases.
+cargo clippy -p trusted-server-core --test template_build_digest --test aws_example_config -- -D warnings
 
 # Check compilation (per-target aliases — bare `cargo check` fails at the workspace root)
 cargo check-fastly && cargo check-axum && cargo check-cloudflare
@@ -368,12 +368,12 @@ Every PR must pass:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy-fastly && cargo clippy-axum && cargo clippy-cloudflare && cargo clippy-cloudflare-wasm && cargo clippy-spin-native && cargo clippy-spin-wasm && cargo clippy-cli && cargo clippy-codegen`
 3. `cargo test-fastly && cargo test-fastly-reuse && cargo test-axum && cargo test-cloudflare && cargo test-spin`
-4. `cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity`
+4. `cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity --test adapter_identity_guard`
 5. JS build and test (`cd crates/trusted-server-js/lib && npx vitest run`)
 6. JS format (`cd crates/trusted-server-js/lib && npm run format`)
 7. Docs format (`cd docs && npm run format`)
 8. Markdown format outside `docs/` (requires `cd docs && npm ci` first): `docs/node_modules/.bin/prettier --config docs/.prettierrc --check "*.md" ".claude/**/*.md" ".github/**/*.md" "crates/**/*.md" "scripts/**/*.md" "tinybird/**/*.md"`; fix with `--write` in place of `--check`
-9. Native core build-digest test and lint (`cargo test -p trusted-server-core --test template_build_digest` and `cargo clippy -p trusted-server-core --test template_build_digest -- -D warnings`)
+9. Native core build-digest and AWS example config tests and lint (`cargo test -p trusted-server-core --test template_build_digest --test aws_example_config` and `cargo clippy -p trusted-server-core --test template_build_digest --test aws_example_config -- -D warnings`)
 10. Wasm clock lint: `scripts/lint-wasm-clock.sh` (crates built into the Cloudflare Worker must use `web_time`, not the `std::time::{Instant,SystemTime}` `now`/`elapsed` methods, which panic there)
 11. Documentation proposal scripts: `shellcheck scripts/docs-proposal/*.sh && node --test scripts/docs-proposal/hunks.test.mjs && scripts/docs-proposal/test.sh`
 12. URL-host linter on lines the PR adds (`lint-domains` job, PRs only); run it locally with `cargo run --manifest-path crates/trusted-server-cli/Cargo.toml --target <host-triple> --bin ts -- dev lint domains --changed-vs origin/main`, using the PR's base branch in place of `main` when it targets another branch
@@ -386,6 +386,11 @@ Every PR must pass:
 19. Native provider acceptance script helpers: `node --test 'scripts/tests/*.test.mjs'` with the `.tool-versions` Node (the full Docker run, `node scripts/test-native-providers.mjs <absolute binary path>`, stays local)
 20. Production health/startup contract (`health-startup-contract.yml`): `./scripts/smoke-fastly.sh`, `./scripts/smoke-axum.sh`, `./scripts/smoke-cloudflare.sh`, and `./scripts/smoke-spin.sh`, using the pinned runtimes from `.tool-versions` and Python 3.11 or newer. These build production artifacts without `test-utils`; any explicit artifact override must point to a fresh build of the tested revision. See `scripts/README.md` for prerequisites and retained diagnostics.
 21. Serving runtime process-environment guard: `scripts/test-runtime-env.sh && scripts/lint-runtime-env.sh`. Production code must use `trusted_server_core::runtime_env!` with a compile-time `TRUSTED_SERVER__` name or a justified platform exception (Fastly metadata or EdgeZero's native Geo provider override). Build scripts, compile-time inputs, tests, operator tools, platform bindings and EdgeZero internals are outside this gate.
+22. Native Axum feature suites: `cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront`, `--features geo-kv` and `--features aws-dynamodb-ec`, each run on its own
+23. Native AWS example (`native-aws-workload.yml`), with the `.tool-versions` Terraform and Node: `node --test deploy/examples/native-aws-workload/test-workflow.mjs deploy/examples/native-aws-workload/test-operator-guide.mjs`, then `terraform fmt -check -recursive`, `terraform init -backend=false -input=false -lockfile=readonly` and `terraform validate` in `deploy/examples/native-aws-workload`, its `retained` root and its `bootstrap` root
+24. Native AWS runtime wrapper (`format.yml` job `native-aws-wrapper`): `shellcheck deploy/runtime/native-aws/entrypoint.sh && node --test deploy/runtime/native-aws/test-entrypoint.mjs`
+25. Native container and record image (`native-container.yml`, Docker): `docker build -t ts-rc-local:test .` and `node scripts/test-native-container.mjs ts-rc-local:test`, then the DynamoDB Local record image run, `node scripts/test-native-ec-image.mjs` (see the workflow for its arguments)
+26. Stock celld records (`stock-celld-records.yml`): the ignored `real_celld` Axum tests against EdgeZero's stock celld service; the workflow sets up the service and its sentinels
 
 CI also runs these HTML EOF checks. Run them locally only when changing EOF
 finalization, publisher or HTML-processor code:

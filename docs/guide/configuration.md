@@ -615,13 +615,12 @@ Integration-owned allocations are outside the framework's bound.
 **Usage**:
 
 - On **buffered adapters without async HTML processing** (Axum, Cloudflare, Spin)
-  it caps the _decoded,
-  post-rewrite_ output buffer for a publisher response processed in full. It
-  also bounds how much decoded gzip output may sit in the heap at any one
-  moment, so a decompression bomb is rejected mid-decode rather than after its
-  full expansion. That second bound is per-step, not a total: a gzip-encoded
-  response passes or fails on the same post-rewrite output size as the identity,
-  deflate and brotli versions of the same body.
+  it caps the _decoded, post-rewrite_ output buffer for a publisher response
+  processed in full. The decoder also charges a cumulative total of _decoded_
+  input against the adapter's input cap (see the Axum, Cloudflare and Spin item
+  below), so a decompression bomb is rejected mid-decode rather than after its
+  full expansion. A compressed response whose decoded size exceeds that input
+  cap fails even when the rewrite would shrink it below this value.
 - On the **Fastly streaming path** the origin body is preserved as a stream, so
   the same value caps the stream twice over: the cumulative _raw_ (still
   compressed) bytes pulled from origin, and the cumulative _decoded_ bytes
@@ -890,6 +889,12 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | `identity_budget_ms`                | Integer        | No       | Shared identity lookup budget, 1–1000 ms (default 200)                  |
 | `identity_after_response_budget_ms` | Integer        | No       | After-response lookup budget, 1–5000 ms (default 2000)                  |
 | `identity_providers`                | Array          | No       | Server-side identity providers (see below)                              |
+| `forward_eids_cookie_to_origin`     | Boolean        | No       | Forward the `ts-eids` cookie to the publisher origin (default `false`)  |
+
+With `forward_eids_cookie_to_origin` unset or `false`, Trusted Server still reads
+`ts-eids` but strips it from the publisher-origin request, so a large EID cookie
+cannot push the origin's `Cookie` header past its size limit. Set it to `true`
+only for an origin that reads `ts-eids` itself.
 
 ::: tip Partner keying
 `source_domain` is the canonical partner key. It matches incoming OpenRTB EID `source` values and is also used as the EC KV `ids` map key.
@@ -987,7 +992,12 @@ a slower lookup dispatched before it cannot restore the source.
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
 while the state is still held. A failing refresh is retried on later
-navigations, bounded only by `rate_limit_per_hour`.
+navigations, bounded only by `rate_limit_per_hour`. A failing lookup is the
+same: a timeout, a transport error or any non-`2xx` reply, `429` and `5xx`
+included, leaves nothing behind, so the next navigation that finds the source
+due calls the vendor again. Trusted Server does not read `Retry-After` or back
+off, and `rate_limit_per_hour` counts lookups per EC hash, not per vendor, so it
+does not slow the calls during a vendor-wide outage or quota breach.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; only `sharedid` then sets a cookie, by
@@ -1104,7 +1114,10 @@ they reach bid requests from the next page load.
 
 **Lockr.** The `id5`, `liveramp` and `uid2` kinds accept
 `[ec.identity_providers.settings.lockr]` (`enabled`, `cookie_names`), read
-after the vendor's own cookies and never where GDPR applies. Each kind's
+after the vendor's own cookies and never on a request that carries an EU TCF
+signal (a TC string, or GPP sections that include TCF EU). That test is broader
+than the visitor's jurisdiction: on a site whose CMP writes a TC string for
+every visitor, Lockr cookies are never read. Each kind's
 default Lockr key equals one of its own cookie names, which are already read,
 so enabling Lockr with the defaults reads no extra cookie: set `cookie_names`
 to the key configured in Lockr when it differs. The other kinds reject that
@@ -1132,6 +1145,11 @@ timeout_ms = 100
 # x-session = { cookie = "session" }
 ```
 
+The endpoint receives the cookies a browser sends to `publisher.domain`, so it
+must be on `publisher.domain` or one of its subdomains, with no username or
+password in the URL. `ts config validate` and `ts config push` reject any other
+endpoint, and a live config that still has one logs a warning at startup.
+
 An endpoint that authenticates with a header rather than the `Cookie` header
 can take that header from a cookie. When the named cookie is missing, the
 visitor cannot be signed in, so Trusted Server makes no call. Set such a
@@ -1141,7 +1159,10 @@ LiveRamp envelope, so the source stays due and every navigation with a cookie
 calls the endpoint and spends up to `timeout_ms` of the lookups' budget.
 `rate_limit_per_hour` does not cover this call. `headers` cannot
 set `Cookie`, `Host`, `Content-Length` or `Transfer-Encoding`, and `body` is
-rejected without `method = "POST"`.
+rejected without `method = "POST"`. A fixed header value, like `body`, is plain
+app config: `ts config push` publishes it and `ts config diff` can print it, and
+no secret-store reference exists for it. Never put an API key or other
+credential in a fixed value or in `body`.
 
 Trusted Server calls it at most once per collection phase (`page` and
 `after_response` providers each make their own call), and only when an enabled
@@ -1150,8 +1171,11 @@ request carries cookies. Each provider reads the string at its own `path` in
 the JSON reply. A path uses jq path syntax limited to `.key`, `."quoted key"`
 and `[index]`, for example `.user.hashes.sha256`. The value is sent as
 returned: return what the vendor expects, for LiveRamp and ID5 the lowercase
-hex SHA-256 of the normalised email. A non-`2xx` reply, a timeout, a body that
-is not JSON or a missing path means no hashed email: a `liveramp` lookup is
+hex SHA-256 of the normalised email. A value holding `@` or whitespace cannot
+be a digest, so Trusted Server refuses it as a likely plain email address and
+logs a warning that names the provider, never the value. A non-`2xx` reply, a
+timeout, a body that is not JSON, a missing path or a refused value means no
+hashed email: a `liveramp` lookup is
 skipped and an `id5` fetch is sent without one. The hashed email is used for
 that request only; it is never stored in KV, cookies, headers or logs. The
 call and the lookups after it run beside the origin fetch and share the

@@ -32,7 +32,7 @@ provider = "records"
 store = "trusted_server_kv"
 ```
 
-A configured record reference must already have the declared layout and capability before initialization. A missing declaration or raw binding is an error, not permission to construct a provider late. Legacy `TRUSTED_SERVER__EC_DYNAMODB_ENABLED` selection is rejected with migration guidance. Omitted-provider and `provider="fastly"` compatibility references remain Fastly-only; Cloudflare and Spin reject unsupported EC storage during initialization.
+A configured record reference must already have the declared layout and capability before initialization. A missing declaration or raw binding is an error, not permission to construct a provider late. Legacy `TRUSTED_SERVER__EC_DYNAMODB_ENABLED` selection is rejected with migration guidance. `provider="fastly"` and legacy `ec_store` references remain Fastly-only and fail initialization elsewhere. An omitted-provider `[ec.storage]`, the Fastly shorthand the starter config carries, selects no EC storage on Axum, Cloudflare and Spin: they log a warning and start without it. Cloudflare and Spin reject an explicit provider during initialization.
 
 Add this KV entry to the native store-bindings TOML already used for the application's config and secret stores:
 
@@ -102,7 +102,7 @@ The unified example's `deploy/examples/native-aws-workload/retained/` root creat
 
 ## Executed local acceptance and remaining deployment work
 
-The native lifecycle suite now runs through the shared adapter over real persistent records. It covers persistence-before-cookie, app recreation, consent/route exclusions, withdrawal, orphan recovery, cancellation, metadata/body coherence, stale tokens and native page traversal. The explicit `record_dynamodb` target exercises independent native Add/CAS, allocator-only Query pages, concurrent identity updates and withdrawal through DynamoDB Local.
+The native lifecycle suite now runs through the shared adapter over real persistent records. It covers persistence-before-cookie, app recreation, consent/route exclusions, withdrawal, orphan recovery, cancellation, metadata/body coherence, stale tokens and native page traversal. The `record_dynamodb` target exercises independent native Add/CAS, allocator-only Query pages, concurrent identity updates and withdrawal through DynamoDB Local. It is ignored by default and no CI job runs it, so run it by hand against a DynamoDB Local listener on a loopback port: `TMPDIR="$TMPDIR" EDGEZERO_AWS_TEST_DYNAMODB_ENDPOINT=http://127.0.0.1:<port> cargo test -p trusted-server-adapter-axum --features aws-dynamodb-ec --test record_dynamodb -- --ignored --exact shared_record_ec_dynamodb_local_lifecycle`.
 
 The real celld fixture exercises route persistence, process restart, withdrawal, stale-token rejection, concurrent updates and outage through the same adapter. The production-binary tests prepare records from native bindings and the published logical selector, exercise actual HTTP issuance and withdrawal, restart against retained service state and refuse readiness on service outage. They require `CELLD_EC_TEST_BINARY` pointing to official celld and `EDGEZERO_CELLD_STORE_SERVICE` pointing to `services/celld-store` in the same SDK revision used by the Rust dependencies. Missing prerequisites fail rather than skip. The stock-celld workflow checks out that dependency tag, verifies the official runtime digest and executes all three ignored integration cases through a nonzero sentinel check. Historical modified-celld receipts do not prove this path.
 
