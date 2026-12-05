@@ -120,6 +120,8 @@ fn app_config_envelope(
             "invalid Trusted Server integration config: {error}"
         ))
     })?;
+    // The source keeps its provider-less [ec.storage]: Fastly runtimes open
+    // that store, and the native, Cloudflare and Spin runtimes run without one.
     customize(&mut table)?;
     let app_config: TrustedServerAppConfig =
         toml::Value::Table(table).try_into().map_err(|error| {
@@ -390,6 +392,52 @@ fn cloudflare_binding_json(binding: &serde_json::Value) -> TestResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
+
+    #[test]
+    fn fastly_ec_fixture_selects_the_declared_logical_store() {
+        for config in [
+            APP_CONFIG,
+            include_str!("../../fixtures/configs/trusted-server.trace.toml"),
+            include_str!("../../fixtures/configs/trusted-server.trace-auth.toml"),
+        ] {
+            let settings = toml::from_str::<TrustedServerAppConfig>(config)
+                .expect("should parse the integration configuration")
+                .into_settings();
+            let selected = settings
+                .ec
+                .resolve_storage(EcRuntime::Fastly)
+                .expect("should resolve Fastly storage without provider preparation");
+            assert!(
+                matches!(
+                    selected,
+                    Some(
+                        EcStorageSelection::Fastly("trusted_server_kv")
+                            | EcStorageSelection::Records("trusted_server_kv")
+                    )
+                ),
+                "should select the logical record store declared by the Fastly application"
+            );
+        }
+    }
+
+    #[test]
+    fn fastly_ec_fixture_exposes_seeded_rows_under_the_logical_store() {
+        let template: toml::Value = toml::from_str(VICEROY_TEMPLATE)
+            .expect("should parse the integration Viceroy template");
+        let entries = template["local_server"]["kv_stores"]["trusted_server_kv"]
+            .as_array()
+            .expect("should expose the declared logical record store");
+        for (index, prefix) in ['a', 'b', 'c', 'd', 'e'].into_iter().enumerate() {
+            let key = format!("{}.test0{}", prefix.to_string().repeat(64), index + 1);
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry["key"].as_str() == Some(&key)),
+                "should preserve the seeded EC row {key}"
+            );
+        }
+    }
 
     #[test]
     fn sigv4_asset_fixture_validates_both_signed_routes() {
@@ -459,6 +507,47 @@ mod tests {
             "should explicitly enable isolated trace fixture"
         );
     }
+    /// Asserts that an envelope's EC storage opens the store only on Fastly.
+    fn assert_fastly_only_storage(envelope: &str, fixture: &str) {
+        let envelope: edgezero_core::blob_envelope::BlobEnvelope =
+            serde_json::from_str(envelope).expect("should parse fixture envelope");
+        let settings = serde_json::from_value::<TrustedServerAppConfig>(envelope.data)
+            .expect("should read fixture settings")
+            .into_settings();
+        assert!(
+            matches!(
+                settings.ec.resolve_storage(EcRuntime::Fastly),
+                Ok(Some(EcStorageSelection::Fastly("trusted_server_kv")))
+            ),
+            "{fixture} should open the identity graph on Fastly"
+        );
+        for runtime in [EcRuntime::Native, EcRuntime::Cloudflare, EcRuntime::Spin] {
+            assert!(
+                matches!(settings.ec.resolve_storage(runtime), Ok(None)),
+                "{fixture} should run without EC storage on {runtime:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixtures_select_ec_storage_only_on_fastly() {
+        let native = super::integration_app_config_envelope(8888)
+            .expect("should generate native fixture envelope");
+        assert_fastly_only_storage(&native, "integration");
+        for binding in [
+            super::cloudflare_config_json(8888),
+            super::cloudflare_auction_config_json(8888),
+        ] {
+            let binding: serde_json::Value =
+                serde_json::from_str(&binding.expect("should generate Cloudflare fixture"))
+                    .expect("should parse Cloudflare binding");
+            let encoded = binding[trusted_server_core::config_payload::CONFIG_BLOB_KEY]
+                .as_str()
+                .expect("should contain existing envelope");
+            assert_fastly_only_storage(encoded, "Cloudflare");
+        }
+    }
+
     const FASTLY_CONFIG: &str = include_str!("../../../../fastly.toml");
     const VICEROY_TEMPLATE: &str = include_str!("../../fixtures/configs/viceroy-template.toml");
     const LOGICAL_SECRET_STORE_ID: &str = "trusted_server_secrets";
@@ -591,9 +680,9 @@ mod tests {
             stores.get("counter_store").is_none(),
             "fastly.toml should not declare the Edge Rate Limiting counter as a KV store"
         );
-        let ec_entries = stores["ec_identity_store"]
+        let ec_entries = stores["trusted_server_kv"]
             .as_array()
-            .expect("fastly.toml should define ec_identity_store");
+            .expect("fastly.toml should expose EC under its declared logical store ID");
         assert!(
             ec_entries.iter().any(|entry| {
                 entry["key"].as_str()
