@@ -7182,7 +7182,6 @@ dependencies = [
  "tokio",
  "toml",
  "trusted-server-core",
- "url",
 ]
 
 [[package]]

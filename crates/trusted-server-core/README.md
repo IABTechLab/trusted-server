@@ -25,8 +25,10 @@ on an edge SDK, Tokio runtime, filesystem, socket, or host-only process API.
 - `html_processor`, `host_rewrite`, `streaming_processor`, and `rsc_flight`
   transform eligible publisher responses without corrupting non-HTML or RSC
   payloads.
-- `proxy`, `creative`, `image_optimizer`, and `asset_routes` implement bounded
+- `proxy`, `creative`, and `asset_image_optimizer` implement bounded
   first-party asset and creative handling.
+- `edge_app` defines the app-level EdgeZero policies every adapter installs
+  from `Hooks::configure`.
 - `auth`, `request_signing`, `key_manager`, and `jwk` implement authentication
   and signing contracts.
 - `cache_policy`, `template_cache`, and `template_assembly` define portable
