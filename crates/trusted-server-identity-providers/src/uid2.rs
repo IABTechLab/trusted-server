@@ -311,7 +311,7 @@ impl IdentityProvider for Uid2Provider {
         lookup: &LookupInput<'_>,
     ) -> Result<ProviderRequest, Report<ProviderError>> {
         let Some(endpoint) = &self.refresh_endpoint else {
-            return Err(Report::new(ProviderError::Request)
+            return Err(Report::new(ProviderError::NoLookup)
                 .attach("uid2 refreshes only with an endpoint and never generates tokens"));
         };
         let state = lookup
@@ -321,7 +321,7 @@ impl IdentityProvider for Uid2Provider {
             .find_map(|uid| uid.refresh())
             .and_then(|refresh| serde_json::from_str::<RefreshState>(&refresh.state).ok())
             .ok_or_else(|| {
-                Report::new(ProviderError::Request).attach("no stored uid2 refresh token")
+                Report::new(ProviderError::NoLookup).attach("no stored uid2 refresh token")
             })?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
