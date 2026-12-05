@@ -4455,13 +4455,20 @@ const MAX_NAMESPACE_DECODE_ROUNDS: usize = 4;
 ///
 /// A proxy or origin may decode the path, so `/%5Fts/x` and `/_ts%2Fx` are
 /// judged by what they decode to, and `/_ts%252Fx` by its second decoding.
+/// Each form is also judged with its dot segments resolved, because the
+/// outbound request builder resolves `.` and `..` (including `%2e`
+/// spellings) before the request leaves for the origin, so
+/// `/x/../_ts/y` and `/x/%2e%2e/_ts/y` reach `/_ts/y` there.
 /// Decoding works on bytes, so an escape elsewhere in the path that is not
 /// valid UTF-8 does not hide the prefix. Publisher paths that only look
 /// similar, such as `/_tsx`, `/_ts-foo`, and `/articles/_ts/x`, do not match.
 fn reaches_trusted_server_namespace(path: &str) -> bool {
     let mut current = Cow::Borrowed(path.as_bytes());
     for _ in 0..MAX_NAMESPACE_DECODE_ROUNDS {
-        if is_trusted_server_namespace(&current) {
+        if is_trusted_server_namespace(&current)
+            || resolve_dot_segments(&current)
+                .is_some_and(|resolved| is_trusted_server_namespace(&resolved))
+        {
             return true;
         }
         if !current.contains(&b'%') {
@@ -4475,6 +4482,36 @@ fn reaches_trusted_server_namespace(path: &str) -> bool {
         current = Cow::Owned(decoded);
     }
     is_trusted_server_namespace(&current)
+        || resolve_dot_segments(&current)
+            .is_some_and(|resolved| is_trusted_server_namespace(&resolved))
+}
+
+/// Returns `path` with its `.` and `..` segments resolved, or `None` when
+/// it has none.
+///
+/// Mirrors the dot-segment removal a URL parser applies to a path, so the
+/// namespace check sees the path the origin will receive.
+fn resolve_dot_segments(path: &[u8]) -> Option<Vec<u8>> {
+    let is_dot_segment = |segment: &[u8]| segment == b"." || segment == b"..";
+    if !path.split(|byte| *byte == b'/').any(is_dot_segment) {
+        return None;
+    }
+    let mut segments: Vec<&[u8]> = Vec::new();
+    for segment in path.split(|byte| *byte == b'/').skip(1) {
+        match segment {
+            b"." => {}
+            b".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let mut resolved = Vec::with_capacity(path.len());
+    for segment in segments {
+        resolved.push(b'/');
+        resolved.extend_from_slice(segment);
+    }
+    Some(resolved)
 }
 
 /// Returns whether `path`, as given, is [`TRUSTED_SERVER_NAMESPACE`] itself or
@@ -29533,6 +29570,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 "/%255Fts/api/v1/unknown",
                 "/%5Fts/api/v1/unknown%FF",
                 "/_ts%2Fapi/v1/unknown%FF",
+                "/x/../_ts/api/v1/unknown",
+                "/./_ts/api/v1/unknown",
+                "/x/%2e%2e/_ts/api/v1/unknown",
+                "/x/%2E%2E/_ts/api/v1/unknown",
+                "/x/.%2e/_ts/api/v1/unknown",
+                "/x/y/../../_ts",
             ] {
                 let response = fixture
                     .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
