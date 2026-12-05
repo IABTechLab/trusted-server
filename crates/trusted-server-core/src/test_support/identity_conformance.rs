@@ -1068,6 +1068,12 @@ pub fn verify_api_identity_expiries(adapter: &mut impl Adapter) {
             vec!["_pubcid", "_pubcid_cst"],
         ),
         (
+            true,
+            "_pubcid=browser-id; _pubcid_cst=old; __Host-ts-eids-mirror=stale; _pbjs_id_optout=1"
+                .to_owned(),
+            vec!["_pubcid", "_pubcid_cst", "__Host-ts-eids-mirror"],
+        ),
+        (
             false,
             format!(
                 "ts-ec={}.abc123; __Host-ts-eids-mirror=stale; _pubcid=browser-id; _pubcid_cst=old",
@@ -1119,6 +1125,48 @@ pub fn verify_api_identity_expiries(adapter: &mut impl Adapter) {
                     .map(str::trim)
                     .any(|directive| directive == "public" || directive.starts_with("s-maxage"))),
             "should keep identity deletion responses private"
+        );
+    }
+}
+
+/// Verifies EC GET opt-out cleanup without EC identity or creation permission.
+///
+/// # Panics
+///
+/// Panics when a carried partner cookie is retained or a positive cookie is set.
+pub fn verify_ec_get_optout_expiries(adapter: &mut impl Adapter) {
+    for known_non_browser in [false, true] {
+        let mut request = ApiRequest::new(http::Method::GET, "/_ts/api/v1/ec");
+        request.known_non_browser = known_non_browser;
+        request.headers.push(("cookie".to_owned(), format!(
+            "{}; _pubcid=example-id; _pubcid_cst=old; __Host-ts-eids-mirror=stale; _pbjs_id_optout=1",
+            tcf_consent_cookie(true),
+        )));
+        let response = adapter.exchange(&request).response;
+        assert_eq!(
+            response.status,
+            StatusCode::NO_CONTENT,
+            "should preserve EC GET status"
+        );
+        for name in ["_pubcid", "_pubcid_cst", "__Host-ts-eids-mirror"] {
+            assert!(
+                response.cookies.iter().any(|value| {
+                    let cookie =
+                        Cookie::parse(value.as_str()).expect("should parse cleanup cookie");
+                    cookie.name() == name
+                        && cookie.max_age().is_some_and(|age| age.whole_seconds() == 0)
+                }),
+                "should expire {name} without EC or creation permission"
+            );
+        }
+        assert!(
+            response.cookies.iter().all(|value| {
+                Cookie::parse(value.as_str())
+                    .expect("should parse response cookie")
+                    .max_age()
+                    .is_some_and(|age| age.whole_seconds() == 0)
+            }),
+            "should only expire cookies on opted-out EC GET"
         );
     }
 }

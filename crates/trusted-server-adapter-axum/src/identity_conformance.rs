@@ -19,7 +19,8 @@ use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::identity_conformance::{
     Adapter, ApiObservation, ApiRequest, Consent, Geo, Navigation, Observation, RecordingStore,
     Scenario, configure_http_fixture, tcf_consent_cookie, verify_api_identity_expiries,
-    verify_failed_ec_creation, verify_http_contract, verify_known_non_browser_navigation,
+    verify_ec_get_optout_expiries, verify_failed_ec_creation, verify_http_contract,
+    verify_known_non_browser_navigation,
 };
 use trusted_server_core::test_support::scripted_client::{
     ScriptedHttpClient, ScriptedReply, TestClock,
@@ -297,9 +298,11 @@ fn known_non_browser_navigation_axum() {
 
 #[test]
 fn api_identity_expiries_axum() {
-    verify_api_identity_expiries(&mut AxumAdapter {
+    let mut adapter = AxumAdapter {
         store: RecordingStore::new(false),
-    });
+    };
+    verify_api_identity_expiries(&mut adapter);
+    verify_ec_get_optout_expiries(&mut adapter);
 }
 
 #[test]

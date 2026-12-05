@@ -39,6 +39,7 @@ use crate::ec::provider::{
 };
 use crate::ec::rate_limiter::RateLimiter;
 use crate::ec::registry::{PULL_SYNC_KIND, PartnerRegistry};
+use crate::ec::sharedid::PREBID_USER_ID_OPTOUT_COOKIE;
 use crate::ec::write_plan::{member_len, prune_for_write, serialized_len};
 
 use crate::settings::{
@@ -481,12 +482,27 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             .iter()
             .filter(|registered| {
                 matches!(
-                    registered.provider.read_request_cookies(cookies),
+                    Self::read_provider_cookies(registered, cookies),
                     CookieRead::OptedOut
                 )
             })
             .flat_map(|registered| registered.policy.sources.iter().cloned())
             .collect()
+    }
+
+    /// Reads `registered`'s first-party cookies.
+    ///
+    /// Prebid's user-ID opt-out cookie, with any value, opts the reader out of
+    /// every user-ID module, so it reports an opt-out for every provider
+    /// before the provider reads its own cookies.
+    fn read_provider_cookies<'cookie>(
+        registered: &Registered<P>,
+        cookies: RequestCookies<'cookie>,
+    ) -> CookieRead<'cookie> {
+        if cookies.contains(PREBID_USER_ID_OPTOUT_COOKIE) {
+            return CookieRead::OptedOut;
+        }
+        registered.provider.read_request_cookies(cookies)
     }
 
     /// Whether `source` holds a UID of this provider whose refresh is due.
@@ -976,7 +992,8 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             // The vendor's own first-party cookies are read on every
             // navigation, so an opt-out or a changed ID is noticed while the
             // sources still hold live UIDs. Their IDs stand in for a lookup.
-            match registered.provider.read_request_cookies(
+            match Self::read_provider_cookies(
+                registered,
                 lookup
                     .cookies
                     .at(lookup.now)
@@ -3899,6 +3916,43 @@ mod tests {
             );
         }
         assert!(transport.sent.borrow().is_empty(), "should send no lookup");
+    }
+
+    #[test]
+    fn prebid_user_id_optout_opts_out_every_provider() {
+        let ids = [SourceDomain::try_from("ids.example.com").expect("should parse")];
+        for cookie in [Some("vendor_id"), None] {
+            let coordinator = coordinator_with(RegisteredProvider::new(
+                provider_config(""),
+                cookie_provider(SourceInput::Anonymous, cookie),
+            ));
+            let transport = CannedTransport::new(ok_reply);
+            for value in ["1", ""] {
+                let cookies = format!("vendor_id=c-1; _pbjs_id_optout={value}");
+
+                assert_eq!(
+                    coordinator.cookie_opted_out_sources(RequestCookies::new(&cookies)),
+                    ids,
+                    "should withhold every provider's sources: {cookie:?} {value:?}"
+                );
+                let results = run_with_cookies(
+                    &coordinator,
+                    &transport,
+                    &held_snapshot("p-1"),
+                    &granting(),
+                    &Limiter(false),
+                    &cookies,
+                );
+                let lookup = results.iter().next().expect("should report the provider");
+                assert_eq!(
+                    lookup.status,
+                    LookupStatus::OptedOut,
+                    "should skip the lookup and the vendor cookie: {cookie:?} {value:?}"
+                );
+                assert_eq!(lookup.cleared, ids, "should clear the provider's sources");
+            }
+            assert!(transport.sent.borrow().is_empty(), "should send no lookup");
+        }
     }
 
     #[test]
