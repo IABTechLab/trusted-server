@@ -304,10 +304,7 @@ pub(crate) fn regs_gpp_fields(
     ctx: &ConsentContext,
     gdpr: Option<bool>,
 ) -> (Option<String>, Option<Vec<i32>>) {
-    if gdpr == Some(true)
-        && !matches!(ctx.jurisdiction, jurisdiction::Jurisdiction::UsState(_))
-        && gpp::gpp_sid_excludes_tcf_eu(ctx.gpp_section_ids.as_deref())
-    {
+    if gpp_fields_conflict_with_gdpr(ctx, gdpr == Some(true)) {
         log::debug!(
             "Omitting regs.gpp and regs.gpp_sid: governing GPP sections {:?} exclude TCF EU while GDPR applies",
             ctx.gpp_section_ids
@@ -315,6 +312,33 @@ pub(crate) fn regs_gpp_fields(
         return (None, None);
     }
     (ctx.raw_gpp_string.clone(), ctx.gpp_section_ids.clone())
+}
+
+/// Returns the `(gpp, gpp_sid)` consent fields an identity provider request
+/// may carry next to its GDPR signal.
+///
+/// Applies the auction's `regs.gpp` rule to the request's own GDPR signal:
+/// when GDPR applies outside a US-state jurisdiction and the governing GPP
+/// sections exclude EU TCF (for example `[7]` or `[-1]`), both fields are
+/// omitted. A provider that reads a non-empty `gpp_sid` as authoritative
+/// would otherwise conclude that GDPR does not apply next to `gdpr=1`.
+#[must_use]
+pub fn forwarded_gpp_fields(ctx: &ConsentContext) -> (Option<&str>, Option<&[i32]>) {
+    if gpp_fields_conflict_with_gdpr(ctx, ctx.gdpr_applies) {
+        return (None, None);
+    }
+    (
+        ctx.raw_gpp_string.as_deref(),
+        ctx.gpp_section_ids.as_deref(),
+    )
+}
+
+/// Whether GPP fields must be left out next to a GDPR signal of `gdpr`: GDPR
+/// applies outside a US-state jurisdiction while the governing GPP sections
+/// exclude EU TCF.
+fn gpp_fields_conflict_with_gdpr(ctx: &ConsentContext, gdpr: bool) -> bool {
+    gdpr && !matches!(ctx.jurisdiction, jurisdiction::Jurisdiction::UsState(_))
+        && gpp::gpp_sid_excludes_tcf_eu(ctx.gpp_section_ids.as_deref())
 }
 
 /// Returns the effective decoded TCF consent for enforcement decisions.
@@ -748,7 +772,8 @@ mod tests {
         ConsentPipelineInput, allows_ec_creation, allows_eid_persistence,
         allows_proxy_ec_disclosure, apply_expiration_check, apply_tcf_conflict_resolution,
         build_consent_context, build_context_from_signals, consent_allows_server_side_auction,
-        gate_eids_by_consent, has_explicit_ec_withdrawal, has_tcf_vendor_consent,
+        forwarded_gpp_fields, gate_eids_by_consent, has_explicit_ec_withdrawal,
+        has_tcf_vendor_consent,
     };
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{
@@ -1994,6 +2019,44 @@ mod tests {
                 "header fallback should evaluate US section"
             );
         }
+    }
+
+    #[test]
+    fn forwarded_gpp_fields_omit_sections_that_contradict_gdpr() {
+        let context =
+            |jurisdiction: Jurisdiction, gdpr_applies: bool, sections: Vec<i32>| ConsentContext {
+                jurisdiction,
+                gdpr_applies,
+                raw_gpp_string: Some("DBA_example".to_owned()),
+                gpp_section_ids: Some(sections),
+                ..ConsentContext::default()
+            };
+
+        let conflicting = context(Jurisdiction::Gdpr, true, vec![7]);
+        let with_tcf = context(Jurisdiction::Gdpr, true, vec![2, 7]);
+        let us_state = context(Jurisdiction::UsState("CA".to_owned()), true, vec![7]);
+        let no_gdpr = context(Jurisdiction::NonRegulated, false, vec![-1]);
+
+        assert_eq!(
+            forwarded_gpp_fields(&conflicting),
+            (None, None),
+            "should omit GPP fields whose sections exclude TCF EU next to gdpr=1"
+        );
+        assert_eq!(
+            forwarded_gpp_fields(&with_tcf),
+            (Some("DBA_example"), Some(&[2, 7][..])),
+            "should keep GPP fields that include TCF EU"
+        );
+        assert_eq!(
+            forwarded_gpp_fields(&us_state),
+            (Some("DBA_example"), Some(&[7][..])),
+            "should keep the US-state GPP signal"
+        );
+        assert_eq!(
+            forwarded_gpp_fields(&no_gdpr),
+            (Some("DBA_example"), Some(&[-1][..])),
+            "should forward -1 when GDPR does not apply"
+        );
     }
 
     #[test]
