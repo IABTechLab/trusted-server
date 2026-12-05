@@ -113,11 +113,12 @@ pub struct FinalizeRequest<'a> {
 /// its value differs from the one the request carried, so responses that
 /// leave the mirror as it was stay free of `Set-Cookie` and keep their
 /// cacheability. Every UID's `exp` is capped at the start of the current UTC
-/// day plus 30 days, so a rebuilt mirror's `exp` moves daily; a carried
-/// mirror that differs only by such an earlier `exp`, at least 7 days away,
-/// is kept instead ([`current_carried_mirror`]). An unchanged returning
-/// reader therefore gets a mirror `Set-Cookie` only when a UID nears its
-/// `exp`, about once every 23 days for UIDs at the cap.
+/// day plus 30 days, or plus its source's UID lifetime, so a rebuilt
+/// mirror's `exp` moves daily; a carried mirror that differs only by such an
+/// earlier `exp`, at least 7 days away, is kept instead
+/// ([`current_carried_mirror`]). An unchanged returning reader therefore
+/// gets a mirror `Set-Cookie` only when a UID nears its `exp`, about once
+/// every 23 days for UIDs at the 30-day cap.
 ///
 /// A navigation whose clock read failed (`now` is `None`) cannot build a
 /// mirror from a live row, since UID liveness and `exp` depend on the time,
@@ -1013,6 +1014,7 @@ mod tests {
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: true,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(format!(
                 "token-{source_domain}-32-bytes-minimum-value"
             ))),
