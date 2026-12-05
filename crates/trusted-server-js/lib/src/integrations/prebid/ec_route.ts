@@ -217,8 +217,9 @@ export function installEcRouteClient(
       latest = { ...latest, gpp: consent };
       client.report(latest);
     },
-    // Not-ready, not-applicable and failed reads are not decisions; keep the
-    // previous reading rather than reporting a change.
+    // Not-ready and failed reads are not decisions; keep the previous
+    // reading rather than reporting a change. A ready [-1] reading is a
+    // decision that no GPP section applies and arrives through onConsent.
     () => {}
   );
   const discover = (): void => {

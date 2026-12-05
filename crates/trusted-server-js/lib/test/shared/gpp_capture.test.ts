@@ -178,12 +178,15 @@ describe('GPP API capture', () => {
     expect(receivers.every((receiver) => receiver === window)).toBe(true);
   });
 
-  it('reports a not-applicable section list as unavailable, not as a decision', () => {
+  it('reports a not-applicable section list as a decision that no section applies', () => {
     const vendor = cmp(ready('DBABMA~-1', [-1]));
     target.__gpp = vendor.api;
     capture.start();
-    expect(onConsent).not.toHaveBeenCalled();
-    expect(onUnavailable).toHaveBeenCalled();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'DBABMA~-1',
+      applicableSections: [-1],
+    });
+    expect(onUnavailable).not.toHaveBeenCalled();
   });
 
   it('waits for real readiness rather than accepting an unready snapshot', () => {
@@ -237,17 +240,38 @@ describe('GPP API capture', () => {
     { ...ready(), gppString: '' },
     { ...ready(), gppString: 'synthetic-grant; Path=/' },
     { ...ready(), gppString: 'synthetic-grant\n' },
-    { ...ready(), applicableSections: [70000] },
-    { ...ready(), applicableSections: ['7'] },
-    { ...ready(), applicableSections: [7.5] },
-    { ...ready(), applicableSections: [] },
-    { ...ready(), applicableSections: [-1] },
-    { ...ready(), applicableSections: undefined },
   ])('does not accept malformed API consent data: %j', (state) => {
     target.__gpp = cmp(state).api;
     capture.start();
     expect(onConsent).not.toHaveBeenCalled();
     expect(onUnavailable).toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...ready(), applicableSections: [70000] },
+    { ...ready(), applicableSections: ['7'] },
+    { ...ready(), applicableSections: [7.5] },
+    { ...ready(), applicableSections: [] },
+    { ...ready(), applicableSections: [-2] },
+    { ...ready(), applicableSections: undefined },
+  ])('keeps a valid string without unusable sections: %j', (state) => {
+    target.__gpp = cmp(state).api;
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: state.gppString,
+      applicableSections: [],
+    });
+    expect(onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it('accepts the 0 applicableSections value a stub or loading CMP reports', () => {
+    target.__gpp = cmp(ready('synthetic-gpp-allow', [0])).api;
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [0],
+    });
+    expect(onUnavailable).not.toHaveBeenCalled();
   });
 
   it('transfers a queued stub subscription without registering twice', () => {

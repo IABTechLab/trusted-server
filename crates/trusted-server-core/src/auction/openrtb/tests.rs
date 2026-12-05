@@ -275,6 +275,40 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 ..Default::default()
             },
         ),
+        (
+            "gpp-not-applicable",
+            ConsentContext {
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::NonRegulated,
+                ..Default::default()
+            },
+        ),
+        (
+            "gdpr-gpp-excludes-tcf",
+            ConsentContext {
+                gdpr_applies: true,
+                raw_tc_string: Some("tc-string".to_string()),
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::Gdpr,
+                ..Default::default()
+            },
+        ),
+        (
+            "us-tcf-gpp",
+            ConsentContext {
+                gdpr_applies: true,
+                raw_tc_string: Some("tc-string".to_string()),
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![7]),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("CA".to_string()),
+                ..Default::default()
+            },
+        ),
     ];
     for (name, consent) in cases {
         for profile in ["standard", "prebid-server", "aps"] {
@@ -323,6 +357,33 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 assert_eq!(regs["ext"]["us_privacy"], "1YNN");
                 assert_eq!(regs["ext"]["gpp"], "gpp-string");
                 assert_eq!(regs["ext"]["gpp_sid"], json!([7, 8]));
+            }
+            if name == "gpp-not-applicable" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string");
+                assert_eq!(regs["gpp_sid"], json!([-1]));
+                assert_eq!(regs["ext"]["gpp"], "gpp-string");
+                assert_eq!(regs["ext"]["gpp_sid"], json!([-1]));
+            }
+            if name == "gdpr-gpp-excludes-tcf" {
+                let regs = regs.expect("should have explicit fields");
+                if profile == "aps" {
+                    assert_eq!(regs["gpp_sid"], json!([-1]), "APS forwards GPP verbatim");
+                } else {
+                    assert!(
+                        regs.get("gpp").is_none() && regs.get("gpp_sid").is_none(),
+                        "{profile} should omit GPP fields that would override regs.gdpr in PBS"
+                    );
+                    assert!(
+                        regs["ext"].get("gpp").is_none() && regs["ext"].get("gpp_sid").is_none(),
+                        "{profile} should omit regs.ext GPP fields"
+                    );
+                }
+            }
+            if name == "us-tcf-gpp" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string", "{profile}");
+                assert_eq!(regs["gpp_sid"], json!([7]), "{profile}");
             }
         }
     }

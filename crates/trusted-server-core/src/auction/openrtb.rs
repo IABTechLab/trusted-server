@@ -649,11 +649,7 @@ fn build_regs(
             gdpr: Some(consent.gdpr_applies),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext
-                .gpp_sid
-                .as_ref()
-                .map(|ids| ids.iter().copied().map(i32::from).collect())
-                .unwrap_or_default(),
+            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
             ext: ext.to_ext(),
         });
     }
@@ -683,8 +679,7 @@ fn build_regs(
         Some(false)
     };
     let us_privacy = consent.raw_us_privacy.clone();
-    let gpp = consent.raw_gpp_string.clone();
-    let gpp_sid = consent.gpp_section_ids.clone();
+    let (gpp, gpp_sid) = crate::consent::regs_gpp_fields(consent, gdpr);
     let ext = RegsExt {
         gdpr: gdpr.map(u8::from),
         us_privacy: us_privacy.clone(),
@@ -696,9 +691,7 @@ fn build_regs(
         gdpr,
         us_privacy,
         gpp,
-        gpp_sid: gpp_sid
-            .map(|ids| ids.into_iter().map(i32::from).collect())
-            .unwrap_or_default(),
+        gpp_sid: gpp_sid.unwrap_or_default(),
         ext: ext.to_ext(),
     })
 }

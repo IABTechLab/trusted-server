@@ -251,20 +251,6 @@ impl IdentityApp {
     }
 }
 
-// A posted snapshot replaces authoritative request consent, so every declared
-// section must decode. Cookie parsing deliberately remains best-effort.
-fn valid_posted_gpp(value: &str) -> bool {
-    let Ok(parsed) = iab_gpp::v1::GPPString::parse_str(value) else {
-        return false;
-    };
-    parsed
-        .section_ids()
-        .all(|id| parsed.decode_section(*id).is_ok())
-        && parsed
-            .section(iab_gpp::sections::SectionId::TcfEuV2)
-            .is_none_or(|value| crate::consent::tcf::decode_tc_string(value).is_ok())
-}
-
 async fn prepare_snapshot(
     services: &RuntimeServices,
     request: Request,
@@ -278,24 +264,22 @@ async fn prepare_snapshot(
         .map_err(|error| Box::new(response(error.current_context().status_code())))?;
     let snapshot: ConsentSnapshot =
         serde_json::from_slice(&bytes).map_err(|_| Box::new(response(StatusCode::BAD_REQUEST)))?;
+    // `/_ts/consent` validates each GPP value with the same rules. This route
+    // replaces each posted field on its own and keeps absent ones.
     if snapshot.tcf_string.as_ref().is_some_and(|value| {
         value.len() > MAX_SIGNAL
             || !value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
             || crate::consent::tcf::decode_tc_string(value).is_err()
-    }) || snapshot.gpp_string.as_ref().is_some_and(|value| {
-        value.len() > MAX_SIGNAL
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._~=-".contains(&byte))
-            || !valid_posted_gpp(value)
     }) || snapshot
-        .applicable_sections
-        .as_ref()
-        .is_some_and(|sections| {
-            sections.len() > 32 || sections.iter().any(|id| !(1..=65535).contains(id))
-        })
+        .gpp_string
+        .as_deref()
+        .is_some_and(|value| !crate::consent::gpp::valid_posted_gpp_string(value))
+        || snapshot
+            .applicable_sections
+            .as_deref()
+            .is_some_and(|sections| !crate::consent::gpp::valid_posted_gpp_sections(sections))
     {
         return Err(Box::new(response(StatusCode::BAD_REQUEST)));
     }
@@ -446,6 +430,14 @@ mod tests {
                 "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=1,65535",
             ),
             (
+                json!({"applicableSections": [-1]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=-1",
+            ),
+            (
+                json!({"applicableSections": [0]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=0",
+            ),
+            (
                 json!({"gppString": "DBABLA~BVQqAAAAAgA.QA"}),
                 "euconsent-v2=old-tcf; __gpp_sid=7; unrelated=keep; other=keep-too; __gpp=DBABLA~BVQqAAAAAgA.QA",
             ),
@@ -484,9 +476,8 @@ mod tests {
             json!({"tcString": null}),
             json!({"gppString": null}),
             json!({"applicableSections": null}),
-            json!({"applicableSections": [0]}),
             json!({"applicableSections": [65536]}),
-            json!({"applicableSections": [-1]}),
+            json!({"applicableSections": [-2]}),
             json!({"applicableSections": [1.5]}),
             json!({"applicableSections": vec![7; 33]}),
         ] {
