@@ -142,8 +142,8 @@ Data collection operations are subject to available consent signals (TCF v2 form
 
 ### Fastly KV Store
 
-Edge Cookie records use the configured `ec.ec_store` KV Store
-(`ec_identity_store` by default). No generic runtime KV store is wired:
+Edge Cookie records use the configured `ec.ec_store` KV Store (no default;
+the example config names `ec_identity_store`). No generic runtime KV store is wired:
 `RuntimeServices::kv_store()` answers `KvError::Unavailable`.
 Configuration and JWK metadata use Config Stores, secrets use Secret Stores,
 and batch-sync counters use Edge Rate Limiting counters rather than KV.
