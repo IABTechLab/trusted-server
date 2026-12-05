@@ -88,7 +88,7 @@ proxy_secret = "publisher_proxy_secret"
 [ec]
 # Secret Store key for the secret used to derive EC identifiers.
 passphrase = "ec_passphrase"
-# Max concurrent partner pull-sync requests.
+# Max partners pulled per navigation (0 = no limit).
 pull_sync_concurrency = 3
 # Optional identity-provider budgets (see [[ec.identity_providers]] below).
 # Every page-phase provider shares one budget (1-1000 ms):
