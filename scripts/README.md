@@ -1,6 +1,6 @@
 # Repository scripts
 
-The four `smoke-*.sh` adapter scripts require Python 3.11 or newer; the Fastly fixture reads TOML with `tomllib`.
+The four `smoke-*.sh` adapter scripts run their stub origin, envelope edits and wire probes with the pinned Node through `smoke-fixtures.mjs`, tested by `smoke-fixtures.test.mjs`; they need no Python.
 
 Run these scripts from the repository root. They fail on command errors unless
 their documented orchestration handles a probe deliberately.
