@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use edgezero_adapter_axum::key_value_store::PersistentKvStore;
 use edgezero_core::body::Body;
-use edgezero_core::http::{Method, Request, Response, header};
+use edgezero_core::http::{HeaderValue, Method, Request, Response, header};
 use edgezero_core::key_value_store::KvHandle;
 use edgezero_core::record_store::RecordLayout;
 use edgezero_core::router::RouterService;
@@ -449,14 +449,19 @@ async fn consent_update_tombstones_the_native_row_from_the_posted_snapshot() {
 #[tokio::test(flavor = "current_thread")]
 async fn consent_update_grant_without_identity_does_not_mint() {
     let store = Store::default();
-    let response = call(
-        &allowed_router(store.clone()),
-        consent_update(
-            &json!({ "gppString": "DBABLA~BVQqAAAAAgA.QA", "applicableSections": [7] }),
-            None,
+    let mut update = consent_update(
+        &json!({ "gppString": "DBABLA~BVQqAAAAAgA.QA", "applicableSections": [7] }),
+        None,
+    );
+    // A browser in a region that permits creation: only the route itself
+    // stands between this request and a new identity.
+    update.headers_mut().insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
         ),
-    )
-    .await;
+    );
+    let response = call(&allowed_router(store.clone()), update).await;
 
     assert_eq!(response.status(), 204, "should acknowledge the grant");
     assert!(
