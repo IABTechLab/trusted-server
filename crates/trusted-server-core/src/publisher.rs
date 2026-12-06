@@ -4605,15 +4605,9 @@ pub async fn handle_publisher_request(
     // explicit withdrawal `ec_allowed` is false, so auction dispatch forwards no
     // EC while the origin-overlapped snapshot read still happens for the active
     // ID, keeping the withdrawal CAS off the post-origin latency path.
-    //
-    // An EC minted on this request has no row until finalize creates it, and
-    // that create can still fail or be skipped (a redirect), so it is not sent
-    // to bidders until a later request proves it was issued.
     let active_ec_id_owned = ec_context.ec_value().map(str::to_owned);
     let active_ec_id = active_ec_id_owned.as_deref();
-    let ec_id_owned = active_ec_id_owned
-        .clone()
-        .filter(|_| ec_allowed && !ec_context.ec_generated());
+    let ec_id_owned = active_ec_id_owned.clone().filter(|_| ec_allowed);
     let ec_id = ec_id_owned.as_deref();
     let cookie_jar = handle_request_cookies(&req)?;
     let sharedid_opted_out = sharedid_opted_out(&req);
@@ -4998,8 +4992,16 @@ pub async fn handle_publisher_request(
         // before this point can be an in-request confirmed row to protect.
         ec_context.set_kv_snapshot(graph.load_snapshot(active_ec_id).await);
     }
-    // Bidders get the EC only when this request read its consented row.
-    let bidder_ec = bidder_ec_id(ec_id, kv, ec_context.kv_snapshot());
+    // Bidders get the EC only when this request read its consented row. An EC
+    // minted on this request has no row until finalize creates it, and that
+    // create can still fail or be skipped (a redirect), so it is not sent to
+    // bidders until a later request proves it was issued. The minted EC still
+    // gates the client's `ts-eids`, which consent already allows.
+    let bidder_ec = bidder_ec_id(
+        ec_id.filter(|_| !ec_context.ec_generated()),
+        kv,
+        ec_context.kv_snapshot(),
+    );
 
     // Dispatch SSP bid requests while req still has the original client headers
     // (User-Agent, x-forwarded-for, cookies, etc.).  The borrow ends when
@@ -15527,6 +15529,107 @@ mod tests {
                 None,
                 "should not send an EC whose row does not exist yet"
             );
+        }
+
+        #[tokio::test]
+        async fn publisher_auction_forwards_ts_eids_cookie_for_an_ec_minted_on_this_request() {
+            for with_ec_store in [true, false] {
+                // Arrange
+                let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).auction.providers =
+                    crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
+                        SCHEDULING_PROVIDER,
+                    ]);
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let services = services(&stub, Arc::clone(&cache));
+                let graph = KvIdentityGraph::in_memory("minted-ec-eids-store");
+                let kv = with_ec_store.then_some(&graph);
+                let registry = IntegrationRegistry::new(&settings)
+                    .expect("should create integration registry");
+                let partners = PartnerRegistry::empty();
+                queue_shareable_html(&stub);
+                stub.client.respond_to(
+                    Method::POST,
+                    SCHEDULING_ENDPOINT,
+                    ScriptedReply::status(StatusCode::NO_CONTENT),
+                );
+                let minted = format!("{}.Mint02", "c".repeat(64));
+                let mut ec_context = EcContext::new_for_test(None, scheduling_consent());
+                ec_context.replace_with_generated(
+                    minted.clone(),
+                    crate::ec::EcKvSnapshot::Missing {
+                        ec_id: minted.clone(),
+                    },
+                );
+                let orchestrator = Arc::new(
+                    crate::auction::build_orchestrator(&settings)
+                        .expect("should build the auction orchestrator"),
+                );
+                let eids = serde_json::json!([
+                    {"source": "ids.example.com", "uids": [{"id": "cookie-uid", "atype": 1}]}
+                ]);
+                let encoded = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    eids.to_string(),
+                );
+                let cookie = format!("ab_bucket=A; ts-eids={encoded}");
+
+                // Act
+                let (response, _owner) = handle_publisher_request(
+                    &settings,
+                    &services,
+                    kv,
+                    &mut ec_context,
+                    AuctionDispatch {
+                        integration_registry: &IntegrationRegistry::empty_for_tests(),
+                        orchestrator: &orchestrator,
+                        slots: &[article_slot()],
+                        registry: Some(&partners),
+                    },
+                    cookie_policy_request(&[cookie.as_bytes()]),
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+                .expect("should serve a first visit");
+                let response = finalize_test_publisher_response(
+                    response,
+                    &settings,
+                    &services,
+                    &registry,
+                    orchestrator,
+                    Finalizer::Buffered,
+                )
+                .await;
+                let _body = body_of(response).await;
+
+                // Assert
+                let requests = stub.client.requests();
+                let auction: serde_json::Value = serde_json::from_slice(
+                    &requests
+                        .iter()
+                        .rfind(|request| request.uri == SCHEDULING_ENDPOINT)
+                        .expect("should dispatch the auction")
+                        .body,
+                )
+                .expect("should send a JSON bid request");
+                assert_eq!(
+                    auction["user"]["id"].as_str(),
+                    None,
+                    "should not send an EC minted on this request (EC store: {with_ec_store})"
+                );
+                assert!(
+                    auction["user"]["eids"]
+                        .to_string()
+                        .contains("ids.example.com"),
+                    "should forward ts-eids cookie EIDs for a minted EC (EC store: {with_ec_store}), got user = {}",
+                    auction["user"]
+                );
+            }
         }
 
         #[tokio::test]
