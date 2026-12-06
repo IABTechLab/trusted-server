@@ -1311,6 +1311,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn expired_standalone_tcf_falls_back_to_fresh_agreeing_gpp_tcf() {
+        // Arrange: an EU visitor whose standalone `euconsent-v2` is decades old
+        // while the GPP-embedded TCF is fresh; both grant the same purposes, so
+        // conflict resolution keeps the standalone string as the effective TCF.
+        let mut ctx = make_conflicting_context(0, true, super::now_deciseconds(), true);
+        ctx.jurisdiction = Jurisdiction::Gdpr;
+        let config = ConsentConfig::default();
+
+        // Act
+        apply_tcf_conflict_resolution(&mut ctx, &config);
+        apply_expiration_check(&mut ctx, &config);
+
+        // Assert
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|gpp| gpp.eu_tcf.is_some()),
+            "should keep the fresh GPP-embedded TCF when only the standalone TCF expired"
+        );
+        assert!(
+            allows_ec_creation(&ctx),
+            "should allow EC creation from the fresh GPP-embedded TCF storage consent"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // allows_ec_creation tests
     // -----------------------------------------------------------------------
