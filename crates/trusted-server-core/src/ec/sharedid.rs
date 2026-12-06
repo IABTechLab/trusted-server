@@ -771,6 +771,9 @@ fn cyrb53(input: &str) -> u64 {
 mod tests {
     use super::*;
     use crate::consent::jurisdiction::Jurisdiction;
+    use crate::consent::{ConsentPipelineInput, build_consent_context};
+    use crate::consent_config::{ConsentConfig, ConsentMode};
+    use crate::cookies::parse_cookies_to_jar;
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue};
     use crate::ec::kv_types::{KvEid, KvUid};
     use crate::integrations::prebid::PrebidManagedUserIdStorage;
@@ -911,6 +914,35 @@ mod tests {
                 "should match Prebid's hash for {label}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_mode_consent_hash_matches_decode_mode_without_gpp_sid() {
+        // Arrange
+        let gpp_string = format!("DBABMA~{EXAMPLE_TC_STRING}");
+        let jar = parse_cookies_to_jar(&format!("__gpp={gpp_string}"));
+        let request = Request::builder()
+            .body(EdgeBody::empty())
+            .expect("should build request");
+        let config = ConsentConfig {
+            mode: ConsentMode::Proxy,
+            ..ConsentConfig::default()
+        };
+
+        // Act
+        let consent = build_consent_context(&ConsentPipelineInput {
+            jar: Some(&jar),
+            req: &request,
+            config: &config,
+            geo: None,
+        });
+
+        // Assert
+        assert_eq!(
+            prebid_consent_hash(&consent),
+            "/lGVqw==",
+            "should hash the GPP header's sections, as Prebid sees the same CMP"
+        );
     }
 
     #[test]
