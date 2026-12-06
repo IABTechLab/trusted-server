@@ -21,6 +21,7 @@ use super::eids::{StoredRecordPolicy, source_views, stored_record_policy};
 use super::kv::KvIdentityGraph;
 use super::log_id;
 use super::registry::PartnerRegistry;
+use super::sharedid::{is_sharedid_source, sharedid_opted_out};
 use super::{EcContext, current_timestamp};
 
 /// Handles `GET /_ts/api/v1/identify`.
@@ -66,9 +67,11 @@ pub async fn handle_identify(
     // The coordinator never contacts a provider whose TCF vendor the reader
     // refused, or whose own cookie on this request records an opt-out,
     // because a lookup discloses the EC. Identify must not disclose it to
-    // that provider's partner either.
+    // that provider's partner either. Prebid's `_pubcid_optout` cookie opts
+    // the reader out of SharedID the same way, as in the auction.
     if partner.owner_vendor_consent_denied(ec_context.consent())
         || ec_context.source_opted_out_in_cookies(&partner.source_domain)
+        || (is_sharedid_source(&partner.source_domain) && sharedid_opted_out(req))
     {
         return consent_denied(allowed_origin.as_deref());
     }
@@ -1362,6 +1365,73 @@ mod tests {
             other_opted_out["uid"], "held-id",
             "should return the source when another provider opted out"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_identify_denies_the_sharedid_partner_after_pubcid_optout() {
+        // Arrange
+        let registry =
+            PartnerRegistry::from_config(&[make_test_partner("pubcid.org", VALID_API_TOKEN)])
+                .expect("should build registry");
+        let settings = create_test_settings();
+        let kv = KvIdentityGraph::in_memory("identify_pubcid_store");
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1);
+        entry.ids.insert(
+            "pubcid.org".to_owned(),
+            KvPartnerId::single("11111111-1111-4111-8111-111111111111"),
+        );
+        kv.create(&ec_id, &entry)
+            .await
+            .expect("should seed KV entry");
+        let ec_context = EcContext::new_for_test(
+            Some(ec_id),
+            ConsentContext {
+                jurisdiction: Jurisdiction::NonRegulated,
+                source: ConsentSource::Cookie,
+                ..ConsentContext::default()
+            },
+        );
+        let request = |cookie: Option<&str>| {
+            let mut builder = Request::builder()
+                .method("GET")
+                .uri("https://edge.example.com/identify")
+                .header("authorization", format!("Bearer {VALID_API_TOKEN}"));
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            builder
+                .body(EdgeBody::empty())
+                .expect("should build test request")
+        };
+
+        // Act
+        let allowed = handle_identify(&settings, &kv, &registry, &request(None), &ec_context)
+            .await
+            .expect("should construct identify response");
+        let opted_out = handle_identify(
+            &settings,
+            &kv,
+            &registry,
+            &request(Some("_pubcid_optout=1")),
+            &ec_context,
+        )
+        .await
+        .expect("should construct identify response");
+
+        // Assert
+        let allowed_body: serde_json::Value = serde_json::from_slice(
+            &allowed
+                .into_body()
+                .into_bytes()
+                .expect("should read response body"),
+        )
+        .expect("should decode identify response");
+        assert_eq!(
+            allowed_body["uid"], "11111111-1111-4111-8111-111111111111",
+            "should return the SharedID without an opt-out"
+        );
+        assert_withheld(opted_out, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test(flavor = "current_thread")]
