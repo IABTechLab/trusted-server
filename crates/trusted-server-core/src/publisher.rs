@@ -30192,6 +30192,43 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[tokio::test]
+        async fn partial_html_without_async_finish_keeps_bytes_matching_content_range() {
+            let fixture = OriginFixture::new(create_test_settings());
+            let origin_url = fixture.settings.publisher.origin_url.clone();
+            let bytes = format!(
+                "<html><head></head><body><a href=\"{origin_url}/next\">next</a></body></html>"
+            );
+            let content_range = format!("bytes 0-{}/4096", bytes.len() - 1);
+            fixture.reply(
+                Method::GET,
+                "/range.html",
+                ScriptedReply::status(StatusCode::PARTIAL_CONTENT)
+                    .header("content-type", "text/html")
+                    .header("content-range", &content_range)
+                    .body(bytes.clone()),
+            );
+            let mut request = request(Method::GET, "/range.html");
+            request.headers_mut().insert(
+                header::RANGE,
+                HeaderValue::from_str(&format!("bytes=0-{}", bytes.len() - 1))
+                    .expect("should build the range header"),
+            );
+
+            let response = fixture
+                .buffered(request, CAP)
+                .await
+                .expect("should serve the partial origin response");
+
+            let kept_range = response.headers().get(header::CONTENT_RANGE).cloned();
+            let body = body_bytes(response).await;
+            assert!(
+                kept_range.is_none() || body == bytes.as_bytes(),
+                "should relay a partial response unmodified while it keeps the origin Content-Range {kept_range:?}, got body {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        #[tokio::test]
         async fn origin_call_outside_scope_fails_attach_with_already_owns_scope() {
             let clock = TestClock::new();
             let origin = ScriptedHttpClient::new(&clock);
@@ -30341,6 +30378,31 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                         Some(HeaderValue::from_static("no-store, private")),
                     ),
                     "should answer {path} with a private JSON 404"
+                );
+            }
+            fixture.origin.assert_no_requests();
+        }
+
+        #[tokio::test]
+        async fn trusted_server_paths_with_path_parameters_are_answered_locally() {
+            let fixture = OriginFixture::new(create_test_settings());
+
+            // Servlet-style origins drop `;` path parameters, so each of these
+            // reaches `/_ts/api/v1/unknown` there.
+            for path in [
+                "/_ts;p/api/v1/unknown",
+                "/_ts;p",
+                "/x/..;/_ts/api/v1/unknown",
+            ] {
+                let response = fixture
+                    .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should answer {path} locally: {error:?}"));
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "should answer {path} with the local namespace 404"
                 );
             }
             fixture.origin.assert_no_requests();
