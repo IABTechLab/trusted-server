@@ -41,6 +41,7 @@ fn config_with_endpoint(profile: &str, profile_config: Value, endpoint: &str) ->
         providers: BTreeMap::from([(
             provider_id.clone(),
             ProviderConfig {
+                allow_insecure_http: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: profile.to_string(),
                 endpoint: endpoint.to_string(),
@@ -1547,6 +1548,46 @@ fn prebid_endpoint_normalization_reaches_generic_execution_and_preserves_custom_
                     .is_empty()
             );
         }
+    });
+}
+
+#[test]
+fn opted_in_http_provider_is_sent_plain_http_on_its_configured_port() {
+    futures::executor::block_on(async {
+        let mut raw =
+            config_with_endpoint("prebid-server", json!({}), "http://pbs.example.com:8000");
+        raw.providers
+            .values_mut()
+            .for_each(|provider| provider.allow_insecure_http = true);
+        let plan = AuctionPlan::compile(raw).expect("should compile the opted-in HTTP provider");
+        let inbound = Request::builder()
+            .uri("https://publisher.example/auction")
+            .body(EdgeBody::empty())
+            .expect("should build inbound request");
+        let routed = route_auction(canonical_parity_auction_request(), &inbound, &plan, None);
+
+        let (_response, client) = execute_through_provider(
+            &plan,
+            &routed,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        )
+        .await;
+
+        let sent = client.requests();
+        assert_eq!(sent.len(), 1, "should send exactly one request");
+        assert_eq!(
+            (
+                sent[0].uri.scheme_str(),
+                sent[0].uri.port_u16(),
+                sent[0].uri.to_string()
+            ),
+            (
+                Some("http"),
+                Some(8000),
+                "http://pbs.example.com:8000/openrtb2/auction".to_owned()
+            ),
+            "should target the opted-in provider without TLS on its configured port"
+        );
     });
 }
 
