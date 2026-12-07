@@ -5,9 +5,11 @@
 //! navigation's single page-load write ([`KvIdentityGraph::commit_page_load`]),
 //! so a request without a navigation permit never writes. The exceptions are a
 //! consent withdrawal, whose tombstone is written on any request, the
-//! navigation's after-response follow-up write, and the EIDs an `/auction`
+//! navigation's after-response follow-up write, the EIDs an `/auction`
 //! request body carries, which fill a live row in one conditional write of
-//! their own in the shared auction endpoint.
+//! their own in the shared auction endpoint, and partner identify's lazy
+//! cluster evaluation, which saves `cluster_size` to a live row in one
+//! best-effort conditional write that also renews the row's TTL.
 
 use std::collections::BTreeSet;
 
@@ -168,7 +170,7 @@ fn apply_mirror(
     now: Option<UnixSeconds>,
     response: &mut Response<EdgeBody>,
 ) -> Option<MirrorCookie> {
-    let decision = if !mirror_consent(ec_context.consent()) {
+    let decision = if ec_context.partner_ids_opted_out() || !mirror_consent(ec_context.consent()) {
         MirrorCookie::Expire
     } else if navigation
         && let Some(row) = mirror_row(ec_context)
@@ -204,15 +206,19 @@ fn apply_mirror(
                 value.as_str()
             ),
         ),
-        MirrorCookie::Expire if ec_context.mirror_cookie_present() => {
-            append_cookie(
-                response,
-                &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
-            );
-        }
-        MirrorCookie::Expire => {}
+        MirrorCookie::Expire => expire_mirror_cookie(ec_context, response),
     }
     Some(decision)
+}
+
+/// Expires a carried mirror without reading a record or creating identity.
+pub(crate) fn expire_mirror_cookie(ec_context: &EcContext, response: &mut Response<EdgeBody>) {
+    if ec_context.mirror_cookie_present() {
+        append_cookie(
+            response,
+            &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
+        );
+    }
 }
 
 /// Rebuilds the mirror from `row` on a navigation.
@@ -388,7 +394,9 @@ async fn finalize_response_inner(
 
     let mut page_write_allows_renewal = true;
     if let (Some(graph), Some(ec_id)) = (kv, ec_context.ec_value().map(str::to_owned)) {
-        let collected = if ec_context.eid_sync_source().is_some() || ec_context.ec_generated() {
+        let collected = if !ec_context.partner_ids_opted_out()
+            && (ec_context.eid_sync_source().is_some() || ec_context.ec_generated())
+        {
             drop_opted_out_sharedid_updates(
                 collect_eid_updates(
                     eids_cookie,

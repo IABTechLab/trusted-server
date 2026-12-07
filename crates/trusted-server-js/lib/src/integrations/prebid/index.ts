@@ -1916,6 +1916,25 @@ function readConfiguredOrtb2Eids(): unknown {
   }
 }
 
+/** Checks Prebid's first-party opt-out marker, including an empty value. */
+function prebidIdsOptedOut(): boolean {
+  try {
+    if (
+      document.cookie.split(';').some((part) => part.trimStart().startsWith('_pbjs_id_optout='))
+    ) {
+      return true;
+    }
+  } catch {
+    // Cookie access can be blocked in an embedded document.
+  }
+  try {
+    return window.localStorage.getItem('_pbjs_id_optout') !== null;
+  } catch {
+    // Local storage may be unavailable even when cookies work.
+    return false;
+  }
+}
+
 /**
  * Collects the EIDs to forward to `/auction` and the `ts-eids` cookie.
  *
@@ -2459,8 +2478,9 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       log.debug('[tsjs-prebid] buildRequests', { count: validBidRequests.length });
       const requestScopedBidRequests = [...validBidRequests];
       const hasUserIdApi = typeof pbjs.getUserIdsAsEids === 'function';
-      const auctionEids = collectAuctionEids();
-      if (hasUserIdApi && !auctionEids) {
+      const optedOut = prebidIdsOptedOut();
+      const auctionEids = optedOut ? undefined : collectAuctionEids();
+      if (optedOut || (hasUserIdApi && !auctionEids)) {
         clearPrebidEidsCookie();
       }
       const payload = buildAdRequest(validBidRequests, { eids: auctionEids });
@@ -3046,7 +3066,11 @@ const EID_COOKIE_MAX_AGE = 86400;
 
 /** Clears any previously persisted Prebid EIDs cookie. */
 function clearPrebidEidsCookie(): void {
-  document.cookie = `${EID_COOKIE_NAME}=; Path=/; Secure; SameSite=Lax; Max-Age=0`;
+  try {
+    document.cookie = `${EID_COOKIE_NAME}=; Path=/; Secure; SameSite=Lax; Max-Age=0`;
+  } catch {
+    // A browser that blocks cookie writes can still send an ID-free auction.
+  }
 }
 
 /**
@@ -3115,7 +3139,7 @@ function logTrimmedEidSources(droppedSources: Set<string>, trimmedSources: Set<s
  */
 function syncPrebidEidsCookie(): void {
   try {
-    const eids = collectAuctionEids();
+    const eids = prebidIdsOptedOut() ? undefined : collectAuctionEids();
     if (!eids) {
       // Without Prebid EIDs to forward, stale auction fallback IDs must not persist.
       clearPrebidEidsCookie();

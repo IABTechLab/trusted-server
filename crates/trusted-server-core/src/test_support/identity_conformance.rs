@@ -1,5 +1,6 @@
 //! Portable record-store fixtures for adapter identity conformance.
 
+use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,8 +17,10 @@ use http::StatusCode;
 use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue, UnixSeconds};
 use crate::ec::generation::is_valid_ec_id;
 use crate::ec::kv::KvIdentityGraph;
-use crate::ec::kv_backend::test_support::InMemoryEcKv;
-use crate::ec::kv_backend::{EcKvLookup, EcKvStore, EcKvWrite, EcKvWriteMode, EcKvWriteOutcome};
+use crate::ec::kv_backend::test_support::{InMemoryEcKv, RecordBackedEcKv};
+use crate::ec::kv_backend::{
+    EcKvLookup, EcKvPlan, EcKvStore, EcKvUpdate, EcKvWrite, EcKvWriteMode, EcKvWriteOutcome,
+};
 use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid};
 use crate::error::TrustedServerError;
 use crate::test_support::ja4::{
@@ -140,6 +143,15 @@ impl EcKvStore for RecordingStore {
                 .push(Event::Persisted(key.to_owned()));
         }
         Ok(outcome)
+    }
+
+    // The production record update loop runs over this store's own reads and
+    // writes, so a follow-up write keeps its generation guard, honors
+    // rejected writes and records its persistence.
+    async fn update(&self, key: &str, attempts: NonZeroU8, plan: &mut EcKvPlan<'_>) -> EcKvUpdate {
+        RecordBackedEcKv::new(Arc::new(self.clone()))
+            .update(key, attempts, plan)
+            .await
     }
 
     async fn list_keys_with_prefix(
@@ -1138,6 +1150,12 @@ pub fn verify_api_identity_expiries(adapter: &mut impl Adapter) {
             vec!["_pubcid", "_pubcid_cst"],
         ),
         (
+            true,
+            "_pubcid=browser-id; _pubcid_cst=old; __Host-ts-eids-mirror=stale; _pbjs_id_optout=1"
+                .to_owned(),
+            vec!["_pubcid", "_pubcid_cst", "__Host-ts-eids-mirror"],
+        ),
+        (
             false,
             format!(
                 "ts-ec={}.abc123; __Host-ts-eids-mirror=stale; _pubcid=browser-id; _pubcid_cst=old",
@@ -1189,6 +1207,48 @@ pub fn verify_api_identity_expiries(adapter: &mut impl Adapter) {
                     .map(str::trim)
                     .any(|directive| directive == "public" || directive.starts_with("s-maxage"))),
             "should keep identity deletion responses private"
+        );
+    }
+}
+
+/// Verifies EC GET opt-out cleanup without EC identity or creation permission.
+///
+/// # Panics
+///
+/// Panics when a carried partner cookie is retained or a positive cookie is set.
+pub fn verify_ec_get_optout_expiries(adapter: &mut impl Adapter) {
+    for known_non_browser in [false, true] {
+        let mut request = ApiRequest::new(http::Method::GET, "/_ts/api/v1/ec");
+        request.known_non_browser = known_non_browser;
+        request.headers.push(("cookie".to_owned(), format!(
+            "{}; _pubcid=example-id; _pubcid_cst=old; __Host-ts-eids-mirror=stale; _pbjs_id_optout=1",
+            tcf_consent_cookie(true),
+        )));
+        let response = adapter.exchange(&request).response;
+        assert_eq!(
+            response.status,
+            StatusCode::NO_CONTENT,
+            "should preserve EC GET status"
+        );
+        for name in ["_pubcid", "_pubcid_cst", "__Host-ts-eids-mirror"] {
+            assert!(
+                response.cookies.iter().any(|value| {
+                    let cookie =
+                        Cookie::parse(value.as_str()).expect("should parse cleanup cookie");
+                    cookie.name() == name
+                        && cookie.max_age().is_some_and(|age| age.whole_seconds() == 0)
+                }),
+                "should expire {name} without EC or creation permission"
+            );
+        }
+        assert!(
+            response.cookies.iter().all(|value| {
+                Cookie::parse(value.as_str())
+                    .expect("should parse response cookie")
+                    .max_age()
+                    .is_some_and(|age| age.whole_seconds() == 0)
+            }),
+            "should only expire cookies on opted-out EC GET"
         );
     }
 }
@@ -2186,7 +2246,7 @@ mod portable_tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::ec::kv_backend::EcKvWriteMode;
+    use crate::ec::kv_backend::{EcKvReplacement, EcKvUpdateOutcome, EcKvWriteMode};
 
     const IDENTITY: &str =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Ab1234";
@@ -2217,6 +2277,51 @@ mod portable_tests {
                 .expect("should inspect existing identity"),
             EcKvWriteOutcome::PreconditionFailed,
             "should refuse a duplicate create"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn identity_conformance_updates_through_the_guarded_record_loop() {
+        // Arrange
+        let store = RecordingStore::new(false);
+        store
+            .insert(IDENTITY, ADD)
+            .await
+            .expect("should create the identity row");
+        let mut plan = |lookup: Option<&EcKvLookup>| {
+            lookup.map(|_| EcKvReplacement {
+                body: "{\"updated\":true}".to_owned(),
+                metadata: "{}".to_owned(),
+                ttl: Duration::from_secs(60),
+            })
+        };
+
+        // Act
+        let update = store.update(IDENTITY, NonZeroU8::MIN, &mut plan).await;
+
+        // Assert
+        assert!(
+            matches!(update.result, Ok(EcKvUpdateOutcome::Written)),
+            "should write through the guarded update, got {:?}",
+            update.result
+        );
+        assert_eq!(
+            store.events(),
+            vec![
+                Event::Persisted(IDENTITY.to_owned()),
+                Event::Persisted(IDENTITY.to_owned()),
+            ],
+            "should record the create and the guarded update"
+        );
+        let stored = store
+            .lookup(IDENTITY)
+            .await
+            .expect("should read the updated row")
+            .expect("should keep the row");
+        assert_eq!(
+            stored.body,
+            b"{\"updated\":true}".to_vec(),
+            "should store the planned replacement"
         );
     }
 }
