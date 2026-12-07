@@ -43,7 +43,8 @@ const STREAMING_CHUNK_SIZE: usize = 8192;
 /// Fallback `Content-Type` for image-like responses missing an origin type.
 const IMAGE_FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
 
-const SIGN_MAX_BODY_BYTES: usize = 65536;
+/// Maximum request body size accepted by `POST /first-party/sign`.
+pub const SIGN_MAX_BODY_BYTES: usize = 65536;
 const REBUILD_MAX_BODY_BYTES: usize = 65536;
 
 /// Headers copied from the original client request to the upstream proxy request

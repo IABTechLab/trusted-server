@@ -1054,6 +1054,16 @@ async fn first_party_sign_post_signs_the_url_in_its_body() {
     server.assert_no_outbound_requests();
 }
 
+#[test]
+fn named_sign_route_buffers_guarded_streamed_json_under_its_existing_cap() {
+    let settings = trusted_server_core::test_support::named_route_inputs::sign_settings();
+    let router = TrustedServerApp::routes_with_settings(settings)
+        .expect("should build streamed-input routes");
+    futures::executor::block_on(
+        trusted_server_core::test_support::named_route_inputs::assert_sign_inputs(&router),
+    );
+}
+
 /// A JSON auction body reaches the handler instead of being read as empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auction_post_parses_its_json_body() {
