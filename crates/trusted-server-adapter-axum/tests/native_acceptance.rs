@@ -629,6 +629,7 @@ impl Running {
     fn unavailable(&mut self, diagnostic: &str) -> String {
         let client = client();
         let deadline = Instant::now() + Duration::from_secs(15);
+        self.own_listener(deadline);
         loop {
             assert!(
                 self.child
@@ -765,10 +766,20 @@ fn foreign_ready_listener() -> (u16, Arc<AtomicUsize>) {
         for mut stream in listener.incoming().flatten() {
             let mut request = [0_u8; 4096];
             let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-            let _ = stream.read(&mut request);
+            let read = stream.read(&mut request).unwrap_or(0);
             count.fetch_add(1, Ordering::SeqCst);
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+            // Answer each readiness probe exactly as a ready TS server does.
+            let body: &[u8] = if request[..read].starts_with(b"GET /ready") {
+                b"ready"
+            } else {
+                b"ok"
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
         }
     });
     (port, answered)
