@@ -890,7 +890,7 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | `identity_budget_ms`                | Integer        | No       | Shared identity lookup budget, 1–1000 ms (default 200)                                |
 | `identity_after_response_budget_ms` | Integer        | No       | After-response lookup budget, 1–5000 ms (default 2000)                                |
 | `identity_providers`                | Array          | No       | Server-side identity providers (see below)                                            |
-| `forward_eids_cookie_to_origin`     | Boolean        | No       | Forward the `ts-eids` cookie to the publisher origin (default `false`)  |
+| `forward_eids_cookie_to_origin`     | Boolean        | No       | Forward the `ts-eids` cookie to the publisher origin (default `false`)                |
 
 With `forward_eids_cookie_to_origin` unset or `false`, Trusted Server still reads
 `ts-eids` but strips it from the publisher-origin request, so a large EID cookie
@@ -1215,8 +1215,9 @@ without `[ec.hashed_email]` fails validation.
 envelope lookup answered `204`, a `uid2` `optout` identity or refresh reply, and
 SharedID's `_pubcid_optout` cookie report an opt-out: the provider's stored
 UIDs are removed. Prebid's `_pbjs_id_optout` cookie, with any value including
-empty, reports that opt-out for every configured provider: none is looked up
-and each provider's stored UIDs are removed. Yahoo keeps the ConnectID opt-out in local storage, which the
+empty, suppresses all provider lookups and partner EID delivery. On an eligible
+navigation, providers that process the marker remove their stored UIDs. A missing
+record or a vendor-consent check that skips the provider can leave stored UIDs in place. Yahoo keeps the ConnectID opt-out in local storage, which the
 server cannot see, so a `connectId` cookie left after an opt-out is still read
 until it expires.
 
