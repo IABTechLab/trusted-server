@@ -138,37 +138,41 @@ pub fn build_consent_context(input: &ConsentPipelineInput<'_>) -> ConsentContext
     ctx
 }
 
-/// Marks TCF consent as expired when it exceeds the configured maximum age.
+/// Drops each decoded TCF source older than the configured maximum age.
 ///
-/// Clears whichever decoded TCF source is active (`tcf` or `gpp.eu_tcf`) but
-/// preserves raw strings for proxy-mode forwarding.
+/// The standalone `tcf` and the GPP-embedded `gpp.eu_tcf` expire separately,
+/// so a fresh source still governs when only the other one is too old. The
+/// context is marked expired only when the effective TCF was expired and no
+/// fresh source remains. Raw strings are preserved for proxy-mode forwarding.
 fn apply_expiration_check(ctx: &mut ConsentContext, config: &ConsentConfig) {
     if !config.check_expiration {
         return;
     }
-
-    let (is_expired, age_days) = {
-        let Some(tcf) = effective_tcf(ctx) else {
-            return;
-        };
-        (
-            is_consent_expired(tcf, config.max_consent_age_days),
-            consent_age_days(tcf),
-        )
+    let Some(age_days) = effective_tcf(ctx)
+        .filter(|tcf| is_consent_expired(tcf, config.max_consent_age_days))
+        .map(consent_age_days)
+    else {
+        return;
     };
 
-    if !is_expired {
-        return;
+    let expired = |tcf: &types::TcfConsent| is_consent_expired(tcf, config.max_consent_age_days);
+    if ctx.tcf.as_ref().is_some_and(expired) {
+        ctx.tcf = None;
     }
-
-    log::warn!("TCF consent expired: age_days={age_days}");
-    ctx.expired = true;
-
-    ctx.tcf = None;
-    if let Some(gpp) = &mut ctx.gpp {
+    if let Some(gpp) = &mut ctx.gpp
+        && gpp.eu_tcf.as_ref().is_some_and(expired)
+    {
         gpp.eu_tcf = None;
     }
 
+    if effective_tcf(ctx).is_some() {
+        log::info!(
+            "Standalone or GPP TCF consent expired (age_days={age_days}); using the fresh source"
+        );
+        return;
+    }
+    log::warn!("TCF consent expired: age_days={age_days}");
+    ctx.expired = true;
     ctx.gdpr_applies =
         has_eu_tcf_signal(ctx.raw_tc_string.is_some(), ctx.gpp_section_ids.as_deref());
 }
