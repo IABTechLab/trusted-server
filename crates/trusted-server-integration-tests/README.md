@@ -182,17 +182,13 @@ protected CloudFront provider instead rejects the whole malformed assertion, so
 these DE and US cases remain Unknown on that path. The shared table records
 this producer difference explicitly. Fastly continues to use its local lookup.
 
-The mapped Fastly test also explicitly pins a known deferred exception: a
-no-location document whose origin supplies `x-geo-country: US` and
-`x-geo-region: WY` currently retains those headers alongside
-`x-geo-info-available: false`. EC/auction assertions still require Unknown and
-no outbound device geo. Stale US/WY would admit a no-signal auction, so the
-probe distinguishes admission based on stale headers from Unknown. This is the
-[#1532 deferral](https://github.com/IABTechLab/trusted-server/pull/1532#discussion_r4569600903),
-not an ignored failing test; a future header-clearing fix must update the
-passing current-behavior assertion deliberately. Repository browser/CMP/auction
-sources contain no consumer of these response geo headers; Didomi constructs
-outbound geo from the trusted service instead.
+The mapped Fastly test exercises a document whose origin supplies stale
+`x-geo-country: US` and `x-geo-region: WY` headers. When Fastly has no
+trusted location, the response clears both headers and reports
+`x-geo-info-available: false`. The no-signal request must produce no bidder
+dispatch. With Purpose 1, the bidder receives no device geography. Neither
+request may create an EC. US/WY would admit the no-signal auction, so the
+bidder count also detects use of the stale origin geography.
 
 To add an adapter, implement
 `trusted_server_core::test_support::geo_consent::Adapter`: send the raw request
