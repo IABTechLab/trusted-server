@@ -354,12 +354,6 @@ impl<'a> ProxyRequestConfig<'a> {
         self
     }
 
-    /// Retain the integration-only policy, which never forwards query identity.
-    #[must_use]
-    pub fn without_ec_id(self) -> Self {
-        self
-    }
-
     /// Enforce a domain allowlist on the target URL and followed redirects.
     #[must_use]
     pub fn with_allowed_domains(mut self, allowed_domains: &'a [String]) -> Self {
@@ -5072,7 +5066,6 @@ mod tests {
             .expect("should build the client request");
         let target = source_url("/collect");
         let mut config = ProxyRequestConfig::new(&target)
-            .without_ec_id()
             .with_body(b"fictional=beacon".to_vec())
             .with_header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))
             .with_header(header::ACCEPT, HeaderValue::from_static("*/*"));
@@ -5129,7 +5122,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/resource"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_streaming()
                 .with_stream_response(),
@@ -5170,7 +5162,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/creative.html#landing"))
-                .without_ec_id()
                 .without_forward_headers(),
             &services,
         ))
@@ -5195,7 +5186,6 @@ mod tests {
         settings.proxy.allowed_domains = vec!["allowed.example.com".to_string()];
         let req = build_http_request(Method::GET, "https://edge.example.com/");
         let mut config = ProxyRequestConfig::new("https://blocked.example.com/resource.js")
-            .without_ec_id()
             .without_forward_headers();
         config.follow_redirects = false;
 
@@ -5229,7 +5219,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new("https://origin.example.com/start.js")
-                .without_ec_id()
                 .without_forward_headers(),
             &services,
         ))
@@ -5265,9 +5254,7 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(method.clone(), "https://edge.example.com/");
         let target = source_url("/start");
-        let mut config = ProxyRequestConfig::new(&target)
-            .without_ec_id()
-            .without_forward_headers();
+        let mut config = ProxyRequestConfig::new(&target).without_forward_headers();
         if method != Method::GET && method != Method::HEAD {
             config = config
                 .with_body(REDIRECT_TEST_BODY.to_vec())
@@ -5454,7 +5441,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_body(REDIRECT_TEST_BODY.to_vec())
                 .with_header(
@@ -5531,9 +5517,7 @@ mod tests {
         let response = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
         ))
         .expect("should return the redirect once the limit is reached");
@@ -5572,7 +5556,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_streaming(),
             &services,
@@ -5633,9 +5616,7 @@ mod tests {
             let response = futures::executor::block_on(proxy_request(
                 &settings,
                 req,
-                ProxyRequestConfig::new(&source_url("/start"))
-                    .without_ec_id()
-                    .without_forward_headers(),
+                ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
                 &services,
             ))
             .expect("should return the header-only HEAD response");
@@ -5688,7 +5669,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_body(REDIRECT_TEST_BODY.to_vec())
                 .with_allowed_domains(&allowed_domains),
@@ -5730,7 +5710,6 @@ mod tests {
                 &settings,
                 req,
                 ProxyRequestConfig::new(&source_url("/start"))
-                    .without_ec_id()
                     .without_forward_headers()
                     .with_allowed_domains(&allowed_domains)
                     .with_https_only(),
@@ -5789,9 +5768,7 @@ mod tests {
         let error = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .with_https_only(),
+            ProxyRequestConfig::new(&source_url("/start")).with_https_only(),
             &services,
         ))
         .expect_err("should block a redirect that leaves HTTPS");
@@ -5837,9 +5814,7 @@ mod tests {
         let response = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
         ))
         .expect("should return the redirect to a scheme it cannot follow");
@@ -5875,9 +5850,7 @@ mod tests {
         let mut proxied = std::pin::pin!(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&target)
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&target).without_forward_headers(),
             &services,
         ));
         let mut context = Context::from_waker(Waker::noop());
@@ -5929,9 +5902,7 @@ mod tests {
         let err = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
         ))
         .expect_err("should reject a Location that carries userinfo");
@@ -5974,7 +5945,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_header(
                     header::AUTHORIZATION,
@@ -6029,9 +5999,7 @@ mod tests {
         let response = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
         ))
         .expect("should follow the non-ASCII Location");
@@ -7671,7 +7639,6 @@ mod tests {
             "https://edge.example.com/integrations/prebid/bundle.js",
         );
         let config = ProxyRequestConfig::new("http://assets.example.com/prebid/trusted-prebid.js")
-            .without_ec_id()
             .without_forward_headers()
             .with_streaming()
             .with_https_only();
