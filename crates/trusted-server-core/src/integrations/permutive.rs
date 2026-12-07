@@ -520,11 +520,17 @@ mod tests {
                 case.url
             );
 
-            assert_sdk_url_rewrite(integration.as_ref(), &case, "/integrations/permutive/sdk");
+            let sdk_path = "/integrations/permutive/sdk";
+            assert_sdk_url_rewrite(
+                integration.as_ref(),
+                &case,
+                case.owned_by(PERMUTIVE_INTEGRATION_ID).then_some(sdk_path),
+            );
             assert_sdk_html_attribute_rewrite(
                 integration.as_ref(),
                 &case,
-                "/integrations/permutive/sdk",
+                case.server_html_owned_by(PERMUTIVE_INTEGRATION_ID)
+                    .then_some(sdk_path),
             );
         }
     }

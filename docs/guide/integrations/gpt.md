@@ -24,23 +24,23 @@ All of these are served from `securepubads.g.doubleclick.net`.
 ```
   Publisher HTML
   │
-  ├─ <script src="securepubads.g.doubleclick.net/tag/js/gpt.js">
-  │   ↓ (attribute rewriter)
-  │   <script src="publisher.com/integrations/gpt/script">
+  ├─ <script src="securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123">
+  │   ↓ (attribute rewriter, or the script guard for runtime inserts)
+  │   <script src="publisher.example.com/integrations/gpt/script?network-code=123">
   │
-  ├─ Server fetches gpt.js from Google, serves it verbatim
+  ├─ Server fetches script_url with the same query, serves it verbatim
   │
   ├─ Client-side shim intercepts dynamic script insertions
   │   ↓ (script guard)
   │   securepubads.g.doubleclick.net/pagead/…
-  │   → publisher.com/integrations/gpt/pagead/…
+  │   → publisher.example.com/integrations/gpt/pagead/…
   │
   └─ Server proxies cascade scripts from Google, serves verbatim
 ```
 
 There are three layers:
 
-1. **HTML attribute rewriting** (server-side) -- Rewrites `src`/`href` attributes on the initial `gpt.js` `<script>` tag to the first-party endpoint `/integrations/gpt/script`.
+1. **HTML attribute rewriting** (server-side) -- Rewrites `src`/`href` attributes for the `gpt.js` bootstrap, including `<link rel="preload">`, to the first-party endpoint `/integrations/gpt/script`, keeping the original query and dropping any fragment. The script guard maps a `gpt.js` that the page inserts at runtime to the same URL, so an HTML preload and a runtime insert share one download.
 
 2. **Script proxy** (server-side) -- Fetches scripts from Google and serves them through the publisher's domain. Script bodies are served **verbatim** with no modification.
 
@@ -65,7 +65,7 @@ rewrite_script = true
 | ------------------------- | ------- | -------- | ------------------------------------------------------ | ----------------------------------------------------------------- |
 | `enabled`                 | boolean | No       | `true`                                                 | Enable/disable the integration                                    |
 | `gam_attribution_enabled` | boolean | No       | `false`                                                | Add fixed page-level `ts=true` targeting for GAM cohort reporting |
-| `script_url`              | string  | No       | `https://securepubads.g.doubleclick.net/tag/js/gpt.js` | URL for the GPT bootstrap script                                  |
+| `script_url`              | string  | No       | `https://securepubads.g.doubleclick.net/tag/js/gpt.js` | URL for the GPT bootstrap script; the request query is appended   |
 | `cache_ttl_seconds`       | integer | No       | `3600`                                                 | Cache TTL for proxied scripts (60--86400s)                        |
 | `rewrite_script`          | boolean | No       | `true`                                                 | Whether to rewrite GPT script URLs in HTML                        |
 
@@ -76,7 +76,7 @@ TOML file. The environment overlay cannot create a missing configuration leaf.
 
 ## Endpoints
 
-- `GET /integrations/gpt/script` -- Serves the GPT bootstrap script (`gpt.js`)
+- `GET /integrations/gpt/script` -- Serves the GPT bootstrap script (`gpt.js`) from `script_url`, appending the request query (for example `network-code`) after any query `script_url` already has
 - `GET /integrations/gpt/pagead/*` -- Proxies secondary GPT scripts and resources
 - `GET /integrations/gpt/tag/*` -- Proxies tag-path resources
 
@@ -106,7 +106,7 @@ The script guard uses six interception layers to catch GPT script URLs regardles
 5. **DOM insertion patches** on `appendChild` / `insertBefore` -- catches scripts and `<link rel="preload">` elements whose `src`/`href` is already set at insertion time.
 6. **`MutationObserver`** -- catches elements added via `innerHTML`, `.append()`, or other DOM methods, as well as attribute mutations on existing elements.
 
-Intercepts scripts from `securepubads.g.doubleclick.net` and rewrites them to the first-party proxy.
+Intercepts scripts from `securepubads.g.doubleclick.net` and rewrites them to the first-party proxy. Cascade scripts keep their path. The bootstrap, `/tag/js/gpt.js`, maps to `/integrations/gpt/script` with its query, matching the HTML attribute rewriter.
 
 ### Command Queue Patch
 

@@ -117,6 +117,65 @@
   {
     "name": "GPT canonical",
     "url": "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script"
+  },
+  {
+    "name": "GPT network code",
+    "url": "https://securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script?network-code=123"
+  },
+  {
+    "name": "GPT fragment",
+    "url": "https://securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123#slot",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script?network-code=123"
+  },
+  {
+    "name": "GPT query needs encoding",
+    "url": "https://securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123&label=a b",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script?network-code=123&label=a%20b"
+  },
+  {
+    "name": "GPT protocol relative",
+    "url": "//securepubads.g.doubleclick.net/tag/js/gpt.js",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script"
+  },
+  {
+    "name": "GPT uppercase",
+    "url": "HTTPS://SECUREPUBADS.G.DOUBLECLICK.NET/TAG/JS/GPT.JS",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script"
+  },
+  {
+    "name": "GPT HTTP port",
+    "url": "http://securepubads.g.doubleclick.net:8080/tag/js/gpt.js",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script"
+  },
+  {
+    "name": "GPT ASCII whitespace",
+    "url": " \t\r\n\f\u000bhttps://securepubads.g.doubleclick.net/tag/js/gpt.js \t\r\n\f\u000b",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script"
+  },
+  {
+    "name": "GPT backslash authority",
+    "url": "\\\\securepubads.g.doubleclick.net/tag/js/gpt.js",
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script"
+  },
+  {
+    "name": "GPT cascade script",
+    "url": "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
+    "owner": "gpt"
+  },
+  {
+    "name": "GPT bootstrap lookalike path",
+    "url": "https://securepubads.g.doubleclick.net/tag/js/gpt.js.map",
     "owner": "gpt"
   },
   {
@@ -137,7 +196,8 @@
   {
     "name": "GPT query mentions Lockr",
     "url": "https://securepubads.g.doubleclick.net/tag/js/gpt.js?ref=aim.loc.kr",
-    "owner": "gpt"
+    "owner": "gpt",
+    "bootstrapPath": "/integrations/gpt/script?ref=aim.loc.kr"
   },
   {
     "name": "GTM query mentions Lockr",
@@ -332,6 +392,16 @@
   {
     "name": "relative proxied GPT",
     "url": "/integrations/gpt/tag/js/gpt.js?ref=cdn.permutive.com/app-web.js",
+    "owner": null
+  },
+  {
+    "name": "already proxied GPT bootstrap",
+    "url": "http://localhost:3000/integrations/gpt/script?ref=aim.loc.kr",
+    "owner": null
+  },
+  {
+    "name": "relative proxied GPT bootstrap",
+    "url": "/integrations/gpt/script?ref=cdn.permutive.com/app-web.js",
     "owner": null
   },
   {

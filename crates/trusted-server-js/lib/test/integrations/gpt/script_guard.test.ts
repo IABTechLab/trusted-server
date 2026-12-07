@@ -5,6 +5,18 @@ import {
   isGuardInstalled,
   resetGuardState,
 } from '../../../src/integrations/gpt/script_guard';
+import fixture from '../../fixtures/sdk-url-ownership.json';
+
+interface UrlCase {
+  name: string;
+  url: string;
+  owner: string | null;
+  bootstrapPath?: string;
+}
+
+const bootstrapCases = (fixture as UrlCase[]).filter(
+  (row): row is UrlCase & { bootstrapPath: string } => row.bootstrapPath !== undefined
+);
 
 describe('GPT script guard', () => {
   let originalDocumentWrite: typeof document.write;
@@ -344,5 +356,98 @@ describe('GPT script guard', () => {
     expect(writtenHtml).toContain(window.location.host);
     expect(writtenHtml).toContain('/integrations/gpt/pagead/managed/js/gpt/current/pubads_impl.js');
     expect(writtenHtml).not.toContain('securepubads.g.doubleclick.net');
+  });
+
+  // -----------------------------------------------------------------------
+  // GPT bootstrap (gpt.js) maps to the script route, as the server does
+  // -----------------------------------------------------------------------
+
+  describe('bootstrap URLs from the shared corpus', () => {
+    afterEach(() => {
+      document.head.querySelectorAll('script, link').forEach((node) => node.remove());
+    });
+
+    it('has bootstrap rows to check', () => {
+      expect(bootstrapCases.length).toBeGreaterThan(0);
+    });
+
+    it.each(bootstrapCases)('maps $name through script.src', ({ url, bootstrapPath }) => {
+      installGptGuard();
+
+      const script = document.createElement('script');
+      script.src = url;
+      document.head.appendChild(script);
+
+      expect(script.getAttribute('src')).toBe(`${window.location.origin}${bootstrapPath}`);
+    });
+
+    it.each(bootstrapCases)("maps $name through setAttribute('src')", ({ url, bootstrapPath }) => {
+      installGptGuard();
+
+      const script = document.createElement('script');
+      script.setAttribute('src', url);
+      document.head.appendChild(script);
+
+      expect(script.getAttribute('src')).toBe(`${window.location.origin}${bootstrapPath}`);
+    });
+
+    it.each(bootstrapCases)(
+      'maps $name through a dynamic preload link',
+      ({ url, bootstrapPath }) => {
+        installGptGuard();
+
+        const link = document.createElement('link');
+        link.setAttribute('rel', 'preload');
+        link.setAttribute('as', 'script');
+        link.href = url;
+        document.head.appendChild(link);
+
+        expect(link.getAttribute('href')).toBe(`${window.location.origin}${bootstrapPath}`);
+      }
+    );
+
+    it.each(bootstrapCases)('maps $name through document.write', ({ url, bootstrapPath }) => {
+      const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
+      document.write = nativeWriteSpy as unknown as typeof document.write;
+
+      installGptGuard();
+
+      document.write(`<script src="${url}"></script>`);
+
+      const [writtenHtml] = nativeWriteSpy.mock.calls[0] ?? [];
+      const written = new DOMParser()
+        .parseFromString(writtenHtml ?? '', 'text/html')
+        .querySelector('script');
+      expect(written?.getAttribute('src')).toBe(`${window.location.origin}${bootstrapPath}`);
+    });
+
+    // Not a corpus row: jsdom 28 throws when an element's URL getter reads a
+    // URL ending in a bare `?`, so only the src setter path can run here.
+    it('drops an empty bootstrap query', () => {
+      installGptGuard();
+
+      const script = document.createElement('script');
+      script.src = 'https://securepubads.g.doubleclick.net/tag/js/gpt.js?';
+
+      expect(script.getAttribute('src')).toBe(`${window.location.origin}/integrations/gpt/script`);
+    });
+
+    it('gives a server-rewritten preload and a runtime-inserted GPT the same URL', () => {
+      installGptGuard();
+
+      // The server rewrites the HTML preload to the root-relative script route.
+      const link = document.createElement('link');
+      link.setAttribute('rel', 'preload');
+      link.setAttribute('as', 'script');
+      link.setAttribute('href', '/integrations/gpt/script?network-code=123');
+      document.head.appendChild(link);
+
+      const script = document.createElement('script');
+      script.async = true;
+      script.src = 'https://securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123';
+      document.head.appendChild(script);
+
+      expect(script.src).toBe(link.href);
+    });
   });
 });

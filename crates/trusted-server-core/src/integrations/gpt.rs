@@ -20,9 +20,12 @@
 //!
 //! 1. **HTML rewriting** – The [`IntegrationAttributeRewriter`] swaps `src`/`href`
 //!    attributes pointing at Google's GPT script with a first-party URL
-//!    (`/integrations/gpt/script`).
+//!    (`/integrations/gpt/script`), keeping the original query. The client-side
+//!    guard maps a runtime-inserted `gpt.js` to the same URL, so an HTML
+//!    preload and a runtime insert share one request.
 //! 2. **Script proxy** – [`IntegrationProxy`] endpoints serve `gpt.js`
-//!    (`/integrations/gpt/script`) and all secondary scripts
+//!    (`/integrations/gpt/script`, fetched from the configured `script_url` with
+//!    the request query appended) and all secondary scripts
 //!    (`/integrations/gpt/pagead/*`, `/integrations/gpt/tag/*`) through the
 //!    publisher's domain. Script bodies are served **verbatim** — no
 //!    server-side domain rewriting is performed.
@@ -44,6 +47,7 @@ use validator::Validate;
 
 use crate::constants::{HEADER_ACCEPT, HEADER_ACCEPT_ENCODING, HEADER_ACCEPT_LANGUAGE};
 use crate::error::TrustedServerError;
+use crate::integrations::sdk_url::parse_sdk_network_url;
 use crate::integrations::{
     AttributeRewriteAction, IntegrationAttributeContext, IntegrationAttributeRewriter,
     IntegrationEndpoint, IntegrationHeadInjector, IntegrationHtmlContext, IntegrationProxy,
@@ -60,6 +64,12 @@ const SECUREPUBADS_HOST: &str = "securepubads.g.doubleclick.net";
 
 /// Integration route prefix for all GPT proxy endpoints.
 const ROUTE_PREFIX: &str = "/integrations/gpt";
+
+/// First-party route that serves the GPT bootstrap from the configured `script_url`.
+const BOOTSTRAP_ROUTE: &str = "/integrations/gpt/script";
+
+/// Upstream path of the GPT bootstrap script, compared case-insensitively.
+const BOOTSTRAP_PATH: &str = "/tag/js/gpt.js";
 
 /// Configuration for the Google Publisher Tags integration.
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
@@ -287,36 +297,63 @@ impl GptIntegration {
         Ok(self.finalize_gpt_asset_response(response))
     }
 
-    /// Check if a URL points at Google's GPT bootstrap script (`gpt.js`).
+    /// Map a URL for Google's GPT bootstrap script (`gpt.js`) to its first-party route.
     ///
-    /// Only matches the canonical host:
-    /// - `securepubads.g.doubleclick.net/tag/js/gpt.js`
+    /// Matches `securepubads.g.doubleclick.net/tag/js/gpt.js` (host and path
+    /// ASCII case-insensitive) using the shared SDK URL input policy, and
+    /// returns [`BOOTSTRAP_ROUTE`] plus the original query, without the
+    /// fragment. The client-side GPT guard produces the same URL for a
+    /// runtime-inserted script, so an HTML preload and a runtime insert match.
+    /// Browser/Rust cases live in
+    /// crates/trusted-server-js/lib/test/fixtures/sdk-url-ownership.json.
     ///
-    /// This matcher is intentionally strict and only controls HTML attribute
-    /// rewriting for the initial bootstrap tag. The `script_url` config option
-    /// still controls which upstream URL `/integrations/gpt/script` fetches.
-    fn is_gpt_script_url(url: &str) -> bool {
-        let parsed = Url::parse(url).or_else(|_| {
-            let stripped = url
-                .strip_prefix("//")
-                .ok_or(url::ParseError::RelativeUrlWithoutBase)?;
-            Url::parse(&format!("https://{stripped}"))
-        });
+    /// The `script_url` config option still controls which upstream URL
+    /// [`BOOTSTRAP_ROUTE`] fetches.
+    fn bootstrap_route(url: &str) -> Option<String> {
+        let parsed = parse_sdk_network_url(url)?;
+        let is_bootstrap = parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(SECUREPUBADS_HOST))
+            && parsed.path().eq_ignore_ascii_case(BOOTSTRAP_PATH);
+        if !is_bootstrap {
+            return None;
+        }
 
-        let Ok(parsed) = parsed else {
-            return false;
+        Some(match parsed.query() {
+            Some(query) if !query.is_empty() => format!("{BOOTSTRAP_ROUTE}?{query}"),
+            _ => BOOTSTRAP_ROUTE.to_string(),
+        })
+    }
+
+    /// Build the upstream URL for a GPT bootstrap request.
+    ///
+    /// Appends a non-empty request `query` to `script_url`, after any query the
+    /// configured URL already has.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `script_url` is not a valid URL.
+    fn build_script_url(
+        script_url: &str,
+        query: Option<&str>,
+    ) -> Result<String, Report<TrustedServerError>> {
+        let Some(query) = query.filter(|query| !query.is_empty()) else {
+            return Ok(script_url.to_string());
         };
 
-        let Some(host) = parsed.host_str() else {
-            return false;
+        let mut url = Url::parse(script_url)
+            .change_context(Self::error(format!("Invalid GPT script_url: {script_url}")))?;
+        let merged = match url.query() {
+            Some(existing) if !existing.is_empty() => format!("{existing}&{query}"),
+            _ => query.to_string(),
         };
-
-        host.eq_ignore_ascii_case(SECUREPUBADS_HOST)
-            && parsed.path().eq_ignore_ascii_case("/tag/js/gpt.js")
+        url.set_query(Some(&merged));
+        Ok(String::from(url))
     }
 
     /// Fetch and serve the GPT bootstrap script (`gpt.js`).
     ///
+    /// Fetches the configured `script_url` with the request query appended.
     /// The script body is served verbatim — domain rewriting for the
     /// cascade (`pubads_impl`, sub-modules, etc.) is handled client-side
     /// by the GPT script guard shim.
@@ -326,13 +363,13 @@ impl GptIntegration {
         services: &RuntimeServices,
         req: Request<EdgeBody>,
     ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
-        let script_url = &self.config.script_url;
+        let script_url = Self::build_script_url(&self.config.script_url, req.uri().query())?;
         log::info!("Fetching GPT script from: {}", script_url);
         self.proxy_gpt_asset(
             settings,
             services,
             req,
-            script_url,
+            &script_url,
             &format!("Failed to fetch GPT script from {script_url}"),
         )
         .await
@@ -421,7 +458,7 @@ impl IntegrationProxy for GptIntegration {
     ) -> Result<http::Response<EdgeBody>, Report<TrustedServerError>> {
         let path = req.uri().path().to_string();
 
-        if path == "/integrations/gpt/script" {
+        if path == BOOTSTRAP_ROUTE {
             self.handle_script_serving(settings, services, req).await
         } else if path.starts_with("/integrations/gpt/pagead/")
             || path.starts_with("/integrations/gpt/tag/")
@@ -455,16 +492,15 @@ impl IntegrationAttributeRewriter for GptIntegration {
             return AttributeRewriteAction::keep();
         }
 
-        if Self::is_gpt_script_url(attr_value) {
-            // Root-relative so the browser resolves it against the page host.
-            // Note: a page-level `<base href>` participates in this resolution,
-            // so on pages that set an external base URL these resolve against
-            // that base rather than the address-bar origin — an accepted
-            // tradeoff, matching GTM/Didomi/Testlight which are also relative.
-            AttributeRewriteAction::replace("/integrations/gpt/script".to_string())
-        } else {
-            AttributeRewriteAction::keep()
-        }
+        // Root-relative so the browser resolves it against the page host.
+        // Note: a page-level `<base href>` participates in this resolution,
+        // so on pages that set an external base URL these resolve against
+        // that base rather than the address-bar origin — an accepted
+        // tradeoff, matching GTM/Didomi/Testlight which are also relative.
+        Self::bootstrap_route(attr_value).map_or_else(
+            AttributeRewriteAction::keep,
+            AttributeRewriteAction::replace,
+        )
     }
 }
 
@@ -562,6 +598,9 @@ mod tests {
     use super::*;
     use crate::constants::HEADER_X_FORWARDED_FOR;
     use crate::integrations::IntegrationDocumentState;
+    use crate::integrations::sdk_url_test_support::{
+        assert_sdk_html_attribute_rewrite, assert_sdk_url_rewrite, sdk_url_cases,
+    };
     use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
     use crate::platform::test_support::build_services_with_outbound_client;
     use crate::test_support::scripted_client::{
@@ -570,6 +609,7 @@ mod tests {
     use crate::test_support::tests::create_test_settings;
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
     use http::Method;
+    use lol_html::{RewriteStrSettings, element, rewrite_str};
 
     fn test_config() -> GptConfig {
         GptConfig {
@@ -626,50 +666,172 @@ mod tests {
     // -- URL detection --
 
     #[test]
-    fn gpt_script_url_detection() {
-        assert!(
-            GptIntegration::is_gpt_script_url(
-                "https://securepubads.g.doubleclick.net/tag/js/gpt.js"
-            ),
+    fn bootstrap_route_detection() {
+        assert_eq!(
+            GptIntegration::bootstrap_route("https://securepubads.g.doubleclick.net/tag/js/gpt.js"),
+            Some("/integrations/gpt/script".to_string()),
             "should match the standard GPT CDN URL"
         );
 
-        assert!(
-            GptIntegration::is_gpt_script_url("//securepubads.g.doubleclick.net/tag/js/gpt.js"),
+        assert_eq!(
+            GptIntegration::bootstrap_route("//securepubads.g.doubleclick.net/tag/js/gpt.js"),
+            Some("/integrations/gpt/script".to_string()),
             "should match protocol-relative GPT CDN URLs"
         );
 
-        assert!(
-            GptIntegration::is_gpt_script_url(
-                "https://SECUREPUBADS.G.DOUBLECLICK.NET/tag/js/gpt.js"
-            ),
+        assert_eq!(
+            GptIntegration::bootstrap_route("https://SECUREPUBADS.G.DOUBLECLICK.NET/tag/js/gpt.js"),
+            Some("/integrations/gpt/script".to_string()),
             "should match case-insensitively"
         );
 
-        assert!(
-            !GptIntegration::is_gpt_script_url("https://example.com/script.js"),
+        assert_eq!(
+            GptIntegration::bootstrap_route(
+                "https://securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123#slot"
+            ),
+            Some("/integrations/gpt/script?network-code=123".to_string()),
+            "should keep the query and drop the fragment"
+        );
+
+        // Not a shared corpus row: jsdom cannot read a URL ending in a bare `?`.
+        assert_eq!(
+            GptIntegration::bootstrap_route(
+                "https://securepubads.g.doubleclick.net/tag/js/gpt.js?"
+            ),
+            Some("/integrations/gpt/script".to_string()),
+            "should drop an empty query"
+        );
+
+        assert_eq!(
+            GptIntegration::bootstrap_route("https:securepubads.g.doubleclick.net/tag/js/gpt.js"),
+            None,
+            "should leave base-dependent shorthand to the browser, as the shared SDK URL policy does"
+        );
+
+        assert_eq!(
+            GptIntegration::bootstrap_route("https://example.com/script.js"),
+            None,
             "should not match unrelated URLs"
         );
 
-        assert!(
-            !GptIntegration::is_gpt_script_url(
+        assert_eq!(
+            GptIntegration::bootstrap_route(
                 "https://securepubads.g.doubleclick.net/other/script.js"
             ),
+            None,
             "should not match other doubleclick paths"
         );
 
-        assert!(
-            !GptIntegration::is_gpt_script_url(
+        assert_eq!(
+            GptIntegration::bootstrap_route(
                 "https://cdn.example.com/loader.js?ref=securepubads.g.doubleclick.net/tag/js/gpt.js"
             ),
+            None,
             "should not match when GPT host appears only in query text"
         );
 
-        assert!(
-            !GptIntegration::is_gpt_script_url(
+        assert_eq!(
+            GptIntegration::bootstrap_route(
                 "https://cdn.example.com/assets/securepubads.g.doubleclick.net/tag/js/gpt.js"
             ),
+            None,
             "should not match when GPT host appears only in path text"
+        );
+    }
+
+    // -- Bootstrap upstream URL --
+
+    #[test]
+    fn build_script_url_keeps_script_url_without_query() {
+        for query in [None, Some("")] {
+            assert_eq!(
+                GptIntegration::build_script_url("https://ads.example.com/gpt.js", query)
+                    .expect("should build GPT script URL"),
+                "https://ads.example.com/gpt.js",
+                "should fetch script_url unchanged for query {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_script_url_appends_request_query() {
+        assert_eq!(
+            GptIntegration::build_script_url(
+                "https://ads.example.com/gpt.js",
+                Some("network-code=123")
+            )
+            .expect("should build GPT script URL"),
+            "https://ads.example.com/gpt.js?network-code=123",
+            "should forward the bootstrap query to script_url"
+        );
+    }
+
+    #[test]
+    fn build_script_url_appends_after_configured_query() {
+        assert_eq!(
+            GptIntegration::build_script_url(
+                "https://ads.example.com/gpt.js?v=1",
+                Some("network-code=123")
+            )
+            .expect("should build GPT script URL"),
+            "https://ads.example.com/gpt.js?v=1&network-code=123",
+            "should keep the configured query first"
+        );
+    }
+
+    #[test]
+    fn script_route_forwards_request_query_to_script_url() {
+        let clock = TestClock::new();
+        let upstream = ScriptedHttpClient::new(&clock);
+        upstream.respond_to(
+            Method::GET,
+            "https://ads.example.com/gpt.js?v=1&network-code=123",
+            ScriptedReply::status(http::StatusCode::OK)
+                .header("content-type", "application/javascript")
+                .body("// gpt"),
+        );
+        let services = build_services_with_outbound_client(&upstream, &clock);
+        let settings = create_test_settings();
+        let integration = GptIntegration::new(GptConfig {
+            script_url: "https://ads.example.com/gpt.js?v=1".to_string(),
+            ..test_config()
+        });
+        let req = build_http_request(
+            Method::GET,
+            "https://edge.example.com/integrations/gpt/script?network-code=123",
+        );
+
+        let response = futures::executor::block_on(integration.handle(&settings, &services, req))
+            .expect("should serve the GPT bootstrap");
+
+        assert_eq!(
+            response.status(),
+            http::StatusCode::OK,
+            "should return the upstream bootstrap"
+        );
+        let requests = upstream.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.uri.to_string())
+                .collect::<Vec<_>>(),
+            vec!["https://ads.example.com/gpt.js?v=1&network-code=123".to_owned()],
+            "should fetch script_url with the request query appended"
+        );
+    }
+
+    #[test]
+    fn build_script_url_rejects_invalid_script_url() {
+        let err = GptIntegration::build_script_url("not a url", Some("network-code=123"))
+            .expect_err("should reject an invalid script_url");
+
+        assert!(
+            matches!(
+                err.current_context(),
+                TrustedServerError::Integration { integration, message }
+                    if integration == GPT_INTEGRATION_ID && message.contains("Invalid GPT script_url")
+            ),
+            "should report an invalid script_url as a GPT integration error"
         );
     }
 
@@ -695,6 +857,24 @@ mod tests {
             }
             other => panic!("Expected Replace action, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn attribute_rewriter_keeps_bootstrap_query() {
+        let integration = GptIntegration::new(test_config());
+        let ctx = test_context();
+
+        let result = integration.rewrite(
+            "href",
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123",
+            &ctx,
+        );
+
+        assert_eq!(
+            result,
+            AttributeRewriteAction::replace("/integrations/gpt/script?network-code=123"),
+            "should keep the bootstrap query on the script route"
+        );
     }
 
     #[test]
@@ -730,6 +910,54 @@ mod tests {
             result,
             AttributeRewriteAction::Keep,
             "should keep GPT URLs when rewrite_script is disabled"
+        );
+    }
+
+    #[test]
+    fn gpt_bootstrap_rewrite_matches_shared_corpus() {
+        let integration = GptIntegration::new(test_config());
+
+        for case in sdk_url_cases() {
+            if case.bootstrap_path.is_some() {
+                assert!(
+                    case.owned_by(GPT_INTEGRATION_ID),
+                    "should only give GPT-owned corpus rows a bootstrap path: {}",
+                    case.name
+                );
+            }
+            let expected = case.bootstrap_path.as_deref();
+            assert_sdk_url_rewrite(integration.as_ref(), &case, expected);
+            assert_sdk_html_attribute_rewrite(integration.as_ref(), &case, expected);
+        }
+    }
+
+    #[test]
+    fn attribute_rewriter_keeps_character_references_in_bootstrap_query() {
+        let integration = GptIntegration::new(test_config());
+        let ctx = test_context();
+
+        let output = rewrite_str(
+            r#"<script src="https://securepubads.g.doubleclick.net/tag/js/gpt.js?a=1&amp;b=2"></script>"#,
+            RewriteStrSettings {
+                element_content_handlers: vec![element!("script", |element| {
+                    let value = element
+                        .get_attribute("src")
+                        .expect("should read the GPT script src");
+                    if let AttributeRewriteAction::Replace(next) =
+                        integration.rewrite("src", &value, &ctx)
+                    {
+                        element.set_attribute("src", &next)?;
+                    }
+                    Ok(())
+                })],
+                ..RewriteStrSettings::default()
+            },
+        )
+        .expect("should process GPT markup");
+
+        assert_eq!(
+            output, r#"<script src="/integrations/gpt/script?a=1&amp;b=2"></script>"#,
+            "should keep the encoded query so the browser decodes it to the runtime URL"
         );
     }
 

@@ -35,6 +35,7 @@ interface UrlCase {
   url: string;
   owner: string | null;
   insertionOwner?: string;
+  bootstrapPath?: string;
 }
 
 const corpus: UrlCase[] = fixture;
@@ -56,7 +57,7 @@ function dispatcherState(): { orderedHandlers: DomInsertionHandler[] } {
   ] as { orderedHandlers: DomInsertionHandler[] };
 }
 
-function expectedSrc({ url, owner, insertionOwner }: UrlCase): string {
+function expectedSrc({ url, owner, insertionOwner, bootstrapPath }: UrlCase): string {
   // jsdom's http: page resolves https: shorthand to an absolute vendor URL before insertion;
   // on an https: page the same input would resolve to a same-origin path and stay unowned.
   const actualOwner = insertionOwner ?? owner;
@@ -64,6 +65,10 @@ function expectedSrc({ url, owner, insertionOwner }: UrlCase): string {
   const origin = window.location.origin;
   if (actualOwner === 'lockr' || actualOwner === 'permutive') {
     return `${origin}/integrations/${actualOwner}/sdk`;
+  }
+  // The GPT bootstrap maps to the fixed script route; the rest of the cascade keeps its path.
+  if (actualOwner === 'gpt' && bootstrapPath) {
+    return `${origin}${bootstrapPath}`;
   }
   const parsed = new URL(url, window.location.href);
   const prefix = actualOwner === 'sourcepoint' ? 'sourcepoint/cdn' : actualOwner;

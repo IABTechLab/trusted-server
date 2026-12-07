@@ -1,0 +1,38 @@
+# GPT-enabled app config for the browser GPT bootstrap preload test
+# (browser/tests/nextjs/gpt-bootstrap-preload.spec.ts). The spec generates its
+# own Viceroy config from this file and starts a dedicated runtime.
+
+[[handlers]]
+path = "^/_ts/admin"
+username = "admin"
+password = "integration_admin_password"
+
+[publisher]
+domain = "localhost"
+cookie_domain = "localhost"
+origin_url = "http://127.0.0.1:8888"
+proxy_secret = "integration_proxy_secret"
+
+[ec]
+passphrase = "integration_ec_passphrase"
+ec_store = "trusted_server_kv"
+
+[[ec.partners]]
+name = "Example partner"
+source_domain = "partner.example.com"
+bidstream_enabled = true
+api_token = "integration_partner_token_alpha"
+
+[request_signing]
+enabled = false
+config_store_id = "app_config"
+secret_store_id = "secrets"
+
+[integrations.gpt]
+enabled = true
+gam_attribution_enabled = false
+script_url = "https://ads.example.com/gpt.js"
+rewrite_script = true
+
+[auction]
+enabled = false

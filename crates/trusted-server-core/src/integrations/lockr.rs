@@ -496,15 +496,17 @@ mod tests {
                 case.url
             );
 
+            let sdk_path = "https://edge.example.com/integrations/lockr/sdk";
             assert_sdk_url_rewrite(
                 integration.as_ref(),
                 &case,
-                "https://edge.example.com/integrations/lockr/sdk",
+                case.owned_by(LOCKR_INTEGRATION_ID).then_some(sdk_path),
             );
             assert_sdk_html_attribute_rewrite(
                 integration.as_ref(),
                 &case,
-                "https://edge.example.com/integrations/lockr/sdk",
+                case.server_html_owned_by(LOCKR_INTEGRATION_ID)
+                    .then_some(sdk_path),
             );
         }
     }
