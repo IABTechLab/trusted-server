@@ -170,7 +170,7 @@ fn apply_mirror(
     now: Option<UnixSeconds>,
     response: &mut Response<EdgeBody>,
 ) -> Option<MirrorCookie> {
-    let decision = if !mirror_consent(ec_context.consent()) {
+    let decision = if ec_context.partner_ids_opted_out() || !mirror_consent(ec_context.consent()) {
         MirrorCookie::Expire
     } else if navigation
         && let Some(row) = mirror_row(ec_context)
@@ -206,15 +206,19 @@ fn apply_mirror(
                 value.as_str()
             ),
         ),
-        MirrorCookie::Expire if ec_context.mirror_cookie_present() => {
-            append_cookie(
-                response,
-                &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
-            );
-        }
-        MirrorCookie::Expire => {}
+        MirrorCookie::Expire => expire_mirror_cookie(ec_context, response),
     }
     Some(decision)
+}
+
+/// Expires a carried mirror without reading a record or creating identity.
+pub(crate) fn expire_mirror_cookie(ec_context: &EcContext, response: &mut Response<EdgeBody>) {
+    if ec_context.mirror_cookie_present() {
+        append_cookie(
+            response,
+            &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
+        );
+    }
 }
 
 /// Rebuilds the mirror from `row` on a navigation.
@@ -390,7 +394,9 @@ async fn finalize_response_inner(
 
     let mut page_write_allows_renewal = true;
     if let (Some(graph), Some(ec_id)) = (kv, ec_context.ec_value().map(str::to_owned)) {
-        let collected = if ec_context.eid_sync_source().is_some() || ec_context.ec_generated() {
+        let collected = if !ec_context.partner_ids_opted_out()
+            && (ec_context.eid_sync_source().is_some() || ec_context.ec_generated())
+        {
             drop_opted_out_sharedid_updates(
                 collect_eid_updates(
                     eids_cookie,
@@ -2239,7 +2245,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_record_present_and_cookie_absent_sets_both_cookies() {
+    async fn sharedid_record_present_and_cookie_absent_sets_id_before_cmp_reports() {
         let settings = create_test_settings();
         let domain = settings.publisher.ec_cookie_domain();
 
@@ -2247,8 +2253,8 @@ mod tests {
 
         assert_eq!(
             cookies.len(),
-            2,
-            "should set the cookie and its companion: {cookies:?}"
+            1,
+            "should defer the companion until the CMP reports: {cookies:?}"
         );
         assert_eq!(
             cookies[0],
@@ -2257,27 +2263,13 @@ mod tests {
             ),
             "should set the stored SharedID, readable by Prebid, for a year"
         );
-        assert!(
-            cookies[1].starts_with("_pubcid_cst=")
-                && cookies[1].ends_with("; Path=/; Secure; SameSite=Lax; Max-Age=31536000"),
-            "should set the consent-hash companion: {}",
-            cookies[1]
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn sharedid_unchanged_returning_reader_gets_no_set_cookie() {
-        let (first, _) = run_write_back(navigation_case(Some(STORED_SHAREDID), "other=1")).await;
-        let consent_hash = first[1]
-            .split(';')
-            .next()
-            .and_then(|pair| pair.split_once('='))
-            .map(|(_, value)| value.to_owned())
-            .expect("should set a consent hash");
-
         let (cookies, _) = run_write_back(navigation_case(
             Some(STORED_SHAREDID),
-            &format!("_pubcid={STORED_SHAREDID}; _pubcid_cst={consent_hash}"),
+            &format!("_pubcid={STORED_SHAREDID}; _pubcid_cst=znv0HA%3D%3D"),
         ))
         .await;
 
@@ -2288,17 +2280,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_equal_cookie_without_a_companion_sets_only_the_companion() {
+    async fn sharedid_equal_cookie_without_a_companion_waits_for_the_cmp() {
         let (cookies, _) = run_write_back(navigation_case(
             Some(STORED_SHAREDID),
             &format!("_pubcid={STORED_SHAREDID}"),
         ))
         .await;
 
-        assert_eq!(cookies.len(), 1, "should set one cookie: {cookies:?}");
         assert!(
-            cookies[0].starts_with("_pubcid_cst="),
-            "should re-set only the companion: {cookies:?}"
+            cookies.is_empty(),
+            "should defer the ambiguous first write: {cookies:?}"
         );
     }
 

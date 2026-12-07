@@ -204,6 +204,10 @@ pub mod tests {
     /// # Panics
     ///
     /// Panics if the router cannot render its response.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the test harness returns the router's complete response unchanged"
+    )]
     pub async fn run_pre_dispatch_hook<H: PreDispatchHook>(
         hook: H,
         request: Request<Body>,

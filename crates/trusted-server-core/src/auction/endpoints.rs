@@ -24,7 +24,8 @@ use crate::ec::page_load::KvWriteError;
 use crate::ec::prebid_eids::{collect_eid_updates, parse_prebid_eids_cookie};
 use crate::ec::registry::PartnerRegistry;
 use crate::ec::sharedid::{
-    canonical_source, canonicalize_sharedid_eid, sharedid_opted_out, strip_opted_out_sharedid_eids,
+    canonical_source, canonicalize_sharedid_eid, prebid_user_ids_opted_out, sharedid_opted_out,
+    strip_opted_out_sharedid_eids,
 };
 use crate::error::TrustedServerError;
 use crate::http_util::{endpoint_turned_off_response, read_request_body};
@@ -376,7 +377,8 @@ pub async fn handle_auction(
     let merged_eids = strip_opted_out_sharedid_eids(
         merge_auction_eids(client_eids, eids),
         sharedid_opted_out(&http_req),
-    );
+    )
+    .filter(|_| !prebid_user_ids_opted_out(&http_req));
     let had_eids = merged_eids.as_ref().is_some_and(|v| !v.is_empty());
     auction_request.user.eids =
         gate_eids_by_consent(merged_eids, auction_request.user.consent.as_ref());
@@ -520,7 +522,10 @@ async fn persist_auction_body(
     request: &Request<EdgeBody>,
     raw: Option<&JsonValue>,
 ) -> Option<EcKvSnapshot> {
-    if !context.ec_allowed() || !allows_eid_persistence(context.consent()) {
+    if prebid_user_ids_opted_out(request)
+        || !context.ec_allowed()
+        || !allows_eid_persistence(context.consent())
+    {
         return None;
     }
     let (Some(graph), Some(registry), Some(ec_id)) =
@@ -577,6 +582,9 @@ pub(crate) fn resolve_auction_eids(
     registry: Option<&PartnerRegistry>,
     ec_context: &EcContext,
 ) -> Option<Vec<Eid>> {
+    if ec_context.partner_ids_opted_out() {
+        return None;
+    }
     let registry = registry?;
 
     if !ec_context.ec_allowed() {
@@ -733,6 +741,9 @@ pub(crate) fn filter_client_eids_by_provider_policy(
     snapshot: &EcKvSnapshot,
     ec_context: &EcContext,
 ) -> Option<Vec<Eid>> {
+    if ec_context.partner_ids_opted_out() {
+        return None;
+    }
     let Some(registry) = registry else {
         return client_eids;
     };
@@ -3123,6 +3134,56 @@ mod tests {
             "should send the auction request to the bidder"
         );
         serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    #[tokio::test]
+    async fn prebid_user_id_optout_withholds_all_eids_from_actual_bidder() {
+        for with_registry in [true, false] {
+            let graph = KvIdentityGraph::in_memory("prebid-optout-bidder");
+            let registry = partner_registry(&["stored.example.com", "body.example.com"]);
+            let ec_id = format!("{}.optout", "a".repeat(64));
+            let mut row = KvEntry::tombstone(crate::ec::current_timestamp());
+            row.consent.ok = true;
+            row.ids.insert(
+                "stored.example.com".to_owned(),
+                KvPartnerId::single("stored-id"),
+            );
+            graph
+                .create(&ec_id, &row)
+                .await
+                .expect("should seed live partner identity");
+            for value in ["1", "yes", "0", ""] {
+                let marker = format!("_pbjs_id_optout={value}");
+                let sent = bid_request_with_headers(
+                    AuctionIdentity {
+                        graph: Some(&graph),
+                        registry: with_registry.then_some(&registry),
+                        persist_body: true,
+                    },
+                    &ec_id,
+                    json!([
+                        {"source":"body.example.com","uids":[{"id":"body-id","atype":1}]},
+                        {"source":"unregistered.example.com","uids":[{"id":"client-id","atype":1}]}
+                    ]),
+                    &["unrelated=present", &marker],
+                )
+                .await;
+                assert!(
+                    sent["user"].get("eids").is_none(),
+                    "should omit every EID regardless of registry: {sent}"
+                );
+                let stored = graph
+                    .get(&ec_id)
+                    .await
+                    .expect("should inspect row")
+                    .expect("should retain EC row")
+                    .0;
+                assert_eq!(
+                    stored.ids, row.ids,
+                    "should not ingest opted-out client identity"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -3249,18 +3249,30 @@ mod proxy_disclosure_parity {
                 );
                 for name in [header::ETAG, header::ACCESS_CONTROL_ALLOW_ORIGIN] {
                     assert!(
-                        !response.headers().contains_key(name),
-                        "{adapter} should strip origin authority and late validators"
+                        !response.headers().contains_key(&name),
+                        "{adapter} should strip {name} from the creative response"
                     );
                 }
-                // The origin's cookies never pass. Trusted Server may expire its own
-                // `ts-ec` on a withdrawal, as every adapter that finalizes identity on
-                // this route does.
-                for cookie in response.headers().get_all(header::SET_COOKIE) {
-                    let cookie = cookie.to_str().expect("should read Set-Cookie");
+                let cookies: Vec<_> = response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .map(|value| value.to_str().expect("should return an ASCII cookie"))
+                    .collect();
+                // Axum finalizes EC withdrawal on this named route.
+                // The Cloudflare and Spin proxy handlers only filter origin headers.
+                if gpc && adapter == "Axum" {
+                    assert_eq!(
+                        cookies,
+                        [
+                            "ts-ec=; Domain=.test-publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=0; HttpOnly"
+                        ],
+                        "{adapter} should only expire the reader's first-party EC on withdrawal"
+                    );
+                } else {
                     assert!(
-                        gpc && cookie.starts_with("ts-ec=;") && cookie.contains("Max-Age=0"),
-                        "{adapter} should only expire ts-ec on a withdrawal, got {cookie}"
+                        cookies.is_empty(),
+                        "{adapter} should strip the origin cookie"
                     );
                 }
                 let hop = last_hop(&origin.0);

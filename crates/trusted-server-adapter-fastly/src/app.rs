@@ -6572,6 +6572,46 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_fallback_reads_returning_ec_beside_a_non_ascii_cookie() {
+        // Arrange
+        let state = build_state_from_settings(test_settings()).expect("should build state");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            &format!("{}/article", state.settings.publisher.origin_url),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><body>example</body></html>"),
+        );
+        let services = runtime_services_with_upstream(&origin, &clock);
+        let ec_id = format!("{}.utf801", "e".repeat(64));
+        let mut req = navigation_request("/article");
+        // Browsers send UTF-8 cookie values as raw bytes, which are not
+        // visible ASCII but are valid header bytes.
+        req.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_bytes(format!("ts-ec={ec_id}; city=M\u{fc}nchen").as_bytes())
+                .expect("should build a cookie header with UTF-8 bytes"),
+        );
+
+        // Act
+        let mut response = block_on(super::dispatch_fallback(&state, &services, req));
+
+        // Assert
+        let ec_state = take_finalize_state(&mut response);
+        assert_eq!(
+            ec_state.ec_context.ec_value(),
+            Some(ec_id.as_str()),
+            "should read the returning EC when another cookie in the field is non-ASCII"
+        );
+        assert!(
+            !ec_state.ec_context.ec_generated(),
+            "should not mint a new EC for a returning browser"
+        );
+    }
+
+    #[test]
     fn dispatch_runs_request_filter_and_threads_response_effects() {
         // Regression guard for the EdgeZero request-filter bypass: the publisher
         // fallback must run the integration request-filter pipeline (DataDome

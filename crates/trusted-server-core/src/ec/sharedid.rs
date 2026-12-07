@@ -5,21 +5,23 @@
 //! browser cookie the server reads. Prebid sends the ID under source
 //! `pubcid.org` with agent type 1, so the server stores and sends it that way
 //! too, and re-files a record still holding it under the legacy `sharedid.org`
-//! source on the record's next write. A `_pubcid_optout` cookie stops the
-//! server reading, storing and sending it.
+//! source on the record's next write. Either `_pubcid_optout` or
+//! `_pbjs_id_optout`, with any value, stops the server reading, storing and
+//! sending it. The latter also withholds every partner ID from auctions and
+//! the browser mirror.
 //!
 //! When Prebid keeps the `SharedID` in a cookie, a document navigation with EC
 //! and EID consent writes the cookie back from the EC record if the request
-//! has none or a different value, and keeps Prebid's `<name>_cst`
-//! consent-hash companion consistent so Prebid does not rewrite the cookie
-//! from script. When neither the record nor the request has a `SharedID`, the
+//! has none or a different value. The read-only EC callback updates the
+//! `<name>_cst` companion after the page reports its settled TCF state.
+//! When neither the record nor the request has a `SharedID`, the
 //! server creates one when generation is enabled, a UUID v4 as Prebid writes,
 //! in the navigation's one
 //! page-load write: itself, or through the `sharedid` identity provider when
 //! one owns the source. Without an enabled `sharedid` provider, creation is
 //! always on with cookie storage and has no switch; a provider's `generate`
-//! setting (on by default with cookie storage) decides otherwise. A
-//! `_pubcid_optout` cookie, or a navigation whose consent does not allow the
+//! setting (on by default with cookie storage) decides otherwise. Either
+//! opt-out cookie, or a navigation whose consent does not allow the
 //! EC, expires both cookies. Unlike the EC cookie, which only an explicit
 //! withdrawal expires, that includes consent that is merely undecided.
 //! A matching record's active enabled-owner opt-out also expires carried
@@ -35,7 +37,9 @@ use uuid::Uuid;
 
 use crate::consent::{ConsentContext, allows_eid_persistence};
 use crate::cookies::cookie_value_all_fields;
-use crate::integrations::prebid::{PrebidManagedUserIdConfig, PrebidUserIdStorageType};
+use crate::integrations::prebid::{
+    PrebidConsentHashFormat, PrebidManagedUserIdConfig, PrebidUserIdStorageType,
+};
 use crate::openrtb::Eid;
 use crate::settings::Settings;
 
@@ -59,6 +63,13 @@ pub const SHAREDID_ATYPE: i32 = 1;
 
 /// Cookie Prebid's `SharedID` module reads as the reader's opt-out.
 pub const SHAREDID_OPTOUT_COOKIE: &str = "_pubcid_optout";
+
+/// Cookie opting the reader out of every Prebid user ID, regardless of value.
+pub const PREBID_USER_ID_OPTOUT_COOKIE: &str = "_pbjs_id_optout";
+
+/// Cookie markers that suppress `SharedID` ingestion, generation and write-back.
+pub const SHAREDID_OPTOUT_COOKIES: &[&str] =
+    &[SHAREDID_OPTOUT_COOKIE, PREBID_USER_ID_OPTOUT_COOKIE];
 
 /// Cookie the server read before it followed Prebid's `storage.name`, still
 /// read when Prebid configures no `SharedID` storage.
@@ -167,11 +178,53 @@ impl SharedIdStorage {
     }
 }
 
+/// TCF input reported after the page's Prebid consent handler settles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrebidTcf {
+    /// Prebid has no TCF handler data.
+    NoData,
+    /// The CMP reported scope, and may have provided a consent string.
+    Reported { applies: bool, tc: Option<String> },
+}
+
+impl PrebidTcf {
+    /// Parses one bounded, hash-only observation for the EC GET callback.
+    pub(crate) fn parse(value: &str, max_signal: usize) -> Option<Self> {
+        match value {
+            "none" => Some(Self::NoData),
+            "0" => Some(Self::Reported {
+                applies: false,
+                tc: None,
+            }),
+            _ => {
+                let (scope, tc) = value.split_once(':')?;
+                let applies = match scope {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                };
+                if tc.len() > max_signal
+                    || ((applies || !tc.is_empty())
+                        && crate::consent::tcf::decode_tc_string(tc).is_err())
+                {
+                    return None;
+                }
+                Some(Self::Reported {
+                    applies,
+                    tc: Some(tc.to_owned()),
+                })
+            }
+        }
+    }
+}
+
 /// The `SharedID` cookies one request carried.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SharedIdRequest {
     value: Option<String>,
     opted_out: bool,
+    consent_hash_format: PrebidConsentHashFormat,
+    observed_tcf: Option<PrebidTcf>,
     /// The cookie the response may write back to, with the request's value
     /// of its consent-hash companion.
     write_back: Option<WriteBackCookies>,
@@ -195,7 +248,14 @@ impl WriteBackCookies {
 
 /// Returns whether any Cookie field carries the `SharedID` opt-out marker.
 pub(crate) fn sharedid_opted_out<B>(request: &Request<B>) -> bool {
-    cookie_value_all_fields(request, SHAREDID_OPTOUT_COOKIE).is_some()
+    SHAREDID_OPTOUT_COOKIES
+        .iter()
+        .any(|name| cookie_value_all_fields(request, name).is_some())
+}
+
+/// Returns whether any Cookie field carries Prebid's global user-ID opt-out.
+pub(crate) fn prebid_user_ids_opted_out<B>(request: &Request<B>) -> bool {
+    cookie_value_all_fields(request, PREBID_USER_ID_OPTOUT_COOKIE).is_some()
 }
 
 impl SharedIdRequest {
@@ -213,6 +273,8 @@ impl SharedIdRequest {
         Self {
             value,
             opted_out,
+            consent_hash_format: PrebidConsentHashFormat::default(),
+            observed_tcf: None,
             write_back: None,
         }
     }
@@ -239,6 +301,17 @@ impl SharedIdRequest {
         request
     }
 
+    /// Records CMP input for this read-only callback's hash calculation.
+    pub(crate) fn observe_tcf_for_hash(&mut self, observation: PrebidTcf) {
+        self.observed_tcf = Some(observation);
+    }
+
+    /// Selects the startup-resolved format for this request's companion cookie.
+    pub(crate) fn with_consent_hash_format(mut self, format: PrebidConsentHashFormat) -> Self {
+        self.consent_hash_format = format;
+        self
+    }
+
     /// Returns the `SharedID` cookie value the server may read, or `None`
     /// when the reader opted out.
     #[must_use]
@@ -256,7 +329,7 @@ impl SharedIdRequest {
         self.value.is_some()
     }
 
-    /// Returns whether the request carried `_pubcid_optout`.
+    /// Returns whether the request carried either `SharedID` opt-out marker.
     #[must_use]
     pub fn opted_out(&self) -> bool {
         self.opted_out
@@ -278,7 +351,7 @@ impl SharedIdRequest {
         Self {
             value: Some(value.to_owned()),
             opted_out: true,
-            write_back: None,
+            ..Self::default()
         }
     }
 }
@@ -405,8 +478,8 @@ fn decode_cookie_value(value: &str) -> Cow<'_, str> {
 enum SharedIdWriteBack {
     /// Leave both cookies alone.
     Unchanged,
-    /// Set the cookie to the stored value and the consent hash with it.
-    SetBoth(String),
+    /// Set the stored `SharedID` while the companion waits for the page.
+    SetSharedId(String),
     /// Set only the consent-hash companion.
     SetConsentHash,
     /// Expire both cookies.
@@ -420,7 +493,7 @@ struct SharedIdDecision<'a> {
     ec_allowed: bool,
     eid_allowed: bool,
     owner_opted_out: bool,
-    consent_hash: &'a str,
+    consent_hash: Option<&'a str>,
 }
 
 /// Decides the `SharedID` write-back from the request, record and consent.
@@ -440,13 +513,19 @@ fn decide_write_back(input: &SharedIdDecision<'_>) -> SharedIdWriteBack {
     if !input.eid_allowed {
         return SharedIdWriteBack::Unchanged;
     }
+    if request.observed_tcf.is_some() && request.value.is_none() {
+        // A hash-only refresh never creates a SharedID or its record.
+        return SharedIdWriteBack::Unchanged;
+    }
     match (input.stored, request.value.as_deref()) {
-        (Some(stored), browser) if browser != Some(stored) => {
-            SharedIdWriteBack::SetBoth(stored.to_owned())
+        (Some(stored), browser) if browser != Some(stored) && request.observed_tcf.is_none() => {
+            SharedIdWriteBack::SetSharedId(stored.to_owned())
         }
         // Creation in the page-load write failed or was not allowed.
         (None, None) => SharedIdWriteBack::Unchanged,
-        _ if cookies.consent_hash.as_deref() == Some(input.consent_hash) => {
+        _ if input.consent_hash.is_none()
+            || cookies.consent_hash.as_deref() == input.consent_hash =>
+        {
             SharedIdWriteBack::Unchanged
         }
         _ => SharedIdWriteBack::SetConsentHash,
@@ -466,7 +545,7 @@ pub(crate) fn expire_sharedid_on_denied_consent(
         ec_allowed: false,
         eid_allowed: false,
         owner_opted_out: false,
-        consent_hash: "",
+        consent_hash: None,
     });
     if decision == SharedIdWriteBack::ExpireBoth {
         expire_sharedid_cookies(settings, sharedid, response);
@@ -549,7 +628,15 @@ pub(crate) async fn apply_sharedid_write_back(
     }
     let consent = ec_context.consent();
     let eid_allowed = allows_eid_persistence(consent);
-    let consent_hash = prebid_consent_hash(consent);
+    // Cookie presence alone establishes neither the page's scope nor the absence
+    // of a TCF handler. Only a settled observation can produce a companion.
+    let consent_hash = sharedid.observed_tcf.as_ref().map(|observation| {
+        let tcf = match observation {
+            PrebidTcf::NoData => None,
+            PrebidTcf::Reported { applies, tc } => Some((*applies, tc.as_deref())),
+        };
+        hash_with_tcf(consent, sharedid.consent_hash_format, tcf)
+    });
 
     if eid_allowed
         && !sharedid.opted_out
@@ -588,7 +675,7 @@ pub(crate) async fn apply_sharedid_write_back(
         ec_allowed: true,
         eid_allowed,
         owner_opted_out,
-        consent_hash: &consent_hash,
+        consent_hash: consent_hash.as_deref(),
     });
     if decision != SharedIdWriteBack::ExpireBoth && entry.is_none() {
         log::debug!(
@@ -602,7 +689,7 @@ pub(crate) async fn apply_sharedid_write_back(
     // not opted out and Purpose 4 allows EIDs; it is then set or already
     // matches the browser cookie.
     let kept = match &decision {
-        SharedIdWriteBack::SetBoth(value) => Some(value.clone()),
+        SharedIdWriteBack::SetSharedId(value) => Some(value.clone()),
         SharedIdWriteBack::Unchanged | SharedIdWriteBack::SetConsentHash
             if eid_allowed && !sharedid.opted_out =>
         {
@@ -613,13 +700,23 @@ pub(crate) async fn apply_sharedid_write_back(
     ec_context.set_kept_sharedid(kept);
     match decision {
         SharedIdWriteBack::Unchanged => {}
-        SharedIdWriteBack::ExpireBoth => expire_sharedid_cookies(settings, sharedid, response),
+        SharedIdWriteBack::ExpireBoth => {
+            expire_sharedid_cookies(settings, sharedid, response);
+            return;
+        }
         SharedIdWriteBack::SetConsentHash => {
-            set_consent_hash_cookie(settings, sharedid, &consent_hash, response);
+            if let Some(hash) = consent_hash.as_deref() {
+                set_consent_hash_cookie(settings, sharedid, hash, response);
+            }
         }
-        SharedIdWriteBack::SetBoth(value) => {
-            set_sharedid_cookies(settings, sharedid, &value, &consent_hash, response);
+        SharedIdWriteBack::SetSharedId(value) => {
+            set_sharedid_cookie(settings, sharedid, &value, response)
         }
+    }
+    if consent_hash.is_some() && eid_allowed && sharedid.value.is_some() {
+        response
+            .headers_mut()
+            .insert("x-ts-prebid-hash", HeaderValue::from_static("confirmed"));
     }
 }
 
@@ -657,11 +754,10 @@ fn append_set_cookie(response: &mut Response<EdgeBody>, cookie: &str) {
     }
 }
 
-fn set_sharedid_cookies(
+fn set_sharedid_cookie(
     settings: &Settings,
     sharedid: &SharedIdRequest,
     value: &str,
-    consent_hash: &str,
     response: &mut Response<EdgeBody>,
 ) {
     let Some(cookies) = &sharedid.write_back else {
@@ -669,7 +765,6 @@ fn set_sharedid_cookies(
     };
     let cookie = sharedid_set_cookie(settings, &cookies.name, value, cookies.max_age);
     append_set_cookie(response, &cookie);
-    set_consent_hash_cookie(settings, sharedid, consent_hash, response);
 }
 
 fn set_consent_hash_cookie(
@@ -719,10 +814,25 @@ fn expire_sharedid_cookies(
 /// reported, sentinels included, so the GPP part uses
 /// [`ConsentContext::applicable_sections`] verbatim and falls back to the
 /// header's sections only without `__gpp_sid`.
-fn prebid_consent_hash(consent: &ConsentContext) -> String {
-    let gdpr = consent.raw_tc_string.as_ref().map_or_else(
+/// The selected format controls whether TCF includes Additional Consent,
+/// whether disabled COPPA contributes literal `0` or the hash of JSON `false`,
+/// and what a handler without data contributes; see
+/// [`consent_handler_hash`].
+fn hash_with_tcf(
+    consent: &ConsentContext,
+    format: PrebidConsentHashFormat,
+    tcf: Option<(bool, Option<&str>)>,
+) -> String {
+    let gdpr = tcf.map_or_else(
         || serde_json::Value::Null,
-        |tc| serde_json::json!([consent.gdpr_applies, tc]),
+        |(scope, tc)| match format {
+            PrebidConsentHashFormat::Legacy | PrebidConsentHashFormat::WithCoppa => {
+                serde_json::json!([scope, tc])
+            }
+            PrebidConsentHashFormat::WithAddtlConsent | PrebidConsentHashFormat::WithNullHash => {
+                serde_json::json!([scope, tc, consent.raw_ac_string])
+            }
+        },
     );
     let usp = consent
         .raw_us_privacy
@@ -740,12 +850,34 @@ fn prebid_consent_hash(consent: &ConsentContext) -> String {
         },
     );
     let handlers = [
-        cyrb53(&gdpr.to_string()).to_string(),
-        cyrb53(&usp.to_string()).to_string(),
-        cyrb53(&gpp.to_string()).to_string(),
-        "0".to_owned(),
+        consent_handler_hash(&gdpr, format),
+        consent_handler_hash(&usp, format),
+        consent_handler_hash(&gpp, format),
+        match format {
+            PrebidConsentHashFormat::Legacy => "0".to_owned(),
+            PrebidConsentHashFormat::WithCoppa
+            | PrebidConsentHashFormat::WithAddtlConsent
+            | PrebidConsentHashFormat::WithNullHash => cyrb53("false").to_string(),
+        },
     ];
     encode_consent_hash(cyrb53(&handlers.join(":")))
+}
+
+/// Returns one consent handler's contribution to Prebid's combined hash.
+///
+/// Prebid.js 11.14 through 11.53 resolve a handler without consent data
+/// before `userId` first reads its hash. That resolution leaves the cached
+/// hash unset, so the combined hash joins an empty string for it. Earlier
+/// releases and 11.54 onward hash JSON `null` instead.
+fn consent_handler_hash(data: &serde_json::Value, format: PrebidConsentHashFormat) -> String {
+    let empty_without_data = matches!(
+        format,
+        PrebidConsentHashFormat::WithCoppa | PrebidConsentHashFormat::WithAddtlConsent
+    );
+    if data.is_null() && empty_without_data {
+        return String::new();
+    }
+    cyrb53(&data.to_string()).to_string()
 }
 
 fn encode_consent_hash(hash: u64) -> String {
@@ -778,7 +910,11 @@ fn cyrb53(input: &str) -> u64 {
 mod tests {
     use super::*;
     use crate::consent::jurisdiction::Jurisdiction;
-    use crate::consent::{RawConsentSignals, build_context_from_signals};
+    use crate::consent::{
+        ConsentPipelineInput, RawConsentSignals, build_consent_context, build_context_from_signals,
+    };
+    use crate::consent_config::{ConsentConfig, ConsentMode};
+    use crate::cookies::parse_cookies_to_jar;
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue};
     use crate::ec::kv_types::{KvEid, KvUid};
     use crate::integrations::prebid::PrebidManagedUserIdStorage;
@@ -836,6 +972,17 @@ mod tests {
     const OTHER_ID: &str = "66666666-7777-4888-9999-aaaaaaaaaaaa";
     const CONSENT_HASH: &str = "znv0HA==";
 
+    fn prebid_consent_hash(consent: &ConsentContext, format: PrebidConsentHashFormat) -> String {
+        hash_with_tcf(
+            consent,
+            format,
+            consent
+                .raw_tc_string
+                .as_deref()
+                .map(|tc| (consent.gdpr_applies, Some(tc))),
+        )
+    }
+
     fn write_back_request(cookies: &str) -> SharedIdRequest {
         SharedIdRequest::for_write_back(
             &SharedIdStorage::Cookie {
@@ -858,7 +1005,7 @@ mod tests {
             ec_allowed,
             eid_allowed,
             owner_opted_out: false,
-            consent_hash: CONSENT_HASH,
+            consent_hash: Some(CONSENT_HASH),
         })
     }
 
@@ -875,7 +1022,10 @@ mod tests {
     #[test]
     fn consent_hash_matches_prebid_without_consent_data() {
         assert_eq!(
-            prebid_consent_hash(&ConsentContext::default()),
+            prebid_consent_hash(
+                &ConsentContext::default(),
+                PrebidConsentHashFormat::default()
+            ),
             CONSENT_HASH,
             "should match Prebid's hash with no consent data"
         );
@@ -914,7 +1064,7 @@ mod tests {
 
         for (consent, expected, label) in cases {
             assert_eq!(
-                prebid_consent_hash(&consent),
+                prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
                 expected,
                 "should match Prebid's hash for {label}"
             );
@@ -940,11 +1090,113 @@ mod tests {
             });
 
             assert_eq!(
-                prebid_consent_hash(&consent),
+                prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
                 expected,
                 "should match Prebid's hash for {label}"
             );
         }
+    }
+
+    #[test]
+    fn consent_hash_formats_match_tagged_prebid() {
+        // Prebid.js 11.14 through 11.53 contribute an empty string for each
+        // handler without data, so these vectors differ from 11.54 onward
+        // even where the handler inputs are identical.
+        for (format, expected_tcf, expected_empty) in [
+            (PrebidConsentHashFormat::Legacy, "FpjVEA==", "znv0HA=="),
+            (PrebidConsentHashFormat::WithCoppa, "S0Rasw==", "166wsg=="),
+            (
+                PrebidConsentHashFormat::WithAddtlConsent,
+                "kH3xXg==",
+                "166wsg==",
+            ),
+            (
+                PrebidConsentHashFormat::WithNullHash,
+                "rW19lA==",
+                "WqQzgg==",
+            ),
+        ] {
+            let consent = ConsentContext {
+                raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
+                gdpr_applies: true,
+                ..ConsentContext::default()
+            };
+            assert_eq!(
+                prebid_consent_hash(&consent, format),
+                expected_tcf,
+                "should match tagged Prebid TCF hashing for {format:?}"
+            );
+            assert_eq!(
+                prebid_consent_hash(&ConsentContext::default(), format),
+                expected_empty,
+                "should match tagged Prebid without a TCF handler for {format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_hash_formats_preserve_raw_gpp_sections() {
+        for (sections, expected) in [
+            (vec![0], ["fTQ4RA==", "cnUHuw==", "AsdswQ==", "bI8SRQ=="]),
+            (vec![-1], ["iJXWuA==", "8UabPg==", "8fPaBA==", "uf4Djg=="]),
+            (
+                vec![-1, 7],
+                ["K+fw0w==", "FtqRSQ==", "201OCw==", "rUI9Kg=="],
+            ),
+        ] {
+            let consent = ConsentContext {
+                raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
+                gdpr_applies: true,
+                raw_gpp_string: Some(format!("DBABMA~{EXAMPLE_TC_STRING}")),
+                applicable_sections: Some(sections),
+                gpp_section_ids: Some(vec![2]),
+                ..ConsentContext::default()
+            };
+            for (format, expected) in [
+                PrebidConsentHashFormat::Legacy,
+                PrebidConsentHashFormat::WithCoppa,
+                PrebidConsentHashFormat::WithAddtlConsent,
+                PrebidConsentHashFormat::WithNullHash,
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(
+                    prebid_consent_hash(&consent, format),
+                    expected,
+                    "should hash CMP sections verbatim for {format:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_mode_consent_hash_matches_decode_mode_without_gpp_sid() {
+        // Arrange
+        let gpp_string = format!("DBABMA~{EXAMPLE_TC_STRING}");
+        let jar = parse_cookies_to_jar(&format!("__gpp={gpp_string}"));
+        let request = Request::builder()
+            .body(EdgeBody::empty())
+            .expect("should build request");
+        let config = ConsentConfig {
+            mode: ConsentMode::Proxy,
+            ..ConsentConfig::default()
+        };
+
+        // Act
+        let consent = build_consent_context(&ConsentPipelineInput {
+            jar: Some(&jar),
+            req: &request,
+            config: &config,
+            geo: None,
+        });
+
+        // Assert
+        assert_eq!(
+            prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
+            "/lGVqw==",
+            "should hash the GPP header's sections, as Prebid sees the same CMP"
+        );
     }
 
     #[test]
@@ -985,7 +1237,7 @@ mod tests {
     fn record_present_and_cookie_absent_sets_both_from_the_record() {
         assert_eq!(
             decide(&write_back_request("other=1"), Some(STORED_ID), true, true),
-            SharedIdWriteBack::SetBoth(STORED_ID.to_owned()),
+            SharedIdWriteBack::SetSharedId(STORED_ID.to_owned()),
             "should set the stored value"
         );
     }
@@ -1350,13 +1602,14 @@ mod tests {
                 },
             );
             context.set_kv_snapshot(snapshot);
-            let request = SharedIdRequest::for_write_back(
+            let mut request = SharedIdRequest::for_write_back(
                 &SharedIdStorage::Cookie {
                     name: "managed".to_owned(),
                     expires_days: None,
                 },
                 &request(cookies),
             );
+            request.observe_tcf_for_hash(PrebidTcf::NoData);
             let mut response = Response::new(EdgeBody::empty());
 
             apply_sharedid_write_back(
@@ -1505,7 +1758,7 @@ mod tests {
 
         assert_eq!(
             decide(&request, Some(STORED_ID), true, true),
-            SharedIdWriteBack::SetBoth(STORED_ID.to_owned()),
+            SharedIdWriteBack::SetSharedId(STORED_ID.to_owned()),
             "should restore the stored value"
         );
     }
@@ -1552,7 +1805,8 @@ mod tests {
             SharedIdRequest::for_write_back(&settings.sharedid_storage(), &request("other=1"));
         let mut response = Response::new(EdgeBody::empty());
 
-        set_sharedid_cookies(&settings, &sharedid, STORED_ID, CONSENT_HASH, &mut response);
+        set_sharedid_cookie(&settings, &sharedid, STORED_ID, &mut response);
+        set_consent_hash_cookie(&settings, &sharedid, CONSENT_HASH, &mut response);
 
         response
             .headers()
@@ -1749,6 +2003,21 @@ mod tests {
             SharedIdWriteBack::ExpireBoth,
             "should expire both held cookies after the split-field optout"
         );
+    }
+
+    #[test]
+    fn prebid_user_id_optout_suppresses_sharedid_for_any_cookie_value() {
+        for value in ["1", "yes", "0", ""] {
+            let mut req = request("_pubcid=example-id");
+            req.headers_mut().append(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("_pbjs_id_optout={value}"))
+                    .expect("should build opt-out cookie"),
+            );
+            let read = SharedIdRequest::from_request(Some("_pubcid"), &req);
+            assert!(read.opted_out(), "should honor any opt-out value: {value}");
+            assert_eq!(read.readable_value(), None, "should withhold SharedID");
+        }
     }
 
     #[test]

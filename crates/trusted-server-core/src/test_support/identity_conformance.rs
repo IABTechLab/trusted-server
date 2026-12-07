@@ -195,7 +195,10 @@ pub fn tcf_consent_cookie(granted: bool) -> String {
 /// Encodes current TCF v2 consent with Purposes 1 and 4 chosen separately.
 ///
 /// Purpose 1 alone permits the EC; reading, storing, sending and writing back
-/// `SharedID` also need Purpose 4 (SID-6).
+/// `SharedID` also need Purpose 4 (SID-6). A reader who grants either purpose
+/// also grants vendor consent to ID5 ([`ID5_TCF_VENDOR_ID`]), the built-in TCF
+/// vendor of [`id5_provider_fixture`]'s kind, which gates its lookups where
+/// GDPR applies.
 ///
 /// # Examples
 ///
@@ -205,21 +208,42 @@ pub fn tcf_consent_cookie(granted: bool) -> String {
 /// ```
 #[must_use]
 pub fn tcf_purposes_cookie(purpose_one: bool, purpose_four: bool) -> String {
-    let mut core = [0_u8; 32];
+    // Core segment through an empty publisher restrictions section: 390 bits.
+    let mut core = [0_u8; 49];
+    let mut set_bit = |bit: usize| core[bit / 8] |= 1 << (7 - bit % 8);
     // TCF v2, followed by current Created and LastUpdated decisecond fields.
-    core[0] = 2 << 2;
+    set_bit(4);
     let now = now_deciseconds();
     for offset in [6, 42] {
         for bit in 0..36 {
             if now & (1 << (35 - bit)) != 0 {
-                core[(offset + bit) / 8] |= 1 << (7 - (offset + bit) % 8);
+                set_bit(offset + bit);
             }
         }
     }
     // Purpose 1 authorizes storage; Purpose 4 authorizes EID persistence.
-    core[19] = if purpose_one { 0x80 } else { 0 } | if purpose_four { 0x10 } else { 0 };
+    if purpose_one {
+        set_bit(152);
+    }
+    if purpose_four {
+        set_bit(155);
+    }
+    if purpose_one || purpose_four {
+        // Vendor consent section at bit 213: MaxVendorId, a bitfield flag of
+        // 0, then one bit per vendor from 1 to MaxVendorId.
+        let vendor = usize::from(ID5_TCF_VENDOR_ID);
+        for bit in 0..16 {
+            if vendor & (1 << (15 - bit)) != 0 {
+                set_bit(213 + bit);
+            }
+        }
+        set_bit(230 + vendor - 1);
+    }
     format!("euconsent-v2={}", URL_SAFE_NO_PAD.encode(core))
 }
+
+/// ID5's IAB Global Vendor List ID, the built-in TCF vendor of the `id5` kind.
+pub const ID5_TCF_VENDOR_ID: u16 = 131;
 
 /// Location available at the platform-service boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1274,6 +1298,12 @@ pub fn verify_api_identity_expiries(adapter: &mut impl Adapter) {
             vec!["_pubcid", "_pubcid_cst"],
         ),
         (
+            true,
+            "_pubcid=browser-id; _pubcid_cst=old; __Host-ts-eids-mirror=stale; _pbjs_id_optout=1"
+                .to_owned(),
+            vec!["_pubcid", "_pubcid_cst", "__Host-ts-eids-mirror"],
+        ),
+        (
             false,
             format!(
                 "ts-ec={}.abc123; __Host-ts-eids-mirror=stale; _pubcid=browser-id; _pubcid_cst=old",
@@ -1325,6 +1355,48 @@ pub fn verify_api_identity_expiries(adapter: &mut impl Adapter) {
                     .map(str::trim)
                     .any(|directive| directive == "public" || directive.starts_with("s-maxage"))),
             "should keep identity deletion responses private"
+        );
+    }
+}
+
+/// Verifies EC GET opt-out cleanup without EC identity or creation permission.
+///
+/// # Panics
+///
+/// Panics when a carried partner cookie is retained or a positive cookie is set.
+pub fn verify_ec_get_optout_expiries(adapter: &mut impl Adapter) {
+    for known_non_browser in [false, true] {
+        let mut request = ApiRequest::new(http::Method::GET, "/_ts/api/v1/ec");
+        request.known_non_browser = known_non_browser;
+        request.headers.push(("cookie".to_owned(), format!(
+            "{}; _pubcid=example-id; _pubcid_cst=old; __Host-ts-eids-mirror=stale; _pbjs_id_optout=1",
+            tcf_consent_cookie(true),
+        )));
+        let response = adapter.exchange(&request).response;
+        assert_eq!(
+            response.status,
+            StatusCode::NO_CONTENT,
+            "should preserve EC GET status"
+        );
+        for name in ["_pubcid", "_pubcid_cst", "__Host-ts-eids-mirror"] {
+            assert!(
+                response.cookies.iter().any(|value| {
+                    let cookie =
+                        Cookie::parse(value.as_str()).expect("should parse cleanup cookie");
+                    cookie.name() == name
+                        && cookie.max_age().is_some_and(|age| age.whole_seconds() == 0)
+                }),
+                "should expire {name} without EC or creation permission"
+            );
+        }
+        assert!(
+            response.cookies.iter().all(|value| {
+                Cookie::parse(value.as_str())
+                    .expect("should parse response cookie")
+                    .max_age()
+                    .is_some_and(|age| age.whole_seconds() == 0)
+            }),
+            "should only expire cookies on opted-out EC GET"
         );
     }
 }
@@ -1521,13 +1593,9 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
     );
     assert_no_identity_cookies(&unchanged.response);
     for companion in ["", "; _pubcid_cst=AAAAAA%3D%3D"] {
-        let mut stale = ApiRequest::new(http::Method::POST, ec_path);
-        stale.body = consent_body.clone();
+        let mut stale = ApiRequest::new(http::Method::GET, ec_path);
         stale.headers = vec![
-            (
-                "origin".to_owned(),
-                "https://publisher.example.com".to_owned(),
-            ),
+            ("x-ts-prebid-tcf".to_owned(), format!("1:{tcf}")),
             (
                 "cookie".to_owned(),
                 format!("{tcf_cookie}; ts-ec={identity}; _pubcid={sharedid}{companion}"),
@@ -1536,9 +1604,10 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
         let stale = adapter.exchange(&stale);
         assert_eq!(
             stale.response.status,
-            StatusCode::OK,
-            "should accept a stale companion"
+            StatusCode::NO_CONTENT,
+            "should accept the settled TCF observation"
         );
+        assert_prebid_cookie(&stale.response, "_pubcid_cst");
         let set = identity_cookie_names(&stale.response);
         assert_eq!(
             set,
@@ -2533,29 +2602,29 @@ pub fn verify_identity_gates(adapter: &mut impl Adapter, store: &RecordingStore)
     clear_store(store);
 }
 
-/// Asserts the `SharedID` cookie and its companion carry Prebid's attributes
-/// and returns the `SharedID` value.
+/// Returns the `SharedID` and checks that its hash waits for the page observation.
 fn assert_sharedid_cookies(response: &Observation) -> String {
-    let attributes =
-        "; Domain=.publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=31536000";
-    let value = |name: &str| {
-        let (value, rest) = response
-            .cookies
-            .iter()
-            .find_map(|cookie| cookie.strip_prefix(&format!("{name}=")))
-            .and_then(|cookie| cookie.split_once(';'))
-            .expect("should set the cookie with attributes");
-        assert_eq!(
-            format!(";{rest}"),
-            attributes,
-            "should set {name} readable by Prebid, Secure and Lax for one year"
-        );
-        assert!(!value.is_empty(), "should set a non-empty {name}");
-        value.to_owned()
-    };
-    let sharedid = value("_pubcid");
-    value("_pubcid_cst");
-    sharedid
+    assert!(
+        !identity_cookie_names(response).contains(&"_pubcid_cst"),
+        "should defer the companion until the page reports TCF"
+    );
+    assert_prebid_cookie(response, "_pubcid")
+}
+
+fn assert_prebid_cookie(response: &Observation, name: &str) -> String {
+    let (value, attributes) = response
+        .cookies
+        .iter()
+        .find_map(|cookie| cookie.strip_prefix(&format!("{name}=")))
+        .and_then(|cookie| cookie.split_once(';'))
+        .expect("should set the cookie with attributes");
+    assert_eq!(
+        attributes,
+        " Domain=.publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=31536000",
+        "should set {name} readable by Prebid, Secure and Lax for one year"
+    );
+    assert!(!value.is_empty(), "should set a non-empty {name}");
+    value.to_owned()
 }
 
 fn identity_cookie_names(response: &Observation) -> Vec<&str> {

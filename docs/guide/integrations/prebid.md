@@ -235,6 +235,7 @@ provider = "pbs-main"
 | ----------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `enabled`                                       | `true`                                                                 | Enables browser bundle injection/interception; it does not create a server provider |
 | `mode`                                          | `"auction"`                                                            | Use `"identity"` for ID capture/mirroring without browser auction or GPT hooks      |
+| `consent_hash_format`                           | `"legacy"`                                                             | SharedID `_cst` compatibility; see the format table below                           |
 | `account_id`                                    | `None`                                                                 | Optional browser-injected account value                                             |
 | `timeout_ms`                                    | `1000`                                                                 | Browser Prebid.js timeout only                                                      |
 | `debug`                                         | `false`                                                                | Browser Prebid.js debug only                                                        |
@@ -253,6 +254,61 @@ provider = "pbs-main"
 | `managed_user_ids[].storage.name`               | Required when `storage` exists                                         | Cookie or local-storage key the module reads and writes                             |
 | `managed_user_ids[].storage.expires`            | Prebid's own default                                                   | Storage lifetime in days; at least 1. Any per-module ceiling is the module's own    |
 | `managed_user_ids[].storage.refresh_in_seconds` | Prebid's own default                                                   | Seconds before the module may refresh the stored value; at least 1                  |
+
+### SharedID consent-hash compatibility
+
+The server writes Prebid's `<storage.name>_cst` companion for an eligible SharedID after the page reports its TCF state.
+Set `consent_hash_format` under `[integrations.prebid]` to match the Prebid.js
+bundle the page runs:
+
+| Setting              | Prebid.js versions | TCF fields                                    | COPPA contribution   | Handler without data |
+| -------------------- | ------------------ | --------------------------------------------- | -------------------- | -------------------- |
+| `legacy` (default)   | Through 11.13      | GDPR scope and TC string                      | Literal `0`          | Hash of JSON `null`  |
+| `with-coppa`         | 11.14–11.40        | GDPR scope and TC string                      | Hash of JSON `false` | Empty                |
+| `with-addtl-consent` | 11.41–11.53        | GDPR scope, TC string, and Additional Consent | Hash of JSON `false` | Empty                |
+| `with-null-hash`     | 11.54 onward       | GDPR scope, TC string, and Additional Consent | Hash of JSON `false` | Hash of JSON `null`  |
+
+A TC string does not encode the CMP's `gdprApplies` flag. The server defers the companion write on navigation, including when no TC cookie has arrived.
+After the page's CMP reports, the managed Prebid integration sends its
+scope and TC string to the same-origin EC route with a read-only GET.
+Publisher-owned static TCF configurations use the configured consent data.
+When a live CMP and a later static configuration disagree, the integration
+uses Prebid's effective consent information, including the value sent to the bidder.
+A silent CMP on its own leaves the companion deferred.
+The server computes the companion for the configured Prebid format.
+The observation is used only for hashing. Consent enforcement, record
+writes and identity eligibility continue to use the ordinary request
+signals. A repeated observation leaves a matching companion in place.
+
+A handler without data is a TCF, US Privacy, or GPP consent handler whose
+module is absent from the bundle or which resolved no consent. For TCF the browser reports that state explicitly. Prebid.js 11.14 through 11.53
+resolve such a handler before its hash is first read and leave the cached
+hash unset, so the combined hash joins an empty string for it. Prebid.js 11.54
+restored the hash of JSON `null`. Limits below apply to every format.
+
+The repository's package range is `^10.26.0`, and its lockfile resolves
+10.26.0. That range excludes 11.x, so the default matches the generated
+bundle. Choose a newer format explicitly when replacing the external bundle;
+the server does not infer a version from its URL or change the default when
+a dependency changes. Unknown format names are configuration errors.
+
+The newer COPPA contribution applies even without TCF data. All three newer
+formats assume the publisher's default `coppa = false`; pages configured with
+`coppa = true` remain a known mismatch. The setting changes cookie hashing
+only; it does not change consent enforcement or grant identity permissions.
+
+Additional Consent (AC) request transport is not supported. The
+`with-addtl-consent` and `with-null-hash` formats include JSON `null` for
+missing AC, which differs from omitting the field in the earlier formats. A publisher whose CMP reports a nonempty
+`addtlConsent` string still gets a different hash: neither navigation cookies
+nor the EC consent-reporting route currently supply that string to the
+server. An EC-only AC report would also lose the value on the next navigation.
+
+Prebid.js 11.54 adds a Google Consent Mode (GCM) handler to the combined hash
+only when the publisher enables it. Enabled GCM remains a known mismatch;
+pages without that handler can use `with-null-hash`. Raw GPP applicable
+sections, including sentinel values, continue to be hashed as reported by
+the CMP under every format.
 
 ### Server provider options
 
@@ -653,7 +709,7 @@ script_patterns = ["/static/prebid/*", "/assets/js/prebid.min.js"]
 script_patterns = []
 ```
 
-When a request matches a script pattern, Trusted Server returns an empty JavaScript file with aggressive caching (`max-age=31536000`).
+When a request matches a script pattern, Trusted Server returns a JavaScript placeholder with `Cache-Control: private, max-age=60`. The browser can reuse it for a late preload, but shared caches cannot store it.
 
 ### Bid Param Overrides
 

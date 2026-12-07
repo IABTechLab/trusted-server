@@ -12,9 +12,12 @@ use super::lifecycle::EcRouteResponse;
 use super::{AfterResponseLookups, IdentityApp};
 use crate::ec::EcContext;
 use crate::ec::EidSyncSource;
+use crate::ec::finalize::expire_mirror_cookie;
 use crate::ec::mirror::MirrorCookie;
 use crate::ec::page_load::NavigationPermit;
-use crate::ec::sharedid::{SharedIdWriteBackTime, apply_sharedid_write_back};
+use crate::ec::sharedid::{
+    SharedIdWriteBackTime, apply_sharedid_write_back, expire_sharedid_on_denied_consent,
+};
 use crate::error::{IntoHttpResponse as _, http_error};
 use crate::http_util::read_request_body;
 use crate::platform::RuntimeServices;
@@ -147,8 +150,35 @@ impl IdentityApp {
         }
         if request.method() == Method::GET {
             let mut response = response(StatusCode::NO_CONTENT);
+            let mut observations = request.headers().get_all("x-ts-prebid-tcf").iter();
+            let observation = if let Some(value) = observations.next() {
+                let parsed = value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| crate::ec::sharedid::PrebidTcf::parse(value, MAX_SIGNAL));
+                if parsed.is_none() || observations.next().is_some() {
+                    return self::response(StatusCode::BAD_REQUEST);
+                }
+                parsed
+            } else {
+                None
+            };
             if let Ok(mut identity) = self.read_request(services, &request) {
+                if let Some(observation) = observation {
+                    identity.sharedid.observe_tcf_for_hash(observation);
+                }
                 self.apply_cookie_opt_outs(&request, &mut identity.context);
+                // Opt-out cleanup is independent of EC presence and creation
+                // eligibility, and never grants a record-write permit.
+                if identity.context.partner_ids_opted_out() {
+                    expire_sharedid_on_denied_consent(
+                        &self.settings,
+                        &identity.sharedid,
+                        &mut response,
+                    );
+                    expire_mirror_cookie(&identity.context, &mut response);
+                    return response;
+                }
                 // A client refused creation never receives a SharedID cookie.
                 if identity.creation_allowed
                     && identity.context.ec_allowed()

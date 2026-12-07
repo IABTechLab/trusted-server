@@ -619,6 +619,18 @@ pub trait IntegrationHeadInjector: Send + Sync {
         self.head_inserts(ctx)
     }
 
+    /// Returns page snippets for a record-backed EC route and the selected consent writer.
+    ///
+    /// A read-only cookie refresh can run even when another integration owns consent POSTs.
+    fn head_inserts_with_identity_routes(
+        &self,
+        ctx: &IntegrationHtmlContext<'_>,
+        _can_read: bool,
+        can_report: bool,
+    ) -> Vec<String> {
+        self.head_inserts_with_ec_route(ctx, can_report)
+    }
+
     /// Return attributes to add to the publisher TSJS bundle tag.
     fn tsjs_script_tag_attributes(&self) -> Vec<(&'static str, &'static str)> {
         Vec::new()
@@ -1214,7 +1226,11 @@ impl IntegrationRegistry {
         let ec_reporting_available =
             self.identity_graph_available && !self.integration_enabled("sourcepoint");
         for injector in &self.inner.head_injectors {
-            let mut next = injector.head_inserts_with_ec_route(ctx, ec_reporting_available);
+            let mut next = injector.head_inserts_with_identity_routes(
+                ctx,
+                self.identity_graph_available,
+                ec_reporting_available,
+            );
             if !next.is_empty() {
                 inserts.append(&mut next);
             }

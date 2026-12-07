@@ -156,6 +156,26 @@ store = "trusted_server_kv"
 # Optional server-side identity providers (Fastly and Axum), looked up on publisher
 # navigations before the origin fetch. Their budgets are set in [ec] above.
 #
+# Each kind ships with defaults for its endpoint, allowed_domains, sources,
+# tcf_vendor_id and [[ec.partners]] entry (see the defaults table in
+# docs/guide/configuration.md). List the kind and add only the values the
+# vendor assigned to you; a written field replaces its default, and `id`
+# defaults to the kind:
+#
+# [[ec.identity_providers]]
+# kind = "sharedid"
+#
+# [[ec.identity_providers]]
+# kind = "id5"
+# [ec.identity_providers.settings]
+# partner_id = 1234
+#
+# [[ec.identity_providers]]
+# kind = "criteo"
+#
+# The entries below show every field. Fields left out take the kind's
+# defaults.
+#
 # [[ec.identity_providers]]
 # id = "example-provider"
 # kind = "example-kind"
@@ -167,10 +187,9 @@ store = "trusted_server_kv"
 # must be claimed by only one enabled provider.
 # sources = ["ids.example.com"]
 # Optional: require TCF vendor consent for lookups and for sending any ID of
-# these sources to bidders, including browser IDs, even while disabled. Set it
-# to the vendor's IAB Global Vendor List ID for every kind whose vendor is
-# registered there; without it, GDPR traffic is gated only by the purpose
-# consents.
+# these sources to bidders, including browser IDs, even while disabled. Known
+# kinds default it to their vendor's IAB Global Vendor List ID; without one,
+# GDPR traffic is gated only by the purpose consents.
 # tcf_vendor_id = 9999
 # "page" (default) collects before the response; "after_response" collects
 # after it is sent, only for an EC issued on an earlier request. Keep
@@ -210,7 +229,7 @@ store = "trusted_server_kv"
 # x-session = { cookie = "session" }
 #
 # ID5 (kind "id5"): anonymous lookup, no secrets. The first source receives
-# the legacy `universal_uid`. Use the endpoint and sources ID5 gives you.
+# the legacy `universal_uid`. `partner_id` has no default and is required.
 # Before any lookup it reads the first-party cookies in `cookie_names`, in
 # order. Prebid's ID5 module writes the `id5id` cookie only with
 # `storage.type: 'cookie'`; with `html5` storage the lookup runs.
@@ -850,6 +869,12 @@ auction_timeout_ms = 500
 enabled = false
 # Use "identity" to capture and merge IDs without the browser auction shim.
 mode = "auction"
+# SharedID _cst format: legacy (through Prebid.js 11.13), with-coppa
+# (11.14-11.40), with-addtl-consent (11.41-11.53), or with-null-hash
+# (11.54+). Nonempty Additional Consent and enabled GCM are not supported.
+# The locked generated bundle uses 10.26.0; keep legacy unless replacing it.
+# Publisher coppa=true is not supported by these server hash formats.
+consent_hash_format = "legacy"
 timeout_ms = 1000
 debug = false
 client_side_bidders = []          # bidders running via native Prebid.js adapters

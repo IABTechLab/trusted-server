@@ -9,7 +9,7 @@ export type TcfGrantKey = `${GrantCategory}${number}`;
 /** One settled TCF decision, reduced to what the EC route client needs. */
 export interface TcfReading {
   gdprApplies: boolean;
-  tcString: string;
+  tcString?: string;
   /** Sorted true-valued grants: `p<id>`/`pl<id>` purposes, `v<id>`/`vl<id>` vendors. */
   granted: TcfGrantKey[];
 }
@@ -55,7 +55,7 @@ function toReading(data: unknown): TcfReading | undefined {
   const vendor = fields(tcData.vendor);
   return {
     gdprApplies: tcData.gdprApplies,
-    tcString: typeof tcData.tcString === 'string' ? tcData.tcString : '',
+    tcString: typeof tcData.tcString === 'string' ? tcData.tcString : undefined,
     granted: [
       ...trueKeys(purpose.consents, 'p'),
       ...trueKeys(purpose.legitimateInterests, 'pl'),
@@ -82,7 +82,8 @@ export class TcfReader {
 
   constructor(
     private readonly target: TcfWindow,
-    private readonly onReading: (reading: TcfReading) => void
+    private readonly onReading: (reading: TcfReading) => void,
+    private readonly onReset?: () => void
   ) {}
 
   /** Discovers only a new/replaced API; inactive APIs wait for lifecycle recovery. */
@@ -97,6 +98,7 @@ export class TcfReader {
     const next = typeof candidate === 'function' ? (candidate as TcfApi) : undefined;
     if (next === this.api && this.listener) return;
     this.unsubscribe();
+    this.onReset?.();
     this.api = next;
     if (!this.api) return;
     const api = this.api;
@@ -122,7 +124,10 @@ export class TcfReader {
 
   private abandon(listener: TcfListener): void {
     listener.retire();
-    if (this.listener === listener) this.listener = undefined;
+    if (this.listener === listener) {
+      this.listener = undefined;
+      this.onReset?.();
+    }
   }
 
   private warn(api: TcfApi, error?: unknown): void {

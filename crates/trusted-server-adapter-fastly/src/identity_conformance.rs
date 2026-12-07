@@ -22,8 +22,8 @@ use trusted_server_core::http_util::RuntimeRequestOrigin;
 use trusted_server_core::test_support::identity_conformance::{
     Adapter, ApiObservation, ApiRequest, Consent, Geo, Navigation, Observation, RecordingStore,
     Scenario, configure_api_request, configure_http_fixture, tcf_consent_cookie,
-    verify_api_identity_expiries, verify_failed_ec_creation, verify_http_contract,
-    verify_identity_gates, verify_known_non_browser_navigation,
+    verify_api_identity_expiries, verify_ec_get_optout_expiries, verify_failed_ec_creation,
+    verify_http_contract, verify_identity_gates, verify_known_non_browser_navigation,
 };
 use trusted_server_core::test_support::ja4::{PYTHON_JA4, insert_ja4};
 use trusted_server_core::test_support::scripted_client::{
@@ -824,5 +824,7 @@ fn known_non_browser_navigation_fastly() {
 
 #[test]
 fn api_identity_expiries_fastly() {
-    verify_api_identity_expiries(&mut FastlyAdapter::new(RecordingStore::new(false)));
+    let mut adapter = FastlyAdapter::new(RecordingStore::new(false));
+    verify_api_identity_expiries(&mut adapter);
+    verify_ec_get_optout_expiries(&mut adapter);
 }

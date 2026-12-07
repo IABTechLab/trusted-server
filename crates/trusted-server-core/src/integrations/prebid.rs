@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
-#[cfg(test)]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -38,7 +37,9 @@ use crate::auction::routing::{PrebidTransportHeaders, ProviderAuctionInput};
 #[cfg(test)]
 use crate::auction::types::{AuctionContext, AuctionRequest, MediaType};
 use crate::auction::types::{AuctionResponse, Bid as AuctionBid};
-use crate::cache_policy::{CacheControlPolicy, EdgeCacheHeader};
+#[cfg(test)]
+use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
+use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
 use crate::consent_config::ConsentForwardingMode;
 use crate::constants::{COOKIE_EUCONSENT_V2, COOKIE_GPP, COOKIE_GPP_SID, COOKIE_US_PRIVACY};
 use crate::cookies::{CONSENT_COOKIE_NAMES, parse_cookies_to_jar, tcf_consent_cookie};
@@ -534,13 +535,39 @@ pub enum PrebidMode {
     Identity,
 }
 
-/// Browser-only Prebid integration settings.
+/// Prebid's consent-hash field lists, disabled-COPPA representation and
+/// contribution of a consent handler without data.
+///
+/// Request transport for Additional Consent and Google Consent Mode is not
+/// supported; publishers enabling those signals can still differ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrebidConsentHashFormat {
+    /// Prebid.js through 11.13: two TCF fields, literal `0` for COPPA, and
+    /// the hash of JSON `null` for a handler without data.
+    #[default]
+    Legacy,
+    /// Prebid.js 11.14 through 11.40: two TCF fields, hashed COPPA `false`,
+    /// and an empty contribution for a handler without data.
+    WithCoppa,
+    /// Prebid.js 11.41 through 11.53: three TCF fields, hashed COPPA `false`,
+    /// and an empty contribution for a handler without data.
+    WithAddtlConsent,
+    /// Prebid.js 11.54 onward: three TCF fields, hashed COPPA `false`, and
+    /// the hash of JSON `null` for a handler without data.
+    WithNullHash,
+}
+
+/// Browser Prebid integration and companion-cookie compatibility settings.
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct PrebidIntegrationConfig {
     /// Browser integration mode; defaults to [`PrebidMode::Auction`].
     #[serde(default)]
     pub mode: PrebidMode,
+    /// Format used for `SharedID`'s server-written consent-hash companion.
+    #[serde(default)]
+    pub consent_hash_format: PrebidConsentHashFormat,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -588,6 +615,7 @@ impl Default for PrebidIntegrationConfig {
     fn default() -> Self {
         Self {
             mode: PrebidMode::default(),
+            consent_hash_format: PrebidConsentHashFormat::default(),
             enabled: default_enabled(),
             account_id: None,
             timeout_ms: default_timeout_ms(),
@@ -688,6 +716,7 @@ impl From<&LegacyPrebidServerConfig> for PrebidIntegrationConfig {
     fn from(config: &LegacyPrebidServerConfig) -> Self {
         Self {
             mode: PrebidMode::default(),
+            consent_hash_format: PrebidConsentHashFormat::default(),
             enabled: config.enabled,
             account_id: config.account_id.clone(),
             timeout_ms: config.timeout_ms,
@@ -1135,8 +1164,13 @@ impl PrebidIntegration {
             .change_context(TrustedServerError::Prebid {
                 message: "Failed to build Prebid script handler response".to_string(),
             })?;
-        CacheControlPolicy::NoStorePrivate
-            .apply_to_headers(response.headers_mut(), EdgeCacheHeader::None);
+        // Let a late preload reuse the placeholder, but expire it quickly because
+        // this URL serves the real script when Trusted Server stops handling it.
+        CachePolicy {
+            browser_ttl: Some(Duration::from_secs(60)),
+            ..CachePolicy::private_revalidate()
+        }
+        .apply_to_headers(response.headers_mut(), EdgeCacheHeader::None);
         Ok(response)
     }
 
@@ -1525,6 +1559,31 @@ fn injected_prebid_config_script(config_json: &str) -> String {
 impl IntegrationHeadInjector for PrebidIntegration {
     fn integration_id(&self) -> &'static str {
         PREBID_INTEGRATION_ID
+    }
+
+    fn head_inserts_with_identity_routes(
+        &self,
+        ctx: &IntegrationHtmlContext<'_>,
+        can_read: bool,
+        can_report: bool,
+    ) -> Vec<String> {
+        let mut inserts = self.head_inserts_with_ec_route(ctx, can_report);
+        if can_read
+            && crate::ec::sharedid::SharedIdStorage::from_managed_user_ids(
+                &self.config.managed_user_ids,
+            )
+            .write_back_cookie()
+            .is_some()
+        {
+            inserts.insert(
+                1,
+                format!(
+                    r#"<script>window.__tsjs_prebid.sharedIdHashRoute="{}";</script>"#,
+                    crate::ec::app::EC_PATH,
+                ),
+            );
+        }
+        inserts
     }
 
     fn head_inserts_with_ec_route(
@@ -4285,6 +4344,7 @@ server_url = "https://prebid.example/openrtb2/auction"
                         &json!({
                             "enabled": true,
                             "mode": mode,
+                            "managed_user_ids": [{"name":"sharedId","storage":{"type":"cookie","name":"_pubcid"}}],
                             "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js"
                         }),
                     )
@@ -4319,6 +4379,12 @@ server_url = "https://prebid.example/openrtb2/auction"
                     .clone()
                     .with_identity_graph_available(identity.identity_graph().is_some());
                 let inserts = registry.head_inserts(&context);
+                assert!(
+                    inserts
+                        .iter()
+                        .any(|snippet| snippet.contains("sharedIdHashRoute")),
+                    "should allow read-only hash completion in either mode and with either consent writer"
+                );
                 let route = inserts.iter().position(|insert| insert.contains("ecRoute"));
                 assert_eq!(
                     route.is_some(),
@@ -5121,13 +5187,15 @@ external_bundle_sri = "sha384-AAAA"
             .and_then(|value| value.to_str().ok())
             .expect("should have cache-control");
         assert_eq!(
-            cache_control, "no-store, private",
-            "neutralized stable shim must not be cached for a year"
+            cache_control, "private, max-age=60",
+            "should cache the placeholder briefly in the browser only"
         );
-        assert!(
-            response.headers().get("surrogate-control").is_none(),
-            "neutralized shim must not emit edge-cache headers"
-        );
+        for header_name in EDGE_CACHE_HEADER_NAMES {
+            assert!(
+                !response.headers().contains_key(*header_name),
+                "should not emit shared-cache header {header_name} for the placeholder"
+            );
+        }
 
         let body = String::from_utf8(
             response
@@ -5541,6 +5609,39 @@ external_bundle_sri = "sha384-AAAA"
                 .iter()
                 .any(|r| r.path == PREBID_BUNDLE_ROUTE && r.method == Method::GET),
             "should register the bundle route"
+        );
+    }
+
+    #[test]
+    fn consent_hash_format_defaults_and_validates() {
+        let config: PrebidIntegrationConfig =
+            serde_json::from_value(json!({})).expect("should parse default browser config");
+        assert_eq!(
+            serde_json::to_value(&config).expect("should serialize browser config")["consent_hash_format"],
+            json!("legacy"),
+            "should preserve the legacy hash format by default"
+        );
+        for format in [
+            "legacy",
+            "with-coppa",
+            "with-addtl-consent",
+            "with-null-hash",
+        ] {
+            let config: PrebidIntegrationConfig =
+                serde_json::from_value(json!({"consent_hash_format": format}))
+                    .expect("should parse a supported consent hash format");
+            assert_eq!(
+                serde_json::to_value(&config).expect("should serialize browser config")["consent_hash_format"],
+                json!(format),
+                "should preserve the selected format"
+            );
+        }
+        assert!(
+            serde_json::from_value::<PrebidIntegrationConfig>(
+                json!({"consent_hash_format": "unknown"})
+            )
+            .is_err(),
+            "should reject an unknown consent hash format"
         );
     }
 

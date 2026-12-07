@@ -73,7 +73,8 @@ export class EcRouteClient {
   constructor(
     private readonly path: string,
     private readonly fetch: Fetch,
-    private readonly beforeSend: () => void
+    private readonly beforeSend: () => void,
+    private readonly afterConfirmation?: () => void
   ) {}
 
   /** Records a new CMP snapshot and sends it when its turn comes. */
@@ -111,7 +112,7 @@ export class EcRouteClient {
       // A keepalive quota rejection never reaches the server's validation.
       if (
         entry.body.length <= MAX_REQUEST_BYTES &&
-        (!tcf?.gdprApplies || tcf.tcString.length <= MAX_SIGNAL_BYTES) &&
+        (!tcf?.gdprApplies || (tcf.tcString?.length ?? 0) <= MAX_SIGNAL_BYTES) &&
         (gpp?.gppString.length ?? 0) <= MAX_SIGNAL_BYTES
       )
         return entry;
@@ -179,6 +180,7 @@ export class EcRouteClient {
           this.suppress();
         }
         this.pump();
+        this.afterConfirmation?.();
       });
   }
 
@@ -199,13 +201,14 @@ export class EcRouteClient {
  */
 export function installEcRouteClient(
   path: string,
-  beforeSend: () => void
+  beforeSend: () => void,
+  afterConfirmation?: () => void
 ): {
   client: EcRouteClient;
   discover: () => void;
 } {
   const target = window as GppWindow & { __tcfapi?: unknown };
-  const client = new EcRouteClient(path, window.fetch.bind(window), beforeSend);
+  const client = new EcRouteClient(path, window.fetch.bind(window), beforeSend, afterConfirmation);
   let latest: ConsentSnapshot = {};
   const tcf = new TcfReader(target, (reading) => {
     latest = { ...latest, tcf: reading };

@@ -3,10 +3,10 @@ import { log } from '../../core/log';
 // Keep in sync with `COOKIE_SOURCEPOINT_TCF` in
 // crates/trusted-server-core/src/constants.rs, which reads this cookie.
 const COOKIE = '__Host-ts-tcf';
-// Browser-only write-order marker; Trusted Server never reads it.
-const WRITTEN_AT = '__Host-ts-tcf-at';
 // Prebid identity mode's EID mirror, set by Trusted Server on navigations.
 const IDENTITY_MIRROR_COOKIE = '__Host-ts-eids-mirror';
+// Browser-only write-order marker; Trusted Server never reads it.
+const WRITTEN_AT = '__Host-ts-tcf-at';
 const CMP_COOKIE = 'euconsent-v2';
 const ATTRIBUTES = 'Path=/; Secure; SameSite=Lax';
 
@@ -16,6 +16,7 @@ interface TcfData {
   gdprApplies?: boolean;
   listenerId?: number;
   tcString?: string;
+  purpose?: { consents?: Record<number, boolean> };
 }
 
 type TcfApi = (

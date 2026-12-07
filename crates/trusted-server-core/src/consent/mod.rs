@@ -106,10 +106,17 @@ pub fn build_consent_context(input: &ConsentPipelineInput<'_>) -> ConsentContext
             .raw_gpp_sid
             .as_deref()
             .and_then(gpp::parse_gpp_sid_cookie);
-        // Proxy mode never decodes `__gpp`, so there is no header to fall back
-        // to; normalize the CMP list the same way decode mode does.
+        // Proxy mode never decodes `__gpp`, but it reads the section IDs in the
+        // GPP header, so an absent or `[0]` `__gpp_sid` falls back to them as in
+        // decode mode and the SharedID consent hash matches Prebid's. The CMP
+        // list is normalized the same way decode mode does.
+        let header_section_ids = signals
+            .raw_gpp_string
+            .as_deref()
+            .and_then(gpp::header_section_ids);
         let applicability = gpp::classify_applicable_sections(applicable_sections.as_deref());
-        let gpp_section_ids = gpp::resolve_gpp_section_ids(&applicability, None);
+        let gpp_section_ids =
+            gpp::resolve_gpp_section_ids(&applicability, header_section_ids.as_deref());
         let gdpr_applies =
             has_eu_tcf_signal(signals.raw_tc_string.is_some(), gpp_section_ids.as_deref());
         log::debug!("Consent proxy mode: jurisdiction={jur}, skipping decode");
@@ -141,37 +148,41 @@ pub fn build_consent_context(input: &ConsentPipelineInput<'_>) -> ConsentContext
     ctx
 }
 
-/// Marks TCF consent as expired when it exceeds the configured maximum age.
+/// Drops each decoded TCF source older than the configured maximum age.
 ///
-/// Clears whichever decoded TCF source is active (`tcf` or `gpp.eu_tcf`) but
-/// preserves raw strings for proxy-mode forwarding.
+/// The standalone `tcf` and the GPP-embedded `gpp.eu_tcf` expire separately,
+/// so a fresh source still governs when only the other one is too old. The
+/// context is marked expired only when the effective TCF was expired and no
+/// fresh source remains. Raw strings are preserved for proxy-mode forwarding.
 fn apply_expiration_check(ctx: &mut ConsentContext, config: &ConsentConfig) {
     if !config.check_expiration {
         return;
     }
-
-    let (is_expired, age_days) = {
-        let Some(tcf) = effective_tcf(ctx) else {
-            return;
-        };
-        (
-            is_consent_expired(tcf, config.max_consent_age_days),
-            consent_age_days(tcf),
-        )
+    let Some(age_days) = effective_tcf(ctx)
+        .filter(|tcf| is_consent_expired(tcf, config.max_consent_age_days))
+        .map(consent_age_days)
+    else {
+        return;
     };
 
-    if !is_expired {
-        return;
+    let expired = |tcf: &types::TcfConsent| is_consent_expired(tcf, config.max_consent_age_days);
+    if ctx.tcf.as_ref().is_some_and(expired) {
+        ctx.tcf = None;
     }
-
-    log::warn!("TCF consent expired: age_days={age_days}");
-    ctx.expired = true;
-
-    ctx.tcf = None;
-    if let Some(gpp) = &mut ctx.gpp {
+    if let Some(gpp) = &mut ctx.gpp
+        && gpp.eu_tcf.as_ref().is_some_and(expired)
+    {
         gpp.eu_tcf = None;
     }
 
+    if effective_tcf(ctx).is_some() {
+        log::info!(
+            "Standalone or GPP TCF consent expired (age_days={age_days}); using the fresh source"
+        );
+        return;
+    }
+    log::warn!("TCF consent expired: age_days={age_days}");
+    ctx.expired = true;
     ctx.gdpr_applies =
         has_eu_tcf_signal(ctx.raw_tc_string.is_some(), ctx.gpp_section_ids.as_deref());
 }
@@ -1573,6 +1584,30 @@ mod tests {
         assert!(
             ctx.gdpr_applies,
             "should keep gdpr_applies true when raw EU TCF signal is still present"
+        );
+    }
+
+    #[test]
+    fn expired_standalone_tcf_falls_back_to_fresh_agreeing_gpp_tcf() {
+        // Arrange: an EU visitor whose standalone `euconsent-v2` is decades old
+        // while the GPP-embedded TCF is fresh; both grant the same purposes, so
+        // conflict resolution keeps the standalone string as the effective TCF.
+        let mut ctx = make_conflicting_context(0, true, super::now_deciseconds(), true);
+        ctx.jurisdiction = Jurisdiction::Gdpr;
+        let config = ConsentConfig::default();
+
+        // Act
+        apply_tcf_conflict_resolution(&mut ctx, &config);
+        apply_expiration_check(&mut ctx, &config);
+
+        // Assert
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|gpp| gpp.eu_tcf.is_some()),
+            "should keep the fresh GPP-embedded TCF when only the standalone TCF expired"
+        );
+        assert!(
+            allows_ec_creation(&ctx),
+            "should allow EC creation from the fresh GPP-embedded TCF storage consent"
         );
     }
 

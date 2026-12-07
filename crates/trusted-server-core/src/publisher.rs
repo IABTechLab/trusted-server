@@ -4545,8 +4545,8 @@ fn unrouted_namespace_response() -> Response<EdgeBody> {
 /// - [`PublisherResponse::Stream`]: processable content with supported
 ///   encodings and no full-document buffering requirement
 /// - [`PublisherResponse::Buffered`]: non-processable content, unsupported
-///   encodings, `204/205`, or range-associated HTML, unmodified, and the
-///   local `404` for an unrouted `/_ts/` path
+///   encodings, `204/205`, or range-associated processable content,
+///   unmodified, and the local `404` for an unrouted `/_ts/` path
 ///
 /// The response travels with the [`OutboundScopeOwner`] of its outbound work:
 /// the dispatched auction batch and the origin body. The owner is created
@@ -4633,15 +4633,9 @@ pub async fn handle_publisher_request(
     // explicit withdrawal `ec_allowed` is false, so auction dispatch forwards no
     // EC while the origin-overlapped snapshot read still happens for the active
     // ID, keeping the withdrawal CAS off the post-origin latency path.
-    //
-    // An EC minted on this request has no row until finalize creates it, and
-    // that create can still fail or be skipped (a redirect), so it is not sent
-    // to bidders until a later request proves it was issued.
     let active_ec_id_owned = ec_context.ec_value().map(str::to_owned);
     let active_ec_id = active_ec_id_owned.as_deref();
-    let ec_id_owned = active_ec_id_owned
-        .clone()
-        .filter(|_| ec_allowed && !ec_context.ec_generated());
+    let ec_id_owned = active_ec_id_owned.clone().filter(|_| ec_allowed);
     let ec_id = ec_id_owned.as_deref();
     let cookie_jar = handle_request_cookies(&req)?;
     let sharedid_opted_out = sharedid_opted_out(&req);
@@ -5036,8 +5030,16 @@ pub async fn handle_publisher_request(
         // before this point can be an in-request confirmed row to protect.
         ec_context.set_kv_snapshot(graph.load_snapshot(active_ec_id).await);
     }
-    // Bidders get the EC only when this request read its consented row.
-    let bidder_ec = bidder_ec_id(ec_id, kv, ec_context.kv_snapshot());
+    // Bidders get the EC only when this request read its consented row. An EC
+    // minted on this request has no row until finalize creates it, and that
+    // create can still fail or be skipped (a redirect), so it is not sent to
+    // bidders until a later request proves it was issued. The minted EC still
+    // gates the client's `ts-eids`, which consent already allows.
+    let bidder_ec = bidder_ec_id(
+        ec_id.filter(|_| !ec_context.ec_generated()),
+        kv,
+        ec_context.kv_snapshot(),
+    );
 
     // Dispatch SSP bid requests while req still has the original client headers
     // (User-Agent, x-forwarded-for, cookies, etc.).  The borrow ends when
@@ -5627,7 +5629,11 @@ pub async fn handle_publisher_request(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let route = if range_associated_html_bypass {
+    // Rewriting changes the body's length, so a range-associated body no longer
+    // matches the origin's `Content-Range` once processed. Relay it unmodified.
+    let range_associated_bypass = range_associated_html_bypass
+        || (response_is_range_associated(&response) && is_processable_content_type(&content_type));
+    let route = if range_associated_bypass {
         ResponseRoute::BufferedUnmodified
     } else {
         classify_response_route(status, &content_type, &content_encoding, request_host)
@@ -5701,7 +5707,7 @@ pub async fn handle_publisher_request(
                     services,
                     auction_observation.take(),
                     dispatched,
-                    if range_associated_html_bypass {
+                    if range_associated_bypass {
                         "partial_response"
                     } else {
                         "buffered_unmodified_response"
@@ -9629,6 +9635,66 @@ mod tests {
             device: None,
             site: None,
             context: Default::default(),
+        }
+    }
+
+    #[test]
+    fn publisher_targeting_honors_prebid_optout_without_a_partner_registry() {
+        let ec_id = format!("{}.optout", "a".repeat(64));
+        let eids = serde_json::json!([
+            {"source":"pubcid.org","uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1}]},
+            {"source":"other.example.com","uids":[{"id":"example-id","atype":1}]}
+        ]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(eids.to_string());
+        for opted_out in [false, true] {
+            let mut request = http::Request::builder()
+                .header(header::COOKIE, format!("ts-ec={ec_id}; ts-eids={encoded}"))
+                .body(EdgeBody::empty())
+                .expect("should build targeting request");
+            if opted_out {
+                request.headers_mut().append(
+                    header::COOKIE,
+                    "_pbjs_id_optout="
+                        .parse()
+                        .expect("should add empty opt-out in later field"),
+                );
+            }
+            let services = noop_services();
+            let context = EcContext::read_from_request_with_geo(
+                &create_test_settings(),
+                &request,
+                &services,
+                Some(&crate::platform::GeoInfo::country_region("AU", None)),
+            )
+            .expect("should read actual request cookie policy");
+            let jar = handle_request_cookies(&request).expect("should read EIDs cookie");
+            let mut auction = test_auction_request();
+            apply_auction_eids_and_device(
+                &mut auction,
+                &AuctionEidTargeting {
+                    cookie_jar: jar.as_ref(),
+                    sharedid_opted_out: sharedid_opted_out(&request),
+                    ec_id: Some(&ec_id),
+                    kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
+                    partner_registry: None,
+                    ec_context: &context,
+                    services: &services,
+                    geo: None,
+                    path_label: "Server-side",
+                },
+            );
+            if opted_out {
+                assert!(
+                    auction.user.eids.is_none(),
+                    "should withhold all EIDs in shared publisher targeting"
+                );
+            } else {
+                assert_eq!(
+                    auction.user.eids.expect("should retain control EIDs").len(),
+                    2,
+                    "should preserve targeting without opt-out"
+                );
+            }
         }
     }
 
@@ -15633,6 +15699,107 @@ mod tests {
                 None,
                 "should not send an EC whose row does not exist yet"
             );
+        }
+
+        #[tokio::test]
+        async fn publisher_auction_forwards_ts_eids_cookie_for_an_ec_minted_on_this_request() {
+            for with_ec_store in [true, false] {
+                // Arrange
+                let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).auction.providers =
+                    crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
+                        SCHEDULING_PROVIDER,
+                    ]);
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let services = services(&stub, Arc::clone(&cache));
+                let graph = KvIdentityGraph::in_memory("minted-ec-eids-store");
+                let kv = with_ec_store.then_some(&graph);
+                let registry = IntegrationRegistry::new(&settings)
+                    .expect("should create integration registry");
+                let partners = PartnerRegistry::empty();
+                queue_shareable_html(&stub);
+                stub.client.respond_to(
+                    Method::POST,
+                    SCHEDULING_ENDPOINT,
+                    ScriptedReply::status(StatusCode::NO_CONTENT),
+                );
+                let minted = format!("{}.Mint02", "c".repeat(64));
+                let mut ec_context = EcContext::new_for_test(None, scheduling_consent());
+                ec_context.replace_with_generated(
+                    minted.clone(),
+                    crate::ec::EcKvSnapshot::Missing {
+                        ec_id: minted.clone(),
+                    },
+                );
+                let orchestrator = Arc::new(
+                    crate::auction::build_orchestrator(&settings)
+                        .expect("should build the auction orchestrator"),
+                );
+                let eids = serde_json::json!([
+                    {"source": "ids.example.com", "uids": [{"id": "cookie-uid", "atype": 1}]}
+                ]);
+                let encoded = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    eids.to_string(),
+                );
+                let cookie = format!("ab_bucket=A; ts-eids={encoded}");
+
+                // Act
+                let (response, _owner) = handle_publisher_request(
+                    &settings,
+                    &services,
+                    kv,
+                    &mut ec_context,
+                    AuctionDispatch {
+                        integration_registry: &IntegrationRegistry::empty_for_tests(),
+                        orchestrator: &orchestrator,
+                        slots: &[article_slot()],
+                        registry: Some(&partners),
+                    },
+                    cookie_policy_request(&[cookie.as_bytes()]),
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+                .expect("should serve a first visit");
+                let response = finalize_test_publisher_response(
+                    response,
+                    &settings,
+                    &services,
+                    &registry,
+                    orchestrator,
+                    Finalizer::Buffered,
+                )
+                .await;
+                let _body = body_of(response).await;
+
+                // Assert
+                let requests = stub.client.requests();
+                let auction: serde_json::Value = serde_json::from_slice(
+                    &requests
+                        .iter()
+                        .rfind(|request| request.uri == SCHEDULING_ENDPOINT)
+                        .expect("should dispatch the auction")
+                        .body,
+                )
+                .expect("should send a JSON bid request");
+                assert_eq!(
+                    auction["user"]["id"].as_str(),
+                    None,
+                    "should not send an EC minted on this request (EC store: {with_ec_store})"
+                );
+                assert!(
+                    auction["user"]["eids"]
+                        .to_string()
+                        .contains("ids.example.com"),
+                    "should forward ts-eids cookie EIDs for a minted EC (EC store: {with_ec_store}), got user = {}",
+                    auction["user"]
+                );
+            }
         }
 
         #[tokio::test]
@@ -30362,6 +30529,43 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[tokio::test]
+        async fn partial_html_without_async_finish_keeps_bytes_matching_content_range() {
+            let fixture = OriginFixture::new(create_test_settings());
+            let origin_url = fixture.settings.publisher.origin_url.clone();
+            let bytes = format!(
+                "<html><head></head><body><a href=\"{origin_url}/next\">next</a></body></html>"
+            );
+            let content_range = format!("bytes 0-{}/4096", bytes.len() - 1);
+            fixture.reply(
+                Method::GET,
+                "/range.html",
+                ScriptedReply::status(StatusCode::PARTIAL_CONTENT)
+                    .header("content-type", "text/html")
+                    .header("content-range", &content_range)
+                    .body(bytes.clone()),
+            );
+            let mut request = request(Method::GET, "/range.html");
+            request.headers_mut().insert(
+                header::RANGE,
+                HeaderValue::from_str(&format!("bytes=0-{}", bytes.len() - 1))
+                    .expect("should build the range header"),
+            );
+
+            let response = fixture
+                .buffered(request, CAP)
+                .await
+                .expect("should serve the partial origin response");
+
+            let kept_range = response.headers().get(header::CONTENT_RANGE).cloned();
+            let body = body_bytes(response).await;
+            assert!(
+                kept_range.is_none() || body == bytes.as_bytes(),
+                "should relay a partial response unmodified while it keeps the origin Content-Range {kept_range:?}, got body {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        #[tokio::test]
         async fn origin_call_outside_scope_fails_attach_with_already_owns_scope() {
             let clock = TestClock::new();
             let origin = ScriptedHttpClient::new(&clock);
@@ -30511,6 +30715,31 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                         Some(HeaderValue::from_static("no-store, private")),
                     ),
                     "should answer {path} with a private JSON 404"
+                );
+            }
+            fixture.origin.assert_no_requests();
+        }
+
+        #[tokio::test]
+        async fn trusted_server_paths_with_path_parameters_are_answered_locally() {
+            let fixture = OriginFixture::new(create_test_settings());
+
+            // Servlet-style origins drop `;` path parameters, so each of these
+            // reaches `/_ts/api/v1/unknown` there.
+            for path in [
+                "/_ts;p/api/v1/unknown",
+                "/_ts;p",
+                "/x/..;/_ts/api/v1/unknown",
+            ] {
+                let response = fixture
+                    .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should answer {path} locally: {error:?}"));
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "should answer {path} with the local namespace 404"
                 );
             }
             fixture.origin.assert_no_requests();

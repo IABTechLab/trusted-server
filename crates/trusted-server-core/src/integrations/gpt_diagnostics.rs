@@ -13,6 +13,7 @@ use validator::{Validate, ValidationError};
 
 use edgezero_core::body::Body as EdgeBody;
 
+use crate::cookies::cookie_field_text;
 use crate::error::TrustedServerError;
 use crate::http_util::is_navigation_request;
 use crate::response_privacy::enforce_synthesized_html_cache_privacy;
@@ -392,7 +393,7 @@ fn console_query(uri: &Uri) -> (QueryDirective, String, bool) {
 fn console_cookie_state(request: &Request<EdgeBody>) -> ConsoleCookieState {
     let mut state = ConsoleCookieState::default();
     for value in request.headers().get_all(header::COOKIE) {
-        let Ok(value) = value.to_str() else {
+        let Some(value) = cookie_field_text(value) else {
             continue;
         };
         for cookie in value.split(';') {
@@ -412,13 +413,13 @@ fn console_cookie_state(request: &Request<EdgeBody>) -> ConsoleCookieState {
 
 fn sanitize_console_cookie(request: &mut Request<EdgeBody>) {
     // The rebuilt field keeps only UTF-8 values, so a non-UTF-8 field never reaches
-    // `EdgeZero`, which would drop it at dispatch with this warning. The value is
-    // never logged.
+    // `EdgeZero`, which would drop it at dispatch with this warning. A UTF-8 field
+    // with non-ASCII cookie values is kept whole. The value is never logged.
     if request
         .headers()
         .get_all(header::COOKIE)
         .iter()
-        .any(|value| value.to_str().is_err())
+        .any(|value| cookie_field_text(value).is_none())
     {
         log::warn!("dropping non-UTF-8 outbound request header: cookie");
     }
@@ -426,7 +427,7 @@ fn sanitize_console_cookie(request: &mut Request<EdgeBody>) {
         .headers()
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .filter_map(cookie_field_text)
         .flat_map(|value| value.split(';'))
         .map(str::trim)
         .filter(|cookie| match cookie.split_once('=') {

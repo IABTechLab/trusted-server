@@ -413,12 +413,9 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
-    // Trace lifecycle, identity capture, admitted request hooks, EC route
-    // consent reporting, merging `ortb2.user.ext.eids` into the auction EIDs and
-    // skipping the trustedServer bid and request while the auction is off,
-    // plus final identity deduplication, keep the shim below 70 KB. Importing
-    // the separate Prebid runtime (above 200 KB) must fail this guard.
-    expect(shimCode.length).toBeLessThan(70_000);
+    // The shim includes the CMP reporter for the SharedID consent hash.
+    // Keep it below 72 KB to catch accidental imports of the separate runtime.
+    expect(shimCode.length).toBeLessThan(72_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 

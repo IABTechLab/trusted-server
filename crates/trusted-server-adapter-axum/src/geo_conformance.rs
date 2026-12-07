@@ -164,40 +164,46 @@ impl Server {
             let store = store.clone();
             let ready = Arc::new(AtomicBool::new(false));
             let observed_ready = Arc::clone(&ready);
-            let worker = thread::spawn(move || {
-                let policy = ProtectedCloudFrontAlb::new(
-                    [if source == Source::Untrusted {
-                        "192.0.2.1/32"
-                    } else {
-                        "127.0.0.1/32"
-                    }],
-                    "x-example-origin-credential",
-                )
-                .expect("should validate protected fixture peer");
-                let selection = match source {
-                    Source::Located | Source::Untrusted => {
-                        NativeGeoSelection::CloudFront { policy }
-                    }
-                    Source::Unselected => NativeGeoSelection::Off,
-                    Source::Error => NativeGeoSelection::Supplied {
-                        policy,
-                        id: GeoProviderId::new("example-failure")
-                            .expect("should name failure provider"),
-                        provider: Arc::new(FailedProvider),
-                    },
-                };
-                let options = AxumRunOptions::new(address)
-                    .expect("should build explicit native options")
-                    .with_geo(selection);
-                run_app_with_options_and_initializer::<FixtureHooks, _, _>(
-                    options,
-                    async move {
-                        let _ = stopped.await;
-                    },
-                    move |app, _| initialize_fixture(app, store, captured, observed_ready),
-                )
-                .map_err(|error| error.to_string())
-            });
+            // The managed runtime normally runs on the process main thread.
+            // Give its debug-build auction path the same stack space on Linux.
+            let worker = thread::Builder::new()
+                .name("geo-consent-server".to_owned())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let policy = ProtectedCloudFrontAlb::new(
+                        [if source == Source::Untrusted {
+                            "192.0.2.1/32"
+                        } else {
+                            "127.0.0.1/32"
+                        }],
+                        "x-example-origin-credential",
+                    )
+                    .expect("should validate protected fixture peer");
+                    let selection = match source {
+                        Source::Located | Source::Untrusted => {
+                            NativeGeoSelection::CloudFront { policy }
+                        }
+                        Source::Unselected => NativeGeoSelection::Off,
+                        Source::Error => NativeGeoSelection::Supplied {
+                            policy,
+                            id: GeoProviderId::new("example-failure")
+                                .expect("should name failure provider"),
+                            provider: Arc::new(FailedProvider),
+                        },
+                    };
+                    let options = AxumRunOptions::new(address)
+                        .expect("should build explicit native options")
+                        .with_geo(selection);
+                    run_app_with_options_and_initializer::<FixtureHooks, _, _>(
+                        options,
+                        async move {
+                            let _ = stopped.await;
+                        },
+                        move |app, _| initialize_fixture(app, store, captured, observed_ready),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .expect("should start the geo consent fixture server");
             let mut server = Self {
                 address,
                 stop: Some(stop),

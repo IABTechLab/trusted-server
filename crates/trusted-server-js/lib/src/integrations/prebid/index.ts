@@ -36,6 +36,7 @@ import { getActiveTraceCollector, prepareTraceAuctionRequest } from '../../trace
 import { createTracePending, type TracePendingHandle } from '../../trace/pending';
 
 import { installEcRouteClient, validEcRoute } from './ec_route';
+import { installSharedIdHashReporter } from './sharedid_hash';
 import { mergeIdentityMirror, readMirror, type MirrorEid } from './identity';
 import { deduplicateBidderEids, deduplicatePbsEids } from './identity_dedup';
 import { installNativeIdCapture } from './native_capture';
@@ -211,6 +212,7 @@ interface InjectedPrebidConfig {
   managedUserIds?: InjectedManagedUserId[];
   /** Same-origin EC route path; consent reporting stays off without it. */
   ecRoute?: string;
+  sharedIdHashRoute?: string;
   /** False when `[auction].enabled` is off. Absent means on. */
   auctionEnabled?: boolean;
 }
@@ -1928,6 +1930,25 @@ function readConfiguredOrtb2Eids(): unknown {
   }
 }
 
+/** Checks Prebid's first-party opt-out marker, including an empty value. */
+function prebidIdsOptedOut(): boolean {
+  try {
+    if (
+      document.cookie.split(';').some((part) => part.trimStart().startsWith('_pbjs_id_optout='))
+    ) {
+      return true;
+    }
+  } catch {
+    // Cookie access can be blocked in an embedded document.
+  }
+  try {
+    return window.localStorage.getItem('_pbjs_id_optout') !== null;
+  } catch {
+    // Local storage may be unavailable even when cookies work.
+    return false;
+  }
+}
+
 /**
  * Collects the EIDs to forward to `/auction` and the `ts-eids` cookie.
  *
@@ -2388,10 +2409,20 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   // copy it into the cookie in both modes (SID-2).
   syncPubcidOptOut();
   document.addEventListener('visibilitychange', syncPubcidOptOut);
+  const hashPath = validEcRoute(injected?.sharedIdHashRoute, window.location);
+  const hashReporter =
+    hashPath && typeof window.fetch === 'function'
+      ? installSharedIdHashReporter(hashPath, pbjs, () => {
+          const consent = pbjs.getConfig('consentManagement');
+          if (!isRecord(consent)) return undefined;
+          const tcf = hasNamespacedConsentManagement(consent) ? consent.gdpr : consent;
+          return isRecord(tcf) ? tcf : undefined;
+        })
+      : undefined;
   const ecRoutePath = validEcRoute(injected?.ecRoute, window.location);
   const ecRoute =
     ecRoutePath && typeof window.fetch === 'function'
-      ? installEcRouteClient(ecRoutePath, syncPubcidOptOut)
+      ? installEcRouteClient(ecRoutePath, syncPubcidOptOut, hashReporter?.refresh)
       : undefined;
 
   if (injected?.mode === 'identity') {
@@ -2458,6 +2489,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       syncPrebidEidsCookie(true);
       syncPubcidOptOut();
       ecRoute?.discover();
+      hashReporter?.discover();
     });
     recordUserIdModuleDiagnostics();
     return pbjs;
@@ -2560,8 +2592,9 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       log.debug('[tsjs-prebid] buildRequests', { count: validBidRequests.length });
       const requestScopedBidRequests = [...validBidRequests];
       const hasUserIdApi = typeof pbjs.getUserIdsAsEids === 'function';
-      const auctionEids = collectAuctionEids();
-      if (hasUserIdApi && !auctionEids) {
+      const optedOut = prebidIdsOptedOut();
+      const auctionEids = optedOut ? undefined : collectAuctionEids();
+      if (optedOut || (hasUserIdApi && !auctionEids)) {
         clearPrebidEidsCookie();
       }
       const payload = buildAdRequest(validBidRequests, { eids: auctionEids });
@@ -3161,7 +3194,11 @@ const EID_COOKIE_MAX_AGE = 86400;
 
 /** Clears any previously persisted Prebid EIDs cookie. */
 function clearPrebidEidsCookie(): void {
-  document.cookie = `${EID_COOKIE_NAME}=; Path=/; Secure; SameSite=Lax; Max-Age=0`;
+  try {
+    document.cookie = `${EID_COOKIE_NAME}=; Path=/; Secure; SameSite=Lax; Max-Age=0`;
+  } catch {
+    // A browser that blocks cookie writes can still send an ID-free auction.
+  }
 }
 
 /**
@@ -3241,7 +3278,7 @@ function syncPrebidEidsCookie(identityCapture = false): void {
     if (!identityCapture || currentValue() !== undefined) clearPrebidEidsCookie();
   };
   try {
-    const eids = collectAuctionEids(identityCapture);
+    const eids = prebidIdsOptedOut() ? undefined : collectAuctionEids(identityCapture);
     const payload = eids ? fitAuctionEidsToCookie(eids) : undefined;
     if (!payload) {
       clearStale();

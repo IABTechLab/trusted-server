@@ -148,6 +148,142 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('SharedID companion refresh after the CMP reports', () => {
+  it('waits for a late CMP and retries an unconfirmed GET after reconciliation', async () => {
+    await install({ mode: 'identity', sharedIdHashRoute: '/_ts/api/v1/ec' });
+    expect(window.fetch).not.toHaveBeenCalled();
+    const cmp = tcfCmp();
+    page.__tcfapi = cmp.api;
+    document.dispatchEvent(new Event('visibilitychange'));
+    cmp.emit({ gdprApplies: false });
+    expect(vi.mocked(window.fetch).mock.calls[0][1]?.headers).toEqual({ 'X-TS-Prebid-TCF': '0' });
+    calls[0].resolve(new Response(null, { status: 204 }));
+    await settle();
+    document.dispatchEvent(new Event('ts-sourcepoint-consent-confirmed'));
+    expect(calls).toHaveLength(2);
+    cmp.emit({ gdprApplies: false, tcString: '' });
+    calls[1].resolve(new Response(null, { status: 204 }));
+    await settle();
+    expect(vi.mocked(window.fetch).mock.calls[2][1]?.headers).toEqual({ 'X-TS-Prebid-TCF': '0:' });
+    page.__tcfapi = tcfCmp().api;
+    window.dispatchEvent(new Event('pageshow'));
+    calls[2].resolve(new Response(null, { status: 204 }));
+    await settle();
+    expect(calls).toHaveLength(3);
+  });
+
+  it.each([true, false])(
+    'uses the publisher static TCF configuration (namespaced=%s)',
+    async (namespaced) => {
+      const cmp = tcfCmp();
+      page.__tcfapi = cmp.api;
+      const config = {
+        cmpApi: 'static',
+        consentData: { getTCData: { gdprApplies: false, tcString: 'CPa.AA' } },
+      };
+      prebid.getConfig.mockImplementation((key) =>
+        key === 'consentManagement' ? (namespaced ? { gdpr: config } : config) : undefined
+      );
+      await install({ mode: 'identity', sharedIdHashRoute: '/_ts/api/v1/ec' });
+      cmp.emit(granted);
+      expect(window.fetch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(window.fetch).mock.calls[0][1]?.headers).toEqual({
+        'X-TS-Prebid-TCF': '0:CPa.AA',
+      });
+    }
+  );
+
+  it('keeps the TCF observation actually used for bidding across page rediscovery', async () => {
+    prebid.getConfig.mockImplementation((key) =>
+      key === 'consentManagement'
+        ? { gdpr: { cmpApi: 'static', consentData: { gdprApplies: false, tcString: 'CPa.AA' } } }
+        : undefined
+    );
+    await install({ mode: 'identity', sharedIdHashRoute: '/_ts/api/v1/ec' });
+    calls[0].resolve(
+      new Response(null, { status: 204, headers: { 'X-TS-Prebid-Hash': 'confirmed' } })
+    );
+    await settle();
+    const events = prebid.onEvent.mock.calls as unknown as [string, (request: unknown) => void][];
+    for (const [name, callback] of events) {
+      if (name === 'bidRequested')
+        callback({ gdprConsent: { gdprApplies: true, consentString: 'CPa.AA' } });
+    }
+    expect(vi.mocked(window.fetch).mock.calls[1][1]?.headers).toEqual({
+      'X-TS-Prebid-TCF': '1:CPa.AA',
+    });
+    calls[1].resolve(
+      new Response(null, { status: 204, headers: { 'X-TS-Prebid-Hash': 'confirmed' } })
+    );
+    await settle();
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(calls).toHaveLength(2);
+  });
+
+  it('defers an enabled TCF handler when its timeout exposes no GDPR metadata', async () => {
+    prebid.getConfig.mockImplementation((key) =>
+      key === 'consentManagement' ? { gdpr: { cmpApi: 'iab' } } : undefined
+    );
+    Object.assign(prebid, {
+      installedModules: ['consentManagementTcf'],
+      getConsentMetadata: () => ({ gdpr: undefined }),
+    });
+    await install({ mode: 'identity', sharedIdHashRoute: '/_ts/api/v1/ec' });
+    for (const [name, callback] of vi.mocked(prebid.onEvent).mock.calls as unknown as [
+      string,
+      () => void,
+    ][]) {
+      if (name === 'auctionInit') callback();
+    }
+    expect(window.fetch).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing TCF handler only for a known bundle without the module', async () => {
+    Object.assign(prebid, { installedModules: ['userId', 'sharedIdSystem'] });
+    await install({ mode: 'identity', sharedIdHashRoute: '/_ts/api/v1/ec' });
+    expect(vi.mocked(window.fetch).mock.calls[0][1]?.headers).toEqual({
+      'X-TS-Prebid-TCF': 'none',
+    });
+  });
+
+  it.each(['identity', 'auction'])(
+    'serializes scope changes for the same TC string in %s mode',
+    async (mode) => {
+      const cmp = tcfCmp();
+      page.__tcfapi = cmp.api;
+      await install({ mode, sharedIdHashRoute: '/_ts/api/v1/ec' });
+      expect(window.fetch).not.toHaveBeenCalled();
+      cmp.emit(granted);
+      cmp.emit({ ...granted, gdprApplies: false });
+      expect(window.fetch).toHaveBeenCalledTimes(1);
+      expect(window.fetch).toHaveBeenNthCalledWith(
+        1,
+        window.location.origin + '/_ts/api/v1/ec',
+        expect.objectContaining({
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { 'X-TS-Prebid-TCF': '1:CPa.AA' },
+        })
+      );
+      calls[0].resolve(
+        new Response(null, { status: 204, headers: { 'X-TS-Prebid-Hash': 'confirmed' } })
+      );
+      await settle();
+      expect(window.fetch).toHaveBeenNthCalledWith(
+        2,
+        window.location.origin + '/_ts/api/v1/ec',
+        expect.objectContaining({ method: 'GET', headers: { 'X-TS-Prebid-TCF': '0:CPa.AA' } })
+      );
+      calls[1].resolve(
+        new Response(null, { status: 204, headers: { 'X-TS-Prebid-Hash': 'confirmed' } })
+      );
+      await settle();
+      cmp.emit({ ...granted, gdprApplies: false });
+      expect(window.fetch).toHaveBeenCalledTimes(2);
+    }
+  );
+});
+
 describe('EC route consent reporting through the Prebid integration', () => {
   it.each(['identity', 'auction'])(
     'makes no route call without an injected route in %s mode',

@@ -28,7 +28,7 @@ export interface QueueEntry {
 const TC_STRING = /^[A-Za-z0-9._-]+$/;
 
 function sendableTcf(reading: TcfReading | undefined): boolean {
-  return !!reading && (!reading.gdprApplies || TC_STRING.test(reading.tcString));
+  return !!reading && (!reading.gdprApplies || TC_STRING.test(reading.tcString ?? ''));
 }
 
 function sendableGpp(reading: GppReading | undefined): reading is GppReading {
