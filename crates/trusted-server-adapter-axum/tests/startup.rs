@@ -409,6 +409,13 @@ impl ServerFixture {
             diagnostic.contains(expected),
             "should explain startup failure: {diagnostic}"
         );
+        // A parallel test's server on the dropped reservation could have
+        // answered the probes above; only this child's ready event shows that
+        // it held the listener.
+        assert!(
+            diagnostic.contains(READY_EVENT),
+            "should serve the failure router from this child's own listener: {diagnostic}"
+        );
         assert_no_secrets(&diagnostic);
         diagnostic
     }
