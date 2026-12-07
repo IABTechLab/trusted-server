@@ -1,21 +1,26 @@
 use core::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use async_trait::async_trait;
 use edgezero_adapter_axum::context::AxumRequestContext;
-use edgezero_core::app::{App, Hooks};
+use edgezero_adapter_axum::diagnostics::NativeIngressMetadata;
+use edgezero_core::PreDispatchRequest;
+use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
 use edgezero_core::http::{
     HandlerFuture, HeaderValue, Method, Request, RequestParts, Response, StatusCode, header,
 };
+use edgezero_core::middleware::{Middleware, Next};
 use edgezero_core::outbound::ResponseDecoding;
-use edgezero_core::router::{RouterBuilder, RouterService};
+use edgezero_core::router::{PreDispatchHook, RouterBuilder, RouterService};
 use error_stack::Report;
 use trusted_server_core::auction::endpoints::handle_auction;
 use trusted_server_core::auction::{
     AuctionOrchestrator, build_orchestrator_with_plan, compile_auction_plan,
 };
 use trusted_server_core::cache_policy::EdgeCacheHeader;
+use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 use trusted_server_core::ec::EcContext;
 use trusted_server_core::ec::admin::{
     admin_ec_lookup_not_supported, deny_admin_diagnostic_fallback, handle_admin_eids_lookup,
@@ -24,7 +29,7 @@ use trusted_server_core::ec::batch_sync::answer_batch_sync_locally;
 use trusted_server_core::ec::identify::answer_identify_locally;
 use trusted_server_core::ec::registry::PartnerRegistry;
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
-use trusted_server_core::error::{TrustedServerError, http_error, startup_error};
+use trusted_server_core::error::{TrustedServerError, http_error};
 use trusted_server_core::integrations::{IntegrationRegistry, ProxyDispatchInput};
 use trusted_server_core::proxy::{
     handle_first_party_click, handle_first_party_proxy, handle_first_party_proxy_rebuild,
@@ -39,15 +44,12 @@ use trusted_server_core::request_signing::{
     handle_trusted_server_discovery, handle_verify_signature,
 };
 use trusted_server_core::settings::Settings;
-use trusted_server_core::settings_data::{
-    default_config_key, default_config_store_name, get_settings_from_config_store,
-};
 
 use trusted_server_core::platform::{ClientInfo, HttpClient, RuntimeServices};
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware};
-use crate::platform::{AxumPlatformConfigStore, AxumPlatformSecretStore, build_runtime_services};
+use crate::platform::{apply_native_ingress, build_runtime_services};
 
 // ---------------------------------------------------------------------------
 // AppState
@@ -55,29 +57,10 @@ use crate::platform::{AxumPlatformConfigStore, AxumPlatformSecretStore, build_ru
 
 /// Application state built once at startup and shared across all requests.
 pub struct AppState {
-    settings: Arc<Settings>,
+    pub(crate) settings: Arc<Settings>,
     orchestrator: Arc<AuctionOrchestrator>,
     registry: Arc<IntegrationRegistry>,
     services: Option<RuntimeServices>,
-}
-
-/// Build the application state, loading settings and constructing all per-application components.
-///
-/// # Errors
-///
-/// Returns an error when settings, the auction orchestrator, or the integration
-/// registry fail to initialise.
-fn build_state() -> Result<Arc<AppState>, Report<TrustedServerError>> {
-    let store_name = default_config_store_name();
-    let config_key = default_config_key();
-    let settings = get_settings_from_config_store(
-        &AxumPlatformConfigStore,
-        &AxumPlatformSecretStore,
-        &store_name,
-        &config_key,
-        &trusted_server_core::settings_data::default_secret_store_name(),
-    )?;
-    build_state_with_settings(settings)
 }
 
 /// Build the application state from explicit settings.
@@ -86,7 +69,7 @@ fn build_state() -> Result<Arc<AppState>, Report<TrustedServerError>> {
 ///
 /// Returns an error when the auction orchestrator or the integration
 /// registry fail to initialise.
-fn build_state_with_settings(
+pub(crate) fn build_state_with_settings(
     settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
     build_state_with_services(settings, None)
@@ -109,10 +92,17 @@ fn build_state_with_services(
 }
 
 impl AppState {
+    pub(crate) fn from_request(ctx: &RequestContext) -> Result<Arc<Self>, EdgeError> {
+        ctx.extensions().get::<Arc<Self>>().cloned().ok_or_else(|| {
+            EdgeError::service_unavailable("Trusted Server application state is not initialized")
+        })
+    }
+
     fn services_for_request(&self, ctx: &RequestContext) -> Result<RuntimeServices, EdgeError> {
-        self.services
-            .clone()
-            .map_or_else(|| build_runtime_services(ctx), Ok)
+        if let Some(services) = &self.services {
+            return Ok(services.clone());
+        }
+        build_runtime_services(ctx)
     }
 }
 
@@ -137,17 +127,15 @@ fn legacy_admin_alias_denied() -> Response {
 // Shared handler executor
 // ---------------------------------------------------------------------------
 
-async fn execute_handler<F, Fut>(
-    state: Arc<AppState>,
-    ctx: RequestContext,
-    handler: F,
-) -> Result<Response, EdgeError>
+async fn execute_handler<F, Fut>(ctx: RequestContext, handler: F) -> Result<Response, EdgeError>
 where
     F: FnOnce(Arc<AppState>, RuntimeServices, Request) -> Fut,
     Fut: Future<Output = Result<Response, Report<TrustedServerError>>>,
 {
+    let state = AppState::from_request(&ctx)?;
     let services = state.services_for_request(&ctx)?;
     let mut req = ctx.into_request()?;
+    apply_native_ingress(&mut req)?;
     if let Err(error) = trusted_server_core::integrations::gpt_diagnostics::prepare_request(
         &state.settings,
         &mut req,
@@ -270,16 +258,11 @@ async fn dispatch_fallback(
     owner.attach(response).map_err(publisher_owner_error)
 }
 
-fn fallback_handler(
-    state: Arc<AppState>,
-) -> impl Fn(RequestContext) -> HandlerFuture + Clone + Send + Sync + 'static {
+fn fallback_handler() -> impl Fn(RequestContext) -> HandlerFuture + Clone + Send + Sync + 'static {
     move |ctx: RequestContext| {
-        let state = Arc::clone(&state);
-        Box::pin(execute_handler(
-            state,
-            ctx,
-            |state, services, req| async move { dispatch_fallback(&state, &services, req).await },
-        ))
+        Box::pin(execute_handler(ctx, |state, services, req| async move {
+            dispatch_fallback(&state, &services, req).await
+        }))
     }
 }
 
@@ -455,13 +438,10 @@ fn named_routes() -> [NamedRoute; 19] {
 }
 
 fn named_route_handler(
-    state: Arc<AppState>,
     handler: NamedRouteHandler,
 ) -> impl Fn(RequestContext) -> HandlerFuture + Clone + Send + Sync + 'static {
     move |ctx: RequestContext| {
-        let state = Arc::clone(&state);
         Box::pin(execute_handler(
-            state,
             ctx,
             move |state, services, req| async move {
                 match handler {
@@ -488,9 +468,8 @@ fn named_route_handler(
                         Ok(resp)
                     }
                     NamedRouteHandler::AdminNotSupported => {
-                        // Config/secret-store writes are backed by read-only env vars on the
-                        // Axum dev server. Returning 501 is clearer than failing on the first
-                        // store write.
+                        // Native snapshots are immutable. Returning 501 is clearer
+                        // than failing on the first management write.
                         let body = edgezero_core::body::Body::from(
                             "Admin key management is not supported on the Axum dev server.\n\
                              Use the Fastly adapter (via Viceroy or deployed) to rotate or deactivate keys.\n",
@@ -591,12 +570,67 @@ fn publisher_fallback_methods() -> [Method; 7] {
     ]
 }
 
+/// Only explicit-settings test routers capture state. Production state is
+/// inserted into the framework App by the prepared-store initializer.
+struct ExplicitStateMiddleware(Arc<AppState>);
+
+#[async_trait(?Send)]
+impl Middleware for ExplicitStateMiddleware {
+    async fn handle(&self, mut ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        ctx.extensions_mut().insert(Arc::clone(&self.0));
+        next.run(ctx).await
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TrustedServerApp
 // ---------------------------------------------------------------------------
 
 /// `EdgeZero` [`Hooks`] implementation for the Trusted Server application.
 pub struct TrustedServerApp;
+
+type TraceBinding = Arc<OnceLock<TracePreDispatchHook>>;
+type ForwarderBinding = Arc<OnceLock<Arc<Settings>>>;
+
+struct NativeTraceHook(TraceBinding);
+
+#[async_trait(?Send)]
+impl PreDispatchHook for NativeTraceHook {
+    async fn handle(
+        &self,
+        request: &mut PreDispatchRequest,
+    ) -> Result<Option<Response>, EdgeError> {
+        let hook = self.0.get().ok_or_else(|| {
+            EdgeError::service_unavailable("native trace settings are not initialized")
+        })?;
+        hook.handle(request).await
+    }
+}
+
+fn configured_trace(state: &Arc<AppState>) -> TracePreDispatchHook {
+    let metadata_state = Arc::clone(state);
+    TracePreDispatchHook::new(
+        Arc::clone(&state.settings),
+        Arc::new(move |request| trace_metadata(&metadata_state, request)),
+    )
+}
+
+pub(crate) fn install_native_state(app: &mut App, state: Arc<AppState>) -> Result<(), EdgeError> {
+    let binding = app.state::<TraceBinding>().ok_or_else(|| {
+        EdgeError::validation("native trace binding is missing from the application router")
+    })?;
+    binding
+        .set(configured_trace(&state))
+        .map_err(|_| EdgeError::validation("native trace settings are already initialized"))?;
+    let forwarder_binding = app.state::<ForwarderBinding>().ok_or_else(|| {
+        EdgeError::validation("native forwarder binding is missing from the application router")
+    })?;
+    forwarder_binding
+        .set(Arc::clone(&state.settings))
+        .map_err(|_| EdgeError::validation("native forwarder settings are already initialized"))?;
+    app.insert_state(state);
+    Ok(())
+}
 
 impl Hooks for TrustedServerApp {
     fn configure(app: &mut App) -> Result<(), EdgeError> {
@@ -608,21 +642,32 @@ impl Hooks for TrustedServerApp {
     }
 
     fn routes() -> Result<RouterService, EdgeError> {
-        let state = build_state().map_err(|report| {
-            log::error!("{report:?}");
-            startup_error(&report)
-        })?;
+        Ok(router_builder(None, None).build())
+    }
 
-        Ok(router_builder(&state).build())
+    fn stores() -> StoresMetadata {
+        StoresMetadata {
+            config: Some(StoreMetadata {
+                default: DEFAULT_CONFIG_STORE_ID,
+                ids: &[DEFAULT_CONFIG_STORE_ID],
+            }),
+            secrets: Some(StoreMetadata {
+                default: DEFAULT_SECRET_STORE_ID,
+                ids: &[DEFAULT_SECRET_STORE_ID],
+            }),
+            kv: None,
+        }
     }
 }
 
 impl TrustedServerApp {
     /// Build the full application router from explicit settings.
     ///
-    /// Testing seam: integration tests use this to drive the router with
-    /// known-good settings instead of the baked `get_settings()` result,
-    /// whose embedded placeholder secrets fail validation by design.
+    /// Testing seam with read-only empty prepared store snapshots (no env
+    /// fallback) and request-scoped outbound HTTP. Tests needing deterministic
+    /// outbound clients or custom store/geo services should use
+    /// [`Self::routes_with_settings_and_outbound_client`] or
+    /// [`Self::routes_with_settings_and_services`].
     ///
     /// # Errors
     ///
@@ -632,7 +677,8 @@ impl TrustedServerApp {
         settings: Settings,
     ) -> Result<RouterService, Report<TrustedServerError>> {
         let state = build_state_with_settings(settings)?;
-        Ok(router_builder(&state).build())
+        let trace = configured_trace(&state);
+        Ok(router_builder(Some(state), Some(trace)).build())
     }
 
     /// Build the full application router from explicit settings, with `client`
@@ -659,7 +705,10 @@ impl TrustedServerApp {
         client: HttpClient,
     ) -> Result<RouterService, Report<TrustedServerError>> {
         let state = build_state_with_settings(settings)?;
-        Ok(router_builder(&state).with_state(client).build())
+        let trace = configured_trace(&state);
+        Ok(router_builder(Some(state), Some(trace))
+            .with_state(client)
+            .build())
     }
 
     /// Build the full router with explicit settings and runtime services.
@@ -686,41 +735,55 @@ impl TrustedServerApp {
     ) -> Result<RouterService, Report<TrustedServerError>> {
         let client = services.outbound_client().clone();
         let state = build_state_with_services(settings, Some(services))?;
-        Ok(router_builder(&state).with_state(client).build())
+        let trace = configured_trace(&state);
+        Ok(router_builder(Some(state), Some(trace))
+            .with_state(client)
+            .build())
     }
 }
 
-/// Registers every route, middleware, and hook for `state` on a router builder.
-fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
-    let fallback = fallback_handler(Arc::clone(state));
-    let trace_state = Arc::clone(state);
-    let forwarder_settings = Arc::clone(&state.settings);
+/// Registers every route, middleware, and hook on a router builder.
+fn router_builder(
+    state: Option<Arc<AppState>>,
+    trace_hook: Option<TracePreDispatchHook>,
+) -> RouterBuilder {
+    let fallback = fallback_handler();
+    let trace = Arc::new(match trace_hook {
+        Some(hook) => OnceLock::from(hook),
+        None => OnceLock::new(),
+    });
+    let forwarder_binding = Arc::new(match state.as_ref() {
+        Some(state) => OnceLock::from(Arc::clone(&state.settings)),
+        None => OnceLock::new(),
+    });
+    let forwarder_for_head = Arc::clone(&forwarder_binding);
 
     let mut router = RouterService::builder()
         .received_head_preparer(move |headers, extensions| {
-            if extensions
-                .get::<trusted_server_core::forwarder::ForwarderPreparation>()
-                .is_none()
+            if let Some(settings) = forwarder_for_head.get()
+                && extensions
+                    .get::<trusted_server_core::forwarder::ForwarderPreparation>()
+                    .is_none()
             {
                 extensions.insert(
                     trusted_server_core::forwarder::ForwarderPreparation::capture(
-                        headers,
-                        &forwarder_settings,
+                        headers, settings,
                     ),
                 );
             }
         })
-        .pre_dispatch_hook_arc(Arc::new(TracePreDispatchHook::new(
-            Arc::clone(&state.settings),
-            Arc::new(move |request| trace_metadata(&trace_state, request)),
-        )))
-        // Outermost middleware: strips the configured trusted-client-IP
-        // headers before anything else sees the request. Must stay first —
-        // any middleware registered ahead of it would observe the
-        // shared-secret authentication header.
-        .middleware(SanitizeRequestMiddleware::new(Arc::clone(&state.settings)))
-        .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
-        .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
+        .pre_dispatch_hook(NativeTraceHook(Arc::clone(&trace)));
+    if let Some(state) = state {
+        router = router
+            .middleware(ExplicitStateMiddleware(state))
+            .with_state(Arc::new(crate::startup::NativeStoreSnapshot::empty()));
+    }
+    // The test-only injector observes no headers. Sanitation remains the first
+    // request-processing middleware so trust credentials cannot leak inward.
+    router = router
+        .middleware(SanitizeRequestMiddleware::from_request())
+        .middleware(FinalizeResponseMiddleware::from_request())
+        .middleware(AuthMiddleware::from_request());
 
     router = router.route("/health", Method::GET, |_ctx: RequestContext| async {
         Ok::<Response, EdgeError>(
@@ -737,7 +800,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             router = router.route(
                 route.path,
                 method.clone(),
-                named_route_handler(Arc::clone(state), route.handler),
+                named_route_handler(route.handler),
             );
         }
         for method in publisher_fallback_methods() {
@@ -752,7 +815,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         router = router.route("/{*rest}", method, fallback.clone());
     }
 
-    router
+    router.with_state(trace).with_state(forwarder_binding)
 }
 
 fn trace_metadata(state: &AppState, request: &RequestParts) -> TraceMetadata {
@@ -766,13 +829,24 @@ fn trace_metadata(state: &AppState, request: &RequestParts) -> TraceMetadata {
         });
         return TraceMetadata { client_info, geo };
     }
-    TraceMetadata {
-        client_info: ClientInfo {
-            client_ip: request
+    native_trace_metadata(request)
+}
+
+fn native_trace_metadata(request: &edgezero_core::http::RequestParts) -> TraceMetadata {
+    let client_ip = request
+        .extensions
+        .get::<NativeIngressMetadata>()
+        .map(NativeIngressMetadata::effective_client)
+        .unwrap_or_else(|| {
+            request
                 .extensions
                 .get::<AxumRequestContext>()
                 .and_then(|context| context.remote_addr)
-                .map(|peer| peer.ip()),
+                .map(|peer| peer.ip())
+        });
+    TraceMetadata {
+        client_info: ClientInfo {
+            client_ip,
             ..ClientInfo::default()
         },
         geo: None,
