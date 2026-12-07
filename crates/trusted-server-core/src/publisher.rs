@@ -42,7 +42,7 @@ use sha2::Digest as _;
 use web_time::Instant;
 
 use crate::auction::endpoints::{
-    bidder_ec_id, drop_vendor_denied_client_eids, merge_auction_eids, resolve_auction_eids,
+    bidder_ec_id, filter_client_eids_by_provider_policy, merge_auction_eids, resolve_auction_eids,
     resolve_client_auction_eids,
 };
 use crate::auction::formats::sanitize_publisher_page_url;
@@ -63,9 +63,9 @@ use crate::cache_policy::{
     CachePolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
 };
 use crate::consent::{consent_allows_server_side_auction, gate_eids_by_consent};
-use crate::constants::{COOKIE_TS_EIDS, HEADER_X_COMPRESS_HINT};
-use crate::cookies::handle_request_cookies;
+use crate::constants::{COOKIE_TS_EIDS, COOKIE_TS_EIDS_MIRROR, HEADER_X_COMPRESS_HINT};
 use crate::cookies::template_cache_policy::{TemplateCookieDecision, evaluate_cookie_policy};
+use crate::cookies::{handle_request_cookies, strip_cookie_by_name};
 use crate::creative_opportunities::{
     AdStackGateInput, AssemblyMode, CreativeOpportunitiesConfig, RuntimeAdStackExpected,
     evaluate_ad_stack_gate,
@@ -87,6 +87,7 @@ use crate::platform::{
     ClientInfo, GeoInfo, RuntimeServices, VarySpec, contains_publisher_esi_directive,
 };
 use crate::price_bucket::{PriceGranularity, price_bucket};
+use crate::reserved_path::reaches_reserved_path;
 use crate::response_header_rewrite::{OriginHeaderRewrite, rewrite_origin_urls_in_headers};
 use crate::response_privacy::{
     apply_inactive_ad_stack_browser_cache_policy, cache_control_forbids_shared_storage,
@@ -4451,13 +4452,73 @@ fn origin_fetch_error(error: EdgeError) -> Report<TrustedServerError> {
     )
 }
 
+/// Path of the namespace Trusted Server owns on every publisher host.
+const TRUSTED_SERVER_NAMESPACE: &[u8] = b"/_ts";
+
+/// Returns whether `path` is [`TRUSTED_SERVER_NAMESPACE`] itself or lies
+/// beneath it, in any form a later hop may act on.
+///
+/// The forms judged are the path as sent, its bounded percent-decodings and
+/// each with dot segments resolved and repeated slashes merged, so
+/// `/%5Fts/x`, `/_ts%252Fx`, `/x/../_ts/x` and `//_ts/x` all match. Publisher
+/// paths that only look similar, such as `/_tsx`, `/_ts-foo`, and
+/// `/articles/_ts/x`, do not.
+///
+/// Adapters use it to keep an unrouted namespace path, which
+/// [`handle_publisher_request`] answers locally, out of page-load work.
+///
+/// # Examples
+///
+/// ```
+/// use trusted_server_core::publisher::reaches_trusted_server_namespace;
+///
+/// assert!(reaches_trusted_server_namespace("/_ts/unknown"));
+/// assert!(reaches_trusted_server_namespace("/%5Fts/unknown"));
+/// assert!(reaches_trusted_server_namespace("/x/../_ts/unknown"));
+/// assert!(!reaches_trusted_server_namespace("/articles/_ts/x"));
+/// ```
+#[must_use]
+pub fn reaches_trusted_server_namespace(path: &str) -> bool {
+    reaches_reserved_path(path, is_trusted_server_namespace)
+}
+
+/// Returns whether `path`, as given, is [`TRUSTED_SERVER_NAMESPACE`] itself or
+/// lies beneath it.
+fn is_trusted_server_namespace(path: &[u8]) -> bool {
+    path.strip_prefix(TRUSTED_SERVER_NAMESPACE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+}
+
+/// Builds the local `404` for a `/_ts/` path that no route handles.
+fn unrouted_namespace_response() -> Response<EdgeBody> {
+    let body = serde_json::json!({ "error": "not found" }).to_string();
+    let mut response = Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(EdgeBody::from(body))
+        .expect("should build the unrouted namespace response");
+    enforce_terminal_private_cache_privacy(&mut response);
+    response
+}
+
 /// Proxies requests to the publisher's origin server.
+///
+/// Trusted Server owns the `/_ts/` namespace: a request for a `/_ts/` path
+/// that no route handles is answered locally on every adapter and never
+/// reaches the publisher origin. Such a path, matched on its percent-decoded
+/// form, returns the local `404` without dispatching an auction, reading the
+/// template cache, or contacting the origin. Adapters check
+/// [`reaches_trusted_server_namespace`] before this call too, so such a path
+/// also skips navigation identity work: no EC is prepared and no identity
+/// provider is called.
 ///
 /// Returns a [`PublisherResponse`] indicating how the response should be sent:
 /// - [`PublisherResponse::Stream`]: processable content with supported
 ///   encodings and no full-document buffering requirement
 /// - [`PublisherResponse::Buffered`]: non-processable content, unsupported
-///   encodings, `204/205`, or range-associated HTML, unmodified
+///   encodings, `204/205`, or range-associated HTML, unmodified, and the
+///   local `404` for an unrouted `/_ts/` path
 ///
 /// The response travels with the [`OutboundScopeOwner`] of its outbound work:
 /// the dispatched auction batch and the origin body. The owner is created
@@ -4482,6 +4543,12 @@ pub async fn handle_publisher_request(
     origin: PublisherOriginOptions,
 ) -> Result<(PublisherResponse, OutboundScopeOwner), Report<TrustedServerError>> {
     let owner = OutboundScopeOwner::response_body();
+    if reaches_trusted_server_namespace(req.uri().path()) {
+        return Ok((
+            PublisherResponse::Buffered(unrouted_namespace_response()),
+            owner,
+        ));
+    }
     auction
         .integration_registry
         .ensure_async_html_finish_allowed(settings)?;
@@ -4806,6 +4873,16 @@ pub async fn handle_publisher_request(
     // legacy path never sets it. Either way it is an internal edge signal that
     // must not leak to publisher backends.
     req.headers_mut().remove("fastly-ssl");
+    // `ts-eids` was already read from `cookie_jar` above. Unless the operator
+    // opts in, it stays out of the origin request so it cannot push the
+    // origin's `Cookie` header past its size limit (#1726).
+    if !settings.ec.forward_eids_cookie_to_origin {
+        strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS);
+    }
+    // The EID mirror is for page scripts only, and Trusted Server read it when
+    // it built the EC context, so it never reaches the origin, where it would
+    // add up to its full size to the origin's `Cookie` header.
+    strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS_MIRROR);
     // The template cache key is built here, before the request is consumed, because every field
     // is request-derived and this is the last point where the request is in hand.
     //
@@ -5707,7 +5784,7 @@ fn apply_auction_eids_and_device(
         targeting.partner_registry,
         targeting.ec_context,
     );
-    let client_eids = drop_vendor_denied_client_eids(
+    let client_eids = filter_client_eids_by_provider_policy(
         client_eids,
         targeting.partner_registry,
         targeting.kv_snapshot,
@@ -9593,94 +9670,94 @@ mod tests {
     }
 
     #[test]
-    fn navigation_and_page_bids_drop_opted_out_cookie_eids() {
-        // Arrange: both publisher dispatch paths use the same targeting helper.
-        for path_label in ["Server-side", "Page-bids"] {
-            let partners: Vec<crate::settings::EcPartner> =
-                ["ids.example.com", "other.example.com"]
-                    .iter()
-                    .map(|source| {
-                        serde_json::from_value(serde_json::json!({
-                            "name": source, "source_domain": source, "bidstream_enabled": true
-                        }))
-                        .expect("should build partner")
-                    })
-                    .collect();
-            let mut ec = create_test_settings().ec;
-            ec.partners = partners;
-            ec.identity_providers =
-                vec![toml::from_str(
-            "id = \"example-provider\"\nkind = \"test\"\nsources = [\"ids.example.com\"]"
-        ).expect("should parse provider")];
-            let registry =
-                PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
-            let cookie_eids = serde_json::json!([
-                {"source": "ids.example.com", "id": "owned-uid", "atype": 1},
-                {"source": "other.example.com", "id": "other-uid", "atype": 1}
-            ]);
-            let mut jar = CookieJar::new();
-            jar.add_original(
-                cookie::Cookie::build((
-                    COOKIE_TS_EIDS,
-                    base64::engine::general_purpose::STANDARD
-                        .encode(serde_json::to_vec(&cookie_eids).expect("should serialize")),
-                ))
-                .secure(true)
-                .build(),
-            );
-            let ec_id = format!("{}.navvnd", "a".repeat(64));
-            let ec_context = EcContext::new_for_test(
-                Some(ec_id.clone()),
-                ConsentContext {
-                    jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
-                    ..ConsentContext::default()
-                },
-            );
-            let mut entry = crate::ec::kv_types::KvEntry::tombstone(1);
-            entry.consent.ok = true;
-            entry.opt_outs.insert(
-                crate::ec::eid_types::ProviderId::new("example-provider"),
-                u64::MAX,
-            );
-            let snapshot = crate::ec::EcKvSnapshot::Present {
-                ec_id: ec_id.clone(),
-                entry: Box::new(entry),
-                generation: None,
-            };
-            let services = noop_services();
-            let mut auction_request = test_auction_request();
+    fn shared_auction_targeting_drops_opted_out_cookie_eids() {
+        // Exercise the shared targeting helper; route wiring has separate coverage.
+        let path_label = "Shared targeting";
+        let partners: Vec<crate::settings::EcPartner> = ["ids.example.com", "other.example.com"]
+            .iter()
+            .map(|source| {
+                serde_json::from_value(serde_json::json!({
+                    "name": source, "source_domain": source, "bidstream_enabled": true
+                }))
+                .expect("should build partner")
+            })
+            .collect();
+        let mut ec = create_test_settings().ec;
+        ec.partners = partners;
+        ec.identity_providers = vec![
+            toml::from_str(
+                "id = \"example-provider\"\nkind = \"test\"\nsources = [\"ids.example.com\"]",
+            )
+            .expect("should parse provider"),
+        ];
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        let cookie_eids = serde_json::json!([
+            {"source": "ids.example.com", "id": "owned-uid", "atype": 1},
+            {"source": "other.example.com", "id": "other-uid", "atype": 1}
+        ]);
+        let mut jar = CookieJar::new();
+        jar.add_original(
+            cookie::Cookie::build((
+                COOKIE_TS_EIDS,
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&cookie_eids).expect("should serialize")),
+            ))
+            .secure(true)
+            .build(),
+        );
+        let ec_id = format!("{}.navvnd", "a".repeat(64));
+        let ec_context = EcContext::new_for_test(
+            Some(ec_id.clone()),
+            ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..ConsentContext::default()
+            },
+        );
+        let mut entry = crate::ec::kv_types::KvEntry::tombstone(1);
+        entry.consent.ok = true;
+        entry.opt_outs.insert(
+            crate::ec::eid_types::ProviderId::new("example-provider"),
+            u64::MAX,
+        );
+        let snapshot = crate::ec::EcKvSnapshot::Present {
+            ec_id: ec_id.clone(),
+            entry: Box::new(entry),
+            generation: None,
+        };
+        let services = noop_services();
+        let mut auction_request = test_auction_request();
 
-            // Act
-            apply_auction_eids_and_device(
-                &mut auction_request,
-                &AuctionEidTargeting {
-                    cookie_jar: Some(&jar),
-                    sharedid_opted_out: false,
-                    ec_id: Some(&ec_id),
-                    kv_snapshot: &snapshot,
-                    partner_registry: Some(&registry),
-                    ec_context: &ec_context,
-                    services: &services,
-                    geo: None,
-                    path_label,
-                },
-            );
+        // Act
+        apply_auction_eids_and_device(
+            &mut auction_request,
+            &AuctionEidTargeting {
+                cookie_jar: Some(&jar),
+                sharedid_opted_out: false,
+                ec_id: Some(&ec_id),
+                kv_snapshot: &snapshot,
+                partner_registry: Some(&registry),
+                ec_context: &ec_context,
+                services: &services,
+                geo: None,
+                path_label,
+            },
+        );
 
-            // Assert
-            let sources: Vec<&str> = auction_request
-                .user
-                .eids
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .map(|eid| eid.source.as_str())
-                .collect();
-            assert_eq!(
-                sources,
-                vec!["other.example.com"],
-                "should drop remembered opt-out cookie EIDs on both publisher paths"
-            );
-        }
+        // Assert
+        let sources: Vec<&str> = auction_request
+            .user
+            .eids
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|eid| eid.source.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            vec!["other.example.com"],
+            "should drop remembered opt-out cookie EIDs from shared targeting"
+        );
     }
 
     #[test]
@@ -9697,7 +9774,11 @@ mod tests {
             .collect();
         let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
         assert!(
-            registry.mark_provider_owned("ids.example.com", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark the provider source"
         );
         let cookie_eids = serde_json::json!([
@@ -13275,6 +13356,80 @@ mod tests {
             assert_eq!(cold_decoded, warm_identity_body);
             assert_eq!(warm_gzip_decoded, warm_identity_body);
             assert_eq!(warm_brotli_decoded, warm_identity_body);
+        }
+
+        /// The `Cookie` fields the origin receives for a request carrying
+        /// `ts-eids` beside other first-party cookies.
+        async fn origin_cookies_with_eids_cookie(
+            forward_eids_cookie_to_origin: bool,
+        ) -> Vec<String> {
+            origin_cookies_for(
+                "session=1; ts-eids=W10; euconsent-v2=example",
+                forward_eids_cookie_to_origin,
+            )
+            .await
+        }
+
+        /// The `Cookie` fields the origin receives for a request carrying
+        /// `cookie`.
+        async fn origin_cookies_for(
+            cookie: &'static str,
+            forward_eids_cookie_to_origin: bool,
+        ) -> Vec<String> {
+            let stub = PublisherUpstream::new();
+            let cache = Arc::new(MemoryTemplateCache::default());
+            let mut settings = settings_with_mode("inline");
+            settings.ec.forward_eids_cookie_to_origin = forward_eids_cookie_to_origin;
+            let settings = Arc::new(settings);
+            let services = services(&stub, Arc::clone(&cache));
+            queue_shareable_html(&stub);
+            let mut request = navigation_request();
+            request
+                .headers_mut()
+                .insert(header::COOKIE, HeaderValue::from_static(cookie));
+
+            run(&settings, &services, request).await;
+
+            stub.origin_headers()
+                .first()
+                .expect("should send one origin request")
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(header::COOKIE.as_str()))
+                .map(|(_, value)| value.clone())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn origin_request_omits_eids_cookie_by_default() {
+            assert_eq!(
+                origin_cookies_with_eids_cookie(false).await,
+                vec!["session=1; euconsent-v2=example"],
+                "should strip ts-eids from the origin request and keep the other cookies"
+            );
+        }
+
+        #[tokio::test]
+        async fn origin_request_omits_the_eids_mirror_cookie_whatever_the_forwarding_setting() {
+            for forward_eids_cookie_to_origin in [false, true] {
+                assert_eq!(
+                    origin_cookies_for(
+                        "session=1; __Host-ts-eids-mirror=W10; euconsent-v2=example",
+                        forward_eids_cookie_to_origin,
+                    )
+                    .await,
+                    vec!["session=1; euconsent-v2=example"],
+                    "should strip the EID mirror cookie from the origin request"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn origin_request_keeps_eids_cookie_when_the_operator_opts_in() {
+            assert_eq!(
+                origin_cookies_with_eids_cookie(true).await,
+                vec!["session=1; ts-eids=W10; euconsent-v2=example"],
+                "should forward the Cookie header unchanged when forwarding is on"
+            );
         }
 
         #[tokio::test]
@@ -29166,6 +29321,217 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             graph
         }
 
+        #[tokio::test]
+        async fn auction_routes_expire_remembered_mirrors_through_shared_finalization() {
+            for path in ["/auction", "/_ts/page-bids?path=/2024/01/my-article/"] {
+                for active in [false, true] {
+                    let mut settings = settings_with_capturing_provider();
+                    settings.ec.partners = vec![
+                        serde_json::from_value(serde_json::json!({
+                            "name":"ID fixture","source_domain":"ids.example.com",
+                            "bidstream_enabled":true,"mirror_enabled":true
+                        }))
+                        .expect("should configure mirrored partner"),
+                    ];
+                    settings.ec.identity_providers = vec![
+                        serde_json::from_value(serde_json::json!({
+                            "id":"example-provider","kind":"test","sources":["ids.example.com"]
+                        }))
+                        .expect("should configure owner policy"),
+                    ];
+                    let registry = Arc::new(
+                        PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+                            .expect("should build owner registry"),
+                    );
+                    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let store = Arc::new(crate::ec::kv_backend::test_support::CountingEcKv::new(
+                        "route-mirror",
+                        Arc::clone(&reads),
+                    ));
+                    let settings = Arc::new(settings);
+                    let app = crate::ec::app::IdentityApp::build(
+                        Arc::clone(&settings),
+                        crate::ec::app::IdentityPlatform {
+                            record_store: Some(store),
+                            rate_limiter: Some(Arc::new(crate::ec::rate_limiter::NoRateLimit)),
+                            providers: Some(crate::ec::app::IdentityProviders {
+                                partners: Arc::clone(&registry),
+                                page: None,
+                                after_response: None,
+                            }),
+                        },
+                    )
+                    .expect("should build actual shared finalizer");
+                    let graph = app.identity_graph().expect("should have shared graph");
+                    let ec_id = format!("{}.mirr01", "a".repeat(64));
+                    let uid = "11111111-1111-4111-8111-111111111111";
+                    let mut row = crate::ec::kv_types::KvEntry::tombstone(1000);
+                    row.consent.ok = true;
+                    row.ids.insert(
+                        "ids.example.com".to_owned(),
+                        crate::ec::kv_types::KvPartnerId::from_eids(
+                            vec![crate::ec::kv_types::KvEid::new(
+                                crate::ec::eid_types::EidFields::default(),
+                                vec![crate::ec::kv_types::KvUid::new(
+                                    crate::ec::eid_types::UidValue::try_from(uid)
+                                        .expect("should build valid UUID"),
+                                    crate::ec::eid_types::AgentType::try_from(1)
+                                        .expect("should build agent type"),
+                                    None,
+                                    Some(crate::ec::eid_types::ProviderId::new("example-provider")),
+                                    crate::ec::eid_types::Expiry::Never,
+                                )],
+                            )],
+                            crate::ec::eid_types::UnixSeconds::new(1000),
+                        )
+                        .expect("should build live provider record"),
+                    );
+                    row.opt_outs.insert(
+                        crate::ec::eid_types::ProviderId::new("example-provider"),
+                        if active { u64::MAX } else { 0 },
+                    );
+                    graph
+                        .create(&ec_id, &row)
+                        .await
+                        .expect("should seed the policy row");
+                    reads.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let mirror=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                        serde_json::to_vec(&serde_json::json!({"v":1,"eids":[{"source":"ids.example.com","uids":[{"id":uid,"atype":1,"exp":u64::MAX}]}]}))
+                            .expect("should encode carried mirror"));
+                    let mut context = cookie_ec_context(&ec_id);
+                    context.set_mirror_cookie_for_test(Some(&mirror));
+                    assert!(
+                        !context.has_navigation_permit(),
+                        "should exercise actual nonnavigation time selection"
+                    );
+                    let orchestrator = crate::auction::build_orchestrator(&settings)
+                        .expect("should build orchestrator");
+                    let (services, bidder) = services_with(
+                        &PublisherUpstream::new(),
+                        Arc::new(RecordingTelemetrySink::default()),
+                    );
+                    let body = if path == "/auction" {
+                        EdgeBody::from(serde_json::to_vec(&serde_json::json!({
+                        "adUnits":[{"code":"fixture-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]
+                    })).expect("should encode auction with no client EIDs"))
+                    } else {
+                        EdgeBody::empty()
+                    };
+                    let request = HttpRequest::builder()
+                        .method(if path == "/auction" {
+                            Method::POST
+                        } else {
+                            Method::GET
+                        })
+                        .uri(format!("https://{EDGE_HOST}{path}"))
+                        .header(header::HOST, EDGE_HOST)
+                        .header("sec-fetch-site", "same-origin")
+                        .header(
+                            header::COOKIE,
+                            format!("ts-ec={ec_id}; __Host-ts-eids-mirror={mirror}"),
+                        )
+                        .body(body)
+                        .expect("should build mirror-only request");
+                    let mut response = if path == "/auction" {
+                        crate::auction::endpoints::handle_auction(
+                            &settings,
+                            &orchestrator,
+                            crate::auction::endpoints::AuctionIdentity {
+                                graph: Some(&graph),
+                                registry: Some(&registry),
+                                persist_body: true,
+                            },
+                            &mut context,
+                            &services,
+                            request,
+                        )
+                        .await
+                        .expect("should complete actual auction route")
+                    } else {
+                        handle_page_bids(
+                            &settings,
+                            &services,
+                            Some(&graph),
+                            AuctionDispatch {
+                                integration_registry: &IntegrationRegistry::empty_for_tests(),
+                                orchestrator: &orchestrator,
+                                slots: &article_slot(),
+                                registry: Some(&registry),
+                            },
+                            &mut context,
+                            request,
+                        )
+                        .await
+                        .expect("should complete actual page-bids route")
+                    };
+                    assert_eq!(
+                        reads.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "should read the row once on {path}"
+                    );
+                    let sent = sent_auction(&bidder);
+                    let delivered = sent["user"]["eids"].as_array().is_some_and(|eids| {
+                        eids.iter().any(|eid| eid["source"] == "ids.example.com")
+                    });
+                    assert_eq!(
+                        delivered, !active,
+                        "should prove positive delivery and remembered suppression on {path}"
+                    );
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=600, s-maxage=600"),
+                    );
+
+                    // This calls the real lifecycle, which supplies now=None without a permit.
+                    app.finalize(
+                        &mut context,
+                        None,
+                        &crate::ec::sharedid::SharedIdRequest::default(),
+                        true,
+                        &mut response,
+                    )
+                    .await;
+
+                    let cookies: Vec<_> = response
+                        .headers()
+                        .get_all(header::SET_COOKIE)
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .collect();
+                    assert_eq!(
+                        cookies.len(),
+                        usize::from(active),
+                        "should emit only a needed mirror expiry on {path}"
+                    );
+                    if active {
+                        assert!(
+                            cookies[0].starts_with("__Host-ts-eids-mirror=;")
+                                && cookies[0].contains("Max-Age=0"),
+                            "should expire the stale mirror on {path}"
+                        );
+                        assert!(
+                            response.headers()[header::CACHE_CONTROL]
+                                .to_str()
+                                .expect("should read cache policy")
+                                .contains("private"),
+                            "should keep mirror expiry private on {path}"
+                        );
+                    }
+                    assert_eq!(
+                        reads.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "should finalize without another KV read on {path}"
+                    );
+                    let (after, _) = graph
+                        .get(&ec_id)
+                        .await
+                        .expect("should inspect row")
+                        .expect("should retain row");
+                    assert_eq!(after, row, "should not rewrite or delete the row on {path}");
+                }
+            }
+        }
+
         /// Runs `/_ts/page-bids` for a cookie EC and returns the bid request.
         async fn page_bids_bid_request(ec_id: &str, with_row: bool) -> serde_json::Value {
             let settings = settings_with_capturing_provider();
@@ -29826,6 +30192,91 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 response_decoding: ResponseDecoding::Original,
                 cache_policy: OutboundCachePolicy::PlatformDefault,
             });
+        }
+
+        #[tokio::test]
+        async fn unrouted_trusted_server_paths_are_answered_locally() {
+            let fixture = OriginFixture::new(create_test_settings());
+
+            for path in [
+                "/_ts",
+                "/_ts/",
+                "/_ts/api/v1/batch-sync",
+                "/_ts/api/v1/unknown",
+                "/%5Fts/api/v1/unknown",
+                "/%5fts/api/v1/unknown",
+                "/_ts%2Fapi/v1/unknown",
+                "/_ts%2fapi/v1/unknown",
+                "/_ts%252Fapi/v1/unknown",
+                "/%255Fts/api/v1/unknown",
+                "/%5Fts/api/v1/unknown%FF",
+                "/_ts%2Fapi/v1/unknown%FF",
+                "/x/../_ts/api/v1/unknown",
+                "/./_ts/api/v1/unknown",
+                "/x/%2e%2e/_ts/api/v1/unknown",
+                "/x/%2E%2E/_ts/api/v1/unknown",
+                "/x/.%2e/_ts/api/v1/unknown",
+                "/x/y/../../_ts",
+                "//_ts/api/v1/unknown",
+                "///_ts/api/v1/unknown",
+                "/%2F_ts/api/v1/unknown",
+            ] {
+                let response = fixture
+                    .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should answer {path} locally: {error:?}"));
+
+                assert_eq!(
+                    (
+                        response.status(),
+                        response.headers().get(header::CONTENT_TYPE).cloned(),
+                        response.headers().get(header::CACHE_CONTROL).cloned(),
+                    ),
+                    (
+                        StatusCode::NOT_FOUND,
+                        Some(HeaderValue::from_static("application/json")),
+                        Some(HeaderValue::from_static("no-store, private")),
+                    ),
+                    "should answer {path} with a private JSON 404"
+                );
+            }
+            fixture.origin.assert_no_requests();
+        }
+
+        #[tokio::test]
+        async fn trusted_server_namespace_look_alikes_reach_the_publisher_origin() {
+            let fixture = OriginFixture::new(create_test_settings());
+            let paths = ["/_tsx", "/_ts-foo", "/articles/_ts/x", "/%5Ftsx"];
+
+            for path in paths {
+                fixture.reply(
+                    Method::GET,
+                    path,
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("content-type", "text/plain")
+                        .body("served by origin"),
+                );
+                let response = fixture
+                    .buffered(request(Method::GET, path), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should forward {path}: {error:?}"));
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "should answer {path} from the publisher origin"
+                );
+            }
+            assert_eq!(
+                fixture
+                    .origin
+                    .requests()
+                    .iter()
+                    .map(RecordedRequest::method_and_path)
+                    .collect::<Vec<_>>(),
+                paths.map(|path| format!("GET {path}")),
+                "should forward every publisher look-alike to the origin"
+            );
         }
 
         #[tokio::test]

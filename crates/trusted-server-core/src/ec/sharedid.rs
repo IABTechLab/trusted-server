@@ -13,10 +13,17 @@
 //! has none or a different value, and keeps Prebid's `<name>_cst`
 //! consent-hash companion consistent so Prebid does not rewrite the cookie
 //! from script. When neither the record nor the request has a `SharedID`, the
-//! server creates one, a UUID v4 as Prebid writes, in the navigation's one
+//! server creates one when generation is enabled, a UUID v4 as Prebid writes,
+//! in the navigation's one
 //! page-load write: itself, or through the `sharedid` identity provider when
-//! one owns the source. A `_pubcid_optout` cookie or a denied EC consent
-//! expires both cookies.
+//! one owns the source. Without an enabled `sharedid` provider, creation is
+//! always on with cookie storage and has no switch; a provider's `generate`
+//! setting (on by default with cookie storage) decides otherwise. A
+//! `_pubcid_optout` cookie, or a navigation whose consent does not allow the
+//! EC, expires both cookies. Unlike the EC cookie, which only an explicit
+//! withdrawal expires, that includes consent that is merely undecided.
+//! A matching record's active enabled-owner opt-out also expires carried
+//! managed cookies instead of refreshing their companion.
 
 use std::borrow::Cow;
 
@@ -33,11 +40,11 @@ use crate::openrtb::Eid;
 use crate::settings::Settings;
 
 use super::eid_types::UnixSeconds;
-use super::eids::source_views;
+use super::eids::{StoredRecordPolicy, source_views, stored_record_policy};
 use super::kv::{KvIdentityGraph, PartnerIdUpdate};
 use super::kv_types::KvEntry;
 use super::registry::PartnerRegistry;
-use super::{EcContext, EcKvSnapshot, current_timestamp, log_id};
+use super::{EcContext, EcKvSnapshot, checked_current_timestamp, log_id};
 
 /// Source Prebid sends `SharedID` under, and the one the server stores and
 /// sends it under.
@@ -63,14 +70,24 @@ const SHAREDID_MODULE_NAMES: [&str; 2] = ["sharedId", "pubCommonId"];
 /// Suffix of the cookie Prebid stores its consent hash in.
 const CONSENT_HASH_COOKIE_SUFFIX: &str = "_cst";
 
-/// Lifetime of the written `SharedID` cookies: one year in seconds.
+/// Lifetime of the written `SharedID` cookies when Prebid configures no
+/// `storage.expires`: one year in seconds.
 const SHAREDID_COOKIE_MAX_AGE: u32 = 365 * 24 * 60 * 60;
+
+/// Seconds in one day, the unit of Prebid's `storage.expires`.
+const SECONDS_PER_DAY: u32 = 24 * 60 * 60;
 
 /// Where Prebid's configuration says the `SharedID` lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SharedIdStorage {
     /// Prebid stores it in this cookie, possibly with local storage too.
-    Cookie(String),
+    Cookie {
+        /// The cookie's name, Prebid's `storage.name`.
+        name: String,
+        /// How many days Prebid keeps the cookie, its `storage.expires`,
+        /// when configured.
+        expires_days: Option<u16>,
+    },
     /// Prebid stores it only in local storage, which the server cannot read.
     LocalStorageOnly,
     /// Prebid manages no `SharedID` module with storage settings.
@@ -96,7 +113,10 @@ impl SharedIdStorage {
             None => Self::Unconfigured,
             Some(storage) => match storage.storage_type {
                 PrebidUserIdStorageType::Cookie | PrebidUserIdStorageType::CookieAndHtml5 => {
-                    Self::Cookie(storage.name.clone())
+                    Self::Cookie {
+                        name: storage.name.clone(),
+                        expires_days: storage.expires,
+                    }
                 }
                 PrebidUserIdStorageType::Html5 => Self::LocalStorageOnly,
             },
@@ -111,7 +131,7 @@ impl SharedIdStorage {
     #[must_use]
     pub fn cookie_name(&self) -> Option<&str> {
         match self {
-            Self::Cookie(name) => Some(name),
+            Self::Cookie { name, .. } => Some(name),
             Self::LocalStorageOnly => None,
             Self::Unconfigured => Some(LEGACY_SHAREDID_COOKIE),
         }
@@ -123,8 +143,26 @@ impl SharedIdStorage {
     #[must_use]
     pub fn write_back_cookie(&self) -> Option<&str> {
         match self {
-            Self::Cookie(name) => Some(name),
+            Self::Cookie { name, .. } => Some(name),
             Self::LocalStorageOnly | Self::Unconfigured => None,
+        }
+    }
+
+    /// Returns the `Max-Age` of the cookies the server writes back: Prebid's
+    /// `storage.expires` in seconds when configured, else one year, so a
+    /// written cookie never outlives the retention the publisher set.
+    #[must_use]
+    pub fn write_back_max_age(&self) -> u32 {
+        match self {
+            Self::Cookie {
+                expires_days: Some(days),
+                ..
+            } => u32::from(*days).saturating_mul(SECONDS_PER_DAY),
+            Self::Cookie {
+                expires_days: None, ..
+            }
+            | Self::LocalStorageOnly
+            | Self::Unconfigured => SHAREDID_COOKIE_MAX_AGE,
         }
     }
 }
@@ -145,6 +183,8 @@ pub struct SharedIdRequest {
 struct WriteBackCookies {
     name: String,
     consent_hash: Option<String>,
+    /// `Max-Age` of both written cookies.
+    max_age: u32,
 }
 
 impl WriteBackCookies {
@@ -189,6 +229,7 @@ impl SharedIdRequest {
             let mut cookies = WriteBackCookies {
                 name: name.to_owned(),
                 consent_hash: None,
+                max_age: storage.write_back_max_age(),
             };
             cookies.consent_hash =
                 cookie_value_all_fields(req, &cookies.consent_hash_cookie_name())
@@ -378,6 +419,7 @@ struct SharedIdDecision<'a> {
     stored: Option<&'a str>,
     ec_allowed: bool,
     eid_allowed: bool,
+    owner_opted_out: bool,
     consent_hash: &'a str,
 }
 
@@ -389,7 +431,7 @@ fn decide_write_back(input: &SharedIdDecision<'_>) -> SharedIdWriteBack {
     let Some(cookies) = &request.write_back else {
         return SharedIdWriteBack::Unchanged;
     };
-    if request.opted_out || !input.ec_allowed {
+    if request.opted_out || input.owner_opted_out || !input.ec_allowed {
         if request.value.is_some() || cookies.consent_hash.is_some() {
             return SharedIdWriteBack::ExpireBoth;
         }
@@ -423,6 +465,7 @@ pub(crate) fn expire_sharedid_on_denied_consent(
         stored: None,
         ec_allowed: false,
         eid_allowed: false,
+        owner_opted_out: false,
         consent_hash: "",
     });
     if decision == SharedIdWriteBack::ExpireBoth {
@@ -430,17 +473,64 @@ pub(crate) fn expire_sharedid_on_denied_consent(
     }
 }
 
+/// Where the managed-cookie policy obtains its time.
+#[derive(Clone, Copy)]
+pub(crate) enum SharedIdWriteBackTime {
+    /// Reuse the finalizer's supplied time, including authoritative failure.
+    Finalize(Option<UnixSeconds>),
+    /// Read checked time lazily for an EC GET's relevant matching record.
+    EcGet,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WriteBackClock {
+    Ready(UnixSeconds),
+    NotNeeded,
+    Failed,
+}
+
+impl SharedIdWriteBackTime {
+    fn resolve(
+        self,
+        entry: Option<&KvEntry>,
+        source: &str,
+        registry: &PartnerRegistry,
+        read_clock: impl FnOnce() -> Option<UnixSeconds>,
+    ) -> WriteBackClock {
+        match self {
+            Self::Finalize(Some(now)) => WriteBackClock::Ready(now),
+            Self::Finalize(None) => WriteBackClock::Failed,
+            Self::EcGet => {
+                let needs_time = entry.is_some_and(|entry| {
+                    entry.ids.contains_key(source)
+                        || registry
+                            .source_owner_opt_out_until(source, entry)
+                            .is_some_and(|until| until.get() > 0)
+                });
+                if !needs_time {
+                    return WriteBackClock::NotNeeded;
+                }
+                read_clock().map_or(WriteBackClock::Failed, WriteBackClock::Ready)
+            }
+        }
+    }
+}
+
 /// Writes the `SharedID` cookies back from the EC record on a consented
 /// navigation, after the navigation's page-load write.
 ///
 /// Reads the record once when the request has not read it yet, and never
-/// writes it.
+/// writes it. Navigation time is reused and never retried. EC GET reads time
+/// only for a matching stored candidate or relevant enabled-owner memory.
+/// Without time, no positive cookie is written; known matching owner memory
+/// conservatively expires carried managed cookies and their companion.
 pub(crate) async fn apply_sharedid_write_back(
     settings: &Settings,
     ec_context: &mut EcContext,
     graph: &KvIdentityGraph,
     registry: &PartnerRegistry,
     sharedid: &SharedIdRequest,
+    time: SharedIdWriteBackTime,
     response: &mut Response<EdgeBody>,
 ) {
     if sharedid.write_back.is_none() {
@@ -453,6 +543,10 @@ pub(crate) async fn apply_sharedid_write_back(
         log::debug!("SharedID: skipping write-back, no SharedID partner is configured");
         return;
     };
+    if sharedid.opted_out {
+        expire_sharedid_on_denied_consent(settings, sharedid, response);
+        return;
+    }
     let consent = ec_context.consent();
     let eid_allowed = allows_eid_persistence(consent);
     let consent_hash = prebid_consent_hash(consent);
@@ -468,12 +562,32 @@ pub(crate) async fn apply_sharedid_write_back(
         .kv_snapshot()
         .entry_for(&ec_id)
         .filter(|entry| entry.consent.ok);
-    let stored = entry.and_then(|entry| stored_sharedid(entry, &source));
+    let (stored, owner_opted_out) = match time.resolve(entry, &source, registry, || {
+        checked_current_timestamp().map(UnixSeconds::new)
+    }) {
+        WriteBackClock::Ready(now) => (
+            entry.and_then(|entry| stored_sharedid(entry, &source, registry, now)),
+            entry.is_some_and(|entry| registry.source_owner_opted_out(&source, entry, now)),
+        ),
+        // There is neither a stored candidate nor relevant owner memory.
+        WriteBackClock::NotNeeded => (None, false),
+        WriteBackClock::Failed => {
+            if entry.is_some_and(|entry| {
+                registry
+                    .source_owner_opt_out_until(&source, entry)
+                    .is_some_and(|until| until.get() > 0)
+            }) {
+                expire_sharedid_on_denied_consent(settings, sharedid, response);
+            }
+            return;
+        }
+    };
     let decision = decide_write_back(&SharedIdDecision {
         request: sharedid,
         stored: stored.as_deref(),
         ec_allowed: true,
         eid_allowed,
+        owner_opted_out,
         consent_hash: &consent_hash,
     });
     if decision != SharedIdWriteBack::ExpireBoth && entry.is_none() {
@@ -496,11 +610,17 @@ pub(crate) async fn apply_sharedid_write_back(
     }
 }
 
-/// Returns the live `SharedID` the record holds under `source`, whether a
-/// browser cookie or the `sharedid` provider wrote it.
-fn stored_sharedid(entry: &KvEntry, source: &str) -> Option<String> {
+/// Returns a live `SharedID` eligible under the shared stored-record policy.
+fn stored_sharedid(
+    entry: &KvEntry,
+    source: &str,
+    registry: &PartnerRegistry,
+    now: UnixSeconds,
+) -> Option<String> {
     let record = entry.ids.get(source)?;
-    let now = UnixSeconds::new(current_timestamp());
+    if stored_record_policy(source, record, entry, registry, now) != StoredRecordPolicy::Eligible {
+        return None;
+    }
     source_views(source, record, SHAREDID_ATYPE, now)
         .flat_map(|view| Eid::from(view).uids)
         .map(|uid| uid.id)
@@ -534,7 +654,7 @@ fn set_sharedid_cookies(
     let Some(cookies) = &sharedid.write_back else {
         return;
     };
-    let cookie = sharedid_set_cookie(settings, &cookies.name, value, SHAREDID_COOKIE_MAX_AGE);
+    let cookie = sharedid_set_cookie(settings, &cookies.name, value, cookies.max_age);
     append_set_cookie(response, &cookie);
     set_consent_hash_cookie(settings, sharedid, consent_hash, response);
 }
@@ -552,7 +672,7 @@ fn set_consent_hash_cookie(
         settings,
         &cookies.consent_hash_cookie_name(),
         consent_hash,
-        SHAREDID_COOKIE_MAX_AGE,
+        cookies.max_age,
     );
     append_set_cookie(response, &cookie);
 }
@@ -637,9 +757,13 @@ fn cyrb53(input: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consent::jurisdiction::Jurisdiction;
+    use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue};
+    use crate::ec::kv_types::{KvEid, KvUid};
     use crate::integrations::prebid::PrebidManagedUserIdStorage;
     use crate::openrtb::Uid;
     use crate::settings::EcPartner;
+    use crate::test_support::tests::create_test_settings;
 
     use super::super::kv_types::KvPartnerId;
 
@@ -693,7 +817,10 @@ mod tests {
 
     fn write_back_request(cookies: &str) -> SharedIdRequest {
         SharedIdRequest::for_write_back(
-            &SharedIdStorage::Cookie("_pubcid".to_owned()),
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
             &request(cookies),
         )
     }
@@ -709,6 +836,7 @@ mod tests {
             stored,
             ec_allowed,
             eid_allowed,
+            owner_opted_out: false,
             consent_hash: CONSENT_HASH,
         })
     }
@@ -813,6 +941,438 @@ mod tests {
             SharedIdWriteBack::SetBoth(STORED_ID.to_owned()),
             "should set the stored value"
         );
+    }
+
+    #[tokio::test]
+    async fn write_back_applies_stored_provider_policy() {
+        for (owned, provider_written, opted_out, expected) in [
+            (false, false, false, true),
+            (true, true, false, true),
+            (true, false, false, false),
+            (true, true, true, false),
+        ] {
+            let mut settings = create_test_settings();
+            settings.ec.partners = vec![partner(SHAREDID_SOURCE)];
+            settings.ec.identity_providers = if owned {
+                vec![
+                    serde_json::from_value(serde_json::json!({
+                        "id": "sharedid", "kind": "sharedid", "sources": [SHAREDID_SOURCE]
+                    }))
+                    .expect("should configure the SharedID owner"),
+                ]
+            } else {
+                Vec::new()
+            };
+            let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+                .expect("should build the provider policy");
+            let mut entry = live_entry();
+            let record = if provider_written {
+                KvPartnerId::from_eids(
+                    vec![KvEid::new(
+                        EidFields::default(),
+                        vec![KvUid::new(
+                            UidValue::try_from(STORED_ID).expect("should build valid stored UUID"),
+                            AgentType::try_from(SHAREDID_ATYPE).expect("should build agent type"),
+                            None,
+                            Some(ProviderId::new("sharedid")),
+                            Expiry::Never,
+                        )],
+                    )],
+                    UnixSeconds::new(1000),
+                )
+                .expect("should build live provider record")
+            } else {
+                KvPartnerId::single(STORED_ID)
+            };
+            entry.ids.insert(SHAREDID_SOURCE.to_owned(), record);
+            if opted_out {
+                entry.opt_outs.insert(ProviderId::new("sharedid"), u64::MAX);
+            }
+            let ec_id = format!("{}.write1", "a".repeat(64));
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let graph =
+                KvIdentityGraph::counting("sharedid-write-back", std::sync::Arc::clone(&reads));
+            graph
+                .create(&ec_id, &entry)
+                .await
+                .expect("should seed the record");
+            let mut context = EcContext::new_for_test(
+                Some(ec_id.clone()),
+                ConsentContext {
+                    jurisdiction: Jurisdiction::NonRegulated,
+                    ..ConsentContext::default()
+                },
+            );
+            context.set_kv_snapshot(EcKvSnapshot::Present {
+                ec_id: ec_id.clone(),
+                entry: Box::new(entry.clone()),
+                generation: None,
+            });
+            let mut response = Response::new(EdgeBody::empty());
+
+            apply_sharedid_write_back(
+                &settings,
+                &mut context,
+                &graph,
+                &registry,
+                &write_back_request("other=1"),
+                SharedIdWriteBackTime::Finalize(Some(UnixSeconds::new(1000))),
+                &mut response,
+            )
+            .await;
+
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "should reuse the matching snapshot without another KV read"
+            );
+            let reissued = response
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .any(|value| value.starts_with(&format!("_pubcid={STORED_ID};")));
+            assert_eq!(
+                reissued, expected,
+                "should enforce stored eligibility for owned={owned}, provider_written={provider_written}, opted_out={opted_out}"
+            );
+            let (after, _) = graph
+                .get(&ec_id)
+                .await
+                .expect("should read the preserved row")
+                .expect("should retain the row");
+            assert_eq!(
+                after, entry,
+                "should not delete or rewrite the identity row"
+            );
+        }
+    }
+
+    #[test]
+    fn write_back_time_preserves_authoritative_failure_and_lazy_get_reads() {
+        let mut settings = create_test_settings();
+        settings.ec.partners = vec![partner(SHAREDID_SOURCE)];
+        settings.ec.identity_providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id":"sharedid", "kind":"sharedid", "sources":[SHAREDID_SOURCE]
+            }))
+            .expect("should configure enabled owner"),
+        ];
+        let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+            .expect("should build enabled owner registry");
+        settings.ec.identity_providers[0].enabled = false;
+        let disabled = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+            .expect("should build disabled owner registry");
+        let empty = live_entry();
+        let mut remembered = empty.clone();
+        remembered.opt_outs.insert(ProviderId::new("sharedid"), 100);
+        let mut unknown = empty.clone();
+        unknown.opt_outs.insert(ProviderId::new("unknown"), 100);
+        let mut zero = empty.clone();
+        zero.opt_outs.insert(ProviderId::new("sharedid"), 0);
+        let mut stored = empty.clone();
+        stored
+            .ids
+            .insert(SHAREDID_SOURCE.to_owned(), KvPartnerId::single(STORED_ID));
+        for (label, mode, row, partners, clock, expected, reads) in [
+            (
+                "supplied time",
+                SharedIdWriteBackTime::Finalize(Some(UnixSeconds::new(10))),
+                Some(&remembered),
+                &registry,
+                None,
+                WriteBackClock::Ready(UnixSeconds::new(10)),
+                0,
+            ),
+            (
+                "failed navigation",
+                SharedIdWriteBackTime::Finalize(None),
+                Some(&remembered),
+                &registry,
+                Some(UnixSeconds::new(10)),
+                WriteBackClock::Failed,
+                0,
+            ),
+            (
+                "missing matching row",
+                SharedIdWriteBackTime::EcGet,
+                None,
+                &registry,
+                Some(UnixSeconds::new(10)),
+                WriteBackClock::NotNeeded,
+                0,
+            ),
+            (
+                "empty row",
+                SharedIdWriteBackTime::EcGet,
+                Some(&empty),
+                &registry,
+                Some(UnixSeconds::new(10)),
+                WriteBackClock::NotNeeded,
+                0,
+            ),
+            (
+                "unknown owner memory",
+                SharedIdWriteBackTime::EcGet,
+                Some(&unknown),
+                &registry,
+                Some(UnixSeconds::new(10)),
+                WriteBackClock::NotNeeded,
+                0,
+            ),
+            (
+                "disabled owner memory",
+                SharedIdWriteBackTime::EcGet,
+                Some(&remembered),
+                &disabled,
+                Some(UnixSeconds::new(10)),
+                WriteBackClock::NotNeeded,
+                0,
+            ),
+            (
+                "zero memory",
+                SharedIdWriteBackTime::EcGet,
+                Some(&zero),
+                &registry,
+                Some(UnixSeconds::new(10)),
+                WriteBackClock::NotNeeded,
+                0,
+            ),
+            (
+                "remembered GET",
+                SharedIdWriteBackTime::EcGet,
+                Some(&remembered),
+                &registry,
+                Some(UnixSeconds::new(10)),
+                WriteBackClock::Ready(UnixSeconds::new(10)),
+                1,
+            ),
+            (
+                "stored candidate GET",
+                SharedIdWriteBackTime::EcGet,
+                Some(&stored),
+                &registry,
+                Some(UnixSeconds::new(10)),
+                WriteBackClock::Ready(UnixSeconds::new(10)),
+                1,
+            ),
+            (
+                "failed relevant GET",
+                SharedIdWriteBackTime::EcGet,
+                Some(&remembered),
+                &registry,
+                None,
+                WriteBackClock::Failed,
+                1,
+            ),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let result = mode.resolve(row, SHAREDID_SOURCE, partners, || {
+                calls.set(calls.get() + 1);
+                clock
+            });
+            assert_eq!(result, expected, "should resolve {label}");
+            assert_eq!(
+                calls.get(),
+                reads,
+                "should keep clock reads scoped for {label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remembered_write_back_manages_only_configured_carried_cookies() {
+        for (case, cookies, expires) in [
+            (
+                "active",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old; _pubcid=unrelated; unrelated=keep",
+                true,
+            ),
+            ("companion only", "managed_cst=old; _pubcid=unrelated", true),
+            (
+                "supplied active",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                true,
+            ),
+            (
+                "deadline equality",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+            (
+                "clock failed remembered",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old; _pubcid=unrelated",
+                true,
+            ),
+            (
+                "clock failed unknown owner",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+            (
+                "clock failed disabled owner",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+            (
+                "clock failed mismatched row",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+            (
+                "unrelated cookies",
+                "_pubcid=unrelated; _sharedid=unrelated; unrelated=keep",
+                false,
+            ),
+            (
+                "unknown owner",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+            (
+                "disabled owner",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+            (
+                "expired memory",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+            (
+                "mismatched row",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+            (
+                "failed read",
+                "managed=11111111-1111-4111-8111-111111111111; managed_cst=old",
+                false,
+            ),
+        ] {
+            let mut settings = create_test_settings();
+            settings.ec.partners = vec![partner(SHAREDID_SOURCE)];
+            settings.ec.identity_providers=vec![serde_json::from_value(serde_json::json!({
+                "id":"sharedid","kind":"sharedid","sources":[SHAREDID_SOURCE],"enabled":!case.contains("disabled owner")
+            })).expect("should configure owner")];
+            let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+                .expect("should build registry");
+            let mut row = live_entry();
+            row.opt_outs.insert(
+                ProviderId::new(if case.contains("unknown owner") {
+                    "unknown"
+                } else {
+                    "sharedid"
+                }),
+                match case {
+                    "expired memory" => 0,
+                    "deadline equality" => 1000,
+                    "supplied active" => 1001,
+                    "clock failed remembered" => 1,
+                    _ => u64::MAX,
+                },
+            );
+            let ec_id = format!("{}.carown", "a".repeat(64));
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let graph =
+                KvIdentityGraph::counting("carried-cookie-policy", std::sync::Arc::clone(&reads));
+            graph
+                .create(&ec_id, &row)
+                .await
+                .expect("should seed memory without a stored UID");
+            let snapshot = if case == "failed read" {
+                EcKvSnapshot::Failed {
+                    ec_id: ec_id.clone(),
+                }
+            } else {
+                EcKvSnapshot::Present {
+                    ec_id: if case.contains("mismatched row") {
+                        format!("{}.other1", "b".repeat(64))
+                    } else {
+                        ec_id.clone()
+                    },
+                    entry: Box::new(row),
+                    generation: None,
+                }
+            };
+            let mut context = EcContext::new_for_test(
+                Some(ec_id),
+                ConsentContext {
+                    jurisdiction: Jurisdiction::NonRegulated,
+                    ..ConsentContext::default()
+                },
+            );
+            context.set_kv_snapshot(snapshot);
+            let request = SharedIdRequest::for_write_back(
+                &SharedIdStorage::Cookie {
+                    name: "managed".to_owned(),
+                    expires_days: None,
+                },
+                &request(cookies),
+            );
+            let mut response = Response::new(EdgeBody::empty());
+
+            apply_sharedid_write_back(
+                &settings,
+                &mut context,
+                &graph,
+                &registry,
+                &request,
+                SharedIdWriteBackTime::Finalize(
+                    (!case.starts_with("clock failed")).then_some(UnixSeconds::new(1000)),
+                ),
+                &mut response,
+            )
+            .await;
+
+            let values: Vec<_> = response
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            if case.starts_with("clock failed") {
+                assert!(
+                    values.iter().all(|value| value.contains("Max-Age=0")),
+                    "should never issue positive cookies without navigation time for {case}"
+                );
+            }
+            if case == "deadline equality" {
+                assert!(
+                    values
+                        .iter()
+                        .any(|value| value.starts_with("managed_cst=")
+                            && !value.contains("Max-Age=0")),
+                    "should preserve positive writeback at the supplied exact deadline"
+                );
+            }
+            let expired: Vec<_> = values
+                .iter()
+                .filter(|value| value.contains("Max-Age=0"))
+                .collect();
+            assert_eq!(
+                !expired.is_empty(),
+                expires,
+                "should apply only authoritative memory for {case}"
+            );
+            if expires {
+                assert_eq!(
+                    values.len(),
+                    2,
+                    "should expire just the managed pair for {case}"
+                );
+                assert!(
+                    values.iter().all(|value| value.contains("Max-Age=0")),
+                    "should never positively refresh the companion for {case}"
+                );
+            }
+            assert!(values.iter().all(|value|value.starts_with("managed=")||value.starts_with("managed_cst=")),"should not mutate unrelated publisher/provider cookies for {case}");
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "should not read KV again for {case}"
+            );
+        }
     }
 
     #[test]
@@ -937,6 +1497,40 @@ mod tests {
             )
             .expect("should configure Prebid");
         settings
+    }
+
+    fn written_max_ages(storage: &serde_json::Value) -> Vec<String> {
+        let settings = settings_with_sharedid_storage(storage);
+        let sharedid =
+            SharedIdRequest::for_write_back(&settings.sharedid_storage(), &request("other=1"));
+        let mut response = Response::new(EdgeBody::empty());
+
+        set_sharedid_cookies(&settings, &sharedid, STORED_ID, CONSENT_HASH, &mut response);
+
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|cookie| cookie.split("Max-Age=").nth(1))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn write_back_keeps_the_configured_prebid_cookie_lifetime() {
+        assert_eq!(
+            written_max_ages(
+                &serde_json::json!({ "type": "cookie", "name": "_pubcid", "expires": 30 })
+            ),
+            vec!["2592000", "2592000"],
+            "should write both cookies for the 30 days Prebid storage.expires configures"
+        );
+        assert_eq!(
+            written_max_ages(&serde_json::json!({ "type": "cookie", "name": "_pubcid" })),
+            vec!["31536000", "31536000"],
+            "should keep one year when Prebid sets no storage.expires"
+        );
     }
 
     #[test]
@@ -1088,8 +1682,13 @@ mod tests {
             None,
             "should withhold opted-out SharedID"
         );
-        let write_back =
-            SharedIdRequest::for_write_back(&SharedIdStorage::Cookie("_pubcid".to_owned()), &req);
+        let write_back = SharedIdRequest::for_write_back(
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
+            &req,
+        );
         assert_eq!(
             write_back
                 .write_back

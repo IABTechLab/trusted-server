@@ -1,5 +1,8 @@
 //! Native startup contracts exercised through the real production binary.
 
+#[path = "fixtures/native/listener.rs"]
+mod listener;
+
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -14,6 +17,8 @@ use edgezero_core::blob_envelope::BlobEnvelope;
 use serde_json::json;
 use trusted_server_adapter_axum::app::TrustedServerApp;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
+
+use listener::connected_to_listener;
 
 // The hash covers the sorted, compact data object, using the existing TS
 // BlobEnvelope v1 format. All values are synthetic local fixture inputs.
@@ -67,6 +72,10 @@ async fn real_celld_provider_prepares_from_published_envelope_and_fails_closed_o
     server.spawn(false, false);
     server.assert_failed_before_listen("startup kv: trusted_server_kv: provider unavailable");
 }
+// This wire diagnostic comes from the pinned EdgeZero Axum adapter's
+// dev_server.rs log_native_lifecycle. HTTP answers alone cannot prove which
+// child owns a listener after a port-allocation race.
+const READY_EVENT: &str = "event=lifecycle phase=ready reason=ready";
 
 /// Local route that runs the response middleware without reaching an origin:
 /// the TSJS handler answers an unknown bundle hash with `404`.
@@ -99,12 +108,6 @@ fn fixture_port_reservation_does_not_create_a_listener() {
         TcpStream::connect_timeout(&address, Duration::from_millis(20)).is_err(),
         "port allocation itself must not create a listener observed by concurrent startup probes"
     );
-}
-
-fn connected_to_listener(stream: &TcpStream) -> bool {
-    // Linux can self-connect when the ephemeral source port equals the target.
-    // That connection has no listener; a real listener has distinct endpoints.
-    stream.local_addr().ok() != stream.peer_addr().ok()
 }
 
 impl ServerFixture {
@@ -217,7 +220,7 @@ impl ServerFixture {
         );
     }
 
-    fn assert_failed_before_listen(&mut self, expected: &str) -> String {
+    fn assert_failed_before_listen(&mut self, expected: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let listener_reachable =
@@ -254,7 +257,7 @@ impl ServerFixture {
                     "should explain startup failure: {diagnostic}"
                 );
                 assert_no_secrets(&diagnostic);
-                return diagnostic;
+                return;
             }
             assert!(
                 Instant::now() < deadline,
@@ -325,6 +328,13 @@ impl ServerFixture {
             diagnostic.contains(expected),
             "should explain startup failure: {diagnostic}"
         );
+        // A parallel test's server on the dropped reservation could have
+        // answered the probes above; only this child's ready event shows that
+        // it held the listener.
+        assert!(
+            diagnostic.contains(READY_EVENT),
+            "should serve the failure router from this child's own listener: {diagnostic}"
+        );
         assert_no_secrets(&diagnostic);
         diagnostic
     }
@@ -379,7 +389,7 @@ impl ServerFixture {
     }
 
     /// Stops a running server and checks its whole output for secret values.
-    fn assert_logs_hold_no_secrets(&mut self) {
+    fn stop_and_assert_no_secret_logs(&mut self) {
         let mut child = self.child.take().expect("should own running child");
         child.kill().expect("should stop the running server");
         let output = child
@@ -455,7 +465,7 @@ fn obsolete_ec_environment_does_not_select_or_override_declared_storage() {
         let mut server = ServerFixture::new(Some(envelope));
         server.spawn_inputs(false, false, None, Some("true"));
         server.wait_ready();
-        server.assert_logs_hold_no_secrets();
+        server.stop_and_assert_no_secret_logs();
     }
 }
 
@@ -474,7 +484,7 @@ fn unsupported_ec_storage_serves_the_failure_router_and_uncompiled_providers_fai
     let mut server = ServerFixture::new(Some(&configured));
     server.spawn(false, false);
     server.wait_ready();
-    server.assert_logs_hold_no_secrets();
+    server.stop_and_assert_no_secret_logs();
 
     let mut server = ServerFixture::new(Some(&storage_envelope(
         json!({"provider":"records","store":"undeclared-identity"}),
@@ -528,7 +538,7 @@ fn local_records_require_data_dir_even_without_identity_storage() {
     // The same no-identity config starts once its local provider has a writable root.
     server.spawn(false, false);
     server.wait_ready();
-    server.assert_logs_hold_no_secrets();
+    server.stop_and_assert_no_secret_logs();
 }
 
 #[test]
@@ -605,7 +615,7 @@ fn valid_prepared_inputs_serve_real_routes_and_ignore_changed_config_while_runni
             .starts_with("HTTP/1.1 200"),
         "should keep serving the startup snapshot after its input changes"
     );
-    server.assert_logs_hold_no_secrets();
+    server.stop_and_assert_no_secret_logs();
 }
 
 const GEO_PROFILE: &str = r#"version = 1

@@ -215,35 +215,12 @@ fn edgezero_manifest_loads_and_resolves_spin_stores() {
             .as_ref()
             .expect("should declare a KV store")
             .default_id(),
-        "trusted_server_runtime_kv",
-        "edgezero.toml should declare the generic runtime KV store"
+        "trusted_server_kv",
+        "edgezero.toml should declare the `trusted_server_kv` store"
     );
     assert!(
         manifest.secret_store_enabled(edgezero_core::app::SPIN_ADAPTER),
         "edgezero.toml should enable the secret store for Spin"
-    );
-}
-
-#[test]
-fn hooks_declare_only_the_runtime_kv_store() {
-    let stores = <TrustedServerApp as edgezero_core::app::Hooks>::stores();
-    let kv = stores.kv.expect("should declare the runtime KV store");
-
-    assert_eq!(
-        (kv.default, kv.ids),
-        (
-            trusted_server_adapter_spin::app::SPIN_KV_STORE_ID,
-            &["trusted_server_runtime_kv"][..]
-        ),
-        "should declare `trusted_server_runtime_kv` as the only KV store"
-    );
-    assert!(
-        !kv.ids.contains(&"default"),
-        "should never open the `default` label as runtime KV"
-    );
-    assert!(
-        stores.config.is_none() && stores.secrets.is_none(),
-        "should leave config on the `default` label and secrets on component variables"
     );
 }
 
@@ -1434,5 +1411,118 @@ async fn identify_and_batch_sync_answer_other_methods_405_locally() {
         vec![StatusCode::METHOD_NOT_ALLOWED; cases.len()],
         "should answer every other method on the partner API paths with 405: {cases:?}"
     );
+    origin.assert_no_requests();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrouted_trusted_server_path_answers_404_locally() {
+    let origin = ScriptedHttpClient::new(&TestClock::new());
+    origin.respond_to(
+        Method::POST,
+        &format!("{ORIGIN}/_ts/api/v1/unknown"),
+        ScriptedReply::status(StatusCode::OK)
+            .header("content-type", "text/plain")
+            .body("served by origin"),
+    );
+
+    let response = route_to_origin(
+        test_router(),
+        partner_api_request(Method::POST, "/_ts/api/v1/unknown"),
+        &origin,
+    )
+    .await;
+
+    let (parts, body) = response.into_parts();
+    assert_eq!(
+        (
+            parts.status,
+            parts.headers.get(header::CONTENT_TYPE).cloned(),
+            parts.headers.get(header::CACHE_CONTROL).cloned(),
+            body.into_bytes().as_deref(),
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            Some(HeaderValue::from_static("application/json")),
+            Some(HeaderValue::from_static("no-store, private")),
+            Some(br#"{"error":"not found"}"#.as_slice()),
+        ),
+        "should answer the unrouted /_ts/ path with a local JSON 404"
+    );
+    origin.assert_no_requests();
+}
+
+/// Public origin of the test publisher, as Spin's runtime URL carries it.
+const PUBLISHER_ORIGIN: &str = "https://test-publisher.example.com";
+
+/// A `/_ts/consent` request with `method`, sent by a page on `page_origin`.
+///
+/// Like a Spin request, it has a path-only URI and the runtime's
+/// `spin-full-url`, which the adapter turns into the trusted request origin
+/// the same-origin check compares `page_origin` with.
+fn consent_update_request(method: Method, page_origin: &str) -> Request {
+    request_builder()
+        .method(method)
+        .uri("/_ts/consent")
+        .header("spin-full-url", format!("{PUBLISHER_ORIGIN}/_ts/consent"))
+        .header(header::ORIGIN, page_origin)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"gppString":null,"applicableSections":[]}"#))
+        .expect("should build consent update request")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_update_answers_locally_without_record_store() {
+    let origin = ScriptedHttpClient::forbidding();
+
+    let same_origin = route_to_origin(
+        test_router(),
+        consent_update_request(Method::POST, PUBLISHER_ORIGIN),
+        &origin,
+    )
+    .await;
+    let cross_origin = route_to_origin(
+        test_router(),
+        consent_update_request(Method::POST, "https://foreign.example.com"),
+        &origin,
+    )
+    .await;
+
+    assert_eq!(
+        same_origin.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "should not acknowledge a consent snapshot it cannot persist"
+    );
+    assert!(
+        same_origin.headers().get(header::SET_COOKIE).is_none(),
+        "should not set cookies for an unpersisted consent snapshot"
+    );
+    assert_eq!(
+        cross_origin.status(),
+        StatusCode::FORBIDDEN,
+        "should reject a consent snapshot from another origin"
+    );
+    for method in [
+        Method::GET,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+    ] {
+        let response = route_to_origin(
+            test_router(),
+            consent_update_request(method.clone(), PUBLISHER_ORIGIN),
+            &origin,
+        )
+        .await;
+        assert_eq!(
+            (response.status(), response.headers().get(header::ALLOW)),
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Some(&HeaderValue::from_static("POST"))
+            ),
+            "should answer {method} with a local 405 that allows only POST"
+        );
+    }
     origin.assert_no_requests();
 }

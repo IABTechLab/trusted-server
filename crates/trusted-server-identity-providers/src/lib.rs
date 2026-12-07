@@ -63,10 +63,12 @@ pub fn is_registered_kind(kind: &str) -> bool {
 /// Whether `kind` declares the Lockr capability, so its settings accept a
 /// `[ec.identity_providers.settings.lockr]` table.
 ///
-/// The settings of every other kind reject that table as an unknown field
-/// when the provider is built.
+/// A test oracle: the settings of every other kind reject that table as an
+/// unknown field when the provider is built, and the tests check this list
+/// against that.
+#[cfg(test)]
 #[must_use]
-pub fn reads_lockr(kind: &str) -> bool {
+fn reads_lockr(kind: &str) -> bool {
     matches!(
         kind,
         id5::Id5::KIND | liveramp::LiveRamp::KIND | uid2::Uid2::KIND
@@ -76,10 +78,12 @@ pub fn reads_lockr(kind: &str) -> bool {
 /// Whether `kind` declares the hashed-email capability, so its settings
 /// accept a `[ec.identity_providers.settings.hashed_email]` table.
 ///
-/// The settings of every other kind reject that table as an unknown field
-/// when the provider is built.
+/// A test oracle: the settings of every other kind reject that table as an
+/// unknown field when the provider is built, and the tests check this list
+/// against that.
+#[cfg(test)]
 #[must_use]
-pub fn uses_hashed_email(kind: &str) -> bool {
+fn uses_hashed_email(kind: &str) -> bool {
     matches!(kind, id5::Id5::KIND | liveramp::LiveRamp::KIND)
 }
 
@@ -275,7 +279,7 @@ fn with_prebid_sharedid_cookie<'config>(
         return Cow::Borrowed(config);
     }
     match settings.sharedid_storage() {
-        SharedIdStorage::Cookie(cookie)
+        SharedIdStorage::Cookie { name: cookie, .. }
             if !config.settings.contains_key(sharedid::COOKIE_NAMES_SETTING)
                 || !config.settings.contains_key(sharedid::GENERATE_SETTING) =>
         {

@@ -5,13 +5,16 @@
 //! [`AuthMiddleware`] (inner). [`assemble_app`] builds the [`AppState`] and
 //! the [`App`] once per sandbox through [`App::from_router`].
 //!
-//! `EdgeZero`'s current Fastly request context exposes client IP but not TLS
-//! protocol or cipher metadata. The entry point injects a trusted `fastly-ssl`
-//! header after stripping client-spoofable headers, so [`detect_request_scheme`]
-//! in `http_util` can still derive the correct scheme for HTTPS traffic.
-//! It also captures the full [`ClientInfo`] (TLS, JA4, H2 fingerprint, server
-//! metadata) into the request extensions, which [`build_per_request_services`]
-//! reads back so integration bot protection sees the authoritative signals.
+//! `EdgeZero`'s Fastly request context captures the client IP, TLS metadata
+//! and JA4, but not the H2 fingerprint, the server metadata, or the client IP
+//! that `[trusted_client_ip]` resolves. So the entry point reads the full
+//! [`ClientInfo`] (resolved client IP, TLS, JA4, H2 fingerprint, server
+//! metadata) from the SDK client request into the request extensions, which
+//! [`build_per_request_services`] reads back so integration bot protection
+//! sees the authoritative signals. It also injects a trusted `fastly-ssl`
+//! header after stripping client-spoofable headers, the fallback
+//! [`detect_request_scheme`] in `http_util` reads for a request without
+//! captured TLS metadata.
 //!
 //! # Route inventory
 //!
@@ -28,6 +31,8 @@
 //! | GET | `/_ts/clear-tester` | [`handle_clear_tester`] |
 //! | OPTIONS | `/_ts/api/v1/identify` | [`IdentityApp::identify`] (CORS preflight) |
 //! | other | `/_ts/api/v1/identify`, `/_ts/api/v1/batch-sync` | `405` with `Allow` |
+//! | GET, POST | `/_ts/api/v1/ec` | [`IdentityApp::ec_route`] |
+//! | HEAD, OPTIONS, PUT, PATCH, DELETE, TRACE, CONNECT | `/_ts/api/v1/ec` | [`IdentityApp::ec_route`] (`405` with `Allow`) |
 //! | POST | `/auction` | [`handle_auction`] |
 //! | GET | `/first-party/proxy` | [`handle_first_party_proxy`] |
 //! | GET | `/first-party/click` | [`handle_first_party_click`] |
@@ -37,10 +42,11 @@
 //! | POST | `/first-party/proxy-rebuild` | [`handle_first_party_proxy_rebuild`] |
 //! | GET | `/` and `/{*rest}` | tsjs (if `/static/tsjs=` prefix), integration proxy, or publisher fallback |
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | `/` and `/{*rest}` | integration proxy or publisher fallback |
-//! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | named paths above | publisher fallback (legacy parity for non-primary methods) |
+//! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | named paths above | publisher fallback (legacy parity for non-primary methods; a `/_ts/` path is answered locally) |
 //!
-//! > **Note:** Methods not in the list above (e.g. `TRACE`, `CONNECT`, WebDAV verbs) return a
-//! > router-level 405. Legacy routing proxied *every* method through to the publisher origin.
+//! > **Note:** Methods a path does not claim (for example `TRACE` and `CONNECT` outside the
+//! > paths that list them, or WebDAV verbs) return a router-level 405. Legacy routing proxied
+//! > *every* method through to the publisher origin.
 //! > This is a known intentional restriction of the EdgeZero router; the entry point's
 //! > `finalize` step still adds TS headers to those 405 responses.
 //!
@@ -131,7 +137,7 @@ use trusted_server_core::integrations::{
 };
 use trusted_server_core::outbound::request_outbound_client;
 use trusted_server_core::platform::{
-    ClientInfo, GeoInfo, KvHandleStore, PlatformKvStore, RuntimeServices, StoreName,
+    ClientInfo, GeoInfo, PlatformKvStore, RuntimeServices, StoreName,
 };
 use trusted_server_core::proxy::{
     AssetProxyCachePolicy, handle_asset_proxy_request, handle_first_party_click,
@@ -141,6 +147,7 @@ use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
     handle_page_bids, handle_publisher_request, handle_tsjs_dynamic, page_bids_preflight_denied,
     publisher_owner_error, publisher_response_into_streaming_response,
+    reaches_trusted_server_namespace,
 };
 use trusted_server_core::request_signing::{
     handle_deactivate_key, handle_rotate_key, handle_trusted_server_discovery,
@@ -378,7 +385,7 @@ fn build_per_request_services(
         .secret_store(Arc::new(FastlyPlatformSecretStore::with_outbound_client(
             outbound_client.clone(),
         )))
-        .kv_store(request_kv_store(state, ctx))
+        .kv_store(Arc::clone(&state.default_kv_store))
         // Constructed unconditionally, but only read when the assembly mode is a
         // shared-template one — which defaults to Inline, so this is inert until an
         // operator opts in.
@@ -389,28 +396,6 @@ fn build_per_request_services(
         .geo(Arc::new(request_geo))
         .client_info(client_info)
         .build())
-}
-
-/// Logical ID of the generic runtime KV store.
-///
-/// It is distinct from `trusted_server_kv`, which is reserved for identity
-/// records, so generic KV writes never land in the identity store.
-pub(crate) const RUNTIME_KV_STORE_ID: &str = "trusted_server_runtime_kv";
-
-/// Returns the generic runtime KV store for one request.
-///
-/// `EdgeZero` registers the store [`TrustedServerApp::stores`] declares
-/// ([`RUNTIME_KV_STORE_ID`]) in every production request and opens the linked
-/// Fastly KV store on first use. The store is looked up by its ID, not as the
-/// registry default, so declaring another KV store cannot redirect it. A service without that store linked answers
-/// each KV operation with `KvError::OpenFailed`, and routes that do not use KV
-/// are unaffected. A request without a registry, which only test contexts
-/// build, uses [`AppState::default_kv_store`].
-fn request_kv_store(state: &AppState, ctx: &RequestContext) -> Arc<dyn PlatformKvStore> {
-    ctx.kv_store(RUNTIME_KV_STORE_ID).map_or_else(
-        || Arc::clone(&state.default_kv_store),
-        |handle| Arc::new(KvHandleStore::new(handle)) as Arc<dyn PlatformKvStore>,
-    )
 }
 
 /// Returns the methods supported by publisher fallback and startup responses.
@@ -614,6 +599,31 @@ async fn run_pre_route_filters(
     }
 }
 
+/// Attaches non-empty request-filter response effects for the entry point to
+/// settle.
+fn attach_filter_effects(response: &mut Response, effects: RequestFilterEffects) {
+    if !effects.response_headers.is_empty() {
+        response.extensions_mut().insert(effects);
+    }
+}
+
+/// Runs the integration request filters for the EC route, which creates
+/// identities outside the named-route dispatch.
+async fn run_ec_route_filters(
+    state: &AppState,
+    services: &RuntimeServices,
+    req: &mut Request,
+) -> PreRoute {
+    let geo_info = services
+        .geo()
+        .lookup(services.client_info().client_ip)
+        .unwrap_or_else(|error| {
+            log::warn!("EC route geo lookup fails: {error}");
+            None
+        });
+    run_pre_route_filters(state, services, req, geo_info.as_ref()).await
+}
+
 /// Attaches the EC finalize state and any non-empty request-filter response
 /// effects to a dispatched response via extensions, so the entry point's
 /// `finalize` step can settle filter effects before EC eligibility and retain
@@ -624,9 +634,7 @@ fn attach_dispatch_extensions(
     effects: RequestFilterEffects,
 ) -> Response {
     response.extensions_mut().insert(ec.into_finalize_state());
-    if !effects.response_headers.is_empty() {
-        response.extensions_mut().insert(effects);
-    }
+    attach_filter_effects(&mut response, effects);
     response
 }
 
@@ -819,12 +827,6 @@ async fn dispatch_fallback(
     services: &RuntimeServices,
     mut req: Request,
 ) -> Response {
-    if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
-        return match IdentityApp::prepare_consent_update(services, req).await {
-            Ok(req) => state.identity.consent_update(&req),
-            Err(response) => *response,
-        };
-    }
     if let Some(response) = deny_admin_diagnostic_fallback(&req) {
         return response;
     }
@@ -893,10 +895,14 @@ async fn dispatch_fallback(
             return dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
         }
 
-        state
-            .identity
-            .prepare_navigation(&mut ec.ec_context, &req, ec.is_real_browser)
-            .await;
+        // An unrouted path in the Trusted Server namespace is answered locally
+        // below and is no page load, so it gets no identity work.
+        if !reaches_trusted_server_namespace(&path) {
+            state
+                .identity
+                .prepare_navigation(&mut ec.ec_context, &req, ec.is_real_browser)
+                .await;
+        }
         let is_publisher_navigation = ec.is_real_browser && ec.ec_context.has_navigation_permit();
 
         // Identity lookups run beside the origin fetch, joined with it below;
@@ -1294,7 +1300,10 @@ pub(crate) fn assemble_app(
     let app = App::from_router::<TrustedServerApp>(
         TrustedServerApp::routes_for_state(&state),
         FASTLY_PLATFORM,
-    )?;
+    )
+    .inspect_err(|error| {
+        log::error!(target: edgezero_core::BOOT_LOG_TARGET, "application assembly failed: {error:?}{log_context}");
+    })?;
     Ok(RetainedApp { app, state })
 }
 
@@ -1311,12 +1320,14 @@ fn startup_state(
     settings
         .and_then(build_state_from_settings)
         .map_err(|report| {
-            log::error!("failed to build application state: {report:?}{log_context}");
+            log::error!(target: edgezero_core::BOOT_LOG_TARGET, "failed to build application state: {report:?}{log_context}");
             startup_error(&report)
         })
 }
 
 impl TrustedServerApp {
+    // Native dispatch intercepts shipping probes first. Keep the same router policy
+    // for direct-router consumers and parity tests that bypass that entry point.
     fn routes_for_state(state: &Arc<AppState>) -> RouterService {
         let mut router = RouterService::builder()
             .pre_dispatch_hook(ProbePreDispatchHook::new(
@@ -1335,17 +1346,7 @@ impl TrustedServerApp {
         // lookups. Their other methods reach the catch-all fallback, which
         // denies admin diagnostics locally.
         router = state.identity.mount(router);
-        for method in [
-            Method::GET,
-            Method::POST,
-            Method::HEAD,
-            Method::OPTIONS,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-            Method::TRACE,
-            Method::CONNECT,
-        ] {
+        for method in trusted_server_core::ec::app::EC_ROUTE_METHODS {
             let ec_state = Arc::clone(state);
             router = router.route(
                 trusted_server_core::ec::app::EC_PATH,
@@ -1354,8 +1355,19 @@ impl TrustedServerApp {
                     let state = Arc::clone(&ec_state);
                     async move {
                         let services = build_per_request_services(&state, &context)?;
-                        let request = context.into_request()?;
-                        let response = state
+                        let mut request = context.into_request()?;
+                        let effects =
+                            match run_ec_route_filters(&state, &services, &mut request).await {
+                                PreRoute::ShortCircuit {
+                                    mut response,
+                                    effects,
+                                } => {
+                                    attach_filter_effects(&mut response, effects);
+                                    return Ok::<_, EdgeError>(response);
+                                }
+                                PreRoute::Continue { effects } => effects,
+                            };
+                        let mut response = state
                             .identity
                             .ec_route_with_after_response(
                                 &services,
@@ -1373,6 +1385,7 @@ impl TrustedServerApp {
                                 },
                             )
                             .await;
+                        attach_filter_effects(&mut response, effects);
                         Ok::<_, EdgeError>(response)
                     }
                 },
@@ -1474,8 +1487,8 @@ impl Hooks for TrustedServerApp {
                 ids: &[DEFAULT_CONFIG_STORE_ID],
             }),
             kv: Some(StoreMetadata {
-                default: RUNTIME_KV_STORE_ID,
-                ids: &[RUNTIME_KV_STORE_ID, "trusted_server_kv"],
+                default: "trusted_server_kv",
+                ids: &["trusted_server_kv"],
             }),
             secrets: Some(StoreMetadata {
                 default: DEFAULT_SECRET_STORE_ID,
@@ -1791,57 +1804,56 @@ mod tests {
         );
     }
 
-    /// Builds a context whose `KvRegistry` holds the Fastly KV store linked
-    /// under the id [`TrustedServerApp::stores`] declares, as `EdgeZero`'s
-    /// dispatch registers it for a production request.
-    fn context_with_declared_kv_store(request: edgezero_core::http::Request) -> RequestContext {
+    /// `EdgeZero` registers the KV store [`TrustedServerApp::stores`] declares
+    /// in every production request. That store is reserved for identity
+    /// records, so generic runtime KV must stay unavailable instead of falling
+    /// through to the registry default.
+    #[test]
+    fn per_request_services_never_reach_the_declared_kv_store() {
+        let state = build_state_from_settings(test_settings()).expect("should build test state");
         let declared = TrustedServerApp::stores()
             .kv
-            .expect("should declare the runtime KV store");
-        let store = edgezero_adapter_fastly::key_value_store::FastlyKvStore::open(declared.default)
-            .expect("should open the KV store fastly.toml links under the declared id");
+            .expect("should declare the `trusted_server_kv` store");
+        let calls = Arc::new(AtomicUsize::new(0));
         let registry = edgezero_core::store_registry::KvRegistry::new(
             std::collections::BTreeMap::from([(
                 declared.default.to_owned(),
-                edgezero_core::key_value_store::KvHandle::new(Arc::new(store)),
+                edgezero_core::key_value_store::KvHandle::new(Arc::new(TraceCountingKv(
+                    Arc::clone(&calls),
+                ))),
             )]),
             declared.default.to_owned(),
         );
-        let mut request = request;
+        let mut request = empty_request(Method::GET, "/article");
         request.extensions_mut().insert(registry);
-        context_with_client(
+        let context = context_with_client(
             request,
             HttpClient::with_client(ScriptedHttpClient::forbidding()),
-        )
-    }
-
-    #[test]
-    fn per_request_services_write_through_to_the_declared_kv_store() {
-        let state = build_state_from_settings(test_settings()).expect("should build test state");
-        let context = context_with_declared_kv_store(empty_request(Method::GET, "/article"));
-        let declared = TrustedServerApp::stores()
-            .kv
-            .expect("should declare the runtime KV store");
+        );
 
         let services = build_per_request_services(&state, &context)
             .expect("should build per-request services");
-        block_on(services.kv_store().put_bytes(
-            "per-request-services-write-through",
-            Bytes::from_static(b"example-value"),
-        ))
-        .expect("should write through the request's KV store");
+        let read = block_on(services.kv_store().get_bytes("example-key"));
+        let write = block_on(
+            services
+                .kv_store()
+                .put_bytes("example-key", Bytes::from_static(b"example-value")),
+        );
 
-        let independent =
-            edgezero_adapter_fastly::key_value_store::FastlyKvStore::open(declared.default)
-                .expect("should reopen the linked KV store");
+        assert!(
+            matches!(
+                (&read, &write),
+                (
+                    Err(trusted_server_core::platform::KvError::Unavailable),
+                    Err(trusted_server_core::platform::KvError::Unavailable)
+                )
+            ),
+            "should answer generic KV operations as unavailable, got {read:?} and {write:?}"
+        );
         assert_eq!(
-            block_on(PlatformKvStore::get_bytes(
-                &independent,
-                "per-request-services-write-through"
-            ))
-            .expect("should read the linked KV store"),
-            Some(Bytes::from_static(b"example-value")),
-            "should persist the write in the store linked under `trusted_server_runtime_kv`"
+            calls.load(Ordering::SeqCst),
+            0,
+            "should never reach the store the request registry declares as its default"
         );
     }
 
@@ -3103,6 +3115,49 @@ mod tests {
     }
 
     #[test]
+    fn ec_route_claims_every_unsupported_standard_method_locally() {
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        let settings = test_settings();
+        let origin_uri = format!("{}/_ts/api/v1/ec", settings.publisher.origin_url);
+        let router = TrustedServerApp::routes_for_state(&app_state_for_settings(settings));
+        for method in [
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::TRACE,
+            Method::CONNECT,
+        ] {
+            origin.respond_to(
+                method.clone(),
+                &origin_uri,
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "application/octet-stream")
+                    .body("forgiving-publisher"),
+            );
+            let response = route_through(
+                &router,
+                empty_request(method.clone(), "/_ts/api/v1/ec"),
+                &origin,
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "should reject {method} through the local EC contract; publisher requests={}",
+                origin.requests().len()
+            );
+            assert_eq!(
+                response.headers()[header::ALLOW],
+                "GET, POST",
+                "should preserve the EC method contract for {method}"
+            );
+        }
+        origin.assert_no_requests();
+    }
+
+    #[test]
     fn identify_and_batch_sync_answer_other_methods_405_locally() {
         let cases = [
             (Method::HEAD, "/_ts/api/v1/identify"),
@@ -3138,6 +3193,45 @@ mod tests {
             );
             origin.assert_no_requests();
         }
+    }
+
+    #[test]
+    fn unrouted_trusted_server_path_answers_404_locally() {
+        let origin = ScriptedHttpClient::new(&TestClock::new());
+        origin.respond_to(
+            Method::POST,
+            &format!(
+                "{}/_ts/api/v1/unknown",
+                test_settings().publisher.origin_url
+            ),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/plain")
+                .body("served by origin"),
+        );
+
+        let response = route_through(
+            &test_router(),
+            partner_api_request(Method::POST, "/_ts/api/v1/unknown"),
+            &origin,
+        );
+
+        let (parts, body) = response.into_parts();
+        assert_eq!(
+            (
+                parts.status,
+                parts.headers.get(header::CONTENT_TYPE).cloned(),
+                parts.headers.get(header::CACHE_CONTROL).cloned(),
+                body.into_bytes().as_deref(),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                Some(HeaderValue::from_static("application/json")),
+                Some(HeaderValue::from_static("no-store, private")),
+                Some(br#"{"error":"not found"}"#.as_slice()),
+            ),
+            "should answer the unrouted /_ts/ path with a local JSON 404"
+        );
+        origin.assert_no_requests();
     }
 
     #[test]
@@ -3657,6 +3751,22 @@ mod tests {
         mirror_enabled: bool,
         reply_delay: Duration,
     ) -> AfterResponseFixture {
+        build_identity_fixture_with_settings(
+            test_settings(),
+            after_response,
+            sends_ec_id,
+            mirror_enabled,
+            reply_delay,
+        )
+    }
+
+    fn build_identity_fixture_with_settings(
+        mut settings: Settings,
+        after_response: bool,
+        sends_ec_id: bool,
+        mirror_enabled: bool,
+        reply_delay: Duration,
+    ) -> AfterResponseFixture {
         let provider_config: IdentityProviderConfig = toml::from_str(
             "id = \"example-provider\"\nkind = \"echo\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]",
         )
@@ -3668,7 +3778,6 @@ mod tests {
             "mirror_enabled": mirror_enabled
         }))
         .expect("should build partner");
-        let mut settings = test_settings();
         settings.ec.ec_store = Some("trusted_server_kv".to_owned());
         settings.ec.partners = vec![partner];
         // This build registers no kind, so the app state is built without the
@@ -3892,7 +4001,13 @@ mod tests {
     #[test]
     fn ec_post_hands_finalized_followup_to_committed_delivery() {
         for committed in [false, true] {
-            let fixture = after_response_fixture();
+            let mut settings = test_settings();
+            settings.response_headers.insert(
+                "x-datadome-headers".to_owned(),
+                "operator-policy".to_owned(),
+            );
+            let fixture =
+                build_identity_fixture_with_settings(settings, true, true, false, Duration::ZERO);
             let ec_id = format!("{}.ecpst{}", "a".repeat(64), usize::from(committed));
             seed_live_row(&fixture.graph, &ec_id);
             let router = TrustedServerApp::routes_for_state(&fixture.state);
@@ -3936,6 +4051,10 @@ mod tests {
                 fixture.client.requests().is_empty(),
                 "should start no followup during EC routing"
             );
+            response.extensions_mut().insert(RequestFilterEffects {
+                request_headers: Vec::new(),
+                response_headers: vec![HeaderMutation::set("x-datadome-headers", "filter-policy")],
+            });
             let counters = crate::delivery::tests::counters();
             let mut finalized = crate::finalize_response(
                 &mut response,
@@ -3946,6 +4065,11 @@ mod tests {
                 },
             )
             .expect("should hand EC-route state to delivery without finalizing twice");
+            assert_eq!(
+                response.headers()["x-datadome-headers"],
+                "filter-policy",
+                "should retain filter precedence after the actual EC-route handoff"
+            );
             assert!(
                 finalized.after_response.is_some(),
                 "should carry due positive followup work"
@@ -4009,8 +4133,22 @@ mod tests {
         bool,
         Option<super::AfterResponseLookups>,
     ) {
+        finalized_navigation_to(fixture, "/article", ec_id, client_ip)
+    }
+
+    /// Like [`finalized_navigation_with_page`], for a navigation to `path`.
+    fn finalized_navigation_to(
+        fixture: &AfterResponseFixture,
+        path: &str,
+        ec_id: Option<&str>,
+        client_ip: IpAddr,
+    ) -> (
+        super::EcFinalizeState,
+        bool,
+        Option<super::AfterResponseLookups>,
+    ) {
         let router = TrustedServerApp::routes_for_state(&fixture.state);
-        let mut request = navigation_request("/article");
+        let mut request = navigation_request(path);
         request.extensions_mut().insert(ClientInfo {
             client_ip: Some(client_ip),
             ..ClientInfo::default()
@@ -4037,6 +4175,30 @@ mod tests {
             &mut response,
         ));
         (ec_state, page_dispatched, lookups)
+    }
+
+    #[test]
+    fn unrouted_namespace_navigation_runs_no_identity_lookups() {
+        // Arrange
+        let fixture = identity_fixture(false);
+        let ec_id = format!("{}.ns0001", "d".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (_, dispatched, after_response) = finalized_navigation_to(
+            &fixture,
+            "/_ts/unknown",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+
+        // Assert
+        assert!(!dispatched, "should dispatch no page-phase lookup");
+        assert!(
+            after_response.is_none(),
+            "should capture no after-response lookups"
+        );
+        assert_eq!(fixture.sends(), 0, "should call no identity provider");
     }
 
     #[test]
@@ -6150,6 +6312,34 @@ mod tests {
                 .iter()
                 .any(|m| m.name == "x-filter-effect"),
             "the filter's response-header effect must be threaded out for the entry point to apply"
+        );
+    }
+
+    #[test]
+    fn ec_route_runs_request_filters() {
+        let router = router_with_request_filters(vec![Arc::new(ChallengeRequestFilter)]);
+        let response = route(&router, empty_request(Method::POST, "/_ts/api/v1/ec"));
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should let a request filter answer the EC route"
+        );
+        let effects = response
+            .extensions()
+            .get::<RequestFilterEffects>()
+            .expect("should carry the filter's response effects");
+        assert!(
+            effects
+                .response_headers
+                .iter()
+                .any(|mutation| mutation.name == "x-challenge"),
+            "should thread the filter's response-header effect out of the EC route"
+        );
+        assert_eq!(
+            response.into_body().into_bytes().as_deref(),
+            Some(&b"blocked"[..]),
+            "should return the filter's own response body"
         );
     }
 

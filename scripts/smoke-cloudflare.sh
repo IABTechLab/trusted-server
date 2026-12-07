@@ -4,6 +4,11 @@
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# A relative bundle override names a path from the caller's directory.
+case "${CLOUDFLARE_BUILD_PATH:-}" in
+    "" | /*) ;;
+    *) CLOUDFLARE_BUILD_PATH="$PWD/$CLOUDFLARE_BUILD_PATH" ;;
+esac
 # Tool-manager shims resolve the declared versions from the working directory.
 cd "$REPO_ROOT"
 # shellcheck source=scripts/smoke-common.sh
@@ -13,7 +18,7 @@ smoke_require_command bash
 smoke_require_command cargo
 smoke_require_command curl
 smoke_require_command jq
-smoke_require_python
+smoke_require_command node
 smoke_require_command wrangler
 smoke_require_command pgrep
 
@@ -32,12 +37,16 @@ ORIGIN_PID=""
 APP_PID=""
 
 cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
     smoke_stop_process "$APP_PID"
     smoke_stop_process "$ORIGIN_PID"
-    smoke_preserve_artifacts "$WORKSPACE"
-    smoke_remove_workspace "$WORKSPACE"
+    smoke_finish_workspace "$WORKSPACE" "$status" || status=$?
+    exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Keep Node and Wrangler shims pinned for CLI subprocesses and the copied Worker.
 cp "$REPO_ROOT/.tool-versions" "$WORKSPACE/.tool-versions"
@@ -49,7 +58,8 @@ if [ -z "${CLOUDFLARE_BUILD_PATH:-}" ]; then
 fi
 CLOUDFLARE_BUILD_PATH=${CLOUDFLARE_BUILD_PATH:-$CLOUDFLARE_ROOT/build}
 [ -f "$CLOUDFLARE_BUILD_PATH/index.js" ] ||
-    smoke_die "Cloudflare Worker bundle not found: $CLOUDFLARE_ROOT/build/index.js"
+    smoke_die "Cloudflare Worker bundle not found: $CLOUDFLARE_BUILD_PATH/index.js"
+CLOUDFLARE_BUILD_PATH=$(cd -- "$CLOUDFLARE_BUILD_PATH" && pwd -P)
 
 smoke_start_origin "$WORKSPACE" "$ORIGIN_PORT"
 ORIGIN_PID=$SMOKE_ORIGIN_PID
@@ -69,9 +79,7 @@ sed \
 
 (
     cd "$WORKSPACE"
-    # Smoke-only: the isolated local namespace stages the envelope. Deployments
-    # push config to a namespace other than the runtime KV binding.
-    EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME=TRUSTED_SERVER_RUNTIME_KV \
+    EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME=TRUSTED_SERVER_KV \
         "$SMOKE_TS_BIN" config push \
         --adapter cloudflare \
         --local \
@@ -83,7 +91,7 @@ sed \
 ENVELOPE=$(
     cd "$CLOUDFLARE_WORK"
     wrangler kv key get trusted_server_config \
-        --binding TRUSTED_SERVER_RUNTIME_KV \
+        --binding TRUSTED_SERVER_KV \
         --local \
         --config wrangler.toml
 )
@@ -101,6 +109,7 @@ write_runtime_config() {
         config_line="TRUSTED_SERVER_CONFIG = '''$config_json'''"
     fi
     CLOUDFLARE_SMOKE_CONFIG_LINE="$config_line" awk \
+        -v logging_level="${SMOKE_LOGGING_LEVEL:-info}" \
         -v missing_key="$missing_key" \
         -v handler="$SMOKE_HANDLER_VALUE" \
         -v proxy="$SMOKE_PROXY_VALUE" \
@@ -113,6 +122,11 @@ write_runtime_config() {
             if (config_line != "") {
                 print config_line
             }
+            next
+        }
+        $0 == "[vars]" {
+            print
+            print "EDGEZERO__LOGGING__LEVEL = \"" logging_level "\""
             next
         }
         { print }
@@ -144,8 +158,6 @@ run_case() {
     local expected_diagnostic="${7:-}"
     local config_path="$CLOUDFLARE_WORK/wrangler.$case_name.toml"
     local log_path="$WORKSPACE/$case_name.log"
-    local body_path="$WORKSPACE/$case_name.body"
-    local headers_path="$WORKSPACE/$case_name.headers"
 
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
 
@@ -158,32 +170,13 @@ run_case() {
             --ip 127.0.0.1
     ) >"$log_path" 2>&1 &
     APP_PID=$!
-    local startup_state=ready
-    [ "$expected_status" != 503 ] || startup_state=unavailable
-    smoke_wait_http "http://127.0.0.1:$port/health" 200 \
-        "$WORKSPACE/$case_name-live.body" "$WORKSPACE/$case_name-live.headers"
-    if [ "$startup_state" = ready ]; then
-        smoke_wait_http "http://127.0.0.1:$port/ready" 200 \
-            "$WORKSPACE/$case_name-ready-wait.body" "$WORKSPACE/$case_name-ready-wait.headers"
-    fi
-    smoke_assert_operational "http://127.0.0.1:$port" "$startup_state" "$WORKSPACE/$case_name"
-    local origin_before
-    origin_before=$(smoke_origin_count "$WORKSPACE")
-    local SMOKE_AUTHENTICATE=false
-    if [ "$case_name" = hostile ]; then
-        smoke_wait_http "http://127.0.0.1:$port/private" 401 \
-            "$WORKSPACE/$case_name-auth.body" "$WORKSPACE/$case_name-auth.headers"
-        SMOKE_AUTHENTICATE=true
-    fi
-    smoke_wait_http "http://127.0.0.1:$port/" "$expected_status" \
-        "$body_path" "$headers_path"
+    smoke_assert_http_case "$WORKSPACE" "$case_name" "$port" "$expected_status" "$ORIGIN_PORT"
     smoke_assert_process_alive "$APP_PID" "Wrangler" "$log_path"
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
     smoke_stop_process "$APP_PID"
     APP_PID=""
 
     if [ -n "$expected_diagnostic" ]; then
-        smoke_assert_unavailable_body "$body_path"
         grep --fixed-strings --quiet 'Your Worker has access to the following bindings:' "$log_path" ||
             smoke_die "Wrangler did not report the runtime binding inventory"
         if [ -n "$missing_binding" ] && grep --fixed-strings --quiet "$missing_binding" "$log_path"; then
@@ -200,10 +193,8 @@ run_case() {
             "$expected_status" \
             "$expected_diagnostic" \
             "$log_path"
-    else
-        smoke_assert_success "$body_path" "$ORIGIN_PORT" "$port"
-        [ "$(smoke_origin_count "$WORKSPACE")" -gt "$origin_before" ] || smoke_die "publisher control never reached origin"
     fi
+    smoke_assert_log_filter "$case_name" "$log_path"
     echo "cloudflare startup case passed: $case_name"
 }
 
@@ -226,9 +217,16 @@ INVALID_JSON=$(jq -cn --arg app_config "$INVALID_ENVELOPE" '{app_config: $app_co
 HOSTILE_JSON=$(jq -cn --arg app_config "$HOSTILE_ENVELOPE" '{app_config: $app_config}')
 run_case malformed-envelope "$((BASE_PORT + 5))" "$MALFORMED_JSON" "" 503 "" \
     'failed to parse Trusted Server app-config blob envelope'
+SMOKE_LOGGING_LEVEL=off run_case malformed-envelope-off "$((BASE_PORT + 7))" "$MALFORMED_JSON" "" 503 "" \
+    'failed to parse Trusted Server app-config blob envelope'
 run_case invalid-settings "$((BASE_PORT + 6))" "$INVALID_JSON" "" 503 "" \
     'invalid_publisher_domain'
 run_case hostile "$POSITIVE_PORT" "$HOSTILE_JSON" "" 200 "" ""
 run_case positive "$POSITIVE_PORT" "$CONFIG_JSON" "" 200 "" ""
+
+LEGACY_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" legacy-tls)
+LEGACY_JSON=$(jq -cn --arg app_config "$LEGACY_ENVELOPE" '{app_config: $app_config}')
+run_case logging-info "$POSITIVE_PORT" "$LEGACY_JSON" "" 200 "" ""
+SMOKE_LOGGING_LEVEL=off run_case logging-off "$POSITIVE_PORT" "$LEGACY_JSON" "" 200 "" ""
 
 echo "Cloudflare first-success smoke passed"

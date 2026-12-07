@@ -1,6 +1,7 @@
 use crate::http_util::{
     RequestInfo, body_as_reader, compute_encrypted_sha256_token, ct_str_eq, read_request_body,
 };
+use core::net::{IpAddr, Ipv4Addr};
 use edgezero_core::body::Body as EdgeBody;
 use edgezero_core::error::EdgeError;
 use edgezero_core::ingress::RequestIngress;
@@ -350,12 +351,6 @@ impl<'a> ProxyRequestConfig<'a> {
     #[must_use]
     pub fn with_streaming(mut self) -> Self {
         self.stream_passthrough = true;
-        self
-    }
-
-    /// Retain the integration-only policy, which never forwards query identity.
-    #[must_use]
-    pub fn without_ec_id(self) -> Self {
         self
     }
 
@@ -1025,7 +1020,7 @@ fn check_proxy_target(
             message: "missing host".to_string(),
         }));
     }
-    if !is_host_permitted(allowed_domains, host) {
+    if !is_proxy_host_permitted(allowed_domains, host) {
         log::warn!("request to `{host}` blocked: host not in proxy allowed_domains");
         return Err(Report::new(TrustedServerError::AllowlistViolation {
             host: host.to_string(),
@@ -1161,7 +1156,7 @@ fn redirect_policy(
                 message: "missing host in redirect location".to_string(),
             });
         };
-        if creative.is_none() && !is_host_permitted(&allowed_domains, host) {
+        if creative.is_none() && !is_proxy_host_permitted(&allowed_domains, host) {
             log::warn!("redirect to `{host}` blocked: host not in proxy allowed_domains");
             return Err(TrustedServerError::AllowlistViolation {
                 host: host.to_string(),
@@ -1573,6 +1568,53 @@ pub(crate) fn is_host_permitted<S: AsRef<str>>(allowed_domains: &[S], host: &str
             .any(|p| is_host_allowed(host, p.as_ref()))
 }
 
+/// Returns `true` when the creative proxy may sign or fetch `host`.
+///
+/// Applies [`is_host_permitted`]. In open mode, where `allowed_domains` is
+/// empty, an IP-literal host that is not publicly routable (loopback,
+/// private, link-local, unique-local, shared, unspecified or broadcast) is
+/// also refused, because the proxy would fetch it from the serving network.
+/// An operator who lists hosts in `allowed_domains` decides alone.
+pub(crate) fn is_proxy_host_permitted<S: AsRef<str>>(allowed_domains: &[S], host: &str) -> bool {
+    if allowed_domains.is_empty() {
+        return !is_non_public_ip_literal(host);
+    }
+    is_host_permitted(allowed_domains, host)
+}
+
+/// Returns `true` when `host` is an IP literal that is not publicly routable.
+fn is_non_public_ip_literal(host: &str) -> bool {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    match literal.parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) => is_non_public_ipv4(address),
+        Ok(IpAddr::V6(address)) => address.to_ipv4_mapped().map_or_else(
+            || {
+                address.is_loopback()
+                    || address.is_unspecified()
+                    || address.is_unique_local()
+                    || address.is_unicast_link_local()
+            },
+            is_non_public_ipv4,
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when an IPv4 address is not publicly routable.
+fn is_non_public_ipv4(address: Ipv4Addr) -> bool {
+    let [first, second, ..] = address.octets();
+    address.is_loopback()
+        || address.is_private()
+        || address.is_link_local()
+        || address.is_unspecified()
+        || address.is_broadcast()
+        || first == 0
+        || (first == 100 && second & 0xc0 == 64)
+}
+
 /// Returns `true` if `host` is permitted by `pattern`.
 ///
 /// - `"example.com"` matches exactly `example.com`.
@@ -1813,7 +1855,7 @@ pub async fn handle_first_party_proxy_sign(
             message: "unsupported url".to_string(),
         }));
     }
-    if !is_host_permitted(&settings.proxy.allowed_domains, host) {
+    if !is_proxy_host_permitted(&settings.proxy.allowed_domains, host) {
         log::warn!(
             "sign request for `{}` blocked: host not in proxy.allowed_domains",
             host
@@ -2277,6 +2319,7 @@ fn reconstruct_and_validate_signed_target(
 
 #[cfg(test)]
 mod tests {
+    use core::net::Ipv4Addr;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
@@ -2288,7 +2331,7 @@ mod tests {
         asset_origin_host_header, asset_path_skips_image_optimizer, build_asset_proxy_target_url,
         handle_asset_proxy_request, handle_first_party_click, handle_first_party_proxy,
         handle_first_party_proxy_rebuild, handle_first_party_proxy_sign, is_host_allowed,
-        is_host_permitted, proxy_request, rebuild_response_with_body,
+        is_host_permitted, is_proxy_host_permitted, proxy_request, rebuild_response_with_body,
         reconstruct_and_validate_signed_target,
     };
     use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
@@ -3054,6 +3097,61 @@ mod tests {
                 json
             );
         });
+    }
+
+    #[test]
+    fn proxy_sign_refuses_non_public_ip_literals_in_open_mode() {
+        futures::executor::block_on(async {
+            let mut settings = create_test_settings();
+            settings.proxy.allowed_domains = Vec::new();
+            // Built from typed addresses so the URL-host linter sees no
+            // internal host literals.
+            let metadata = Ipv4Addr::new(169, 254, 170, 2);
+            let private = Ipv4Addr::new(10, 0, 0, 5);
+            let mapped = Ipv4Addr::new(192, 168, 0, 1).to_ipv6_mapped();
+            let shared = Ipv4Addr::new(100, 64, 0, 1);
+            for target in [
+                format!("http://{metadata}/v2/metadata"),
+                "http://127.0.0.1:8080/secret".to_owned(),
+                format!("https://{private}/asset.js"),
+                "http://[::1]/secret".to_owned(),
+                format!("http://[{mapped}]/secret"),
+                format!("http://{shared}/secret"),
+            ] {
+                let body = serde_json::json!({ "url": target });
+                let req =
+                    build_http_post_json_request("https://edge.example/first-party/sign", &body);
+                let error = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+                    .await
+                    .expect_err("should refuse a non-public IP literal in open mode");
+                assert!(
+                    matches!(
+                        error.current_context(),
+                        TrustedServerError::AllowlistViolation { .. }
+                    ),
+                    "should refuse {target} as a disallowed host"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn proxy_host_policy_keeps_public_hosts_and_explicit_allowlists() {
+        for host in [
+            "cdn.example",
+            "203.0.113.7",
+            "[2001:db8::1]",
+            "198.51.100.20",
+        ] {
+            assert!(
+                is_proxy_host_permitted::<&str>(&[], host),
+                "should keep {host} permitted in open mode"
+            );
+        }
+        assert!(
+            is_proxy_host_permitted(&["10.0.0.5"], "10.0.0.5"),
+            "should leave an explicit allowlist to the operator"
+        );
     }
 
     #[test]
@@ -4968,7 +5066,6 @@ mod tests {
             .expect("should build the client request");
         let target = source_url("/collect");
         let mut config = ProxyRequestConfig::new(&target)
-            .without_ec_id()
             .with_body(b"fictional=beacon".to_vec())
             .with_header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))
             .with_header(header::ACCEPT, HeaderValue::from_static("*/*"));
@@ -5025,7 +5122,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/resource"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_streaming()
                 .with_stream_response(),
@@ -5066,7 +5162,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/creative.html#landing"))
-                .without_ec_id()
                 .without_forward_headers(),
             &services,
         ))
@@ -5091,7 +5186,6 @@ mod tests {
         settings.proxy.allowed_domains = vec!["allowed.example.com".to_string()];
         let req = build_http_request(Method::GET, "https://edge.example.com/");
         let mut config = ProxyRequestConfig::new("https://blocked.example.com/resource.js")
-            .without_ec_id()
             .without_forward_headers();
         config.follow_redirects = false;
 
@@ -5125,7 +5219,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new("https://origin.example.com/start.js")
-                .without_ec_id()
                 .without_forward_headers(),
             &services,
         ))
@@ -5161,9 +5254,7 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(method.clone(), "https://edge.example.com/");
         let target = source_url("/start");
-        let mut config = ProxyRequestConfig::new(&target)
-            .without_ec_id()
-            .without_forward_headers();
+        let mut config = ProxyRequestConfig::new(&target).without_forward_headers();
         if method != Method::GET && method != Method::HEAD {
             config = config
                 .with_body(REDIRECT_TEST_BODY.to_vec())
@@ -5350,7 +5441,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_body(REDIRECT_TEST_BODY.to_vec())
                 .with_header(
@@ -5427,9 +5517,7 @@ mod tests {
         let response = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
         ))
         .expect("should return the redirect once the limit is reached");
@@ -5468,7 +5556,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_streaming(),
             &services,
@@ -5529,9 +5616,7 @@ mod tests {
             let response = futures::executor::block_on(proxy_request(
                 &settings,
                 req,
-                ProxyRequestConfig::new(&source_url("/start"))
-                    .without_ec_id()
-                    .without_forward_headers(),
+                ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
                 &services,
             ))
             .expect("should return the header-only HEAD response");
@@ -5584,7 +5669,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_body(REDIRECT_TEST_BODY.to_vec())
                 .with_allowed_domains(&allowed_domains),
@@ -5626,7 +5710,6 @@ mod tests {
                 &settings,
                 req,
                 ProxyRequestConfig::new(&source_url("/start"))
-                    .without_ec_id()
                     .without_forward_headers()
                     .with_allowed_domains(&allowed_domains)
                     .with_https_only(),
@@ -5685,9 +5768,7 @@ mod tests {
         let error = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .with_https_only(),
+            ProxyRequestConfig::new(&source_url("/start")).with_https_only(),
             &services,
         ))
         .expect_err("should block a redirect that leaves HTTPS");
@@ -5733,9 +5814,7 @@ mod tests {
         let response = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
         ))
         .expect("should return the redirect to a scheme it cannot follow");
@@ -5771,9 +5850,7 @@ mod tests {
         let mut proxied = std::pin::pin!(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&target)
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&target).without_forward_headers(),
             &services,
         ));
         let mut context = Context::from_waker(Waker::noop());
@@ -5825,9 +5902,7 @@ mod tests {
         let err = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
         ))
         .expect_err("should reject a Location that carries userinfo");
@@ -5870,7 +5945,6 @@ mod tests {
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
                 .without_forward_headers()
                 .with_header(
                     header::AUTHORIZATION,
@@ -5925,9 +5999,7 @@ mod tests {
         let response = futures::executor::block_on(proxy_request(
             &settings,
             req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_ec_id()
-                .without_forward_headers(),
+            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
         ))
         .expect("should follow the non-ASCII Location");
@@ -7534,7 +7606,6 @@ mod tests {
             "https://edge.example.com/integrations/prebid/bundle.js",
         );
         let config = ProxyRequestConfig::new("http://assets.example.com/prebid/trusted-prebid.js")
-            .without_ec_id()
             .without_forward_headers()
             .with_streaming()
             .with_https_only();

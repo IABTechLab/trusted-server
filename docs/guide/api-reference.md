@@ -48,9 +48,13 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/admin/keys/rotate`               | `POST`                                                     | literal        | `always`                              | real                  | unsupported           | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                              | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/ec`                       | `GET`, `POST`                                              | literal        | `always`                              | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/ec`                       | `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`                | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/api/v1/ec`                       | `CONNECT`, `TRACE`                                         | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                              | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                              | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`      | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                              | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
+| normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled` | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
@@ -79,8 +83,10 @@ authority, scheme, and client-address headers in the innermost middleware.
 `/.well-known/trusted-server.json` and `/verify-signature` are routed, but the
 Worker has no request-time config store for signing metadata: discovery
 answers the shared `500` and `/verify-signature` answers `200` with
-`verified: false`. An em dash means that the adapter has no local route; the
-publisher fallback can therefore receive that path. The startup rows show what
+`verified: false`. An em dash means that the adapter has no local route, so the path reaches the
+publisher fallback. Outside `/_ts/` the fallback can forward it to the
+publisher origin. A `/_ts/` path gets a local `404` instead, as the publisher
+fallback contract below describes. The startup rows show what
 each path answers when startup fails, in place of every normal route. Axum,
 Cloudflare, and Spin serve a separate failure router. Fastly answers `/health`
 before it assembles the app and the other startup rows at its entry point; a
@@ -1069,7 +1075,9 @@ contract for every adapter. Bodies are exact UTF-8 bytes; `\n` is one newline.
 | Spin       | Initialization failed | `200`, `ok`   | `503`, `Service Unavailable\n` | `503`, `Service Unavailable\n` |
 
 HEAD returns the corresponding GET status and contract headers with an empty
-body. Only exact paths match, ignoring the query: `/health?check=1` is a probe;
+body. Exactness applies to the URI path delivered by the runtime, after any
+platform normalization; it does not promise raw request-target spelling. Only
+exact delivered paths match, ignoring the query: `/health?check=1` is a probe;
 `/health/`, `/ready/`, nested paths, and differently cased paths use ordinary
 routing. Other methods on these paths retain ordinary routing. Failed-startup
 ordinary routes cover GET, POST, HEAD, OPTIONS, PUT, PATCH, and DELETE on `/`
@@ -1092,16 +1100,18 @@ Errors after successful initialization retain their existing status mapping.
 
 Readiness uses existing settings loading, secret resolution, target validation,
 auction construction, and integration-registry construction. It does not poll
-origins, bidders, identity stores, or other request-time dependencies. It
+origins, bidders, or identity stores. On native Axum, optional Geo-KV can perform
+a bounded uncached direct-peer lookup before pre-dispatch; the probe hook cannot
+skip that earlier SDK work. Other application request-time services are bypassed. It
 represents the selected instance's configuration snapshot, not the latest
 external configuration, another instance, or guaranteed publisher success.
 
-| Adapter    | Timing and boundary                                                                                                                                                                                                                                                                                          |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Fastly     | Liveness answers before settings and app construction. Readiness follows ordinary initialization, including required configuration-store access; failed initialization remains retryable.                                                                                                                    |
-| Axum       | App or failure-router construction completes before the listener binds; probes answer after that selection. A failure before that selection, including provider preparation, config extraction limits, the hosting or Geo profile, ingress limits, or the bind, exits before listening, so no probe answers. |
-| Cloudflare | Probes answer after Worker and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                                |
-| Spin       | Probes answer after component and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                             |
+| Adapter    | Timing and boundary                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fastly     | Liveness answers before settings and app construction. Readiness follows ordinary initialization, including required configuration-store access; failed initialization remains retryable.                                                                                                                                                                                                          |
+| Axum       | App or failure-router construction completes before the listener binds; probes answer after that selection. Optional Geo-KV lookup can be awaited before pre-dispatch on an uncached direct peer. A failure before that selection, including provider preparation, config extraction limits, the hosting or Geo profile, ingress limits, or the bind, exits before listening, so no probe answers. |
+| Cloudflare | Probes answer after Worker and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                                                                                                                      |
+| Spin       | Probes answer after component and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                                                                                                                   |
 
 No response is promised when a runtime cannot start, imports fail, a listener
 cannot bind, execution traps or hangs, conversion fails before dispatch, or the
@@ -1156,6 +1166,16 @@ the origin response plus personalization, cookie, template, and rewrite
 effects. CORS is therefore the sanitized publisher-origin policy, not a global
 Trusted Server policy. There is no built-in endpoint rate limiter. Example:
 `curl -i https://edge.example.com/article`.
+
+Trusted Server owns the `/_ts/` namespace: a request for a `/_ts/` path that
+no route handles is answered locally on every adapter and never reaches the
+publisher origin. The rule applies to the percent-decoded path, so `/_ts`,
+`/_ts/unknown`, `/%5Fts/unknown` and `/_ts%2Funknown` all get a local `404`
+with the JSON body `{"error":"not found"}` and
+`Cache-Control: no-store, private`. Publisher paths that only look similar,
+such as `/_tsx`, `/_ts-foo` and `/articles/_ts/x`, still reach the origin.
+Integration and asset routes configured under `/_ts/` are routes, so they keep
+working.
 
 The request body streams to the origin under a 16 MiB cap, and a larger upload
 returns `413`. A `GET` or `HEAD` that carries body bytes returns `400`, and so
@@ -1438,7 +1458,8 @@ handler.
 
 `/_ts/api/v1/batch-sync` is the only endpoint in this reference with a
 built-in request-rate limiter. Its limit is per partner and configured with
-`ec.partners[].batch_rate_limit`. Other limits must be implemented with the
+`ec.partners[].batch_rate_limit`, and only Fastly enforces it: on Axum batch
+sync runs with no built-in limit and never answers `429`. Other limits must be implemented with the
 deployment platform or an upstream service; this project does not prescribe
 universal numeric limits.
 

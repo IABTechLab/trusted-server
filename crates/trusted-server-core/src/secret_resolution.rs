@@ -74,6 +74,28 @@ pub fn secret_reference_keys<C: AppConfigMeta>(
 ///
 /// # Errors
 /// Returns a configuration error for missing or malformed secret references.
+///
+/// # Examples
+///
+/// Consume only the field paths when constructing a diagnostic.
+///
+/// ```
+/// use trusted_server_core::config::TrustedServerAppConfig;
+/// use trusted_server_core::secret_resolution::secret_reference_paths;
+/// use trusted_server_core::redacted::Redacted;
+/// use trusted_server_core::settings::Settings;
+///
+/// let mut settings = Settings::default();
+/// settings.publisher.proxy_secret = Redacted::new("example-proxy-reference".to_owned());
+/// settings.ec.passphrase = Redacted::new("example-cookie-reference".to_owned());
+/// for handler in &mut settings.handlers {
+///     handler.password = Redacted::new("example-handler-reference".to_owned());
+/// }
+/// let data = serde_json::to_value(settings).expect("should serialize fictional references");
+/// let references = secret_reference_paths::<TrustedServerAppConfig>(&data)
+///     .expect("should collect field paths without consulting a store");
+/// assert!(references.values().flatten().any(|path| path == "ec.passphrase"));
+/// ```
 pub fn secret_reference_paths<C: AppConfigMeta>(
     data: &Value,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, Report<TrustedServerError>> {

@@ -1,5 +1,10 @@
 //! Subprocess acceptance for strict native startup and managed TS requests.
 
+#[cfg(feature = "geo-cloudfront")]
+#[path = "fixtures/native/https_provider.rs"]
+mod https_provider;
+#[path = "fixtures/native/listener.rs"]
+mod listener;
 #[path = "fixtures/native/origin.rs"]
 mod origin;
 #[path = "fixtures/native/proxy.rs"]
@@ -11,6 +16,8 @@ use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "geo-cloudfront")]
@@ -30,10 +37,24 @@ use trusted_server_core::test_support::nextjs_auction;
 mod celld_fixture;
 #[cfg(all(feature = "celld-ec", feature = "geo-cloudfront"))]
 use base64::engine::general_purpose::STANDARD;
-#[cfg(all(feature = "celld-ec", feature = "geo-cloudfront"))]
+use listener::connected_to_listener;
+#[cfg(feature = "geo-cloudfront")]
 use trusted_server_core::ec::kv_backend::{
     EcKvStore as _, EcKvWrite, EcKvWriteMode, EcKvWriteOutcome,
 };
+
+#[cfg(feature = "geo-cloudfront")]
+use edgezero_adapter_axum::key_value_store::PersistentKvStore;
+#[cfg(feature = "geo-cloudfront")]
+use edgezero_core::key_value_store::KvHandle;
+#[cfg(feature = "geo-cloudfront")]
+use edgezero_core::record_store::RecordLayout;
+#[cfg(feature = "geo-cloudfront")]
+use trusted_server_core::ec::eid_types::{ProviderId, UnixSeconds};
+#[cfg(feature = "geo-cloudfront")]
+use trusted_server_core::ec::kv_types::{KvEntry, KvMetadata, KvPartnerId, opt_out_uid_hash};
+#[cfg(feature = "geo-cloudfront")]
+use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
 
 const ADMIN_PASSWORD: &str = "native-admin-password-32-bytes-example";
 const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
@@ -49,8 +70,14 @@ const SECRETS: [&str; 5] = [
     FORWARDER_SECRET,
     SHORT_EC_PASSPHRASE,
 ];
+// These wire diagnostics come from the pinned EdgeZero Axum adapter's
+// dev_server.rs: log_native_lifecycle and the listener bind error mapping.
+// Check both contracts when updating the dependency; HTTP readiness alone
+// cannot prove which child owns a listener after a port-allocation race.
+const READY_EVENT: &str = "event=lifecycle phase=ready reason=ready";
+const BIND_IN_USE: &str = "startup bind: listener: address in use";
 
-#[cfg(all(feature = "celld-ec", feature = "geo-cloudfront"))]
+#[cfg(feature = "geo-cloudfront")]
 fn ec_response_cookie(response: &Response) -> Option<String> {
     response
         .headers()
@@ -295,6 +322,71 @@ impl Prepared {
         .expect("should write native connector settings");
     }
 
+    /// Seeds only this isolated fixture's existing EC record through production CAS.
+    #[cfg(feature = "geo-cloudfront")]
+    fn edit_sharedid_record<T>(&self, ec_id: &str, edit: impl FnOnce(&mut KvEntry) -> T) -> T {
+        // The local adapter's default binding uses this slug and a hash suffix.
+        // Discover the already-created database; never create a guessed store.
+        let databases: Vec<_> = fs::read_dir(self.workspace.path())
+            .expect("should inspect the isolated data directory")
+            .map(|entry| entry.expect("should inspect fixture entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("kv-trusted-server-kv-") && name.ends_with(".redb")
+                    })
+            })
+            .collect();
+        assert_eq!(
+            databases.len(),
+            1,
+            "should find the existing EC record database"
+        );
+        let store = PersistentKvStore::new_records(
+            &databases[0],
+            RecordLayout::new(EcRecordLayout).expect("should build EC layout"),
+        )
+        .expect("should open the existing record database");
+        let handle = KvHandle::new(std::sync::Arc::new(store));
+        let records = RecordEcKvStore::new("trusted_server_kv".to_owned(), &handle)
+            .expect("should use production record adapter");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("should drive bounded fixture record administration");
+        runtime.block_on(async {
+            let existing = records
+                .lookup(ec_id)
+                .await
+                .expect("should read the issued record")
+                .expect("should never manufacture an unissued identity");
+            let mut row: KvEntry =
+                serde_json::from_slice(&existing.body).expect("should parse production record");
+            let result = edit(&mut row);
+            let body = serde_json::to_string(&row).expect("should encode seeded fixture row");
+            let metadata = serde_json::to_string(&KvMetadata::from_entry(&row))
+                .expect("should encode production metadata");
+            assert_eq!(
+                records
+                    .insert(
+                        ec_id,
+                        EcKvWrite {
+                            body: &body,
+                            metadata: &metadata,
+                            ttl: Duration::from_secs(24 * 60 * 60),
+                            mode: EcKvWriteMode::IfGenerationMatch(existing.generation)
+                        }
+                    )
+                    .await
+                    .expect("should seed only the exact observed generation"),
+                EcKvWriteOutcome::Written,
+                "should preserve normal record write preconditions"
+            );
+            result
+        })
+    }
+
     fn spawn(&self, trusted_proxy: bool) -> Running {
         self.spawn_with_geo(trusted_proxy, None)
     }
@@ -313,10 +405,31 @@ impl Prepared {
         geo_profile: Option<&std::path::Path>,
         cloudfront: bool,
     ) -> Running {
+        self.spawn_with_ca(trusted_proxy, geo_profile, cloudfront, None)
+    }
+
+    fn spawn_with_ca(
+        &self,
+        trusted_proxy: bool,
+        geo_profile: Option<&std::path::Path>,
+        cloudfront: bool,
+        ca_file: Option<&std::path::Path>,
+    ) -> Running {
         let port = reserve_port()
             .local_addr()
             .expect("should read reserved port")
             .port();
+        self.spawn_on_port(trusted_proxy, port, geo_profile, cloudfront, ca_file)
+    }
+
+    fn spawn_on_port(
+        &self,
+        trusted_proxy: bool,
+        port: u16,
+        geo_profile: Option<&std::path::Path>,
+        cloudfront: bool,
+        ca_file: Option<&std::path::Path>,
+    ) -> Running {
         let address = SocketAddr::from(([127, 0, 0, 1], port));
         let root = self
             .workspace
@@ -362,6 +475,11 @@ impl Prepared {
                 log.try_clone().expect("should clone child log"),
             ))
             .stderr(Stdio::from(log));
+        if let Some(ca_file) = ca_file {
+            // Linux's platform verifier reads this process-local root file.
+            // The child starts with env_clear, so no other trust override leaks in.
+            command.env("SSL_CERT_FILE", ca_file);
+        }
         for (key, value) in &self.secrets {
             command.env(
                 format!("EDGEZERO__SECRETS__{}", key.to_ascii_uppercase()),
@@ -389,10 +507,13 @@ impl Prepared {
                     "x-origin-synthetic-fixture",
                 );
         }
+        let child = command
+            .spawn()
+            .expect("should launch real native TS binary");
         Running {
-            child: command
-                .spawn()
-                .expect("should launch real native TS binary"),
+            child,
+            command,
+            root,
             address,
             log_path,
         }
@@ -401,6 +522,8 @@ impl Prepared {
 
 struct Running {
     child: Child,
+    command: Command,
+    root: PathBuf,
     address: SocketAddr,
     log_path: PathBuf,
 }
@@ -414,9 +537,66 @@ impl Running {
         fs::read_to_string(&self.log_path).unwrap_or_default()
     }
 
+    /// Restarts the child on a new port, logging to a new file.
+    fn relaunch_on_free_port(&mut self) {
+        let port = reserve_port()
+            .local_addr()
+            .expect("should read reserved port")
+            .port();
+        let log_path = self.root.join(format!("native-{port}.log"));
+        let log = File::create(&log_path).expect("should create child log");
+        self.child = self
+            .command
+            .env("EDGEZERO__ADAPTER__PORT", port.to_string())
+            .stdout(Stdio::from(
+                log.try_clone().expect("should clone child log"),
+            ))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("should relaunch real native TS binary");
+        self.address = SocketAddr::from(([127, 0, 0, 1], port));
+        self.log_path = log_path;
+    }
+
+    /// Waits for this child's own ready event before any HTTP probe.
+    ///
+    /// Any server on the port answers a probe; only the child's own event
+    /// shows that it holds the listener. A parallel test can bind the dropped
+    /// port reservation first, so a bind conflict relaunches on a new port.
+    fn own_listener(&mut self, deadline: Instant) {
+        let mut relaunches = 0;
+        loop {
+            let exited = self
+                .child
+                .try_wait()
+                .expect("should poll child exit")
+                .is_some();
+            if exited && relaunches < 4 && self.log().contains(BIND_IN_USE) {
+                relaunches += 1;
+                self.relaunch_on_free_port();
+                continue;
+            }
+            assert!(
+                !exited,
+                "should keep running until it listens: {}",
+                self.log()
+            );
+            if self.log().contains(READY_EVENT) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "should log its own ready event within the deadline: {}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn ready(&mut self) {
         let client = client();
         let deadline = Instant::now() + Duration::from_secs(15);
+        self.own_listener(deadline);
         while Instant::now() < deadline {
             assert!(
                 self.child
@@ -449,6 +629,7 @@ impl Running {
     fn unavailable(&mut self, diagnostic: &str) -> String {
         let client = client();
         let deadline = Instant::now() + Duration::from_secs(15);
+        self.own_listener(deadline);
         loop {
             assert!(
                 self.child
@@ -496,7 +677,7 @@ impl Running {
         log
     }
 
-    fn rejected(&mut self, diagnostic: &str) -> String {
+    fn rejected(&mut self, diagnostic: &str) {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let listener_reachable =
@@ -515,7 +696,7 @@ impl Running {
                     "should report {diagnostic}: {log}"
                 );
                 assert_no_secrets(&log);
-                return log;
+                return;
             }
             assert!(
                 Instant::now() < deadline,
@@ -529,7 +710,7 @@ impl Running {
 
 impl Running {
     /// Stops the server, then checks everything it logged for secret values.
-    fn assert_logs_hold_no_secrets(&mut self) {
+    fn stop_and_assert_no_secret_logs(&mut self) {
         self.child.kill().expect("should stop the running server");
         self.child.wait().expect("should reap the running server");
         assert_no_secrets(&self.log());
@@ -570,6 +751,61 @@ fn reserve_port() -> tokio::net::TcpSocket {
     socket
 }
 
+/// Starts a listener that answers every request as a ready TS server would.
+///
+/// Returns its port and the count of requests it has answered.
+fn foreign_ready_listener() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("should occupy a fixture port");
+    let port = listener
+        .local_addr()
+        .expect("should read the occupied port")
+        .port();
+    let answered = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&answered);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0_u8; 4096];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let read = stream.read(&mut request).unwrap_or(0);
+            count.fetch_add(1, Ordering::SeqCst);
+            // Answer each readiness probe exactly as a ready TS server does.
+            let body: &[u8] = if request[..read].starts_with(b"GET /ready") {
+                b"ready"
+            } else {
+                b"ok"
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    (port, answered)
+}
+
+#[test]
+fn foreign_listener_on_the_child_port_cannot_satisfy_readiness() {
+    // A parallel test's server can take a dropped port reservation before the
+    // child binds it, and answer the readiness probe exactly as the child would.
+    let (foreign_port, answered) = foreign_ready_listener();
+    let fixture = Prepared::new("http://127.0.0.1:9");
+    let mut app = fixture.spawn_on_port(false, foreign_port, None, false, None);
+    app.ready();
+    assert_ne!(
+        app.address.port(),
+        foreign_port,
+        "should move the child off a port another listener holds: {}",
+        app.log()
+    );
+    assert_eq!(
+        answered.load(Ordering::SeqCst),
+        0,
+        "should never take the foreign listener's answer as the child's readiness"
+    );
+}
+
 #[test]
 fn port_reservation_does_not_listen() {
     let reservation = reserve_port();
@@ -580,13 +816,6 @@ fn port_reservation_does_not_listen() {
         TcpStream::connect_timeout(&address, Duration::from_millis(30)).is_err(),
         "should allocate a fixture port without creating a listener seen by startup probes"
     );
-}
-
-fn connected_to_listener(stream: &TcpStream) -> bool {
-    // Linux can self-connect when an ephemeral source port equals the target.
-    // That connection has no listener; a real listener has distinct endpoints.
-    stream.local_addr().expect("should read probe source")
-        != stream.peer_addr().expect("should read probe peer")
 }
 
 #[test]
@@ -716,7 +945,7 @@ fn prepared_envelope_serves_real_health_tsjs_and_rewritten_page() {
         1,
         "should serve publisher and script requests while reporting unavailable KV once"
     );
-    app.assert_logs_hold_no_secrets();
+    app.stop_and_assert_no_secret_logs();
 }
 
 #[test]
@@ -1063,6 +1292,32 @@ fn managed_ingress_ignores_direct_spoof_and_isolates_two_gateway_clients() {
     );
 }
 
+#[test]
+fn trace_page_reports_the_checked_forwarded_client() {
+    let mut fixture = Prepared::new("http://127.0.0.1:9");
+    fixture.data["integrations"]["gpt_diagnostics"] =
+        json!({ "enabled": true, "trace_page_enabled": true });
+    fixture.publish();
+    let mut app = fixture.spawn(true);
+    app.ready();
+    // Managed ingress trusts the loopback gateway, so the checked client is
+    // the address it forwards, as every other handler sees it.
+    let response = client()
+        .get(format!("{}/_ts/trace", app.base_url()))
+        .header("forwarded", "for=198.51.100.24;proto=http")
+        .send()
+        .expect("should request the trace page through the trusted gateway");
+    let body = successful_body(response);
+    assert!(
+        body.contains("198.51.100.0/24"),
+        "should show the forwarded client masked: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.0/24"),
+        "should not show the gateway peer as the client: {body}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn production_sigterm_drains_the_admitted_publisher_response() {
@@ -1243,7 +1498,7 @@ fn truncated_post_then_action_and_api_keep_using_the_same_live_origin() {
         "should never deliver the aborted upload as a complete action"
     );
     drop(received);
-    app.assert_logs_hold_no_secrets();
+    app.stop_and_assert_no_secret_logs();
 }
 
 /// The ordinary origin above checks wire contracts, not a real Next.js runtime.
@@ -1361,20 +1616,7 @@ fn prepared_provider_opt_out_filters_cookie_and_body_on_repeated_visits() {
     };
     let issued = navigate("_pubcid=11111111-1111-4111-8111-111111111111");
     assert_eq!(issued.status().as_u16(), 200, "should reach publisher");
-    let ec = issued
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            value.strip_prefix("ts-ec=").map(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .expect("should contain EC")
-                    .to_owned()
-            })
-        })
+    let ec = ec_response_cookie(&issued)
         .expect("should issue EC using prepared persistent records and protected country");
     let auction = |cookie: &str, body_eids: Option<Value>| {
         let before = origin
@@ -1478,5 +1720,574 @@ fn prepared_provider_opt_out_filters_cookie_and_body_on_repeated_visits() {
             .any(|eid| eid["source"] == "pubcid.org"
                 && eid["uids"][0]["id"] == "22222222-2222-4222-8222-222222222222"),
         "should restore provider EID after opt-back-in"
+    );
+}
+
+#[cfg(feature = "geo-cloudfront")]
+fn prepared_managed_sharedid(origin: &str) -> Prepared {
+    let mut prepared = Prepared::new(origin);
+    prepared.data["ec"]["storage"] = json!({"provider":"records","store":"trusted_server_kv"});
+    prepared.data["ec"]["partners"] =
+        json!([{"name":"SharedID fixture","source_domain":"pubcid.org","bidstream_enabled":true}]);
+    prepared.data["ec"]["identity_providers"] =
+        json!([{"id":"sharedid","kind":"sharedid","settings":{"generate":false}}]);
+    prepared.data["proxy"]["allowed_domains"]
+        .as_array_mut()
+        .expect("should retain typed proxy allowlist")
+        .push(json!("assets.example"));
+    prepared.data["integrations"]["prebid"] = json!({"enabled":true,
+        "external_bundle_url":"https://assets.example/prebid/trusted-prebid.js",
+        "bundle":{"modules":{"bidder":["exampleBidderBidAdapter"],"user_id":["sharedIdSystem"]}},
+        "managed_user_ids":[{"name":"sharedId","storage":{"type":"cookie","name":"_pubcid"}}]
+    });
+    prepared.publish();
+    prepared
+}
+
+#[cfg(feature = "geo-cloudfront")]
+#[test]
+fn prepared_seeded_sharedid_memory_expires_old_cookie_and_allows_new_opt_back_in() {
+    let origin = origin::Origin::start("sharedid-memory-preservation");
+    let prepared = prepared_managed_sharedid(&origin.base_url);
+    let client = client();
+    let navigate = |server: &Running, cookies: &str| {
+        client
+            .get(format!("{}/article", server.base_url()))
+            .header("host", "publisher.example.com")
+            .header(
+                "forwarded",
+                "for=198.51.100.24;proto=https;host=publisher.example.com",
+            )
+            .header("cloudfront-viewer-country", "AU")
+            .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+            )
+            .header("accept", "text/html")
+            .header("sec-fetch-dest", "document")
+            .header("cookie", cookies)
+            .send()
+            .expect("should navigate through prepared protected ingress")
+    };
+    let old = "11111111-1111-4111-8111-111111111111";
+    let renewed = "22222222-2222-4222-8222-222222222222";
+    let mut first = prepared.spawn_with_geo_options(true, None, true);
+    first.ready();
+    let issued = navigate(&first, &format!("_pubcid={old}"));
+    assert_eq!(
+        issued.status().as_u16(),
+        200,
+        "should issue through normal provider-cookie collection"
+    );
+    let ec = ec_response_cookie(&issued).expect("should issue a persisted EC");
+    first.stop_and_assert_no_secret_logs();
+    assert!(
+        first
+            .child
+            .try_wait()
+            .expect("should inspect stopped child")
+            .is_some(),
+        "should close the database before fixture administration"
+    );
+    drop(first);
+    let deadline = prepared.edit_sharedid_record(&ec, |row| {
+        let owner = ProviderId::new("sharedid");
+        row.remember_opt_out(
+            &owner,
+            UnixSeconds::new(trusted_server_core::ec::current_timestamp()),
+            &[opt_out_uid_hash(old)],
+        );
+        row.ids.remove("pubcid.org");
+        *row.opt_outs
+            .get(&owner)
+            .expect("should retain seeded memory deadline")
+    });
+    let mut running = prepared.spawn_with_geo_options(true, None, true);
+    running.ready();
+    let ec_get = |cookies: &str| {
+        client
+            .get(format!("{}/_ts/api/v1/ec", running.base_url()))
+            .header("host", "publisher.example.com")
+            .header(
+                "forwarded",
+                "for=198.51.100.24;proto=https;host=publisher.example.com",
+            )
+            .header("cloudfront-viewer-country", "AU")
+            .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+            )
+            .header("cookie", cookies)
+            .send()
+            .expect("should exercise actual EC GET writeback caller")
+    };
+
+    let repeated = navigate(
+        &running,
+        &format!("ts-ec={ec}; _pubcid={old}; _pubcid_cst=old; unrelated=keep"),
+    );
+    assert_eq!(
+        repeated.status().as_u16(),
+        200,
+        "should retain repeated navigation"
+    );
+    let expired: Vec<_> = repeated
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|cookie| cookie.contains("Max-Age=0"))
+        .collect();
+    assert!(
+        expired.iter().any(|cookie| cookie.starts_with("_pubcid=;")),
+        "should expire the repeated opted-out managed UID"
+    );
+    assert!(
+        expired
+            .iter()
+            .any(|cookie| cookie.starts_with("_pubcid_cst=;")),
+        "should expire its carried companion"
+    );
+    assert!(
+        expired
+            .iter()
+            .all(|cookie| !cookie.starts_with("unrelated=")),
+        "should leave unrelated cookies alone"
+    );
+    let inspect = || {
+        let response = client
+            .get(format!("{}/_ts/admin/ec/{ec}", running.base_url()))
+            .header("host", "publisher.example.com")
+            .basic_auth("admin", Some(ADMIN_PASSWORD))
+            .send()
+            .expect("should inspect actual persisted memory");
+        serde_json::from_str::<Value>(&successful_body(response))
+            .expect("should decode raw admin record")
+    };
+    let remembered = inspect();
+    assert_eq!(
+        remembered["entry"]["opt_outs"]["sharedid"].as_u64(),
+        Some(deadline),
+        "should not restart or clear memory for a repeated old cookie"
+    );
+
+    let denied_get = ec_get(&format!("ts-ec={ec}; _pubcid={old}; _pubcid_cst=old"));
+    assert_eq!(
+        denied_get.status().as_u16(),
+        204,
+        "should retain the EC GET contract"
+    );
+    for name in ["_pubcid", "_pubcid_cst"] {
+        assert!(denied_get.headers().get_all("set-cookie").iter().filter_map(|value| value.to_str().ok())
+            .any(|value| value.starts_with(&format!("{name}=;")) && value.contains("Max-Age=0")),
+            "should expire carried {name} through actual EC GET");
+    }
+
+    let opted_in = navigate(&running, &format!("ts-ec={ec}; _pubcid={renewed}"));
+    assert_eq!(
+        opted_in.status().as_u16(),
+        200,
+        "should accept a genuinely new provider cookie"
+    );
+    assert!(
+        !opted_in
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|cookie| cookie.starts_with("_pubcid") && cookie.contains("Max-Age=0")),
+        "should preserve the renewed managed cookie on opt-back-in"
+    );
+    let restored = inspect();
+    assert!(
+        restored["entry"].is_object(),
+        "should retain the actual committed record"
+    );
+    assert!(
+        restored["entry"]["opt_outs"].get("sharedid").is_none(),
+        "should clear provider memory at navigation commit"
+    );
+    assert!(
+        restored["entry"]["opt_out_uids"].get("sharedid").is_none(),
+        "should clear the old UID hashes with memory"
+    );
+    assert_eq!(
+        restored["entry"]["ids"]["pubcid.org"]["uid"].as_str(),
+        Some(renewed),
+        "should commit the renewed provider-written UID"
+    );
+    let restored_get = ec_get(&format!("ts-ec={ec}"));
+    assert_eq!(
+        restored_get.status().as_u16(),
+        204,
+        "should retain EC GET after opt-back-in"
+    );
+    assert!(
+        restored_get
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| value.starts_with(&format!("_pubcid={renewed};"))
+                && !value.contains("Max-Age=0")),
+        "should preserve lazy timed positive writeback through the actual EC GET caller"
+    );
+    running.stop_and_assert_no_secret_logs();
+}
+
+#[cfg(feature = "geo-cloudfront")]
+#[test]
+fn prepared_legacy_sharedid_is_replaced_by_valid_cookie_without_generation() {
+    let origin = origin::Origin::start("legacy-sharedid-replacement");
+    let prepared = prepared_managed_sharedid(&origin.base_url);
+    let client = client();
+    let navigate = |server: &Running, cookies: &str| {
+        client
+            .get(format!("{}/article", server.base_url()))
+            .header("host", "publisher.example.com")
+            .header(
+                "forwarded",
+                "for=198.51.100.24;proto=https;host=publisher.example.com",
+            )
+            .header("cloudfront-viewer-country", "AU")
+            .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+            )
+            .header("accept", "text/html")
+            .header("sec-fetch-dest", "document")
+            .header("cookie", cookies)
+            .send()
+            .expect("should navigate through protected ingress")
+    };
+    let old = "11111111-1111-4111-8111-111111111111";
+    let renewed = "22222222-2222-4222-8222-222222222222";
+    let mut first = prepared.spawn_with_geo_options(true, None, true);
+    first.ready();
+    let issued = navigate(&first, &format!("_pubcid={old}"));
+    let ec = ec_response_cookie(&issued).expect("should issue persisted EC");
+    first.stop_and_assert_no_secret_logs();
+    drop(first);
+    prepared.edit_sharedid_record(&ec, |row| {
+        row.ids
+            .insert("pubcid.org".to_owned(), KvPartnerId::single(old));
+        row.opt_outs.clear();
+        row.opt_out_uids.clear();
+    });
+    let mut running = prepared.spawn_with_geo_options(true, None, true);
+    running.ready();
+
+    let response = navigate(&running, &format!("ts-ec={ec}; _pubcid={renewed}"));
+
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "should retain navigation with generation disabled"
+    );
+    let inspected = client
+        .get(format!("{}/_ts/admin/ec/{ec}", running.base_url()))
+        .header("host", "publisher.example.com")
+        .basic_auth("admin", Some(ADMIN_PASSWORD))
+        .send()
+        .expect("should inspect actual committed replacement");
+    let inspected: Value =
+        serde_json::from_str(&successful_body(inspected)).expect("should decode actual record");
+    let stored = &inspected["entry"]["ids"]["pubcid.org"];
+    assert_eq!(
+        stored["uid"].as_str(),
+        Some(renewed),
+        "should replace immediately expired legacy storage from the valid cookie"
+    );
+    assert!(
+        stored["eids"]
+            .as_array()
+            .is_some_and(|eids| !eids.is_empty()),
+        "should commit provider-written full-fidelity storage"
+    );
+}
+
+/// Qualifies the real HTTPS response, production provider decode and persisted memory.
+///
+/// Linux's production platform verifier supports process-local `SSL_CERT_FILE`.
+/// macOS uses the system verifier, so this portable fixture is compiled there
+/// but must not be reported as a successful native provider qualification.
+#[cfg(feature = "geo-cloudfront")]
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux process-local TLS trust"
+)]
+fn prepared_https_provider_opt_out_is_remembered_before_cookie_free_auction() {
+    assert_https_provider_opt_out_memory(true);
+}
+
+/// Refuses an untrusted provider certificate before any HTTP request, records
+/// no opt-out from that failure and keeps the carried EID for the bidder.
+///
+/// The child trusts nothing extra here, so this half needs no process-local
+/// trust and runs on every host.
+#[cfg(feature = "geo-cloudfront")]
+#[test]
+fn prepared_https_provider_untrusted_tls_leaves_no_opt_out_memory() {
+    assert_https_provider_opt_out_memory(false);
+}
+
+#[cfg(feature = "geo-cloudfront")]
+fn assert_https_provider_opt_out_memory(trusted: bool) {
+    let provider = https_provider::HttpsProvider::start();
+    let origin = origin::Origin::start("https-provider-memory");
+    let mut prepared = Prepared::new(&origin.base_url);
+    prepared.data["ec"]["storage"] = json!({"provider":"records","store":"trusted_server_kv"});
+    prepared.data["ec"]["partners"] = json!([{"name":"HTTPS fixture","source_domain":"ids.example.com","bidstream_enabled":true,"mirror_enabled":true}]);
+    prepared.data["ec"]["identity_providers"] = json!([{
+        "id":"id5","kind":"id5","collect":"after_response",
+        "endpoint":provider.endpoint,"allowed_domains":["127.0.0.1"],
+        "sources":["ids.example.com"],"settings":{"partner_id":123}
+    }]);
+    prepared.data["auction"] = json!({"enabled":true,"providers":{"fixture":{"protocol":"openrtb-2.6","profile":"standard","endpoint":format!("{}/bid", origin.base_url),"routing":"all_eligible"}}});
+    prepared.publish();
+    let ca = provider.ca_file();
+    let mut running = prepared.spawn_with_ca(true, None, true, trusted.then_some(ca.as_path()));
+    running.ready();
+    let client = client();
+    let ingress = |request: reqwest::blocking::RequestBuilder| {
+        request
+            .header("host", "publisher.example.com")
+            .header(
+                "forwarded",
+                "for=198.51.100.24;proto=https;host=publisher.example.com",
+            )
+            .header("cloudfront-viewer-country", "AU")
+            .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+            )
+    };
+    let navigate = |cookies: &str| {
+        ingress(client.get(format!("{}/article", running.base_url())))
+            .header("accept", "text/html")
+            .header("sec-fetch-dest", "document")
+            .header("cookie", cookies)
+            .send()
+            .expect("should navigate through actual protected production ingress")
+    };
+    let issued = navigate("");
+    assert_eq!(
+        issued.status().as_u16(),
+        200,
+        "should reach eligible publisher document"
+    );
+    let ec = ec_response_cookie(&issued).expect("should mint through supported protected ingress");
+    assert!(
+        provider.receipts("requests.jsonl").is_empty(),
+        "should not collect after-response providers on the minting navigation"
+    );
+    assert_eq!(
+        navigate(&format!("ts-ec={ec}")).status().as_u16(),
+        200,
+        "should collect after-response provider on the returning navigation"
+    );
+    let inspect = || {
+        let response = client
+            .get(format!("{}/_ts/admin/ec/{ec}", running.base_url()))
+            .header("host", "publisher.example.com")
+            .basic_auth("admin", Some(ADMIN_PASSWORD))
+            .send()
+            .expect("should inspect actual provider-produced record");
+        serde_json::from_str::<Value>(&successful_body(response))
+            .expect("should decode authenticated persisted record")
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let record = loop {
+        let record = inspect();
+        let observed = if trusted {
+            record["entry"]["opt_outs"]["id5"].as_u64().is_some()
+                && !provider.receipts("responses.jsonl").is_empty()
+        } else {
+            !provider.receipts("handshakes.jsonl").is_empty()
+        };
+        if observed {
+            break record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "should observe actual HTTPS provider result before deadline: {}",
+            running.log()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if trusted {
+        assert_eq!(
+            provider.receipts("requests.jsonl")[0]["path"],
+            "/gs/v2/123.json",
+            "should reach the real ID5 request path"
+        );
+        assert_eq!(
+            provider.receipts("responses.jsonl")[0],
+            json!({"status":200,"body":{"universal_uid":"0"}}),
+            "should witness provider OptedOut response independently"
+        );
+        assert!(
+            record["entry"]["opt_outs"]["id5"]
+                .as_u64()
+                .is_some_and(|until| until > trusted_server_core::ec::current_timestamp()),
+            "should persist a live owner opt-out from the actual HTTPS reply"
+        );
+    } else {
+        assert!(
+            provider.receipts("requests.jsonl").is_empty(),
+            "should reject untrusted TLS before HTTP dispatch"
+        );
+        assert!(
+            record["entry"]["opt_outs"].get("id5").is_none(),
+            "should not manufacture opt-out memory from TLS failure"
+        );
+    }
+    let offered = json!([
+        {"source":"ids.example.com","uids":[{"id":"carried-owned-uid","atype":1}]},
+        {"source":"other.example.com","uids":[{"id":"unrelated-client-uid","atype":1}]}
+    ]);
+    let mut mirror_eids = offered.clone();
+    for eid in mirror_eids.as_array_mut().expect("should hold mirror EIDs") {
+        for uid in eid["uids"].as_array_mut().expect("should hold mirror UIDs") {
+            uid["exp"] = json!(trusted_server_core::ec::current_timestamp() + 24 * 60 * 60);
+        }
+    }
+    let mirror = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({"v":1,"eids":mirror_eids}))
+            .expect("should encode carried mirror control"),
+    );
+    for client_eids in [false, true] {
+        let before = origin
+            .received
+            .lock()
+            .expect("should inspect bidder receipt count")
+            .iter()
+            .filter(|request| request.path == "/bid")
+            .count();
+        let mut body = json!({"adUnits":[{"code":"fixture-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]});
+        if client_eids {
+            body["eids"] = offered.clone();
+        }
+        let response = ingress(client.post(format!("{}/auction", running.base_url())))
+            .header("referer", "https://publisher.example.com/article")
+            .header("sec-fetch-site", "same-origin")
+            // No provider opt-out cookie is supplied on this later request.
+            .header(
+                "cookie",
+                format!("ts-ec={ec}; __Host-ts-eids-mirror={mirror}"),
+            )
+            .json(&body)
+            .send()
+            .expect("should dispatch later cookie-free-of-opt-out auction");
+        assert_eq!(
+            response.status().as_u16(),
+            200,
+            "should preserve actual auction response"
+        );
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("__Host-ts-eids-mirror=;")
+                    && cookie.contains("Max-Age=0")),
+            trusted,
+            "should expire carried mirror exactly when actual provider memory denies its source"
+        );
+        if client_eids {
+            let received = origin
+                .received
+                .lock()
+                .expect("should inspect actual bidder requests");
+            let bids: Vec<_> = received
+                .iter()
+                .filter(|request| request.path == "/bid")
+                .collect();
+            assert_eq!(
+                bids.len(),
+                before + 1,
+                "should prove the supported bidder path was reached"
+            );
+            let payload: Value =
+                serde_json::from_slice(&bids.last().expect("should capture bidder request").body)
+                    .expect("should decode actual bidder payload");
+            let sources: Vec<_> = payload["user"]["eids"]
+                .as_array()
+                .expect("should preserve unrelated client EID")
+                .iter()
+                .filter_map(|eid| eid["source"].as_str())
+                .collect();
+            assert_eq!(
+                sources.contains(&"ids.example.com"),
+                !trusted,
+                "should enforce persisted memory without an opt-out cookie and preserve negative control"
+            );
+            assert!(
+                sources.contains(&"other.example.com"),
+                "should preserve unrelated EID through actual bidder delivery"
+            );
+        }
+    }
+    running.stop_and_assert_no_secret_logs();
+}
+
+/// Validates portable fixture certificates and receipts without claiming adapter trust.
+#[cfg(feature = "geo-cloudfront")]
+#[test]
+fn https_provider_fixture_requires_its_ephemeral_ca() {
+    let provider = https_provider::HttpsProvider::start();
+    let endpoint = format!("{}/123.json", provider.endpoint);
+    let untrusted = client()
+        .post(&endpoint)
+        .json(&json!({"partner":123}))
+        .send();
+    assert!(
+        untrusted.is_err(),
+        "should reject the untrusted fixture certificate"
+    );
+    let certificate = reqwest::Certificate::from_pem(
+        &fs::read(provider.ca_file()).expect("should read only the fixture CA"),
+    )
+    .expect("should parse ephemeral CA");
+    let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(certificate)
+        .build()
+        .expect("should construct fixture-only trust verifier");
+    let response = client
+        .post(&endpoint)
+        .json(&json!({"partner":123}))
+        .send()
+        .expect("should verify fixture leaf against the private CA and IP SAN");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "should serve actual HTTPS response"
+    );
+    assert_eq!(
+        response
+            .json::<Value>()
+            .expect("should decode fixture response"),
+        json!({"universal_uid":"0"}),
+        "should expose the exact opted-out reply"
+    );
+    assert_eq!(
+        provider.receipts("requests.jsonl").len(),
+        1,
+        "should witness only verified HTTP request"
+    );
+    assert!(
+        !provider.receipts("handshakes.jsonl").is_empty(),
+        "should witness the negative TLS control"
     );
 }

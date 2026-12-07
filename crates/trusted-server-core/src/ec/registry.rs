@@ -75,11 +75,9 @@ pub struct PartnerConfig {
     /// ([`EcPartner::runs_pull_sync`]). Browser ingest and batch sync still
     /// fill its source.
     pub runs_pull_sync: bool,
-    /// Whether an enabled configured identity provider claims this source.
-    /// Browser ingest skips it and batch sync rejects it.
-    pub provider_owned: bool,
-    /// Enabled providers claiming this source, used to enforce remembered opt-outs.
-    pub owner_provider_ids: Vec<ProviderId>,
+    /// The enabled provider claiming this exact source, if any. Ownership is
+    /// unique per exact source; `SharedID` aliases can have distinct owners.
+    owner_provider_id: Option<ProviderId>,
     /// TCF vendor IDs of the configured providers, enabled or disabled, that
     /// claim this source. Its UIDs leave the server only while every one of
     /// these vendors has consent.
@@ -94,9 +92,9 @@ impl PartnerConfig {
     /// Whether any enabled owner has an active opt-out in this row.
     #[must_use]
     pub(crate) fn owner_opted_out(&self, entry: &KvEntry, now: UnixSeconds) -> bool {
-        self.owner_provider_ids
-            .iter()
-            .any(|owner| entry.opted_out(owner, now))
+        self.owner_provider_id
+            .as_ref()
+            .is_some_and(|owner| entry.opted_out(owner, now))
     }
 
     /// Whether the effective TCF consent denies any vendor that gates this
@@ -148,7 +146,22 @@ impl PartnerRegistry {
         self.source_owners(source)
             .into_iter()
             .flatten()
-            .any(|partner| partner.provider_owned)
+            .any(|partner| partner.owner_provider_id.is_some())
+    }
+
+    /// Latest remembered deadline for an enabled owner of this source or alias.
+    pub(crate) fn source_owner_opt_out_until(
+        &self,
+        source: &str,
+        entry: &KvEntry,
+    ) -> Option<UnixSeconds> {
+        self.source_owners(source)
+            .into_iter()
+            .flatten()
+            .filter_map(|partner| partner.owner_provider_id.as_ref())
+            .filter_map(|owner| entry.opt_outs.get(owner).copied())
+            .max()
+            .map(UnixSeconds::new)
     }
 
     fn source_owners(&self, source: &str) -> [Option<&PartnerConfig>; 2] {
@@ -366,14 +379,11 @@ impl PartnerRegistry {
                 }));
             }
             for source in &provider.sources {
-                registry.mark_provider_owned(source, provider.tcf_vendor_id);
-                if let Ok(normalized) = normalize_partner_source_domain(source)
-                    && let Some(partner) = registry.by_source_domain.get_mut(&normalized)
-                {
-                    partner
-                        .owner_provider_ids
-                        .push(ProviderId::new(&provider.id));
-                }
+                registry.mark_provider_owned(
+                    source,
+                    ProviderId::new(&provider.id),
+                    provider.tcf_vendor_id,
+                );
             }
         }
         // A disabled provider's stored UIDs stay behind its vendor consent,
@@ -420,13 +430,43 @@ impl PartnerRegistry {
     /// provider's TCF vendor ID, if any.
     ///
     /// Returns `false` when the source has no `[[ec.partners]]` entry.
-    pub fn mark_provider_owned(&mut self, source: &str, tcf_vendor_id: Option<NonZeroU16>) -> bool {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::ec::eid_types::ProviderId;
+    /// use trusted_server_core::ec::registry::PartnerRegistry;
+    /// use trusted_server_core::settings::EcPartner;
+    ///
+    /// let partner: EcPartner = serde_json::from_value(serde_json::json!({
+    ///     "name": "Example identity provider",
+    ///     "source_domain": "ids.example.com",
+    ///     "bidstream_enabled": true,
+    /// }))
+    /// .expect("should deserialize example partner");
+    /// let mut registry = PartnerRegistry::from_config(&[partner])
+    ///     .expect("should build example partner registry");
+    /// assert!(
+    ///     registry.mark_provider_owned(
+    ///         "ids.example.com",
+    ///         ProviderId::new("example-provider"),
+    ///         None,
+    ///     ),
+    ///     "should mark the configured source with its typed owner"
+    /// );
+    /// ```
+    pub fn mark_provider_owned(
+        &mut self,
+        source: &str,
+        owner: ProviderId,
+        tcf_vendor_id: Option<NonZeroU16>,
+    ) -> bool {
         let Ok(normalized) = normalize_partner_source_domain(source) else {
             return false;
         };
         match self.by_source_domain.get_mut(&normalized) {
             Some(partner) => {
-                partner.provider_owned = true;
+                partner.owner_provider_id = Some(owner);
                 partner.owner_tcf_vendor_ids.extend(tcf_vendor_id);
                 true
             }
@@ -467,7 +507,7 @@ impl PartnerRegistry {
     #[must_use]
     pub fn is_provider_owned(&self, source: &str) -> bool {
         self.find_by_source_domain(source)
-            .is_some_and(|partner| partner.provider_owned)
+            .is_some_and(|partner| partner.owner_provider_id.is_some())
     }
 
     /// Partners in `[[ec.partners]]` order.
@@ -541,8 +581,7 @@ fn build_partner_config(
         pull_sync_rate_limit: partner.pull_sync_rate_limit,
         ts_pull_token: partner.ts_pull_token.clone(),
         runs_pull_sync: partner.runs_pull_sync(),
-        provider_owned: false,
-        owner_provider_ids: Vec::new(),
+        owner_provider_id: None,
         owner_tcf_vendor_ids: Vec::new(),
         excluded_where_gdpr_applies: false,
     }
@@ -813,7 +852,7 @@ mod tests {
 
         // Assert
         assert!(
-            partner.provider_owned,
+            partner.owner_provider_id.is_some(),
             "should stay owned by the enabled provider"
         );
         assert!(
@@ -836,41 +875,57 @@ mod tests {
     }
 
     #[test]
-    fn owner_opt_out_honors_any_enabled_owner() {
+    fn owner_opt_out_honors_distinct_enabled_sharedid_alias_owners() {
         let mut ec = crate::test_support::tests::create_test_settings().ec;
-        ec.partners = vec![make_partner(
-            "ids.example.com",
-            &valid_api_token("ids-partner"),
-        )];
-        ec.identity_providers = ["first", "second"]
-            .map(|id| {
-                toml::from_str(&format!(
-                    "id = \"{id}\"\nkind = \"k\"\nsources = [\"IDS.EXAMPLE.COM.\"]"
-                ))
-                .expect("should parse provider")
-            })
+        ec.partners = [SHAREDID_SOURCE, LEGACY_SHAREDID_SOURCE]
+            .map(|source| make_partner(source, &valid_api_token(source)))
             .to_vec();
+        ec.identity_providers = [
+            ("first", SHAREDID_SOURCE),
+            ("second", LEGACY_SHAREDID_SOURCE),
+        ]
+        .map(|(id, source)| {
+            toml::from_str(&format!(
+                "id = \"{id}\"\nkind = \"k\"\nsources = [\"{source}\"]"
+            ))
+            .expect("should parse provider")
+        })
+        .to_vec();
         let registry =
             PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
-        let partner = registry
-            .get("ids.example.com")
-            .expect("should find partner");
-        assert_eq!(
-            partner.owner_provider_ids.len(),
-            2,
-            "should retain both enabled owners"
-        );
+        crate::ec::provider::validate_enabled_configs(&ec.identity_providers, &registry)
+            .expect("should admit distinct exact sources through startup ownership validation");
+        for (source, owner) in [
+            (SHAREDID_SOURCE, "first"),
+            (LEGACY_SHAREDID_SOURCE, "second"),
+        ] {
+            assert_eq!(
+                registry
+                    .get(source)
+                    .expect("should find source")
+                    .owner_provider_id,
+                Some(ProviderId::new(owner)),
+                "should retain one owner per exact source"
+            );
+        }
         for owner in ["first", "second"] {
             let mut entry = KvEntry::tombstone(1);
             entry.opt_outs.insert(ProviderId::new(owner), 101);
-            assert!(
-                partner.owner_opted_out(&entry, UnixSeconds::new(100)),
-                "should honor either owner's active opt-out"
-            );
-            assert!(
-                !partner.owner_opted_out(&entry, UnixSeconds::new(101)),
-                "should stop honoring an opt-out at its expiry"
-            );
+            for source in [
+                SHAREDID_SOURCE,
+                LEGACY_SHAREDID_SOURCE,
+                "PUBCID.ORG.",
+                "SHAREDID.ORG.",
+            ] {
+                assert!(
+                    registry.source_owner_opted_out(source, &entry, UnixSeconds::new(100)),
+                    "should honor either alias owner's active opt-out for {source}"
+                );
+                assert!(
+                    !registry.source_owner_opted_out(source, &entry, UnixSeconds::new(101)),
+                    "should restore eligibility at the exact expiry for {source}"
+                );
+            }
         }
     }
 

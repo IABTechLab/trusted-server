@@ -5,7 +5,7 @@ stores that EdgeZero prepares: local files for development, or AWS AppConfig
 and Secrets Manager in production. A store the selected provider cannot prepare
 stops the process with a non-zero exit before the port opens. A missing or
 invalid config value or secret leaves the process listening with the failure
-router: `/health` stays `200`, and `/ready` and every route answer `503`. On
+router: `/health` stays `200`, and `/ready` and ordinary supported routes answer `503`. On
 SIGTERM the server stops accepting connections and finishes in-flight requests
 and registered after-response tasks within one configured grace. Requests and
 tasks share that deadline; a task does not get a second grace period.
@@ -27,7 +27,9 @@ The adapter uses the workspace EdgeZero pin; see
 
 ## Run locally
 
-From the repository root, with `ts` built from this checkout:
+Use a fresh, disposable checkout with `ts` built from that checkout. The commands
+below replace `trusted-server.toml` and publish local state in `.edgezero`; do not
+run them over existing operator configuration. From that checkout’s root:
 
 Copy `trusted-server.example.toml` to `trusted-server.toml`, then add the native
 provider to its existing storage table before publishing:
@@ -202,6 +204,14 @@ renders outside the router carries no Geo/TS headers. Pre-admission failures
 have no managed outcome. The selected serving
 provider is protected CloudFront, not the standalone EdgeZero KV Geo prototype. No
 Geo database, remote lookup or licensed data is imported.
+
+The KV Geo prototype is a development build, not a supported serving provider.
+The `geo-kv` feature, which also enables `celld-kv`, compiles it in. With no TS
+boot profile, `EDGEZERO__ADAPTER__GEO__PROVIDER=kv` selects it, with EdgeZero's
+`EDGEZERO__ADAPTER__GEO__STORE_ID=geo_index`, `PIN`, `READER_IP`,
+`LOOKUP_TIMEOUT_MS` and `MAX_IN_FLIGHT` settings under the same prefix. The app
+then declares a `geo_index` KV store, which `edgezero.toml` does not list, so
+bind it outside the manifest.
 
 The TS boot profile is temporary on this RC baseline. Completing issue #1529
 requires the production startup from #1573 and EdgeZero's manifest Geo binding

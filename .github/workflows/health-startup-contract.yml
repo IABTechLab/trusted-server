@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           {
-            for tool in nodejs fastly viceroy spin wrangler; do
+            for tool in nodejs fastly viceroy spin; do
               echo "$tool=$(awk -v tool="$tool" '$1 == tool { print $2 }' .tool-versions)"
             done
             echo "bindgen=$(sed -n '/^name = "wasm-bindgen"$/ { n; s/version = "\(.*\)"/\1/p; }' Cargo.lock)"
@@ -38,7 +38,7 @@ jobs:
           target: ${{ matrix.adapter == 'cloudflare' && 'wasm32-unknown-unknown' || 'wasm32-wasip1' }}
           cache-key: health-startup-${{ matrix.adapter }}
       - name: Install fixture prerequisites
-        run: sudo apt-get update && sudo apt-get install --yes curl jq python3 procps shellcheck
+        run: sudo apt-get update && sudo apt-get install --yes curl jq procps shellcheck
       - name: Install JS dependencies
         working-directory: crates/trusted-server-js/lib
         run: npm ci
@@ -46,6 +46,7 @@ jobs:
         run: |
           shellcheck scripts/smoke-{common,fastly,axum,cloudflare,spin}.sh
           for script in scripts/smoke-{common,fastly,axum,cloudflare,spin}.sh; do bash -n "$script"; done
+          node --test scripts/smoke-fixtures.test.mjs
       - name: Build current operator CLI
         run: cargo build --locked -p trusted-server-cli --bin ts
       - name: Install pinned Fastly tools
@@ -63,7 +64,7 @@ jobs:
         if: matrix.adapter == 'cloudflare'
         shell: bash
         run: |
-          npm install --global wrangler@${{ steps.versions.outputs.wrangler }}
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
           cargo install --locked --version "=${{ steps.versions.outputs.worker }}" worker-build
           mkdir -p "$RUNNER_TEMP/bindgen"
           # Reuse the locked tool and published digest from the deadline fixture.
@@ -84,6 +85,9 @@ jobs:
           echo "aeeb892f94cf861f5302546faa0bdaa82cc4be30539621299746a6dc011f3b5a  $archive" | sha256sum --check
           tar -xz -C "$RUNNER_TEMP/spin" -f "$archive"
           echo "$RUNNER_TEMP/spin" >> "$GITHUB_PATH"
+      - name: Check smoke cleanup and caller contracts
+        if: matrix.adapter == 'axum'
+        run: node --test scripts/smoke-cleanup.test.mjs scripts/smoke-runners.test.mjs
       - name: Build current production adapter
         shell: bash
         run: |

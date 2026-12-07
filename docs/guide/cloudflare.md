@@ -7,12 +7,12 @@ config that `ts config push` writes into KV to the nested
 
 ## Support status
 
-| Adapter      | Release status | Liveness | Startup failure | Readiness (ready/failed) | Provider fan-out | Trusted-client-IP handling | Request normalization |
-| ------------ | -------------- | -------- | --------------- | ------------------------ | ---------------- | -------------------------- | --------------------- |
-| `cloudflare` | development    | `200`    | `503`           | `200` / `503`            | multiple         | outermost sanitize         | none                  |
+See the [adapter-support matrix](./api-reference#adapter-and-startup-support)
+for release status, provider fan-out, and request handling, and the
+[operational response contract](./api-reference#operational-probe-contract)
+for liveness, readiness, and startup-failure responses.
 
-This row is the canonical status summary. Cloudflare supports multiple auction
-providers. GET/HEAD `/health` and `/ready` are local probes after Worker and SDK
+Cloudflare supports multiple auction providers. GET/HEAD `/health` and `/ready` are local probes after Worker and SDK
 application dispatch begins. Caught initialization failures preserve liveness
 and make readiness and ordinary routes unavailable. See the
 [operational response contract](./api-reference#operational-probe-contract).
@@ -22,7 +22,8 @@ installs none of its own. Records go to the Workers console, which `wrangler
 dev` prints and `wrangler tail` streams from a deployed Worker. The level comes
 from the `EDGEZERO__LOGGING__LEVEL` Worker variable and defaults to `info`, so
 the startup report and every warning are logged. EdgeZero's own startup
-warnings, under the `edgezero::boot` target, stay at `warn` whatever the level.
+warnings, under the `edgezero::boot` target, stay at `warn` whatever the level. Caught Trusted Server initialization errors use that boot
+target too, so they remain visible with ordinary logging Off.
 
 ## Verify the complete local handoff
 
@@ -35,7 +36,8 @@ Install the Wrangler version pinned in `.tool-versions`, then run:
 The smoke refuses an absent pin or a different Wrangler executable. It creates
 an isolated Worker manifest, copies the tool version declarations into its
 temporary workspace so Node and Wrangler shims retain their selected versions,
-maps the EdgeZero config store to `TRUSTED_SERVER_RUNTIME_KV`, and runs `ts config push --adapter cloudflare --local`.
+maps the EdgeZero config store to `TRUSTED_SERVER_KV`, and runs
+`ts config push --adapter cloudflare --local`.
 It reads `trusted_server_config` back with `wrangler kv key get` using both the
 explicit binding and local mode. The returned envelope becomes the string
 value of `app_config` in a JSON object; that outer JSON is assigned to the
@@ -73,18 +75,14 @@ secret put ec_passphrase`; do not commit them to a Wrangler manifest. Deploy
 only after all four bindings are present.
 
 A successful `ts config push` alone does not configure this runtime: startup
-reads only the `TRUSTED_SERVER_CONFIG` variable, never a KV namespace. Push
-deployment config to a namespace other than `TRUSTED_SERVER_RUNTIME_KV`, which holds
-runtime KV data. The local smoke's isolated namespace is removed when it
-exits.
+reads only the `TRUSTED_SERVER_CONFIG` variable, never a KV namespace. The
+local smoke's isolated namespace is removed when it exits.
 
 ## Runtime stores
 
-- **Generic runtime KV.** The Worker opens the `TRUSTED_SERVER_RUNTIME_KV` namespace
-  binding for each request and hands it to features through
-  `RuntimeServices::kv_store()`. Without the binding, KV operations answer
-  `KvError::Unavailable`, a warning is logged once per isolate, and every
-  route is still served.
+- **Generic runtime KV is unavailable.** The Worker opens no KV namespace, so
+  `RuntimeServices::kv_store()` answers `KvError::Unavailable` and every route
+  is still served.
 - **Request-time config is unsupported.** Request signing therefore cannot
   read its metadata: `/.well-known/trusted-server.json` answers the shared
   `500`, `/verify-signature` answers `200` with `verified: false`, and a Worker
@@ -94,6 +92,10 @@ exits.
 - **EC lookup and key rotation are unsupported.** They need the EC record
   store and the key-management stores, which this adapter does not provide.
   The read-only `/_ts/admin/eids` diagnostic remains available.
+- **EC storage is unsupported.** The starter `[ec.storage]` block names no
+  provider, which is the Fastly shorthand: the Worker logs a warning and runs
+  without EC storage, so you can deploy the starter config as written. An
+  explicit `ec.storage.provider` fails startup.
 
 See the [store inventory](./edgezero#store-inventory) for every store each
 adapter reads.

@@ -17,7 +17,7 @@ use crate::ec::EcContext;
 use crate::ec::eid_types::UnixSeconds;
 use crate::ec::mirror::{MirrorCookie, build_mirror};
 use crate::ec::page_load::NavigationPermit;
-use crate::ec::sharedid::apply_sharedid_write_back;
+use crate::ec::sharedid::{SharedIdWriteBackTime, apply_sharedid_write_back};
 use crate::ec::{EidSyncSource, current_timestamp};
 use crate::error::{IntoHttpResponse as _, http_error};
 use crate::http_util::read_request_body;
@@ -26,6 +26,23 @@ use crate::response_privacy::enforce_terminal_private_cache_privacy;
 
 /// The first-party identity endpoint.
 pub const EC_PATH: &str = "/_ts/api/v1/ec";
+
+/// Standard HTTP methods claimed locally for [`EC_PATH`].
+///
+/// Unsupported methods reach the EC contract's `405` response instead of a
+/// publisher fallback. All adapters use this catalog with their own delivery handoff.
+pub const EC_ROUTE_METHODS: [Method; 9] = [
+    Method::GET,
+    Method::POST,
+    Method::HEAD,
+    Method::OPTIONS,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::TRACE,
+    Method::CONNECT,
+];
+
 const MAX_BODY: usize = 16 * 1024;
 const MAX_SIGNAL: usize = 8 * 1024;
 
@@ -65,17 +82,7 @@ impl IdentityApp {
         F: Fn(&RequestContext) -> Result<RuntimeServices, EdgeError> + Send + Sync + 'static,
     {
         let services = Arc::new(services);
-        for method in [
-            Method::GET,
-            Method::POST,
-            Method::HEAD,
-            Method::OPTIONS,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-            Method::TRACE,
-            Method::CONNECT,
-        ] {
+        for method in EC_ROUTE_METHODS {
             let app = Arc::clone(self);
             let services = Arc::clone(&services);
             router = router.route(EC_PATH, method, move |context: RequestContext| {
@@ -155,6 +162,7 @@ impl IdentityApp {
                         graph,
                         &self.partners,
                         &identity.sharedid,
+                        SharedIdWriteBackTime::EcGet,
                         &mut response,
                     )
                     .await;

@@ -1,7 +1,6 @@
 use core::future::Future;
 use std::sync::Arc;
 
-use edgezero_adapter_axum::context::AxumRequestContext;
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
@@ -18,14 +17,12 @@ use trusted_server_core::auction::{
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
-use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
+use trusted_server_core::ec::app::{EC_PATH, EC_ROUTE_METHODS, IdentityApp, IdentityPlatform};
 use trusted_server_core::ec::kv_backend::EcKvStore;
 use trusted_server_core::ec::page_load::NavigationPermit;
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
-use trusted_server_core::health::{
-    ProbePreDispatchHook, StartupState, startup_unavailable_response,
-};
+use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
 use trusted_server_core::integrations::{
     IntegrationRegistry, ProxyDispatchInput, RequestFilterRegistryInput,
     RequestFilterRegistryOutcome,
@@ -38,6 +35,7 @@ use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
     buffer_publisher_response_async, handle_page_bids, handle_publisher_request,
     handle_tsjs_dynamic, page_bids_preflight_denied, publisher_input_cap, publisher_owner_error,
+    reaches_trusted_server_namespace,
 };
 use trusted_server_core::request_signing::{
     handle_trusted_server_discovery, handle_verify_signature,
@@ -48,7 +46,7 @@ use trusted_server_core::platform::{ClientInfo, HttpClient, RuntimeServices};
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware};
-use crate::platform::build_runtime_services;
+use crate::platform::{build_runtime_services, client_ip};
 use crate::startup::NativeStoreSnapshot;
 
 // ---------------------------------------------------------------------------
@@ -190,6 +188,15 @@ enum EcRoute {
     Auction,
     PageBids,
     ConsentUpdate,
+    /// Routes with no identity work of their own that still take part in the
+    /// identity lifecycle, as on Fastly, so a withdrawal they carry is applied.
+    FirstPartyProxy,
+    FirstPartyClick,
+    FirstPartySign,
+    FirstPartyProxyRebuild,
+    TrustedServerDiscovery,
+    VerifySignature,
+    Tsjs,
 }
 
 // ---------------------------------------------------------------------------
@@ -210,10 +217,47 @@ async fn dispatch_fallback(
     let method = req.method().clone();
 
     if method == Method::GET && path.starts_with("/static/tsjs=") {
-        return handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SMaxageFallback);
+        return dispatch_ec_route(state, services, req, EcRoute::Tsjs).await;
     }
 
     dispatch_ec_route(state, services, req, EcRoute::Publisher).await
+}
+
+/// Serves the EC route after the integration request filters, as every other
+/// identity route runs them.
+async fn ec_route_with_filters(
+    state: &AppState,
+    services: &RuntimeServices,
+    mut req: Request,
+) -> Response {
+    let geo_info = services
+        .geo()
+        .lookup(services.client_info().client_ip)
+        .unwrap_or_else(|error| {
+            log::warn!("EC route geo lookup fails: {error}");
+            None
+        });
+    let effects = match state
+        .registry
+        .filter_request(RequestFilterRegistryInput {
+            settings: &state.settings,
+            services,
+            req: &mut req,
+            geo_info: geo_info.as_ref(),
+        })
+        .await
+    {
+        Ok(RequestFilterRegistryOutcome::Continue(effects)) => effects,
+        Ok(RequestFilterRegistryOutcome::Respond { response, effects }) => {
+            let mut response = *response;
+            effects.apply_to_response(&mut response);
+            return response;
+        }
+        Err(error) => return http_error(&error),
+    };
+    let mut response = state.identity.ec_route(services, req).await;
+    effects.apply_to_response(&mut response);
+    response
 }
 
 async fn dispatch_ec_route(
@@ -265,6 +309,23 @@ async fn dispatch_ec_route(
     let mut after_response = None;
     let result = match route {
         EcRoute::ConsentUpdate => Ok(state.identity.consent_update(&req)),
+        EcRoute::FirstPartyProxy => {
+            handle_first_party_proxy(&state.settings, services, &ec.context, req).await
+        }
+        EcRoute::FirstPartyClick => handle_first_party_click(&state.settings, services, req).await,
+        EcRoute::FirstPartySign => {
+            handle_first_party_proxy_sign(&state.settings, services, req).await
+        }
+        EcRoute::FirstPartyProxyRebuild => {
+            handle_first_party_proxy_rebuild(&state.settings, services, req).await
+        }
+        EcRoute::TrustedServerDiscovery => {
+            handle_trusted_server_discovery(&state.settings, services, req)
+        }
+        EcRoute::VerifySignature => handle_verify_signature(&state.settings, services, req).await,
+        EcRoute::Tsjs => {
+            handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SMaxageFallback)
+        }
         EcRoute::Auction => {
             handle_auction(
                 &state.settings,
@@ -307,10 +368,14 @@ async fn dispatch_ec_route(
                 }))
             }),
         EcRoute::Publisher => {
-            state
-                .identity
-                .prepare_navigation(&mut ec.context, &req, ec.creation_allowed)
-                .await;
+            // An unrouted path in the Trusted Server namespace is answered
+            // locally below and is no page load, so it gets no identity work.
+            if !reaches_trusted_server_namespace(&path) {
+                state
+                    .identity
+                    .prepare_navigation(&mut ec.context, &req, ec.creation_allowed)
+                    .await;
+            }
             let eligible =
                 ec.context.has_navigation_permit() && ec.creation_allowed && graph.is_some();
             let page_identity = if eligible {
@@ -596,10 +661,11 @@ fn named_route_handler(
             move |state, services, req| async move {
                 match handler {
                     NamedRouteHandler::TrustedServerDiscovery => {
-                        handle_trusted_server_discovery(&state.settings, &services, req)
+                        dispatch_ec_route(&state, &services, req, EcRoute::TrustedServerDiscovery)
+                            .await
                     }
                     NamedRouteHandler::VerifySignature => {
-                        handle_verify_signature(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::VerifySignature).await
                     }
                     NamedRouteHandler::CachePurgeNotSupported => {
                         // The Axum adapter has no template cache to purge. 501 rather
@@ -652,20 +718,21 @@ fn named_route_handler(
                             dispatch_ec_route(&state, &services, req, EcRoute::PageBids).await
                         }
                     }
+                    // The shared identity read supplies the consented EC
+                    // that proxy disclosure policy may forward, and these
+                    // routes finalize identity, as on Fastly.
                     NamedRouteHandler::FirstPartyProxy => {
-                        // The shared identity read supplies the consented EC
-                        // that proxy disclosure policy may forward, as on Fastly.
-                        let ec = state.identity.read_request(&services, &req)?;
-                        handle_first_party_proxy(&state.settings, &services, &ec.context, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxy).await
                     }
                     NamedRouteHandler::FirstPartyClick => {
-                        handle_first_party_click(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyClick).await
                     }
                     NamedRouteHandler::FirstPartySign => {
-                        handle_first_party_proxy_sign(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartySign).await
                     }
                     NamedRouteHandler::FirstPartyProxyRebuild => {
-                        handle_first_party_proxy_rebuild(&state.settings, &services, req).await
+                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxyRebuild)
+                            .await
                     }
                 }
             },
@@ -691,20 +758,10 @@ fn publisher_fallback_methods() -> [Method; 7] {
 
 /// Returns a [`RouterService`] that preserves probes and returns generic 503s on ordinary routes.
 ///
-/// The native initializer installs it when initialization fails. The failure
-/// is never read, so no detail of it reaches a response.
-pub(crate) fn startup_error_router(_error: &dyn core::fmt::Debug) -> RouterService {
-    let handler = |ctx: RequestContext| {
-        let response = startup_unavailable_response(ctx.method());
-        async move { Ok::<Response, EdgeError>(response) }
-    };
-    let mut router = RouterService::builder()
-        .pre_dispatch_hook(ProbePreDispatchHook::new(StartupState::Unavailable, None));
-    for method in publisher_fallback_methods() {
-        router = router.route("/", method.clone(), handler);
-        router = router.route("/{*rest}", method, handler);
-    }
-    router.build()
+/// The native initializer logs the cause before installing this error-independent
+/// policy with the adapter's existing publisher method set.
+pub(crate) fn startup_error_router() -> RouterService {
+    startup_unavailable_router(&publisher_fallback_methods())
 }
 
 // ---------------------------------------------------------------------------
@@ -898,10 +955,18 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
     // without a record store, admin EC lookup answers 501. Their other methods
     // reach the catch-all fallback, which denies admin diagnostics locally.
     router = state.identity.mount(router);
-    let ec_state = Arc::clone(state);
-    router = state.identity.mount_ec_route(router, move |context| {
-        ec_state.services_for_request(context)
-    });
+    for method in EC_ROUTE_METHODS {
+        let ec_state = Arc::clone(state);
+        router = router.route(EC_PATH, method, move |context: RequestContext| {
+            let state = Arc::clone(&ec_state);
+            let services = state.services_for_request(&context);
+            async move {
+                let services = services?;
+                let request = context.into_request()?;
+                Ok::<_, EdgeError>(ec_route_with_filters(&state, &services, request).await)
+            }
+        });
+    }
 
     for route in named_routes() {
         for method in route.primary_methods {
@@ -938,14 +1003,13 @@ fn trace_metadata(state: &AppState, request: &RequestParts) -> TraceMetadata {
         return TraceMetadata { client_info, geo };
     }
     TraceMetadata {
+        // The same checked client every handler uses, not the gateway peer.
         client_info: ClientInfo {
-            client_ip: request
-                .extensions
-                .get::<AxumRequestContext>()
-                .and_then(|context| context.remote_addr)
-                .map(|peer| peer.ip()),
+            client_ip: client_ip(&request.extensions),
             ..ClientInfo::default()
         },
+        // EdgeZero hands the managed geo outcome to the request context, which
+        // this pre-dispatch hook cannot see, so the trace page shows no geo.
         geo: None,
     }
 }
@@ -954,6 +1018,7 @@ fn trace_metadata(state: &AppState, request: &RequestParts) -> TraceMetadata {
 mod trace_dispatch_tests {
     use super::*;
 
+    use edgezero_adapter_axum::context::AxumRequestContext;
     use edgezero_core::ingress::{
         CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
         TargetUnavailable,
@@ -1388,75 +1453,132 @@ mod startup_contract_tests {
     #[test]
     fn startup_failure_matrix_preserves_liveness_without_disclosure() {
         futures::executor::block_on(async {
-            for error in [
-                TrustedServerError::Configuration {
-                    message: "fictional-startup-detail".to_string(),
-                },
-                TrustedServerError::BadRequest {
-                    message: "fictional-startup-detail".to_string(),
-                },
-                TrustedServerError::KvStore {
-                    store_name: "fictional-store".to_string(),
-                    message: "fictional-startup-detail".to_string(),
-                },
-            ] {
-                let router =
-                    startup_error_router(&Report::new(error).attach("fictional-attachment"));
-                for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
-                    for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
-                        let response = router
-                            .clone()
-                            .oneshot(
-                                edgezero_core::http::request_builder()
-                                    .method(method)
-                                    .uri(path)
-                                    .body(edgezero_core::body::Body::empty())
-                                    .expect("should construct startup request"),
-                            )
-                            .await
-                            .expect("should serve startup response");
-                        let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
-                        assert_eq!(
-                            response.status().as_u16(),
-                            if live { 200 } else { 503 },
-                            "should classify {method} {path}"
-                        );
-                        assert_eq!(
-                            response.headers()["cache-control"],
-                            "no-store",
-                            "should prevent startup caching"
-                        );
-                        assert_eq!(
-                            response.headers()["content-type"],
-                            if live {
-                                "text/plain"
-                            } else {
-                                "text/plain; charset=utf-8"
-                            },
-                            "should preserve startup content type"
-                        );
-                        for name in ["set-cookie", "www-authenticate", "retry-after"] {
-                            assert!(!response.headers().contains_key(name), "should omit {name}");
-                        }
-                        let body = response
-                            .into_body()
-                            .into_bytes()
-                            .expect("should read startup body");
-                        let expected: &[u8] = if method == "HEAD" {
-                            b""
-                        } else if live {
-                            b"ok"
+            let router = startup_error_router();
+            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            edgezero_core::http::request_builder()
+                                .method(method)
+                                .uri(path)
+                                .body(edgezero_core::body::Body::empty())
+                                .expect("should construct startup request"),
+                        )
+                        .await
+                        .expect("should serve startup response");
+                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                    assert_eq!(
+                        response.status().as_u16(),
+                        if live { 200 } else { 503 },
+                        "should classify {method} {path}"
+                    );
+                    assert_eq!(
+                        response.headers()["cache-control"],
+                        "no-store",
+                        "should prevent startup caching"
+                    );
+                    assert_eq!(
+                        response.headers()["content-type"],
+                        if live {
+                            "text/plain"
                         } else {
-                            b"Service Unavailable\n"
-                        };
-                        assert_eq!(
-                            body.as_ref(),
-                            expected,
-                            "should emit exact safe body for {method} {path}"
-                        );
+                            "text/plain; charset=utf-8"
+                        },
+                        "should preserve startup content type"
+                    );
+                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                        assert!(!response.headers().contains_key(name), "should omit {name}");
                     }
+                    let body = response
+                        .into_body()
+                        .into_bytes()
+                        .expect("should read startup body");
+                    let expected: &[u8] = if method == "HEAD" {
+                        b""
+                    } else if live {
+                        b"ok"
+                    } else {
+                        b"Service Unavailable\n"
+                    };
+                    assert_eq!(
+                        body.as_ref(),
+                        expected,
+                        "should emit exact safe body for {method} {path}"
+                    );
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trusted_server_core::integrations::{
+        HeaderMutation, IntegrationRequestFilter, RequestFilterDecision, RequestFilterEffects,
+        RequestFilterInput,
+    };
+    use trusted_server_core::test_support::nextjs_auction::{self, NextJsAuctionOrigin};
+
+    /// Short-circuits routing with a 403, as a bot-protection challenge does.
+    struct ChallengeRequestFilter;
+
+    #[async_trait::async_trait(?Send)]
+    impl IntegrationRequestFilter for ChallengeRequestFilter {
+        fn integration_id(&self) -> &'static str {
+            "challenge"
+        }
+
+        async fn filter_request(
+            &self,
+            _input: RequestFilterInput<'_>,
+        ) -> Result<RequestFilterDecision, Report<TrustedServerError>> {
+            let mut response = Response::new(edgezero_core::body::Body::from("blocked"));
+            *response.status_mut() = StatusCode::FORBIDDEN;
+            Ok(RequestFilterDecision::Respond {
+                response: Box::new(response),
+                effects: RequestFilterEffects {
+                    request_headers: Vec::new(),
+                    response_headers: vec![HeaderMutation::set("x-challenge", "1")],
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ec_route_runs_request_filters() {
+        let origin = NextJsAuctionOrigin::default();
+        let services = nextjs_auction::services(&origin);
+        let client = services.outbound_client().clone();
+        let mut state = build_state_with_services(nextjs_auction::settings(), Some(services))
+            .expect("should build app state");
+        Arc::get_mut(&mut state)
+            .expect("should uniquely own new app state")
+            .registry = Arc::new(IntegrationRegistry::from_request_filters(vec![Arc::new(
+            ChallengeRequestFilter,
+        )]));
+        let router = router_builder(&state).with_state(client).build();
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("https://test-publisher.example.com/_ts/api/v1/ec")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build EC route request");
+
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("should route EC request");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should let a request filter answer the EC route"
+        );
+        assert_eq!(
+            response.headers().get("x-challenge"),
+            Some(&HeaderValue::from_static("1")),
+            "should apply the filter's response-header effect"
+        );
     }
 }

@@ -4,12 +4,12 @@ This guide covers setting up your Fastly account and Compute service for Trusted
 
 ## Support status
 
-| Adapter  | Release status | Liveness | Startup failure | Readiness (ready/failed) | Provider fan-out | Trusted-client-IP handling     | Request normalization |
-| -------- | -------------- | -------- | --------------- | ------------------------ | ---------------- | ------------------------------ | --------------------- |
-| `fastly` | production     | `200`    | `503`           | `200` / `503`            | multiple         | entry-point resolve + sanitize | none                  |
+See the [adapter-support matrix](./api-reference#adapter-and-startup-support)
+for release status, provider fan-out, and request handling, and the
+[operational response contract](./api-reference#operational-probe-contract)
+for liveness, readiness, and startup-failure responses.
 
-The row above summarizes the
-[adapter-support contract](./api-reference#adapter-and-startup-support). A healthy
+A healthy
 response does not prove that configuration loaded: Fastly serves GET/HEAD
 `/health` before it constructs the application. GET/HEAD `/ready` follows the
 ordinary initialization path, including required configuration-store access.
@@ -49,7 +49,7 @@ with its JSON `500`, `/health` and `/ready` included (see
 Trusted Server needs no static origins on the Compute service. For every
 upstream it calls, such as the publisher origin, an auction provider, or an
 integration, EdgeZero registers a dynamic backend at request time from the
-request URL. Each backend is named `ez_b31v1_` followed by a hash of its
+request URL. Each backend is named `ez_b31v2_` followed by a hash of its
 configuration, so dashboards that group by backend name see those names. TLS
 to an HTTPS upstream is always verified.
 
@@ -355,15 +355,11 @@ When upgrading an existing service:
   `EDGEZERO__STORES__<KIND>__<ID>__NAME` variable. An unset selector falls
   back to the logical ID, so the deploy links whichever account-level store
   carries that name, which can belong to another service.
-- Select a KV store for logical ID `trusted_server_runtime_kv`, the generic runtime
-  KV store that features reach through `RuntimeServices::kv_store()`. The
-  managed deploy links every declared store, and this one is usually absent on
-  Fastly. Set `EDGEZERO__STORES__KV__TRUSTED_SERVER_RUNTIME_KV__NAME` to a dedicated KV
-  store or run `ts provision --adapter fastly`; otherwise the deploy stops with
-  "selected Fastly KV store `trusted_server_runtime_kv` does not exist". Never select
-  `ec_identity_store` or another store a feature already owns: runtime KV
-  writes land in the selected store. A version without the link still serves
-  every route, and its KV operations answer `KvError::OpenFailed`.
+- Select a KV store for logical ID `trusted_server_kv`. The managed deploy
+  links every declared store, and this one is usually absent on Fastly. Set
+  `EDGEZERO__STORES__KV__TRUSTED_SERVER_KV__NAME` to an existing KV store or
+  run `ts provision --adapter fastly`; otherwise the deploy stops with
+  "selected Fastly KV store `trusted_server_kv` does not exist".
 - Re-push staging app config under the logical key into the staging Config
   Store, with `EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME` set to
   that store. Entries previously pushed under `<logical-store-id>_staging` are
@@ -388,22 +384,31 @@ When upgrading an existing service:
 
 Edge Cookie flows require one KV store:
 
-- Identity graph store (`ec_store`) - EC identity graph, source-domain keyed partner UIDs, minimal consent metadata, and withdrawal tombstones
+- Identity graph store (`[ec.storage]`) - EC identity graph, source-domain keyed partner UIDs, minimal consent metadata, and withdrawal tombstones
 
 Partners are configured statically in `[[ec.partners]]` and loaded into an in-memory registry at startup. There is no separate consent KV store. Consent is interpreted from live request cookies, headers, geolocation, and policy defaults.
 
-Create it:
+EC records live under logical KV store ID `trusted_server_kv`. Create the
+physical store, or reuse an existing one, and select it in the deployment
+environment the same way as the config and secret stores:
 
 ```bash
 fastly kv-store create --name ec_identity_store
+export EDGEZERO__STORES__KV__TRUSTED_SERVER_KV__NAME=ec_identity_store
 ```
 
-Configure the secret-store key name in `trusted-server.toml`:
+A managed deployment links the selected physical store to the service version
+under the logical ID `trusted_server_kv`. Do not create that link by hand.
+
+Select the store and configure the secret-store key name in
+`trusted-server.toml`:
 
 ```toml
 [ec]
 passphrase = "ec_passphrase"
-ec_store = "ec_identity_store"
+
+[ec.storage]
+store = "trusted_server_kv"
 ```
 
 Store the high-entropy passphrase under that key in the physical store
@@ -430,9 +435,9 @@ Verify stores are linked to your active service version:
 fastly resource-link list --service-id <service-id> --version <active-version>
 ```
 
-If EC sync returns `kv_unavailable` or identify responses are degraded, first check that the identity store is present and linked to the active version.
+If EC sync returns `kv_unavailable` or identify responses are degraded, first check that the identity store is present and linked to the active version as `trusted_server_kv`.
 
-Before upgrading a deployment that used the legacy consent store, remove `[consent].consent_store` from TOML or JSON/app-config; strict configuration loading rejects the removed field. Remove its local Viceroy fixture and active Fastly resource link as well. The old records are not read or migrated into `ec.ec_store` and must not be copied there. You may retain the old store unchanged for a defined rollback window, then delete the store and its records. Withdrawals processed after the upgrade do not actively delete retained legacy records; they remain until their original TTL expires or an operator deletes them. If a rollback uses an older release that reads the legacy store, account for those stale records and keep the rollback window short.
+Before upgrading a deployment that used the legacy consent store, remove `[consent].consent_store` from TOML or JSON/app-config; strict configuration loading rejects the removed field. Remove its local Viceroy fixture and active Fastly resource link as well. The old records are not read or migrated into the EC record store and must not be copied there. You may retain the old store unchanged for a defined rollback window, then delete the store and its records. Withdrawals processed after the upgrade do not actively delete retained legacy records; they remain until their original TTL expires or an operator deletes them. If a rollback uses an older release that reads the legacy store, account for those stale records and keep the rollback window short.
 
 ## Logging
 
@@ -451,7 +456,8 @@ echo_stdout = true
 Records go to the Fastly log endpoint named `tslog` and are echoed to stdout,
 which `fastly compute serve` prints. Each line reads
 `<timestamp> <level> <target> <message>`. EdgeZero keeps its `edgezero::boot`
-startup warnings at `warn` whatever the level.
+startup warnings at `warn` whatever the level. Caught Trusted Server initialization errors use that boot
+target too, so they remain visible with ordinary logging Off.
 
 ### Raising the level at runtime
 

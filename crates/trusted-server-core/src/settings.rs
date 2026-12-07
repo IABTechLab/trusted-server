@@ -89,12 +89,13 @@ pub struct Publisher {
     /// rather than replaced with a 5xx.
     ///
     /// The async HTML EOF driver also caps cumulative raw and decoded input on
-    /// every adapter. Other buffered responses use the post-rewrite output cap.
-    /// There it additionally bounds how much decoded gzip output may sit in the
-    /// heap at once, so a bomb is rejected mid-decode instead of after its full
-    /// expansion; that bound is per-step, never cumulative, so a gzip-encoded
-    /// body is judged by the same post-rewrite total as an identity, deflate or
-    /// brotli one.
+    /// every adapter. Other buffered responses cap cumulative raw and decoded
+    /// origin input too, at the adapter's input cap where the adapter collects
+    /// the origin body before egress and at this value otherwise, and then cap
+    /// the post-rewrite output at this value. The decoded total is charged
+    /// during decompression, so a bomb is rejected mid-decode instead of after
+    /// its full expansion, and a body whose decoded size exceeds the input cap
+    /// fails even when the rewrite would shrink it.
     ///
     /// Must be at least 1: a zero-byte cap fails every non-empty buffered
     /// publisher response at request time, so it is rejected at config
@@ -855,9 +856,10 @@ pub enum BrowserGate {
     /// client without trusted JA4 does not create an identity. Only Fastly
     /// supplies trusted JA4 today, so other adapters create no identity.
     ///
-    /// This gates creation only: what an adapter does with an existing EC that
-    /// fails the rule differs (Axum drops its graph for the request; Fastly
-    /// keeps it).
+    /// This gates creation only. Fastly and Axum keep the identity graph for an
+    /// existing EC that fails the rule, so reads still see a consented row,
+    /// and gate that request's store writes on the same rule; a consent
+    /// withdrawal is still written.
     Strict,
 }
 
@@ -890,7 +892,9 @@ pub struct ProviderSecrets {
 #[validate(schema(function = validate_hashed_email_request, skip_on_field_errors = false))]
 pub struct HashedEmailSource {
     /// Status endpoint; must be `https` with a host. Called with `method`,
-    /// the visitor's whole `Cookie` header and the configured `headers`.
+    /// the visitor's whole `Cookie` header and the configured `headers`, so
+    /// deploy validation also requires its host to be `publisher.domain` or a
+    /// subdomain, and the URL to carry no username or password.
     #[validate(custom(function = HashedEmailSource::validate_endpoint))]
     pub endpoint: String,
     /// HTTP method of the status call, `GET` (default) or `POST`.
@@ -937,7 +941,8 @@ pub enum HashedEmailMethod {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum HashedEmailHeader {
-    /// A fixed value.
+    /// A fixed value. It is stored in plain app config, with no secret-store
+    /// reference, so it must never carry a credential.
     Value(String),
     /// The value of the visitor's cookie `cookie`, unquoted.
     Cookie {
@@ -1077,10 +1082,12 @@ pub struct Ec {
     pub identity_budget_ms: u64,
 
     /// Time budget, in milliseconds, for lookups of providers with
-    /// `collect = "after_response"`, measured from their dispatch after the
-    /// response has been sent. On Axum this also bounds the complete registered
-    /// task, including row reads and the guarded follow-up write. Shutdown may
-    /// cancel it sooner when the shared grace expires.
+    /// `collect = "after_response"`, measured from lookup dispatch.
+    ///
+    /// On Axum the complete registered task also uses this budget, starting
+    /// when the SDK releases the response body, before the live-row read.
+    /// This includes the guarded follow-up write. The shared shutdown grace
+    /// can cancel the task sooner.
     #[serde(
         default = "Ec::default_identity_after_response_budget_ms",
         skip_serializing_if = "Ec::is_default_identity_after_response_budget_ms",
@@ -1114,6 +1121,15 @@ pub struct Ec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub hashed_email: Option<HashedEmailSource>,
+
+    /// Forwards the `ts-eids` cookie to the publisher origin.
+    ///
+    /// Off by default: Trusted Server still reads `ts-eids`, but strips it
+    /// from the origin request so it cannot push the `Cookie` header past
+    /// the origin's header size limit. Turn it on only for an origin that
+    /// reads `ts-eids` itself.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub forward_eids_cookie_to_origin: bool,
 }
 
 // Not derived: the identity budgets default to their serde defaults so a
@@ -1133,6 +1149,7 @@ impl Default for Ec {
             identity_providers: Vec::new(),
             browser_gate: BrowserGate::default(),
             hashed_email: None,
+            forward_eids_cookie_to_origin: false,
         }
     }
 }
@@ -2501,10 +2518,11 @@ pub struct Proxy {
     pub identity_endpoints: Vec<ProxyIdentityEndpoint>,
     /// Prepared immutable identity policy. Rebuild through [`Self::prepare_runtime`]
     /// after changing endpoint configuration and before routing requests.
-    #[doc(hidden)]
     #[serde(skip)]
-    pub compiled_identity_policy: CompiledProxyPolicy,
-    /// Must be true. TLS is always verified on every outbound HTTPS request.
+    compiled_identity_policy: CompiledProxyPolicy,
+    /// Legacy setting that does not control outbound certificate verification.
+    ///
+    /// Deployment requires `true`. Verification follows adapter and platform policy.
     #[serde(default = "default_certificate_check")]
     pub certificate_check: bool,
     /// Permitted signing, initial fetch, and redirect target domains for the
@@ -10253,8 +10271,6 @@ source_domain = "partner.example.com"
         );
     }
 
-    /// Helper that returns a settings TOML string WITHOUT any admin handler,
-    /// for tests that need to verify uncovered-admin-endpoint behaviour.
     #[derive(Debug, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct LegacyProxyReader {
@@ -10336,6 +10352,8 @@ source_domain = "partner.example.com"
         }
     }
 
+    /// Helper that returns a settings TOML string WITHOUT any admin handler,
+    /// for tests that need to verify uncovered-admin-endpoint behaviour.
     fn settings_str_without_admin_handler() -> String {
         r#"
             [[handlers]]

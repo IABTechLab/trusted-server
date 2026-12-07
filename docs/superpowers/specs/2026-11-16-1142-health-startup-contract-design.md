@@ -1,6 +1,6 @@
 # Cross-adapter health and startup-failure contract
 
-Status: approved liveness/readiness design, implemented locally.
+Status: approved liveness/readiness design, implemented in #1617.
 Issue: [#1142](https://github.com/IABTechLab/trusted-server/issues/1142).
 Source baseline: Trusted Server `1810c763a`; EdgeZero `v0.0.11`, resolved in
 `Cargo.lock` to `87456c708ffe9edf86b3a0f8b06dfd15d60b07b5`.
@@ -13,8 +13,9 @@ Give operators the same answer to two different questions on every adapter:
 - `/ready`: did this instance initialize the application needed to serve traffic?
 
 Use `/health` for liveness and `/ready` for load-balancer admission and deployment
-checks. Readiness does not poll origins, bidders, identity stores, or other
-request-time dependencies. A later identity-store outage does not make an
+checks. The probe hook does not poll origins, bidders, or identity stores.
+Native Axum can await a bounded uncached direct-peer Geo-KV lookup before
+pre-dispatch when that optional feature is enabled; the hook cannot skip it. A later identity-store outage does not make an
 otherwise initialized application unready. This follows AX-6 of the
 [parent identity design](https://github.com/IABTechLab/trusted-server/blob/c7dc9de77d31692412aec2768ae3f11fe0d52bbb/docs/superpowers/specs/2026-11-11-server-side-identity-all-adapters-design.md).
 
@@ -147,13 +148,12 @@ to handle HEAD. Healthy non-probe requests proceed unchanged. Failure routers
 use the shared unavailable builder for their existing supported-method catchalls
 and drop default-settings finalization that can mutate the response contract.
 
-Cloudflare and Spin currently install their actual diagnostic log sinks only
-with `test-utils`; the pinned SDK's logger initialization does not supply a
-production sink for either. Make those existing adapter sinks available in
-shipping builds before application construction so startup `log::error!` reports
-are emitted. Keep fixture-only panic instrumentation separate. This is limited
-to making the required startup diagnostics observable, not redesigning logging.
-Verify diagnostic emission with production artifacts built without `test-utils`.
+The original adapter-owned logger proposal is superseded by the pinned SDK's
+managed logging on every adapter. Trusted Server must not install another
+logger. Caught initialization diagnostics use EdgeZero's boot target so they
+remain visible even when ordinary logging is Off. Fixture-only panic
+instrumentation remains separate. Verify emission with production artifacts
+built without `test-utils`.
 
 Fastly's native liveness uses the shared contract values through its necessary
 SDK response conversion. Its readiness path uses the existing initialization

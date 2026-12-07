@@ -13,14 +13,16 @@ service; see [native EC persistence](./native-ec-persistence).
 
 ## Support status
 
-| Adapter | Release status     | Liveness | Startup failure | Readiness (ready/failed) | Provider fan-out | Trusted-client-IP handling | Request normalization |
-| ------- | ------------------ | -------- | --------------- | ------------------------ | ---------------- | -------------------------- | --------------------- |
-| `axum`  | production startup | `200`    | `503`           | `200` / `503`            | multiple         | outermost sanitize         | none                  |
+See the [adapter-support matrix](./api-reference#adapter-and-startup-support)
+for release status, provider fan-out, and request handling, and the
+[operational response contract](./api-reference#operational-probe-contract)
+for liveness, readiness, and startup-failure responses.
 
-This row is the canonical status summary. Axum supports multiple auction
-providers. GET/HEAD `/health` remains live after caught initialization failure;
+Axum supports multiple auction providers. GET/HEAD `/health` remains live after caught initialization failure;
 `/ready` reports initialization readiness. Application or failure-router
-construction completes before the listener binds. See the
+construction completes before the listener binds. With optional Geo-KV enabled,
+the native SDK may await a bounded uncached direct-peer lookup before the probe
+hook; probes do not skip that earlier lookup. See the
 [operational response contract](./api-reference#operational-probe-contract).
 
 ## Verify the complete local handoff
@@ -115,7 +117,8 @@ installs none of its own. It logs to standard output at `info` by default. Set
 An unrecognized value, including a per-module filter such as
 `trusted_server=debug`, stops startup. `RUST_LOG` is not read. EdgeZero's
 startup warnings, logged under the `edgezero::boot` target, stay at `warn`
-whatever the level.
+whatever the level. Caught Trusted Server initialization errors use that boot
+target too, so they remain visible with ordinary logging Off.
 
 The `trace` level can log auction payloads and TCF consent strings, for example
 the `adserver_mock` mediation request, and the full Prebid Server response
@@ -135,7 +138,7 @@ secrets it references, not a JWKS or signing key store, so
 client-IP headers but does not resolve `[trusted_client_ip]`; see the
 [adapter matrix](./api-reference#adapter-and-startup-support).
 
-The generic runtime KV store is unsupported: reads and writes return
+Generic runtime KV is unavailable, as on every adapter: reads and writes return
 `KvError::Unavailable`, a warning is logged once per process, and publisher
 pages continue to be served. `trusted_server_kv` remains declared in the
 application manifest because identity storage needs it; identity records reach
@@ -143,6 +146,12 @@ it through EdgeZero's prepared record service, not generic KV, and there is no
 adapter-local file store. Config and required secrets are loaded once at
 startup from prepared stores, independently of KV. See the
 [store inventory](./edgezero#store-inventory).
+
+Axum enforces none of Trusted Server's built-in rate limits. By default the
+identity app runs with no limiter, so `ec.partners[].batch_rate_limit`, provider
+`rate_limit_per_hour` and `pull_sync_rate_limit` are accepted but not enforced,
+and batch sync never answers `429`. Apply partner and lookup limits at the
+deployment edge, such as a load balancer or WAF in front of Axum.
 
 For an edge deployment, use the [Fastly](./fastly),
 [Cloudflare](./cloudflare), or [Spin](./spin) guide.

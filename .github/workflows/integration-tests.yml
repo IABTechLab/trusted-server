@@ -96,9 +96,7 @@ jobs:
 
       - name: Install wrangler
         run: |
-          wrangler_version=$(awk '$1 == "wrangler" { print $2; exit }' "$GITHUB_WORKSPACE/.tool-versions")
-          test -n "$wrangler_version"
-          npm install --global "wrangler@$wrangler_version"
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
 
       - name: Run integration tests
         run: >-
@@ -206,9 +204,7 @@ jobs:
           npm ci --prefix crates/trusted-server-integration-tests/browser
           cd crates/trusted-server-integration-tests/browser
           npx playwright install --with-deps chromium
-          wrangler_version=$(awk '$1 == "wrangler" { print $2; exit }' "$GITHUB_WORKSPACE/.tool-versions")
-          test -n "$wrangler_version"
-          npm install --global "wrangler@$wrangler_version"
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
 
       - name: Install the verified Spin runtime
         run: |
@@ -320,7 +316,7 @@ jobs:
 
       - name: Test trace fixture cleanup
         working-directory: crates/trusted-server-integration-tests/browser
-        run: node --test trace-fixture.test.cjs
+        run: node --test trace-fixture.test.cjs readiness.test.cjs
 
       - name: Test initial render ownership
         working-directory: crates/trusted-server-integration-tests/browser

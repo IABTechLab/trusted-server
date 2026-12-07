@@ -122,6 +122,7 @@ fn development_overlay_replaces_the_template_public_origin() {
 #[cfg(unix)]
 #[test]
 fn smoke_setup_replaces_the_template_with_the_selected_listener() {
+    let smoke_common = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/smoke-common.sh");
     for (listener_port, adapter) in [
         ("18894", "axum"),
         ("43123", "axum"),
@@ -135,12 +136,12 @@ fn smoke_setup_replaces_the_template_with_the_selected_listener() {
         let config = push_with_shell(
             &project,
             concat!(
-                include_str!("../../../scripts/smoke-common.sh"),
-                "\nSMOKE_TS_BIN=\"$TS_BIN\"\n",
+                "source \"$3\"\n",
+                "SMOKE_TS_BIN=\"$TS_BIN\"\n",
                 "smoke_initialize_config \"$PWD\" \"$PWD\" 19999 \"$1\" \"$2\"\n",
                 "\"$TS_BIN\" config push --adapter axum --local --yes --no-diff\n",
             ),
-            &[listener_port, adapter],
+            &[listener_port, adapter, smoke_common],
         );
         assert_eq!(
             config["publisher"]["public_origin"],
@@ -151,10 +152,9 @@ fn smoke_setup_replaces_the_template_with_the_selected_listener() {
             config["publisher"]["origin_url"], "http://127.0.0.1:19999",
             "should keep the smoke upstream independent of the listener"
         );
-        assert_eq!(
+        assert!(
             config["ec"].get("storage").is_some(),
-            adapter == "fastly",
-            "should retain the Fastly storage template only for its serving runtime"
+            "should keep the starter storage template, which every runtime now loads"
         );
     }
 }

@@ -576,7 +576,7 @@ fn finalize_response(
         }
     });
 
-    apply_terminal_response_effects(response, None);
+    apply_terminal_response_effects(response);
     if metrics_enabled(settings) {
         attach_sandbox_counters(response, inputs.counters);
     }
@@ -611,10 +611,9 @@ fn initialize_dispatch(
             Probe::Readiness,
             StartupState::Ready,
         )),
-        Err(error) if readiness || app::publisher_fallback_methods().contains(method) => {
-            // The client sees only the fixed response, so the error that
-            // `EdgeZero`'s assembly-error response would have logged is logged here.
-            log::error!("application assembly failed: {error:?}");
+        Err(_) if readiness || app::publisher_fallback_methods().contains(method) => {
+            // Assembly logs the actionable cause before mapping its public error.
+            // Avoid a second, less informative diagnostic here.
             ApplicationDispatch::Operational(startup_unavailable_response(method))
         }
         assembled => ApplicationDispatch::Ordinary(assembled),
@@ -753,18 +752,12 @@ async fn apply_edgezero_ec_finalize(
         .await;
 }
 
-/// Apply every late response mutation, then restore privacy invariants before headers commit.
-fn apply_terminal_response_effects(
-    response: &mut HttpResponse,
-    request_filter_effects: Option<&RequestFilterEffects>,
-) {
+/// Restores privacy after identity finalization and request-filter effects.
+fn apply_terminal_response_effects(response: &mut HttpResponse) {
     let must_remain_private = response
         .extensions()
         .get::<TerminalPrivateResponse>()
         .is_some();
-    if let Some(effects) = request_filter_effects {
-        effects.apply_to_response(response);
-    }
     if must_remain_private {
         trusted_server_core::response_privacy::enforce_private_no_store(response);
     }
@@ -1492,6 +1485,77 @@ mod tests {
     }
 
     #[test]
+    fn finalize_preserves_filter_precedence_with_and_without_ec_state() {
+        let mut settings = test_settings();
+        settings.response_headers.insert(
+            "x-datadome-headers".to_owned(),
+            "operator-policy".to_owned(),
+        );
+        let state = app_state(&settings);
+        let geo = sample_geo();
+        let counters = counters();
+        let inputs = FinalizeInputs {
+            state: &state,
+            geo: Some(&geo),
+            counters: &counters,
+        };
+
+        for with_identity in [false, true] {
+            let mut response = response_builder()
+                .header("content-type", "text/html; charset=utf-8")
+                .body(EdgeBody::empty())
+                .expect("should build a document response");
+            if with_identity {
+                let ec_id = format!("{}.ABC123", "a".repeat(64));
+                let request = edgezero_core::http::request_builder()
+                    .method(Method::GET)
+                    .uri("https://publisher.example.com/article")
+                    .header("sec-fetch-dest", "document")
+                    .header("sec-fetch-mode", "navigate")
+                    .header("cookie", format!("ts-ec={ec_id}"))
+                    .header("sec-gpc", "1")
+                    .body(EdgeBody::empty())
+                    .expect("should build a returning navigation");
+                let mut context = trusted_server_core::ec::EcContext::read_from_request_with_geo(
+                    &settings,
+                    &request,
+                    &crate::tinybird::tests::test_services(&ScriptedHttpClient::forbidding()),
+                    Some(&geo),
+                )
+                .expect("should read the request identity");
+                context.set_navigation_permit(
+                    NavigationPermit::classify(&request)
+                        .expect("should classify the document navigation"),
+                );
+                response.extensions_mut().insert(EcFinalizeState {
+                    ec_context: context,
+                    use_finalize_kv: false,
+                    eids_cookie: None,
+                    sharedid: trusted_server_core::ec::sharedid::SharedIdRequest::default(),
+                    after_response: None,
+                });
+            }
+            response.extensions_mut().insert(RequestFilterEffects {
+                request_headers: Vec::new(),
+                response_headers: vec![HeaderMutation::set("x-datadome-headers", "filter-policy")],
+            });
+
+            let finalized = finalize_response(&mut response, &inputs);
+
+            assert_eq!(
+                finalized.is_some(),
+                with_identity,
+                "should transfer exactly the actual identity state"
+            );
+            assert_eq!(
+                response.headers()["x-datadome-headers"],
+                "filter-policy",
+                "should retain filter precedence with identity state={with_identity}"
+            );
+        }
+    }
+
+    #[test]
     fn finalize_sets_ec_cookies_geo_headers_cache_policy_and_counters() {
         let mut settings = test_settings();
         settings.debug.sandbox_metrics_enabled = true;
@@ -1688,7 +1752,7 @@ mod tests {
                     HeaderValue::from_str(policy).expect("should encode cache policy"),
                 );
             }
-            apply_terminal_response_effects(&mut response, None);
+            apply_terminal_response_effects(&mut response);
             let original_headers = response.headers().clone();
 
             attach_sandbox_counters(&mut response, &counters);
@@ -1709,7 +1773,7 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build response");
         response.extensions_mut().insert(TerminalPrivateResponse);
-        apply_terminal_response_effects(&mut response, None);
+        apply_terminal_response_effects(&mut response);
 
         attach_sandbox_counters(&mut response, &counters);
 
@@ -1746,7 +1810,8 @@ mod tests {
             ],
         };
 
-        apply_terminal_response_effects(&mut response, Some(&effects));
+        effects.apply_to_response(&mut response);
+        apply_terminal_response_effects(&mut response);
 
         assert_eq!(
             response
@@ -1772,7 +1837,8 @@ mod tests {
             ],
         };
 
-        apply_terminal_response_effects(&mut response, Some(&effects));
+        effects.apply_to_response(&mut response);
+        apply_terminal_response_effects(&mut response);
 
         assert_eq!(
             response
@@ -1890,7 +1956,8 @@ mod tests {
             ],
         };
 
-        apply_terminal_response_effects(&mut response, Some(&effects));
+        effects.apply_to_response(&mut response);
+        apply_terminal_response_effects(&mut response);
 
         assert!(
             response.headers().get("set-cookie").is_none(),
@@ -1919,7 +1986,7 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build response");
 
-        apply_terminal_response_effects(&mut response, None);
+        apply_terminal_response_effects(&mut response);
 
         assert_eq!(
             response
