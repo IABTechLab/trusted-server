@@ -181,6 +181,7 @@ test('all CI Wrangler callers use the shared installer from an absolute workspac
   writeFileSync(join(directory, '.tool-versions'), 'wrangler 9.99.0\n')
   let installations = 0
   for (const [workflow, expected] of [
+    ['health-startup-contract.yml', 1],
     ['integration-tests.yml', 2],
     ['worker-auction-deadlines.yml', 1],
   ]) {
@@ -217,5 +218,5 @@ test('all CI Wrangler callers use the shared installer from an absolute workspac
       assert.equal(result.stdout.trim(), 'install --global wrangler@4.84.0')
     }
   }
-  assert.equal(installations, 3)
+  assert.equal(installations, 4)
 })
