@@ -122,6 +122,7 @@ fn development_overlay_replaces_the_template_public_origin() {
 #[cfg(unix)]
 #[test]
 fn smoke_setup_replaces_the_template_with_the_selected_listener() {
+    let smoke_common = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/smoke-common.sh");
     for listener_port in ["18894", "43123"] {
         let project = project();
         fs::remove_file(project.path().join("trusted-server.toml"))
@@ -129,12 +130,12 @@ fn smoke_setup_replaces_the_template_with_the_selected_listener() {
         let config = push_with_shell(
             &project,
             concat!(
-                include_str!("../../../scripts/smoke-common.sh"),
-                "\nSMOKE_TS_BIN=\"$TS_BIN\"\n",
+                "source \"$2\"\n",
+                "SMOKE_TS_BIN=\"$TS_BIN\"\n",
                 "smoke_initialize_config \"$PWD\" \"$PWD\" 19999 \"$1\"\n",
                 "\"$TS_BIN\" config push --adapter axum --local --yes --no-diff\n",
             ),
-            &[listener_port],
+            &[listener_port, smoke_common],
         );
         assert_eq!(
             config["publisher"]["public_origin"],
