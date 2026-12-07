@@ -26,21 +26,30 @@ and follows its head through EdgeZero's `rc/identity` integration branch, and
 `5ea8d93c`, and the 2026-11-08 revision rechecked at `5ea8d93c` only the facts
 the answers rely on.
 
-The cut now pins `ef5cbf30` (`ef5cbf30878e0c6cdb8c706117c02add75493531`), the
-`rc/identity` commit on 2026-12-02 (IABTechLab/edgezero#495). PR 275 is now at
-`a3c5f3dd`. The branch brings back EdgeZero 524 (outbound mTLS client
-identities, on Fastly only), carries prk-Jr's after-response, Spin Geo and
-`test_net` fixes through the pull requests stacked on PR 275, and moves yanked
-crates in EdgeZero's own lockfiles to their replacements. Its API changes are
-additive, on `#[non_exhaustive]` types, and `edgezero_adapter_spin::geo` is now
-private, which Trusted Server does not use. Fastly dynamic backend names move
-from `ez_b31v1_*` to `ez_b31v2_*`; for a backend without a client identity the
-hash after the prefix is unchanged. The Trusted Server build needs no code
-change. In `Cargo.lock` the ten EdgeZero package sources move, and the yanked
-`pin-project-lite` 0.2.17, `chacha20` 0.10.1 and `spin` 0.9.8 move to 0.2.19,
+The cut now pins EdgeZero's `v1.0.0` release tag (`cfcbfd2f`,
+`cfcbfd2f41934176bef8f1c48b5a91a927a42e28`), dated 2026-12-07. The tag is the
+squash merge of the `rc/identity` integration branch into EdgeZero's `main`
+(IABTechLab/edgezero#495), so it carries PR 275 and the pull requests stacked
+on it, and the branch is deleted. The six crates use `tag = "v1.0.0"` in place
+of a `rev`. Fastly dynamic backend names keep the `ez_b31v2_*` prefix. The
+Trusted Server build needs no code change, and only the ten EdgeZero package
+sources change in `Cargo.lock`.
+
+The previous pin, `ef5cbf30` (`ef5cbf30878e0c6cdb8c706117c02add75493531`), was
+the `rc/identity` commit on 2026-12-02. PR 275 was then at `a3c5f3dd`. The
+branch brought back EdgeZero 524 (outbound mTLS client identities, on Fastly
+only), carried prk-Jr's after-response, Spin Geo and `test_net` fixes through
+the pull requests stacked on PR 275, and moved yanked crates in EdgeZero's own
+lockfiles to their replacements. Its API changes were additive, on
+`#[non_exhaustive]` types, and `edgezero_adapter_spin::geo` became private,
+which Trusted Server does not use. Fastly dynamic backend names moved from
+`ez_b31v1_*` to `ez_b31v2_*`; for a backend without a client identity the hash
+after the prefix was unchanged. The Trusted Server build needed no code change.
+In `Cargo.lock` the ten EdgeZero package sources moved, and the yanked
+`pin-project-lite` 0.2.17, `chacha20` 0.10.1 and `spin` 0.9.8 moved to 0.2.19,
 0.10.2 and 0.9.9.
 
-The previous pin, `8a73c097` (`8a73c0978806bdb60caccb17a6ddf34e14f3bd5e`), was
+The pin before that, `8a73c097` (`8a73c0978806bdb60caccb17a6ddf34e14f3bd5e`), was
 the `rc/identity` commit on 2026-12-01. PR 275 was then at `afea86af`. The
 branch carried the review fixes made on 2026-11-30 and 2026-12-01 to PR 275 and
 the pull requests stacked on it, through every one of those pull requests, and
@@ -48,7 +57,7 @@ merged EdgeZero 464 (IABTechLab/edgezero#518), which lets an application
 finalize rendered admitted error responses. The Trusted Server build needed no
 code change, and only the ten EdgeZero package sources changed in `Cargo.lock`.
 
-The pin before that, `1619078a` (`1619078a665188c1c282375ec9c11cd1b4f64ee7`), was
+Before that, `1619078a` (`1619078a665188c1c282375ec9c11cd1b4f64ee7`), was
 the `rc/identity` commit on 2026-11-27. It was one revert commit on top of
 `459bd27d` that removes EdgeZero 522 (portable DynamoDB and celld record
 providers on Fastly) and EdgeZero 524 (outbound mTLS client identities). Its
@@ -58,7 +67,7 @@ Trusted Server build needed no code change. In `Cargo.lock` the ten EdgeZero
 package sources moved, and 30 packages left it: `aws-config`, the DynamoDB
 client, the smithy runtime and their helpers, which were recorded but not built.
 
-Before that, `459bd27d` (`459bd27d2a26bfa0eb030891978d9a5d346e8673`), was
+Earlier still, `459bd27d` (`459bd27d2a26bfa0eb030891978d9a5d346e8673`), was
 the `rc/identity` commit later on 2026-11-25. PR 275 was then at `0e2a58ae`,
 three commits after `dbe90854`: the Viceroy readiness repair installs
 `wasm32-unknown-unknown` before it builds, the repair makes conditional KV
@@ -76,7 +85,7 @@ lost precondition, up to a caller-supplied number of attempts. The Trusted
 Server build needed no code change, and only the ten EdgeZero package sources
 changed in `Cargo.lock`.
 
-Earlier still, `d063a8e7` (`d063a8e7f83f691186ab6010ac36893c48c14212`), was
+Before that, `d063a8e7` (`d063a8e7f83f691186ab6010ac36893c48c14212`), was
 the `rc/identity` commit earlier on 2026-11-25. It took EdgeZero main's Fastly
 SDK 0.13.3 upgrade (EdgeZero 529, 531 and 534: the Fastly SDK and
 `log-fastly` at 0.13.3, Viceroy 0.22.0 and the Fastly CLI at 17.2.0) through
@@ -191,14 +200,15 @@ adds. `edgezero:<path>:<line>` is EdgeZero at H, and `edgezero@<rev>:` is
 EdgeZero at `<rev>`: `5ea8d93c` is PR 275's head on 2026-11-08, `14a6ca8b`,
 `737f8452`, `5c32ae61`, `10166628`, `3d92ee38`, `f84ffbbb`, `9d02d7b3`,
 `d063a8e7`, `459bd27d`, `1619078a` and `8a73c097` are earlier pins of the cut,
-`ef5cbf30` is the cut's pin (of the files cited at `5c32ae61`, `lifecycle.rs`
+`ef5cbf30` was the cut's pin until 2026-12-07 (of the files cited at `5c32ae61`, `lifecycle.rs`
 differs there, and the Fastly `config_store.rs` differs where EdgeZero 524 opens
 its readers to the crate, which moves the cited logging override by four lines;
 of the files cited at `3d92ee38`, only `edgezero-core`'s `manifest.rs` differs,
 where EdgeZero 502's geo placement validator moves the cited Fastly logging
 check, the mixed geo provider error gains a message and EdgeZero 524 adds the
 outbound client identity capability),
-and `v0.0.11` is the
+`v1.0.0` (`cfcbfd2f`) is the cut's pin, at which the EdgeZero citations were
+not rechecked, and `v0.0.11` is the
 base's pin. Dates are US Pacific time
 (UTC-8). In UTC, `5c32ae61`, PR 275's head late on 2026-11-13, is dated
 2026-11-14.
@@ -327,10 +337,11 @@ decision sits in the section that implements it.
 
 **Pin.** The six EdgeZero crates move from `tag = "v0.0.11"` to a `rev` on the
 same `IABTechLab/edgezero` git source. Features and `default-features` stay as
-they are. The rev is a commit of EdgeZero's `rc/identity` integration branch,
-which carries PR 275's head: `ef5cbf30` at the 2026-12-02 repin. The cut repins
-it when the branch moves. At merge, `main` pins the branch commit the cut was
-last rebased onto (D5).
+they are. The rev was a commit of EdgeZero's `rc/identity` integration branch,
+which carried PR 275's head: `ef5cbf30` at the 2026-12-02 repin. The cut
+repinned it when the branch moved. On 2026-12-07 EdgeZero squash-merged that
+branch (IABTechLab/edgezero#495) and tagged it `v1.0.0` (`cfcbfd2f`), and the
+six crates now use `tag = "v1.0.0"` (D5).
 
 **spin-sdk.** Trusted Server's `spin-sdk` must come from the same source as
 EdgeZero's. At H and up to `14a6ca8b` that was `version = "=7.0.0"` from the
@@ -2230,7 +2241,9 @@ This accepts two risks:
 275's branch no longer orphans the pinned commit.
 
 Once PR 275 merges, Trusted Server moves from the `rc/identity` commit to an
-EdgeZero release tag (Follow-ups).
+EdgeZero release tag (Follow-ups). On 2026-12-07 EdgeZero squash-merged
+`rc/identity` (IABTechLab/edgezero#495) and tagged it `v1.0.0` (`cfcbfd2f`), and
+the cut now pins that tag.
 
 Auctioneer pins EdgeZero `775366fd`, an earlier PR 275 commit. #1505 needs both
 projects on one revision, so Auctioneer moves to Trusted Server's EdgeZero
@@ -2925,7 +2938,7 @@ old layer. That transient dual path exists only inside the pull request.
 - An error renderer that brands framework errors.
 - Dependabot ignore rules for EdgeZero-pinned crates.
 - Moving the pin from the `rc/identity` commit to an EdgeZero release tag once
-  PR 275 merges (D5).
+  PR 275 merges (D5). Done on 2026-12-07: the cut pins `v1.0.0`.
 - Spin on `wasm32-wasip2`.
 - A Wrangler pin in `.tool-versions`, so `scripts/smoke-cloudflare.sh` can
   run (Runtime, [#1610](https://github.com/IABTechLab/trusted-server/issues/1610)).
