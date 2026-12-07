@@ -96,7 +96,14 @@ export function stopContainer(containerId: string): void {
 export async function startViceroy(
   wasmPath: string,
   configPath: string,
-  options: { publicOriginHostname?: string } = {},
+  options: {
+    publicOriginHostname?: string;
+    /**
+     * Replaces the runtime's `proxy.allowed_domains`. An open proxy refuses
+     * loopback IP literals, so fixtures that sign loopback URLs must list them.
+     */
+    proxyAllowedDomains?: readonly string[];
+  } = {},
 ): Promise<{ process: ChildProcess; baseUrl: string }> {
   const port = await findAvailablePort();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -129,6 +136,10 @@ export async function startViceroy(
       runtimeConfig,
       "--public-origin",
       publicOrigin.origin,
+      ...(options.proxyAllowedDomains ?? []).flatMap((domain) => [
+        "--proxy-allowed-domain",
+        domain,
+      ]),
     ]);
     const child = spawn(
       "viceroy",
