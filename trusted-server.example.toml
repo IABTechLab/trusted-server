@@ -71,6 +71,11 @@ public_origin = "https://ads.example.com"
 proxy_secret = "publisher_proxy_secret"
 # Optional: override the outbound Host header sent to origin_url.
 # origin_host_header_override = "www.example.com"
+# Optional: send the resolved client IP to origin_url in this header. The Fastly
+# and Spin adapters strip client-supplied Fastly-Client-IP, so set this when the
+# origin's WAF, logs, or geolocation read it. On Fastly behind a CDN, pair it
+# with [trusted_client_ip].
+# origin_client_ip_header = "fastly-client-ip"
 # Optional: max bytes buffered when a response is post-processed in full (HTML
 # rewriting/injection) instead of streamed. Default 16 MiB; larger responses
 # return 502. Raise for deployments serving very large publisher pages.
@@ -86,6 +91,10 @@ proxy_secret = "publisher_proxy_secret"
 # REQUIRED — Edge Cookie (EC) identity
 # -----------------------------------------------------------------------------
 [ec]
+# Configurable EC lifetime (1-400 days); default one year.
+# max_age_days = 365
+# Same-value renewal on each eligible visit (DEC-13), off by default.
+# sliding_refresh = false
 # Secret Store key for the secret used to derive EC identifiers.
 passphrase = "ec_passphrase"
 # Max partners pulled per navigation (0 = no limit).
@@ -147,6 +156,26 @@ store = "trusted_server_kv"
 # Optional server-side identity providers (Fastly and Axum), looked up on publisher
 # navigations before the origin fetch. Their budgets are set in [ec] above.
 #
+# Each kind ships with defaults for its endpoint, allowed_domains, sources,
+# tcf_vendor_id and [[ec.partners]] entry (see the defaults table in
+# docs/guide/configuration.md). List the kind and add only the values the
+# vendor assigned to you; a written field replaces its default, and `id`
+# defaults to the kind:
+#
+# [[ec.identity_providers]]
+# kind = "sharedid"
+#
+# [[ec.identity_providers]]
+# kind = "id5"
+# [ec.identity_providers.settings]
+# partner_id = 1234
+#
+# [[ec.identity_providers]]
+# kind = "criteo"
+#
+# The entries below show every field. Fields left out take the kind's
+# defaults.
+#
 # [[ec.identity_providers]]
 # id = "example-provider"
 # kind = "example-kind"
@@ -158,10 +187,9 @@ store = "trusted_server_kv"
 # must be claimed by only one enabled provider.
 # sources = ["ids.example.com"]
 # Optional: require TCF vendor consent for lookups and for sending any ID of
-# these sources to bidders, including browser IDs, even while disabled. Set it
-# to the vendor's IAB Global Vendor List ID for every kind whose vendor is
-# registered there; without it, GDPR traffic is gated only by the purpose
-# consents.
+# these sources to bidders, including browser IDs, even while disabled. Known
+# kinds default it to their vendor's IAB Global Vendor List ID; without one,
+# GDPR traffic is gated only by the purpose consents.
 # tcf_vendor_id = 9999
 # "page" (default) collects before the response; "after_response" collects
 # after it is sent, only for an EC issued on an earlier request. Keep
@@ -201,7 +229,7 @@ store = "trusted_server_kv"
 # x-session = { cookie = "session" }
 #
 # ID5 (kind "id5"): anonymous lookup, no secrets. The first source receives
-# the legacy `universal_uid`. Use the endpoint and sources ID5 gives you.
+# the legacy `universal_uid`. `partner_id` has no default and is required.
 # Before any lookup it reads the first-party cookies in `cookie_names`, in
 # order. Prebid's ID5 module writes the `id5id` cookie only with
 # `storage.type: 'cookie'`; with `html5` storage the lookup runs.
@@ -592,13 +620,16 @@ proxy = "enabled"
 # Keep disabled until provider endpoints, routes, and profile values below are
 # replaced with deployment-specific settings.
 enabled = false
+# While disabled, POST /auction is turned off and answers a 404.
+
 # Rewrite winning-bid creative asset URLs (images, scripts, styles, media,
 # iframes, CSS url()) to first-party /first-party/proxy endpoints (default
 # true). Set false to leave asset URLs direct. When this or rewrite_clicks is
 # on, a bidder <base> loses its href (a target is kept), and POST /auction
 # creatives get the TSJS runtime. Sanitization
 # is controlled separately by `sanitize_creatives` below. Restore true before
-# rolling back to an older binary that rejects unknown fields.
+# rolling back to an older binary that rejects unknown fields. While false,
+# /first-party/proxy and /first-party/sign are turned off and answer a 404.
 rewrite_creatives = true
 # Wrap creative click-through links (<a href>, <area href>) in signed
 # /first-party/click redirects. Unset (the default) follows rewrite_creatives
@@ -607,6 +638,9 @@ rewrite_creatives = true
 # keep that behavior: any explicit value is stored in the pushed config, and
 # binaries older than this setting reject it. Uncomment it before relying on
 # TRUSTED_SERVER__AUCTION__REWRITE_CLICKS, which cannot create a missing leaf.
+# While this is false, or unset with rewrite_creatives false,
+# /first-party/click and /first-party/proxy-rebuild are turned off and answer
+# a 404.
 # rewrite_clicks = true
 # Strip executable markup (script/object/embed/form/...) from winning-bid adm,
 # removing those elements together with their inner content. Defaults to false
@@ -621,6 +655,11 @@ rewrite_creatives = true
 # blank slots on a script-heavy demand stack.
 sanitize_creatives = false
 timeout_ms = 2000
+# Client identity slot that providers with `mtls = true` present: "blue"
+# (default) or "green". Rotate by provisioning the idle slot's
+# auction-providers-<slot>.* entries, waiting for them to propagate, then
+# switching this. Binaries older than this setting reject "green".
+# mtls_slot = "blue"
 # mediator = "adserver_mock"       # optional mediator integration
 # Context keys the JS client may forward into auction requests (allowlist;
 # empty blocks all).
@@ -633,6 +672,10 @@ profile = "prebid-server"
 endpoint = "https://prebid.example.com/openrtb2/auction"
 # `prebid-server` defaults to 1000 ms when omitted.
 routing = "explicit"
+# Present the active `auction.mtls_slot` client certificate from the Fastly
+# config and secret stores, for a provider that requires mTLS. Fastly only;
+# requires https.
+# mtls = true
 
 [auction.providers.pbs-main.profile_config]
 debug = false
@@ -667,8 +710,9 @@ provider = "pbs-main"
 # Set false to disable server-side ad templates while keeping slot definitions
 # and direct POST /auction callers. Structurally inactive templates fall back to
 # the browser-only `Cache-Control: private, max-age=60` policy (this is one
-# cause of it). Origin private/no-store policies, and bot/prefetch/consent-denied
-# requests, retain their origin policy; CDN-specific cache headers are unchanged.
+# cause of it). Whole-response origin private/no-store policies, and
+# bot/prefetch/consent-denied requests, retain their origin policy;
+# CDN-specific cache headers are unchanged.
 # Restore true, re-push, and finalize before rolling back to a binary that
 # predates this setting.
 enabled = true
@@ -823,6 +867,14 @@ auction_timeout_ms = 500
 # [proxy].allowed_domains. Kept active but disabled.
 [integrations.prebid]
 enabled = false
+# Use "identity" to capture and merge IDs without the browser auction shim.
+mode = "auction"
+# SharedID _cst format: legacy (through Prebid.js 11.13), with-coppa
+# (11.14-11.40), with-addtl-consent (11.41-11.53), or with-null-hash
+# (11.54+). Nonempty Additional Consent and enabled GCM are not supported.
+# The locked generated bundle uses 10.26.0; keep legacy unless replacing it.
+# Publisher coppa=true is not supported by these server hash formats.
+consent_hash_format = "legacy"
 timeout_ms = 1000
 debug = false
 client_side_bidders = []          # bidders running via native Prebid.js adapters

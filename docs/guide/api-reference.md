@@ -36,47 +36,47 @@ authority, scheme, and client-address headers in the innermost middleware.
 
 ## Route availability
 
-| Router  | Path                                   | Methods                                                    | Shape          | Predicate                             | Fastly                | Axum                  | Cloudflare            | Spin                  |
-| ------- | -------------------------------------- | ---------------------------------------------------------- | -------------- | ------------------------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
-| normal  | `/.well-known/trusted-server.json`     | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/__ts/page-bids`                      | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/__ts/page-bids`                      | `OPTIONS`                                                  | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/admin/ec/{id}`                   | `GET`                                                      | template       | `always`                              | real                  | real                  | unsupported           | unsupported           |
-| normal  | `/_ts/admin/ec`                        | `GET`                                                      | literal        | `always`                              | real                  | real                  | unsupported           | unsupported           |
-| normal  | `/_ts/admin/eids`                      | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/_ts/admin/keys/deactivate`           | `POST`                                                     | literal        | `always`                              | real                  | unsupported           | unsupported           | unsupported           |
-| normal  | `/_ts/admin/keys/rotate`               | `POST`                                                     | literal        | `always`                              | real                  | unsupported           | unsupported           | unsupported           |
-| normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                              | real                  | real                  | unsupported           | unsupported           |
-| normal  | `/_ts/api/v1/ec`                       | `GET`, `POST`                                              | literal        | `always`                              | real                  | real                  | unsupported           | unsupported           |
-| normal  | `/_ts/api/v1/ec`                       | `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`                | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/api/v1/ec`                       | `CONNECT`, `TRACE`                                         | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                              | real                  | real                  | unsupported           | unsupported           |
-| normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`      | real                  | —                     | —                     | —                     |
-| normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                              | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
-| normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled` | real                  | —                     | —                     | —                     |
-| normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/set-tester`                      | `GET`                                                      | literal        | `settings.tester_cookie.enabled`      | real                  | —                     | —                     | —                     |
-| normal  | `/admin/keys/deactivate`               | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/admin/keys/rotate`                   | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `always`                              | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/auction`                             | `POST`                                                     | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/first-party/click`                   | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/first-party/proxy-rebuild`           | `GET`, `POST`                                              | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/first-party/proxy`                   | `GET`                                                      | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/first-party/sign`                    | `GET`, `POST`                                              | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/health`                              | `GET`, `HEAD`                                              | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/ready`                               | `GET`, `HEAD`                                              | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/static/tsjs=<file>`                  | `GET`                                                      | template       | `path.starts_with(/static/tsjs=)`     | real                  | real                  | real                  | real                  |
-| normal  | `/verify-signature`                    | `POST`                                                     | literal        | `always`                              | real                  | real                  | real                  | real                  |
-| normal  | `/{*rest}`                             | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | template       | `publisher_fallback`                  | publisher fallback    | publisher fallback    | publisher fallback    | publisher fallback    |
-| normal  | `/`                                    | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `publisher_fallback`                  | publisher fallback    | publisher fallback    | publisher fallback    | publisher fallback    |
-| normal  | `<proxy.asset_routes[].prefix>{*rest}` | `GET`, `HEAD`                                              | config derived | `settings.proxy.asset_routes[]`       | real                  | —                     | —                     | —                     |
-| startup | `/health`                              | `GET`, `HEAD`                                              | literal        | `startup_error`                       | real (`200`)          | real (`200`)          | real (`200`)          | real (`200`)          |
-| startup | `/ready`                               | `GET`, `HEAD`                                              | literal        | `startup_error`                       | unavailable (`503`)   | unavailable (`503`)   | unavailable (`503`)   | unavailable (`503`)   |
-| startup | `/{*rest}`                             | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | template       | `startup_error`                       | startup error (`503`) | startup error (`503`) | startup error (`503`) | startup error (`503`) |
-| startup | `/`                                    | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `startup_error`                       | startup error (`503`) | startup error (`503`) | startup error (`503`) | startup error (`503`) |
+| Router  | Path                                   | Methods                                                    | Shape          | Predicate                                    | Fastly                | Axum                  | Cloudflare            | Spin                  |
+| ------- | -------------------------------------- | ---------------------------------------------------------- | -------------- | -------------------------------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
+| normal  | `/.well-known/trusted-server.json`     | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
+| normal  | `/__ts/page-bids`                      | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
+| normal  | `/__ts/page-bids`                      | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/admin/ec/{id}`                   | `GET`                                                      | template       | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/admin/ec`                        | `GET`                                                      | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/admin/eids`                      | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
+| normal  | `/_ts/admin/keys/deactivate`           | `POST`                                                     | literal        | `always`                                     | real                  | unsupported           | unsupported           | unsupported           |
+| normal  | `/_ts/admin/keys/rotate`               | `POST`                                                     | literal        | `always`                                     | real                  | unsupported           | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/ec`                       | `GET`, `POST`                                              | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/ec`                       | `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`                | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/api/v1/ec`                       | `CONNECT`, `TRACE`                                         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                                     | real                  | real                  | real                  | real                  |
+| normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
+| normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled`        | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
+| normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/_ts/set-tester`                      | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
+| normal  | `/admin/keys/deactivate`               | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/admin/keys/rotate`                   | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
+| normal  | `/auction`                             | `POST`                                                     | literal        | `settings.auction.enabled`                   | real                  | real                  | real                  | real                  |
+| normal  | `/first-party/click`                   | `GET`                                                      | literal        | `settings.auction.rewrites_auction_clicks()` | real                  | real                  | real                  | real                  |
+| normal  | `/first-party/proxy-rebuild`           | `GET`, `POST`                                              | literal        | `settings.auction.rewrites_auction_clicks()` | real                  | real                  | real                  | real                  |
+| normal  | `/first-party/proxy`                   | `GET`                                                      | literal        | `settings.auction.rewrite_creatives`         | real                  | real                  | real                  | real                  |
+| normal  | `/first-party/sign`                    | `GET`, `POST`                                              | literal        | `settings.auction.rewrite_creatives`         | real                  | real                  | real                  | real                  |
+| normal  | `/health`                              | `GET`, `HEAD`                                              | literal        | `always`                                     | real                  | real                  | real                  | real                  |
+| normal  | `/ready`                               | `GET`, `HEAD`                                              | literal        | `always`                                     | real                  | real                  | real                  | real                  |
+| normal  | `/static/tsjs=<file>`                  | `GET`                                                      | template       | `path.starts_with(/static/tsjs=)`            | real                  | real                  | real                  | real                  |
+| normal  | `/verify-signature`                    | `POST`                                                     | literal        | `always`                                     | real                  | real                  | real                  | real                  |
+| normal  | `/{*rest}`                             | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | template       | `publisher_fallback`                         | publisher fallback    | publisher fallback    | publisher fallback    | publisher fallback    |
+| normal  | `/`                                    | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `publisher_fallback`                         | publisher fallback    | publisher fallback    | publisher fallback    | publisher fallback    |
+| normal  | `<proxy.asset_routes[].prefix>{*rest}` | `GET`, `HEAD`                                              | config derived | `settings.proxy.asset_routes[]`              | real                  | —                     | —                     | —                     |
+| startup | `/health`                              | `GET`, `HEAD`                                              | literal        | `startup_error`                              | real (`200`)          | real (`200`)          | real (`200`)          | real (`200`)          |
+| startup | `/ready`                               | `GET`, `HEAD`                                              | literal        | `startup_error`                              | unavailable (`503`)   | unavailable (`503`)   | unavailable (`503`)   | unavailable (`503`)   |
+| startup | `/{*rest}`                             | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | template       | `startup_error`                              | startup error (`503`) | startup error (`503`) | startup error (`503`) | startup error (`503`) |
+| startup | `/`                                    | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `startup_error`                              | startup error (`503`) | startup error (`503`) | startup error (`503`) | startup error (`503`) |
 
 `real`, `unsupported`, `guarded`, `publisher fallback`, `unavailable`, and
 `startup error` are distinct observable dispositions. On Cloudflare,
@@ -92,6 +92,15 @@ Cloudflare, and Spin serve a separate failure router. Fastly answers `/health`
 before it assembles the app and the other startup rows at its entry point; a
 method outside the listed seven gets EdgeZero's JSON error at the failure's
 status, normally `500`.
+
+For `/auction` and the four `/first-party/` creative routes, the predicate
+names the switch that turns the endpoint on. The route stays registered while
+its switch is off. Its listed methods then return `404` with the plain-text
+body `This endpoint is turned off` and `Cache-Control: no-store, private`, and
+the request never reaches the publisher fallback. Other methods on these paths
+still go to the publisher fallback. On Fastly, an integration request filter
+such as DataDome runs before routing, so its answer keeps precedence over this
+`404`.
 
 ## Contract conventions
 
@@ -209,13 +218,21 @@ Consumers that previously matched the literal provider name `prebid` must use
 the configured provider ID, such as `pbs-main`.
 
 **Contract:** Auth: none. The buffered JSON body is limited to 256 KiB. A
-successful auction and an intentional no-bid both return `200` JSON; disabling
-`[auction]` or denying consent produces the no-bid form without calling a
-provider. An oversized body returns `413`; malformed input and validation
-failures use the shared adapter error mapping; provider failures use the shared
-`5xx` mapping. The endpoint sets no dedicated cache or CORS policy and has no
-in-process rate limiter. Provider selection, timeouts, and fan-out are governed
-by `[auction]` and the enabled provider profiles.
+successful auction and an intentional no-bid both return `200` JSON; denying
+consent produces the no-bid form without calling a provider. An oversized body
+returns `413`; malformed input and validation failures use the shared adapter
+error mapping; provider failures use the shared `5xx` mapping. The endpoint
+sets no dedicated cache or CORS policy and has no in-process rate limiter.
+Provider selection, timeouts, and fan-out are governed by `[auction]` and the
+enabled provider profiles.
+
+While `[auction].enabled = false`, the default, the endpoint returns `404` with
+the plain-text body `This endpoint is turned off` and
+`Cache-Control: no-store, private` instead. It answers before any body size
+or parse check, so an oversized or malformed body also gets this `404`. It
+calls no provider, emits no telemetry event and saves no body EIDs. An enabled
+`/auction` saves only body EIDs; no adapter records the browser's EID cookies
+from it. See [Route availability](#route-availability).
 
 **Request Body:**
 
@@ -363,7 +380,9 @@ reconstructing request cookies, including any TCF supplementary segments.
 
 The body limit is 16 KiB. TCF strings have an effective 4 KiB decoder limit;
 GPP strings are limited to 8 KiB. A posted sections array accepts at most
-32 integer IDs, each in `1..=65535`. The browser client must match this cap.
+32 integer IDs, each in `-1..=65535`: `-1` means no section applies, and `0` is
+the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
+client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
 
@@ -371,8 +390,9 @@ The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
 Fastly conformance tests POST each case through their real routes. An empty
 client snapshot makes no call; the fixture also covers a server-only `{}` POST.
-The `window.__tsjs_prebid.ecRoute` injection is still owed by the browser
-consent script work in #1622; this PR supplies the server contract.
+In Prebid identity mode, the server injects this route as
+`window.__tsjs_prebid.ecRoute`; see
+[Consent reporting to the EC route](./integrations/prebid.md#consent-reporting-to-the-ec-route).
 
 With consent and no EC, the app creates the record before setting `ts-ec`.
 SharedID and mirror cookies follow their existing consent, configuration and
@@ -410,8 +430,17 @@ Returns EC identity plus the authenticated partner's UID and EID for the current
 **Contract:** The request has no body and uses the `ts-ec` cookie plus the
 request consent context. `200` returns the JSON shape below; `204` means there
 is no active EC ID; `401` means the Bearer token is unknown; and `403` means
-consent or the request origin was denied. A KV read failure still returns `200`
-with `degraded: true`. Every response is `no-store`, varies on `Origin` and
+consent or the request origin was denied, or the EC record is tombstoned or
+missing. Disclosure requires both EC consent and EID-persistence consent
+(TCF Purposes 1 and 4). When the partner's source belongs to an identity
+provider, disclosure also requires that provider's TCF vendor consent and no
+opt-out from that provider, whether this request's cookies carry it or the EC
+record remembers it; otherwise identify answers `403`, as Trusted Server makes
+no lookup to that provider either. A source its
+provider excludes where GDPR applies still answers `200` for a GDPR visitor,
+without `uid` and `eid`. Consent and record denials return `{"consent":"denied"}`
+without `ec`. A KV read failure returns `503` with `{"error":"kv_unavailable"}`
+and no `ec`. Every response is `no-store`, varies on `Origin` and
 `Authorization`, and also sends `Pragma: no-cache`. HTTPS origins equal to or
 below `[publisher].domain` receive reflected credentialed CORS for
 `GET, OPTIONS`; every other supplied origin receives `403`. `OPTIONS` returns
@@ -447,9 +476,11 @@ proxied to the publisher origin.
 }
 ```
 
+`degraded` is retained for compatibility and is always `false`; KV read failures
+return `503`.
+
 `uid`, `eid`, and `cluster_size` are optional and omitted when unavailable
-(e.g. no partner UID synced yet, KV read degraded, or cluster size not
-re-evaluated within the recheck window).
+(e.g. no partner UID synced yet or cluster size evaluation failed).
 
 ---
 
@@ -572,6 +603,10 @@ validates an existing signature—it does not mint one. Signing depends on
 `publisher.proxy_secret`; server-side fetches also enforce
 `proxy.allowed_domains`.
 
+While `[auction].rewrite_creatives = false`, the endpoint returns `404` with
+`Cache-Control: no-store, private` before it validates the token or fetches
+anything. See [Route availability](#route-availability).
+
 **Example:**
 
 ```bash
@@ -583,6 +618,7 @@ curl "https://edge.example.com/first-party/proxy?tsurl=https://ad.doubleclick.ne
 **Error Responses:**
 
 - `403 Forbidden` - Token validation or allowed-domain validation failed
+- `404 Not Found` - `[auction].rewrite_creatives` is off
 - `502 Bad Gateway` - Missing signing fields, invalid/expired expiration, or
   upstream proxy failure
 
@@ -604,13 +640,16 @@ Click tracking redirect endpoint.
 **Response:**
 
 - **Status:** `302 Found`
-- **Location:** Reconstructed target URL with EC ID injected
+- **Location:** Reconstructed target URL, with an available EC ID injected only
+  when current-request consent permits disclosure
 
 **Behavior:**
 
 - Validates `tstoken` against reconstructed URL
-- Injects `ts-ec` query parameter
-- Logs click metadata (tsurl, referer, user agent)
+- Injects `ts-ec` only when current-request consent permits both EC use and EID
+  disclosure; denial preserves the validated target and its existing query
+- Logs parameter presence and a redacted EC ID, omitting target URLs, referer
+  and user agent
 - Does not proxy content (redirect only)
 
 **Contract:** Auth: signed query token. A valid request returns `302` with
@@ -618,6 +657,12 @@ Click tracking redirect endpoint.
 because it performs no server-side fetch. Signature errors have the same `403`
 versus shared `502` split as `/first-party/proxy`. The route has no dedicated
 CORS grant or rate limiter and validates rather than mints a signature.
+
+While click wrapping is off, the endpoint returns `404` with
+`Cache-Control: no-store, private` before it validates the token. Click
+wrapping is off when `[auction].rewrite_clicks = false`, or when
+`rewrite_creatives = false` and `rewrite_clicks` is unset. See
+[Route availability](#route-availability).
 
 **Example:**
 
@@ -641,6 +686,11 @@ type but no dedicated cache or CORS policy and has no rate limiter. It mints a
 new proxy signature; it does not validate a caller-supplied `tstoken`.
 Signing depends on `publisher.proxy_secret` and checks
 `proxy.allowed_domains` before minting.
+
+While `[auction].rewrite_creatives = false`, GET and POST return `404` with
+`Cache-Control: no-store, private` before any body or URL check. The creative
+runtime then loads the original URL. See
+[Route availability](#route-availability).
 
 **Request Methods:** GET or POST
 
@@ -675,6 +725,7 @@ warning. `base` is the normalized target without its query or fragment.
 **Error Responses:**
 
 - `403 Forbidden`: The target has a valid host that does not match a non-empty `proxy.allowed_domains` list
+- `404 Not Found`: `[auction].rewrite_creatives` is off
 - `413 Payload Too Large`: The POST body exceeds 64 KiB
 - `502 Bad Gateway`: The target host matches `rewrite.exclude_domains` or is outside a non-empty `rewrite.include_domains`
 - Shared `5xx`: Malformed JSON or an invalid/unsupported target under the
@@ -702,6 +753,12 @@ mapping; oversized bodies return `413`. There is no dedicated CORS grant or
 rate limiter. Rebuild validates the old signature before minting its
 replacement and never permits `tsurl`, `tstoken`, or `tsexp` mutation.
 Validation and re-signing depend on `publisher.proxy_secret`.
+
+While click wrapping is off, any `POST` returns `404` with
+`Cache-Control: no-store, private` before its content type, body or token is
+checked. The switch is the same as for
+[`/first-party/click`](#get-first-party-click). See
+[Route availability](#route-availability).
 
 **Request Body:**
 
@@ -754,7 +811,8 @@ Navigation form of the same recovery, for creatives rendered in a sandboxed ifra
 `Location` and `Cache-Control: no-store, private`. The browser follows it to
 `/first-party/click`, which redirects on to the advertiser.
 
-Validation is identical to the POST form.
+Validation is identical to the POST form. While click wrapping is off, the GET
+form also returns `404` with `Cache-Control: no-store, private`.
 
 **Form-encoded POST (navigation, no URL length limit):** when the GET recovery URL would exceed the platform's request-URL limit (Fastly Compute rejects request URLs over 8192 bytes before the handler runs), the click guard submits a form instead. A `POST` carrying `Content-Type: application/x-www-form-urlencoded` with the same `tsclick`/`add`/`del` fields is treated as a navigation and answered with the same `302`, not the JSON body.
 
@@ -1017,7 +1075,7 @@ curl -u 'admin:<resolved-admin-password>' \
 
 ### GET /\_ts/admin/eids
 
-Parses the request's `ts-eids` cookie and the SharedID cookie (Prebid's configured `storage.name`, or `sharedId` without one) and previews which configured partner IDs cookie ingestion would match or drop. A `_pubcid_optout` cookie keeps the SharedID out of the preview and sets `sharedid_opted_out`. It performs request inspection only: it does not read or write KV and is available on every adapter. The preview lists candidate matches from the cookies alone; it does not apply the TCF Purpose 1 + 4 consent gate on identity-graph writes, does not see `/auction` request-body EIDs, and does not account for partner UIDs already stored in KV.
+Parses the request's `ts-eids` cookie and the SharedID cookie (Prebid's configured `storage.name`, or `sharedId` without one) and previews which configured partner IDs cookie ingestion would match or drop. Either a `_pubcid_optout` or `_pbjs_id_optout` cookie, with any value (including empty), keeps the SharedID out of the preview and sets `sharedid_opted_out`. It performs request inspection only: it does not read or write KV and is available on every adapter. The preview lists candidate matches from the cookies alone; it does not apply the TCF Purpose 1 + 4 consent gate on identity-graph writes, does not see `/auction` request-body EIDs, and does not account for partner UIDs already stored in KV.
 
 After successful authentication this endpoint always returns `200 OK`; missing or malformed cookies are represented by `cookie_present`, `sharedid_present`, and `parse_error`. The `ingest.matched` and `ingest.unmatched` arrays show the ingestion preview. Each unmatched entry contains its `source` and either a `no_partner` reason when no configured partner recognizes it or `no_valid_uid` when the partner exists but every supplied UID is empty or exceeds the storage limit.
 
