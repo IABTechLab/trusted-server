@@ -203,11 +203,11 @@ pub struct RuntimeServices {
     pub(crate) config_store: Arc<dyn PlatformConfigStore>,
     /// Access to encrypted secret stores.
     pub(crate) secret_store: Arc<dyn PlatformSecretStore>,
-    /// KV store service selected for the current request path.
+    /// Generic runtime KV store.
     ///
-    /// Adapters may replace this with a different concrete store on a
-    /// per-request basis by cloning [`RuntimeServices`] with
-    /// [`RuntimeServices::with_kv_store`].
+    /// No adapter provides one: every adapter passes an unavailable store, so
+    /// reads and writes answer `KvError::Unavailable`. Identity records use
+    /// `EdgeZero`'s prepared record service instead.
     pub(crate) kv_store: Arc<dyn PlatformKvStore>,
     /// Shared transformed-template cache. Defaults to
     /// [`UnavailableTemplateCache`], so adapters without one degrade to transforming
