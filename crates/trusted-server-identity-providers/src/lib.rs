@@ -528,6 +528,42 @@ mod tests {
     }
 
     #[test]
+    fn bare_liveramp_entry_reads_its_envelope_under_liveramp_com() {
+        let settings = settings_with("[[ec.identity_providers]]\nkind = \"liveramp\"\n");
+
+        validate_providers(&settings).expect("should validate a bare liveramp entry");
+        assert_eq!(
+            provider_summary(&settings.ec),
+            vec![json!({
+                "id": "liveramp",
+                "kind": "liveramp",
+                "enabled": true,
+                "endpoint": null,
+                "allowed_domains": [],
+                "sources": ["liveramp.com"],
+                "tcf_vendor_id": 97,
+            })],
+            "should default the source and vendor and leave the envelope lookup off"
+        );
+        assert_eq!(
+            partner_summary(&settings.ec),
+            vec![json!({
+                "name": "LiveRamp",
+                "source_domain": "liveramp.com",
+                "openrtb_atype": 3,
+                "bidstream_enabled": true,
+            })],
+            "should generate the liveramp.com partner"
+        );
+        assert!(
+            build_coordinator(&settings)
+                .expect("should build the coordinator")
+                .is_some(),
+            "should run the bare liveramp entry"
+        );
+    }
+
+    #[test]
     fn unlisted_kinds_do_not_run() {
         let settings = settings_with(
             r#"

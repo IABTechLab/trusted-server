@@ -72,7 +72,7 @@ pub const EXACT_HOSTS: &[&str] = &[
     "api.fastly.com",
     // Identity provider kind defaults (ec/provider_defaults.rs): the fixed
     // vendor lookup endpoints of the `id5` and `liveintent` kinds.
-    "id5-sync.com",
+    "api.id5-sync.com",
     "idx.liadm.com",
 ];
 

@@ -23,7 +23,7 @@
 //!
 //! Values the vendor assigns to each publisher (ID5 `partner_id`, `LiveRamp`
 //! `placement_id`, secret tokens) have no default, and neither do values
-//! that differ by publisher (`LiveRamp`'s source, the UID2 operator).
+//! that differ by publisher (the UID2 operator).
 
 use core::num::NonZeroU16;
 
@@ -82,8 +82,10 @@ pub const KIND_DEFAULTS: &[KindDefaults] = &[
     KindDefaults {
         kind: "id5",
         partner_name: "ID5",
-        endpoint: Some("https://id5-sync.com/gs/v2"),
-        allowed_domains: &["id5-sync.com"],
+        // The server-side fetch endpoint ID5 documents. Prebid's browser
+        // module calls the browser endpoint, `/g/v2`, instead.
+        endpoint: Some("https://api.id5-sync.com/gs/v2"),
+        allowed_domains: &["api.id5-sync.com"],
         sources: &["id5-sync.com"],
         tcf_vendor_id: Some(131),
         openrtb_atype: 1,
@@ -105,8 +107,9 @@ pub const KIND_DEFAULTS: &[KindDefaults] = &[
         // The ATS envelope lookup is opt-in and needs a `placement_id`.
         endpoint: None,
         allowed_domains: &[],
-        // LiveRamp assigns the source per publisher.
-        sources: &[],
+        // The source Prebid's `identityLink` module and LiveRamp's ATS
+        // envelopes use.
+        sources: &["liveramp.com"],
         tcf_vendor_id: Some(97),
         openrtb_atype: 3,
     },

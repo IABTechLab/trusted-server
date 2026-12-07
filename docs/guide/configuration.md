@@ -1091,23 +1091,23 @@ kind = "criteo"
 - On GDPR traffic, IDs from a known kind's default sources reach bidders only
   with that vendor's TCF consent, whether or not the kind is listed.
 
-| Kind         | Endpoint (allowed host)                              | Sources          | TCF vendor | Partner `atype` |
-| ------------ | ---------------------------------------------------- | ---------------- | ---------- | --------------- |
-| `sharedid`   | none                                                 | `pubcid.org`     | none       | 1               |
-| `id5`        | `https://id5-sync.com/gs/v2` (`id5-sync.com`)        | `id5-sync.com`   | 131        | 1               |
-| `liveintent` | `https://idx.liadm.com/idex` (`idx.liadm.com`)       | `liveintent.com` | 148        | 3               |
-| `liveramp`   | required for the envelope lookup                     | required         | 97         | 3               |
-| `connectid`  | none                                                 | `yahoo.com`      | 25         | 3               |
-| `uid2`       | optional; required for refresh (operator and region) | `uidapi.com`     | none       | 3               |
-| `criteo`     | none                                                 | `criteo.com`     | 91         | 1               |
-| `unifiedid`  | none                                                 | `adserver.org`   | 21         | 1               |
+| Kind         | Endpoint (allowed host)                               | Sources          | TCF vendor | Partner `atype` |
+| ------------ | ----------------------------------------------------- | ---------------- | ---------- | --------------- |
+| `sharedid`   | none                                                  | `pubcid.org`     | none       | 1               |
+| `id5`        | `https://api.id5-sync.com/gs/v2` (`api.id5-sync.com`) | `id5-sync.com`   | 131        | 1               |
+| `liveintent` | `https://idx.liadm.com/idex` (`idx.liadm.com`)        | `liveintent.com` | 148        | 3               |
+| `liveramp`   | required for the envelope lookup                      | `liveramp.com`   | 97         | 3               |
+| `connectid`  | none                                                  | `yahoo.com`      | 25         | 3               |
+| `uid2`       | optional; required for refresh (operator and region)  | `uidapi.com`     | none       | 3               |
+| `criteo`     | none                                                  | `criteo.com`     | 91         | 1               |
+| `unifiedid`  | none                                                  | `adserver.org`   | 21         | 1               |
 
 Why some values have no default:
 
 - `sharedid` is the publisher's own first-party ID, so it has no vendor to
   consent to.
-- LiveRamp assigns the source to each publisher, and its envelope lookup is
-  opt-in with a `placement_id`.
+- LiveRamp's envelope lookup is opt-in, so its `endpoint` has no default. Set
+  it together with a `placement_id` and the hashed-email capability.
 - The UID2 refresh endpoint depends on the operator and region. UID2 is
   withheld wherever GDPR applies, so it has no TCF vendor ID.
 - LiveIntent's default source covers only the default `nonId` attribute.
