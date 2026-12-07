@@ -104,10 +104,18 @@ pub fn build_consent_context(input: &ConsentPipelineInput<'_>) -> ConsentContext
     // In proxy mode, skip decoding entirely.
     if input.config.mode == ConsentMode::Proxy {
         let jur = jurisdiction::detect_jurisdiction(input.geo, input.config);
+        // Without `__gpp_sid`, the sections come from the GPP header, as in
+        // decode mode, so the SharedID consent hash matches Prebid's.
         let gpp_section_ids = signals
             .raw_gpp_sid
             .as_deref()
-            .and_then(gpp::parse_gpp_sid_cookie);
+            .and_then(gpp::parse_gpp_sid_cookie)
+            .or_else(|| {
+                signals
+                    .raw_gpp_string
+                    .as_deref()
+                    .and_then(gpp::header_section_ids)
+            });
         let gdpr_applies =
             has_eu_tcf_signal(signals.raw_tc_string.is_some(), gpp_section_ids.as_deref());
         log::debug!("Consent proxy mode: jurisdiction={jur}, skipping decode");

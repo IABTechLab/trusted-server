@@ -82,6 +82,23 @@ pub fn decode_gpp_string(gpp_string: &str) -> Result<GppConsent, Report<ConsentD
     })
 }
 
+/// Returns the section IDs listed in a GPP string's header, without decoding
+/// any section.
+///
+/// Proxy mode forwards consent undecoded but still needs the sections the GPP
+/// string carries when no `__gpp_sid` cookie names them, as decode mode reads
+/// them from the same header. Returns `None` for a string over
+/// `MAX_GPP_STRING_LEN` or one whose header does not parse.
+#[must_use]
+pub fn header_section_ids(gpp_string: &str) -> Option<Vec<u16>> {
+    if gpp_string.len() > MAX_GPP_STRING_LEN {
+        return None;
+    }
+    let parsed = iab_gpp::v1::GPPString::parse_str(gpp_string).ok()?;
+    // `SectionId` discriminants are GPP section IDs 1–23, so each fits in u16.
+    Some(parsed.section_ids().map(|id| *id as u16).collect())
+}
+
 /// Attempts to decode the EU TCF v2.2 section from a parsed GPP string.
 ///
 /// Uses our own TCF decoder on the raw section string (rather than
@@ -221,6 +238,25 @@ mod tests {
     // First section: TCF EU v2 consent string.
     // Second section: US Privacy string.
     const GPP_TCF_AND_USP: &str = "DBACNY~CPXxRfAPXxRfAAfKABENB-CgAAAAAAAAAAYgAAAAAAAA~1YNN";
+
+    #[test]
+    fn header_section_ids_reads_the_header_and_rejects_bad_strings() {
+        assert_eq!(
+            header_section_ids(GPP_TCF_AND_USP),
+            Some(vec![2, 6]),
+            "should list the header's sections"
+        );
+        assert_eq!(
+            header_section_ids("not-a-gpp-string"),
+            None,
+            "should reject a string whose header does not parse"
+        );
+        assert_eq!(
+            header_section_ids(&"D".repeat(MAX_GPP_STRING_LEN + 1)),
+            None,
+            "should reject a string over the length cap"
+        );
+    }
 
     #[test]
     fn decodes_usp_only_gpp_string() {
