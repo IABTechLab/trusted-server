@@ -166,7 +166,7 @@ pub fn joined_cookie_header(req: &Request) -> String {
     req.headers()
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .filter_map(crate::cookies::cookie_field_text)
         .collect::<Vec<_>>()
         .join("; ")
 }
