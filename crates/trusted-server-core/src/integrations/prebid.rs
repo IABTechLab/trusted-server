@@ -1298,7 +1298,6 @@ impl PrebidIntegration {
         })?;
 
         let proxy_config = ProxyRequestConfig::new(target_url)
-            .without_ec_id()
             .without_forward_headers()
             .with_streaming()
             .with_allowed_domains(&settings.proxy.allowed_domains)
