@@ -72,6 +72,10 @@ async fn real_celld_provider_prepares_from_published_envelope_and_fails_closed_o
     server.spawn(false, false);
     server.assert_failed_before_listen("startup kv: trusted_server_kv: provider unavailable");
 }
+// This wire diagnostic comes from the pinned EdgeZero Axum adapter's
+// dev_server.rs log_native_lifecycle. HTTP answers alone cannot prove which
+// child owns a listener after a port-allocation race.
+const READY_EVENT: &str = "event=lifecycle phase=ready reason=ready";
 
 /// Local route that runs the response middleware without reaching an origin:
 /// the TSJS handler answers an unknown bundle hash with `404`.
@@ -323,6 +327,13 @@ impl ServerFixture {
         assert!(
             diagnostic.contains(expected),
             "should explain startup failure: {diagnostic}"
+        );
+        // A parallel test's server on the dropped reservation could have
+        // answered the probes above; only this child's ready event shows that
+        // it held the listener.
+        assert!(
+            diagnostic.contains(READY_EVENT),
+            "should serve the failure router from this child's own listener: {diagnostic}"
         );
         assert_no_secrets(&diagnostic);
         diagnostic
