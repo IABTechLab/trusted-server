@@ -62,6 +62,7 @@ pub mod page_load;
 pub mod partner;
 pub mod prebid_eids;
 pub mod provider;
+pub mod provider_defaults;
 pub mod rate_limiter;
 pub mod record_backend;
 pub mod registry;
@@ -357,6 +358,8 @@ pub struct EcContext {
     /// The `SharedID` this response leaves the reader with, when SID-2 and
     /// SID-6 allow it, as decided by the `SharedID` write-back.
     kept_sharedid: Option<String>,
+    /// Whether Prebid opts this request out of all partner identity delivery.
+    partner_ids_opted_out: bool,
 }
 
 impl EcContext {
@@ -446,6 +449,7 @@ impl EcContext {
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
             kept_sharedid: None,
+            partner_ids_opted_out: sharedid::prebid_user_ids_opted_out(req),
         })
     }
 
@@ -639,13 +643,21 @@ impl EcContext {
         self.cookie_opted_out_sources = sources;
     }
 
-    /// Whether a provider's cookies on this request record an opt-out for
-    /// `source`.
+    /// Whether request cookies opt out of `source`, including Prebid's global
+    /// user-ID marker independently of configured providers.
     #[must_use]
     pub fn source_opted_out_in_cookies(&self, source: &str) -> bool {
-        self.cookie_opted_out_sources
-            .iter()
-            .any(|opted_out| opted_out.eq_ignore_ascii_case(source))
+        self.partner_ids_opted_out
+            || self
+                .cookie_opted_out_sources
+                .iter()
+                .any(|opted_out| opted_out.eq_ignore_ascii_case(source))
+    }
+
+    /// Whether Prebid opts this request out of every partner ID.
+    #[must_use]
+    pub(crate) fn partner_ids_opted_out(&self) -> bool {
+        self.partner_ids_opted_out
     }
 
     /// Returns the current request's own EIDs, if the route captured any.
@@ -832,6 +844,7 @@ impl EcContext {
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
             kept_sharedid: None,
+            partner_ids_opted_out: false,
         }
     }
 
@@ -864,6 +877,7 @@ impl EcContext {
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
             kept_sharedid: None,
+            partner_ids_opted_out: false,
         }
     }
 
@@ -899,6 +913,7 @@ impl EcContext {
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
             kept_sharedid: None,
+            partner_ids_opted_out: false,
         }
     }
 }
@@ -1196,6 +1211,29 @@ mod tests {
             ec.pull_marker_present(),
             "should detect the retired pull marker in a later Cookie field"
         );
+    }
+
+    #[test]
+    fn prebid_user_id_optout_withholds_every_source_without_a_provider() {
+        let settings = create_test_settings();
+        let mut req = Request::builder()
+            .header(http::header::COOKIE, "unrelated=present")
+            .body(EdgeBody::empty())
+            .expect("should build request");
+        req.headers_mut().append(
+            http::header::COOKIE,
+            "_pbjs_id_optout="
+                .parse()
+                .expect("should add empty marker in later field"),
+        );
+        let context = EcContext::read_from_request(&settings, &req, &noop_services())
+            .expect("should read request identity");
+        for source in ["pubcid.org", "sharedid.org", "other.example.com"] {
+            assert!(
+                context.source_opted_out_in_cookies(source),
+                "should withhold {source} under global opt-out"
+            );
+        }
     }
 
     #[test]

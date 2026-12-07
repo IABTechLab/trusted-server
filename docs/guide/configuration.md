@@ -342,6 +342,7 @@ Core publisher settings for domain, origin, and proxy configuration.
 | `origin_url`                   | String  | Yes      | Full URL of publisher origin server                                                  |
 | `public_origin`                | String  | No       | Browser-facing Trusted Server origin used in rewritten creative URLs                 |
 | `origin_host_header_override`  | String  | No       | Outbound Host header to send while connecting to `origin_url`                        |
+| `origin_client_ip_header`      | String  | No       | Header that carries the resolved client IP to `origin_url`                           |
 | `proxy_secret`                 | String  | Yes      | Secret-store key name for the proxy URL secret                                       |
 | `max_buffered_body_bytes`      | Integer | No       | Buffered-body cap / Fastly stream raw+decoded byte ceiling (default 16 MiB)          |
 | `allow_async_html_finish`      | Boolean | No       | Explicit permission for async HTML EOF work and its delivery cost (default false)    |
@@ -538,6 +539,47 @@ connection target, so Spin ignores this setting and logs a warning at settings
 load. Fastly and Axum send it. Cloudflare
 sends it too, which EdgeZero rates best effort because Cloudflare's routing of
 the override is unqualified.
+
+#### `origin_client_ip_header`
+
+**Purpose**: Optional request header that carries the client IP to the publisher
+origin.
+
+The Fastly and Spin adapters strip client-spoofable forwarding headers such as
+`Fastly-Client-IP` at request entry, so on those adapters the publisher origin
+gets no client address in that header and sees Trusted Server's own egress
+address as the peer. Set this when the origin's WAF rules, logging, rate limits,
+or geolocation read a client-IP header.
+
+**Usage**:
+
+- Writes the client IP Trusted Server resolved into this header on every
+  publisher-origin request
+- Removes any client-supplied copy first, so the origin receives exactly one
+  value that the client cannot choose
+- Omits the header when no client IP was resolved
+- Reaches the origin on template cache misses only: a template cache hit never
+  contacts the origin
+- On Fastly behind a fronting CDN, configure
+  [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well; without
+  it the resolved address is the CDN node, not the reader. Axum, Cloudflare and
+  Spin send the address their runtime reports, which `[trusted_client_ip]` does
+  not change. Behind a load balancer or another CDN that is the proxy address.
+  On Axum, set `EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS` to the proxy's address
+  and `EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY` to the header family it
+  sends (`forwarded` or `x-forwarded`) to send the reader's address instead
+
+**Format**: `fastly-client-ip`, `true-client-ip`, `x-forwarded-for`, or another
+`x-` header that Trusted Server does not reserve. Names starting with `x-ts-`,
+the forwarding headers `x-forwarded-host` and `x-forwarded-proto`, and internal
+headers such as `x-geo-country` are rejected.
+
+- Accepted: `fastly-client-ip`, `x-real-ip`
+- Rejected: `forwarded`, `x-forwarded-host`, `x-ts-client-ip-auth`
+
+**Default**: When omitted, Trusted Server adds no client-IP header, and a
+client-supplied copy of a name the adapter does not strip at request entry (for
+example `X-Real-IP`) reaches the origin unchanged.
 
 #### `proxy_secret`
 
@@ -789,10 +831,12 @@ least 32 ASCII graphic bytes (`!` through `~`) with no whitespace, controls, DEL
 or non-ASCII bytes.
 
 Independently of this section, the Fastly adapter treats `fastly-client-ip` as
-client-spoofable and strips it at request entry, so Trusted Server no longer
-forwards an inbound `Fastly-Client-IP` to the publisher origin. This applies
-even when `[trusted_client_ip]` is absent. Check whether the origin reads that
-header before deploying.
+client-spoofable and strips it at request entry, so Trusted Server does not
+forward an inbound `Fastly-Client-IP` to the publisher origin. This applies
+even when `[trusted_client_ip]` is absent. If the origin reads that header, set
+[`publisher.origin_client_ip_header`](#origin-client-ip-header) so Trusted
+Server sends the address it resolved instead. Enable it only after this section
+is verified; until then the resolved address is the fronting POP.
 
 Startup fails closed if the configured key is missing, empty, invalid UTF-8, or
 resolves to an invalid shared-secret value. Every adapter removes the configured
@@ -881,6 +925,8 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | Field                               | Type           | Required | Description                                                                           |
 | ----------------------------------- | -------------- | -------- | ------------------------------------------------------------------------------------- |
 | `passphrase`                        | String         | Yes      | Publisher passphrase used as HMAC key                                                 |
+| `max_age_days`                      | Integer        | No       | Positive EC cookie lifetime, 1–400 days; default 365                                  |
+| `sliding_refresh`                   | Boolean        | No       | Same-value renewal on every eligible visit; default false                             |
 | `ec_store`                          | String or null | No       | Legacy Fastly-only logical record-store reference; cannot be combined with `storage`  |
 | `storage`                           | Table          | No       | Explicit `provider = "records"` and declared logical `store` for Fastly/Axum identity |
 | `pull_sync_concurrency`             | Integer        | No       | Maximum pull-sync lookups dispatched per navigation (0 = no limit)                    |
@@ -962,6 +1008,66 @@ bidstream_enabled = true
 TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
 TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
+
+### Configurable EC lifetime and sliding expiration
+
+**Off by default.** DEC-13 records the team's choice of same-value renewal on
+each eligible visit. With renewal on, returning readers receive `Set-Cookie` on
+eligible visits.
+
+`ec.max_age_days` defaults to 365 and accepts only integers from 1 through 400.
+It controls positive `ts-ec` issuance on creation, rotation and optional renewal;
+withdrawal remains Max-Age=0. Omitted defaults produce the existing one-year
+cookie attributes and configuration payload. Publish settings through app config
+and `ts config push`; no new serving environment read is added.
+
+The backing record keeps a fixed 365-day lifetime that only record writes
+refresh, and neither setting changes it. A lifetime above 365 days therefore lets
+a cookie outlive its record: until a navigation replaces that orphaned EC,
+identify answers `403` and bidders receive no stored EIDs for it.
+
+`ec.sliding_refresh = true` renews the same held EC with its full configured
+lifetime on each eligible, consented Fastly/Axum publisher document. The configured
+browser gate, including trusted JA4 and strict-mode checks, and the existing
+method/status/304 and asset/API eligibility rules are retained. Renewal adds no
+record reads or writes; unread/unavailable state permits it, while known missing,
+revoked, failed or write-failed state suppresses it. **An out-of-band revocation
+of an unread record is not observed until a later request reads that record.**
+
+An origin `ts-ec` mutation suppresses optional renewal for that response, so
+renewal cannot undo an origin deletion or replacement.
+
+Every renewing final response is private and non-storable by shared caches.
+Some returning pages are already private because of assembly or ad synthesis;
+other otherwise-shareable pages lose that cacheability when renewed. A neutral,
+cookie-free raw template may still be cached independently. EC renewal does not
+extend backing-record retention. SharedID, its consent companion and the EID
+mirror keep their independent lifetimes and unchanged-value suppression.
+
+Cloudflare and Spin do not issue EC cookies today; neither switch value enables
+issuance or renewal there. Shared egress hardening applies to all four adapters
+with renewal on or off: cookie-bearing responses require whole-response cache
+privacy, unrelated configured cookies preserve existing cookies, and operator
+cache headers cannot weaken origin field-qualified `private` policies. These
+shared corrections can change responses independently of the renewal setting.
+Enabling renewal on Cloudflare or Spin is follow-up work. With no new setting,
+renewal stays disabled and cookie lifetime attributes preserve the live #1661
+baseline, including its trusted JA4 contradiction checks. Shared cookie-privacy
+and response-cookie preservation fixes also protect responses when renewal is
+disabled. Explicitly changing the lifetime affects
+positive issuance even when renewal is disabled. Browser retention can still be
+shorter than requested; local tests do not qualify Safari/ITP behavior.
+
+The repository design is
+`docs/superpowers/specs/2026-11-23-ec-sliding-expiration-proposal-design.md`.
+It is intentionally outside the published documentation site.
+
+::: warning Upgrade sequencing and rollback
+Older binaries reject unknown EC fields. Upgrade every reader of the shared
+config store before publishing either non-default key through `ts config push`.
+Before rolling back, remove both keys and their environment overrides and
+republish the config while the newer binary is still running.
+:::
 
 An override replaces only a key the TOML already sets; it cannot add one. The
 starter `[ec.storage]` table has no `provider`, so set `provider = "records"` in
@@ -1093,6 +1199,65 @@ sources = ["ids.example.com"]
 token = "example_provider_token"
 ```
 
+#### Built-in kind defaults
+
+Each provider kind ships with defaults for its vendor's endpoint, allowed
+hosts, sources, TCF vendor ID and partner entry. List the kind and add only
+the values the vendor assigned to you:
+
+```toml
+[[ec.identity_providers]]
+kind = "sharedid"
+
+[[ec.identity_providers]]
+kind = "id5"
+[ec.identity_providers.settings]
+partner_id = 1234
+
+[[ec.identity_providers]]
+kind = "criteo"
+```
+
+- A kind runs only when you write an entry for it. A release that adds a kind
+  changes nothing for publishers who do not list it.
+- Writing an entry turns the kind on. `enabled = false` keeps the entry but
+  switches the kind off.
+- A field you write replaces its default. Writing `sources` replaces the
+  default sources and the partner entries generated for them.
+- `id` defaults to the kind. Set it only when two entries share one kind.
+- Each default source of an enabled entry that has no `[[ec.partners]]` entry
+  gets one generated from the table, with `bidstream_enabled = true`. A
+  written entry with the same `source_domain` replaces the generated one.
+- Values the vendor assigns to you have no default and stay required: ID5
+  `partner_id`, LiveRamp `placement_id` when an endpoint is set, and secret
+  tokens. LiveIntent `distributor_id` stays optional.
+- On GDPR traffic, IDs from a known kind's default sources reach bidders only
+  with that vendor's TCF consent, whether or not the kind is listed.
+
+| Kind         | Endpoint (allowed host)                               | Sources          | TCF vendor | Partner `atype` |
+| ------------ | ----------------------------------------------------- | ---------------- | ---------- | --------------- |
+| `sharedid`   | none                                                  | `pubcid.org`     | none       | 1               |
+| `id5`        | `https://api.id5-sync.com/gs/v2` (`api.id5-sync.com`) | `id5-sync.com`   | 131        | 1               |
+| `liveintent` | `https://idx.liadm.com/idex` (`idx.liadm.com`)        | `liveintent.com` | 148        | 3               |
+| `liveramp`   | required for the envelope lookup                      | `liveramp.com`   | 97         | 3               |
+| `connectid`  | none                                                  | `yahoo.com`      | 25         | 3               |
+| `uid2`       | optional; required for refresh (operator and region)  | `uidapi.com`     | none       | 3               |
+| `criteo`     | none                                                  | `criteo.com`     | 91         | 1               |
+| `unifiedid`  | none                                                  | `adserver.org`   | 21         | 1               |
+
+Why some values have no default:
+
+- `sharedid` is the publisher's own first-party ID, so it has no vendor to
+  consent to.
+- LiveRamp's envelope lookup is opt-in, so its `endpoint` has no default. Set
+  it together with a `placement_id` and the hashed-email capability.
+- The UID2 refresh endpoint depends on the operator and region. UID2 is
+  withheld wherever GDPR applies, so it has no TCF vendor ID.
+- LiveIntent's default source covers only the default `nonId` attribute.
+  Write `sources` when `resolve` asks for other attributes.
+
+Full-form entries that write every field keep working unchanged.
+
 `collect = "after_response"` lookups run after the response is sent, within
 `identity_after_response_budget_ms`, with a configured record service and an
 eligible HTML document navigation or admitted EC POST. Navigation eligibility is method-neutral and includes HTML error documents and cached-document `304` responses without Content-Type. The request's
@@ -1120,7 +1285,7 @@ never answers `429`. Apply limits at the deployment edge.
 **Validation**: configuration validation fails when an enabled provider's
 `endpoint` is not HTTPS or its host is not in `allowed_domains`, when it claims
 no sources, when a source has no `[[ec.partners]]` entry, when two enabled
-providers claim the same source, or when its `id` is empty or shared with
+providers claim the same source, or when its `id` (the kind, by default) is shared with
 another enabled provider. `identity_budget_ms` must be 1–1000 and
 `identity_after_response_budget_ms` 1–5000. Deploy validation also rejects an
 empty `secrets.token` key name and any enabled provider whose `kind` this
@@ -1247,7 +1412,10 @@ without `[ec.hashed_email]` fails validation.
 **Opt-out.** An `id5` cookie or fetch reply whose ID is `0`, a `liveramp`
 envelope lookup answered `204`, a `uid2` `optout` identity or refresh reply, and
 SharedID's `_pubcid_optout` cookie report an opt-out: the provider's stored
-UIDs are removed. Yahoo keeps the ConnectID opt-out in local storage, which the
+UIDs are removed. Prebid's `_pbjs_id_optout` cookie, with any value including
+empty, suppresses all provider lookups and partner EID delivery. On an eligible
+navigation, providers that process the marker remove their stored UIDs. A missing
+record or a vendor-consent check that skips the provider can leave stored UIDs in place. Yahoo keeps the ConnectID opt-out in local storage, which the
 server cannot see, so a `connectId` cookie left after an opt-out is still read
 until it expires.
 
@@ -3187,9 +3355,9 @@ restore the origin freshness policy. This includes an absent
 `[creative_opportunities]` section, `enabled = false`, no slot matching the
 path, or a disabled auction. The `private` directive prevents shared caches
 that use `Cache-Control` from storing the document. The policy replaces the
-origin browser cache policy except when the origin sends `private` or
-`no-store`, which are preserved. Bot, prefetch, and consent-denied requests
-also retain the origin policy because they can produce a request-specific
+origin browser cache policy except when the origin sends whole-response
+`private` or `no-store`, which are preserved. Bot, prefetch, and consent-denied
+requests also retain the origin policy because they can produce a request-specific
 representation for the same URL. Error responses and non-document requests
 retain the origin policy.
 
