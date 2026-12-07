@@ -21,7 +21,6 @@ use super::eids::{StoredRecordPolicy, source_views, stored_record_policy};
 use super::kv::KvIdentityGraph;
 use super::log_id;
 use super::registry::PartnerRegistry;
-use super::sharedid::{is_sharedid_source, sharedid_opted_out};
 use super::{EcContext, current_timestamp};
 
 /// Handles `GET /_ts/api/v1/identify`.
@@ -67,11 +66,9 @@ pub async fn handle_identify(
     // The coordinator never contacts a provider whose TCF vendor the reader
     // refused, or whose own cookie on this request records an opt-out,
     // because a lookup discloses the EC. Identify must not disclose it to
-    // that provider's partner either. Prebid's `_pubcid_optout` cookie opts
-    // the reader out of SharedID the same way, as in the auction.
+    // that provider's partner either.
     if partner.owner_vendor_consent_denied(ec_context.consent())
         || ec_context.source_opted_out_in_cookies(&partner.source_domain)
-        || (is_sharedid_source(&partner.source_domain) && sharedid_opted_out(req))
     {
         return consent_denied(allowed_origin.as_deref());
     }
@@ -447,6 +444,7 @@ mod tests {
     use super::*;
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{ConsentContext, ConsentSource};
+    use crate::ec::app::{IdentityApp, IdentityPlatform};
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue, UnixSeconds};
     use crate::ec::kv_types::{KvEid, KvEntry, KvNetwork, KvPartnerId, KvUid};
     use crate::ec::registry::PartnerRegistry;
@@ -457,6 +455,7 @@ mod tests {
         purpose_one_only_consent,
     };
     use std::num::NonZeroU16;
+    use std::sync::Arc;
 
     const VALID_API_TOKEN: &str = "identify-test-token-32-bytes-min";
 
@@ -1374,6 +1373,11 @@ mod tests {
             PartnerRegistry::from_config(&[make_test_partner("pubcid.org", VALID_API_TOKEN)])
                 .expect("should build registry");
         let settings = create_test_settings();
+        let app = IdentityApp::build(
+            Arc::new(create_test_settings()),
+            IdentityPlatform::default(),
+        )
+        .expect("should build identity app");
         let kv = KvIdentityGraph::in_memory("identify_pubcid_store");
         let ec_id = format!("{}.ABC123", "a".repeat(64));
         let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1);
@@ -1384,14 +1388,6 @@ mod tests {
         kv.create(&ec_id, &entry)
             .await
             .expect("should seed KV entry");
-        let ec_context = EcContext::new_for_test(
-            Some(ec_id),
-            ConsentContext {
-                jurisdiction: Jurisdiction::NonRegulated,
-                source: ConsentSource::Cookie,
-                ..ConsentContext::default()
-            },
-        );
         let request = |cookie: Option<&str>| {
             let mut builder = Request::builder()
                 .method("GET")
@@ -1404,17 +1400,31 @@ mod tests {
                 .body(EdgeBody::empty())
                 .expect("should build test request")
         };
+        let context_for = |request: &Request<EdgeBody>| {
+            let mut ec_context = EcContext::new_for_test(
+                Some(ec_id.clone()),
+                ConsentContext {
+                    jurisdiction: Jurisdiction::NonRegulated,
+                    source: ConsentSource::Cookie,
+                    ..ConsentContext::default()
+                },
+            );
+            app.apply_cookie_opt_outs(request, &mut ec_context);
+            ec_context
+        };
+        let plain = request(None);
+        let opted_out_request = request(Some("_pubcid_optout=1"));
 
         // Act
-        let allowed = handle_identify(&settings, &kv, &registry, &request(None), &ec_context)
+        let allowed = handle_identify(&settings, &kv, &registry, &plain, &context_for(&plain))
             .await
             .expect("should construct identify response");
         let opted_out = handle_identify(
             &settings,
             &kv,
             &registry,
-            &request(Some("_pubcid_optout=1")),
-            &ec_context,
+            &opted_out_request,
+            &context_for(&opted_out_request),
         )
         .await
         .expect("should construct identify response");
