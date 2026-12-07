@@ -4517,8 +4517,8 @@ fn unrouted_namespace_response() -> Response<EdgeBody> {
 /// - [`PublisherResponse::Stream`]: processable content with supported
 ///   encodings and no full-document buffering requirement
 /// - [`PublisherResponse::Buffered`]: non-processable content, unsupported
-///   encodings, `204/205`, or range-associated HTML, unmodified, and the
-///   local `404` for an unrouted `/_ts/` path
+///   encodings, `204/205`, or range-associated processable content,
+///   unmodified, and the local `404` for an unrouted `/_ts/` path
 ///
 /// The response travels with the [`OutboundScopeOwner`] of its outbound work:
 /// the dispatched auction batch and the origin body. The owner is created
@@ -5591,7 +5591,11 @@ pub async fn handle_publisher_request(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let route = if range_associated_html_bypass {
+    // Rewriting changes the body's length, so a range-associated body no longer
+    // matches the origin's `Content-Range` once processed. Relay it unmodified.
+    let range_associated_bypass = range_associated_html_bypass
+        || (response_is_range_associated(&response) && is_processable_content_type(&content_type));
+    let route = if range_associated_bypass {
         ResponseRoute::BufferedUnmodified
     } else {
         classify_response_route(status, &content_type, &content_encoding, request_host)
@@ -5665,7 +5669,7 @@ pub async fn handle_publisher_request(
                     services,
                     auction_observation.take(),
                     dispatched,
-                    if range_associated_html_bypass {
+                    if range_associated_bypass {
                         "partial_response"
                     } else {
                         "buffered_unmodified_response"
