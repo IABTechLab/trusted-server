@@ -12,7 +12,7 @@ smoke_require_command curl
 smoke_require_command fastly
 VICEROY_BINARY=${VICEROY_BINARY_PATH:-$(command -v viceroy || true)}
 [ -x "$VICEROY_BINARY" ] || smoke_die "Viceroy executable not found: $VICEROY_BINARY"
-smoke_require_python
+smoke_require_command node
 smoke_require_command pgrep
 
 WORKSPACE=$(smoke_make_workspace fastly)
@@ -87,17 +87,7 @@ run_case() {
 
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
 
-    python3 - "$FASTLY_MANIFEST" "${SMOKE_LOGGING_LEVEL:-info}" <<'PYLOG'
-import pathlib, re, sys
-path = pathlib.Path(sys.argv[1])
-source = path.read_text()
-line = 'EDGEZERO__LOGGING__LEVEL = "' + sys.argv[2] + '"'
-if re.search(r'(?m)^EDGEZERO__LOGGING__LEVEL =', source):
-    source = re.sub(r'(?m)^EDGEZERO__LOGGING__LEVEL =.*$', line, source)
-else:
-    source += '\n[local_server.config_stores.edgezero_logging]\nformat = "inline-toml"\n[local_server.config_stores.edgezero_logging.contents]\n' + line + '\n'
-path.write_text(source)
-PYLOG
+    node "$SMOKE_FIXTURES" fastly-logging-level "$FASTLY_MANIFEST" "${SMOKE_LOGGING_LEVEL:-info}"
     fastly compute serve \
         --dir "$FASTLY_PROJECT" \
         --file "$WASM_BINARY" \
@@ -192,20 +182,10 @@ run_case missing-ec "$((BASE_PORT + 3))" 503 \
     "failed to resolve secret reference at \`ec.passphrase\`"
 
 # Mutate the config store only after the strict CLI push has succeeded.
-ENVELOPE=$(python3 - "$CONFIGURED_FASTLY" <<'PYREAD'
-import sys, tomllib
-with open(sys.argv[1], 'rb') as source:
-    print(tomllib.load(source)['local_server']['config_stores']['trusted_server_config']['contents']['trusted_server_config'])
-PYREAD
-)
+ENVELOPE=$(node "$SMOKE_FIXTURES" fastly-read-envelope "$CONFIGURED_FASTLY")
 write_runtime_envelope() {
-    SMOKE_ENVELOPE="$1" python3 - "$CONFIGURED_FASTLY" "$FASTLY_MANIFEST" <<'PYWRITE'
-import json, os, pathlib, re, sys
-source = pathlib.Path(sys.argv[1]).read_text()
-source, count = re.subn(r'(?m)^(\s*trusted_server_config\s*=).*$', lambda match: match[1] + ' ' + json.dumps(os.environ['SMOKE_ENVELOPE']), source)
-assert count == 1, f'expected exactly one config-store value, found {count}'
-pathlib.Path(sys.argv[2]).write_text(source)
-PYWRITE
+    SMOKE_ENVELOPE="$1" node "$SMOKE_FIXTURES" fastly-write-envelope \
+        "$CONFIGURED_FASTLY" "$FASTLY_MANIFEST"
 }
 INVALID_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" invalid)
 HOSTILE_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" hostile)
