@@ -1673,7 +1673,7 @@ mod tests {
     }
 
     #[test]
-    fn ec_allowed_us_state_gpp_no_sale_opt_out() {
+    fn ec_allowed_us_state_gpp_no_us_opt_out() {
         let ctx = ConsentContext {
             jurisdiction: Jurisdiction::UsState("TN".to_owned()),
             gpp: Some(GppConsent {
@@ -1686,12 +1686,12 @@ mod tests {
         };
         assert!(
             allows_ec_creation(&ctx),
-            "US state + GPP US sale_opt_out=false should allow EC"
+            "should allow EC when the GPP US opt-out aggregate is false"
         );
     }
 
     #[test]
-    fn ec_blocked_us_state_gpp_sale_opted_out() {
+    fn ec_blocked_us_state_gpp_us_opted_out() {
         let ctx = ConsentContext {
             jurisdiction: Jurisdiction::UsState("TN".to_owned()),
             gpp: Some(GppConsent {
@@ -1704,7 +1704,7 @@ mod tests {
         };
         assert!(
             !allows_ec_creation(&ctx),
-            "US state + GPP US sale_opt_out=true should block EC"
+            "should block EC when the GPP US opt-out aggregate is true"
         );
         assert!(
             has_explicit_ec_withdrawal(&ctx),
