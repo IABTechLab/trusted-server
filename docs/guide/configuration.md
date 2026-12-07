@@ -998,6 +998,7 @@ name = "Mocktioneer SSP"
 source_domain = "mocktioneer.example"
 bidstream_enabled = true
 # mirror_enabled = true  # mirror provider-written UIDs to a JS-readable cookie (default false)
+# uid_lifetime_days = 365  # keep each provider-written UID this many days (1-365)
 # api_token = "partner_api_token"  # only for inbound identify or batch sync
 # ts_pull_token = "partner_ts_pull_token"  # required when pull sync is enabled
 ```
@@ -1321,9 +1322,25 @@ of each.
 | `liveramp`   | Optional envelope lookup by hashed email, and its refresh | Yes (`it=4`) | `_lr_env`, `idl_env`        | Yes   | 3       | 15 days                                                                   |
 | `connectid`  | None                                                      | No           | `connectId`                 | No    | 3       | Cookie's `lastSynced` + `ttl`, at most 14 days                            |
 | `uid2`       | Optional token refresh                                    | No           | `__uid2_advertising_token`  | Yes   | 3       | Token's `identity_expires`, else 24 hours                                 |
-| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 30 days, cookie and generated IDs alike                                   |
+| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 365 days                                                                  |
 | `criteo`     | None                                                      | No           | `cto_bidid`                 | No    | 1       | 24 hours                                                                  |
 | `unifiedid`  | None                                                      | No           | `pbjs-unifiedid`            | No    | 1       | 24 hours                                                                  |
+
+**UID lifetime.** The table gives how long each kind keeps an ID it writes;
+without the setting below, no ID is kept past 30 days. A source can have a
+lifetime of its own instead: set `uid_lifetime_days`, from 1 to 365, on its
+`[[ec.partners]]` entry. Each ID a provider then writes for that source is kept
+that many days from the write, in place of the kind's own period, and stays
+valid on the mirror cookie for as long. An exact expiry time from the vendor,
+such as a token's or a cookie's own, still applies when it is earlier. Two
+kinds of source are stable and use 365 days without the setting: the sources
+of an enabled `sharedid` provider, and a pull-sync partner's source that no
+enabled provider claims. Set `uid_lifetime_days = 30` on such a partner to
+keep the shorter period. Do not set a long lifetime for an
+ID the vendor expires, such as a LiveRamp envelope: it would be sent after it
+stops working. A longer lifetime does not delay a newer ID. Vendor cookies are
+still read on every navigation, and a kind's refresh time is unchanged. An ID
+cannot outlive its EC record, which lasts one year from its last write.
 
 **First page view.** Every kind runs on the navigation that mints the EC,
 within `identity_budget_ms`, and its results go into the write that creates the

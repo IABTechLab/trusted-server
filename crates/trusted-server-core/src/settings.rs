@@ -543,6 +543,16 @@ pub struct EcPartner {
         deserialize_with = "from_value_or_str"
     )]
     pub mirror_enabled: bool,
+    /// Days each UID a provider writes for this partner's source is kept,
+    /// from 1 through 365.
+    ///
+    /// Replaces the lifetime the provider would give the UID, and bounds how
+    /// long it stays valid on the mirror. An exact expiry time from the
+    /// vendor still applies when it is earlier. Unset, a stable source (a
+    /// publisher first-party ID or a pull-sync partner) keeps its UIDs for
+    /// 365 days and any other source follows its provider, up to 30 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid_lifetime_days: Option<UidLifetimeDays>,
     /// Plaintext API token used by inbound batch sync and identify requests.
     ///
     /// When present, the token is hashed at startup for auth lookups. Omitting
@@ -601,6 +611,7 @@ impl EcPartner {
             pull_sync_ttl_sec: Self::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: Self::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            uid_lifetime_days: None,
         }
     }
 
@@ -699,6 +710,79 @@ impl EcPartner {
     #[must_use]
     pub const fn default_pull_sync_rate_limit() -> u32 {
         10
+    }
+}
+
+/// Validated lifetime of a partner's provider-written UIDs in days, from 1
+/// through 365 inclusive.
+///
+/// The upper bound is the lifetime of the EC row that holds the UIDs. The
+/// private value ensures typed configuration cannot bypass the same bounds
+/// enforced during TOML and JSON deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct UidLifetimeDays(u16);
+
+impl TryFrom<u16> for UidLifetimeDays {
+    type Error = Report<TrustedServerError>;
+
+    fn try_from(days: u16) -> Result<Self, Self::Error> {
+        error_stack::ensure!(
+            (1..=365).contains(&days),
+            TrustedServerError::Configuration {
+                message: "ec.partners uid_lifetime_days must be an integer between 1 and 365"
+                    .to_owned(),
+            }
+        );
+        Ok(Self(days))
+    }
+}
+
+impl UidLifetimeDays {
+    /// Lifetime of a stable source that sets no `uid_lifetime_days`: 365 days.
+    pub const STABLE: Self = Self(365);
+
+    /// Returns the lifetime as a duration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::settings::UidLifetimeDays;
+    ///
+    /// let lifetime = UidLifetimeDays::try_from(90).expect("should accept 90 days");
+    /// assert_eq!(lifetime.as_duration().as_secs(), 7_776_000);
+    /// ```
+    #[must_use]
+    pub fn as_duration(self) -> Duration {
+        Duration::from_secs(u64::from(self.0) * 24 * 60 * 60)
+    }
+}
+
+struct UidLifetimeDaysVisitor;
+
+impl serde::de::Visitor<'_> for UidLifetimeDaysVisitor {
+    type Value = UidLifetimeDays;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("uid_lifetime_days as an integer between 1 and 365")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, days: u64) -> Result<Self::Value, E> {
+        let days = u16::try_from(days)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Unsigned(days), &self))?;
+        UidLifetimeDays::try_from(days).map_err(E::custom)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, days: i64) -> Result<Self::Value, E> {
+        let days = u16::try_from(days)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(days), &self))?;
+        UidLifetimeDays::try_from(days).map_err(E::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for UidLifetimeDays {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UidLifetimeDaysVisitor)
     }
 }
 
@@ -5686,6 +5770,51 @@ mod tests {
     }
 
     #[test]
+    fn partner_uid_lifetime_accepts_bounds_and_is_omitted_when_unset() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        let unset: EcPartner = toml::from_str(base).expect("should parse a partner without it");
+        assert!(
+            unset.uid_lifetime_days.is_none(),
+            "should default to no configured lifetime"
+        );
+        assert!(
+            serde_json::to_value(&unset)
+                .expect("should serialize partner")
+                .get("uid_lifetime_days")
+                .is_none(),
+            "should omit an unset lifetime"
+        );
+        for days in [1_u16, 30, 365] {
+            let partner: EcPartner = toml::from_str(&format!("{base}\nuid_lifetime_days = {days}"))
+                .expect("should accept a lifetime within bounds");
+            assert_eq!(
+                partner.uid_lifetime_days.map(UidLifetimeDays::as_duration),
+                Some(Duration::from_secs(u64::from(days) * 24 * 60 * 60)),
+                "should keep the configured lifetime"
+            );
+            assert_eq!(
+                serde_json::to_value(&partner).expect("should serialize partner")["uid_lifetime_days"],
+                json!(days),
+                "should serialize the configured lifetime"
+            );
+        }
+    }
+
+    #[test]
+    fn partner_uid_lifetime_rejects_values_outside_one_to_365() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        for invalid in ["0", "366", "-1", "1.5", "true", "\"30\""] {
+            let error =
+                toml::from_str::<EcPartner>(&format!("{base}\nuid_lifetime_days = {invalid}"))
+                    .expect_err("should reject an invalid lifetime");
+            assert!(
+                error.to_string().contains("uid_lifetime_days"),
+                "should identify the lifetime field for {invalid}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn enabled_mirror_serializes_and_round_trips() {
         let partner: EcPartner = serde_json::from_value(json!({
             "name": "ids",
@@ -6125,6 +6254,7 @@ mod tests {
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: false,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(CANARY_EC_PARTNER_API_TOKEN.to_string())),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: false,
@@ -8284,6 +8414,7 @@ source_domain = "partner.example.com"
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: false,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: api_token.map(|token| Redacted::new(token.to_owned())),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: true,
