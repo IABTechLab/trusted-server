@@ -11,9 +11,9 @@ use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,6 +58,12 @@ const RESPONSE_SUFFIX: &[u8] = b"complete-response";
 const BODY_OBSERVATION: Duration = Duration::from_millis(200);
 const EXIT_OBSERVATION_ALLOWANCE: Duration = Duration::from_secs(1);
 const REQUEST_GRACE_CONSUMPTION: Duration = Duration::from_secs(2);
+// These wire diagnostics come from the pinned EdgeZero Axum adapter's
+// dev_server.rs: log_native_lifecycle and the listener bind error mapping.
+// HTTP readiness alone cannot prove which child owns a listener after a
+// port-allocation race.
+const READY_EVENT: &str = "event=lifecycle phase=ready reason=ready";
+const BIND_IN_USE: &str = "startup bind: listener: address in use";
 
 /// Captures the request signals the shared runner hands to providers.
 fn lookups_for(
@@ -481,6 +487,10 @@ fn runtime_child() {
         return;
     }
     let result = run_production_app::<FixtureApp>();
+    // The parent reads a bind conflict from this report and retries on a new port.
+    if let Err(error) = &result {
+        log::error!("runtime fixture failed: {error:#}");
+    }
     std::process::exit(if result.is_ok() { 0 } else { 1 });
 }
 
@@ -590,6 +600,61 @@ struct FixtureTiming {
     register_work: bool,
 }
 
+/// A free loopback address; a parallel test can still take it before the child binds it.
+fn free_address() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("should reserve app port");
+    listener.local_addr().expect("should read port")
+}
+
+/// Launches the runtime child on `port`, capturing its output under `root`.
+fn launch_child(
+    timing: &FixtureTiming,
+    root: &Path,
+    probe_address: SocketAddr,
+    port: u16,
+) -> Child {
+    let output = File::create(root.join("output")).expect("should capture child output");
+    Command::new(std::env::current_exe().expect("should locate test executable"))
+        .args([
+            "--exact",
+            runtime_child_test_name().as_str(),
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").expect("should retain tool PATH"),
+        )
+        .env("TS_TEST_TASK_ROOT", root)
+        .env(
+            "TS_TEST_TASK_DELAY_MS",
+            fixture_milliseconds(timing.write_delay).to_string(),
+        )
+        .env(
+            "TS_TEST_TASK_BUDGET_MS",
+            fixture_milliseconds(timing.task_budget).to_string(),
+        )
+        .env(
+            "TS_TEST_TASK_ENABLED",
+            if timing.register_work { "1" } else { "0" },
+        )
+        .env(
+            "TS_TEST_TASK_PROBE",
+            format!("http://{probe_address}/scope"),
+        )
+        .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
+        .env("EDGEZERO__ADAPTER__PORT", port.to_string())
+        .env(
+            "EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS",
+            timing.shutdown_grace.as_secs().to_string(),
+        )
+        .stdout(output.try_clone().expect("should copy output handle"))
+        .stderr(output)
+        .spawn()
+        .expect("should launch runtime child")
+}
+
 fn fixture_milliseconds(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).expect("should represent fixture milliseconds")
 }
@@ -610,15 +675,18 @@ impl Drop for Running {
 
 impl Running {
     fn start(timing: &FixtureTiming) -> Self {
+        Self::start_on(timing, free_address())
+    }
+
+    /// Starts the runtime child on `address`, or on a fresh port when a
+    /// parallel test took that one first.
+    fn start_on(timing: &FixtureTiming, mut address: SocketAddr) -> Self {
         assert_eq!(
             timing.shutdown_grace.subsec_nanos(),
             0,
             "should configure whole-second shutdown grace"
         );
         let root = tempfile::tempdir().expect("should create runtime root");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("should reserve app port");
-        let address = listener.local_addr().expect("should read port");
-        drop(listener);
         let upstream = TcpListener::bind("127.0.0.1:0").expect("should bind SDK probe");
         let probe_address = upstream.local_addr().expect("should read probe port");
         upstream
@@ -644,46 +712,30 @@ impl Running {
             stopping: stop_probe,
             worker: Some(worker),
         };
-        let output = File::create(root.path().join("output")).expect("should capture child output");
-        let child = Command::new(std::env::current_exe().expect("should locate test executable"))
-            .args([
-                "--exact",
-                runtime_child_test_name().as_str(),
-                "--ignored",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").expect("should retain tool PATH"),
-            )
-            .env("TS_TEST_TASK_ROOT", root.path())
-            .env(
-                "TS_TEST_TASK_DELAY_MS",
-                fixture_milliseconds(timing.write_delay).to_string(),
-            )
-            .env(
-                "TS_TEST_TASK_BUDGET_MS",
-                fixture_milliseconds(timing.task_budget).to_string(),
-            )
-            .env(
-                "TS_TEST_TASK_ENABLED",
-                if timing.register_work { "1" } else { "0" },
-            )
-            .env(
-                "TS_TEST_TASK_PROBE",
-                format!("http://{probe_address}/scope"),
-            )
-            .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
-            .env("EDGEZERO__ADAPTER__PORT", address.port().to_string())
-            .env(
-                "EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS",
-                timing.shutdown_grace.as_secs().to_string(),
-            )
-            .stdout(output.try_clone().expect("should copy output handle"))
-            .stderr(output)
-            .spawn()
-            .expect("should launch runtime child");
+        let mut child = launch_child(timing, root.path(), probe_address, address.port());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut relaunches = 0;
+        // Any listener on the port answers the readiness probe below; only the
+        // child's own ready event shows that it holds the listener.
+        loop {
+            let log = fs::read_to_string(root.path().join("output")).unwrap_or_default();
+            let exited = child.try_wait().expect("should poll startup").is_some();
+            if exited && relaunches < 4 && log.contains(BIND_IN_USE) {
+                relaunches += 1;
+                address = free_address();
+                child = launch_child(timing, root.path(), probe_address, address.port());
+                continue;
+            }
+            assert!(!exited, "should remain alive: {log}");
+            if log.contains(READY_EVENT) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "should log its own ready event: {log}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         let mut app = Self {
             child,
             root,
@@ -993,6 +1045,46 @@ fn sigterm_drains_the_registered_lookup_and_guarded_write_after_response() {
     assert!(
         app.marker("written"),
         "should complete guarded fixture write before exit"
+    );
+}
+
+#[test]
+fn foreign_listener_on_the_app_port_cannot_satisfy_readiness() {
+    // A parallel test's server can take a dropped port reservation before the
+    // child binds it, and answer the readiness probe exactly as the child would.
+    let foreign = TcpListener::bind("127.0.0.1:0").expect("should occupy a fixture port");
+    let foreign_address = foreign.local_addr().expect("should read the occupied port");
+    let answered = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&answered);
+    thread::spawn(move || {
+        for mut stream in foreign.incoming().flatten() {
+            let mut request = [0_u8; 4096];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.read(&mut request);
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    let app = Running::start_on(
+        &FixtureTiming {
+            write_delay: Duration::ZERO,
+            task_budget: Duration::from_secs(2),
+            shutdown_grace: Duration::from_secs(1),
+            register_work: false,
+        },
+        foreign_address,
+    );
+    assert_ne!(
+        app.address,
+        foreign_address,
+        "should move the child off a port another listener holds: {}",
+        app.log()
+    );
+    assert_eq!(
+        answered.load(Ordering::SeqCst),
+        0,
+        "should never take the foreign listener's answer as the child's readiness"
     );
 }
 
