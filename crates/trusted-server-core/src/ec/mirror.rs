@@ -88,6 +88,9 @@ pub fn build_mirror(
     partners: &PartnerRegistry,
     now: UnixSeconds,
 ) -> MirrorCookie {
+    if ec_context.partner_ids_opted_out() {
+        return MirrorCookie::Expire;
+    }
     let consent = ec_context.consent();
     let Some(row) = row.filter(|row| row.consent.ok && mirror_consent(consent)) else {
         return MirrorCookie::Expire;

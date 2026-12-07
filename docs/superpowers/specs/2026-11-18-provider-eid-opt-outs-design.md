@@ -134,6 +134,7 @@ without changing navigation write or positive-cookie permissions.
   Capture initial-page auctions as well as API and page-bids. Run the normal
   Axum binary through a disposable `trusted-server.toml` and local config push;
   exercise provider collection, the SharedID `_pubcid_optout` cookie behavior
+  (extended by #1703 to honor `_pbjs_id_optout` with any value)
   and allowed client forwarding.
   Use the real Axum router with a controlled transport for persisted opt-out
   rows, when explicit vendor-response control is required. Keep these seeded/controlled proofs separate from

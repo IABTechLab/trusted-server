@@ -680,8 +680,9 @@ mod tests {
 
     #[test]
     fn requires_exactly_one_source_and_a_cookie_name() {
+        // Empty `sources` take the kind's default `liveramp.com`, so it is not
+        // a rejected case here.
         for (sources, settings) in [
-            (json!([]), json!({})),
             (json!(["a.example.com", "b.example.com"]), json!({})),
             (json!(["a.example.com"]), json!({ "cookie_names": [] })),
         ] {

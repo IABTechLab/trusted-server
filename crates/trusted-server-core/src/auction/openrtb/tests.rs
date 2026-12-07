@@ -15,7 +15,8 @@ use crate::auction::provider::{GenericOpenRtbProvider, ProviderRequestOutcome};
 use crate::auction::routing::RoutedAuction;
 use crate::auction::routing::route_auction;
 use crate::auction::test_support::{
-    aps_user_eids, assert_no_user_eids, canonical_parity_auction_request, user_eids,
+    aps_user_eids, assert_no_user_eids, canonical_parity_auction_request,
+    server_side_auction_request, user_eids,
 };
 use crate::auction::types::AuctionResponse;
 use crate::auction::types::{AdFormat, AdSlot, BidStatus, MediaType};
@@ -26,6 +27,9 @@ use crate::platform::test_support::{
 };
 use crate::request_signing::RequestSigner;
 use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
+use crate::test_support::tests::{
+    VALID_SYNTHETIC_ID, purpose_one_and_four_consent, purpose_one_only_consent,
+};
 
 fn config(profile: &str, profile_config: Value) -> AuctionPlanConfig {
     config_with_endpoint(
@@ -170,6 +174,100 @@ fn deterministic_signer() -> RequestSigner {
         HashMapSecretStore::new(secret_data),
     );
     RequestSigner::from_services(&services).expect("should load deterministic signer")
+}
+
+/// Build an auction request for an active EC through the server-side auction
+/// builder, with slots that the Prebid Server and APS test profiles admit.
+fn identity_auction_request(consent: &ConsentContext) -> crate::auction::types::AuctionRequest {
+    let mut request = server_side_auction_request(VALID_SYNTHETIC_ID, consent);
+    // The canonical slots route to the configured Prebid Server bidder. Slots
+    // carry no identity, so the identity fields still come from the real builder.
+    request.slots = canonical_parity_auction_request().slots;
+    request
+}
+
+/// Serialize the outbound body a profile builds for `request`, as both the
+/// exact JSON text and a parsed value.
+fn identity_body(profile: &str, request: crate::auction::types::AuctionRequest) -> (String, Value) {
+    let config = if profile == "aps" {
+        json!({"account_id": "example-account-id"})
+    } else {
+        json!({})
+    };
+    let (plan, routed) = routed_with_request(profile, config, request, None);
+    let finalization = RequestFinalization {
+        signer: None,
+        signing_params: SigningParams {
+            request_id: routed.inputs()[0].common_request().id.clone(),
+            request_host: "publisher.example".to_string(),
+            request_scheme: "https".to_string(),
+            timestamp: 1_706_900_000,
+        },
+    };
+    let built = match build_request(
+        &routed.inputs()[0],
+        &routed,
+        &plan.providers()[0],
+        321,
+        &finalization,
+    )
+    .expect("should build request")
+    {
+        OpenRtbBuildOutcome::Ready(request) => request,
+        OpenRtbBuildOutcome::NoImpressions => panic!("should retain impression"),
+    };
+    let text = serde_json::to_string(&built).expect("should serialize request");
+    let value = serde_json::from_str(&text).expect("should parse serialized request");
+    (text, value)
+}
+
+/// The EC's stable hash prefix. Any EC-derived value in a body contains it.
+fn ec_hash_prefix() -> &'static str {
+    VALID_SYNTHETIC_ID
+        .split_once('.')
+        .map(|(hash, _)| hash)
+        .expect("should have a hash prefix")
+}
+
+#[test]
+fn bid_bodies_carry_no_ec_without_purpose_four_consent() {
+    for profile in ["prebid-server", "aps"] {
+        let (body, _) = identity_body(
+            profile,
+            identity_auction_request(&purpose_one_only_consent()),
+        );
+
+        assert!(
+            !body.contains(ec_hash_prefix()),
+            "{profile} body should carry no EC when Purpose 4 is refused: {body}"
+        );
+    }
+}
+
+#[test]
+fn bid_bodies_carry_ec_only_as_user_id_with_purpose_one_and_four_consent() {
+    for profile in ["prebid-server", "aps"] {
+        let (body, value) = identity_body(
+            profile,
+            identity_auction_request(&purpose_one_and_four_consent()),
+        );
+
+        assert_eq!(
+            value["user"]["id"],
+            json!(VALID_SYNTHETIC_ID),
+            "{profile} body should send the EC as user.id with Purposes 1 and 4"
+        );
+        let request_id = value["id"].as_str().expect("should have a request id");
+        assert!(
+            request_id.starts_with("ts-req-") && !request_id.contains(ec_hash_prefix()),
+            "{profile} request id should be random, got {request_id}"
+        );
+        assert_eq!(
+            body.matches(ec_hash_prefix()).count(),
+            1,
+            "{profile} body should carry the EC only in user.id: {body}"
+        );
+    }
 }
 
 #[test]
