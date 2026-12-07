@@ -611,6 +611,7 @@ impl EcPartner {
             pull_sync_ttl_sec: Self::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: Self::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            uid_lifetime_days: None,
         }
     }
 
