@@ -1286,7 +1286,10 @@ without `[ec.hashed_email]` fails validation.
 **Opt-out.** An `id5` cookie or fetch reply whose ID is `0`, a `liveramp`
 envelope lookup answered `204`, a `uid2` `optout` identity or refresh reply, and
 SharedID's `_pubcid_optout` cookie report an opt-out: the provider's stored
-UIDs are removed. Yahoo keeps the ConnectID opt-out in local storage, which the
+UIDs are removed. Prebid's `_pbjs_id_optout` cookie, with any value including
+empty, suppresses all provider lookups and partner EID delivery. On an eligible
+navigation, providers that process the marker remove their stored UIDs. A missing
+record or a vendor-consent check that skips the provider can leave stored UIDs in place. Yahoo keeps the ConnectID opt-out in local storage, which the
 server cannot see, so a `connectId` cookie left after an opt-out is still read
 until it expires.
 

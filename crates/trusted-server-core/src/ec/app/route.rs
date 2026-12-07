@@ -15,9 +15,12 @@ use super::lifecycle::EcRouteResponse;
 use super::{AfterResponseLookups, IdentityApp};
 use crate::ec::EcContext;
 use crate::ec::eid_types::UnixSeconds;
+use crate::ec::finalize::expire_mirror_cookie;
 use crate::ec::mirror::{MirrorCookie, build_mirror};
 use crate::ec::page_load::NavigationPermit;
-use crate::ec::sharedid::{SharedIdWriteBackTime, apply_sharedid_write_back};
+use crate::ec::sharedid::{
+    SharedIdWriteBackTime, apply_sharedid_write_back, expire_sharedid_on_denied_consent,
+};
 use crate::ec::{EidSyncSource, current_timestamp};
 use crate::error::{IntoHttpResponse as _, http_error};
 use crate::http_util::read_request_body;
@@ -151,6 +154,17 @@ impl IdentityApp {
             let mut response = response(StatusCode::NO_CONTENT);
             if let Ok(mut identity) = self.read_request(services, &request) {
                 self.apply_cookie_opt_outs(&request, &mut identity.context);
+                // Opt-out cleanup is independent of EC presence and creation
+                // eligibility, and never grants a record-write permit.
+                if identity.context.partner_ids_opted_out() {
+                    expire_sharedid_on_denied_consent(
+                        &self.settings,
+                        &identity.sharedid,
+                        &mut response,
+                    );
+                    expire_mirror_cookie(&identity.context, &mut response);
+                    return response;
+                }
                 // A client refused creation never receives a SharedID cookie.
                 if identity.creation_allowed
                     && identity.context.ec_allowed()
