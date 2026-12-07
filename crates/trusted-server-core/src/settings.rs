@@ -2388,9 +2388,8 @@ pub struct Proxy {
     pub identity_endpoints: Vec<ProxyIdentityEndpoint>,
     /// Prepared immutable identity policy. Rebuild through [`Self::prepare_runtime`]
     /// after changing endpoint configuration and before routing requests.
-    #[doc(hidden)]
     #[serde(skip)]
-    pub compiled_identity_policy: CompiledProxyPolicy,
+    compiled_identity_policy: CompiledProxyPolicy,
     /// Legacy setting that does not control outbound certificate verification.
     ///
     /// Deployment requires `true`. Verification follows adapter and platform policy.
@@ -10086,8 +10085,6 @@ source_domain = "partner.example.com"
         );
     }
 
-    /// Helper that returns a settings TOML string WITHOUT any admin handler,
-    /// for tests that need to verify uncovered-admin-endpoint behaviour.
     #[derive(Debug, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct LegacyProxyReader {
@@ -10169,6 +10166,8 @@ source_domain = "partner.example.com"
         }
     }
 
+    /// Helper that returns a settings TOML string WITHOUT any admin handler,
+    /// for tests that need to verify uncovered-admin-endpoint behaviour.
     fn settings_str_without_admin_handler() -> String {
         r#"
             [[handlers]]

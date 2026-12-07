@@ -18,7 +18,7 @@ smoke_require_command bash
 smoke_require_command cargo
 smoke_require_command curl
 smoke_require_command jq
-smoke_require_python
+smoke_require_command node
 smoke_require_command wrangler
 smoke_require_command pgrep
 
