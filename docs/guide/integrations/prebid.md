@@ -141,7 +141,8 @@ The typed `profile_config` fields are:
 
 PBS never receives the browser's full `Cookie` header. `both` and
 `cookies_only` forward only `euconsent-v2`, `__gpp`, `__gpp_sid`, and
-`us_privacy`; `openrtb_only` sends no Cookie header. Identity and publisher
+`us_privacy`; `openrtb_only` sends no Cookie header. Without `euconsent-v2`,
+the Sourcepoint `__Host-ts-tcf` mirror is forwarded as `euconsent-v2`. Identity and publisher
 session cookies are excluded in all modes. Unreadable headers and malformed
 cookie pairs are omitted, and no header is sent when no allowed pair remains.
 Cookie parsing matches consent extraction, including trimmed names/values and

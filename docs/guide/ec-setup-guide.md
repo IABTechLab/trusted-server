@@ -187,7 +187,7 @@ Check response headers:
 - `x-ts-ec-consent`
 - `x-ts-eids`
 
-For returning users, ordinary page views should not refresh `Set-Cookie: ts-ec=...`. A `Set-Cookie` header is expected when the EC is newly generated.
+With the default `ec.sliding_refresh = false`, returning users should receive no renewed `Set-Cookie: ts-ec=...` on ordinary page views. When enabled on Fastly or Axum, an eligible consented document visit renews the same value with the full `ec.max_age_days` lifetime and makes the response private; `/auction` still does not renew it. A newly generated EC also receives `Set-Cookie`. See [Configuration Reference](/guide/configuration#configurable-ec-lifetime-and-sliding-expiration) for the restrictions and record-state limits.
 
 Decode `x-ts-eids`:
 
@@ -224,11 +224,12 @@ If batch sync returns `ineligible`, check whether the KV entry is missing or has
 
 ## 9) Troubleshooting Quick Map
 
-| Symptom                                               | Likely Cause                   | Check                                                                       |
-| ----------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------- |
-| `invalid_token` on batch sync                         | Wrong partner API key          | Re-register partner with known API key                                      |
-| `missing field ec_id`                                 | Wrong request schema           | Use `ec_id` field                                                           |
-| `/_ts/api/v1/identify` returns `{"consent":"denied"}` | No consent for current request | Send consent cookie                                                         |
-| No `uid` in `/_ts/api/v1/identify`                    | No successful sync yet         | Run batch sync or ensure Prebid EID ingestion has populated the partner UID |
+| Symptom                                                          | Likely Cause                                                                                          | Check                                                                                                                                       |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid_token` on batch sync                                    | Wrong partner API key                                                                                 | Re-register partner with known API key                                                                                                      |
+| `missing field ec_id`                                            | Wrong request schema                                                                                  | Use `ec_id` field                                                                                                                           |
+| `/_ts/api/v1/identify` returns `403` with `{"consent":"denied"}` | Consent denied, the partner's identity provider refused or opted out, or EC record tombstoned/missing | Check EC consent, TCF Purposes 1 and 4 where applicable, the owning provider's TCF vendor consent and opt-out cookies, and a live EC record |
+| `/_ts/api/v1/identify` returns `503`                             | EC KV read failed                                                                                     | Check identity store availability and links; no EC is disclosed                                                                             |
+| No `uid` in `/_ts/api/v1/identify`                               | No successful sync yet                                                                                | Run batch sync or ensure Prebid EID ingestion has populated the partner UID                                                                 |
 
 See also: [Edge Cookies](/guide/edge-cookies), [Configuration](/guide/configuration), [API Reference](/guide/api-reference)

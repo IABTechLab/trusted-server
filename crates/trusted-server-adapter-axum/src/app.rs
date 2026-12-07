@@ -313,7 +313,9 @@ async fn dispatch_ec_route(
         EcRoute::FirstPartyProxy => {
             handle_first_party_proxy(&state.settings, services, &ec.context, req).await
         }
-        EcRoute::FirstPartyClick => handle_first_party_click(&state.settings, services, req).await,
+        EcRoute::FirstPartyClick => {
+            handle_first_party_click(&state.settings, services, &ec.context, req).await
+        }
         EcRoute::FirstPartySign => {
             handle_first_party_proxy_sign(&state.settings, services, req).await
         }

@@ -14,7 +14,7 @@
 
 - Prebid's `sharedIdSystem` writes a bare UUID to the publisher-configured cookie, usually `_sharedid`; older pages use `_pubcid`.
 - Default: the cookie Prebid's configured SharedID `storage.name` names, else `cookie_names = ["_sharedid", "_pubcid"]`, read in order.
-- The `_pubcid_optout` cookie suppresses the ID, as in Prebid.
+- The `_pubcid_optout` cookie suppresses the ID, as in Prebid. The later #1703 fix also honors `_pbjs_id_optout` with any value, including empty.
 - A blank or opt-out (all-zero) value reads as no ID.
 
 No Lockr capability.
