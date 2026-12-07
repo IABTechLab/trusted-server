@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `--chrome-user-data-dir` and `--chrome-debug-port` to `ts dev proxy --launch chrome` (#1724). A kept user data directory survives Chrome exit, so a solved bot challenge carries over to the next launch, and the debugging port lets Playwright `connectOverCDP` or the Chrome DevTools MCP attach to the proxied browser. With either option set, Chrome launch failures, including a profile already in use, stop the proxy instead of printing a warning. See [Keep a Chrome profile and attach automation](docs/guide/ts-dev-proxy.md#keep-a-chrome-profile-and-attach-automation).
 - Add Phase 1 attested release binaries: the Fastly wasm and the `ts` CLI for Linux x86-64 and macOS (ARM64 and x86-64), with SPDX 2.3 inventories, provenance/SBOM bundles, immutable verification and a GNU glibc 2.34 startup check. Reproducibility, other adapters and the custom verifier remain later work; production publication requires maintainer settings.
 
 ### Changed
