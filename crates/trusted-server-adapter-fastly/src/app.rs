@@ -4479,8 +4479,26 @@ mod tests {
 
     #[test]
     fn page_lookup_within_the_deadline_reaches_the_record_and_the_mirror_cookie() {
-        // Arrange
-        let fixture = mirrored_page_identity_fixture(PAGE_LOOKUP_BUDGET / 4);
+        // Arrange: ID-4. The origin and the lookup each take a quarter of the
+        // budget, so overlapped work holds the response a quarter and serial
+        // work a half.
+        let mut fixture = mirrored_page_identity_fixture(PAGE_LOOKUP_BUDGET / 4);
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        fixture.client.respond_to(
+            Method::GET,
+            &format!("{}/article", fixture.state.settings.publisher.origin_url),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><head></head><body>Example article</body></html>")
+                .after(PAGE_LOOKUP_BUDGET / 4),
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK)
+                .body("p-1")
+                .after(PAGE_LOOKUP_BUDGET / 4),
+        );
         let ec_id = format!("{}.pg0002", "d".repeat(64));
         seed_live_row(&fixture.graph, &ec_id);
 
@@ -4500,8 +4518,8 @@ mod tests {
             "should mirror the provider UID found on this navigation, got {decoded}"
         );
         assert!(
-            held <= PAGE_LOOKUP_BUDGET,
-            "should not hold the response past the lookup deadline, held {held:?}"
+            held < PAGE_LOOKUP_BUDGET / 2,
+            "should start the lookup while the origin fetch is pending, not after it, held {held:?}"
         );
     }
 
