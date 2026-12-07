@@ -330,6 +330,24 @@ pub mod tests {
         }
     }
 
+    /// GDPR consent granting TCF Purposes 1 (storage/EC) and 4 (personalized
+    /// ads), so both EC use and EID persistence are allowed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`purpose_one_only_consent`] does not provide TCF consent.
+    #[must_use]
+    pub fn purpose_one_and_four_consent() -> ConsentContext {
+        let mut consent = purpose_one_only_consent();
+        let tcf = consent
+            .tcf
+            .as_mut()
+            .expect("should have TCF consent in purpose_one_only_consent");
+        // Purpose 4 is index 3.
+        tcf.purpose_consents[3] = true;
+        consent
+    }
+
     /// Asserts that `response` is the local `404` of a turned-off endpoint.
     ///
     /// Checks the status, the exact [`ENDPOINT_TURNED_OFF_BODY`],
@@ -892,5 +910,24 @@ pub mod fixtures {
             "id = \"example-provider\"\nkind = \"example-kind\"\nendpoint = \"https://ids.example.com/v1\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]",
         )
         .expect("should parse identity provider")
+    }
+
+    /// An HTTPS auction provider, `example-mtls`, that sets `mtls = true`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the embedded TOML or provider ID is invalid.
+    #[must_use]
+    pub fn mtls_auction_provider() -> (
+        crate::auction::plan::ProviderId,
+        crate::auction::plan::ProviderConfig,
+    ) {
+        (
+            "example-mtls".parse().expect("should parse provider ID"),
+            toml::from_str(
+                "protocol = \"openrtb-2.6\"\nendpoint = \"https://pbs.example.com/openrtb2/auction\"\nrouting = \"all_eligible\"\nmtls = true",
+            )
+            .expect("should parse auction provider"),
+        )
     }
 }

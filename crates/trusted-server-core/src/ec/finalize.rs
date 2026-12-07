@@ -5,22 +5,24 @@
 //! navigation's single page-load write ([`KvIdentityGraph::commit_page_load`]),
 //! so a request without a navigation permit never writes. The exceptions are a
 //! consent withdrawal, whose tombstone is written on any request, the
-//! navigation's after-response follow-up write, and the EIDs an `/auction`
+//! navigation's after-response follow-up write, the EIDs an `/auction`
 //! request body carries, which fill a live row in one conditional write of
-//! their own in the shared auction endpoint.
+//! their own in the shared auction endpoint, and partner identify's lazy
+//! cluster evaluation, which saves `cluster_size` to a live row in one
+//! best-effort conditional write that also renews the row's TTL.
 
 use std::collections::BTreeSet;
 
 use edgezero_core::body::Body as EdgeBody;
-use http::Response;
+use http::{Response, header};
 
 use super::consent::{ec_consent_granted, ec_consent_withdrawn};
 use crate::consent::{ConsentContext, allows_eid_persistence};
-use crate::constants::{COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
+use crate::constants::{COOKIE_TS_EC, COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
 use crate::settings::Settings;
 
 use super::EcContext;
-use super::cookies::{COOKIE_MAX_AGE, append_cookie, expire_ec_cookie, set_ec_cookie};
+use super::cookies::{append_cookie, expire_ec_cookie, set_ec_cookie};
 use super::eid_types::UnixSeconds;
 use super::generation::{generate_ec_id, is_valid_ec_id};
 use super::kv::{KvIdentityGraph, PartnerIdUpdate};
@@ -37,6 +39,9 @@ use super::sharedid::{
 };
 use super::write_plan::{WritePlanInput, plan_write};
 use super::{EcKvSnapshot, checked_current_timestamp, log_id};
+
+// The EID mirror keeps its independent one-year lifetime.
+const MIRROR_COOKIE_MAX_AGE: i32 = 365 * 24 * 60 * 60;
 
 /// TS-managed response headers tied to EC identity output.
 const EC_RESPONSE_HEADERS: &[&str] = &[
@@ -74,8 +79,26 @@ pub async fn ec_finalize_response(
     request: &FinalizeRequest<'_>,
     response: &mut Response<EdgeBody>,
 ) -> Option<MirrorCookie> {
-    let navigation =
-        finalize_response_inner(settings, ec_context, kv, registry, request, response).await;
+    ec_finalize_response_with_document(settings, ec_context, kv, registry, request, response, false)
+        .await
+}
+
+/// Finalizes identity with response-local publisher-document authorization.
+///
+/// Returns the mirror decision, as [`ec_finalize_response`] does.
+pub(crate) async fn ec_finalize_response_with_document(
+    settings: &Settings,
+    ec_context: &mut EcContext,
+    kv: Option<&KvIdentityGraph>,
+    registry: &PartnerRegistry,
+    request: &FinalizeRequest<'_>,
+    response: &mut Response<EdgeBody>,
+    document: bool,
+) -> Option<MirrorCookie> {
+    let navigation = finalize_response_inner(
+        settings, ec_context, kv, registry, request, response, document,
+    )
+    .await;
     let mirror = apply_mirror(ec_context, registry, navigation, request.now, response);
     expire_retired_pull_marker(ec_context, response);
     mirror
@@ -147,7 +170,7 @@ fn apply_mirror(
     now: Option<UnixSeconds>,
     response: &mut Response<EdgeBody>,
 ) -> Option<MirrorCookie> {
-    let decision = if !mirror_consent(ec_context.consent()) {
+    let decision = if ec_context.partner_ids_opted_out() || !mirror_consent(ec_context.consent()) {
         MirrorCookie::Expire
     } else if navigation
         && let Some(row) = mirror_row(ec_context)
@@ -179,19 +202,23 @@ fn apply_mirror(
         MirrorCookie::Set(value) => append_cookie(
             response,
             &format!(
-                "{COOKIE_TS_EIDS_MIRROR}={}; Path=/; Secure; SameSite=Lax; Max-Age={COOKIE_MAX_AGE}",
+                "{COOKIE_TS_EIDS_MIRROR}={}; Path=/; Secure; SameSite=Lax; Max-Age={MIRROR_COOKIE_MAX_AGE}",
                 value.as_str()
             ),
         ),
-        MirrorCookie::Expire if ec_context.mirror_cookie_present() => {
-            append_cookie(
-                response,
-                &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
-            );
-        }
-        MirrorCookie::Expire => {}
+        MirrorCookie::Expire => expire_mirror_cookie(ec_context, response),
     }
     Some(decision)
+}
+
+/// Expires a carried mirror without reading a record or creating identity.
+pub(crate) fn expire_mirror_cookie(ec_context: &EcContext, response: &mut Response<EdgeBody>) {
+    if ec_context.mirror_cookie_present() {
+        append_cookie(
+            response,
+            &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
+        );
+    }
 }
 
 /// Rebuilds the mirror from `row` on a navigation.
@@ -334,6 +361,7 @@ async fn finalize_response_inner(
     registry: &PartnerRegistry,
     request: &FinalizeRequest<'_>,
     response: &mut Response<EdgeBody>,
+    document: bool,
 ) -> bool {
     let FinalizeRequest {
         eids_cookie,
@@ -364,8 +392,11 @@ async fn finalize_response_inner(
         return navigation;
     }
 
+    let mut page_write_allows_renewal = true;
     if let (Some(graph), Some(ec_id)) = (kv, ec_context.ec_value().map(str::to_owned)) {
-        let collected = if ec_context.eid_sync_source().is_some() || ec_context.ec_generated() {
+        let collected = if !ec_context.partner_ids_opted_out()
+            && (ec_context.eid_sync_source().is_some() || ec_context.ec_generated())
+        {
             drop_opted_out_sharedid_updates(
                 collect_eid_updates(
                     eids_cookie,
@@ -412,6 +443,7 @@ async fn finalize_response_inner(
             }
             false
         };
+        page_write_allows_renewal = page_write_ok;
         // The follow-up write is allowed only once consent allows the EC and
         // the page-load write succeeded or had nothing to change. An EC minted
         // on this navigation gets none: after-response lookups never run for
@@ -440,7 +472,56 @@ async fn finalize_response_inner(
         // mint a browser cookie with no backing identity-graph row.
         log::info!("Skipping generated EC response write because KV graph is unavailable");
     }
+    if settings.ec.sliding_refresh
+        && document
+        && navigation
+        && !consent_withdrawn
+        && page_write_allows_renewal
+    {
+        renew_returning_cookie(settings, ec_context, response);
+    }
     navigation
+}
+
+/// Reissues a held cookie without record I/O after the existing document/write gates.
+fn renew_returning_cookie(
+    settings: &Settings,
+    context: &EcContext,
+    response: &mut Response<EdgeBody>,
+) {
+    if context.ec_generated() {
+        return;
+    }
+    // Preserve origin deletions and replacements rather than undoing them.
+    if response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|value| {
+            let name = value
+                .as_bytes()
+                .split(|byte| *byte == b'=')
+                .next()
+                .unwrap_or_default();
+            name.trim_ascii() == COOKIE_TS_EC.as_bytes()
+        })
+    {
+        return;
+    }
+    let Some(ec_id) = context
+        .existing_cookie_ec_id()
+        .filter(|id| Some(*id) == context.ec_value() && is_valid_ec_id(id))
+    else {
+        return;
+    };
+    let snapshot = context.kv_snapshot();
+    let state_allows_renewal = matches!(snapshot, EcKvSnapshot::NotRead)
+        || snapshot
+            .entry_for(ec_id)
+            .is_some_and(|entry| entry.consent.ok);
+    if state_allows_renewal {
+        set_ec_cookie(settings, response, ec_id);
+    }
 }
 
 /// Shared inputs for the navigation's single write.

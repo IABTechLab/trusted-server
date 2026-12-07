@@ -25,14 +25,15 @@ use core::fmt;
 ///
 /// | Field | Source | Standard |
 /// |---|---|---|
-/// | [`raw_tc_string`](Self::raw_tc_string) | `euconsent-v2` cookie | IAB TCF v2 |
+/// | [`raw_tc_string`](Self::raw_tc_string) | `euconsent-v2` cookie, else `__Host-ts-tcf` | IAB TCF v2 |
 /// | [`raw_gpp_string`](Self::raw_gpp_string) | `__gpp` cookie | IAB GPP |
 /// | [`raw_gpp_sid`](Self::raw_gpp_sid) | `__gpp_sid` cookie | IAB GPP |
 /// | [`raw_us_privacy`](Self::raw_us_privacy) | `us_privacy` cookie | IAB US Privacy (CCPA) |
 /// | [`gpc`](Self::gpc) | `Sec-GPC` header | Global Privacy Control |
 #[derive(Debug, Clone, Default)]
 pub struct RawConsentSignals {
-    /// TCF v2 consent string from the `euconsent-v2` cookie.
+    /// TCF v2 consent string from the `euconsent-v2` cookie, falling back to
+    /// the Sourcepoint `__Host-ts-tcf` mirror.
     pub raw_tc_string: Option<String>,
     /// GPP consent string from the `__gpp` cookie.
     pub raw_gpp_string: Option<String>,
@@ -107,7 +108,8 @@ impl fmt::Display for RawConsentSignals {
 /// [`super::build_consent_context`].
 #[derive(Debug, Clone, Default)]
 pub struct ConsentContext {
-    /// Raw TC String from `euconsent-v2` cookie, passed as-is in `user.consent`.
+    /// Raw TC String from the `euconsent-v2` cookie or the Sourcepoint
+    /// `__Host-ts-tcf` mirror, passed as-is in `user.consent`.
     pub raw_tc_string: Option<String>,
     /// Raw GPP string from `__gpp` cookie, passed as-is in `regs.gpp`.
     pub raw_gpp_string: Option<String>,
@@ -185,7 +187,8 @@ impl ConsentContext {
 
 /// Decoded TCF v2.x consent data.
 ///
-/// Extracted from either a standalone TC String (`euconsent-v2` cookie)
+/// Extracted from either a standalone TC String (`euconsent-v2` cookie or
+/// the Sourcepoint `__Host-ts-tcf` mirror)
 /// or from the EU TCF v2.2 section within a GPP string.
 ///
 /// Only the core segment (segment type 0) is decoded. Publisher restrictions,

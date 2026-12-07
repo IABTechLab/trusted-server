@@ -2676,6 +2676,50 @@ describe('prebid/installPrebidNpm', () => {
       ]);
     });
 
+    it.each(['cookie', 'localStorage'])(
+      'honors an empty Prebid opt-out in %s throughout the auction',
+      (storage) => {
+        configureOrtb2Eids([{ source: 'partner.example.com', uids: [{ id: 'configured' }] }]);
+        mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+          opts?.bidsBackHandler?.();
+        });
+        const pbjs = installPrebidNpm();
+        const spec = mockRegisterBidAdapter.mock.calls[0][2] as TestAdapterSpec;
+        delete (mockPbjs as { getUserIdsAsEids?: unknown }).getUserIdsAsEids;
+        try {
+          if (storage === 'cookie') document.cookie = '_pbjs_id_optout=; Path=/';
+          else localStorage.setItem('_pbjs_id_optout', '');
+          document.cookie = 'ts-eids=stale; Path=/';
+          expect(JSON.parse(spec.buildRequests([]).data).eids).toBeUndefined();
+          expect(document.cookie).not.toMatch(/(?:^|; )ts-eids=/);
+          pbjs.requestBids({
+            adUnits: [{ bids: [{ bidder: 'example', params: {} }] }],
+          } as unknown as RequestBidsArg);
+          expect(document.cookie).not.toMatch(/(?:^|; )ts-eids=/);
+        } finally {
+          document.cookie = '_pbjs_id_optout=; Path=/; Max-Age=0';
+          localStorage.removeItem('_pbjs_id_optout');
+          mockPbjs.getUserIdsAsEids = mockGetUserIdsAsEids;
+        }
+      }
+    );
+
+    it('builds an ID-free auction when cookie expiry is blocked', () => {
+      const spec = getAdapterSpec();
+      configureOrtb2Eids([{ source: 'partner.example.com', uids: [{ id: 'configured' }] }]);
+      localStorage.setItem('_pbjs_id_optout', '');
+      const setter = vi.spyOn(document, 'cookie', 'set').mockImplementation(() => {
+        throw new DOMException('Cookie access denied', 'SecurityError');
+      });
+      try {
+        expect(JSON.parse(spec.buildRequests([]).data).eids).toBeUndefined();
+        expect(setter).toHaveBeenCalled();
+      } finally {
+        setter.mockRestore();
+        localStorage.removeItem('_pbjs_id_optout');
+      }
+    });
+
     it('buildRequests includes ortb2 EIDs when the User ID Module is not installed', () => {
       const spec = getAdapterSpec();
       configureOrtb2Eids([{ source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] }]);

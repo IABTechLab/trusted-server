@@ -18,6 +18,8 @@ on:
       - crates/trusted-server-openrtb*/**
       - scripts/test-native-container.mjs
       - scripts/test-native-ec-image.mjs
+      - scripts/native-record-verification.mjs
+      - scripts/tests/native-record-verification.test.mjs
       - .github/workflows/native-container.yml
   workflow_dispatch:
 

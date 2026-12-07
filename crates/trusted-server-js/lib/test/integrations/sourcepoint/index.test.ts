@@ -2,6 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { mirrorSourcepointConsent } from '../../../src/integrations/sourcepoint';
 
+const { installSourcepointTcfMirror } = vi.hoisted(() => ({
+  installSourcepointTcfMirror: vi.fn(() => () => {}),
+}));
+
+vi.mock('../../../src/integrations/sourcepoint/tcf_mirror', () => ({
+  installSourcepointTcfMirror,
+}));
+
 type SourcepointWindow = Window & {
   __tsjs_sourcepoint?: {
     rewriteSdk?: boolean;
@@ -54,6 +62,15 @@ describe('Sourcepoint integration initialization', () => {
     await import('../../../src/integrations/sourcepoint/index');
 
     expect(guard.isGuardInstalled()).toBe(true);
+  });
+
+  it('installs the TCF mirror on the page window', async () => {
+    vi.resetModules();
+    installSourcepointTcfMirror.mockClear();
+
+    await import('../../../src/integrations/sourcepoint/index');
+
+    expect(installSourcepointTcfMirror).toHaveBeenCalledWith(window);
   });
 });
 

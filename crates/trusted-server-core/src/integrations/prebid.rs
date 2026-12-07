@@ -5860,6 +5860,7 @@ external_bundle_sri = "sha384-AAAA"
                     ProviderId::from_str("pbs-primary").expect("should parse provider ID"),
                     ProviderConfig {
                         allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "prebid-server".to_string(),
                         endpoint: "https://primary.example.test/openrtb".to_string(),
@@ -5873,6 +5874,7 @@ external_bundle_sri = "sha384-AAAA"
                     ProviderId::from_str("pbs-secondary").expect("should parse provider ID"),
                     ProviderConfig {
                         allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "prebid-server".to_string(),
                         endpoint: "https://secondary.example.test/openrtb".to_string(),
@@ -5901,6 +5903,7 @@ external_bundle_sri = "sha384-AAAA"
             ]),
             mediator: None,
             request_signing: None,
+            mtls_slot: Default::default(),
         })
         .expect("should compile plan while browser integration is not part of compilation");
 
@@ -5946,6 +5949,7 @@ external_bundle_sri = "sha384-AAAA"
                 ProviderId::from_str("pbs-primary").expect("should parse provider ID"),
                 ProviderConfig {
                     allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "prebid-server".to_string(),
                     endpoint: "https://primary.example.test/openrtb".to_string(),
@@ -5958,6 +5962,7 @@ external_bundle_sri = "sha384-AAAA"
             bidders: BTreeMap::new(),
             mediator: None,
             request_signing: None,
+            mtls_slot: Default::default(),
         })
         .expect("should compile an enabled plan without browser routes");
         let routeless_inserts = integration.head_inserts_for_plan(&browser_config, &routeless_plan);
@@ -9614,6 +9619,7 @@ set = { networkId = 42 }
                 provider_id.clone(),
                 ProviderConfig {
                     allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "prebid-server".to_string(),
                     endpoint: "https://pbs.example/openrtb2/auction".to_string(),
@@ -9631,6 +9637,7 @@ set = { networkId = 42 }
             )]),
             mediator: None,
             request_signing: None,
+            mtls_slot: Default::default(),
         })
         .expect("should compile planned PBS test plan");
         let inbound = http::Request::new(EdgeBody::empty());
@@ -10358,6 +10365,7 @@ set = { networkId = 42 }
                 bidders: std::collections::BTreeMap::new(),
                 mediator: None,
                 request_signing: None,
+                mtls_slot: Default::default(),
             })
             .expect("should compile empty plan");
         let routed = crate::auction::routing::route_auction(

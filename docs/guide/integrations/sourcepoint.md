@@ -116,7 +116,7 @@ Only `204` confirms processing; generic publisher `200` responses do not. Store 
 
 The browser module posts snapshots only when the deployment has an EC identity graph. Trusted Server sets `syncConsent` in `window.__tsjs_sourcepoint` from the adapter's record store, with no separate setting. Without an identity graph, such as on Cloudflare and Spin today, the module still mirrors consent cookies but sends no `/_ts/consent` request. A decision equal to the Sourcepoint-owned mirror the page request already carried is not re-sent, because that navigation already reconciled it; a failed update is retried on a later CMP or focus event. Reload already-open pages to load the new observer. Validate actual CMP readiness, same-tab opt-out, the backing tombstone, and EC expiry on the reconciliation response before treating withdrawal as verified.
 
-## Cookie Forwarding and Caching
+## TCF Consent Mirror
 
 On HTTPS publisher pages, the browser integration also listens to Sourcepoint's
 TCF API. When the CMP has a settled GDPR decision and has not supplied
@@ -130,6 +130,19 @@ A later denial replaces the grant so subsequent requests can reconcile
 withdrawal. The browser integration neither reloads the page nor issues an Edge
 Cookie itself. In Prebid cookie forwarding modes, the selected TCF signal is
 sent as `euconsent-v2` rather than using the bridge cookie name.
+
+A second host-only session cookie, `__Host-ts-tcf-at`, records when the mirror
+was last written. TC strings only record the day of a decision, so the browser
+uses this marker to keep a tab that loaded earlier from replacing a newer
+decision made in another tab. A user action on the page always replaces the
+mirror. Trusted Server does not read the marker.
+
+An `euconsent-v2` cookie takes precedence even when it differs from Sourcepoint's
+live decision, including a withdrawal. If an earlier CMP or an older Sourcepoint
+setup left one behind, the mirror removes itself and Trusted Server keeps
+reading the leftover cookie. Debug logging reports the mismatch.
+
+## Cookie Forwarding and Caching
 
 Trusted Server forwards only Sourcepoint's documented cookie names upstream, plus the optional `auth_cookie_name` when configured. Unrelated publisher cookies are deliberately excluded so first-party application state is not leaked to Sourcepoint.
 
