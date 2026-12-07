@@ -148,7 +148,6 @@ impl GptIntegration {
             .with_streaming()
             .without_forward_headers();
         config.follow_redirects = false;
-        config = config.without_ec_id();
 
         Self::apply_request_header_allowlist(config, req)
     }
