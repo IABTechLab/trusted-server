@@ -8,11 +8,11 @@ stores, and the Fastly, Axum, Cloudflare, and Spin adapter commands.
 
 ## Pinned version
 
-The workspace `Cargo.toml` pins all six EdgeZero crates to one git revision of
-`IABTechLab/edgezero`: `ef5cbf30878e0c6cdb8c706117c02add75493531`, a commit of
-EdgeZero's `rc/identity` integration branch. That branch carries pull request
-275 and the identity work built on it. The pin moves with the branch until
-those pull requests merge, and then to an EdgeZero release tag.
+The workspace `Cargo.toml` pins all six EdgeZero crates to one release tag of
+`IABTechLab/edgezero`: `v1.0.0` (`cfcbfd2f41934176bef8f1c48b5a91a927a42e28`).
+That tag is the squash merge of EdgeZero's `rc/identity` integration branch
+(EdgeZero pull request 495), which carries pull request 275 and the identity
+work built on it.
 
 ## Lifecycle
 
