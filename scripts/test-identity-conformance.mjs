@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process'
-import { pathToFileURL } from 'node:url'
 
 export function runSuite(adapter, run = runCargo) {
   if (adapter === 'cloudflare' || adapter === 'spin') {
@@ -35,10 +34,9 @@ function runCargo(args) {
   return result
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+// Node resolves the entry module to its real path, so comparing it with
+// process.argv[1] skips the suite when started through a symlink.
+if (import.meta.main) {
   try {
     process.stdout.write(runSuite(process.argv[2] ?? 'fastly'))
   } catch (error) {

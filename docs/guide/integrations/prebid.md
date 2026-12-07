@@ -93,7 +93,9 @@ omit the route, including adapters where it returns 501.
 When Sourcepoint is enabled, it remains the page's only consent reporter through
 `/_ts/consent`, so Prebid receives no `ecRoute`. This holds even when
 `rewrite_sdk = false` or the CMP loads later. Prebid still captures native IDs
-and merges the navigation mirror in identity mode. Sourcepoint's endpoint does
+and merges the navigation mirror in identity mode. A settled TCF refusal of
+Purpose 1 or 4 that Sourcepoint observes deletes the mirror cookie at once, so
+later auctions on that page merge no mirrored IDs. Sourcepoint's endpoint does
 not mint identity: these pages wait for a later eligible navigation to establish
 an EC after consent. A TCF-only server reconciliation can also wait for that
 navigation. A future migration must move both reporters onto one queue and
@@ -251,7 +253,7 @@ provider = "pbs-main"
 
 ### SharedID consent-hash compatibility
 
-The server writes Prebid's `<storage.name>_cst` companion alongside SharedID.
+The server writes Prebid's `<storage.name>_cst` companion for an eligible SharedID after the page reports its TCF state.
 Set `consent_hash_format` under `[integrations.prebid]` to match the Prebid.js
 bundle the page runs:
 
@@ -262,9 +264,20 @@ bundle the page runs:
 | `with-addtl-consent` | 11.41–11.53        | GDPR scope, TC string, and Additional Consent | Hash of JSON `false` | Empty                |
 | `with-null-hash`     | 11.54 onward       | GDPR scope, TC string, and Additional Consent | Hash of JSON `false` | Hash of JSON `null`  |
 
+A TC string does not encode the CMP's `gdprApplies` flag. The server defers the companion write on navigation, including when no TC cookie has arrived.
+After the page's CMP reports, the managed Prebid integration sends its
+scope and TC string to the same-origin EC route with a read-only GET.
+Publisher-owned static TCF configurations use the configured consent data.
+When a live CMP and a later static configuration disagree, the integration
+uses Prebid's effective consent information, including the value sent to the bidder.
+A silent CMP on its own leaves the companion deferred.
+The server computes the companion for the configured Prebid format.
+The observation is used only for hashing. Consent enforcement, record
+writes and identity eligibility continue to use the ordinary request
+signals. A repeated observation leaves a matching companion in place.
+
 A handler without data is a TCF, US Privacy, or GPP consent handler whose
-module is absent from the bundle or which resolved no consent; the server
-treats a missing consent cookie the same way. Prebid.js 11.14 through 11.53
+module is absent from the bundle or which resolved no consent. For TCF the browser reports that state explicitly. Prebid.js 11.14 through 11.53
 resolve such a handler before its hash is first read and leave the cached
 hash unset, so the combined hash joins an empty string for it. Prebid.js 11.54
 restored the hash of JSON `null`. Limits below apply to every format.

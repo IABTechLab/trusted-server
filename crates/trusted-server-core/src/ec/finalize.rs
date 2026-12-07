@@ -413,8 +413,13 @@ async fn finalize_response_inner(
             false
         };
         // The follow-up write is allowed only once consent allows the EC and
-        // the page-load write succeeded or had nothing to change.
-        if page_write_ok && let Some(after_response) = after_response {
+        // the page-load write succeeded or had nothing to change. An EC minted
+        // on this navigation gets none: after-response lookups never run for
+        // it, so the runner need not read its row to refuse them.
+        if page_write_ok
+            && !ec_context.ec_generated()
+            && let Some(after_response) = after_response
+        {
             ec_context.set_after_response_permit(after_response);
         }
         // Write-back reads the row as the page-load write left it.
@@ -1895,7 +1900,13 @@ mod tests {
             .header(http::header::COOKIE, cookies)
             .body(())
             .expect("should build request");
-        SharedIdRequest::for_write_back(&SharedIdStorage::Cookie("_pubcid".to_owned()), &req)
+        SharedIdRequest::for_write_back(
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
+            &req,
+        )
     }
 
     fn pubcid_set_cookies(response: &Response<EdgeBody>) -> Vec<String> {
@@ -2095,7 +2106,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_record_present_and_cookie_absent_sets_both_cookies() {
+    async fn sharedid_record_present_and_cookie_absent_sets_id_before_cmp_reports() {
         let settings = create_test_settings();
         let domain = settings.publisher.ec_cookie_domain();
 
@@ -2103,8 +2114,8 @@ mod tests {
 
         assert_eq!(
             cookies.len(),
-            2,
-            "should set the cookie and its companion: {cookies:?}"
+            1,
+            "should defer the companion until the CMP reports: {cookies:?}"
         );
         assert_eq!(
             cookies[0],
@@ -2113,27 +2124,13 @@ mod tests {
             ),
             "should set the stored SharedID, readable by Prebid, for a year"
         );
-        assert!(
-            cookies[1].starts_with("_pubcid_cst=")
-                && cookies[1].ends_with("; Path=/; Secure; SameSite=Lax; Max-Age=31536000"),
-            "should set the consent-hash companion: {}",
-            cookies[1]
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn sharedid_unchanged_returning_reader_gets_no_set_cookie() {
-        let (first, _) = run_write_back(navigation_case(Some(STORED_SHAREDID), "other=1")).await;
-        let consent_hash = first[1]
-            .split(';')
-            .next()
-            .and_then(|pair| pair.split_once('='))
-            .map(|(_, value)| value.to_owned())
-            .expect("should set a consent hash");
-
         let (cookies, _) = run_write_back(navigation_case(
             Some(STORED_SHAREDID),
-            &format!("_pubcid={STORED_SHAREDID}; _pubcid_cst={consent_hash}"),
+            &format!("_pubcid={STORED_SHAREDID}; _pubcid_cst=znv0HA%3D%3D"),
         ))
         .await;
 
@@ -2144,17 +2141,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_equal_cookie_without_a_companion_sets_only_the_companion() {
+    async fn sharedid_equal_cookie_without_a_companion_waits_for_the_cmp() {
         let (cookies, _) = run_write_back(navigation_case(
             Some(STORED_SHAREDID),
             &format!("_pubcid={STORED_SHAREDID}"),
         ))
         .await;
 
-        assert_eq!(cookies.len(), 1, "should set one cookie: {cookies:?}");
         assert!(
-            cookies[0].starts_with("_pubcid_cst="),
-            "should re-set only the companion: {cookies:?}"
+            cookies.is_empty(),
+            "should defer the ambiguous first write: {cookies:?}"
         );
     }
 
@@ -3713,7 +3709,10 @@ mod tests {
             .body(())
             .expect("should build carried cookies");
         let sharedid = SharedIdRequest::for_write_back(
-            &SharedIdStorage::Cookie("_pubcid".to_owned()),
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
             &request,
         );
         let mut response = empty_response();
@@ -3796,7 +3795,10 @@ mod tests {
             .body(())
             .expect("should build carried cookies");
         let sharedid = SharedIdRequest::for_write_back(
-            &SharedIdStorage::Cookie("_pubcid".to_owned()),
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
             &request,
         );
         let mut response = empty_response();
@@ -5317,6 +5319,47 @@ mod tests {
         assert!(
             !ec_cookie_emitted(&response),
             "should not issue an EC without a row"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generated_ec_gets_no_after_response_permit() {
+        let settings = create_test_settings();
+        let graph = KvIdentityGraph::in_memory("finalize");
+        let mut ec_context = EcContext::new_for_test_with_ip(
+            None,
+            granting_consent(),
+            Some("192.0.2.10".to_owned()),
+        );
+        ec_context
+            .generate_if_needed(&settings, Some(&graph))
+            .await
+            .expect("should mint");
+        ec_context.set_navigation_permit(NavigationPermit::for_test());
+        let ec_id = ec_context.ec_value().expect("should mint").to_owned();
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &PartnerRegistry::empty(),
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        assert!(
+            graph.get(&ec_id).await.expect("should read").is_some(),
+            "should create the row"
+        );
+        assert!(
+            ec_context.take_after_response_permit().is_none(),
+            "should not allow after-response lookups for an EC minted on this navigation"
         );
     }
 

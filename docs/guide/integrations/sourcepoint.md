@@ -108,7 +108,7 @@ flowchart TD
     Policy --> Finalize[Finalize EC and persist authoritative withdrawal]
 ```
 
-`POST /_ts/consent` requires a matching same-origin `Origin`. It accepts a bounded JSON snapshot containing `gppString` and `applicableSections` (each section ID in `-1..=65535`), not identity or partner credentials. Each request carries its own decision so a later cookie update cannot replace an intervening opt-out. It preserves other privacy inputs, including GPC. Missing GPP state is not fabricated into an opt-out or permission grant.
+`POST /_ts/consent` requires a matching same-origin `Origin`. It accepts a bounded JSON snapshot containing `gppString` and at most 32 `applicableSections` (each section ID in `-1..=65535`), not identity or partner credentials. As on `POST /_ts/api/v1/ec`, every section the GPP string declares, its EU TCF string included, must decode, or the request gets `400`. Each request carries its own decision so a later cookie update cannot replace an intervening opt-out. It preserves other privacy inputs, including GPC. Missing GPP state is not fabricated into an opt-out or permission grant.
 
 The endpoint never creates or recovers identities, ingests EIDs, or restores a revoked row. Creation occurs on eligible publisher navigation or an admitted EC POST after consent is available. This keeps an older grant response from recreating identity after withdrawal. Explicit withdrawal follows the existing server jurisdiction/consent policy and tombstones its stored identity. This compatibility endpoint does not issue identities. Explicit withdrawal expires the HttpOnly EC cookie on the same response as reconciliation, including when the tombstone write fails; it does not wait for a later document response.
 

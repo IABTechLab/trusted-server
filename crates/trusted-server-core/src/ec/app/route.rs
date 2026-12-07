@@ -147,7 +147,23 @@ impl IdentityApp {
         }
         if request.method() == Method::GET {
             let mut response = response(StatusCode::NO_CONTENT);
+            let mut observations = request.headers().get_all("x-ts-prebid-tcf").iter();
+            let observation = if let Some(value) = observations.next() {
+                let parsed = value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| crate::ec::sharedid::PrebidTcf::parse(value, MAX_SIGNAL));
+                if parsed.is_none() || observations.next().is_some() {
+                    return self::response(StatusCode::BAD_REQUEST);
+                }
+                parsed
+            } else {
+                None
+            };
             if let Ok(mut identity) = self.read_request(services, &request) {
+                if let Some(observation) = observation {
+                    identity.sharedid.observe_tcf_for_hash(observation);
+                }
                 self.apply_cookie_opt_outs(&request, &mut identity.context);
                 // A client refused creation never receives a SharedID cookie.
                 if identity.creation_allowed
@@ -251,20 +267,6 @@ impl IdentityApp {
     }
 }
 
-// A posted snapshot replaces authoritative request consent, so every declared
-// section must decode. Cookie parsing deliberately remains best-effort.
-fn valid_posted_gpp(value: &str) -> bool {
-    let Ok(parsed) = iab_gpp::v1::GPPString::parse_str(value) else {
-        return false;
-    };
-    parsed
-        .section_ids()
-        .all(|id| parsed.decode_section(*id).is_ok())
-        && parsed
-            .section(iab_gpp::sections::SectionId::TcfEuV2)
-            .is_none_or(|value| crate::consent::tcf::decode_tc_string(value).is_ok())
-}
-
 async fn prepare_snapshot(
     services: &RuntimeServices,
     request: Request,
@@ -278,24 +280,22 @@ async fn prepare_snapshot(
         .map_err(|error| Box::new(response(error.current_context().status_code())))?;
     let snapshot: ConsentSnapshot =
         serde_json::from_slice(&bytes).map_err(|_| Box::new(response(StatusCode::BAD_REQUEST)))?;
+    // `/_ts/consent` validates each GPP value with the same rules. This route
+    // replaces each posted field on its own and keeps absent ones.
     if snapshot.tcf_string.as_ref().is_some_and(|value| {
         value.len() > MAX_SIGNAL
             || !value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
             || crate::consent::tcf::decode_tc_string(value).is_err()
-    }) || snapshot.gpp_string.as_ref().is_some_and(|value| {
-        value.len() > MAX_SIGNAL
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._~=-".contains(&byte))
-            || !valid_posted_gpp(value)
     }) || snapshot
-        .applicable_sections
-        .as_ref()
-        .is_some_and(|sections| {
-            sections.len() > 32 || sections.iter().any(|id| !(-1..=65535).contains(id))
-        })
+        .gpp_string
+        .as_deref()
+        .is_some_and(|value| !crate::consent::gpp::valid_posted_gpp_string(value))
+        || snapshot
+            .applicable_sections
+            .as_deref()
+            .is_some_and(|sections| !crate::consent::gpp::valid_posted_gpp_sections(sections))
     {
         return Err(Box::new(response(StatusCode::BAD_REQUEST)));
     }

@@ -28,7 +28,7 @@ export interface QueueEntry {
 const TC_STRING = /^[A-Za-z0-9._-]+$/;
 
 function sendableTcf(reading: TcfReading | undefined): boolean {
-  return !!reading && (!reading.gdprApplies || TC_STRING.test(reading.tcString));
+  return !!reading && (!reading.gdprApplies || TC_STRING.test(reading.tcString ?? ''));
 }
 
 function sendableGpp(reading: GppReading | undefined): reading is GppReading {
@@ -143,6 +143,11 @@ export class ConsentQueue {
    */
   forgetSent(): void {
     this.lastSent = undefined;
+  }
+
+  /** Drops waiting entries for which `keep` is false; the call in flight stays. */
+  dropWaiting(keep: (entry: QueueEntry) => boolean): void {
+    this.waiting = this.waiting.filter(keep);
   }
 
   /** Moves the head into flight, unless a call is already in flight. */

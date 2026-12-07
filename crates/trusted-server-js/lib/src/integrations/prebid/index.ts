@@ -36,6 +36,7 @@ import { getActiveTraceCollector, prepareTraceAuctionRequest } from '../../trace
 import { createTracePending, type TracePendingHandle } from '../../trace/pending';
 
 import { installEcRouteClient, validEcRoute } from './ec_route';
+import { installSharedIdHashReporter } from './sharedid_hash';
 import { mergeIdentityMirror, readMirror, type MirrorEid } from './identity';
 import { deduplicateBidderEids, deduplicatePbsEids } from './identity_dedup';
 import { installNativeIdCapture } from './native_capture';
@@ -211,6 +212,7 @@ interface InjectedPrebidConfig {
   managedUserIds?: InjectedManagedUserId[];
   /** Same-origin EC route path; consent reporting stays off without it. */
   ecRoute?: string;
+  sharedIdHashRoute?: string;
   /** False when `[auction].enabled` is off. Absent means on. */
   auctionEnabled?: boolean;
 }
@@ -2388,10 +2390,20 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   // copy it into the cookie in both modes (SID-2).
   syncPubcidOptOut();
   document.addEventListener('visibilitychange', syncPubcidOptOut);
+  const hashPath = validEcRoute(injected?.sharedIdHashRoute, window.location);
+  const hashReporter =
+    hashPath && typeof window.fetch === 'function'
+      ? installSharedIdHashReporter(hashPath, pbjs, () => {
+          const consent = pbjs.getConfig('consentManagement');
+          if (!isRecord(consent)) return undefined;
+          const tcf = hasNamespacedConsentManagement(consent) ? consent.gdpr : consent;
+          return isRecord(tcf) ? tcf : undefined;
+        })
+      : undefined;
   const ecRoutePath = validEcRoute(injected?.ecRoute, window.location);
   const ecRoute =
     ecRoutePath && typeof window.fetch === 'function'
-      ? installEcRouteClient(ecRoutePath, syncPubcidOptOut)
+      ? installEcRouteClient(ecRoutePath, syncPubcidOptOut, hashReporter?.refresh)
       : undefined;
 
   if (injected?.mode === 'identity') {
@@ -2458,6 +2470,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       syncPrebidEidsCookie(true);
       syncPubcidOptOut();
       ecRoute?.discover();
+      hashReporter?.discover();
     });
     recordUserIdModuleDiagnostics();
     return pbjs;

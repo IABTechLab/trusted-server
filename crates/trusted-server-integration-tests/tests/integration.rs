@@ -305,9 +305,8 @@ fn test_nextjs_axum() {
 ///
 /// Unlike framework tests, these use a minimal TCP origin server instead
 /// of a Docker container. The scenarios use a pre-seeded EC row plus
-/// explicit consent cookies because Viceroy's local HTTP runtime does not
-/// satisfy the production browser bot-gate fingerprint requirements for
-/// minting new ECs end-to-end.
+/// explicit consent cookies, so each one starts from a known row rather than
+/// from an EC that a navigation mints.
 #[test]
 #[ignore = "requires Viceroy and pre-built WASM binary"]
 fn test_ec_lifecycle_fastly() {
@@ -2605,9 +2604,10 @@ const NAVIGATION_AUCTION_TIMEOUT_MS: u32 = 500;
 
 /// Pre-seeded EC row of the Viceroy template.
 ///
-/// The Fastly navigation still takes the plain path, not the overlapped one.
-/// Viceroy supplies no JA4 fingerprint, so the bot gate gives the request no
-/// KV graph and no EC snapshot preload runs.
+/// Missing JA4 does not withhold the identity graph under the default lenient
+/// browser gate. The Fastly navigation preloads this row's EC snapshot, and so
+/// takes the overlapped path, only when the fixture's app config binds an EC
+/// store; without one it takes the plain path.
 const NAVIGATION_EC_ID: &str =
     "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.test05";
 
@@ -2845,9 +2845,9 @@ fn millis_from(start: Instant, instant: Instant) -> i128 {
 /// 600 ms bid, which comes after the cutoff though the body still streams, is
 /// dropped.
 ///
-/// Viceroy supplies no JA4 fingerprint, so this navigation takes the plain
-/// path ([`NAVIGATION_EC_ID`]). The overlapped path's order, origin request
-/// before bid construction, is tested in core with the scripted client.
+/// Which navigation path this takes depends on whether the fixture binds an EC
+/// store (see [`NAVIGATION_EC_ID`]). The overlapped path's order, origin
+/// request before bid construction, is tested in core with the scripted client.
 #[test]
 #[ignore = "requires Viceroy and the release Fastly WASM"]
 fn navigation_bid_answered_while_origin_body_streams_is_injected_fastly() {

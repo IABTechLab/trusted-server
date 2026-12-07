@@ -41,6 +41,54 @@ const MIN_GPP_SID: i32 = -1;
 /// Maximum valid value in `__gpp_sid` (upper bound of `u16` section IDs).
 const MAX_GPP_SID: i32 = u16::MAX as i32;
 
+/// Maximum number of `applicableSections` entries a posted consent snapshot
+/// may carry.
+const MAX_POSTED_GPP_SECTIONS: usize = 32;
+
+/// Whether `id` is a valid `applicableSections` entry: a section ID up to
+/// 65535, `-1` when no section applies, or the `0` stub value.
+#[must_use]
+pub(crate) fn is_applicable_gpp_section(id: i32) -> bool {
+    (MIN_GPP_SID..=MAX_GPP_SID).contains(&id)
+}
+
+/// Whether a GPP string posted by a browser CMP snapshot may replace the
+/// request's `__gpp` cookie.
+///
+/// A posted snapshot replaces authoritative request consent, so the string
+/// must be cookie-safe, at most [`MAX_GPP_STRING_LEN`] bytes, and every
+/// declared section must decode, the embedded EU TCF string included. Cookie
+/// parsing deliberately remains best-effort.
+#[must_use]
+pub(crate) fn valid_posted_gpp_string(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_GPP_STRING_LEN
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._~=-".contains(&byte))
+    {
+        return false;
+    }
+    let Ok(parsed) = iab_gpp::v1::GPPString::parse_str(value) else {
+        return false;
+    };
+    parsed
+        .section_ids()
+        .all(|id| parsed.decode_section(*id).is_ok())
+        && parsed
+            .section(iab_gpp::sections::SectionId::TcfEuV2)
+            .is_none_or(|tcf| super::tcf::decode_tc_string(tcf).is_ok())
+}
+
+/// Whether `applicableSections` posted by a browser CMP snapshot may replace
+/// the request's `__gpp_sid` cookie: at most 32 entries, each one accepted by
+/// [`is_applicable_gpp_section`].
+#[must_use]
+pub(crate) fn valid_posted_gpp_sections(sections: &[i32]) -> bool {
+    sections.len() <= MAX_POSTED_GPP_SECTIONS
+        && sections.iter().all(|&id| is_applicable_gpp_section(id))
+}
+
 /// GPP section ID for EU TCF v2.2.
 pub(crate) const GPP_SECTION_ID_TCF_EU_V2: u16 = 2;
 
@@ -91,15 +139,14 @@ pub(crate) fn classify_applicable_sections(sections: Option<&[i32]>) -> GppAppli
 /// - [`GppApplicability::Explicit`] resolves to the positive CMP section IDs
 ///   (stray sentinels already dropped by classification).
 /// - [`GppApplicability::FallbackToHeader`] resolves to the decoded header
-///   section IDs when available, otherwise to an all-`0` CMP list as received,
-///   otherwise `None`.
+///   section IDs when available, otherwise `None`. The `0` stub value names
+///   no section, so it behaves exactly like an absent `__gpp_sid`.
 ///
 /// `header_section_ids` is `None` when `__gpp` is absent, undecodable, or not
 /// decoded (proxy mode).
 #[must_use]
 pub(crate) fn resolve_gpp_section_ids(
     applicability: &GppApplicability,
-    applicable_sections: Option<&[i32]>,
     header_section_ids: Option<&[u16]>,
 ) -> Option<Vec<i32>> {
     match applicability {
@@ -114,13 +161,9 @@ pub(crate) fn resolve_gpp_section_ids(
             }
             Some(ids.iter().copied().map(i32::from).collect())
         }
-        GppApplicability::FallbackToHeader => header_section_ids
-            .map(|header| header.iter().copied().map(i32::from).collect())
-            .or_else(|| {
-                applicable_sections
-                    .filter(|ids| ids.iter().all(|&id| id == 0))
-                    .map(<[i32]>::to_vec)
-            }),
+        GppApplicability::FallbackToHeader => {
+            header_section_ids.map(|header| header.iter().copied().map(i32::from).collect())
+        }
     }
 }
 
@@ -521,7 +564,7 @@ pub fn parse_gpp_sid_cookie(raw: &str) -> Option<Vec<i32>> {
         .filter_map(|s| {
             let s = s.trim();
             match s.parse::<i32>() {
-                Ok(id) if (MIN_GPP_SID..=MAX_GPP_SID).contains(&id) => Some(id),
+                Ok(id) if is_applicable_gpp_section(id) => Some(id),
                 _ => {
                     log::debug!("Ignoring invalid __gpp_sid entry: {s:?}");
                     None
@@ -1306,7 +1349,7 @@ pub(crate) mod tests {
     fn resolve_gpp_section_ids_without_header_normalizes_cmp_list() {
         for (raw, expected) in [
             (Some(vec![-1]), Some(vec![-1])),
-            (Some(vec![0]), Some(vec![0])),
+            (Some(vec![0]), None),
             (Some(vec![7]), Some(vec![7])),
             (Some(vec![2, 6]), Some(vec![2, 6])),
             (Some(vec![-1, 7]), Some(vec![7])),
@@ -1316,7 +1359,7 @@ pub(crate) mod tests {
         ] {
             let applicability = classify_applicable_sections(raw.as_deref());
             assert_eq!(
-                resolve_gpp_section_ids(&applicability, raw.as_deref(), None),
+                resolve_gpp_section_ids(&applicability, None),
                 expected,
                 "should resolve {raw:?} without a decoded header"
             );
@@ -1336,7 +1379,7 @@ pub(crate) mod tests {
         ] {
             let applicability = classify_applicable_sections(raw.as_deref());
             assert_eq!(
-                resolve_gpp_section_ids(&applicability, raw.as_deref(), Some(header)),
+                resolve_gpp_section_ids(&applicability, Some(header)),
                 expected,
                 "should resolve {raw:?} against header {header:?}"
             );

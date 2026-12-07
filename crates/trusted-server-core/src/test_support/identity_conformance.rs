@@ -1385,13 +1385,9 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
     );
     assert_no_identity_cookies(&unchanged.response);
     for companion in ["", "; _pubcid_cst=AAAAAA%3D%3D"] {
-        let mut stale = ApiRequest::new(http::Method::POST, ec_path);
-        stale.body = consent_body.clone();
+        let mut stale = ApiRequest::new(http::Method::GET, ec_path);
         stale.headers = vec![
-            (
-                "origin".to_owned(),
-                "https://publisher.example.com".to_owned(),
-            ),
+            ("x-ts-prebid-tcf".to_owned(), format!("1:{tcf}")),
             (
                 "cookie".to_owned(),
                 format!("{tcf_cookie}; ts-ec={identity}; _pubcid={sharedid}{companion}"),
@@ -1400,9 +1396,10 @@ pub fn verify_http_contract(adapter: &mut impl Adapter, store: &RecordingStore) 
         let stale = adapter.exchange(&stale);
         assert_eq!(
             stale.response.status,
-            StatusCode::OK,
-            "should accept a stale companion"
+            StatusCode::NO_CONTENT,
+            "should accept the settled TCF observation"
         );
+        assert_prebid_cookie(&stale.response, "_pubcid_cst");
         let set = identity_cookie_names(&stale.response);
         assert_eq!(
             set,
@@ -2069,29 +2066,29 @@ fn verify_ec_route_sequence(adapter: &mut impl Adapter, store: &RecordingStore, 
     clear_store(store);
 }
 
-/// Asserts the `SharedID` cookie and its companion carry Prebid's attributes
-/// and returns the `SharedID` value.
+/// Returns the `SharedID` and checks that its hash waits for the page observation.
 fn assert_sharedid_cookies(response: &Observation) -> String {
-    let attributes =
-        "; Domain=.publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=31536000";
-    let value = |name: &str| {
-        let (value, rest) = response
-            .cookies
-            .iter()
-            .find_map(|cookie| cookie.strip_prefix(&format!("{name}=")))
-            .and_then(|cookie| cookie.split_once(';'))
-            .expect("should set the cookie with attributes");
-        assert_eq!(
-            format!(";{rest}"),
-            attributes,
-            "should set {name} readable by Prebid, Secure and Lax for one year"
-        );
-        assert!(!value.is_empty(), "should set a non-empty {name}");
-        value.to_owned()
-    };
-    let sharedid = value("_pubcid");
-    value("_pubcid_cst");
-    sharedid
+    assert!(
+        !identity_cookie_names(response).contains(&"_pubcid_cst"),
+        "should defer the companion until the page reports TCF"
+    );
+    assert_prebid_cookie(response, "_pubcid")
+}
+
+fn assert_prebid_cookie(response: &Observation, name: &str) -> String {
+    let (value, attributes) = response
+        .cookies
+        .iter()
+        .find_map(|cookie| cookie.strip_prefix(&format!("{name}=")))
+        .and_then(|cookie| cookie.split_once(';'))
+        .expect("should set the cookie with attributes");
+    assert_eq!(
+        attributes,
+        " Domain=.publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=31536000",
+        "should set {name} readable by Prebid, Secure and Lax for one year"
+    );
+    assert!(!value.is_empty(), "should set a non-empty {name}");
+    value.to_owned()
 }
 
 fn identity_cookie_names(response: &Observation) -> Vec<&str> {

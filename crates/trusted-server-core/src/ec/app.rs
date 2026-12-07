@@ -50,8 +50,11 @@ use super::sharedid::SharedIdStorage;
 ///
 /// An adapter without an EC record store leaves `record_store` and
 /// `rate_limiter` `None`, and the app answers locally. An adapter that
-/// supplies a record store must also supply a rate limiter, so store-backed
-/// sync endpoints are never unlimited by omission.
+/// supplies a record store here must also supply a rate limiter, so
+/// [`IdentityApp::build`] never makes store-backed sync endpoints unlimited by
+/// omission. A store bound later with [`IdentityApp::bind_record_store`] keeps
+/// the limiter the app was built with: the no-op limiter when none was
+/// supplied, which is how Axum runs by default.
 ///
 /// The app holds the record store and the rate limiter across requests, in
 /// state every request handler shares, so both must be `Send` and `Sync`.
@@ -509,7 +512,10 @@ mod tests {
 
         assert_eq!(
             app.sharedid_storage(),
-            &SharedIdStorage::Cookie("_pubcid".to_owned()),
+            &SharedIdStorage::Cookie {
+                name: "_pubcid".to_owned(),
+                expires_days: None,
+            },
             "should resolve the SharedID cookie named by Prebid's storage.name"
         );
     }

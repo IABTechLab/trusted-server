@@ -72,7 +72,12 @@ contribute the hash of JSON `false`. A TCF, US Privacy or GPP handler without
 data contributes the hash of JSON `null` under `legacy` and `with-null-hash`
 and an empty string under `with-coppa` and `with-addtl-consent`. Handler
 inputs, handler order, cyrb53 and final encoding remain unchanged. GPP uses the CMP's original applicable sections, including sentinels, with the existing header fallback.
-Consent enforcement, identity eligibility and record writes do not change.
+Navigation cookies cannot distinguish two CMPs reporting the same TC string
+under different GDPR scopes. Defer the companion until the page reports
+the settled scope and TC string, or confirms the absence of a TCF handler.
+The existing same-origin EC GET computes the hash for an eligible, existing
+SharedID. Consent enforcement, identity eligibility and record writes continue
+to use the normal request signals.
 
 ## Deliberate limits
 
@@ -106,8 +111,10 @@ under all formats, omitted/invalid config, and application wiring.
 Run targeted native core tests, core clippy, affected Axum tests/clippy and
 format checks. Run the application with isolated fictional configuration and
 a local origin and the supported protected Geo fixture, compare `_cst`
-with tagged Prebid, then replay cookies on a
-second navigation to prove no rewrite. No browser is necessary. Perform a
+with tagged Prebid after the CMP reports, then replay a matching companion
+to prove no rewrite. In a browser, check that the first navigation defers
+the companion and a late CMP can report either scope for the same TC string.
+Perform a
 local independent self-review against #1722 and the issue's acceptance
 criteria. Targeted checks cover this change; the full CI suite is separate.
 

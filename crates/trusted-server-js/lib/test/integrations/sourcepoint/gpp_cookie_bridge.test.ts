@@ -125,6 +125,19 @@ describe('Sourcepoint GPP cookie bridge', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('mirrors a ready string without usable sections and lets the server use its header', async () => {
+    const vendor = cmp();
+    target.__gpp = vendor.api;
+    module = await import('../../../src/integrations/sourcepoint');
+    vendor.change(ready('synthetic-gpp-opt-out', []));
+    expect(cookie('__gpp')).toBe('synthetic-gpp-opt-out');
+    expect(cookie('__gpp_sid')).toBeUndefined();
+    expect(postedSnapshots().at(-1)).toEqual({
+      gppString: 'synthetic-gpp-opt-out',
+      applicableSections: [],
+    });
+  });
+
   it('clears Sourcepoint cookies and posts null when a ready CMP drops GPP data without falling back', async () => {
     const vendor = cmp();
     target.__gpp = vendor.api;

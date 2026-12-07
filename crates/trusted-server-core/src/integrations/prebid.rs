@@ -1556,6 +1556,31 @@ impl IntegrationHeadInjector for PrebidIntegration {
         PREBID_INTEGRATION_ID
     }
 
+    fn head_inserts_with_identity_routes(
+        &self,
+        ctx: &IntegrationHtmlContext<'_>,
+        can_read: bool,
+        can_report: bool,
+    ) -> Vec<String> {
+        let mut inserts = self.head_inserts_with_ec_route(ctx, can_report);
+        if can_read
+            && crate::ec::sharedid::SharedIdStorage::from_managed_user_ids(
+                &self.config.managed_user_ids,
+            )
+            .write_back_cookie()
+            .is_some()
+        {
+            inserts.insert(
+                1,
+                format!(
+                    r#"<script>window.__tsjs_prebid.sharedIdHashRoute="{}";</script>"#,
+                    crate::ec::app::EC_PATH,
+                ),
+            );
+        }
+        inserts
+    }
+
     fn head_inserts_with_ec_route(
         &self,
         ctx: &IntegrationHtmlContext<'_>,
@@ -4314,6 +4339,7 @@ server_url = "https://prebid.example/openrtb2/auction"
                         &json!({
                             "enabled": true,
                             "mode": mode,
+                            "managed_user_ids": [{"name":"sharedId","storage":{"type":"cookie","name":"_pubcid"}}],
                             "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js"
                         }),
                     )
@@ -4334,7 +4360,9 @@ server_url = "https://prebid.example/openrtb2/auction"
                     origin_host: "origin.example",
                     document_state: &document_state,
                 };
-                registry.update_ec_route_availability(&identity);
+                registry = registry
+                    .clone()
+                    .with_identity_graph_available(identity.identity_graph().is_some());
                 assert!(
                     !registry.head_inserts(&context).join("").contains("ecRoute"),
                     "should omit route when the app returns 501, even in identity mode"
@@ -4342,8 +4370,16 @@ server_url = "https://prebid.example/openrtb2/auction"
                 Arc::get_mut(&mut identity)
                     .expect("should own identity app")
                     .bind_record_store(Arc::new(InMemoryEcKv::new("prebid-injection")));
-                registry.update_ec_route_availability(&identity);
+                registry = registry
+                    .clone()
+                    .with_identity_graph_available(identity.identity_graph().is_some());
                 let inserts = registry.head_inserts(&context);
+                assert!(
+                    inserts
+                        .iter()
+                        .any(|snippet| snippet.contains("sharedIdHashRoute")),
+                    "should allow read-only hash completion in either mode and with either consent writer"
+                );
                 let route = inserts.iter().position(|insert| insert.contains("ecRoute"));
                 assert_eq!(
                     route.is_some(),

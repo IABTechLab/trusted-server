@@ -327,11 +327,23 @@ async fn ec_route_uses_configured_consent_hash_format_without_rewriting_matching
     // implementations produce the distinct vectors below for this string.
     let tcf_cookie = "euconsent-v2=CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA";
     let initial = format!("{tcf_cookie}; _pubcid=11111111-2222-4333-8444-555555555555");
-    for (format, expected) in [
-        ("legacy", "pDG1vw=="),
-        ("with-coppa", "Msemug=="),
-        ("with-addtl-consent", "T78XhQ=="),
-        ("with-null-hash", "miBFnA=="),
+    for (format, expected_hashes) in [
+        (
+            "legacy",
+            ["pDG1vw==", "gXoWoQ==", "kaULaw==", "SBp4Zg==", "znv0HA=="],
+        ),
+        (
+            "with-coppa",
+            ["Msemug==", "EReQqw==", "UB3nlw==", "wgb05Q==", "166wsg=="],
+        ),
+        (
+            "with-addtl-consent",
+            ["T78XhQ==", "tSRQYw==", "mf1EVA==", "SDPFTg==", "166wsg=="],
+        ),
+        (
+            "with-null-hash",
+            ["miBFnA==", "SNCakw==", "WIyqrQ==", "ZXbmjg==", "WqQzgg=="],
+        ),
     ] {
         let mut settings = create_test_settings();
         // This static fixture tests transport, not consent-age policy.
@@ -388,10 +400,9 @@ async fn ec_route_uses_configured_consent_hash_format_without_rewriting_matching
             .iter()
             .find(|cookie| cookie.name() == "_pubcid_cst")
             .map(|cookie| urlencoding::decode(cookie.value()).expect("should decode companion"));
-        assert_eq!(
-            companion.as_deref(),
-            Some(expected),
-            "should emit the configured format through application write-back"
+        assert!(
+            companion.is_none(),
+            "should defer a hash whose CMP scope is unknown"
         );
         let returning = cookies
             .iter()
@@ -399,33 +410,101 @@ async fn ec_route_uses_configured_consent_hash_format_without_rewriting_matching
             .chain([initial.clone()])
             .collect::<Vec<_>>()
             .join("; ");
-        let second = app
-            .ec_route(
-                &located_services(),
-                route_request(
-                    Method::POST,
+        let base_cookies = returning;
+        let mut returning = base_cookies.clone();
+        for (observation, expected) in [
+            "1:CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA",
+            "0:CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA",
+            "0",
+            "0:",
+            "none",
+        ]
+        .into_iter()
+        .zip(expected_hashes)
+        {
+            for duplicate in [false, true] {
+                let mut request = route_request(
+                    Method::GET,
                     Some("https://publisher.example.com"),
                     Some(&returning),
                     CHROMIUM_JA4,
-                ),
-            )
-            .await;
-        assert_eq!(
-            second.status(),
-            StatusCode::OK,
-            "should accept the returning EC POST"
-        );
-        assert!(
-            second
-                .headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .all(|header| {
-                    let value = header.to_str().expect("should read Set-Cookie");
-                    !value.starts_with("_pubcid=") && !value.starts_with("_pubcid_cst=")
-                }),
-            "should leave matching SharedID and companion cookies unchanged"
-        );
+                );
+                request.headers_mut().insert(
+                    "x-ts-prebid-tcf",
+                    observation
+                        .parse()
+                        .expect("should encode the observed TCF reading"),
+                );
+                let refreshed = app.ec_route(&located_services(), request).await;
+                assert_eq!(refreshed.status(), StatusCode::NO_CONTENT);
+                assert_eq!(
+                    refreshed.headers()["x-ts-prebid-hash"],
+                    "confirmed",
+                    "should acknowledge a current companion"
+                );
+                let writes: Vec<_> = refreshed
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .map(|value| {
+                        Cookie::parse(value.to_str().expect("should read cookie"))
+                            .expect("should parse cookie")
+                    })
+                    .collect();
+                if duplicate {
+                    assert!(
+                        writes.is_empty(),
+                        "should keep the confirmed companion for {format}"
+                    );
+                } else {
+                    assert_eq!(
+                        writes.len(),
+                        1,
+                        "should refresh only the companion for {format}"
+                    );
+                    assert_eq!(writes[0].name(), "_pubcid_cst");
+                    assert_eq!(
+                        urlencoding::decode(writes[0].value()).expect("should decode hash"),
+                        expected
+                    );
+                    returning = format!("{base_cookies}; _pubcid_cst={}", writes[0].value());
+                }
+            }
+        }
+        let opted_out = format!("{returning}; _pubcid_optout=1");
+        for (cookies, observation, status) in [
+            ("", "none", StatusCode::NO_CONTENT),
+            (opted_out.as_str(), "0", StatusCode::NO_CONTENT),
+            (returning.as_str(), "1:", StatusCode::BAD_REQUEST),
+        ] {
+            let mut request = route_request(
+                Method::GET,
+                Some("https://publisher.example.com"),
+                Some(cookies),
+                CHROMIUM_JA4,
+            );
+            request.headers_mut().insert(
+                "x-ts-prebid-tcf",
+                observation.parse().expect("should encode fixture"),
+            );
+            let result = app.ec_route(&located_services(), request).await;
+            assert_eq!(result.status(), status);
+            assert!(
+                !result.headers().contains_key("x-ts-prebid-hash"),
+                "should never confirm a rejected or ineligible update"
+            );
+            assert!(
+                result
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .all(|h| h
+                        .to_str()
+                        .expect("should be an ASCII cookie")
+                        .contains("Max-Age=0")),
+                "should never issue an identity or positive companion on a rejected or ineligible update"
+            );
+        }
     }
 }
 
