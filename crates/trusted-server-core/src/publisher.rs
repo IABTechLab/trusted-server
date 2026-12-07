@@ -85,6 +85,7 @@ use crate::platform::{
     ClientInfo, GeoInfo, RuntimeServices, VarySpec, contains_publisher_esi_directive,
 };
 use crate::price_bucket::{PriceGranularity, price_bucket};
+use crate::reserved_path::reaches_reserved_path;
 use crate::response_header_rewrite::{OriginHeaderRewrite, rewrite_origin_urls_in_headers};
 use crate::response_privacy::{
     apply_inactive_ad_stack_browser_cache_policy, cache_control_forbids_shared_storage,
@@ -4441,13 +4442,54 @@ fn origin_fetch_error(error: EdgeError) -> Report<TrustedServerError> {
     )
 }
 
+/// Path of the namespace Trusted Server owns on every publisher host.
+const TRUSTED_SERVER_NAMESPACE: &[u8] = b"/_ts";
+
+/// Returns whether `path` is [`TRUSTED_SERVER_NAMESPACE`] itself or lies
+/// beneath it, in any form a later hop may act on.
+///
+/// See [`reaches_reserved_path`] for the forms judged: `/%5Fts/x`,
+/// `/_ts%252Fx`, `/x/../_ts/x` and `//_ts/x` all match. Publisher paths that
+/// only look similar, such as `/_tsx`, `/_ts-foo`, and `/articles/_ts/x`, do
+/// not.
+fn reaches_trusted_server_namespace(path: &str) -> bool {
+    reaches_reserved_path(path, is_trusted_server_namespace)
+}
+
+/// Returns whether `path`, as given, is [`TRUSTED_SERVER_NAMESPACE`] itself or
+/// lies beneath it.
+fn is_trusted_server_namespace(path: &[u8]) -> bool {
+    path.strip_prefix(TRUSTED_SERVER_NAMESPACE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+}
+
+/// Builds the local `404` for a `/_ts/` path that no route handles.
+fn unrouted_namespace_response() -> Response<EdgeBody> {
+    let body = serde_json::json!({ "error": "not found" }).to_string();
+    let mut response = Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(EdgeBody::from(body))
+        .expect("should build the unrouted namespace response");
+    enforce_terminal_private_cache_privacy(&mut response);
+    response
+}
+
 /// Proxies requests to the publisher's origin server.
+///
+/// Trusted Server owns the `/_ts/` namespace: a request for a `/_ts/` path
+/// that no route handles is answered locally on every adapter and never
+/// reaches the publisher origin. Such a path, matched on its percent-decoded
+/// form, returns the local `404` without dispatching an auction, reading the
+/// template cache, or contacting the origin.
 ///
 /// Returns a [`PublisherResponse`] indicating how the response should be sent:
 /// - [`PublisherResponse::Stream`]: processable content with supported
 ///   encodings and no full-document buffering requirement
 /// - [`PublisherResponse::Buffered`]: non-processable content, unsupported
-///   encodings, `204/205`, or range-associated HTML, unmodified
+///   encodings, `204/205`, or range-associated HTML, unmodified, and the
+///   local `404` for an unrouted `/_ts/` path
 ///
 /// The response travels with the [`OutboundScopeOwner`] of its outbound work:
 /// the dispatched auction batch and the origin body. The owner is created
@@ -4472,6 +4514,12 @@ pub async fn handle_publisher_request(
     origin: PublisherOriginOptions,
 ) -> Result<(PublisherResponse, OutboundScopeOwner), Report<TrustedServerError>> {
     let owner = OutboundScopeOwner::response_body();
+    if reaches_trusted_server_namespace(req.uri().path()) {
+        return Ok((
+            PublisherResponse::Buffered(unrouted_namespace_response()),
+            owner,
+        ));
+    }
     auction
         .integration_registry
         .ensure_async_html_finish_allowed(settings)?;
@@ -29445,6 +29493,91 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 response_decoding: ResponseDecoding::Original,
                 cache_policy: OutboundCachePolicy::PlatformDefault,
             });
+        }
+
+        #[tokio::test]
+        async fn unrouted_trusted_server_paths_are_answered_locally() {
+            let fixture = OriginFixture::new(create_test_settings());
+
+            for path in [
+                "/_ts",
+                "/_ts/",
+                "/_ts/api/v1/batch-sync",
+                "/_ts/api/v1/unknown",
+                "/%5Fts/api/v1/unknown",
+                "/%5fts/api/v1/unknown",
+                "/_ts%2Fapi/v1/unknown",
+                "/_ts%2fapi/v1/unknown",
+                "/_ts%252Fapi/v1/unknown",
+                "/%255Fts/api/v1/unknown",
+                "/%5Fts/api/v1/unknown%FF",
+                "/_ts%2Fapi/v1/unknown%FF",
+                "/x/../_ts/api/v1/unknown",
+                "/./_ts/api/v1/unknown",
+                "/x/%2e%2e/_ts/api/v1/unknown",
+                "/x/%2E%2E/_ts/api/v1/unknown",
+                "/x/.%2e/_ts/api/v1/unknown",
+                "/x/y/../../_ts",
+                "//_ts/api/v1/unknown",
+                "///_ts/api/v1/unknown",
+                "/%2F_ts/api/v1/unknown",
+            ] {
+                let response = fixture
+                    .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should answer {path} locally: {error:?}"));
+
+                assert_eq!(
+                    (
+                        response.status(),
+                        response.headers().get(header::CONTENT_TYPE).cloned(),
+                        response.headers().get(header::CACHE_CONTROL).cloned(),
+                    ),
+                    (
+                        StatusCode::NOT_FOUND,
+                        Some(HeaderValue::from_static("application/json")),
+                        Some(HeaderValue::from_static("no-store, private")),
+                    ),
+                    "should answer {path} with a private JSON 404"
+                );
+            }
+            fixture.origin.assert_no_requests();
+        }
+
+        #[tokio::test]
+        async fn trusted_server_namespace_look_alikes_reach_the_publisher_origin() {
+            let fixture = OriginFixture::new(create_test_settings());
+            let paths = ["/_tsx", "/_ts-foo", "/articles/_ts/x", "/%5Ftsx"];
+
+            for path in paths {
+                fixture.reply(
+                    Method::GET,
+                    path,
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("content-type", "text/plain")
+                        .body("served by origin"),
+                );
+                let response = fixture
+                    .buffered(request(Method::GET, path), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should forward {path}: {error:?}"));
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "should answer {path} from the publisher origin"
+                );
+            }
+            assert_eq!(
+                fixture
+                    .origin
+                    .requests()
+                    .iter()
+                    .map(RecordedRequest::method_and_path)
+                    .collect::<Vec<_>>(),
+                paths.map(|path| format!("GET {path}")),
+                "should forward every publisher look-alike to the origin"
+            );
         }
 
         #[tokio::test]
