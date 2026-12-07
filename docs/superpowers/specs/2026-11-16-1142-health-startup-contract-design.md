@@ -1,6 +1,6 @@
 # Cross-adapter health and startup-failure contract
 
-Status: approved liveness/readiness design, implemented locally.
+Status: approved liveness/readiness design, implemented in #1617.
 Issue: [#1142](https://github.com/IABTechLab/trusted-server/issues/1142).
 Source baseline: Trusted Server `1810c763a`; EdgeZero `v0.0.11`, resolved in
 `Cargo.lock` to `87456c708ffe9edf86b3a0f8b06dfd15d60b07b5`.

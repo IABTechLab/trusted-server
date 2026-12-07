@@ -9,7 +9,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 smoke_require_command cargo
 smoke_require_command curl
-smoke_require_python
+smoke_require_command node
 smoke_require_command spin
 smoke_require_command pgrep
 smoke_require_spin_version
@@ -141,20 +141,11 @@ run_case missing-ec "$((BASE_PORT + 3))" "$SPIN_EC_VAR" 503 \
     "resolved secret at \`ec.passphrase\` must not be empty"
 # Preserve the CLI-produced blob and replace only its genuine local KV entry.
 SPIN_DATABASE="$SPIN_WORK/.spin/sqlite_key_value.db"
-ENVELOPE=$(python3 - "$SPIN_DATABASE" <<'PYREAD'
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as connection:
-    value, = connection.execute('SELECT value FROM spin_key_value WHERE store=? AND key=?', ('default', 'trusted_server_config')).fetchone()
-    print(value.decode() if isinstance(value, bytes) else value)
-PYREAD
-)
+ENVELOPE=$(node --disable-warning=ExperimentalWarning "$SMOKE_FIXTURES" \
+    spin-read-envelope "$SPIN_DATABASE")
 write_runtime_envelope() {
-    SMOKE_ENVELOPE="$1" python3 - "$SPIN_DATABASE" <<'PYWRITE'
-import os, sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as connection:
-    cursor = connection.execute('UPDATE spin_key_value SET value=? WHERE store=? AND key=?', (os.environ['SMOKE_ENVELOPE'].encode(), 'default', 'trusted_server_config'))
-    assert cursor.rowcount == 1, 'expected exactly one CLI-produced config entry'
-PYWRITE
+    SMOKE_ENVELOPE="$1" node --disable-warning=ExperimentalWarning "$SMOKE_FIXTURES" \
+        spin-write-envelope "$SPIN_DATABASE"
 }
 INVALID_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" invalid)
 HOSTILE_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" hostile)
