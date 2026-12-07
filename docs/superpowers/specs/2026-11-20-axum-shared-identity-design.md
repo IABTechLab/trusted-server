@@ -16,6 +16,10 @@ Identity cookies are emitted only on eligible HTML navigation or EC route respon
 Adapters supply platform services and call the shared app, without implementing
 `EcKvStore` or invoking lifecycle/identity handlers directly.
 
+> **Update (2026-12-02):** Since PR #1675, a turned-off `/auction` answers
+> `404` before it reads the body. Auction body EIDs are saved only while
+> `[auction].enabled` is on.
+
 ## Existing code and gaps
 
 `ec/app.rs` owns identity state and admin routes, but Axum and Fastly still call
@@ -171,6 +175,10 @@ lifecycle contract; this is an explicit preservation boundary.
   when bidding is disabled and failed EC-route withdrawal acknowledgment.
   Updated native quickstarts to publish the explicit records provider and
   supply the local record data directory; reconciled current support guidance.
+
+  > **Update (2026-12-02):** PR #1675 reverses the disabled-bidding body EID
+  > case. A turned-off `/auction` saves no body EIDs, and those regressions
+  > now assert that.
 
 - Follow-up consumer review found that environment overlays cannot add the
   starter's missing storage provider key. Native quickstarts now require the
