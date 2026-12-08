@@ -554,69 +554,45 @@ mod tests {
     }
 
     #[test]
-    fn reports_a_prebid_opt_out() {
-        let provider = provider(&json!({}));
-        let own = identity_cookie(&json!({
-            "advertising_token": "AgAAAAowntoken",
-            "identity_expires": 1_800_000_000_000_u64,
-        }));
-        let opt_out = prebid_cookie(&json!({
-            "originalToken": { "advertising_token": "AgAAAAoriginaltoken" },
-            "latestToken": "optout",
-        }));
-
-        let header = format!("{own}; {opt_out}");
-
-        let read = provider.read_request_cookies(RequestCookies::new(&header).at(NOW));
-
-        assert!(
-            matches!(read, CookieRead::OptedOut),
-            "should report the opt-out over any token"
-        );
-    }
-
-    #[test]
-    fn reports_an_sdk_opt_out_over_a_fallback_token() {
+    fn uid2_cookie_opt_out_wins_over_live_tokens() {
         let provider = provider(&json!({}));
         let live = identity_cookie(&json!({
             "advertising_token": "AgAAAAowntoken",
             "identity_expires": 1_800_000_000_000_u64,
         }));
-        let opt_out = identity_cookie(&json!({ "status": "optout" }));
+        let sdk_opt_out = identity_cookie(&json!({ "status": "optout" }));
         let fallback = prebid_cookie(&json!({
             "latestToken": {
                 "advertising_token": "AgAAAAlatesttoken",
                 "identity_expires": 1_800_000_000_000_u64,
             },
         }));
-        let header = format!("{live}; {opt_out}; {fallback}");
-
-        let read = provider.read_request_cookies(RequestCookies::new(&header).at(NOW));
-
-        assert!(
-            matches!(read, CookieRead::OptedOut),
-            "should report the SDK opt-out over every token"
-        );
-    }
-
-    #[test]
-    fn reports_an_opt_out_in_a_later_duplicate_cookie() {
-        let provider = provider(&json!({}));
-        let token = prebid_cookie(&json!({
-            "latestToken": {
-                "advertising_token": "AgAAAAlatesttoken",
-                "identity_expires": 1_800_000_000_000_u64,
-            },
+        let prebid_with_original = prebid_cookie(&json!({
+            "originalToken": { "advertising_token": "AgAAAAoriginaltoken" },
+            "latestToken": "optout",
         }));
-        let opt_out = prebid_cookie(&json!({ "latestToken": "optout" }));
-        let header = format!("{token}; {opt_out}");
+        let prebid_opt_out = prebid_cookie(&json!({ "latestToken": "optout" }));
 
-        let read = provider.read_request_cookies(RequestCookies::new(&header).at(NOW));
-
-        assert!(
-            matches!(read, CookieRead::OptedOut),
-            "should see the opt-out in a later cookie of the same name"
-        );
+        for (case, header) in [
+            (
+                "SDK opt-out with live token and fallback",
+                format!("{live}; {sdk_opt_out}; {fallback}"),
+            ),
+            (
+                "Prebid opt-out with original and SDK tokens",
+                format!("{live}; {prebid_with_original}"),
+            ),
+            (
+                "later duplicate Prebid cookie opts out",
+                format!("{fallback}; {prebid_opt_out}"),
+            ),
+        ] {
+            let read = provider.read_request_cookies(RequestCookies::new(&header).at(NOW));
+            assert!(
+                matches!(read, CookieRead::OptedOut),
+                "{case}: should honor explicit opt-out"
+            );
+        }
     }
 
     #[test]
@@ -919,8 +895,10 @@ mod tests {
     }
 
     #[test]
-    fn decrypts_a_refreshed_identity() {
-        let (body, key) = encrypted_reply(&json!({
+    fn uid2_encrypted_refresh_distinguishes_new_identity_and_opt_out() {
+        let provider = refreshing_provider();
+        let headers = HeaderMap::new();
+        let success = json!({
             "status": "success",
             "body": {
                 "advertising_token": "AgAAAArefreshedtoken",
@@ -930,67 +908,65 @@ mod tests {
                 "refresh_expires": 4_700_200_000_000_u64,
                 "refresh_response_key": BASE64.encode([9_u8; 32]),
             },
-        }));
+        });
 
-        let headers = HeaderMap::new();
+        for (case, payload, use_correct_key, success) in [
+            ("refreshed identity", success, true, true),
+            (
+                "explicit opt-out",
+                json!({ "status": "optout" }),
+                true,
+                false,
+            ),
+            ("wrong key", json!({ "status": "optout" }), false, false),
+        ] {
+            let (body, key) = encrypted_reply(&payload);
+            let key = if use_correct_key { key } else { random_key() };
+            let result = provider.parse_response(reply(&body, &key, &headers));
 
-        let outcome = refreshing_provider()
-            .parse_response(reply(&body, &key, &headers))
-            .expect("should parse the reply");
+            if !use_correct_key {
+                assert!(
+                    result.is_err(),
+                    "{case}: should reject a reply that does not decrypt"
+                );
+                continue;
+            }
+            let outcome = result.expect("should parse refresh reply");
+            if !success {
+                assert!(
+                    matches!(outcome, LookupOutcome::OptedOut),
+                    "{case}: should remove stored token"
+                );
+                continue;
+            }
 
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the refreshed token");
-        };
-        let uid = &eids[0].uids[0];
-        assert_eq!(uid.id, "AgAAAArefreshedtoken", "should store the new token");
-        assert!(
-            matches!(uid.expiry, ProviderExpiry::At(at) if at.get() == 4_700_100_000),
-            "should expire at the new identity_expires"
-        );
-        let refresh = uid
-            .refresh
-            .as_ref()
-            .expect("should keep the next refresh state");
-        let state: RefreshState =
-            serde_json::from_str(&refresh.state).expect("should parse the state");
-        assert_eq!(
-            state.token, "next-refresh-token",
-            "should keep the next refresh token"
-        );
-        assert_eq!(
-            state.key,
-            BASE64.encode([9_u8; 32]),
-            "should keep the next key"
-        );
-    }
-
-    #[test]
-    fn reports_an_opt_out_from_the_refresh() {
-        let (body, key) = encrypted_reply(&json!({ "status": "optout" }));
-
-        let headers = HeaderMap::new();
-
-        let outcome = refreshing_provider()
-            .parse_response(reply(&body, &key, &headers))
-            .expect("should parse the reply");
-
-        assert!(
-            matches!(outcome, LookupOutcome::OptedOut),
-            "should remove the stored token on opt-out"
-        );
-    }
-
-    #[test]
-    fn rejects_a_reply_under_another_key() {
-        let (body, _) = encrypted_reply(&json!({ "status": "optout" }));
-
-        let (key, headers) = (random_key(), HeaderMap::new());
-
-        assert!(
-            refreshing_provider()
-                .parse_response(reply(&body, &key, &headers))
-                .is_err(),
-            "should reject a reply that does not decrypt"
-        );
+            let LookupOutcome::Found(eids) = outcome else {
+                panic!("{case}: should find the refreshed token");
+            };
+            let uid = &eids[0].uids[0];
+            assert_eq!(
+                uid.id, "AgAAAArefreshedtoken",
+                "{case}: should store the new token"
+            );
+            assert!(
+                matches!(uid.expiry, ProviderExpiry::At(at) if at.get() == 4_700_100_000),
+                "{case}: should expire at the new identity_expires"
+            );
+            let refresh = uid
+                .refresh
+                .as_ref()
+                .expect("should keep the next refresh state");
+            let state: RefreshState =
+                serde_json::from_str(&refresh.state).expect("should parse the state");
+            assert_eq!(
+                state.token, "next-refresh-token",
+                "{case}: should keep the next refresh token"
+            );
+            assert_eq!(
+                state.key,
+                BASE64.encode([9_u8; 32]),
+                "{case}: should keep the next key"
+            );
+        }
     }
 }

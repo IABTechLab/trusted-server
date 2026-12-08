@@ -859,56 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn omits_gpp_fields_that_exclude_tcf_eu_next_to_gdpr() {
-        // Arrange: GDPR applies, but the governing GPP sections leave out
-        // EU TCF, which a receiver reading gpp_sid as authoritative takes as
-        // "GDPR does not apply".
-        let provider = provider();
-        let consent = ConsentContext {
-            jurisdiction: trusted_server_core::consent::jurisdiction::Jurisdiction::Gdpr,
-            gdpr_applies: true,
-            raw_tc_string: Some("CP_example".to_owned()),
-            raw_gpp_string: Some("DBA_example".to_owned()),
-            gpp_section_ids: Some(vec![7]),
-            ..ConsentContext::default()
-        };
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: None,
-                user_agent: None,
-                referer: None,
-                accept_language: None,
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &[],
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
-        };
-
-        // Act
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("should send JSON");
-
-        // Assert
-        assert_eq!(body["gdpr"], 1, "should send gdpr=1");
-        assert_eq!(
-            body["gdpr_consent"], "CP_example",
-            "should send the TC string"
-        );
-        assert!(
-            body.get("gpp_string").is_none() && body.get("gpp_sid").is_none(),
-            "should omit GPP fields that exclude TCF EU, as the auction does, got {body}"
-        );
-    }
-
-    #[test]
     fn posts_consent_and_network_signals_to_the_partner_url() {
         let provider = provider();
         let consent = ConsentContext {
@@ -916,153 +866,138 @@ mod tests {
             gpp_section_ids: Some(vec![7, 8]),
             ..ConsentContext::default()
         };
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: Some("11.22.33.44".parse().expect("should parse ip")),
-                user_agent: Some("ExampleBrowser/1.0"),
-                referer: Some("https://search.example.org/results?q=news#top"),
-                accept_language: Some("de-DE,de;q=0.9,en;q=0.8"),
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &[],
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
+        let gdpr = ConsentContext {
+            jurisdiction: trusted_server_core::consent::jurisdiction::Jurisdiction::Gdpr,
+            gdpr_applies: true,
+            raw_tc_string: Some("CP_example".to_owned()),
+            raw_gpp_string: Some("DBA_example".to_owned()),
+            gpp_section_ids: Some(vec![7]),
+            ..ConsentContext::default()
         };
+        let default = ConsentContext::default();
+        for (case, consent, ip, metadata, ipv4, ipv6) in [
+            (
+                "IPv4 and US privacy",
+                &consent,
+                Some("11.22.33.44"),
+                true,
+                Some("11.22.33.44"),
+                None,
+            ),
+            (
+                "GDPR with conflicting GPP SID",
+                &gdpr,
+                None,
+                false,
+                None,
+                None,
+            ),
+            ("private IP", &default, Some("10.1.2.3"), false, None, None),
+            (
+                "IPv6",
+                &default,
+                Some("2001:4860::1"),
+                false,
+                None,
+                Some("2001:4860::1"),
+            ),
+        ] {
+            let lookup = LookupInput {
+                ec_id: "ec-example",
+                consent,
+                client: ClientSignals {
+                    ip: ip.map(|ip| ip.parse().expect("should parse IP")),
+                    user_agent: metadata.then_some("ExampleBrowser/1.0"),
+                    referer: metadata.then_some("https://search.example.org/results?q=news#top"),
+                    accept_language: metadata.then_some("de-DE,de;q=0.9,en;q=0.8"),
+                },
+                publisher_domain: "www.example.com",
+                due_sources: &[],
+                current: OwnedEntries::empty(),
+                cookies: RequestCookies::default(),
+                hashed_email: None,
+                now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
+            };
 
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("should send JSON");
+            let request = provider
+                .build_request(&lookup)
+                .expect("should build request");
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).expect("should send JSON");
 
-        assert_eq!(request.method, Method::POST, "should post");
-        assert_eq!(
-            request.url.as_str(),
-            "https://id5.example.com/gs/v2/1234.json",
-            "should call the partner's fetch URL"
-        );
-        assert_eq!(
-            request.headers.get(ORIGIN).map(HeaderValue::as_bytes),
-            Some(&b"https://www.example.com"[..]),
-            "should send the publisher origin"
-        );
-        assert_eq!(
-            request.headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes),
-            Some(&b"application/json; charset=UTF-8"[..]),
-            "should send the documented content type"
-        );
-        assert_eq!(body["partner"], 1234, "should send the partner");
-        assert_eq!(
-            body["provider"], "www.example.com",
-            "should name the publisher as operator by default"
-        );
-        assert_eq!(
-            body["o"], "server-side-fetch-api",
-            "should name the server-side fetch caller"
-        );
-        assert_eq!(
-            body["u"], "https://www.example.com",
-            "should send the publisher origin as the page URL"
-        );
-        assert_eq!(body["top"], 1, "should report the top window");
-        assert_eq!(
-            body["ref"], "https://search.example.org",
-            "should send only the referrer origin"
-        );
-        assert_eq!(
-            body["accept_language"], "de-DE,de;q=0.9,en;q=0.8",
-            "should send the visitor's languages"
-        );
-        assert_eq!(
-            body["v"],
-            env!("CARGO_PKG_VERSION"),
-            "should send the integration version ID5 requires"
-        );
-        for legacy in ["origin", "domain", "ip", "tml", "nbPage"] {
-            assert!(body.get(legacy).is_none(), "should not send `{legacy}`");
+            assert_eq!(request.method, Method::POST, "{case}: should post");
+            assert_eq!(
+                request.url.as_str(),
+                "https://id5.example.com/gs/v2/1234.json",
+                "{case}: should call the partner's fetch URL"
+            );
+            assert_eq!(
+                request.headers.get(ORIGIN).map(HeaderValue::as_bytes),
+                Some(&b"https://www.example.com"[..]),
+                "{case}: should send the publisher origin"
+            );
+            assert_eq!(
+                request.headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes),
+                Some(&b"application/json; charset=UTF-8"[..]),
+                "{case}: should send the documented content type"
+            );
+            assert_eq!(body["partner"], 1234, "{case}: should send the partner");
+            assert_eq!(
+                body["provider"], "www.example.com",
+                "{case}: should name the publisher as operator by default"
+            );
+            assert_eq!(
+                body["o"], "server-side-fetch-api",
+                "{case}: should name the server-side fetch caller"
+            );
+            assert_eq!(
+                body["u"], "https://www.example.com",
+                "{case}: should send the publisher origin as the page URL"
+            );
+            assert_eq!(body["top"], 1, "{case}: should report the top window");
+
+            assert_eq!(
+                body["v"],
+                env!("CARGO_PKG_VERSION"),
+                "{case}: should send the integration version ID5 requires"
+            );
+            for legacy in ["origin", "domain", "ip", "tml", "nbPage"] {
+                assert!(
+                    body.get(legacy).is_none(),
+                    "{case}: should not send `{legacy}`"
+                );
+            }
+            let ts = body["ts"].as_str().expect("should send a ts string");
+            DateTime::parse_from_rfc3339(ts).expect("should send ts as an RFC 3339 timestamp");
+
+            let check = |key, value| {
+                assert_eq!(
+                    body.get(key).and_then(serde_json::Value::as_str),
+                    value,
+                    "{case}: should send {key} only when applicable"
+                );
+                if value.is_none() {
+                    assert!(body.get(key).is_none(), "{case}: should omit {key}");
+                }
+            };
+            assert_eq!(
+                body["gdpr"],
+                u8::from(consent.gdpr_applies),
+                "{case}: should send GDPR signal"
+            );
+            check("gdpr_consent", consent.raw_tc_string.as_deref());
+            check("us_privacy", metadata.then_some("1YNN"));
+            check("gpp_sid", metadata.then_some("7,8"));
+            check("gpp_string", None);
+            check("ipv4", ipv4);
+            check("ipv6", ipv6);
+            check("ua", metadata.then_some("ExampleBrowser/1.0"));
+            check("ref", metadata.then_some("https://search.example.org"));
+            check(
+                "accept_language",
+                metadata.then_some("de-DE,de;q=0.9,en;q=0.8"),
+            );
         }
-        let ts = body["ts"].as_str().expect("should send a ts string");
-        DateTime::parse_from_rfc3339(ts).expect("should send ts as an RFC 3339 timestamp");
-        assert_eq!(body["gdpr"], 0, "should send that GDPR does not apply");
-        assert_eq!(body["us_privacy"], "1YNN", "should send US privacy");
-        assert_eq!(
-            body["gpp_sid"], "7,8",
-            "should send GPP section IDs comma-joined"
-        );
-        assert_eq!(body["ipv4"], "11.22.33.44", "should send the client IPv4");
-        assert_eq!(
-            body["ua"], "ExampleBrowser/1.0",
-            "should send the user agent"
-        );
-    }
-
-    #[test]
-    fn drops_a_private_client_ip() {
-        let provider = provider();
-        let consent = ConsentContext::default();
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: Some("10.1.2.3".parse().expect("should parse ip")),
-                user_agent: None,
-                referer: None,
-                accept_language: None,
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &[],
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
-        };
-
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("should send JSON");
-
-        assert!(body.get("ipv4").is_none(), "should not send a private IP");
-        assert!(
-            body.get("ref").is_none() && body.get("accept_language").is_none(),
-            "should omit headers the visitor did not send"
-        );
-    }
-
-    #[test]
-    fn sends_an_ipv6_address_as_ipv6() {
-        let provider = provider();
-        let consent = ConsentContext::default();
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: Some("2001:4860::1".parse().expect("should parse ip")),
-                user_agent: None,
-                referer: None,
-                accept_language: None,
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &[],
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
-        };
-
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("should send JSON");
-
-        assert!(body.get("ipv4").is_none(), "should not send IPv6 as ipv4");
-        assert_eq!(body["ipv6"], "2001:4860::1", "should send ipv6");
     }
 
     #[test]
@@ -1191,39 +1126,26 @@ mod tests {
     }
 
     #[test]
-    fn reports_an_opt_out_reply() {
+    fn reports_an_opt_out_reply_without_percent_decoding_the_body() {
         let provider = provider();
         let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "universal_uid": "0",
-            "cache_control": { "max_age_sec": 7200 },
-        }))
-        .expect("should encode body");
-
-        let outcome = respond(&*provider, &headers, &body);
-
-        assert!(
-            matches!(outcome, LookupOutcome::OptedOut),
-            "should report an opt-out for a universal_uid of 0"
-        );
-    }
-
-    #[test]
-    fn does_not_percent_decode_an_opt_out_reply() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "universal_uid": "0",
-            "ext": { "note": "a%22b" },
-        }))
-        .expect("should encode body");
-
-        let outcome = respond(&*provider, &headers, &body);
-
-        assert!(
-            matches!(outcome, LookupOutcome::OptedOut),
-            "should read the reply as sent"
-        );
+        for (case, payload) in [
+            (
+                "ordinary response",
+                json!({"universal_uid": "0", "cache_control": { "max_age_sec": 7200 }}),
+            ),
+            (
+                "percent-encoded text within JSON",
+                json!({"universal_uid": "0", "ext": {"note": "a%22b"}}),
+            ),
+        ] {
+            let body = serde_json::to_vec(&payload).expect("should encode body");
+            let outcome = respond(&*provider, &headers, &body);
+            assert!(
+                matches!(outcome, LookupOutcome::OptedOut),
+                "{case}: should honor the reply's explicit opt-out"
+            );
+        }
     }
 
     #[test]
@@ -1443,50 +1365,42 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_configured_partner_reply_from_a_shared_cookie() {
+    fn reads_only_the_configured_partner_reply_from_a_shared_cookie() {
         let provider = provider();
-
-        let uids = read(&*provider, &shared_cookie(&reply_cookie()))
-            .expect("should read the partner's reply");
-
-        assert_eq!(
-            uids.iter().map(|uid| uid.1.as_str()).collect::<Vec<_>>(),
-            vec!["id5-example"],
-            "should read partner 1234's ID, not the top-level reply"
-        );
-    }
-
-    #[test]
-    fn ignores_a_shared_cookie_without_the_configured_partner() {
-        let provider = provider();
-        let cookie = json!({
+        let other = json!({
             "universal_uid": "0",
             "ids": {},
             "pbjs": { "5678": { "universal_uid": "0", "ids": {} } },
         });
-        let header = format!("id5id={cookie}");
-
-        assert!(
-            matches!(
-                provider.read_request_cookies(RequestCookies::new(&header)),
-                CookieRead::Absent
-            ),
-            "should neither read another partner's reply nor its opt-out"
+        let header = shared_cookie(&reply_cookie());
+        let uids = read(&*provider, &header).expect("should read partner 1234's reply");
+        assert_eq!(
+            uids.iter().map(|uid| uid.1.as_str()).collect::<Vec<_>>(),
+            vec!["id5-example"],
+            "matching partner: should ignore the top-level reply"
         );
-    }
 
-    #[test]
-    fn reports_the_configured_partner_opt_out_from_a_shared_cookie() {
-        let provider = provider();
-        let header = shared_cookie(&json!({ "universal_uid": "0", "ids": {} }));
-
-        assert!(
-            matches!(
-                provider.read_request_cookies(RequestCookies::new(&header)),
-                CookieRead::OptedOut
+        for (case, header, opted_out) in [
+            ("other partner opted out", format!("id5id={other}"), false),
+            (
+                "configured partner opted out",
+                shared_cookie(&json!({ "universal_uid": "0", "ids": {} })),
+                true,
             ),
-            "should report partner 1234's opt-out"
-        );
+        ] {
+            let result = provider.read_request_cookies(RequestCookies::new(&header));
+            if opted_out {
+                assert!(
+                    matches!(result, CookieRead::OptedOut),
+                    "{case}: should report the opt-out"
+                );
+            } else {
+                assert!(
+                    matches!(result, CookieRead::Absent),
+                    "{case}: should ignore other partner"
+                );
+            }
+        }
     }
 
     #[test]
