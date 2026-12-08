@@ -247,11 +247,23 @@ from it. See [Route availability](#route-availability).
           "bidder": "example-server-bidder",
           "params": { "placement": "example-placement" }
         }
-      ]
+      ],
+      "bidfloor": 0.5,
+      "bidfloorcur": "USD"
     }
   ]
 }
 ```
+
+`bidfloor` and `bidfloorcur` are optional. A `bidfloor` that is finite, `>= 0`
+and in USD becomes the slot floor: providers receive it as `imp.bidfloor` with
+`bidfloorcur: "USD"`, and winning bids below it are dropped. An absent
+`bidfloorcur` means USD. A negative, NaN, infinite or non-USD floor is ignored
+with a debug log, and the unit is auctioned without one. A `bidfloor` that
+isn't a JSON number, or a `bidfloorcur` that isn't a string, fails parsing like
+any other malformed field. `/auction` doesn't apply the `floor_price` of a
+configured slot with the same ID. See
+[Floor Prices](/guide/auction-orchestration#floor-prices).
 
 **Example:**
 
