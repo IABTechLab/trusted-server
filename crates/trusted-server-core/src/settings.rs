@@ -6756,42 +6756,67 @@ mod tests {
     }
 
     #[test]
-    fn auction_debug_comment_options_deserializes_upstream_verbosity() {
-        let options: AuctionDebugCommentOptions = toml::from_str(r#"verbosity = "upstream""#)
-            .expect("should deserialize upstream verbosity");
-        assert_eq!(options.verbosity, AuctionDebugCommentVerbosity::Upstream);
-    }
+    fn auction_debug_comment_options_deserialize_toml_cases() {
+        enum Expected {
+            Verbosity(AuctionDebugCommentVerbosity),
+            Format(AuctionDebugCommentFormat),
+            Invalid,
+        }
 
-    #[test]
-    fn auction_debug_comment_options_deserializes_pretty_format() {
-        let options: AuctionDebugCommentOptions =
-            toml::from_str(r#"format = "pretty""#).expect("should deserialize pretty format");
-        assert_eq!(options.format, AuctionDebugCommentFormat::Pretty);
-    }
+        let cases = [
+            (
+                "upstream verbosity",
+                r#"verbosity = "upstream""#,
+                Expected::Verbosity(AuctionDebugCommentVerbosity::Upstream),
+            ),
+            (
+                "pretty format",
+                r#"format = "pretty""#,
+                Expected::Format(AuctionDebugCommentFormat::Pretty),
+            ),
+            (
+                "unknown format",
+                r#"format = "expanded""#,
+                Expected::Invalid,
+            ),
+            (
+                "unknown verbosity",
+                r#"verbosity = "everything""#,
+                Expected::Invalid,
+            ),
+            (
+                "misspelled metadata field",
+                r#"metadata_key = ["message"]"#,
+                Expected::Invalid,
+            ),
+        ];
 
-    #[test]
-    fn auction_debug_comment_options_bad_format_fails_config_load() {
-        let result: Result<AuctionDebugCommentOptions, _> =
-            toml::from_str(r#"format = "expanded""#);
-        assert!(
-            result.is_err(),
-            "unrecognized format must fail to deserialize, not silently fall back"
-        );
-    }
-
-    #[test]
-    fn bad_verbosity_string_fails_config_load() {
-        // Deserialize AuctionDebugCommentOptions directly, not a full Settings —
-        // Settings has required fields with no #[serde(default)] (e.g.
-        // `publisher`), so a full-Settings fixture missing them would fail with
-        // "missing field `publisher`" regardless of whether `verbosity` itself
-        // deserialized correctly, testing the wrong thing.
-        let result: Result<AuctionDebugCommentOptions, _> =
-            toml::from_str(r#"verbosity = "everything""#);
-        assert!(
-            result.is_err(),
-            "unrecognized verbosity must fail to deserialize, not silently fall back"
-        );
+        // Deserialize the options directly so a missing required Settings
+        // field cannot mask an invalid option.
+        for (label, input, expected) in cases {
+            let result = toml::from_str::<AuctionDebugCommentOptions>(input);
+            match expected {
+                Expected::Verbosity(expected) => {
+                    let options = result.unwrap_or_else(|err| {
+                        panic!("{label}: should deserialize verbosity, got {err}")
+                    });
+                    assert_eq!(
+                        options.verbosity, expected,
+                        "{label}: should match verbosity"
+                    );
+                }
+                Expected::Format(expected) => {
+                    let options = result.unwrap_or_else(|err| {
+                        panic!("{label}: should deserialize format, got {err}")
+                    });
+                    assert_eq!(options.format, expected, "{label}: should match format");
+                }
+                Expected::Invalid => assert!(
+                    result.is_err(),
+                    "{label}: should fail to deserialize rather than fall back or be ignored"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -6820,16 +6845,6 @@ mod tests {
             settings.debug.auction_html_comment_options.metadata_keys,
             vec!["message".to_string()],
             "normalize should trim before validation runs"
-        );
-    }
-
-    #[test]
-    fn auction_debug_comment_options_unknown_field_fails_config_load() {
-        let result: Result<AuctionDebugCommentOptions, _> =
-            toml::from_str(r#"metadata_key = ["message"]"#);
-        assert!(
-            result.is_err(),
-            "a misspelled field must fail config load, not be silently ignored"
         );
     }
 
@@ -10708,162 +10723,115 @@ source_domain = "partner.example.com"
     }
 
     #[test]
-    fn from_toml_rejects_literal_parameter_template_auth_coverage() {
-        let toml_str = crate_test_settings_str().replace(
-            r#"path = "^/_ts/admin"
+    fn from_toml_rejects_invalid_admin_auth_configuration() {
+        const STATIC_ROUTES: &str =
+            "^/_ts/admin/(keys/rotate|keys/deactivate|ec|eids|cache/purge)$";
+        const ADMIN_PREFIX: &str = "^/_ts/admin";
+        const STRONG_PASSWORD: &str = "strong-test-password";
+        const UNCOVERED_EC: &str = "/_ts/admin/ec/{id}";
+        const PLACEHOLDER_PASSWORD: &str = "placeholder password";
+
+        let cases: &[(_, &[(&str, &str)], _)] = &[
+            (
+                "literal parameter template",
+                &[
+                    (STATIC_ROUTES, STRONG_PASSWORD),
+                    ("^/_ts/admin/ec/[{]id[}]$", STRONG_PASSWORD),
+                ],
+                UNCOVERED_EC,
+            ),
+            (
+                "lowercase IDs only",
+                &[
+                    (STATIC_ROUTES, STRONG_PASSWORD),
+                    (
+                        "^/_ts/admin/ec/[a-f0-9]{64}[.][a-z0-9]{6}$",
+                        STRONG_PASSWORD,
+                    ),
+                ],
+                UNCOVERED_EC,
+            ),
+            // An ID-shaped matcher does not cover the whole dynamic route.
+            (
+                "ID grammar only",
+                &[
+                    (STATIC_ROUTES, STRONG_PASSWORD),
+                    (
+                        "^/_ts/admin/ec/[a-f0-9]{64}[.][A-Za-z0-9]{6}$",
+                        STRONG_PASSWORD,
+                    ),
+                ],
+                UNCOVERED_EC,
+            ),
+            // The prefix probe is not an actual lookup.
+            (
+                "anchored EC prefix",
+                &[
+                    (STATIC_ROUTES, STRONG_PASSWORD),
+                    ("^/_ts/admin/ec/$", STRONG_PASSWORD),
+                ],
+                UNCOVERED_EC,
+            ),
+            // The first matching handler wins, even for IDs not in the probes.
+            (
+                "placeholder on shadowing admin handler",
+                &[
+                    (
+                        "^/_ts/admin/ec/[a-f0-9]{64}[.]zzzzzz$",
+                        "change-me-admin-password",
+                    ),
+                    (ADMIN_PREFIX, STRONG_PASSWORD),
+                ],
+                PLACEHOLDER_PASSWORD,
+            ),
+            (
+                "weak password on non-admin handler",
+                &[(ADMIN_PREFIX, STRONG_PASSWORD), ("^/private", "changeme")],
+                PLACEHOLDER_PASSWORD,
+            ),
+            (
+                "placeholder on admin handler",
+                &[(ADMIN_PREFIX, "changeme")],
+                PLACEHOLDER_PASSWORD,
+            ),
+            (
+                "missing admin handler",
+                &[],
+                "No handler covers admin endpoint",
+            ),
+        ];
+
+        for &(label, handlers, expected) in cases {
+            let toml = if handlers.is_empty() {
+                settings_str_without_admin_handler()
+            } else {
+                let replacement = handlers
+                    .iter()
+                    .map(|(path, password)| {
+                        format!(
+                            r#"path = "{path}"
+            username = "admin"
+            password = "{password}""#
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n            [[handlers]]\n            ");
+                crate_test_settings_str().replace(
+                    r#"path = "^/_ts/admin"
             username = "admin"
             password = "admin-pass""#,
-            r#"path = "^/_ts/admin/(keys/rotate|keys/deactivate|ec|eids|cache/purge)$"
-            username = "admin"
-            password = "strong-test-password"
-
-            [[handlers]]
-            path = "^/_ts/admin/ec/[{]id[}]$"
-            username = "admin"
-            password = "strong-test-password""#,
-        );
-
-        let error = Settings::from_toml(&toml_str)
-            .expect_err("should reject literal parameter-template auth coverage");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("/_ts/admin/ec/{id}"),
-            "should identify the concrete EC route as uncovered, got: {message}"
-        );
-    }
-
-    #[test]
-    fn from_toml_rejects_lowercase_only_dynamic_admin_ec_auth_coverage() {
-        let toml_str = crate_test_settings_str().replace(
-            r#"path = "^/_ts/admin"
-            username = "admin"
-            password = "admin-pass""#,
-            r#"path = "^/_ts/admin/(keys/rotate|keys/deactivate|ec|eids|cache/purge)$"
-            username = "admin"
-            password = "strong-test-password"
-
-            [[handlers]]
-            path = "^/_ts/admin/ec/[a-f0-9]{64}[.][a-z0-9]{6}$"
-            username = "admin"
-            password = "strong-test-password""#,
-        );
-
-        let error = Settings::from_toml(&toml_str)
-            .expect_err("should reject lowercase-only dynamic EC auth coverage");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("/_ts/admin/ec/{id}"),
-            "should identify the mixed-case EC route as uncovered, got: {message}"
-        );
-    }
-
-    #[test]
-    fn from_toml_rejects_placeholder_password_on_shadowing_admin_handler() {
-        // Handler selection is first-match-wins, so a narrow handler placed
-        // ahead of the admin matcher governs the EC IDs it matches. No probe
-        // enumerates those IDs, so the placeholder check cannot be limited to
-        // handlers inferred to cover an admin endpoint.
-        let toml_str = crate_test_settings_str().replace(
-            r#"path = "^/_ts/admin"
-            username = "admin"
-            password = "admin-pass""#,
-            r#"path = "^/_ts/admin/ec/[a-f0-9]{64}[.]zzzzzz$"
-            username = "admin"
-            password = "change-me-admin-password"
-
-            [[handlers]]
-            path = "^/_ts/admin"
-            username = "admin"
-            password = "strong-test-password""#,
-        );
-
-        let error = Settings::from_toml(&toml_str)
-            .expect_err("should reject placeholder password on shadowing admin handler");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("placeholder password"),
-            "should identify the placeholder handler password, got: {message}"
-        );
-    }
-
-    #[test]
-    fn from_toml_rejects_weak_password_on_non_admin_handler() {
-        let toml_str = crate_test_settings_str().replace(
-            r#"path = "^/_ts/admin"
-            username = "admin"
-            password = "admin-pass""#,
-            r#"path = "^/_ts/admin"
-            username = "admin"
-            password = "strong-test-password"
-
-            [[handlers]]
-            path = "^/private"
-            username = "admin"
-            password = "changeme""#,
-        );
-
-        let error = Settings::from_toml(&toml_str)
-            .expect_err("should reject a weak password on any handler");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("placeholder password"),
-            "should identify the weak handler password, got: {message}"
-        );
-    }
-
-    #[test]
-    fn from_toml_rejects_sampled_id_only_dynamic_admin_ec_auth_coverage() {
-        // A handler anchored to the full EC ID grammar still leaves the rest of
-        // the route surface (malformed IDs, which the router accepts and the
-        // admin handler rejects with 400) unauthenticated, so coverage must not
-        // be inferred from ID-shaped samples.
-        let toml_str = crate_test_settings_str().replace(
-            r#"path = "^/_ts/admin"
-            username = "admin"
-            password = "admin-pass""#,
-            r#"path = "^/_ts/admin/(keys/rotate|keys/deactivate|ec|eids|cache/purge)$"
-            username = "admin"
-            password = "strong-test-password"
-
-            [[handlers]]
-            path = "^/_ts/admin/ec/[a-f0-9]{64}[.][A-Za-z0-9]{6}$"
-            username = "admin"
-            password = "strong-test-password""#,
-        );
-
-        let error = Settings::from_toml(&toml_str)
-            .expect_err("should reject ID-sampled dynamic EC auth coverage");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("/_ts/admin/ec/{id}"),
-            "should identify the dynamic EC route as uncovered, got: {message}"
-        );
-    }
-
-    #[test]
-    fn from_toml_rejects_prefix_anchored_admin_ec_auth_coverage() {
-        // `^/_ts/admin/ec/$` matches the prefix probe but no actual lookup.
-        let toml_str = crate_test_settings_str().replace(
-            r#"path = "^/_ts/admin"
-            username = "admin"
-            password = "admin-pass""#,
-            r#"path = "^/_ts/admin/(keys/rotate|keys/deactivate|ec|eids|cache/purge)$"
-            username = "admin"
-            password = "strong-test-password"
-
-            [[handlers]]
-            path = "^/_ts/admin/ec/$"
-            username = "admin"
-            password = "strong-test-password""#,
-        );
-
-        let error = Settings::from_toml(&toml_str)
-            .expect_err("should reject prefix-anchored dynamic EC auth coverage");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("/_ts/admin/ec/{id}"),
-            "should identify the dynamic EC route as uncovered, got: {message}"
-        );
+                    &replacement,
+                )
+            };
+            let Err(error) = Settings::from_toml(&toml) else {
+                panic!("{label}: should reject invalid admin auth configuration");
+            };
+            let message = format!("{error:?}");
+            assert!(
+                message.contains(expected),
+                "{label}: should identify {expected:?}, got {message}"
+            );
+        }
     }
 
     #[test]
@@ -10913,41 +10881,10 @@ source_domain = "partner.example.com"
     }
 
     #[test]
-    fn from_toml_rejects_admin_handler_placeholder_password() {
-        let toml_str = crate_test_settings_str()
-            .replace(r#"password = "admin-pass""#, r#"password = "changeme""#);
-
-        let result = Settings::from_toml(&toml_str);
-        assert!(
-            result.is_err(),
-            "should reject placeholder password on admin handler"
-        );
-        let err = format!("{:?}", result.expect_err("should reject placeholder"));
-        assert!(
-            err.contains("placeholder password"),
-            "error should mention placeholder admin password, got: {err}"
-        );
-    }
-
-    #[test]
     fn from_toml_accepts_non_placeholder_admin_password() {
         let settings = Settings::from_toml(&crate_test_settings_str())
             .expect("should accept non-placeholder admin password");
         assert_eq!(settings.handlers.len(), 2, "should parse handlers");
-    }
-
-    #[test]
-    fn from_toml_rejects_config_without_admin_handler() {
-        let result = Settings::from_toml(&settings_str_without_admin_handler());
-        assert!(
-            result.is_err(),
-            "should reject configuration when admin endpoints are not covered"
-        );
-        let err = format!("{:?}", result.expect_err("should be an error"));
-        assert!(
-            err.contains("No handler covers admin endpoint"),
-            "error should mention uncovered admin endpoints, got: {err}"
-        );
     }
 
     /// Verifies that [`Settings::ADMIN_ENDPOINTS`] stays in sync with the
@@ -11143,81 +11080,10 @@ gam_network_id = "21765378893"
         )
     }
 
-    fn assert_creative_opportunity_slot_config_rejected(slot_body: &str, expected: &str) {
-        let toml = creative_opportunity_settings_toml(slot_body);
-        let err = Settings::from_toml(&toml)
-            .expect_err("should reject malformed creative opportunity slot");
-        assert!(
-            format!("{err:?}").contains(expected),
-            "error should contain {expected:?}, got: {err:?}"
-        );
-    }
-
     #[test]
-    fn settings_rejects_creative_opportunity_slot_without_page_patterns() {
-        assert_creative_opportunity_slot_config_rejected(
-            r#"
-id = "atf"
-page_patterns = []
-formats = [{ width = 300, height = 250 }]
-"#,
-            "must include at least one page pattern",
-        );
-    }
-
-    #[test]
-    fn settings_rejects_creative_opportunity_slot_without_valid_page_patterns() {
-        assert_creative_opportunity_slot_config_rejected(
-            r#"
-id = "atf"
-page_patterns = ["["]
-formats = [{ width = 300, height = 250 }]
-"#,
-            "must include at least one valid page pattern",
-        );
-    }
-
-    #[test]
-    fn settings_rejects_creative_opportunity_slot_without_formats() {
-        assert_creative_opportunity_slot_config_rejected(
-            r#"
-id = "atf"
-page_patterns = ["/"]
-formats = []
-"#,
-            "must include at least one format",
-        );
-    }
-
-    #[test]
-    fn settings_rejects_creative_opportunity_slot_with_zero_dimensions() {
-        assert_creative_opportunity_slot_config_rejected(
-            r#"
-id = "atf"
-page_patterns = ["/"]
-formats = [{ width = 0, height = 250 }]
-"#,
-            "must have positive width and height",
-        );
-    }
-
-    #[test]
-    fn settings_rejects_creative_opportunity_slot_with_empty_gam_unit_path() {
-        assert_creative_opportunity_slot_config_rejected(
-            r#"
-id = "atf"
-gam_unit_path = ""
-page_patterns = ["/"]
-formats = [{ width = 300, height = 250 }]
-"#,
-            "gam_unit_path template must not be empty",
-        );
-    }
-
-    #[test]
-    fn settings_rejects_dynamic_gam_unit_path_over_byte_limit_using_configured_values() {
+    fn settings_rejects_invalid_creative_opportunity_slots() {
         let gam_unit_path = "{network_id}".repeat(10);
-        let slot_body = format!(
+        let oversized_slot = format!(
             r#"
 id = "atf"
 gam_unit_path = "{gam_unit_path}"
@@ -11225,11 +11091,70 @@ page_patterns = ["/"]
 formats = [{{ width = 300, height = 250 }}]
 "#
         );
+        let cases = [
+            (
+                "no page patterns",
+                r#"
+id = "atf"
+page_patterns = []
+formats = [{ width = 300, height = 250 }]
+"#,
+                "must include at least one page pattern",
+            ),
+            (
+                "no valid page patterns",
+                r#"
+id = "atf"
+page_patterns = ["["]
+formats = [{ width = 300, height = 250 }]
+"#,
+                "must include at least one valid page pattern",
+            ),
+            (
+                "no formats",
+                r#"
+id = "atf"
+page_patterns = ["/"]
+formats = []
+"#,
+                "must include at least one format",
+            ),
+            (
+                "zero dimension",
+                r#"
+id = "atf"
+page_patterns = ["/"]
+formats = [{ width = 0, height = 250 }]
+"#,
+                "must have positive width and height",
+            ),
+            (
+                "empty GAM unit path",
+                r#"
+id = "atf"
+gam_unit_path = ""
+page_patterns = ["/"]
+formats = [{ width = 300, height = 250 }]
+"#,
+                "gam_unit_path template must not be empty",
+            ),
+            (
+                "GAM unit path exceeds byte limit after substitution",
+                oversized_slot.as_str(),
+                "must render to at most 100 UTF-8 bytes",
+            ),
+        ];
 
-        assert_creative_opportunity_slot_config_rejected(
-            &slot_body,
-            "must render to at most 100 UTF-8 bytes",
-        );
+        for (label, slot, expected) in cases {
+            let toml = creative_opportunity_settings_toml(slot);
+            let Err(error) = Settings::from_toml(&toml) else {
+                panic!("{label}: should reject the malformed slot");
+            };
+            assert!(
+                format!("{error:?}").contains(expected),
+                "{label}: error should contain {expected:?}, got {error:?}"
+            );
+        }
     }
 
     #[test]
