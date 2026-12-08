@@ -217,27 +217,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalise_lowercases() {
-        assert_eq!(normalise_host("EXAMPLE.COM"), "example.com");
-        assert_eq!(normalise_host("Foo.Example.Com"), "foo.example.com");
-    }
-
-    #[test]
-    fn normalise_strips_ipv6_brackets() {
-        assert_eq!(normalise_host("[::1]"), "::1");
-        assert_eq!(normalise_host("[2001:DB8::1]"), "2001:db8::1");
-    }
-
-    #[test]
-    fn normalise_passthrough_for_plain_hosts() {
-        assert_eq!(normalise_host("test.com"), "test.com");
-        assert_eq!(normalise_host("127.0.0.1"), "127.0.0.1");
-    }
-
-    #[test]
-    fn normalise_trims_trailing_fqdn_dot() {
-        assert_eq!(normalise_host("example.com."), "example.com");
-        assert_eq!(normalise_host("Example.Com."), "example.com");
+    fn normalises_dns_and_ip_spellings() {
+        let cases: &[(&str, &str)] = &[
+            ("EXAMPLE.COM", "example.com"),
+            ("Foo.Example.Com", "foo.example.com"),
+            ("[::1]", "::1"),
+            ("[2001:DB8::1]", "2001:db8::1"),
+            ("test.com", "test.com"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("example.com.", "example.com"),
+            ("Example.Com.", "example.com"),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(
+                normalise_host(input),
+                expected,
+                "{input:?}: should produce the expected result"
+            );
+        }
     }
 }
 
@@ -272,87 +269,47 @@ fn is_allowed(host: &str, suppressed_on_line: &HashSet<String>) -> bool {
 mod allow_check_tests {
     use super::*;
 
-    fn nothing_suppressed() -> HashSet<String> {
-        HashSet::new()
-    }
-
     #[test]
-    fn exact_match_allows() {
-        assert!(is_allowed("api.fastly.com", &nothing_suppressed()));
-        assert!(is_allowed("127.0.0.1", &nothing_suppressed()));
-    }
-
-    #[test]
-    fn exact_only_rejects_subdomain() {
-        // EXACT_HOSTS entries are exact-only: a subdomain of an
-        // exact host is NOT allowed.
-        assert!(!is_allowed("v2.api.fastly.com", &nothing_suppressed()));
-        assert!(!is_allowed(
-            "anything.api.privacy-center.org",
-            &nothing_suppressed()
-        ));
-    }
-
-    #[test]
-    fn subdomain_list_allows_apex_and_subdomains() {
-        assert!(is_allowed("example.com", &nothing_suppressed()));
-        assert!(is_allowed("foo.example.com", &nothing_suppressed()));
-        assert!(is_allowed("a.b.example.com", &nothing_suppressed()));
-        assert!(is_allowed("example.net", &nothing_suppressed()));
-        assert!(is_allowed("assets.example.net", &nothing_suppressed()));
-    }
-
-    #[test]
-    fn lookalike_attack_rejected() {
-        // example.com.evil.com is not a subdomain of example.com.
-        assert!(!is_allowed("example.com.evil.com", &nothing_suppressed()));
-        assert!(!is_allowed("notexample.com", &nothing_suppressed()));
-    }
-
-    #[test]
-    fn reserved_tld_allows() {
-        assert!(is_allowed("testlight.example", &nothing_suppressed()));
-        assert!(is_allowed("something.test", &nothing_suppressed()));
-        assert!(is_allowed("thing.invalid", &nothing_suppressed()));
-        assert!(is_allowed("my.localhost", &nothing_suppressed()));
-    }
-
-    #[test]
-    fn reference_hosts_allowed_everywhere() {
-        assert!(is_allowed("github.com", &nothing_suppressed()));
-        assert!(is_allowed("docs.rs", &nothing_suppressed()));
+    fn allowlist_respects_exact_subdomain_and_reference_rules() {
+        let unsuppressed = HashSet::new();
+        for (host, allowed) in [
+            ("api.fastly.com", true),
+            ("127.0.0.1", true),
+            ("v2.api.fastly.com", false),
+            ("anything.api.privacy-center.org", false),
+            ("example.com", true),
+            ("foo.example.com", true),
+            ("a.b.example.com", true),
+            ("example.net", true),
+            ("assets.example.net", true),
+            ("example.com.evil.com", false),
+            ("notexample.com", false),
+            ("testlight.example", true),
+            ("something.test", true),
+            ("thing.invalid", true),
+            ("my.localhost", true),
+            ("github.com", true),
+            ("docs.rs", true),
+            ("slsa.dev", true),
+            ("spdx.dev", true),
+            ("cli.github.com", true),
+            ("unapproved.slsa.dev", false),
+            ("other.github.com", false),
+            ("test.com", false),
+            ("1.2.3.4", false),
+            ("192.168.1.1", false),
+        ] {
+            assert_eq!(
+                is_allowed(host, &unsuppressed),
+                allowed,
+                "{host}: should enforce the normal allowlist"
+            );
+        }
+        let suppressed = HashSet::from(["evil.com".to_owned()]);
         assert!(
-            is_allowed("slsa.dev", &nothing_suppressed()),
-            "should allow the canonical slsa.dev reference"
+            is_allowed("evil.com", &suppressed),
+            "per-line override: should allow the explicitly suppressed host"
         );
-        assert!(
-            is_allowed("spdx.dev", &nothing_suppressed()),
-            "should allow the canonical spdx.dev reference"
-        );
-        assert!(
-            is_allowed("cli.github.com", &nothing_suppressed()),
-            "should allow the canonical cli.github.com reference"
-        );
-        assert!(
-            !is_allowed("unapproved.slsa.dev", &nothing_suppressed()),
-            "should reject unapproved slsa.dev subdomains"
-        );
-        // But NOT subdomains of REFERENCE_HOSTS (exact-match).
-        assert!(!is_allowed("other.github.com", &nothing_suppressed()));
-    }
-
-    #[test]
-    fn suppression_set_allows() {
-        let mut suppressed = HashSet::new();
-        suppressed.insert("evil.com".to_string());
-        assert!(is_allowed("evil.com", &suppressed));
-    }
-
-    #[test]
-    fn rejects_unrelated_host() {
-        assert!(!is_allowed("test.com", &nothing_suppressed()));
-        assert!(!is_allowed("1.2.3.4", &nothing_suppressed()));
-        assert!(!is_allowed("192.168.1.1", &nothing_suppressed()));
     }
 }
 
@@ -543,71 +500,62 @@ mod absolute_url_tests {
     use super::*;
 
     #[test]
-    fn extracts_plain() {
-        assert_eq!(
-            extract_absolute_hosts("see https://example.com/path here"),
-            vec!["example.com"]
-        );
-    }
-
-    #[test]
-    fn extracts_bracketed_ipv6() {
-        assert_eq!(
-            extract_absolute_hosts("dial http://[::1]:8080/"),
-            vec!["::1"]
-        );
-    }
-
-    #[test]
-    fn extracts_uppercase_normalised() {
-        assert_eq!(
-            extract_absolute_hosts("HTTPS://Example.COM/x"),
-            vec!["example.com"]
-        );
-    }
-
-    #[test]
-    fn percent_encoded_label_is_decoded_not_truncated() {
-        // `%65vil` is `evil`; the authority starts with a percent escape,
-        // so a first-character letter/digit requirement would miss it.
-        assert_eq!(
-            extract_absolute_hosts(r#"const url = "https://%65vil.com/x";"#),
-            vec!["evil.com"]
-        );
-    }
-
-    #[test]
-    fn idna_symbol_does_not_truncate_to_allowlisted_prefix() {
-        // The pile-of-poo is `So`, outside any "host-ish" letter class;
-        // stopping there would report the allowlisted `github.com`.
-        assert_eq!(
-            extract_absolute_hosts("const url = \"https://github.com\u{1F4A9}.com/x\";"),
-            vec!["github.xn--com-md23b.com"]
-        );
-    }
-
-    #[test]
-    fn rejects_dots_only_placeholder() {
-        assert!(extract_absolute_hosts("see https://... for an example").is_empty());
-    }
-
-    #[test]
-    fn handles_punctuation_wrapping() {
-        for s in [
-            "\"https://example.com\",",
-            "(https://example.com)",
-            "<https://example.com>",
-        ] {
-            assert_eq!(extract_absolute_hosts(s), vec!["example.com"], "input: {s}");
+    fn extracts_absolute_hosts_from_source_text() {
+        let cases: &[(&str, &[&str])] = &[
+            ("see https://example.com/path here", &["example.com"]),
+            ("dial http://[::1]:8080/", &["::1"]),
+            ("HTTPS://Example.COM/x", &["example.com"]),
+            (
+                "see [a](https://github.com/x) and [b](https://example.com/y)",
+                &["github.com", "example.com"],
+            ),
+            ("https://example.com:8080/path", &["example.com"]),
+            (r#"{"url": "https:\/\/partner.com\/v1"}"#, &["partner.com"]),
+            ("see https://example.com. Then", &["example.com"]),
+            ("https://example.com:", &["example.com"]),
+            (
+                "const a = \"https://[::ffff:192.0.2.1]/\";",
+                &["::ffff:c000:201"],
+            ),
+            ("https://[::ffff:127.0.0.1]/", &["::ffff:7f00:1"]),
+            (
+                "u('https://service.\u{6d4b}\u{8bd5}').href",
+                &["service.xn--0zwm56d"],
+            ),
+            (
+                "https://service.\u{6d4b}\u{8bd5}/path",
+                &["service.xn--0zwm56d"],
+            ),
+            ("https://github.com%zz/x", &["github.com%zz"]),
+            ("see https://... for an example", &[]),
+            ("\"https://example.com\",", &["example.com"]),
+            ("(https://example.com)", &["example.com"]),
+            ("<https://example.com>", &["example.com"]),
+            (
+                "see [the console](https://example.com) for details",
+                &["example.com"],
+            ),
+            (
+                r#"let hosts = ["https://example.com", "x"];"#,
+                &["example.com"],
+            ),
+            ("let u = \"https://example.com\";", &["example.com"]),
+            (
+                "expect(new URL('https://example.com').href).toBe(x)",
+                &["example.com"],
+            ),
+            (
+                "expect(u('https://example.com')).toBeDefined()",
+                &["example.com"],
+            ),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(
+                extract_absolute_hosts(input),
+                expected,
+                "{input:?}: should produce the expected result"
+            );
         }
-    }
-
-    #[test]
-    fn extracts_multiple_per_line() {
-        assert_eq!(
-            extract_absolute_hosts("see [a](https://github.com/x) and [b](https://example.com/y)"),
-            vec!["github.com", "example.com"]
-        );
     }
 
     /// Regression for the userinfo-bypass: an allowlisted host placed
@@ -630,14 +578,6 @@ mod absolute_url_tests {
         );
     }
 
-    #[test]
-    fn no_userinfo_still_works() {
-        assert_eq!(
-            extract_absolute_hosts("https://example.com:8080/path"),
-            vec!["example.com"]
-        );
-    }
-
     /// The authority must be canonicalised as a whole: every form
     /// below resolves to a host under `evil.com`, and a prefix match
     /// on `github.com` would have let each one through.
@@ -657,6 +597,48 @@ mod absolute_url_tests {
                 "github.com.evil.com",
             ),
             ("https://github.com_evil.com/x", "github.com_evil.com"),
+            (
+                "https://example.com;unapproved.internal/",
+                "example.com;unapproved.internal",
+            ),
+            (
+                "https://example.com,unapproved.internal/",
+                "example.com,unapproved.internal",
+            ),
+            (
+                "https://example.com(unapproved.internal/",
+                "example.com(unapproved.internal",
+            ),
+            (
+                "https://example.com)unapproved.internal/",
+                "example.com)unapproved.internal",
+            ),
+            (
+                "https://github.com!unapproved.internal/path",
+                "github.com!unapproved.internal",
+            ),
+            (
+                "https://github.com$unapproved.internal/path",
+                "github.com$unapproved.internal",
+            ),
+            (
+                "https://github.com&unapproved.internal/path",
+                "github.com&unapproved.internal",
+            ),
+            (
+                "https://github.com=unapproved.internal/path",
+                "github.com=unapproved.internal",
+            ),
+            (
+                "https://github.com*unapproved.internal/path",
+                "github.com*unapproved.internal",
+            ),
+            (r#"const url = "https://%65vil.com/x";"#, "evil.com"),
+            (
+                "const url = \"https://github.com\u{1F4A9}.com/x\";",
+                "github.xn--com-md23b.com",
+            ),
+            ("https://g\u{131}thub.com/x", "xn--gthub-n4a.com"),
         ] {
             assert_eq!(
                 extract_absolute_hosts(input),
@@ -664,38 +646,6 @@ mod absolute_url_tests {
                 "input: {input}"
             );
         }
-    }
-
-    #[test]
-    fn escaped_json_solidus_is_decoded() {
-        assert_eq!(
-            extract_absolute_hosts(r#"{"url": "https:\/\/partner.com\/v1"}"#),
-            vec!["partner.com"]
-        );
-    }
-
-    #[test]
-    fn idna_lookalike_reports_punycode_not_allowlisted_name() {
-        // Dotless i: looks like github.com in many fonts.
-        let hosts = extract_absolute_hosts("https://g\u{131}thub.com/x");
-        assert_eq!(hosts.len(), 1);
-        assert!(
-            hosts[0].starts_with("xn--"),
-            "should be punycode: {hosts:?}"
-        );
-        assert_ne!(hosts[0], "github.com");
-    }
-
-    #[test]
-    fn trailing_dot_and_port_are_dropped() {
-        assert_eq!(
-            extract_absolute_hosts("see https://example.com. Then"),
-            vec!["example.com"]
-        );
-        assert_eq!(
-            extract_absolute_hosts("https://example.com:"),
-            vec!["example.com"]
-        );
     }
 
     /// Regression: the userinfo span must not reach past the end of the
@@ -717,22 +667,6 @@ mod absolute_url_tests {
         assert_eq!(
             extract_absolute_hosts("`https://192.0.2.1`, mail a@example.com"),
             vec!["192.0.2.1"]
-        );
-    }
-
-    /// Regression: an IPv6 literal carrying an embedded IPv4 part is a
-    /// valid non-loopback authority. The bracketed branch excluded `.`
-    /// and the other branch cannot start with `[`, so the whole URL was
-    /// skipped.
-    #[test]
-    fn extracts_ipv6_with_embedded_ipv4() {
-        assert_eq!(
-            extract_absolute_hosts("const a = \"https://[::ffff:192.0.2.1]/\";"),
-            vec!["::ffff:c000:201"]
-        );
-        assert_eq!(
-            extract_absolute_hosts("https://[::ffff:127.0.0.1]/"),
-            vec!["::ffff:7f00:1"]
         );
     }
 
@@ -771,80 +705,6 @@ mod absolute_url_tests {
         );
     }
 
-    /// Regression: `;`, `,`, `(` and `)` are accepted inside a hostname
-    /// by the WHATWG parser, so terminating the authority on them handed
-    /// the allowlist an `example.com` prefix and passed a URL naming a
-    /// host a browser really resolves. (`'` is excluded from this set on
-    /// purpose; see
-    /// [`consecutive_single_quoted_urls_are_all_examined`].)
-    #[test]
-    fn source_punctuation_does_not_truncate_to_allowlisted_prefix() {
-        for (input, expected) in [
-            (
-                "https://example.com;unapproved.internal/",
-                "example.com;unapproved.internal",
-            ),
-            (
-                "https://example.com,unapproved.internal/",
-                "example.com,unapproved.internal",
-            ),
-            (
-                "https://example.com(unapproved.internal/",
-                "example.com(unapproved.internal",
-            ),
-            (
-                "https://example.com)unapproved.internal/",
-                "example.com)unapproved.internal",
-            ),
-        ] {
-            assert_eq!(
-                extract_absolute_hosts(input),
-                vec![expected],
-                "input: {input}"
-            );
-        }
-    }
-
-    /// A multi-byte host must survive extraction and canonicalisation
-    /// intact, whether or not the URL sits in a quoted string. IDNA makes
-    /// multi-byte authorities reachable rather than theoretical, and the
-    /// trimming and stripping helpers operate on byte slices.
-    #[test]
-    fn multibyte_hosts_survive_extraction() {
-        assert_eq!(
-            extract_absolute_hosts("u('https://service.\u{6d4b}\u{8bd5}').href"),
-            vec!["service.xn--0zwm56d"]
-        );
-        // A multi-byte label with no quote at all.
-        assert_eq!(
-            extract_absolute_hosts("https://service.\u{6d4b}\u{8bd5}/path"),
-            vec!["service.xn--0zwm56d"]
-        );
-    }
-
-    /// The same characters trailing a URL are source punctuation, not
-    /// host, and must not be reported as part of it. These are the
-    /// shapes that a full-repo scan turned up.
-    #[test]
-    fn trailing_source_punctuation_is_not_part_of_the_host() {
-        for input in [
-            // Markdown link.
-            "see [the console](https://example.com) for details",
-            // List and statement separators.
-            r#"let hosts = ["https://example.com", "x"];"#,
-            "let u = \"https://example.com\";",
-            // Single-quoted string, then more code on the same line.
-            "expect(new URL('https://example.com').href).toBe(x)",
-            "expect(u('https://example.com')).toBeDefined()",
-        ] {
-            assert_eq!(
-                extract_absolute_hosts(input),
-                vec!["example.com"],
-                "input: {input}"
-            );
-        }
-    }
-
     /// A `$` or `*` that opens source interpolation or a config
     /// wildcard is not part of the host, but one inside the authority
     /// still is -- otherwise trimming would reopen the prefix bypass.
@@ -872,52 +732,6 @@ mod absolute_url_tests {
         assert_eq!(
             extract_absolute_hosts("https://github.com*unapproved.internal/path"),
             vec!["github.com*unapproved.internal"]
-        );
-    }
-
-    /// Regression: `!`, `$`, `&`, `=`, and `*` are accepted inside a
-    /// hostname by the WHATWG parser, so terminating the authority on
-    /// them handed the allowlist a `github.com` prefix and passed a URL
-    /// naming a host a browser really resolves.
-    #[test]
-    fn url_valid_punctuation_does_not_truncate_to_allowlisted_prefix() {
-        for (input, expected) in [
-            (
-                "https://github.com!unapproved.internal/path",
-                "github.com!unapproved.internal",
-            ),
-            (
-                "https://github.com$unapproved.internal/path",
-                "github.com$unapproved.internal",
-            ),
-            (
-                "https://github.com&unapproved.internal/path",
-                "github.com&unapproved.internal",
-            ),
-            (
-                "https://github.com=unapproved.internal/path",
-                "github.com=unapproved.internal",
-            ),
-            (
-                "https://github.com*unapproved.internal/path",
-                "github.com*unapproved.internal",
-            ),
-        ] {
-            assert_eq!(
-                extract_absolute_hosts(input),
-                vec![expected],
-                "input: {input}"
-            );
-        }
-    }
-
-    #[test]
-    fn unparseable_authority_is_reported_as_written() {
-        // A dangling percent sign is rejected by the host parser; the
-        // raw authority is reported instead of a trimmed prefix.
-        assert_eq!(
-            extract_absolute_hosts("https://github.com%zz/x"),
-            vec!["github.com%zz"]
         );
     }
 }
@@ -1009,58 +823,35 @@ mod protocol_relative_tests {
     use super::*;
 
     #[test]
-    fn extracts_after_quote() {
-        assert_eq!(
-            extract_protocol_relative_hosts("src=\"//www.googletagmanager.com/gtm.js\""),
-            vec!["www.googletagmanager.com"]
-        );
-    }
-
-    #[test]
-    fn extracts_after_start_of_line() {
-        assert_eq!(
-            extract_protocol_relative_hosts("//cdn.example.evil/foo"),
-            vec!["cdn.example.evil"]
-        );
-    }
-
-    #[test]
-    fn extracts_template_literal_backtick() {
-        assert_eq!(
-            extract_protocol_relative_hosts("`//cdn.example.evil/${path}`"),
-            vec!["cdn.example.evil"]
-        );
-    }
-
-    #[test]
-    fn extracts_json_object_value() {
-        assert_eq!(
-            extract_protocol_relative_hosts("{\"src\": \"//cdn.example.evil/x\"}"),
-            vec!["cdn.example.evil"]
-        );
-    }
-
-    #[test]
-    fn does_not_match_colon_prefix() {
-        // http://foo.com — // is preceded by ':', NOT in the boundary class.
-        assert!(extract_protocol_relative_hosts("http://foo.com/x").is_empty());
-    }
-
-    #[test]
-    fn percent_encoded_dots_do_not_backtrack_to_prefix() {
-        // A trailing `\.[A-Za-z]{2,}` anchor would backtrack past the
-        // encoded dots and report the allowlisted `github.com`.
-        assert_eq!(
-            extract_protocol_relative_hosts(r#"const url = "//github.com%2eevil%2ecom/x";"#),
-            vec!["github.com.evil.com"]
-        );
-    }
-
-    #[test]
-    fn does_not_match_code_comment_divider() {
-        // The trailing TLD-like constraint (.{2,}) filters this out;
-        // "comment text" has no dotted-suffix.
-        assert!(extract_protocol_relative_hosts("// comment text").is_empty());
+    fn extracts_protocol_relative_hosts_from_source_text() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "src=\"//www.googletagmanager.com/gtm.js\"",
+                &["www.googletagmanager.com"],
+            ),
+            ("//cdn.example.evil/foo", &["cdn.example.evil"]),
+            ("`//cdn.example.evil/${path}`", &["cdn.example.evil"]),
+            ("{\"src\": \"//cdn.example.evil/x\"}", &["cdn.example.evil"]),
+            (
+                "src=\"//example.com;unapproved.internal/x\"",
+                &["example.com;unapproved.internal"],
+            ),
+            ("see [cdn](//cdn.example.evil) here", &["cdn.example.evil"]),
+            ("//support@test.com", &["test.com"]),
+            (
+                r#"{"src": "\/\/cdn.example.evil\/x"}"#,
+                &["cdn.example.evil"],
+            ),
+            ("http://foo.com/x", &[]),
+            ("// comment text", &[]),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(
+                extract_protocol_relative_hosts(input),
+                expected,
+                "{input:?}: should produce the expected result"
+            );
+        }
     }
 
     /// Regression: protocol-relative URLs naming an address literal
@@ -1111,53 +902,6 @@ mod protocol_relative_tests {
         );
     }
 
-    /// The prefix bypass must stay closed on protocol-relative URLs
-    /// too, while trailing punctuation is still excluded from the host.
-    #[test]
-    fn source_punctuation_is_handled_on_protocol_relative_urls() {
-        assert_eq!(
-            extract_protocol_relative_hosts("src=\"//example.com;unapproved.internal/x\""),
-            vec!["example.com;unapproved.internal"]
-        );
-        assert_eq!(
-            extract_protocol_relative_hosts("see [cdn](//cdn.example.evil) here"),
-            vec!["cdn.example.evil"]
-        );
-    }
-
-    /// Regression: the userinfo span must stop at the end of the URL's
-    /// own source string rather than consuming a later email field.
-    #[test]
-    fn userinfo_does_not_cross_source_string_boundary() {
-        assert_eq!(
-            extract_protocol_relative_hosts(r#"{"src":"//192.0.2.1","email":"a@example.com"}"#),
-            vec!["192.0.2.1"]
-        );
-    }
-
-    /// Regression for the userinfo-bypass on protocol-relative URLs.
-    #[test]
-    fn userinfo_bypass_extracts_real_host() {
-        assert_eq!(
-            extract_protocol_relative_hosts("src=\"//github.com@evil.example/x\""),
-            vec!["evil.example"]
-        );
-    }
-
-    /// Documents an accepted limitation: a `//email@domain` token in
-    /// a code comment is indistinguishable from a protocol-relative
-    /// URL with userinfo, and so is reported. Preserving the
-    /// userinfo-bypass protection (above) is the higher-priority
-    /// constraint; users can suppress per-line with
-    /// `// allow-domain: domain.com` when the email is intentional.
-    #[test]
-    fn comment_style_email_is_flagged_by_design() {
-        assert_eq!(
-            extract_protocol_relative_hosts("//support@test.com"),
-            vec!["test.com"]
-        );
-    }
-
     #[test]
     fn lookalike_authorities_are_canonicalised_not_prefix_matched() {
         for (input, expected) in [
@@ -1167,6 +911,15 @@ mod protocol_relative_tests {
                 "github.com.evil.com",
             ),
             ("src=\"//github.com_evil.com/x\"", "github.com_evil.com"),
+            (
+                r#"const url = "//github.com%2eevil%2ecom/x";"#,
+                "github.com.evil.com",
+            ),
+            (
+                r#"{"src":"//192.0.2.1","email":"a@example.com"}"#,
+                "192.0.2.1",
+            ),
+            ("src=\"//github.com@evil.example/x\"", "evil.example"),
         ] {
             assert_eq!(
                 extract_protocol_relative_hosts(input),
@@ -1174,14 +927,6 @@ mod protocol_relative_tests {
                 "input: {input}"
             );
         }
-    }
-
-    #[test]
-    fn escaped_json_solidus_is_decoded() {
-        assert_eq!(
-            extract_protocol_relative_hosts(r#"{"src": "\/\/cdn.example.evil\/x"}"#),
-            vec!["cdn.example.evil"]
-        );
     }
 }
 
@@ -1230,71 +975,37 @@ fn parse_suppression_marker(line: &str) -> LineSuppression {
 mod suppression_tests {
     use super::*;
 
-    fn parse(line: &str) -> HashSet<String> {
-        parse_suppression_marker(line).suppressed
-    }
-
     #[test]
-    fn single_host_after_slash_comment() {
-        let got = parse("let x = \"https://evil.com\"; // allow-domain: evil.com");
-        let expected: HashSet<String> = ["evil.com".to_string()].into_iter().collect();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn html_comment_form_with_trailing_space() {
-        // Captured group includes trailing space before --> ; trim handles it.
-        let got = parse("<!-- allow-domain: test.com   -->");
-        let expected: HashSet<String> = ["test.com".to_string()].into_iter().collect();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn hash_comment_form() {
-        let got = parse("upstream = \"https://evil.com\"  # allow-domain: evil.com");
-        let expected: HashSet<String> = ["evil.com".to_string()].into_iter().collect();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn multi_host_with_whitespace() {
-        let got = parse("// allow-domain: a.com ,  b.com , c.com");
-        let expected: HashSet<String> = ["a.com", "b.com", "c.com"]
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn bypass_attempt_url_path_lookalike_not_suppressed() {
-        // 'allow-domain' inside a URL path is NOT a comment.
-        let got = parse("fetch(\"https://evil.com/allow-domain\")");
-        assert!(
-            got.is_empty(),
-            "URL-path content must not suppress: {got:?}"
-        );
-    }
-
-    #[test]
-    fn bypass_attempt_pathological_host_named_allow_domain() {
-        // https://allow-domain:8080/path — the // is preceded by ':',
-        // not whitespace/SOL, so the marker anchor fails.
-        let got = parse("let x = \"https://allow-domain:8080/path\";");
-        assert!(
-            got.is_empty(),
-            "pathological host must not suppress: {got:?}"
-        );
-    }
-
-    #[test]
-    fn bracketed_ipv6_marker_matches_extracted_host() {
-        // Extracted IPv6 hosts have their brackets stripped by
-        // `normalise_host`; the marker must apply the same
-        // normalisation so the entries match.
-        let got = parse("fetch(\"https://[2001:db8::1]/x\") // allow-domain: [2001:db8::1]");
-        let expected: HashSet<String> = ["2001:db8::1".to_string()].into_iter().collect();
-        assert_eq!(got, expected);
+    fn parses_only_comment_based_suppression_markers() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                r#"let x = "https://evil.com"; // allow-domain: evil.com"#,
+                &["evil.com"],
+            ),
+            ("<!-- allow-domain: test.com   -->", &["test.com"]),
+            (
+                r#"upstream = "https://evil.com"  # allow-domain: evil.com"#,
+                &["evil.com"],
+            ),
+            (
+                "// allow-domain: a.com ,  b.com , c.com",
+                &["a.com", "b.com", "c.com"],
+            ),
+            (r#"fetch("https://evil.com/allow-domain")"#, &[]),
+            (r#"let x = "https://allow-domain:8080/path";"#, &[]),
+            (
+                r#"fetch("https://[2001:db8::1]/x") // allow-domain: [2001:db8::1]"#,
+                &["2001:db8::1"],
+            ),
+        ];
+        for &(line, hosts) in cases {
+            let expected: HashSet<_> = hosts.iter().map(|host| (*host).to_owned()).collect();
+            assert_eq!(
+                parse_suppression_marker(line).suppressed,
+                expected,
+                "{line:?}: should parse the expected suppressions"
+            );
+        }
     }
 }
 
@@ -1372,129 +1083,89 @@ pub fn scan_line(line: &str) -> LineScanOutcome {
 mod scan_line_tests {
     use super::*;
 
-    fn hosts(line: &str) -> Vec<String> {
-        scan_line(line)
+    fn hosts(outcome: LineScanOutcome) -> Vec<String> {
+        outcome
             .violations
             .into_iter()
-            .map(|v| v.host)
+            .map(|violation| violation.host)
             .collect()
     }
 
     #[test]
-    fn allowed_passes_clean() {
-        for line in [
-            "see https://example.com",
-            "see https://foo.example.com",
-            "see https://api.privacy-center.org",
-            "dial http://127.0.0.1:8080/",
-            "see https://github.com/x/y",
-            "see https://testlight.example",
-            "//www.googletagmanager.com/gtm.js",
-        ] {
-            assert!(hosts(line).is_empty(), "should be clean: {line}");
+    fn scan_line_reports_each_unapproved_host_once_in_source_order() {
+        let cases: &[(&str, &[&str])] = &[
+            ("see https://example.com", &[]),
+            ("see https://foo.example.com", &[]),
+            ("see https://api.privacy-center.org", &[]),
+            ("dial http://127.0.0.1:8080/", &[]),
+            ("see https://github.com/x/y", &[]),
+            ("see https://testlight.example", &[]),
+            ("//www.googletagmanager.com/gtm.js", &[]),
+            ("see https://test.com", &["test.com"]),
+            ("see https://partner.com", &["partner.com"]),
+            (
+                r#"<a href="https://test.com">x</a><a href="https://partner.com">y</a>"#,
+                &["test.com", "partner.com"],
+            ),
+            (
+                r#"<a href="https://test.com">https://test.com</a>"#,
+                &["test.com"],
+            ),
+            (r#"fetch("https://evil.com/allow-domain")"#, &["evil.com"]),
+        ];
+        for &(line, expected) in cases {
+            assert_eq!(
+                hosts(scan_line(line)),
+                expected,
+                "{line:?}: should report exactly the unapproved hosts"
+            );
         }
     }
 
     #[test]
-    fn disallowed_reports() {
-        assert_eq!(hosts("see https://test.com"), vec!["test.com"]);
-        assert_eq!(hosts("see https://partner.com"), vec!["partner.com"]);
-    }
-
-    #[test]
-    fn suppression_with_correct_host_passes() {
-        let out = scan_line("https://evil.com // allow-domain: evil.com");
-        assert!(out.violations.is_empty());
-        assert!(out.unused_suppressions.is_empty());
-    }
-
-    #[test]
-    fn suppression_with_wrong_host_still_reports_and_warns() {
-        let out = scan_line("https://evil.com // allow-domain: other.com");
-        assert_eq!(
-            out.violations
-                .into_iter()
-                .map(|v| v.host)
-                .collect::<Vec<_>>(),
-            vec!["evil.com"]
-        );
-        assert_eq!(
-            out.unused_suppressions,
-            vec!["other.com"],
-            "other.com was listed but never appeared on the line"
-        );
-    }
-
-    #[test]
-    fn multi_host_suppression_applied_to_violations() {
-        let out = scan_line(
-            "x = \"https://evil.com\"; y = \"https://bad.org\"; \
-             // allow-domain: evil.com, bad.org",
-        );
-        assert!(
-            out.violations.is_empty(),
-            "both hosts should be suppressed: {out:?}"
-        );
-        assert!(out.unused_suppressions.is_empty());
-    }
-
-    #[test]
-    fn multi_host_suppression_partial_match_warns_for_unused() {
-        let out = scan_line("\"https://evil.com\" // allow-domain: evil.com, ghost.com");
-        assert!(out.violations.is_empty(), "evil.com should be suppressed");
-        assert_eq!(out.unused_suppressions, vec!["ghost.com"]);
-    }
-
-    #[test]
-    fn jsdoc_star_suppression_form() {
-        let out = scan_line(" * fetch(\"https://evil.com\") * allow-domain: evil.com");
-        assert!(
-            out.violations.is_empty(),
-            "jsdoc-style suppression should apply: {out:?}"
-        );
-    }
-
-    #[test]
-    fn multiple_disallowed_on_one_line() {
-        let got = hosts("<a href=\"https://test.com\">x</a><a href=\"https://partner.com\">y</a>");
-        assert_eq!(got, vec!["test.com", "partner.com"]);
-    }
-
-    #[test]
-    fn duplicate_host_on_one_line_reported_once() {
-        // An `href` plus the visible URL on the same line — the host
-        // appears twice but is one logical violation.
-        let got = hosts("<a href=\"https://test.com\">https://test.com</a>");
-        assert_eq!(got, vec!["test.com"]);
-    }
-
-    #[test]
-    fn bypass_attempt_reports() {
-        // fetch("https://evil.com/allow-domain") — substring inside URL,
-        // not a comment, so suppression does NOT apply.
-        assert_eq!(
-            hosts("fetch(\"https://evil.com/allow-domain\")"),
-            vec!["evil.com"]
-        );
-    }
-
-    #[test]
-    fn unused_warning_only_when_marker_present() {
-        let out = scan_line("see https://example.com");
-        assert!(out.unused_suppressions.is_empty());
-    }
-
-    #[test]
-    fn unused_warning_fires_for_already_allowed_listed_host() {
-        // example.com is extracted but already allowed → would never
-        // have been a violation → the marker entry was unnecessary.
-        let out = scan_line("see https://example.com // allow-domain: example.com");
-        assert!(out.violations.is_empty(), "example.com is already allowed");
-        assert_eq!(
-            out.unused_suppressions,
-            vec!["example.com"],
-            "marker listed an already-allowed host; it suppresses nothing"
-        );
+    fn scan_line_honors_matching_markers_and_warns_on_unused_hosts() {
+        type Hosts<'a> = &'a [&'a str];
+        let cases: &[(&str, Hosts<'_>, Hosts<'_>)] = &[
+            ("https://evil.com // allow-domain: evil.com", &[], &[]),
+            (
+                "https://evil.com // allow-domain: other.com",
+                &["evil.com"],
+                &["other.com"],
+            ),
+            (
+                r#"x = "https://evil.com"; y = "https://bad.org"; // allow-domain: evil.com, bad.org"#,
+                &[],
+                &[],
+            ),
+            (
+                r#""https://evil.com" // allow-domain: evil.com, ghost.com"#,
+                &[],
+                &["ghost.com"],
+            ),
+            (
+                r#" * fetch("https://evil.com") * allow-domain: evil.com"#,
+                &[],
+                &[],
+            ),
+            ("see https://example.com", &[], &[]),
+            (
+                "see https://example.com // allow-domain: example.com",
+                &[],
+                &["example.com"],
+            ),
+        ];
+        for &(line, expected, unused) in cases {
+            let outcome = scan_line(line);
+            assert_eq!(
+                outcome.unused_suppressions, unused,
+                "{line:?}: should warn only about unused marker entries"
+            );
+            assert_eq!(
+                hosts(outcome),
+                expected,
+                "{line:?}: should report every unsuppressed violation"
+            );
+        }
     }
 }
 
@@ -1949,62 +1620,99 @@ mod staged_added_lines_tests {
     use crate::commands::dev::lint::test_support;
 
     #[test]
-    fn reports_added_line_with_new_side_line_number() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(temp.path().join("a.rs"), "alpha\nbeta\ngamma\n")
-            .expect("should write initial file");
-        test_support::stage_all(&repo);
-        test_support::commit_all(&repo, "initial");
+    fn staged_diff_reports_only_added_lines_at_their_new_locations() {
+        struct Case {
+            label: &'static str,
+            before: &'static [(&'static str, &'static str)],
+            remove: &'static [&'static str],
+            write: &'static [(&'static str, &'static str)],
+            expected: &'static [(&'static str, usize, &'static str)],
+        }
+        const VIOLATION: &str = "let bad = \"https://test.com\";\n";
+        const SHARED: &str = "fn shared() {}\nfn also_shared() {}\nfn third() {}\n";
+        for case in [
+            Case {
+                label: "inserted line",
+                before: &[("a.rs", "alpha\nbeta\ngamma\n")],
+                remove: &[],
+                write: &[("a.rs", "alpha\nNEW LINE\nbeta\ngamma\n")],
+                expected: &[("a.rs", 2, "NEW LINE")],
+            },
+            Case {
+                label: "pure rename",
+                before: &[("old.rs", VIOLATION)],
+                remove: &["old.rs"],
+                write: &[("new.rs", VIOLATION)],
+                expected: &[],
+            },
+            Case {
+                label: "rename and edit",
+                before: &[("old.rs", SHARED)],
+                remove: &["old.rs"],
+                write: &[(
+                    "new.rs",
+                    "fn shared() {}\nfn also_shared() {}\nfn third() {}\nlet added = 1;\n",
+                )],
+                expected: &[("new.rs", 4, "let added = 1;")],
+            },
+            Case {
+                label: "deletion",
+                before: &[("doomed.rs", VIOLATION), ("keep.rs", "let ok = 1;\n")],
+                remove: &["doomed.rs"],
+                write: &[],
+                expected: &[],
+            },
+            Case {
+                label: "unrelated edit",
+                before: &[("legacy.rs", "let pre_existing = \"https://test.com\";\n")],
+                remove: &[],
+                write: &[("new.rs", "let ok = 1;\n")],
+                expected: &[("new.rs", 1, "let ok = 1;")],
+            },
+            Case {
+                label: "multiple hunks",
+                before: &[("a.rs", "alpha\nbeta\ngamma\ndelta\nepsilon\n")],
+                remove: &[],
+                write: &[(
+                    "a.rs",
+                    "alpha\nNEW_EARLY\nbeta\ngamma\ndelta\nNEW_LATE\nepsilon\n",
+                )],
+                expected: &[("a.rs", 2, "NEW_EARLY"), ("a.rs", 6, "NEW_LATE")],
+            },
+        ] {
+            let temp = tempfile::tempdir().expect("should create tempdir");
+            let repo = test_support::init_repo(temp.path());
+            for (path, content) in case.before {
+                fs::write(temp.path().join(path), content).expect("should write original file");
+            }
+            test_support::stage_all(&repo);
+            test_support::commit_all(&repo, "initial");
+            for path in case.remove {
+                fs::remove_file(temp.path().join(path)).expect("should remove staged file");
+            }
+            for (path, content) in case.write {
+                fs::write(temp.path().join(path), content).expect("should write changed file");
+            }
+            test_support::stage_all(&repo);
 
-        fs::write(temp.path().join("a.rs"), "alpha\nNEW LINE\nbeta\ngamma\n")
-            .expect("should write modification");
-        test_support::stage_all(&repo);
+            let lines = staged_added_lines(temp.path()).expect("should collect staged lines");
+            let added: Vec<_> = lines
+                .iter()
+                .map(|line| {
+                    (
+                        line.path.to_str().expect("should use test filename"),
+                        line.line_no,
+                        line.content.as_str(),
+                    )
+                })
+                .collect();
 
-        let lines = staged_added_lines(temp.path()).expect("should collect staged lines");
-        let added: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                (
-                    l.path.to_string_lossy().into_owned(),
-                    l.line_no,
-                    l.content.clone(),
-                )
-            })
-            .collect();
-
-        assert_eq!(added, vec![("a.rs".to_string(), 2, "NEW LINE".to_string())]);
-    }
-
-    /// Regression for the rename bug: a pure rename (same blob OID,
-    /// new path) must NOT report every line of the file as added. The
-    /// previous map-walk implementation hit (None, Some(new)) for the
-    /// renamed path and diffed against an empty blob.
-    #[test]
-    fn pure_rename_yields_no_added_lines() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(
-            temp.path().join("old.rs"),
-            "let bad = \"https://test.com\";\n",
-        )
-        .expect("should write old file");
-        test_support::stage_all(&repo);
-        test_support::commit_all(&repo, "initial");
-
-        fs::remove_file(temp.path().join("old.rs")).expect("should remove old");
-        fs::write(
-            temp.path().join("new.rs"),
-            "let bad = \"https://test.com\";\n",
-        )
-        .expect("should write new file");
-        test_support::stage_all(&repo);
-
-        let lines = staged_added_lines(temp.path()).expect("should collect staged lines");
-        assert!(
-            lines.is_empty(),
-            "pure rename should add no lines, got: {lines:?}"
-        );
+            assert_eq!(
+                added, case.expected,
+                "{}: should report exact added lines",
+                case.label
+            );
+        }
     }
 
     /// A pure rename out of an unscanned path (`.txt`) into a scanned
@@ -2036,126 +1744,6 @@ mod staged_added_lines_tests {
             added,
             vec![(PathBuf::from("src/endpoint.ts"), 1)],
             "every line of the newly in-scope file should be reported"
-        );
-    }
-
-    /// A rename + edit reports ONLY the truly added lines, not every
-    /// line of the renamed file. Relies on gix similarity-based rename
-    /// detection pairing `old.rs` ↔ `new.rs`.
-    #[test]
-    fn rename_with_edit_reports_only_added_lines() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(
-            temp.path().join("old.rs"),
-            "fn shared() {}\nfn also_shared() {}\nfn third() {}\n",
-        )
-        .expect("should write old file");
-        test_support::stage_all(&repo);
-        test_support::commit_all(&repo, "initial");
-
-        fs::remove_file(temp.path().join("old.rs")).expect("should remove old");
-        fs::write(
-            temp.path().join("new.rs"),
-            "fn shared() {}\nfn also_shared() {}\nfn third() {}\nlet added = 1;\n",
-        )
-        .expect("should write new file");
-        test_support::stage_all(&repo);
-
-        let lines = staged_added_lines(temp.path()).expect("should collect staged lines");
-        let texts: Vec<_> = lines.iter().map(|l| l.content.clone()).collect();
-        assert_eq!(
-            texts,
-            vec!["let added = 1;"],
-            "rename+edit should report only the new line, got: {lines:?}"
-        );
-    }
-
-    /// A deletion adds no lines.
-    #[test]
-    fn deletion_yields_no_added_lines() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(
-            temp.path().join("doomed.rs"),
-            "let bad = \"https://test.com\";\n",
-        )
-        .expect("should write file");
-        fs::write(temp.path().join("keep.rs"), "let ok = 1;\n").expect("should write keep");
-        test_support::stage_all(&repo);
-        test_support::commit_all(&repo, "initial");
-
-        fs::remove_file(temp.path().join("doomed.rs")).expect("should remove doomed");
-        test_support::stage_all(&repo);
-
-        let lines = staged_added_lines(temp.path()).expect("should collect staged lines");
-        assert!(
-            lines.is_empty(),
-            "deletion should add no lines, got: {lines:?}"
-        );
-    }
-
-    /// Existing committed violations must NOT be reported as staged —
-    /// only the lines added in this staging round count.
-    #[test]
-    fn existing_committed_violation_with_unrelated_change_is_not_reported() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(
-            temp.path().join("legacy.rs"),
-            "let pre_existing = \"https://test.com\";\n",
-        )
-        .expect("should write legacy file");
-        test_support::stage_all(&repo);
-        test_support::commit_all(&repo, "commit pre-existing violation");
-
-        // Stage an unrelated, clean change in a different file. The
-        // pre-existing violation in legacy.rs must not appear in the
-        // staged diff.
-        fs::write(temp.path().join("new.rs"), "let ok = 1;\n").expect("should write new");
-        test_support::stage_all(&repo);
-
-        let lines = staged_added_lines(temp.path()).expect("should collect staged lines");
-        let texts: Vec<_> = lines.iter().map(|l| l.content.clone()).collect();
-        assert_eq!(
-            texts,
-            vec!["let ok = 1;"],
-            "only the newly staged line should appear, got: {lines:?}"
-        );
-    }
-
-    /// Multiple non-contiguous added regions in the same file must all
-    /// be reported with correct new-side line numbers.
-    #[test]
-    fn multi_hunk_same_file_reports_each_added_line() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(
-            temp.path().join("a.rs"),
-            "alpha\nbeta\ngamma\ndelta\nepsilon\n",
-        )
-        .expect("should write initial");
-        test_support::stage_all(&repo);
-        test_support::commit_all(&repo, "initial");
-
-        // Insertion between alpha+beta (line 2) AND between delta+epsilon
-        // (line 6 after the first insertion). Two non-adjacent hunks.
-        fs::write(
-            temp.path().join("a.rs"),
-            "alpha\nNEW_EARLY\nbeta\ngamma\ndelta\nNEW_LATE\nepsilon\n",
-        )
-        .expect("should write multi-hunk modification");
-        test_support::stage_all(&repo);
-
-        let lines = staged_added_lines(temp.path()).expect("should collect staged lines");
-        let pairs: Vec<_> = lines
-            .iter()
-            .map(|l| (l.line_no, l.content.clone()))
-            .collect();
-        assert_eq!(
-            pairs,
-            vec![(2, "NEW_EARLY".to_string()), (6, "NEW_LATE".to_string())],
-            "should report both hunks with correct new-side line numbers, got: {lines:?}"
         );
     }
 
@@ -2251,6 +1839,8 @@ mod staged_added_lines_tests {
 
 #[cfg(test)]
 mod changed_vs_tests {
+    use gix::refs::transaction::{Change, RefEdit, RefLog};
+
     use super::*;
     use crate::commands::dev::lint::test_support;
 
@@ -2278,19 +1868,65 @@ mod changed_vs_tests {
     }
 
     #[test]
-    fn reports_lines_added_by_feature_branch() {
+    fn resolves_base_references_to_the_same_feature_diff() {
         let temp = two_branch_fixture();
-        let lines = changed_vs_added_lines(temp.path(), "main")
-            .expect("should compute changed-vs added lines");
-        let added: Vec<_> = lines
-            .iter()
-            .map(|l| (l.line_no, l.content.clone()))
-            .collect();
-        assert_eq!(
-            added,
-            vec![(2, "let bad = \"https://test.com\";".to_string())],
-            "should report only the line the feature branch added"
+        let repo = gix::open(temp.path()).expect("should open repo");
+        let main_id = repo
+            .find_reference("refs/heads/main")
+            .expect("should find main")
+            .peel_to_id()
+            .expect("should peel main")
+            .detach();
+        let assert_feature_diff = |case: &str, reference: &str| {
+            let lines = changed_vs_added_lines(temp.path(), reference)
+                .unwrap_or_else(|error| panic!("{case}: should resolve reference: {error:?}"));
+            let added: Vec<_> = lines
+                .iter()
+                .map(|line| (line.line_no, line.content.as_str()))
+                .collect();
+            assert_eq!(
+                added,
+                [(2, "let bad = \"https://test.com\";")],
+                "{case}: should report only the feature branch line"
+            );
+        };
+
+        for (case, reference) in [
+            ("named branch", "main".to_owned()),
+            ("object ID", main_id.to_string()),
+            ("revision expression", "HEAD~1".to_owned()),
+        ] {
+            assert_feature_diff(case, &reference);
+        }
+
+        let error = changed_vs_added_lines(temp.path(), "no-such-ref")
+            .expect_err("should reject unknown ref");
+        assert!(
+            matches!(error.current_context(), DomainsLintError::Reference(_)),
+            "unknown ref: should report the resolution error"
         );
+
+        // With the local ref removed, the same name must find the remote-tracking ref.
+        repo.reference(
+            "refs/remotes/origin/main",
+            main_id,
+            gix::refs::transaction::PreviousValue::Any,
+            "seed remote-tracking ref",
+        )
+        .expect("should create remote-tracking ref");
+
+        let delete = RefEdit {
+            change: Change::Delete {
+                expected: gix::refs::transaction::PreviousValue::Any,
+                log: RefLog::AndReference,
+            },
+            name: "refs/heads/main".try_into().expect("valid ref name"),
+            deref: false,
+        };
+        repo.edit_reference(delete)
+            .expect("should delete refs/heads/main");
+
+        assert_feature_diff("remote tracking fallback", "main");
     }
 
     /// The scope-boundary rename rule applies to `--changed-vs` too: a
@@ -2322,81 +1958,6 @@ mod changed_vs_tests {
             .expect("should compute changed-vs added lines");
         let added: Vec<_> = lines.iter().map(|l| (l.path.clone(), l.line_no)).collect();
         assert_eq!(added, vec![(PathBuf::from("endpoint.ts"), 1)]);
-    }
-
-    /// Raw object ids and revision expressions resolve through the
-    /// revspec fallback, after the named-ref ladder.
-    #[test]
-    fn resolves_object_ids_and_revision_expressions() {
-        let temp = two_branch_fixture();
-        let repo = gix::open(temp.path()).expect("should open repo");
-        let main_id = repo
-            .find_reference("refs/heads/main")
-            .expect("main should exist")
-            .peel_to_id()
-            .expect("main should peel")
-            .detach();
-        let expected = changed_vs_added_lines(temp.path(), "main")
-            .expect("should resolve by name")
-            .len();
-        assert_eq!(expected, 1);
-
-        for spec in [main_id.to_string(), "HEAD~1".to_string()] {
-            let lines = changed_vs_added_lines(temp.path(), &spec)
-                .unwrap_or_else(|e| panic!("`{spec}` should resolve: {e:?}"));
-            assert_eq!(lines.len(), expected, "spec `{spec}` should match `main`");
-        }
-        let err = changed_vs_added_lines(temp.path(), "no-such-ref")
-            .expect_err("an unknown name still fails");
-        assert!(matches!(
-            err.current_context(),
-            DomainsLintError::Reference(_)
-        ));
-    }
-
-    #[test]
-    fn resolves_via_remote_tracking_ref_fallback() {
-        let temp = two_branch_fixture();
-        let repo = gix::open(temp.path()).expect("should open repo");
-
-        // Move refs/heads/main → refs/remotes/origin/main so the
-        // bare name "main" only resolves via the fallback chain.
-        let main_id = repo
-            .find_reference("refs/heads/main")
-            .expect("refs/heads/main should exist")
-            .peel_to_id()
-            .expect("should peel main")
-            .detach();
-        repo.reference(
-            "refs/remotes/origin/main",
-            main_id,
-            gix::refs::transaction::PreviousValue::Any,
-            "seed remote-tracking ref",
-        )
-        .expect("should create remote-tracking ref");
-
-        use gix::refs::transaction::{Change, RefEdit, RefLog};
-        let delete = RefEdit {
-            change: Change::Delete {
-                expected: gix::refs::transaction::PreviousValue::Any,
-                log: RefLog::AndReference,
-            },
-            name: "refs/heads/main".try_into().expect("valid ref name"),
-            deref: false,
-        };
-        repo.edit_reference(delete)
-            .expect("should delete refs/heads/main");
-
-        // resolve_base_ref must now fall through to
-        // refs/remotes/origin/main.
-        let lines = changed_vs_added_lines(temp.path(), "main")
-            .expect("should resolve via remote-tracking fallback");
-        assert_eq!(
-            lines.len(),
-            1,
-            "fallback resolution should still find the feature change"
-        );
-        assert!(lines[0].content.contains("https://test.com"));
     }
 }
 
@@ -2508,49 +2069,27 @@ mod full_repo_tests {
     fn scans_tracked_file_lines() {
         let temp = tempfile::tempdir().expect("should create tempdir");
         let repo = test_support::init_repo(temp.path());
-        fs::write(temp.path().join("a.rs"), "one\ntwo\nthree\n").expect("should write file");
-        test_support::stage_all(&repo);
-
-        let lines = full_repo_lines(temp.path()).expect("should scan repo");
-        let texts: Vec<_> = lines.iter().map(|l| l.content.clone()).collect();
-        assert_eq!(texts, vec!["one", "two", "three"]);
-    }
-
-    /// The collector resolves the repository from a nested subdirectory
-    /// via `gix::discover`, so `ts dev lint domains` works when run from
-    /// anywhere inside the checkout, not only the repo root.
-    #[test]
-    fn discovers_repo_from_nested_subdirectory() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(temp.path().join("a.rs"), "one\ntwo\n").expect("should write file");
-        test_support::stage_all(&repo);
         let nested = temp.path().join("crates/trusted-server-cli/src");
         fs::create_dir_all(&nested).expect("should create nested dir");
-
-        let lines = full_repo_lines(&nested).expect("should discover repo from a subdirectory");
-        let texts: Vec<_> = lines.iter().map(|l| l.content.clone()).collect();
-        assert_eq!(texts, vec!["one", "two"]);
-    }
-
-    /// Case 1: a tracked file removed from the working tree is
-    /// skipped, not a hard error.
-    #[test]
-    fn skips_tracked_but_missing_file() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(temp.path().join("a.rs"), "kept\n").expect("should write a");
-        fs::write(temp.path().join("gone.rs"), "removed\n").expect("should write gone");
+        fs::write(temp.path().join("a.rs"), "one\ntwo\nthree\n").expect("should write text file");
+        fs::write(temp.path().join("gone.rs"), "removed\n").expect("should write file to remove");
+        fs::write(temp.path().join("data.json"), b"{\"x\":\xff\xfe}")
+            .expect("should write invalid UTF-8 file");
         test_support::stage_all(&repo);
-        fs::remove_file(temp.path().join("gone.rs")).expect("should remove gone");
+        fs::remove_file(temp.path().join("gone.rs")).expect("should remove a tracked file");
 
-        let lines = full_repo_lines(temp.path()).expect("should scan repo despite missing file");
-        let texts: Vec<_> = lines.iter().map(|l| l.content.clone()).collect();
-        assert_eq!(
-            texts,
-            vec!["kept"],
-            "missing file is skipped, kept file scanned"
-        );
+        for (case, cwd) in [
+            ("repository root", temp.path()),
+            ("nested cwd", nested.as_path()),
+        ] {
+            let lines = full_repo_lines(cwd).expect("should scan despite missing and binary files");
+            let texts: Vec<_> = lines.iter().map(|line| line.content.as_str()).collect();
+            assert_eq!(
+                texts,
+                ["one", "two", "three"],
+                "{case}: should return only readable tracked text"
+            );
+        }
     }
 
     /// Case 2: a tracked path that became a symlink is skipped.
@@ -2573,27 +2112,6 @@ mod full_repo_tests {
         let texts: Vec<_> = lines.iter().map(|l| l.content.clone()).collect();
         assert_eq!(texts, vec!["real"], "symlink is skipped, real file scanned");
     }
-
-    /// Case 5: a binary file is skipped, not a hard error.
-    #[test]
-    fn skips_binary_file() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        fs::write(temp.path().join("text.rs"), "hello\n").expect("should write text");
-        // 0xff 0xfe is not a valid UTF-8 sequence — read_to_string
-        // rejects it with ErrorKind::InvalidData. (A NUL byte would
-        // NOT work: NUL is valid UTF-8.)
-        fs::write(temp.path().join("data.json"), b"{\"x\":\xff\xfe}").expect("should write binary");
-        test_support::stage_all(&repo);
-
-        let lines = full_repo_lines(temp.path()).expect("should scan repo despite binary file");
-        let texts: Vec<_> = lines.iter().map(|l| l.content.clone()).collect();
-        assert_eq!(
-            texts,
-            vec!["hello"],
-            "binary file is skipped, text file scanned"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2601,71 +2119,86 @@ mod path_is_scanned_tests {
     use super::*;
 
     #[test]
-    fn scanned_paths() {
-        for p in [
-            "foo.rs",
-            "foo.html",
-            "foo.css",
-            "Dockerfile",
-            "Dockerfile.prod",
-            "crates/trusted-server-core/src/html_processor.test.html",
-            "crates/js/lib/src/core/templates/iframe.html",
-            ".env.dev",
-            "crates/integration-tests/fixtures/frameworks/nextjs/app/page.tsx",
-            "crates/integration-tests/fixtures/frameworks/nextjs/Dockerfile",
-            "crates/integration-tests/fixtures/frameworks/wordpress/Dockerfile",
-            "README.md",
-            "CHANGELOG.md",
-            "CONTRIBUTING.md",
-            "docs/guide/onboarding.md",
-            "docs/superpowers/specs/unrelated-design.md",
-            "docs/superpowers/plans/unrelated-plan.md",
-            "README.MD",
-            "config.JSON",
-            "App.TSX",
+    fn path_scope_distinguishes_sources_from_exclusions() {
+        for (path, scanned) in [
+            ("foo.rs", true),
+            ("foo.html", true),
+            ("foo.css", true),
+            ("Dockerfile", true),
+            ("Dockerfile.prod", true),
+            (
+                "crates/trusted-server-core/src/html_processor.test.html",
+                true,
+            ),
+            ("crates/js/lib/src/core/templates/iframe.html", true),
+            (".env.dev", true),
+            (
+                "crates/integration-tests/fixtures/frameworks/nextjs/app/page.tsx",
+                true,
+            ),
+            (
+                "crates/integration-tests/fixtures/frameworks/nextjs/Dockerfile",
+                true,
+            ),
+            (
+                "crates/integration-tests/fixtures/frameworks/wordpress/Dockerfile",
+                true,
+            ),
+            ("README.md", true),
+            ("CHANGELOG.md", true),
+            ("CONTRIBUTING.md", true),
+            ("docs/guide/onboarding.md", true),
+            ("docs/superpowers/specs/unrelated-design.md", true),
+            ("docs/superpowers/plans/unrelated-plan.md", true),
+            ("README.MD", true),
+            ("config.JSON", true),
+            ("App.TSX", true),
+            (
+                "crates/trusted-server-core/src/integrations/nextjs/fixtures/inlined-data-escaped.html",
+                false,
+            ),
+            (
+                "crates/trusted-server-core/src/integrations/google_tag_manager/fixtures/captured.html",
+                false,
+            ),
+            ("node_modules/foo.js", false),
+            (".worktrees/x/y.rs", false),
+            (".claude/worktrees/x/y.rs", false),
+            ("package-lock.json", false),
+            ("PACKAGE-LOCK.JSON", false),
+            ("pnpm-lock.yaml", false),
+            ("Cargo.lock", false),
+            (
+                "crates/trusted-server-cli/src/commands/dev/lint/domains.rs",
+                false,
+            ),
+            ("crates/trusted-server-cli/tests/lint_domains_cli.rs", false),
+            (
+                "docs/superpowers/specs/2026-05-18-check-domains-design.md",
+                false,
+            ),
+            (
+                "docs/superpowers/plans/2026-05-18-ts-dev-lint-domains.md",
+                false,
+            ),
+            ("foo.markdown", false),
+            ("target/debug/build.rs", false),
+            ("image.png", false),
+            (
+                "/Users/anyone/checkout/crates/trusted-server-cli/src/commands/dev/lint/domains.rs",
+                false,
+            ),
+            (
+                "crates/notrusted-server-cli/src/commands/dev/lint/domains.rs",
+                true,
+            ),
         ] {
-            assert!(path_is_scanned(p), "should be scanned: {p}");
+            assert_eq!(
+                path_is_scanned(path),
+                scanned,
+                "{path}: should apply scope using whole path components"
+            );
         }
-    }
-
-    #[test]
-    fn not_scanned_paths() {
-        for p in [
-            "crates/trusted-server-core/src/integrations/nextjs/fixtures/inlined-data-escaped.html",
-            "crates/trusted-server-core/src/integrations/google_tag_manager/fixtures/captured.html",
-            "node_modules/foo.js",
-            ".worktrees/x/y.rs",
-            ".claude/worktrees/x/y.rs",
-            "package-lock.json",
-            "PACKAGE-LOCK.JSON",
-            "pnpm-lock.yaml",
-            "Cargo.lock",
-            "crates/trusted-server-cli/src/commands/dev/lint/domains.rs",
-            "crates/trusted-server-cli/tests/lint_domains_cli.rs",
-            "docs/superpowers/specs/2026-05-18-check-domains-design.md",
-            "docs/superpowers/plans/2026-05-18-ts-dev-lint-domains.md",
-            "foo.markdown",
-            "target/debug/build.rs",
-            "image.png",
-        ] {
-            assert!(!path_is_scanned(p), "should NOT be scanned: {p}");
-        }
-    }
-
-    /// An explicit absolute path pointing at the linter's own source
-    /// must still self-exclude — the bare-string check in the old
-    /// implementation only matched the repo-relative spelling.
-    #[test]
-    fn self_excludes_via_absolute_path_suffix() {
-        assert!(!path_is_scanned(
-            "/Users/anyone/checkout/crates/trusted-server-cli/src/commands/dev/lint/domains.rs"
-        ));
-        // False-positive guard: a path that merely contains the
-        // suffix as a substring (no component boundary) must still
-        // be scanned.
-        assert!(path_is_scanned(
-            "crates/notrusted-server-cli/src/commands/dev/lint/domains.rs"
-        ));
     }
 }
 
@@ -2774,6 +2307,37 @@ mod policy_path_tests {
             plain,
             "should fold `..` mid-path"
         );
+        for (case, path, suffix, scanned) in [
+            (
+                "path separators",
+                "/repo/node_modules/pkg.js",
+                "node_modules/pkg.js",
+                false,
+            ),
+            (
+                "excluded path outside a repo",
+                "/nowhere/target/build.rs",
+                "target/build.rs",
+                false,
+            ),
+            (
+                "included path outside a repo",
+                "/nowhere/src/lib.rs",
+                "src/lib.rs",
+                true,
+            ),
+        ] {
+            let output = policy_path(Path::new(path));
+            assert!(
+                output.contains(suffix),
+                "{case}: should retain slash-separated suffix, got {output}"
+            );
+            assert_eq!(
+                path_is_scanned(&output),
+                scanned,
+                "{case}: should apply path scope"
+            );
+        }
     }
 
     /// A `..` with nothing to cancel against has to survive: dropping
@@ -2788,27 +2352,6 @@ mod policy_path_tests {
             lexically_normalise(Path::new("a/../../b.rs")),
             Path::new("../b.rs")
         );
-    }
-
-    /// The result feeds [`path_is_scanned`], which splits components on
-    /// `/`, so the separator must be `/` regardless of platform.
-    #[test]
-    fn uses_slash_separators() {
-        let out = policy_path(Path::new("/repo/node_modules/pkg.js"));
-        assert!(out.contains("node_modules/pkg.js"), "should use `/`: {out}");
-        assert!(!path_is_scanned(&out), "should stay excluded: {out}");
-    }
-
-    /// A path outside any worktree keeps its absolutised spelling, and
-    /// component-based exclusions still apply to it.
-    #[test]
-    fn absolute_path_outside_a_repo_is_still_scoped() {
-        assert!(!path_is_scanned(&policy_path(Path::new(
-            "/nowhere/target/build.rs"
-        ))));
-        assert!(path_is_scanned(&policy_path(Path::new(
-            "/nowhere/src/lib.rs"
-        ))));
     }
 }
 
@@ -2893,31 +2436,22 @@ mod explicit_path_tests {
         let file = temp.path().join("a.rs");
         fs::write(&file, "one\ntwo\n").expect("should write file");
 
-        let lines = explicit_path_lines(&[file]).expect("should scan named file");
+        let excluded_extension = temp.path().join("image.png");
+        fs::write(&excluded_extension, "not really a png")
+            .expect("should write excluded extension");
+        let dependencies = temp.path().join("node_modules");
+        fs::create_dir(&dependencies).expect("should create excluded directory");
+        let excluded_path = dependencies.join("pkg.js");
+        fs::write(&excluded_path, "let x = 1;\n").expect("should write excluded path");
+
+        let lines = explicit_path_lines(&[file, excluded_extension, excluded_path])
+            .expect("should scan named files and skip both exclusions");
         let texts: Vec<_> = lines.iter().map(|l| l.content.clone()).collect();
-        assert_eq!(texts, vec!["one", "two"]);
-    }
-
-    #[test]
-    fn skips_excluded_extension() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let file = temp.path().join("image.png");
-        fs::write(&file, "not really a png").expect("should write file");
-
-        let lines = explicit_path_lines(&[file]).expect("should skip excluded extension");
-        assert!(lines.is_empty(), "excluded extension yields no lines");
-    }
-
-    #[test]
-    fn skips_excluded_path() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let dir = temp.path().join("node_modules");
-        fs::create_dir(&dir).expect("should create node_modules");
-        let file = dir.join("pkg.js");
-        fs::write(&file, "let x = 1;\n").expect("should write file");
-
-        let lines = explicit_path_lines(&[file]).expect("should skip node_modules path");
-        assert!(lines.is_empty(), "node_modules path yields no lines");
+        assert_eq!(
+            texts,
+            ["one", "two"],
+            "should return only the named Rust lines"
+        );
     }
 
     #[cfg(unix)]
@@ -3013,53 +2547,44 @@ mod redact_userinfo_tests {
     use super::*;
 
     #[test]
-    fn masks_absolute_and_protocol_relative_userinfo() {
-        assert_eq!(
-            redact_userinfo("AUTH=https://user:pa55word@partner.com/v1"),
-            "AUTH=https://<redacted>@partner.com/v1"
-        );
-        assert_eq!(
-            redact_userinfo("src=\"//token@cdn.example.evil/x\""),
-            "src=\"//<redacted>@cdn.example.evil/x\""
-        );
-    }
-
-    /// Regression: the span must stop at the end of the URL's own
-    /// source string. The broad pattern reached through
-    /// `","email":"someone@` and masked an unrelated source field.
-    #[test]
-    fn leaves_unrelated_fields_after_the_url_intact() {
-        let line = r#"{"url":"https://evil.internal/x","email":"someone@example.com"}"#;
-        assert_eq!(redact_userinfo(line), line);
-    }
-
-    #[test]
-    fn masks_userinfo_behind_escaped_soliduses() {
-        // The extraction paths unescape `\/` before finding a host, so
-        // the redactor has to see these as URLs too; otherwise the JSON
-        // report echoes a credential the linter itself flagged.
-        assert_eq!(
-            redact_userinfo(r#"{"url":"https:\/\/user:fake-password@partner.com/v1"}"#),
-            r#"{"url":"https:\/\/<redacted>@partner.com/v1"}"#
-        );
-        assert_eq!(
-            redact_userinfo(r#"{"src":"\/\/token@cdn.example.evil/x"}"#),
-            r#"{"src":"\/\/<redacted>@cdn.example.evil/x"}"#
-        );
-    }
-
-    #[test]
-    fn masks_userinfo_with_mixed_slash_escaping() {
-        assert_eq!(
-            redact_userinfo(r#"{"url":"https:\//user:fake-password@partner.com"}"#),
-            r#"{"url":"https:\//<redacted>@partner.com"}"#
-        );
-    }
-
-    #[test]
-    fn leaves_lines_without_userinfo_untouched() {
-        let line = "API_URL=https://partner.com/v1 // see docs@example";
-        assert_eq!(redact_userinfo(line), line);
+    fn redacts_userinfo_without_touching_adjacent_fields() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "AUTH=https://user:pa55word@partner.com/v1",
+                "AUTH=https://<redacted>@partner.com/v1",
+            ),
+            (
+                "src=\"//token@cdn.example.evil/x\"",
+                "src=\"//<redacted>@cdn.example.evil/x\"",
+            ),
+            (
+                r#"{"url":"https:\/\/user:fake-password@partner.com/v1"}"#,
+                r#"{"url":"https:\/\/<redacted>@partner.com/v1"}"#,
+            ),
+            (
+                r#"{"src":"\/\/token@cdn.example.evil/x"}"#,
+                r#"{"src":"\/\/<redacted>@cdn.example.evil/x"}"#,
+            ),
+            (
+                r#"{"url":"https:\//user:fake-password@partner.com"}"#,
+                r#"{"url":"https:\//<redacted>@partner.com"}"#,
+            ),
+            (
+                r#"{"url":"https://evil.internal/x","email":"someone@example.com"}"#,
+                r#"{"url":"https://evil.internal/x","email":"someone@example.com"}"#,
+            ),
+            (
+                "API_URL=https://partner.com/v1 // see docs@example",
+                "API_URL=https://partner.com/v1 // see docs@example",
+            ),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(
+                redact_userinfo(input),
+                expected,
+                "{input:?}: should produce the expected result"
+            );
+        }
     }
 }
 
