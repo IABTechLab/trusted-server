@@ -2548,7 +2548,7 @@ mod tests {
         for (case, origin) in [
             (
                 "rejects cdn origin outside privacy mgmt domain",
-                "http://169.254.169.254",
+                "http://169.254.169.254", // allow-domain: 169.254.169.254
             ),
             (
                 "rejects cdn origin with non http scheme",
@@ -2556,7 +2556,7 @@ mod tests {
             ),
             (
                 "rejects cdn origin with different subdomain",
-                "https://cdn-eu.privacy-mgmt.com",
+                "https://cdn-eu.privacy-mgmt.com", // allow-domain: cdn-eu.privacy-mgmt.com
             ),
             (
                 "rejects cdn origin with path",

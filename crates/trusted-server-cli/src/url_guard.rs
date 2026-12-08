@@ -57,7 +57,7 @@ mod tests {
             ("remote HTTP hostname", "http://example.com/article", false),
             (
                 "remote HTTP address",
-                "http://192.0.2.10:8080/article",
+                "http://192.0.2.10:8080/article", // allow-domain: 192.0.2.10
                 false,
             ),
             ("HTTP IPv4 loopback", "http://127.0.0.1:8080/article", true),

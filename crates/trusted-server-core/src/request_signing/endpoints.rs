@@ -1131,7 +1131,7 @@ mod tests {
         let request = || {
             build_request(
                 Method::GET,
-                "https://test.com/.well-known/trusted-server.json",
+                "https://test.com/.well-known/trusted-server.json", // allow-domain: test.com
                 None,
             )
         };

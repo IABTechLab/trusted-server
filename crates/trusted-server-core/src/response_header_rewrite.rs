@@ -613,7 +613,7 @@ mod tests {
                 "http://127.0.0.1:8301/landing.html",
                 Some("http://127.0.0.1:3031/landing.html"),
             ),
-            ("longer port", "http://127.0.0.1:83010/landing.html", None),
+            ("longer port", "http://127.0.0.1:83010/landing.html", None), // allow-domain: 127.0.0.1:83010
             ("absent port", "http://127.0.0.1/landing.html", None),
         ] {
             assert_eq!(

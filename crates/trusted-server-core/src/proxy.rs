@@ -7958,7 +7958,7 @@ mod tests {
         let mut settings = create_test_settings();
         settings.proxy.allowed_domains = vec!["allowed.com".to_string()];
 
-        let target = "https://blocked.com/pixel.gif";
+        let target = "https://blocked.com/pixel.gif"; // allow-domain: blocked.com
         let token = compute_encrypted_sha256_token(&settings, target);
         let url = format!(
             "https://edge.example/first-party/proxy?tsurl={}&tstoken={}",

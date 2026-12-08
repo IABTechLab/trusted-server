@@ -1482,9 +1482,9 @@ mod tests {
             ("wildcard custom host", "https://*.attacker.example", false),
             (
                 "wildcard vendor host",
-                "https://*.googletagmanager.com",
+                "https://*.googletagmanager.com", // allow-domain: googletagmanager.com
                 false,
-            ), // allow-domain: googletagmanager.com
+            ),
             ("password", "https://user:password@tags.example.com", false),
             ("username", "https://user@tags.example.com", false),
             ("fragment", "https://tags.example.com#f", false),

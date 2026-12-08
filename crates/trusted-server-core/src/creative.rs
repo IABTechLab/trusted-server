@@ -1908,7 +1908,7 @@ mod tests {
                 "{case}: should ignore the configured public origin: {out}"
             );
             assert!(
-                !out.contains("https://test-publisher.com/first-party/proxy"),
+                !out.contains("https://test-publisher.com/first-party/proxy"), // allow-domain: test-publisher.com
                 "{case}: should not fall back to the configured publisher domain: {out}"
             );
             assert!(

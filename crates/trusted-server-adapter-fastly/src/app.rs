@@ -5718,12 +5718,12 @@ mod tests {
         for (case, target, expected) in [
             (
                 "EIDs",
-                "https://test-publisher.com/_ts/admin/eids".to_owned(),
+                "https://test-publisher.com/_ts/admin/eids".to_owned(), // allow-domain: test-publisher.com
                 StatusCode::OK,
             ),
             (
                 "EC record",
-                format!("https://test-publisher.com/_ts/admin/ec/{ec_id}"),
+                format!("https://test-publisher.com/_ts/admin/ec/{ec_id}"), // allow-domain: test-publisher.com
                 StatusCode::NOT_IMPLEMENTED,
             ),
         ] {

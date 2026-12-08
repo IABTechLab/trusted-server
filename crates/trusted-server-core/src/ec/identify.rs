@@ -609,16 +609,16 @@ mod tests {
         for (case, origin, expected) in [
             (
                 "publisher subdomain",
-                Some("https://www.test-publisher.com"),
+                Some("https://www.test-publisher.com"), // allow-domain: www.test-publisher.com
                 "allowed",
             ),
             ("different host", Some("https://evil.example"), "denied"),
             (
                 "mixed case",
-                Some("https://Foo.test-publisher.com"),
+                Some("https://Foo.test-publisher.com"), // allow-domain: foo.test-publisher.com
                 "denied",
             ),
-            ("non-HTTPS", Some("http://www.test-publisher.com"), "denied"),
+            ("non-HTTPS", Some("http://www.test-publisher.com"), "denied"), // allow-domain: www.test-publisher.com
             ("no origin", None, "absent"),
         ] {
             let request = local_identify_request("GET", origin);
@@ -948,9 +948,9 @@ mod tests {
         for (case, origin, status, reflected) in [
             (
                 "publisher subdomain",
-                "https://www.test-publisher.com",
+                "https://www.test-publisher.com", // allow-domain: www.test-publisher.com
                 StatusCode::NO_CONTENT,
-                Some("https://www.test-publisher.com"),
+                Some("https://www.test-publisher.com"), // allow-domain: www.test-publisher.com
             ),
             (
                 "mismatched origin",
@@ -999,7 +999,7 @@ mod tests {
     fn identify_preflight_requires_a_permitted_origin() {
         let settings = create_test_settings();
         for (origin, status) in [
-            ("https://www.test-publisher.com", StatusCode::OK),
+            ("https://www.test-publisher.com", StatusCode::OK), // allow-domain: www.test-publisher.com
             ("https://evil.example", StatusCode::FORBIDDEN),
         ] {
             let request = local_identify_request("OPTIONS", Some(origin));

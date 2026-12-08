@@ -396,8 +396,8 @@ mod tests {
             ),
             (
                 "rsc url rewriter supports regex metacharacters in origin literal",
-                r#"{"url":"https://origin.(example).com/path"}"#,
-                "origin.(example).com",
+                r#"{"url":"https://origin.(example).test/path"}"#,
+                "origin.(example).test",
                 "https",
                 r#"{"url":"https://proxy.example.com/path"}"#,
             ),
