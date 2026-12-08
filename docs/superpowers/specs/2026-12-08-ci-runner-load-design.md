@@ -170,22 +170,22 @@ every push.
   overwrites an exact key, so a failed saver run on `main` would otherwise
   leave a partial cache for the whole group. The groups:
 
-  | Key                         | Saver                                    | Restore-only users                                                                                        |
-  | --------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-  | `rust-native`               | `test-axum`                              | `test-parity` (partial), health-startup Axum leg (partial), integration setup action (partial)            |
-  | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains`, `stock-celld-records` (partial; `--all-features`, explicit `--target` host-triple builds) |
-  | `rust-wasip1`               | `test-rust`                              | `worker-auction-deadlines` Spin leg (partial)                                                             |
-  | `rust-release-wasip1`       | health-startup Fastly leg                | `test-fastly-eof` (partial), health-startup Spin leg (partial)                                            |
-  | `rust-wasm-unknown`         | `test-cloudflare` (debug check)          | `worker-auction-deadlines` Cloudflare leg (partial)                                                       |
-  | `rust-release-wasm-unknown` | health-startup Cloudflare leg            | none                                                                                                      |
-  | `cargo-spin`                | `test-spin`                              | none                                                                                                      |
-  | `cargo-clippy`              | `format-rust`                            | none                                                                                                      |
+  | Key                         | Saver                                    | Restore-only users                                                                                                                                  |
+  | --------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `rust-native`               | `test-axum`                              | `test-parity` (partial), health-startup Axum leg (partial), integration setup action (partial)                                                      |
+  | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains` (partial; built without dev-dependencies), `stock-celld-records` (partial; `--all-features`, explicit `--target` host-triple builds) |
+  | `rust-wasip1`               | `test-rust`                              | `worker-auction-deadlines` Spin leg (partial)                                                                                                       |
+  | `rust-release-wasip1`       | health-startup Fastly leg                | `test-fastly-eof` (partial), health-startup Spin leg (partial)                                                                                      |
+  | `rust-wasm-unknown`         | `test-cloudflare` (debug check)          | `worker-auction-deadlines` Cloudflare leg (partial)                                                                                                 |
+  | `rust-release-wasm-unknown` | health-startup Cloudflare leg            | none                                                                                                                                                |
+  | `cargo-spin`                | `test-spin`                              | none                                                                                                                                                |
+  | `cargo-clippy`              | `format-rust`                            | none                                                                                                                                                |
 
 - **Tool installs.** The health-startup workflow's Fastly leg no longer runs
   an uncached `cargo install viceroy` (about 5 minutes) and its Cloudflare leg
   no longer runs an uncached `cargo install worker-build` (about 1.5
   minutes). Both binaries are restored by version key and saved only on
-  `main`. The Viceroy key is the one `test.yml` and the integration setup
+  `main`. `test.yml` and the integration setup action now restore Viceroy the same way: `test.yml` saves it only on pushes to `main`, and the integration setup action, which runs only on PRs, restores without saving. The Viceroy key is the one `test.yml` and the integration setup
   action already use.
 
 PR runs cannot save Rust caches, so the Rust-cache effect is measurable only
@@ -246,10 +246,10 @@ repeated-work estimate above is about 2 minutes.
 
 The cache fix is an estimate, not a measurement. It counts only jobs whose build matches a saver's; per-job compile minutes are from the `e3b6819` run, where these jobs compiled third-party crates cold.
 
-- Same build as a saver (about 37 compile minutes): `cargo test`, both `test-cli` legs, `lint-domains`, `test-cloudflare`, and the Fastly and Cloudflare health legs.
-- Partial overlap (about 24 compile minutes): `test-fastly-eof`, `test-parity`, the Axum and Spin health legs, integration artifact preparation, `stock-celld-records` and both worker-deadline legs.
+- Same build as a saver (about 35 compile minutes): `cargo test`, both `test-cli` legs, `test-cloudflare`, and the Fastly and Cloudflare health legs.
+- Partial overlap (about 26 compile minutes): `lint-domains` (its `cargo run` builds without dev-dependencies, so many crates' features differ from the saver's test build), `test-fastly-eof`, `test-parity`, the Axum and Spin health legs, integration artifact preparation, `stock-celld-records` and both worker-deadline legs.
 
-The same native check of the Cloudflare adapter took about 50 s warm and 118 s cold, so third-party crates are roughly 55 to 60% of a cold job's compile time. That gives about 20 to 22 minutes from full matches and a few more from partial ones: roughly 20 to 25 runner minutes per push, about 12 to 15% of the baseline. This is checked after merge.
+The same native check of the Cloudflare adapter took about 50 s warm and 118 s cold, so third-party crates are roughly 55 to 60% of a cold job's compile time. That gives about 19 to 21 minutes from full matches and a few more from partial ones: roughly 20 to 25 runner minutes per push, about 12 to 15% of the baseline. This is checked after merge.
 
 Even with the estimate, this change will not fix the queue alone. The
 follow-up below is where most of the reduction is.

@@ -158,7 +158,7 @@ concurrency:
       | Key                         | Saver                                    | Restore-only users                                                               |
       | --------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------- |
       | `rust-native`               | `test-axum`                              | `test-parity` (partial), health-startup Axum leg (partial), integration setup action (partial) |
-      | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains`, `stock-celld-records` (partial; `--all-features`, explicit `--target` host-triple builds) |
+      | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains` (partial; built without dev-dependencies), `stock-celld-records` (partial; `--all-features`, explicit `--target` host-triple builds) |
       | `rust-wasip1`               | `test-rust`                              | `worker-auction-deadlines` Spin leg (partial) |
       | `rust-release-wasip1`       | health-startup Fastly leg                | `test-fastly-eof` (partial), health-startup Spin leg (partial) |
       | `rust-wasm-unknown`         | `test-cloudflare` (debug check)          | `worker-auction-deadlines` Cloudflare leg (partial) |
@@ -166,6 +166,9 @@ concurrency:
       | `cargo-spin`                | `test-spin`                              | none                                                                             |
       | `cargo-clippy`              | `format-rust`                            | none                                                                             |
 
+- [x] Restore Viceroy in `test.yml` and the integration setup action with
+      `actions/cache/restore`, saving only on pushes to `main` (the integration
+      action, PR-only, never saves).
 - [x] Cache the Viceroy and `worker-build` installs in
       `health-startup-contract.yml` by version key, restore on every run and
       save on `main` only.
@@ -190,9 +193,9 @@ concurrency:
       job drop on PRs.
 - [ ] After `main` has saved the new keys: `gh cache list` shows each key
       saved by its saver. Jobs whose build matches a saver (`cargo test`, both
-      `test-cli` legs, `lint-domains`, `test-cloudflare`, and the Fastly and
-      Cloudflare health legs) show few third-party `Compiling` lines; partial
-      restorers (`test-fastly-eof`, `test-parity`, the Axum and Spin health
+      `test-cli` legs, `test-cloudflare`, and the Fastly and Cloudflare health
+      legs) show few third-party `Compiling` lines; partial restorers
+      (`lint-domains`, `test-fastly-eof`, `test-parity`, the Axum and Spin health
       legs, integration artifact preparation, `stock-celld-records` and both
       worker-deadline legs) show fewer than on the `e3b6819` run.
 - [ ] After open branches have merged `main`, and if storage stays above

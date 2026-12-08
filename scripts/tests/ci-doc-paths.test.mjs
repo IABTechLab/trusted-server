@@ -253,50 +253,29 @@ function workflowFormProblems(workflow, lines) {
   return problems
 }
 
-// Reads the `on.pull_request.paths` list with a line-based scan so the test
+// Reads `on.<trigger>.paths` (block style) with a line-based scan so the test
 // needs no YAML dependency. Returns null when the workflow has no such list.
-function pullRequestPaths(lines) {
-  const onIndex = lines.findIndex((line) => /^on\s*:\s*(?:#.*)?$/.test(line))
-  if (onIndex === -1) return null
-
-  let pullRequestIndex = -1
-  for (let i = onIndex + 1; i < lines.length; i += 1) {
-    if (!significant(lines[i])) continue
-    if (indentOf(lines[i]) === 0) break
-    if (/^\s+pull_request\s*:\s*$/.test(lines[i])) {
-      pullRequestIndex = i
-      break
-    }
-  }
-  if (pullRequestIndex === -1) return null
-  const triggerIndent = indentOf(lines[pullRequestIndex])
-
-  let pathsIndex = -1
-  for (let i = pullRequestIndex + 1; i < lines.length; i += 1) {
-    if (!significant(lines[i])) continue
-    if (indentOf(lines[i]) <= triggerIndent) break
-    if (/^\s+paths\s*:\s*$/.test(lines[i])) {
-      pathsIndex = i
-      break
-    }
-  }
-  if (pathsIndex === -1) return null
-  const pathsIndent = indentOf(lines[pathsIndex])
-
+function pullRequestPaths(lines, trigger) {
+  const on = childBlock(lines, 0, lines.length, 'on')
+  if (!on || on.indent !== 0) return null
+  const block = childBlock(lines, on.start + 1, on.end, trigger)
+  if (!block) return null
+  const paths = childBlock(lines, block.start + 1, block.end, 'paths')
+  if (!paths) return null
   const found = []
-  for (let i = pathsIndex + 1; i < lines.length; i += 1) {
+  for (let i = paths.start + 1; i < paths.end; i += 1) {
     if (!significant(lines[i])) continue
-    const item = lines[i].match(/^(\s*)-\s+(.*?)\s*(?:#.*)?$/)
-    if (!item || item[1].length < pathsIndent) break
-    found.push(unquote(item[2]))
+    const item = lines[i].match(/^\s*-\s+(.*?)\s*(?:#.*)?$/)
+    if (item) found.push(unquote(item[1]))
   }
   return found.length > 0 ? found : null
 }
 
 // Minimal GitHub filter-pattern matcher: `*` matches zero or more characters
-// except `/`, `**` matches zero or more of any character, `?` matches one
-// character except `/`; `**/` matches zero or more directories and a trailing
-// `/**` also matches the directory itself. Everything else is literal.
+// except `/`, `**` matches zero or more of any character, `**/` matches zero
+// or more directories and a trailing `/**` also matches the directory itself.
+// GitHub gives `?`, `+` and `[]` other meanings; patterns using them are
+// reported as unevaluable by `filteredWorkflows` instead of matched here.
 function globMatches(pattern, repoPath) {
   let expression = ''
   for (let i = 0; i < pattern.length; i += 1) {
@@ -342,7 +321,8 @@ function triggersWorkflow(patterns, repoPath) {
   return included
 }
 
-// Workflows whose `pull_request.paths` filter has any `!` pattern, plus the
+// Workflows whose `pull_request` or `pull_request_target` paths filter has any
+// `!` pattern, plus the
 // workflow forms the parser cannot evaluate.
 function filteredWorkflows(root) {
   const filtered = new Map()
@@ -359,9 +339,17 @@ function filteredWorkflows(root) {
       /\r?\n/,
     )
     problems.push(...workflowFormProblems(entry, lines))
-    const found = pullRequestPaths(lines)
-    if (found?.some((pattern) => pattern.startsWith('!'))) {
-      filtered.set(entry, found)
+    for (const trigger of pullRequestTriggers) {
+      const found = pullRequestPaths(lines, trigger)
+      if (!found?.some((pattern) => pattern.startsWith('!'))) continue
+      for (const pattern of found) {
+        if (/[?+[\]]/.test(pattern)) {
+          problems.push(
+            `${entry}: \`${trigger}.paths\` pattern "${pattern}" uses ?, + or []; the documentation-path guard cannot evaluate it`,
+          )
+        }
+      }
+      filtered.set(trigger === 'pull_request' ? entry : `${entry} (${trigger})`, found)
     }
   }
   return { filtered, problems }
@@ -625,4 +613,33 @@ test('guard reports forms of workflow it cannot evaluate', () => {
   })
   assert.equal(yaml.length, 1, 'should report the .yaml workflow')
   assert.match(yaml[0], /\.yml extension/)
+})
+
+test('guard evaluates trigger and paths keys that carry trailing comments', () => {
+  const violations = violationsFor({
+    source: embeddingForms.plain,
+    workflow: `name: fake\non:\n  pull_request: # e2e\n    paths: # skip docs\n      - "**"\n      - "!docs/**"\n`,
+  })
+  assert.equal(violations.length, 1, 'should report the missing re-include')
+  assert.match(violations[0], /fake\.yml.*docs\/guide\/x\.md/)
+})
+
+test('guard evaluates block-style pull_request_target paths', () => {
+  const violations = violationsFor({
+    source: embeddingForms.plain,
+    workflow: `name: fake\non:\n  pull_request_target:\n    paths:\n      - "**"\n      - "!docs/**"\n`,
+  })
+  assert.equal(violations.length, 1, 'should report the missing re-include')
+  assert.match(violations[0], /fake\.yml \(pull_request_target\)/)
+})
+
+test('guard reports filter patterns using ?, + or []', () => {
+  const violations = violationsFor({
+    source: embeddingForms.plain,
+    patterns: ['**', '!docs/**', 'docs/guide/x.m?'],
+  })
+  assert.ok(
+    violations.some((violation) => /uses \?, \+ or \[\]/.test(violation)),
+    'should report the unevaluable pattern',
+  )
 })
