@@ -1449,10 +1449,7 @@ formats = [{ width = 300, height = 250 }]
             wrapper_value, settings_value,
             "should preserve settings JSON shape"
         );
-    }
 
-    #[test]
-    fn wrapper_deserializes_from_settings_shape() {
         let toml = crate_test_settings_str();
         let app_config: TrustedServerAppConfig =
             toml::from_str(&toml).expect("should deserialize app config wrapper");
@@ -1810,37 +1807,40 @@ gam_network_id = "99999"
     }
 
     #[test]
-    fn trusted_forwarder_deploy_rejects_reserved_auth_header_with_short_secret_reference() {
-        for auth_header in ["X-Forwarded-Host", "X-TS-DataDome-Bypass"] {
+    fn trusted_forwarder_deploy_rejects_header_conflicts_with_short_secret_references() {
+        for (auth_header, client_ip_is_configured, expected) in [
+            (
+                "X-Forwarded-Host",
+                false,
+                "reserved_trusted_forwarder_auth_header",
+            ),
+            (
+                "X-TS-DataDome-Bypass",
+                false,
+                "reserved_trusted_forwarder_auth_header",
+            ),
+            (
+                "X-TS-Client-IP-Auth",
+                true,
+                "colliding_trusted_forwarder_client_ip_header",
+            ),
+        ] {
             let mut value =
                 serde_json::to_value(valid_settings()).expect("should serialize test settings");
             value["trusted_forwarder"] =
                 serde_json::json!({"auth_header": auth_header, "shared_secret": "forwarder_key"});
+            if client_ip_is_configured {
+                value["trusted_client_ip"] = serde_json::json!({"ip_header": "x-ts-client-ip", "auth_header": "x-ts-client-ip-auth", "shared_secret": "client_ip_key"});
+            }
             let settings =
                 serde_json::from_value(value).expect("should deserialize secret key references");
             let error = TrustedServerAppConfig::new(settings)
-                .expect_err("should validate headers even with unresolved short secret references");
+                .expect_err("should validate headers even with unresolved references");
             assert!(
-                format!("{error:?}").contains("reserved_trusted_forwarder_auth_header"),
-                "should reject the reserved authentication header"
+                format!("{error:?}").contains(expected),
+                "{auth_header}: should identify the header conflict as {expected}"
             );
         }
-    }
-
-    #[test]
-    fn trusted_forwarder_deploy_rejects_client_ip_collision_with_short_secret_references() {
-        let mut value =
-            serde_json::to_value(valid_settings()).expect("should serialize test settings");
-        value["trusted_forwarder"] = serde_json::json!({"auth_header": "X-TS-Client-IP-Auth", "shared_secret": "forwarder_key"});
-        value["trusted_client_ip"] = serde_json::json!({"ip_header": "x-ts-client-ip", "auth_header": "x-ts-client-ip-auth", "shared_secret": "client_ip_key"});
-        let settings =
-            serde_json::from_value(value).expect("should deserialize secret key references");
-        let error = TrustedServerAppConfig::new(settings)
-            .expect_err("should validate collisions even with unresolved short secret references");
-        assert!(
-            format!("{error:?}").contains("colliding_trusted_forwarder_client_ip_header"),
-            "should reject colliding authentication headers"
-        );
     }
 
     #[test]
@@ -1933,21 +1933,27 @@ gam_network_id = "99999"
     }
 
     #[test]
-    fn deploy_validation_accepts_an_enabled_provider() {
-        let settings = settings_with_identity_provider(serde_json::json!({}));
-
-        validate_settings_for_deploy(&settings)
-            .expect("should leave the registered-kind check to the provider crate");
-    }
-
-    #[test]
-    fn deploy_validation_accepts_provider_with_unresolved_partner_token() {
-        let mut settings = settings_with_identity_provider(serde_json::json!({ "enabled": false }));
-        settings.ec.partners[0].api_token =
-            Some(Redacted::new("example_partner_api_token".to_owned()));
-
-        validate_settings_for_deploy(&settings)
-            .expect("should not length-check a partner token secret key name");
+    fn deploy_validates_provider_settings_without_resolving_the_partner_token() {
+        for (label, config, token) in [
+            ("enabled provider", serde_json::json!({}), None),
+            (
+                "disabled provider with unresolved token",
+                serde_json::json!({"enabled": false}),
+                Some("example_partner_api_token"),
+            ),
+        ] {
+            let mut settings = settings_with_identity_provider(config);
+            settings.ec.partners[0].api_token = token.map(|token| Redacted::new(token.to_owned()));
+            validate_settings_for_deploy(&settings).unwrap_or_else(|error| panic!("{label}: should validate without consulting the provider crate or resolving the key: {error:?}"));
+            assert_eq!(
+                settings.ec.partners[0]
+                    .api_token
+                    .as_ref()
+                    .map(|secret| secret.expose().as_str()),
+                token,
+                "{label}: should retain the original token reference"
+            );
+        }
     }
 
     #[test]
@@ -2048,33 +2054,25 @@ gam_network_id = "99999"
     }
 
     #[test]
-    fn runtime_validation_rejects_a_provider_id_with_the_pull_sync_prefix() {
-        let settings = settings_with_identity_provider(serde_json::json!({
-            "id": "pull-sync:partner.example.com",
-        }));
-
-        let err = validate_settings_for_runtime(&settings)
-            .expect_err("should reject a provider ID in the generated pull-sync namespace");
-
-        assert!(
-            err.to_string().contains("reserved prefix"),
-            "should name the reserved prefix: {err:?}"
+    fn pull_sync_namespace_is_reserved_for_active_provider_ids() {
+        let active = settings_with_identity_provider(
+            serde_json::json!({"id": "pull-sync:partner.example.com"}),
         );
-    }
-
-    #[test]
-    fn deploy_validation_rejects_a_provider_id_with_the_pull_sync_prefix() {
-        let settings = settings_with_identity_provider(serde_json::json!({
-            "id": "pull-sync:partner.example.com",
-        }));
-
-        let err = validate_settings_for_deploy(&settings)
-            .expect_err("should reject a provider ID in the generated pull-sync namespace");
-
-        assert!(
-            err.to_string().contains("reserved prefix"),
-            "should name the reserved prefix: {err:?}"
+        for (label, result) in [
+            ("runtime", validate_settings_for_runtime(&active)),
+            ("deploy", validate_settings_for_deploy(&active)),
+        ] {
+            let error = result.expect_err("should reject a provider ID in the generated namespace");
+            assert!(
+                error.to_string().contains("reserved prefix"),
+                "{label}: should identify the reserved prefix: {error:?}"
+            );
+        }
+        let disabled = settings_with_identity_provider(
+            serde_json::json!({"id": "pull-sync:partner.example.com", "enabled": false}),
         );
+        validate_settings_for_runtime(&disabled)
+            .expect("should accept a disabled provider that never runs");
     }
 
     #[test]
@@ -2096,17 +2094,6 @@ gam_network_id = "99999"
 
         validate_settings_for_runtime(&settings)
             .expect("should accept a provider ID outside the pull-sync namespace");
-    }
-
-    #[test]
-    fn runtime_validation_accepts_a_disabled_provider_with_the_pull_sync_prefix() {
-        let settings = settings_with_identity_provider(serde_json::json!({
-            "id": "pull-sync:partner.example.com",
-            "enabled": false,
-        }));
-
-        validate_settings_for_runtime(&settings)
-            .expect("should accept a disabled provider that never runs");
     }
 
     #[test]
@@ -2279,32 +2266,7 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn validate_rejects_certificate_check_false() {
-        let mut settings = valid_settings();
-        settings.proxy.certificate_check = false;
-
-        let error = validate_settings_for_deploy(&settings)
-            .expect_err("should reject certificate_check = false at deploy");
-        let diagnostic = format!("{error:?}");
-        assert!(
-            diagnostic.contains("proxy.certificate_check")
-                && diagnostic.contains("adapter and platform")
-                && !diagnostic.contains("always verified"),
-            "should name the rejected setting and actual verification authority: {error:?}"
-        );
-        let error = TrustedServerAppConfig::new(settings)
-            .expect_err("should reject certificate_check = false on validate and push");
-        let diagnostic = error.to_string();
-        assert!(
-            diagnostic.contains("proxy.certificate_check")
-                && diagnostic.contains("adapter and platform")
-                && !diagnostic.contains("always verified"),
-            "should explain verification authority on validate and push: {error:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_ignores_certificate_check_false_with_warning() {
+    fn certificate_check_is_rejected_at_deploy_and_ignored_at_runtime() {
         let mut settings = valid_settings();
         let capture = LogCapture::start();
         validate_settings_for_runtime(&settings)
@@ -2318,6 +2280,26 @@ password = "production-admin-password-32-bytes"
         );
 
         settings.proxy.certificate_check = false;
+
+        let error = validate_settings_for_deploy(&settings)
+            .expect_err("should reject certificate_check = false at deploy");
+        let diagnostic = format!("{error:?}");
+        assert!(
+            diagnostic.contains("proxy.certificate_check")
+                && diagnostic.contains("adapter and platform")
+                && !diagnostic.contains("always verified"),
+            "should name the rejected setting and actual verification authority: {error:?}"
+        );
+        let error = TrustedServerAppConfig::new(settings.clone())
+            .expect_err("should reject certificate_check = false on validate and push");
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic.contains("proxy.certificate_check")
+                && diagnostic.contains("adapter and platform")
+                && !diagnostic.contains("always verified"),
+            "should explain verification authority on validate and push: {error:?}"
+        );
+
         validate_settings_for_runtime(&settings)
             .expect("should keep serving a config that sets certificate_check = false");
 
@@ -2330,42 +2312,6 @@ password = "production-admin-password-32-bytes"
                     && !warning.message.contains("always verified")
             }),
             "should warn that the setting is ignored and identify verification authority"
-        );
-    }
-
-    #[test]
-    fn runtime_ignores_origin_readthrough_with_warning() {
-        let mut settings = valid_settings();
-        let capture = LogCapture::start();
-        validate_settings_for_runtime(&settings)
-            .expect("should accept a config without origin readthrough at runtime");
-        assert!(
-            !capture
-                .take_all()
-                .iter()
-                .any(|record| record.message.contains("origin_readthrough_enabled")),
-            "should not warn when origin readthrough is unset"
-        );
-
-        settings.creative_opportunities = Some(
-            serde_json::from_value(serde_json::json!({
-                "gam_network_id": "12345",
-                "origin_readthrough_enabled": true,
-            }))
-            .expect("should build a readthrough creative opportunities config"),
-        );
-        validate_settings_for_runtime(&settings)
-            .expect("should keep serving a config that enables origin readthrough");
-
-        let warnings = capture.take_warnings();
-        assert!(
-            warnings.iter().any(|warning| {
-                warning
-                    .message
-                    .contains("creative_opportunities.origin_readthrough_enabled")
-                    && warning.message.contains("ignored")
-            }),
-            "should warn that origin readthrough is ignored"
         );
     }
 
@@ -2408,12 +2354,40 @@ password = "production-admin-password-32-bytes"
                 !format!("{error:?}").contains("example-pass"),
                 "should never echo the credentials: {error:?}"
             );
-            let error = TrustedServerAppConfig::new(settings)
+            let error = TrustedServerAppConfig::new(settings.clone())
                 .expect_err("should reject an origin URL with userinfo on validate and push");
             assert!(
                 error.to_string().contains("publisher.origin_url"),
                 "should name the rejected setting on validate and push: {error:?}"
             );
+
+            if origin_url.contains("example-pass") {
+                let capture = LogCapture::start();
+
+                validate_settings_for_runtime(&settings)
+                    .expect("should keep loading a live config whose origin URL has userinfo");
+
+                let records = capture.take_all();
+                let userinfo: Vec<_> = records
+                    .iter()
+                    .filter(|record| record.message.contains("publisher.origin_url"))
+                    .collect();
+                assert!(
+                    matches!(
+                        userinfo.as_slice(),
+                        [record] if record.level == log::Level::Warn
+                            && record.message.contains("answers 400")
+                    ),
+                    "should warn once that every publisher request answers 400"
+                );
+                assert!(
+                    records.iter().all(|record| {
+                        !record.message.contains("example-user")
+                            && !record.message.contains("example-pass")
+                    }),
+                    "should never echo the credentials"
+                );
+            }
         }
     }
 
@@ -2429,7 +2403,7 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn validate_accepts_a_hashed_email_endpoint_in_the_publisher_cookie_scope() {
+    fn hashed_email_endpoint_validation_preserves_cookie_scope() {
         for endpoint in [
             "https://publisher.example.com/api/user/status",
             "https://www.publisher.example.com/api/user/status",
@@ -2438,10 +2412,7 @@ password = "production-admin-password-32-bytes"
             validate_settings_for_deploy(&with_hashed_email_endpoint(endpoint))
                 .expect("should accept an endpoint the visitor's cookies are scoped to");
         }
-    }
 
-    #[test]
-    fn validate_rejects_a_hashed_email_endpoint_outside_the_publisher_cookie_scope() {
         for endpoint in [
             "https://status.vendor.example/check",
             "https://publisher.example.com.vendor.example/check",
@@ -2459,10 +2430,7 @@ password = "production-admin-password-32-bytes"
                 "should never echo the credentials: {error:?}"
             );
         }
-    }
 
-    #[test]
-    fn runtime_warns_once_about_an_out_of_scope_hashed_email_endpoint() {
         let settings = with_hashed_email_endpoint("https://status.vendor.example/check");
         let capture = LogCapture::start();
 
@@ -2481,39 +2449,19 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn runtime_warns_once_about_origin_url_userinfo_without_echoing_it() {
+    fn origin_readthrough_is_rejected_at_deploy_and_ignored_at_runtime() {
         let mut settings = valid_settings();
-        settings.publisher.origin_url =
-            "https://example-user:example-pass@origin.test-publisher.example.com".to_owned();
         let capture = LogCapture::start();
-
         validate_settings_for_runtime(&settings)
-            .expect("should keep loading a live config whose origin URL has userinfo");
-
-        let records = capture.take_all();
-        let userinfo: Vec<_> = records
-            .iter()
-            .filter(|record| record.message.contains("publisher.origin_url"))
-            .collect();
+            .expect("should accept a config without origin readthrough at runtime");
         assert!(
-            matches!(
-                userinfo.as_slice(),
-                [record] if record.level == log::Level::Warn
-                    && record.message.contains("answers 400")
-            ),
-            "should warn once that every publisher request answers 400"
+            !capture
+                .take_all()
+                .iter()
+                .any(|record| record.message.contains("origin_readthrough_enabled")),
+            "should not warn when origin readthrough is unset"
         );
-        assert!(
-            records.iter().all(|record| {
-                !record.message.contains("example-user") && !record.message.contains("example-pass")
-            }),
-            "should never echo the credentials"
-        );
-    }
 
-    #[test]
-    fn validate_rejects_origin_readthrough_enabled() {
-        let mut settings = valid_settings();
         let readthrough = |enabled: bool| {
             serde_json::from_value::<crate::creative_opportunities::CreativeOpportunitiesConfig>(
                 serde_json::json!({
@@ -2535,13 +2483,27 @@ password = "production-admin-password-32-bytes"
             format!("{error:?}").contains("creative_opportunities.origin_readthrough_enabled"),
             "should name the rejected setting: {error:?}"
         );
-        let error = TrustedServerAppConfig::new(settings)
+        let error = TrustedServerAppConfig::new(settings.clone())
             .expect_err("should reject origin readthrough on validate and push");
         assert!(
             error
                 .to_string()
                 .contains("creative_opportunities.origin_readthrough_enabled"),
             "should name the rejected setting on validate and push: {error:?}"
+        );
+
+        validate_settings_for_runtime(&settings)
+            .expect("should keep serving a config that enables origin readthrough");
+
+        let warnings = capture.take_warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning
+                    .message
+                    .contains("creative_opportunities.origin_readthrough_enabled")
+                    && warning.message.contains("ignored")
+            }),
+            "should warn that origin readthrough is ignored"
         );
     }
 
@@ -2681,112 +2643,67 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn deploy_validation_rejects_placeholder_request_signing_store_ids() {
-        let mut settings = valid_settings();
-        settings.request_signing = Some(crate::settings::RequestSigning {
-            enabled: true,
-            config_store_id: "<management-config-store-id>".to_string(),
-            secret_store_id: "<management-secret-store-id>".to_string(),
-        });
-
-        let err = validate_settings_for_deploy(&settings)
-            .expect_err("should reject placeholder request-signing store ids when enabled");
-        let text = format!("{err:?}");
-
-        assert!(
-            text.contains("request_signing.config_store_id")
-                && text.contains("request_signing.secret_store_id"),
-            "should flag both request-signing store ids: {err:?}"
-        );
-    }
-
-    /// The rotate/deactivate admin routes are registered unconditionally and
-    /// read the store IDs without consulting `enabled`, so a disabled block with
-    /// placeholder IDs would still reach key management at runtime.
-    #[test]
-    fn deploy_validation_rejects_placeholder_store_ids_while_request_signing_is_disabled() {
-        let mut settings = valid_settings();
-        settings.request_signing = Some(crate::settings::RequestSigning {
-            enabled: false,
-            config_store_id: "<management-config-store-id>".to_string(),
-            secret_store_id: "<management-secret-store-id>".to_string(),
-        });
-
-        let err = validate_settings_for_deploy(&settings).expect_err(
-            "should reject placeholder store ids even while request signing is disabled",
-        );
-        let text = format!("{err:?}");
-
-        assert!(
-            text.contains("request_signing.config_store_id")
-                && text.contains("request_signing.secret_store_id"),
-            "should flag both request-signing store ids: {err:?}"
-        );
-    }
-
-    #[test]
-    fn deploy_validation_rejects_empty_request_signing_store_ids() {
-        let mut settings = valid_settings();
-        settings.request_signing = Some(crate::settings::RequestSigning {
-            enabled: true,
-            config_store_id: String::new(),
-            secret_store_id: "   ".to_string(),
-        });
-
-        let err = validate_settings_for_deploy(&settings)
-            .expect_err("should reject empty and whitespace-only store ids");
-        let text = format!("{err:?}");
-
-        assert!(
-            text.contains("request_signing.config_store_id")
-                && text.contains("request_signing.secret_store_id"),
-            "should flag both request-signing store ids: {err:?}"
-        );
-    }
-
-    #[test]
-    fn deploy_validation_rejects_blank_aps_account_id() {
-        for (label, account_id) in [("empty", ""), ("whitespace-only", "   ")] {
+    fn key_management_requires_usable_store_ids_even_when_signing_is_disabled() {
+        // Rotate and deactivate routes read the store IDs even when signing is disabled.
+        for (label, enabled, config_id, secret_id) in [
+            (
+                "enabled with placeholders",
+                true,
+                "<management-config-store-id>",
+                "<management-secret-store-id>",
+            ),
+            (
+                "disabled with placeholders",
+                false,
+                "<management-config-store-id>",
+                "<management-secret-store-id>",
+            ),
+            ("blank IDs", true, "", "   "),
+            (
+                "padded IDs",
+                false,
+                " management-config-store ",
+                "management-secret-store ",
+            ),
+        ] {
             let mut settings = valid_settings();
-            insert_aps_provider(&mut settings, account_id);
-
-            let err = validate_settings_for_deploy(&settings)
-                .expect_err("should reject blank APS account_id");
-
-            assert!(
-                format!("{err:?}").contains("account_id"),
-                "should mention the APS profile account_id for {label}: {err:?}"
-            );
+            settings.request_signing = Some(crate::settings::RequestSigning {
+                enabled,
+                config_store_id: config_id.to_owned(),
+                secret_store_id: secret_id.to_owned(),
+            });
+            let error = validate_settings_for_deploy(&settings)
+                .expect_err("should reject unusable signing store IDs");
+            let message = format!("{error:?}");
+            for field in [
+                "request_signing.config_store_id",
+                "request_signing.secret_store_id",
+            ] {
+                assert!(
+                    message.contains(field),
+                    "{label}: should identify {field}: {error:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn deploy_validation_normalizes_padded_aps_account_id() {
-        let mut settings = valid_settings();
-        insert_aps_provider(&mut settings, "  example-account  ");
-
-        validate_settings_for_deploy(&settings)
-            .expect("should accept a padded APS profile account_id after trimming it");
-    }
-
-    #[test]
-    fn deploy_validation_rejects_padded_request_signing_store_ids() {
-        let mut settings = valid_settings();
-        settings.request_signing = Some(crate::settings::RequestSigning {
-            enabled: false,
-            config_store_id: " management-config-store ".to_string(),
-            secret_store_id: "management-secret-store ".to_string(),
-        });
-
-        let err = validate_settings_for_deploy(&settings)
-            .expect_err("should reject store ids with surrounding whitespace");
-        let text = format!("{err:?}");
-
-        assert!(
-            text.contains("request_signing.config_store_id")
-                && text.contains("request_signing.secret_store_id"),
-            "should flag both padded store ids: {err:?}"
-        );
+    fn deploy_validation_rejects_aps_account_ids_only_if_blank_after_trimming() {
+        for (label, account_id, expected_error) in [
+            ("empty", "", true),
+            ("whitespace only", "   ", true),
+            ("padded", "  example-account  ", false),
+        ] {
+            let mut settings = valid_settings();
+            insert_aps_provider(&mut settings, account_id);
+            match validate_settings_for_deploy(&settings) {
+                Ok(_) => assert!(!expected_error, "{label}: should reject a blank account ID"),
+                Err(error) => assert!(
+                    expected_error && format!("{error:?}").contains("account_id"),
+                    "{label}: should only reject an empty trimmed ID, got {error:?}"
+                ),
+            }
+        }
     }
 
     /// Integrations that default to disabled do not validate inactive fields.
@@ -3074,7 +2991,7 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn deploy_validation_rejects_conflicting_prebid_browser_bidder_ownership() {
+    fn prebid_bidder_ownership_only_conflicts_while_server_auction_is_active() {
         let mut settings = valid_settings();
         settings.auction.enabled = true;
         settings.auction.providers = crate::auction::AuctionConfig::legacy_provider_map(&["pbs"]);
@@ -3095,42 +3012,20 @@ password = "production-admin-password-32-bytes"
             .integrations
             .insert_config("prebid", &prebid)
             .expect("should replace Prebid config");
-
-        let error = validate_settings_for_deploy(&settings)
+        let result = validate_settings_for_deploy(&settings)
             .expect_err("should reject conflicting browser bidder ownership");
-        assert!(error.to_string().contains("exampleBidder"));
+        let message = result.to_string();
         assert!(
-            error
-                .to_string()
-                .contains("both client-side and server-side")
+            message.contains("exampleBidder"),
+            "active: should name the conflicted bidder"
         );
-    }
+        assert!(
+            message.contains("both client-side and server-side"),
+            "active: should identify the competing bidder owners"
+        );
 
-    #[test]
-    fn deploy_validation_accepts_dormant_prebid_browser_bidder_overlap() {
-        let mut settings = valid_settings();
         settings.auction.enabled = false;
-        settings.auction.providers = crate::auction::AuctionConfig::legacy_provider_map(&["pbs"]);
-        settings.auction.bidders.insert(
-            "exampleBidder"
-                .parse()
-                .expect("should parse server-side bidder"),
-            crate::auction::BidderRouteConfig {
-                provider: "pbs".parse().expect("should parse provider"),
-            },
-        );
-        let mut prebid = settings
-            .integration_config::<prebid::PrebidIntegrationConfig>("prebid")
-            .expect("should parse Prebid config")
-            .expect("should have enabled Prebid config");
-        prebid.client_side_bidders = vec!["exampleBidder".to_string()];
-        settings
-            .integrations
-            .insert_config("prebid", &prebid)
-            .expect("should replace Prebid config");
-
-        validate_settings_for_deploy(&settings)
-            .expect("disabled plan overlap should remain deployable");
+        validate_settings_for_deploy(&settings).expect("should accept dormant overlap");
     }
 
     #[test]
@@ -3158,11 +3053,7 @@ password = "production-admin-password-32-bytes"
         for id in DEPLOY_VALIDATED_INTEGRATION_IDS {
             assert!(message.contains(id), "should list known ID {id}: {message}");
         }
-    }
 
-    #[test]
-    fn runtime_validation_warns_about_unknown_integration_id() {
-        let mut settings = valid_settings();
         settings
             .integrations
             .insert("prebdi".to_owned(), serde_json::json!({ "enabled": true }));
@@ -3249,10 +3140,7 @@ password = "production-admin-password-32-bytes"
             accepted.is_empty(),
             "should reject unknown fields in all integrations: {accepted:?}"
         );
-    }
 
-    #[test]
-    fn deploy_validation_rejects_unknown_fields_in_minimal_disabled_integrations() {
         for id in DEPLOY_VALIDATED_INTEGRATION_IDS {
             let mut settings = valid_settings();
             settings

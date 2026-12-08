@@ -276,9 +276,7 @@ mod tests {
     use crate::integrations::didomi::DidomiIntegrationConfig;
     use crate::platform::{PlatformError, StoreId};
     use crate::redacted::Redacted;
-    use crate::settings::{
-        AssetOriginAuth, EcPartner, ProxyAssetRoute, S3SigV4AuthConfig, TrustedClientIpConfig,
-    };
+    use crate::settings::{AssetOriginAuth, EcPartner, ProxyAssetRoute, S3SigV4AuthConfig};
     use crate::test_support::tests::crate_test_settings_str;
 
     fn test_settings() -> Settings {
@@ -655,103 +653,59 @@ mod tests {
     }
 
     #[test]
-    fn trusted_forwarder_resolves_shared_secret_from_default_store() {
-        let mut value =
-            serde_json::to_value(test_settings()).expect("should serialize test settings");
-        value["trusted_forwarder"] = serde_json::json!({"auth_header": "x-ts-forwarder-auth", "shared_secret": "trusted-forwarder-key"});
-        let original =
-            serde_json::from_value(value).expect("should deserialize the secret key reference");
-        let settings = settings_from_config_blob(
-            &envelope_json(&original),
-            &UnifiedSecretStore,
-            &StoreName::from("ts_secrets"),
-        )
-        .expect("should resolve the trusted forwarder shared secret");
-        let value = serde_json::to_value(settings).expect("should serialize resolved settings");
-        assert_eq!(
-            value["trusted_forwarder"]["shared_secret"],
-            "resolved-trusted-forwarder-secret-32-bytes",
-            "should resolve the forwarder secret reference"
-        );
-    }
-
-    #[test]
-    fn trusted_forwarder_missing_shared_secret_fails_resolution_without_leaking_key() {
-        let mut value =
-            serde_json::to_value(test_settings()).expect("should serialize test settings");
-        value["trusted_forwarder"] = serde_json::json!({"auth_header": "x-ts-forwarder-auth", "shared_secret": "unused-trusted-forwarder-key"});
-        let original =
-            serde_json::from_value(value).expect("should deserialize the secret key reference");
-        let error = settings_from_config_blob(
-            &envelope_json(&original),
-            &UnifiedSecretStore,
-            &StoreName::from("ts_secrets"),
-        )
-        .expect_err("should reject a missing forwarder shared secret");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("trusted_forwarder.shared_secret"),
-            "should name the unresolved secret field: {message}"
-        );
-        assert!(
-            !message.contains("unused-trusted-forwarder-key"),
-            "should not expose the key reference: {message}"
-        );
-    }
-
-    #[test]
-    fn resolves_trusted_client_ip_shared_secret_from_default_store() {
-        let mut original = test_settings();
-        original.trusted_client_ip = Some(TrustedClientIpConfig {
-            ip_header: "x-ts-client-ip".to_owned(),
-            auth_header: "x-ts-client-ip-auth".to_owned(),
-            shared_secret: Redacted::new("trusted-client-ip-key".to_owned()),
-        });
-
-        let reconstructed = settings_from_config_blob(
-            &envelope_json(&original),
-            &UnifiedSecretStore,
-            &StoreName::from("ts_secrets"),
-        )
-        .expect("should resolve the trusted client IP shared secret");
-
-        assert_eq!(
-            reconstructed
-                .trusted_client_ip
-                .as_ref()
-                .expect("should retain trusted client IP configuration")
-                .shared_secret
-                .expose(),
-            "resolved-trusted-client-ip-secret-32-bytes",
-            "should replace the key reference with the resolved shared secret"
-        );
-    }
-
-    #[test]
-    fn missing_trusted_client_ip_shared_secret_fails_resolution() {
-        let mut original = test_settings();
-        original.trusted_client_ip = Some(TrustedClientIpConfig {
-            ip_header: "x-ts-client-ip".to_owned(),
-            auth_header: "x-ts-client-ip-auth".to_owned(),
-            shared_secret: Redacted::new("unused-trusted-client-ip-key".to_owned()),
-        });
-
-        let error = settings_from_config_blob(
-            &envelope_json(&original),
-            &UnifiedSecretStore,
-            &StoreName::from("ts_secrets"),
-        )
-        .expect_err("should reject a missing trusted client IP shared secret");
-        let message = error.to_string();
-
-        assert!(
-            message.contains("trusted_client_ip.shared_secret"),
-            "should identify the unresolved secret field: {error:?}"
-        );
-        assert!(
-            !message.contains("unused-trusted-client-ip-key"),
-            "should not expose the secret key reference: {error:?}"
-        );
+    fn trusted_proxy_secrets_resolve_from_the_default_store_or_fail_without_leaking_keys() {
+        for (field, reference, expected) in [
+            (
+                "trusted_forwarder",
+                "trusted-forwarder-key",
+                Some("resolved-trusted-forwarder-secret-32-bytes"),
+            ),
+            ("trusted_forwarder", "unused-trusted-forwarder-key", None),
+            (
+                "trusted_client_ip",
+                "trusted-client-ip-key",
+                Some("resolved-trusted-client-ip-secret-32-bytes"),
+            ),
+            ("trusted_client_ip", "unused-trusted-client-ip-key", None),
+        ] {
+            let mut raw =
+                serde_json::to_value(test_settings()).expect("should serialize test settings");
+            raw[field] = if field == "trusted_forwarder" {
+                serde_json::json!({"auth_header": "x-ts-forwarder-auth", "shared_secret": reference})
+            } else {
+                serde_json::json!({"ip_header": "x-ts-client-ip", "auth_header": "x-ts-client-ip-auth", "shared_secret": reference})
+            };
+            let original = serde_json::from_value(raw).expect("should deserialize the reference");
+            let result = settings_from_config_blob(
+                &envelope_json(&original),
+                &UnifiedSecretStore,
+                &StoreName::from("ts_secrets"),
+            );
+            if let Some(secret) = expected {
+                let loaded = result.expect("should resolve the shared secret");
+                let value =
+                    serde_json::to_value(loaded).expect("should serialize resolved settings");
+                assert_eq!(
+                    value[field]["shared_secret"], secret,
+                    "{field} (resolved): should replace the reference with the secret"
+                );
+            } else {
+                let error = result.expect_err("should reject a missing shared secret");
+                let message = if field == "trusted_forwarder" {
+                    format!("{error:?}")
+                } else {
+                    error.to_string()
+                };
+                assert!(
+                    message.contains(&format!("{field}.shared_secret")),
+                    "{field} (missing): should name the unresolved field"
+                );
+                assert!(
+                    !message.contains(reference),
+                    "{field} (missing): should not expose the key name"
+                );
+            }
+        }
     }
 
     #[test]
@@ -809,78 +763,69 @@ mod tests {
     }
 
     #[test]
-    fn string_true_pull_sync_flag_retains_and_resolves_its_token() {
-        let mut original = test_settings();
-        original
-            .ec
-            .partners
-            .push(partner_with_pull_sync(true, "partner-pull-token-key"));
-        let mut data = serde_json::to_value(original).expect("should serialize settings");
-        data["ec"]["partners"][0]["pull_sync_enabled"] =
-            serde_json::Value::String("true".to_owned());
-        let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
-        let envelope_json = serde_json::to_string(&envelope).expect("should serialize envelope");
-
-        let reconstructed = settings_from_config_blob(
-            &envelope_json,
-            &UnifiedSecretStore,
-            &StoreName::from("ts_secrets"),
-        )
-        .expect("should resolve a pull token enabled by a string boolean");
-
-        assert_eq!(
-            reconstructed.ec.partners[0]
-                .ts_pull_token
-                .as_ref()
-                .map(Redacted::expose)
-                .map(String::as_str),
-            Some("resolved-partner-pull-token-32-bytes-ok"),
-            "should retain and resolve the active pull token"
-        );
-    }
-
-    #[test]
-    fn string_false_pull_sync_flag_removes_a_stale_token() {
-        let mut original = test_settings();
-        original
-            .ec
-            .partners
-            .push(partner_with_pull_sync(false, "unused-partner-pull-token"));
-        let mut data = serde_json::to_value(original).expect("should serialize settings");
-        data["ec"]["partners"][0]["pull_sync_enabled"] =
-            serde_json::Value::String("false".to_owned());
-        let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
-        let envelope_json = serde_json::to_string(&envelope).expect("should serialize envelope");
-
-        let reconstructed = settings_from_config_blob(
-            &envelope_json,
-            &UnifiedSecretStore,
-            &StoreName::from("ts_secrets"),
-        )
-        .expect("should skip a pull token disabled by a string boolean");
-
-        assert!(
-            reconstructed.ec.partners[0].ts_pull_token.is_none(),
-            "should remove the inactive pull token"
-        );
-    }
-
-    #[test]
-    fn active_partner_pull_sync_fails_when_its_token_is_missing() {
-        let mut original = test_settings();
-        original
-            .ec
-            .partners
-            .push(partner_with_pull_sync(true, "unused-partner-pull-token"));
-
-        let error = settings_from_config_blob(
-            &envelope_json(&original),
-            &UnifiedSecretStore,
-            &StoreName::from("ts_secrets"),
-        )
-        .expect_err("should reject a missing active pull-sync token");
-
-        assert!(error.to_string().contains("ec.partners[0].ts_pull_token"));
+    fn pull_sync_token_resolution_respects_boolean_and_legacy_string_flags() {
+        for (label, enabled, legacy, token, expected) in [
+            (
+                "string true",
+                true,
+                true,
+                "partner-pull-token-key",
+                Ok(Some("resolved-partner-pull-token-32-bytes-ok")),
+            ),
+            (
+                "string false",
+                false,
+                true,
+                "unused-partner-pull-token",
+                Ok(None),
+            ),
+            (
+                "missing active token",
+                true,
+                false,
+                "unused-partner-pull-token",
+                Err("ec.partners[0].ts_pull_token"),
+            ),
+        ] {
+            let mut original = test_settings();
+            original
+                .ec
+                .partners
+                .push(partner_with_pull_sync(enabled, token));
+            let mut data = serde_json::to_value(original).expect("should serialize settings");
+            if legacy {
+                data["ec"]["partners"][0]["pull_sync_enabled"] =
+                    serde_json::Value::String(enabled.to_string());
+            }
+            let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
+            let blob = serde_json::to_string(&envelope).expect("should serialize envelope");
+            let result = settings_from_config_blob(
+                &blob,
+                &UnifiedSecretStore,
+                &StoreName::from("ts_secrets"),
+            );
+            match expected {
+                Ok(expected) => {
+                    let resolved = result.expect("should load the partner settings");
+                    assert_eq!(
+                        resolved.ec.partners[0]
+                            .ts_pull_token
+                            .as_ref()
+                            .map(Redacted::expose)
+                            .map(String::as_str),
+                        expected,
+                        "{label}: should resolve only the active token"
+                    );
+                }
+                Err(field) => {
+                    let error = result.expect_err("should reject a missing active token");
+                    assert!(
+                        error.to_string().contains(field),
+                        "{label}: should identify {field}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -984,120 +929,62 @@ mod tests {
     }
 
     #[test]
-    fn legacy_blob_without_rewrite_creatives_preserves_rewriting() {
-        let data =
-            serde_json::to_value(test_settings()).expect("should serialize settings to JSON");
-        let auction = data
-            .get("auction")
-            .and_then(serde_json::Value::as_object)
-            .expect("should serialize auction settings as an object");
-        assert!(
-            !auction.contains_key("rewrite_creatives"),
-            "should omit the default rewrite setting from the payload"
-        );
-        let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_string());
-        let envelope_json = serde_json::to_string(&envelope).expect("should serialize envelope");
-
-        let reconstructed =
-            load_settings(&envelope_json).expect("should reconstruct legacy settings");
-
-        assert!(
-            reconstructed.auction.rewrite_creatives,
-            "should enable creative rewriting for legacy blobs"
-        );
-    }
-
-    #[test]
-    fn legacy_blob_without_rewrite_include_domains_loads_with_empty_list() {
-        let data =
-            serde_json::to_value(test_settings()).expect("should serialize settings to JSON");
-        let rewrite = data
-            .get("rewrite")
-            .and_then(serde_json::Value::as_object)
-            .expect("should serialize rewrite settings as an object");
-        assert!(
-            !rewrite.contains_key("include_domains"),
-            "should omit the default include list from the payload"
-        );
-
-        let reconstructed = load_settings(&envelope_json(&test_settings()))
-            .expect("should reconstruct settings without include_domains");
-
-        assert!(
-            reconstructed.rewrite.include_domains.is_empty(),
-            "should load an empty include list from a blob without the key"
-        );
-    }
-
-    #[test]
-    fn rewrite_include_domains_survive_blob_round_trip() {
-        let mut original = test_settings();
-        original.rewrite.include_domains = vec!["*.cdn.example.com".to_owned()];
-
-        let reconstructed = load_settings(&envelope_json(&original))
-            .expect("should reconstruct settings with include_domains");
-
-        assert_eq!(
-            reconstructed.rewrite.include_domains,
-            vec!["*.cdn.example.com".to_owned()],
-            "should preserve the configured include list"
-        );
-    }
-
-    #[test]
-    fn disabled_rewrite_creatives_survives_blob_round_trip() {
-        let mut original = test_settings();
-        original.auction.rewrite_creatives = false;
-
-        let reconstructed = load_settings(&envelope_json(&original))
-            .expect("should reconstruct disabled rewriting");
-
-        assert!(
-            !reconstructed.auction.rewrite_creatives,
-            "should preserve the explicit rewrite opt-out"
-        );
-    }
-
-    #[test]
-    fn legacy_blob_without_rewrite_clicks_follows_rewrite_creatives() {
-        for rewrite_creatives in [true, false] {
+    fn config_blob_preserves_creative_rewrite_defaults_and_explicit_settings() {
+        for (label, creatives, clicks, domains) in [
+            ("legacy defaults", true, None, &[][..]),
+            ("legacy clicks with rewrites disabled", false, None, &[][..]),
+            (
+                "configured include list",
+                true,
+                None,
+                &["*.cdn.example.com"][..],
+            ),
+            ("explicit click opt-out", true, Some(false), &[][..]),
+            ("explicit click opt-in", false, Some(true), &[][..]),
+        ] {
             let mut original = test_settings();
-            original.auction.rewrite_creatives = rewrite_creatives;
+            original.auction.rewrite_creatives = creatives;
+            original.auction.rewrite_clicks = clicks;
+            original.rewrite.include_domains =
+                domains.iter().map(|&value| value.to_owned()).collect();
             let data = serde_json::to_value(&original).expect("should serialize settings to JSON");
-            assert!(
-                data["auction"].get("rewrite_clicks").is_none(),
-                "should omit unset rewrite_clicks from the payload"
-            );
-
-            let reconstructed = load_settings(&envelope_json(&original))
-                .expect("should reconstruct settings without rewrite_clicks");
-
+            if creatives {
+                assert!(
+                    data["auction"].get("rewrite_creatives").is_none(),
+                    "{label}: should omit default rewrite_creatives"
+                );
+            }
+            if clicks.is_none() {
+                assert!(
+                    data["auction"].get("rewrite_clicks").is_none(),
+                    "{label}: should omit unset rewrite_clicks"
+                );
+            }
+            if domains.is_empty() {
+                assert!(
+                    data["rewrite"].get("include_domains").is_none(),
+                    "{label}: should omit the default include list"
+                );
+            }
+            let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
+            let blob = serde_json::to_string(&envelope).expect("should serialize envelope");
+            let loaded = load_settings(&blob).expect("should reconstruct settings from the blob");
             assert_eq!(
-                reconstructed.auction.rewrite_clicks, None,
-                "should load a blob without rewrite_clicks as unset"
+                loaded.auction.rewrite_creatives, creatives,
+                "{label}: should preserve creative rewrite setting"
             );
             assert_eq!(
-                reconstructed.auction.rewrites_auction_clicks(),
-                rewrite_creatives,
-                "should follow rewrite_creatives = {rewrite_creatives} when unset"
+                loaded.auction.rewrite_clicks, clicks,
+                "{label}: should preserve optional click rewrite setting"
             );
-        }
-    }
-
-    #[test]
-    fn explicit_rewrite_clicks_survives_blob_round_trip() {
-        for (rewrite_creatives, rewrite_clicks) in [(true, false), (false, true)] {
-            let mut original = test_settings();
-            original.auction.rewrite_creatives = rewrite_creatives;
-            original.auction.rewrite_clicks = Some(rewrite_clicks);
-
-            let reconstructed = load_settings(&envelope_json(&original))
-                .expect("should reconstruct explicit rewrite_clicks");
-
             assert_eq!(
-                reconstructed.auction.rewrite_clicks,
-                Some(rewrite_clicks),
-                "should preserve rewrite_clicks = {rewrite_clicks} with rewrite_creatives = {rewrite_creatives}"
+                loaded.auction.rewrites_auction_clicks(),
+                clicks.unwrap_or(creatives),
+                "{label}: should inherit the creative setting when clicks are unset"
+            );
+            assert_eq!(
+                loaded.rewrite.include_domains, domains,
+                "{label}: should preserve the exact include list"
             );
         }
     }
