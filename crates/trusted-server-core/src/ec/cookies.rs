@@ -204,18 +204,32 @@ mod tests {
     #[test]
     fn create_ec_cookie_uses_computed_domain() {
         let settings = create_test_settings();
-        let result = create_ec_cookie(&settings, TEST_EC_ID);
+        let cookie = cookie::Cookie::parse(create_ec_cookie(&settings, TEST_EC_ID))
+            .expect("should parse the EC cookie");
 
+        assert_eq!(cookie.name(), COOKIE_TS_EC, "should name the EC cookie");
         assert_eq!(
-            result,
-            format!(
-                "{}={}; Domain=.{}; Path=/; Secure; SameSite=Lax; Max-Age={}; HttpOnly",
-                COOKIE_TS_EC,
-                TEST_EC_ID,
-                settings.publisher.domain,
-                365 * 24 * 60 * 60,
-            ),
-            "should use computed cookie domain (.{{domain}})"
+            cookie.domain(),
+            Some(settings.publisher.domain.as_str()),
+            "should use the publisher domain"
+        );
+        assert_eq!(cookie.path(), Some("/"), "should set the root path");
+        assert_eq!(cookie.secure(), Some(true), "should require HTTPS");
+        assert_eq!(
+            cookie.http_only(),
+            Some(true),
+            "should prevent JavaScript access"
+        );
+        assert_eq!(
+            cookie.same_site(),
+            Some(cookie::SameSite::Lax),
+            "should use SameSite=Lax"
+        );
+        assert_eq!(cookie.value(), TEST_EC_ID, "should carry the EC ID");
+        assert_eq!(
+            cookie.max_age().map(cookie::time::Duration::whole_seconds),
+            Some(365 * 24 * 60 * 60),
+            "should use the default lifetime"
         );
     }
 
@@ -252,174 +266,106 @@ mod tests {
     }
 
     #[test]
-    fn set_ec_cookie_appends_header() {
+    fn create_ec_cookie_preserves_only_safe_id_characters() {
         let settings = create_test_settings();
-        let mut response = empty_response();
-        set_ec_cookie(&settings, &mut response, TEST_EC_ID);
-
-        let cookie_header = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("should have Set-Cookie header");
-        let cookie_str = cookie_header.to_str().expect("should be valid UTF-8");
-
-        assert_eq!(
-            cookie_str,
-            create_ec_cookie(&settings, TEST_EC_ID),
-            "should match create_ec_cookie output"
-        );
-    }
-
-    #[test]
-    fn create_ec_cookie_sanitizes_disallowed_chars_in_id() {
-        let settings = create_test_settings();
-        let result = create_ec_cookie(&settings, "evil;injected\r\nfoo=bar\0baz");
-        let value = result
-            .strip_prefix(&format!("{COOKIE_TS_EC}="))
-            .and_then(|s| s.split_once(';').map(|(v, _)| v))
-            .expect("should have cookie value portion");
-
-        assert_eq!(
-            value, "evilinjectedfoobarbaz",
-            "should strip disallowed characters and preserve safe chars"
-        );
-    }
-
-    #[test]
-    fn create_ec_cookie_preserves_well_formed_id() {
-        let settings = create_test_settings();
-        let id = "abc123def0123456789abcdef0123456789abcdef0123456789abcdef01234567.xk92ab";
-        let result = create_ec_cookie(&settings, id);
-        let value = result
-            .strip_prefix(&format!("{COOKIE_TS_EC}="))
-            .and_then(|s| s.split_once(';').map(|(v, _)| v))
-            .expect("should have cookie value portion");
-
-        assert_eq!(value, id, "should not modify a well-formed EC ID");
-    }
-
-    #[test]
-    fn set_ec_cookie_rejects_semicolon() {
-        let settings = create_test_settings();
-        let mut response = empty_response();
-        set_ec_cookie(&settings, &mut response, "evil; Domain=.attacker.com");
-
-        assert!(
-            response.headers().get(header::SET_COOKIE).is_none(),
-            "should not set Set-Cookie when value contains a semicolon"
-        );
-    }
-
-    #[test]
-    fn set_ec_cookie_rejects_crlf() {
-        let settings = create_test_settings();
-        let mut response = empty_response();
-        set_ec_cookie(&settings, &mut response, "evil\r\nX-Injected: header");
-
-        assert!(
-            response.headers().get(header::SET_COOKIE).is_none(),
-            "should not set Set-Cookie when value contains CRLF"
-        );
-    }
-
-    #[test]
-    fn set_ec_cookie_rejects_space() {
-        let settings = create_test_settings();
-        let mut response = empty_response();
-        set_ec_cookie(&settings, &mut response, "bad value");
-
-        assert!(
-            response.headers().get(header::SET_COOKIE).is_none(),
-            "should not set Set-Cookie when value contains whitespace"
-        );
-    }
-
-    #[test]
-    fn is_safe_cookie_value_rejects_empty_string() {
-        assert!(!is_safe_cookie_value(""), "should reject empty string");
-    }
-
-    #[test]
-    fn is_safe_cookie_value_accepts_valid_ec_id_characters() {
-        assert!(
-            is_safe_cookie_value("abcdef0123456789.ABCDEFabcdef"),
-            "should accept hex digits, dots, and alphanumeric characters"
-        );
-    }
-
-    #[test]
-    fn is_safe_cookie_value_rejects_non_ascii() {
-        assert!(
-            !is_safe_cookie_value("val\u{fc}e"),
-            "should reject non-ASCII UTF-8 characters"
-        );
-    }
-
-    #[test]
-    fn is_safe_cookie_value_rejects_illegal_characters() {
-        assert!(!is_safe_cookie_value("val;ue"), "should reject semicolon");
-        assert!(!is_safe_cookie_value("val,ue"), "should reject comma");
-        assert!(
-            !is_safe_cookie_value("val\"ue"),
-            "should reject double-quote"
-        );
-        assert!(!is_safe_cookie_value("val\\ue"), "should reject backslash");
-        assert!(!is_safe_cookie_value("val ue"), "should reject space");
-        assert!(
-            !is_safe_cookie_value("val\x00ue"),
-            "should reject null byte"
-        );
-        assert!(
-            !is_safe_cookie_value("val\x7fue"),
-            "should reject DEL character"
-        );
-    }
-
-    #[test]
-    fn expire_ec_cookie_sets_max_age_zero() {
-        let settings = create_test_settings();
-        let mut response = empty_response();
-        expire_ec_cookie(&settings, &mut response);
-
-        let cookie_header = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("should have Set-Cookie header");
-        let cookie_str = cookie_header.to_str().expect("should be valid UTF-8");
-
-        assert!(
-            cookie_str.contains("Max-Age=0"),
-            "should set Max-Age=0 to expire cookie"
-        );
-        assert!(
-            cookie_str.starts_with(&format!("{COOKIE_TS_EC}=;")),
-            "should clear cookie value"
-        );
-        assert!(
-            cookie_str.contains(&format!("Domain=.{}", settings.publisher.domain)),
-            "should use computed cookie domain"
-        );
-    }
-
-    #[test]
-    fn expire_ec_cookie_matches_security_attributes() {
-        let settings = create_test_settings();
-        let mut response = empty_response();
-        expire_ec_cookie(&settings, &mut response);
-
-        let cookie_header = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("should have Set-Cookie header");
-        let cookie_str = cookie_header.to_str().expect("should be valid UTF-8");
-
-        assert_eq!(
-            cookie_str,
-            format!(
-                "{}=; Domain=.{}; Path=/; Secure; SameSite=Lax; Max-Age=0; HttpOnly",
-                COOKIE_TS_EC, settings.publisher.domain,
+        let valid = "abc123def0123456789abcdef0123456789abcdef0123456789abcdef01234567.xk92ab";
+        for (case, input, expected) in [
+            ("well-formed ID", valid, valid),
+            (
+                "invalid delimiters",
+                "evil;injected\r\nfoo=bar\0baz",
+                "evilinjectedfoobarbaz",
             ),
-            "expiry cookie should retain the same security attributes as the live cookie"
+        ] {
+            let result = create_ec_cookie(&settings, input);
+            let cookie = cookie::Cookie::parse(result).expect("should parse the EC cookie");
+            assert_eq!(
+                cookie.name(),
+                COOKIE_TS_EC,
+                "{case}: should name the EC cookie"
+            );
+            assert_eq!(
+                cookie.value(),
+                expected,
+                "{case}: should preserve only allowed characters"
+            );
+        }
+    }
+
+    #[test]
+    fn set_ec_cookie_ignores_values_with_delimiters_or_whitespace() {
+        let settings = create_test_settings();
+        for (case, value) in [
+            ("semicolon", "evil; Domain=.example.com"),
+            ("CRLF", "evil\r\nX-Injected: header"),
+            ("space", "bad value"),
+        ] {
+            let mut response = empty_response();
+
+            set_ec_cookie(&settings, &mut response, value);
+
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "{case}: should not set the EC cookie"
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_value_safety_requires_nonempty_allowed_ascii() {
+        for (case, value, allowed) in [
+            ("empty", "", false),
+            ("EC ID", "abcdef0123456789.ABCDEFabcdef", true),
+            ("non-ASCII", "val\u{fc}e", false),
+            ("semicolon", "val;ue", false),
+            ("comma", "val,ue", false),
+            ("quote", "val\"ue", false),
+            ("backslash", "val\\ue", false),
+            ("space", "val ue", false),
+            ("NUL", "val\x00ue", false),
+            ("DEL", "val\x7fue", false),
+        ] {
+            assert_eq!(
+                is_safe_cookie_value(value),
+                allowed,
+                "{case}: should classify the cookie value"
+            );
+        }
+    }
+
+    #[test]
+    fn expire_ec_cookie_clears_value_and_preserves_security_attributes() {
+        let settings = create_test_settings();
+        let mut response = empty_response();
+        expire_ec_cookie(&settings, &mut response);
+
+        let header = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .expect("should read expiry header");
+        let cookie = cookie::Cookie::parse(header).expect("should parse the expiry cookie");
+        assert_eq!(cookie.name(), COOKIE_TS_EC, "should name the EC cookie");
+        assert_eq!(
+            cookie.domain(),
+            Some(settings.publisher.domain.as_str()),
+            "should use the publisher domain"
+        );
+        assert_eq!(cookie.path(), Some("/"), "should set the root path");
+        assert_eq!(cookie.secure(), Some(true), "should require HTTPS");
+        assert_eq!(
+            cookie.http_only(),
+            Some(true),
+            "should prevent JavaScript access"
+        );
+        assert_eq!(
+            cookie.same_site(),
+            Some(cookie::SameSite::Lax),
+            "should use SameSite=Lax"
+        );
+        assert_eq!(cookie.value(), "", "should clear the EC ID");
+        assert_eq!(
+            cookie.max_age().map(cookie::time::Duration::whole_seconds),
+            Some(0),
+            "should expire immediately"
         );
     }
 }

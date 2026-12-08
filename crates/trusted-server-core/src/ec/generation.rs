@@ -173,54 +173,23 @@ pub fn is_valid_ec_id(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use crate::test_support::tests::create_test_settings;
 
     #[test]
-    fn normalize_ipv4_unchanged() {
-        let ipv4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100));
-        assert_eq!(normalize_ip(ipv4), "192.168.1.100");
-    }
-
-    #[test]
-    fn normalize_ipv6_masks_to_64_no_separators() {
-        let ipv6 = IpAddr::V6(Ipv6Addr::new(
-            0x2001, 0x0db8, 0x85a3, 0x0000, 0x8a2e, 0x0370, 0x7334, 0x1234,
-        ));
-        assert_eq!(
-            normalize_ip(ipv6),
-            "20010db885a30000",
-            "should concatenate first 4 segments as zero-padded hex without separators"
-        );
-    }
-
-    #[test]
-    fn normalize_ipv6_different_suffix_same_prefix() {
-        // Two IPv6 addresses with same /64 prefix but different interface identifiers
-        // (simulating Privacy Extensions rotation).
-        let ipv6_a = IpAddr::V6(Ipv6Addr::new(
-            0x2001, 0x0db8, 0xabcd, 0x0001, 0x1111, 0x2222, 0x3333, 0x4444,
-        ));
-        let ipv6_b = IpAddr::V6(Ipv6Addr::new(
-            0x2001, 0x0db8, 0xabcd, 0x0001, 0xaaaa, 0xbbbb, 0xcccc, 0xdddd,
-        ));
-        assert_eq!(
-            normalize_ip(ipv6_a),
-            normalize_ip(ipv6_b),
-            "should normalize to the same /64 prefix"
-        );
-        assert_eq!(normalize_ip(ipv6_a), "20010db8abcd0001");
-    }
-
-    #[test]
-    fn generate_produces_valid_format() {
-        let settings = create_test_settings();
-        let ec_id = generate_ec_id(&settings, "192.168.1.1").expect("should generate EC ID");
-        assert!(
-            is_valid_ec_id(&ec_id),
-            "should match EC ID format: {{64hex}}.{{6alnum}}, got: {ec_id}"
-        );
+    fn normalizes_ipv4_and_the_ipv6_network_prefix() {
+        for (ip, expected) in [
+            ("192.168.1.100", "192.168.1.100"),
+            ("2001:db8:85a3:0:8a2e:370:7334:1234", "20010db885a30000"),
+            ("2001:db8:abcd:1:1111:2222:3333:4444", "20010db8abcd0001"),
+            ("2001:db8:abcd:1:aaaa:bbbb:cccc:dddd", "20010db8abcd0001"),
+        ] {
+            assert_eq!(
+                normalize_ip(ip.parse().expect("should parse IP")),
+                expected,
+                "{ip}: should normalize to the expected address prefix"
+            );
+        }
     }
 
     #[test]
@@ -230,6 +199,12 @@ mod tests {
         let second =
             generate_ec_id(&settings, "192.168.1.1").expect("should generate second EC ID");
 
+        for (case, id) in [("first", &first), ("second", &second)] {
+            assert!(
+                is_valid_ec_id(id),
+                "{case}: should generate a 64-hex digest and six-character suffix, got {id}"
+            );
+        }
         assert_eq!(
             ec_hash(&first),
             ec_hash(&second),
@@ -243,82 +218,57 @@ mod tests {
 
     #[test]
     fn ec_hash_extracts_prefix() {
-        let id = format!("{}.Ab12z9", "a".repeat(64));
-        assert_eq!(ec_hash(&id), "a".repeat(64));
+        let digest = "a".repeat(64);
+        for (id, expected) in [
+            (format!("{digest}.Ab12z9"), digest.as_str()),
+            ("nodot".to_owned(), "nodot"),
+        ] {
+            assert_eq!(
+                ec_hash(&id),
+                expected,
+                "{id}: should extract the prefix or return the whole ID"
+            );
+        }
     }
 
     #[test]
-    fn ec_hash_returns_full_string_without_dot() {
-        assert_eq!(ec_hash("nodot"), "nodot");
+    fn ec_hash_requires_exactly_64_hex_characters() {
+        for (case, digest, valid) in [
+            ("lowercase", "a".repeat(64), true),
+            ("all hexadecimal digits", "0123456789abcdef".repeat(4), true),
+            ("uppercase", "A".repeat(64), true),
+            ("short", "a".repeat(63), false),
+            ("long", "a".repeat(65), false),
+            ("empty", String::new(), false),
+            ("nonhex", format!("g{}", "a".repeat(63)), false),
+        ] {
+            assert_eq!(
+                is_valid_ec_hash(&digest),
+                valid,
+                "{case}: should validate the EC hash"
+            );
+        }
     }
 
     #[test]
-    fn is_valid_ec_hash_accepts_64_hex() {
-        assert!(is_valid_ec_hash(&"a".repeat(64)));
-        assert!(is_valid_ec_hash(&"0123456789abcdef".repeat(4)));
-    }
-
-    #[test]
-    fn is_valid_ec_hash_accepts_uppercase_hex() {
-        assert!(
-            is_valid_ec_hash(&"A".repeat(64)),
-            "should accept uppercase hex (callers normalize before KV lookup)"
-        );
-    }
-
-    #[test]
-    fn is_valid_ec_hash_rejects_wrong_length() {
-        assert!(!is_valid_ec_hash(&"a".repeat(63)));
-        assert!(!is_valid_ec_hash(&"a".repeat(65)));
-        assert!(!is_valid_ec_hash(""));
-    }
-
-    #[test]
-    fn is_valid_ec_hash_rejects_non_hex() {
-        let mut hash = "a".repeat(64);
-        hash.replace_range(0..1, "g");
-        assert!(!is_valid_ec_hash(&hash));
-    }
-
-    #[test]
-    fn is_valid_ec_id_accepts_valid() {
-        let value = format!("{}.Ab12z9", "a".repeat(64));
-        assert!(is_valid_ec_id(&value), "should accept a valid EC ID format");
-    }
-
-    #[test]
-    fn is_valid_ec_id_rejects_missing_suffix() {
-        let missing_suffix = "a".repeat(64);
-        assert!(
-            !is_valid_ec_id(&missing_suffix),
-            "should reject missing suffix"
-        );
-    }
-
-    #[test]
-    fn is_valid_ec_id_rejects_invalid_hex() {
-        let invalid_hex = format!("{}.Ab12z9", "a".repeat(63) + "g");
-        assert!(
-            !is_valid_ec_id(&invalid_hex),
-            "should reject non-hex HMAC content"
-        );
-    }
-
-    #[test]
-    fn is_valid_ec_id_rejects_invalid_suffix() {
-        let invalid_suffix = format!("{}.ab-129", "a".repeat(64));
-        assert!(
-            !is_valid_ec_id(&invalid_suffix),
-            "should reject non-alphanumeric suffix"
-        );
-    }
-
-    #[test]
-    fn is_valid_ec_id_rejects_extra_segments() {
-        let extra_segment = format!("{}.Ab12z9.zz", "a".repeat(64));
-        assert!(
-            !is_valid_ec_id(&extra_segment),
-            "should reject extra segments"
-        );
+    fn ec_id_requires_a_hash_and_one_alphanumeric_suffix() {
+        let digest = "a".repeat(64);
+        for (case, id, valid) in [
+            ("valid", format!("{digest}.Ab12z9"), true),
+            ("missing suffix", digest.clone(), false),
+            (
+                "nonhex digest",
+                format!("{}g.Ab12z9", "a".repeat(63)),
+                false,
+            ),
+            ("nonalphanumeric suffix", format!("{digest}.ab-129"), false),
+            ("extra segment", format!("{digest}.Ab12z9.zz"), false),
+        ] {
+            assert_eq!(
+                is_valid_ec_id(&id),
+                valid,
+                "{case}: should validate the EC ID"
+            );
+        }
     }
 }
