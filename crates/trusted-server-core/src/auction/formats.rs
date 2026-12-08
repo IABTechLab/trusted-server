@@ -733,13 +733,6 @@ mod tests {
             .expect("should parse JSON response")
     }
 
-    fn response_adm(response: Response<EdgeBody>) -> String {
-        response_json(response)["seatbid"][0]["bid"][0]["adm"]
-            .as_str()
-            .expect("should serialize adm as a string")
-            .to_string()
-    }
-
     fn make_banner_body(config: Option<JsonValue>) -> AdRequest {
         AdRequest {
             ad_units: vec![AdUnit {
@@ -847,101 +840,59 @@ mod tests {
     }
 
     #[test]
-    fn response_includes_eid_headers_when_eids_present() {
-        let mut request = make_auction_request();
-        request.user.eids = Some(vec![Eid::new(
-            "ssp.com".to_owned(),
-            vec![Uid {
-                id: "uid-1".to_owned(),
-                atype: Some(3),
-                ext: None,
-            }],
-        )]);
-
+    fn response_identity_headers_follow_consent_and_available_ids() {
         let settings = make_settings();
         let result = make_empty_result();
+        let cases = [
+            ("EIDs present and EC allowed", true, true, true),
+            ("no EIDs and EC allowed", false, true, true),
+            ("EC not allowed", false, true, false),
+            ("no EC ID", false, false, false),
+        ];
 
-        let response = convert_to_openrtb_response(&result, &settings, &request, true)
-            .expect("should build response");
+        for (label, has_eids, has_ec_id, ec_allowed) in cases {
+            let mut request = make_auction_request();
+            if has_eids {
+                request.user.eids = Some(vec![Eid::new(
+                    "ssp.com".to_owned(),
+                    vec![Uid {
+                        id: "uid-1".to_owned(),
+                        atype: Some(3),
+                        ext: None,
+                    }],
+                )]);
+            }
+            if !has_ec_id {
+                request.user.id = None;
+            }
 
-        assert!(
-            response.headers().get(&HEADER_X_TS_EIDS).is_some(),
-            "should include x-ts-eids header when EIDs are present"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(&HEADER_X_TS_EC_CONSENT)
-                .and_then(|v| v.to_str().ok()),
-            Some("ok"),
-            "should include x-ts-ec-consent: ok when ec_allowed is true"
-        );
-        assert!(
-            response
-                .headers()
-                .get(&HEADER_X_TS_EIDS_TRUNCATED)
-                .is_none(),
-            "should not include truncated header for small payload"
-        );
-    }
+            let response = convert_to_openrtb_response(&result, &settings, &request, ec_allowed)
+                .unwrap_or_else(|err| panic!("{label}: should build response, got {err:?}"));
+            let headers = response.headers();
 
-    #[test]
-    fn response_sets_consent_header_even_without_eids() {
-        let request = make_auction_request();
-        let settings = make_settings();
-        let result = make_empty_result();
-
-        let response = convert_to_openrtb_response(&result, &settings, &request, true)
-            .expect("should build response");
-
-        assert_eq!(
-            response
-                .headers()
-                .get(&HEADER_X_TS_EC_CONSENT)
-                .and_then(|v| v.to_str().ok()),
-            Some("ok"),
-            "should set x-ts-ec-consent: ok based on consent, not EID presence"
-        );
-        assert!(
-            response.headers().get(&HEADER_X_TS_EIDS).is_none(),
-            "should omit x-ts-eids when no EIDs available"
-        );
-    }
-
-    #[test]
-    fn response_omits_consent_header_when_not_allowed() {
-        let request = make_auction_request();
-        let settings = make_settings();
-        let result = make_empty_result();
-
-        let response = convert_to_openrtb_response(&result, &settings, &request, false)
-            .expect("should build response");
-
-        assert!(
-            response.headers().get(&HEADER_X_TS_EC_CONSENT).is_none(),
-            "should omit x-ts-ec-consent when ec_allowed is false"
-        );
-        assert!(
-            response.headers().get(&HEADER_X_TS_EIDS).is_none(),
-            "should omit x-ts-eids when no EIDs available"
-        );
-    }
-
-    #[test]
-    fn response_omits_ec_header_when_ec_id_is_none() {
-        let mut request = make_auction_request();
-        request.user.id = None;
-
-        let settings = make_settings();
-        let result = make_empty_result();
-
-        let response = convert_to_openrtb_response(&result, &settings, &request, false)
-            .expect("should build response");
-
-        assert!(
-            response.headers().get("x-ts-ec").is_none(),
-            "should omit x-ts-ec when no EC ID is available"
-        );
+            assert_eq!(
+                headers.contains_key(&HEADER_X_TS_EIDS),
+                has_eids,
+                "{label}: should include x-ts-eids only when EIDs are present"
+            );
+            assert_eq!(
+                headers.get(&HEADER_X_TS_EC_CONSENT),
+                ec_allowed.then(|| HeaderValue::from_static("ok")).as_ref(),
+                "{label}: should set x-ts-ec-consent: ok only when EC is allowed"
+            );
+            if has_eids {
+                assert!(
+                    !headers.contains_key(&HEADER_X_TS_EIDS_TRUNCATED),
+                    "{label}: should not include the truncation header for small payloads"
+                );
+            }
+            if !has_ec_id {
+                assert!(
+                    !headers.contains_key("x-ts-ec"),
+                    "{label}: should omit x-ts-ec when no EC ID is available"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1391,196 +1342,154 @@ mod tests {
     }
 
     #[test]
-    fn convert_to_openrtb_response_rewrites_sanitized_creative_when_enabled() {
-        let mut settings = make_settings();
-        settings.auction.sanitize_creatives = true;
-        settings.auction.rewrite_creatives = true;
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
+    fn convert_to_openrtb_response_creative_sanitize_and_rewrite_modes() {
+        enum Expected {
+            Original,
+            Markers {
+                required: &'static [&'static str],
+                forbidden: &'static [&'static str],
+                min_proxy_urls: usize,
+            },
+        }
 
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with rewriting enabled");
-        let adm = response_adm(response);
+        const DIRECT_IMAGE: &str = r#"src="https://cdn.example.com/ad.png""#;
+        const DIRECT_CLICK: &str = r#"href="https://advertiser.example.com/landing""#;
+        const DIRECT_CSS: &str = "url(https://styles.example.com/bg.png)";
+        const PROXY_URL: &str = "/first-party/proxy?tsurl=";
+        const CLICK_URL: &str = "/first-party/click?tsurl=";
+        const CLICK_GUARD: &str = "data-tsclick";
+        const RUNTIME: &str = "tsjs-unified.min.js";
+        const SCRIPT_MARKER: &str = "auction-script-marker";
+        const HANDLER_MARKER: &str = "auction-handler-marker";
 
-        assert!(
-            adm.matches("/first-party/proxy?tsurl=").count() >= 2,
-            "should rewrite image and inline CSS URLs through the proxy: {adm}"
-        );
-        assert!(
-            adm.contains("/first-party/click?tsurl="),
-            "should rewrite click URLs: {adm}"
-        );
-        assert!(
-            adm.contains("data-tsclick"),
-            "should add the click guard attribute: {adm}"
-        );
-        assert!(
-            adm.contains("tsjs-unified.min.js"),
-            "should inject the unified creative runtime: {adm}"
-        );
-        assert!(
-            !adm.contains(r#"src="https://cdn.example.com/ad.png""#),
-            "should not retain the image URL as a direct attribute: {adm}"
-        );
-        assert!(
-            !adm.contains(r#"href="https://advertiser.example.com/landing""#),
-            "should not retain the click URL as a direct attribute: {adm}"
-        );
-        assert!(
-            !adm.contains("url(https://styles.example.com/bg.png)"),
-            "should not retain the CSS URL as a direct value: {adm}"
-        );
-        assert!(
-            !adm.contains("auction-script-marker"),
-            "should remove malicious script content before rewriting: {adm}"
-        );
-        assert!(
-            !adm.contains("auction-handler-marker") && !adm.contains("onerror"),
-            "should remove event handlers before rewriting: {adm}"
-        );
-    }
+        let cases = [
+            (
+                "sanitize and rewrite",
+                true,
+                true,
+                None,
+                Expected::Markers {
+                    required: &[CLICK_URL, CLICK_GUARD, RUNTIME],
+                    forbidden: &[
+                        DIRECT_IMAGE,
+                        DIRECT_CLICK,
+                        DIRECT_CSS,
+                        SCRIPT_MARKER,
+                        HANDLER_MARKER,
+                        "onerror",
+                    ],
+                    min_proxy_urls: 2,
+                },
+            ),
+            (
+                "neither sanitize nor rewrite",
+                false,
+                false,
+                None,
+                Expected::Original,
+            ),
+            (
+                "rewrite without sanitizing",
+                false,
+                true,
+                None,
+                Expected::Markers {
+                    required: &[CLICK_URL, SCRIPT_MARKER, HANDLER_MARKER],
+                    forbidden: &[],
+                    min_proxy_urls: 1,
+                },
+            ),
+            (
+                "rewrite clicks only",
+                false,
+                false,
+                Some(true),
+                Expected::Markers {
+                    required: &[CLICK_URL, CLICK_GUARD, DIRECT_IMAGE, RUNTIME],
+                    forbidden: &[PROXY_URL],
+                    min_proxy_urls: 0,
+                },
+            ),
+            (
+                "sanitize without rewriting",
+                true,
+                false,
+                None,
+                Expected::Markers {
+                    required: &[DIRECT_IMAGE, DIRECT_CLICK, DIRECT_CSS],
+                    forbidden: &[
+                        "/first-party/proxy",
+                        "/first-party/click",
+                        CLICK_GUARD,
+                        RUNTIME,
+                        SCRIPT_MARKER,
+                        HANDLER_MARKER,
+                        "onerror",
+                    ],
+                    min_proxy_urls: 0,
+                },
+            ),
+        ];
 
-    #[test]
-    fn convert_to_openrtb_response_can_skip_sanitization_when_disabled() {
-        // Sanitization strips every executable element with its inner content, which
-        // destroys script-based creatives (the majority of programmatic display).
-        // Publishers whose creatives render in a foreign-origin frame — where the
-        // markup cannot reach the publisher origin — can opt out and deliver the
-        // creative exactly as the bidder returned it.
-        let mut settings = make_settings();
-        settings.auction.sanitize_creatives = false;
-        settings.auction.rewrite_creatives = false;
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
-
-        let original = make_complete_creative_bid()
+        let request = make_auction_request();
+        let bid = make_complete_creative_bid();
+        let original = bid
             .creative
+            .clone()
             .expect("should have a creative fixture");
+        let result = make_result(bid);
 
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with sanitization disabled");
-        let adm = response_adm(response);
+        for (label, sanitize, rewrite, rewrite_clicks, expected) in cases {
+            let mut settings = make_settings();
+            settings.auction.sanitize_creatives = sanitize;
+            settings.auction.rewrite_creatives = rewrite;
+            if let Some(rewrite_clicks) = rewrite_clicks {
+                settings.auction.rewrite_clicks = Some(rewrite_clicks);
+            }
 
-        assert_eq!(
-            adm, original,
-            "should deliver the creative byte-for-byte as the bidder returned it"
-        );
-    }
+            let response = convert_to_openrtb_response(&result, &settings, &request, false)
+                .unwrap_or_else(|err| panic!("{label}: should convert creative, got {err:?}"));
+            let bytes = response
+                .into_body()
+                .into_bytes()
+                .unwrap_or_else(|| panic!("{label}: should read response"));
+            let json: JsonValue = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|err| panic!("{label}: should parse response JSON, got {err}"));
+            let adm = json["seatbid"][0]["bid"][0]["adm"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{label}: should serialize adm as a string"));
 
-    #[test]
-    fn convert_to_openrtb_response_rewrites_raw_markup_without_sanitizing() {
-        // The fourth mode: rewriting enabled while sanitization stays off. The
-        // rewriter converts eligible resource/click URLs on the raw bidder
-        // markup and preserves executable content.
-        let mut settings = make_settings();
-        settings.auction.sanitize_creatives = false;
-        settings.auction.rewrite_creatives = true;
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
-
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with rewriting only");
-        let adm = response_adm(response);
-
-        assert!(
-            adm.contains("/first-party/proxy?tsurl="),
-            "should rewrite accepted resource URLs: {adm}"
-        );
-        assert!(
-            adm.contains("/first-party/click?tsurl="),
-            "should rewrite accepted click URLs: {adm}"
-        );
-        assert!(
-            adm.contains("auction-script-marker"),
-            "should preserve script content when sanitization is disabled: {adm}"
-        );
-        assert!(
-            adm.contains("auction-handler-marker"),
-            "should preserve event handlers when sanitization is disabled: {adm}"
-        );
-    }
-
-    #[test]
-    fn convert_to_openrtb_response_wraps_clicks_without_rewriting_assets() {
-        let mut settings = make_settings();
-        settings.auction.sanitize_creatives = false;
-        settings.auction.rewrite_creatives = false;
-        settings.auction.rewrite_clicks = Some(true);
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
-
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with click rewriting only");
-        let adm = response_adm(response);
-
-        assert!(
-            adm.contains("/first-party/click?tsurl=") && adm.contains("data-tsclick"),
-            "should wrap the landing link: {adm}"
-        );
-        assert!(
-            !adm.contains("/first-party/proxy?tsurl="),
-            "should not proxy any asset: {adm}"
-        );
-        assert!(
-            adm.contains(r#"src="https://cdn.example.com/ad.png""#),
-            "should keep the image URL direct: {adm}"
-        );
-        assert!(
-            adm.contains("tsjs-unified.min.js"),
-            "should inject the creative runtime for the click guard: {adm}"
-        );
-    }
-
-    #[test]
-    fn convert_to_openrtb_response_can_skip_rewriting_while_sanitizing() {
-        // The two controls are independent: sanitization can stay on while URL
-        // rewriting is off.
-        let mut settings = make_settings();
-        settings.auction.rewrite_creatives = false;
-        settings.auction.sanitize_creatives = true;
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
-
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with rewriting disabled");
-        let adm = response_adm(response);
-
-        assert!(
-            adm.contains(r#"src="https://cdn.example.com/ad.png""#),
-            "should retain the sanitizer-accepted image URL: {adm}"
-        );
-        assert!(
-            adm.contains(r#"href="https://advertiser.example.com/landing""#),
-            "should retain the sanitizer-accepted click URL: {adm}"
-        );
-        assert!(
-            adm.contains("url(https://styles.example.com/bg.png)"),
-            "should retain the sanitizer-accepted CSS URL: {adm}"
-        );
-        assert!(
-            !adm.contains("/first-party/proxy"),
-            "should not rewrite resource URLs: {adm}"
-        );
-        assert!(
-            !adm.contains("/first-party/click"),
-            "should not rewrite click URLs: {adm}"
-        );
-        assert!(
-            !adm.contains("data-tsclick"),
-            "should not add the click guard attribute: {adm}"
-        );
-        assert!(
-            !adm.contains("tsjs-unified.min.js"),
-            "should not inject the unified creative runtime: {adm}"
-        );
-        assert!(
-            !adm.contains("auction-script-marker"),
-            "should still remove malicious script content: {adm}"
-        );
-        assert!(
-            !adm.contains("auction-handler-marker") && !adm.contains("onerror"),
-            "should still remove event handlers: {adm}"
-        );
+            match expected {
+                Expected::Original => assert_eq!(
+                    adm, original,
+                    "{label}: should deliver the creative byte-for-byte"
+                ),
+                Expected::Markers {
+                    required,
+                    forbidden,
+                    min_proxy_urls,
+                } => {
+                    for marker in required {
+                        assert!(
+                            adm.contains(marker),
+                            "{label}: should include {marker:?}: {adm}"
+                        );
+                    }
+                    for marker in forbidden {
+                        assert!(
+                            !adm.contains(marker),
+                            "{label}: should omit {marker:?}: {adm}"
+                        );
+                    }
+                    if min_proxy_urls > 0 {
+                        assert!(
+                            adm.matches(PROXY_URL).count() >= min_proxy_urls,
+                            "{label}: should include at least {min_proxy_urls} proxied URLs: {adm}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
