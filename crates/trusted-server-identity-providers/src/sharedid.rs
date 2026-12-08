@@ -228,36 +228,57 @@ mod tests {
     }
 
     #[test]
-    fn reads_sharedid_before_pubcid() {
-        assert_eq!(
-            read("_pubcid=pubcid-example; _sharedid=sharedid-example").as_deref(),
-            Some("sharedid-example"),
-            "should prefer _sharedid"
-        );
-        assert_eq!(
-            read("_pubcid=pubcid-example").as_deref(),
-            Some("pubcid-example"),
-            "should fall back to _pubcid"
-        );
-    }
-
-    #[test]
-    fn defaults_the_source_to_pubcid_org() {
+    fn reads_sharedid_cookie_precedence_and_default_source() {
+        let explicit = provider();
         let config: IdentityProviderConfig = serde_json::from_value(json!({
             "id": "sharedid",
             "kind": "sharedid",
         }))
         .expect("should parse provider config");
 
-        let provider = build_kind::<SharedId>(&config, &ProviderSecrets::default())
+        let implicit = build_kind::<SharedId>(&config, &ProviderSecrets::default())
             .expect("should build provider");
-        let eids = provider
-            .read_request_cookies(RequestCookies::new("_sharedid=sharedid-example"))
-            .into_found()
-            .expect("should read the cookie");
-
-        assert_eq!(eids[0].source, "pubcid.org", "should default to pubcid.org");
-        assert_eq!(eids[0].uids[0].atype, Some(1), "should be device-based");
+        for (case, provider, header, source, uid) in [
+            (
+                "preferred cookie",
+                &*explicit as &dyn IdentityProvider,
+                "_pubcid=pubcid-example; _sharedid=sharedid-example",
+                "sharedid.example.com",
+                "sharedid-example",
+            ),
+            (
+                "fallback cookie",
+                &*explicit,
+                "_pubcid=pubcid-example",
+                "sharedid.example.com",
+                "pubcid-example",
+            ),
+            (
+                "default source",
+                &implicit,
+                "_sharedid=sharedid-example",
+                "pubcid.org",
+                "sharedid-example",
+            ),
+        ] {
+            let eids = provider
+                .read_request_cookies(RequestCookies::new(header))
+                .into_found()
+                .expect("should read SharedID");
+            assert_eq!(
+                eids[0].source, source,
+                "{case}: should preserve the configured or default source"
+            );
+            assert_eq!(
+                eids[0].uids[0].id, uid,
+                "{case}: should select the correct cookie value"
+            );
+            assert_eq!(
+                eids[0].uids[0].atype,
+                Some(1),
+                "{case}: should be device-based"
+            );
+        }
     }
 
     #[test]
@@ -341,17 +362,35 @@ mod tests {
     }
 
     #[test]
-    fn generates_nothing_by_default() {
-        assert!(
-            generate_with(&*provider()).is_none(),
-            "should not generate without generate = true"
-        );
-    }
-
-    #[test]
-    fn renews_an_expired_generated_id_the_row_still_holds() {
-        // Arrange: the row holds the generated ID, expired at 1000.
+    fn generation_requires_opt_in_and_keeps_an_expired_held_id() {
         let provider = provider_with(&json!({ "generate": true }));
+
+        let default = provider_with(&json!({}));
+        assert!(
+            generate_with(&*default).is_none(),
+            "default settings: should not generate an ID"
+        );
+
+        let first = generate_with(&*provider).expect("should generate an ID");
+        let second = generate_with(&*provider).expect("should generate an ID");
+
+        let uid = &first[0].uids[0];
+        assert_eq!(
+            first[0].source, "sharedid.example.com",
+            "should use the source"
+        );
+        assert_eq!(uid.atype, Some(1), "should be device-based");
+        assert!(
+            Uuid::parse_str(&uid.id).is_ok_and(|id| id.get_version_num() == 4),
+            "should be a UUID v4"
+        );
+        assert_ne!(uid.id, second[0].uids[0].id, "should be random");
+        assert!(
+            matches!(uid.expiry, ProviderExpiry::After(ttl) if ttl == MAX_TTL),
+            "should keep a generated ID for the longest TTL"
+        );
+
+        // With an expired but held ID, renew the ID rather than allocating another.
         let uid = KvUid::new(
             UidValue::try_from("11111111-2222-4333-8444-555555555555").expect("should build uid"),
             AgentType::try_from(1).expect("should build atype"),
@@ -382,30 +421,6 @@ mod tests {
         assert_eq!(
             eids[0].uids[0].id, "11111111-2222-4333-8444-555555555555",
             "should keep the held ID rather than mint a new one"
-        );
-    }
-
-    #[test]
-    fn generates_a_random_uuid_when_none_is_held() {
-        let provider = provider_with(&json!({ "generate": true }));
-
-        let first = generate_with(&*provider).expect("should generate an ID");
-        let second = generate_with(&*provider).expect("should generate an ID");
-
-        let uid = &first[0].uids[0];
-        assert_eq!(
-            first[0].source, "sharedid.example.com",
-            "should use the source"
-        );
-        assert_eq!(uid.atype, Some(1), "should be device-based");
-        assert!(
-            Uuid::parse_str(&uid.id).is_ok_and(|id| id.get_version_num() == 4),
-            "should be a UUID v4"
-        );
-        assert_ne!(uid.id, second[0].uids[0].id, "should be random");
-        assert!(
-            matches!(uid.expiry, ProviderExpiry::After(ttl) if ttl == MAX_TTL),
-            "should keep a generated ID for the longest TTL"
         );
     }
 }

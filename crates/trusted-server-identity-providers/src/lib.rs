@@ -526,11 +526,7 @@ mod tests {
                 .is_some(),
             "should run the listed kinds"
         );
-    }
 
-    #[test]
-    fn short_form_round_trips_through_serialization() {
-        let short = settings_with(SHORT_FORM);
         let json = serde_json::to_value(&short.ec).expect("should serialize ec");
         let mut reparsed: Ec = serde_json::from_value(json).expect("should parse ec");
         reparsed.apply_provider_defaults();
@@ -679,10 +675,8 @@ mod tests {
             ["criteo", "id5-custom"],
             "should switch off the disabled kind"
         );
-    }
 
-    #[test]
-    fn written_partner_replaces_the_generated_one() {
+        // A written partner for a default source also suppresses generated partners.
         let settings = settings_with(&format!(
             r#"
             [[ec.partners]]
@@ -1084,122 +1078,93 @@ mod tests {
     }
 
     #[test]
-    fn sharedid_reads_the_cookie_prebid_is_configured_to_use() {
-        // Arrange
-        let mut settings = settings_with_cookie_providers("page", "page");
-        with_prebid_sharedid(
-            &mut settings,
-            &json!({ "type": "cookie", "name": "_pubcid" }),
-        );
+    fn sharedid_configuration_respects_prebid_storage_and_explicit_overrides() {
+        for (
+            case,
+            storage,
+            generate,
+            cookie_names,
+            effective_generate,
+            effective_names,
+            borrowed,
+        ) in [
+            (
+                "cookie defaults",
+                Some("cookie"),
+                None,
+                None,
+                Some(true),
+                Some("_pubcid"),
+                false,
+            ),
+            (
+                "local-storage default",
+                Some("html5"),
+                None,
+                None,
+                None,
+                None,
+                true,
+            ),
+            (
+                "local storage disables generation",
+                Some("html5"),
+                Some(true),
+                None,
+                Some(false),
+                None,
+                false,
+            ),
+            (
+                "explicit generate false",
+                Some("cookie"),
+                Some(false),
+                None,
+                Some(false),
+                Some("_pubcid"),
+                false,
+            ),
+            (
+                "explicit cookie name",
+                Some("cookie"),
+                None,
+                Some("_example_sharedid"),
+                Some(true),
+                Some("_example_sharedid"),
+                false,
+            ),
+            ("without Prebid", None, None, None, None, None, true),
+        ] {
+            let mut settings = settings_with_cookie_providers("page", "page");
+            if let Some(storage) = storage {
+                with_prebid_sharedid(&mut settings, &json!({"type": storage, "name": "_pubcid"}));
+            }
+            let input = &mut settings.ec.identity_providers[0].settings;
+            if let Some(generate) = generate {
+                input.insert("generate".to_owned(), json!(generate));
+            }
+            if let Some(cookie_names) = cookie_names {
+                input.insert("cookie_names".to_owned(), json!([cookie_names]));
+            }
 
-        // Act
-        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
+            let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
 
-        // Assert
-        assert_eq!(
-            config.settings.get("cookie_names"),
-            Some(&json!(["_pubcid"])),
-            "should read only Prebid's storage name"
-        );
-    }
-
-    #[test]
-    fn sharedid_keeps_its_defaults_without_a_prebid_cookie() {
-        let mut settings = settings_with_cookie_providers("page", "page");
-        with_prebid_sharedid(
-            &mut settings,
-            &json!({ "type": "html5", "name": "_pubcid" }),
-        );
-
-        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
-
-        assert!(
-            matches!(config, Cow::Borrowed(_)),
-            "should not take a local-storage key as a cookie name"
-        );
-    }
-
-    #[test]
-    fn sharedid_does_not_generate_when_prebid_uses_local_storage() {
-        let mut settings = settings_with_cookie_providers("page", "page");
-        settings.ec.identity_providers[0]
-            .settings
-            .insert("generate".to_owned(), json!(true));
-        with_prebid_sharedid(
-            &mut settings,
-            &json!({ "type": "html5", "name": "_pubcid" }),
-        );
-
-        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
-
-        assert_eq!(
-            config.settings.get("generate"),
-            Some(&json!(false)),
-            "should not generate a SharedID Prebid would never read"
-        );
-    }
-
-    #[test]
-    fn sharedid_generates_by_default_when_prebid_uses_a_cookie() {
-        // Arrange
-        let mut settings = settings_with_cookie_providers("page", "page");
-        with_prebid_sharedid(
-            &mut settings,
-            &json!({ "type": "cookie", "name": "_pubcid" }),
-        );
-
-        // Act
-        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
-
-        // Assert
-        assert_eq!(
-            config.settings.get("generate"),
-            Some(&json!(true)),
-            "should create a SharedID for a reader who has none"
-        );
-    }
-
-    #[test]
-    fn sharedid_generate_setting_wins_over_the_default() {
-        // Arrange
-        let mut settings = settings_with_cookie_providers("page", "page");
-        settings.ec.identity_providers[0]
-            .settings
-            .insert("generate".to_owned(), json!(false));
-        with_prebid_sharedid(
-            &mut settings,
-            &json!({ "type": "cookie", "name": "_pubcid" }),
-        );
-
-        // Act
-        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
-
-        // Assert
-        assert_eq!(
-            config.settings.get("generate"),
-            Some(&json!(false)),
-            "should honour an explicit generate setting"
-        );
-    }
-
-    #[test]
-    fn sharedid_cookie_names_setting_wins_over_prebid() {
-        let mut settings = settings_with_cookie_providers("page", "page");
-        with_prebid_sharedid(
-            &mut settings,
-            &json!({ "type": "cookie", "name": "_pubcid" }),
-        );
-        settings.ec.identity_providers[0]
-            .settings
-            .insert("cookie_names".to_owned(), json!(["_example_sharedid"]));
-
-        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
-
-        assert_eq!(
-            config.settings.get("cookie_names"),
-            Some(&json!(["_example_sharedid"])),
-            "should keep the provider's own cookie names"
-        );
+            assert_eq!(
+                matches!(config, Cow::Borrowed(_)),
+                borrowed,
+                "{case}: should only rewrite when needed"
+            );
+            assert_eq!(
+                config.settings.get("generate"),
+                effective_generate.map(|flag| json!(flag)).as_ref(),
+                "{case}: should preserve the expected generation policy"
+            );
+            assert_eq!(
+                config.settings.get("cookie_names"),
+                effective_names.map(|name| json!([name])).as_ref(),
+                "{case}: should preserve the expected cookie names"
+            );
+        }
     }
 
     fn liveramp_provider(collect: &str, settings: &str) -> IdentityProviderConfig {
@@ -1245,30 +1210,33 @@ mod tests {
     }
 
     #[test]
-    fn validate_providers_rejects_a_provider_that_cannot_be_built() {
-        for collect in ["page", "after_response"] {
-            let settings = settings_with_liveramp(collect, "placement_id = 14");
+    fn validation_rejects_incomplete_hashed_email_provider_configuration() {
+        for phase in ["page", "after_response"] {
+            for (case, provider_settings, missing_endpoint) in [
+                ("incomplete provider", "placement_id = 14", false),
+                ("missing status endpoint", LIVERAMP_LOOKUP, true),
+            ] {
+                let mut settings = settings_with_liveramp(phase, provider_settings);
+                if missing_endpoint {
+                    settings.ec.hashed_email = None;
+                }
 
-            assert!(
-                validate_providers(&settings).is_err(),
-                "should reject a {collect} liveramp endpoint without hashed_email"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_providers_rejects_hashed_email_without_the_status_endpoint() {
-        for collect in ["page", "after_response"] {
-            let mut settings = settings_with_liveramp(collect, LIVERAMP_LOOKUP);
-            settings.ec.hashed_email = None;
-
-            let error = validate_providers(&settings)
-                .expect_err("should refuse hashed_email without [ec.hashed_email]");
-
-            assert!(
-                format!("{error:?}").contains("[ec.hashed_email] is not configured"),
-                "should name the missing endpoint for {collect}: {error:?}"
-            );
+                let error =
+                    validate_providers(&settings).expect_err("should reject incomplete provider");
+                assert!(
+                    matches!(error.current_context(), ProviderConfigError::Invalid),
+                    "{phase}/{case}: should report invalid provider config"
+                );
+                if missing_endpoint {
+                    assert!(
+                        error
+                            .frames()
+                            .filter_map(|frame| frame.downcast_ref::<String>())
+                            .any(|msg| msg.contains("[ec.hashed_email] is not configured")),
+                        "{phase}/{case}: should name the missing status endpoint"
+                    );
+                }
+            }
         }
     }
 
@@ -1391,55 +1359,49 @@ mod tests {
     }
 
     #[test]
-    fn providers_default_to_page_collection() {
-        let mut settings = settings_with_cookie_providers("page", "page");
-        settings.ec.identity_providers = vec![
+    fn builds_provider_coordinators_only_for_selected_collection_phases() {
+        let mut default = settings_with_cookie_providers("page", "page");
+        default.ec.identity_providers = vec![
             toml::from_str("id = \"sharedid\"\nkind = \"sharedid\"\nsources = [\"pubcid.org\"]")
-                .expect("should parse sharedid"),
+                .expect("should parse default sharedid"),
         ];
-
-        let page = build_coordinator(&settings).expect("should build page coordinator");
-        let after = build_after_response_coordinator(&settings, partners_for(&settings))
-            .expect("should build after-response coordinator");
-
-        assert!(
-            page.is_some(),
-            "should collect a provider without `collect` on the page"
-        );
-        assert!(
-            after.is_none(),
-            "should build no after-response coordinator"
-        );
-    }
-
-    #[test]
-    fn splits_providers_by_collect_timing() {
-        let settings = settings_with_cookie_providers("page", "after_response");
-
-        let page = build_coordinator(&settings)
-            .expect("should build page coordinator")
-            .expect("should have a page provider");
-        let after = build_after_response_coordinator(&settings, partners_for(&settings))
-            .expect("should build after-response coordinator")
-            .expect("should have an after-response provider");
-
-        assert!(!page.is_empty(), "should hold the page provider");
-        assert!(!after.is_empty(), "should hold the after-response provider");
-    }
-
-    #[test]
-    fn all_after_response_builds_no_page_coordinator() {
-        let settings = settings_with_cookie_providers("after_response", "after_response");
-
-        let page = build_coordinator(&settings).expect("should build page coordinator");
-        let after = build_after_response_coordinator(&settings, partners_for(&settings))
-            .expect("should build after-response coordinator");
-
-        assert!(page.is_none(), "should build no page coordinator");
-        assert!(
-            after.is_some(),
-            "should build the after-response coordinator"
-        );
+        for (case, settings, page, after) in [
+            ("default phase", default, true, false),
+            (
+                "split phases",
+                settings_with_cookie_providers("page", "after_response"),
+                true,
+                true,
+            ),
+            (
+                "only after response",
+                settings_with_cookie_providers("after_response", "after_response"),
+                false,
+                true,
+            ),
+        ] {
+            let page_result = build_coordinator(&settings).expect("should build page coordinator");
+            let after_result = build_after_response_coordinator(&settings, partners_for(&settings))
+                .expect("should build after-response coordinator");
+            assert_eq!(
+                page_result.is_some(),
+                page,
+                "{case}: should build page coordinator only for its phase"
+            );
+            assert_eq!(
+                after_result.is_some(),
+                after,
+                "{case}: should build after-response coordinator only for its phase"
+            );
+            assert!(
+                page_result.is_none_or(|coordinator| !coordinator.is_empty()),
+                "{case}: should hold at least one page provider when built"
+            );
+            assert!(
+                after_result.is_none_or(|coordinator| !coordinator.is_empty()),
+                "{case}: should hold at least one after-response provider when built"
+            );
+        }
     }
 
     #[test]
@@ -1505,74 +1467,33 @@ mod tests {
     }
 
     #[test]
-    fn partner_registry_keeps_sharedid_uids_for_a_year_and_vendor_uids_by_their_provider() {
-        // Arrange
-        let settings = settings_with_cookie_providers("page", "page");
+    fn partner_registry_honors_configured_and_provider_default_uid_lifetimes() {
+        for (case, enabled, override_lifetime, source, days) in [
+            ("enabled SharedID", true, false, "pubcid.org", Some(365)),
+            ("vendor expiry", true, false, "criteo.com", None),
+            ("disabled SharedID", false, false, "pubcid.org", None),
+            ("publisher override", true, true, "pubcid.org", Some(30)),
+        ] {
+            let mut settings = settings_with_cookie_providers("page", "page");
+            settings.ec.identity_providers[0].enabled = enabled;
+            if override_lifetime {
+                settings.ec.partners[0] = toml::from_str(
+                    "name = \"pubcid.org\"\nsource_domain = \"pubcid.org\"\nbidstream_enabled = true\nuid_lifetime_days = 30",
+                ).expect("should parse partner lifetime override");
+            }
 
-        // Act
-        let registry = partner_registry(&settings.ec).expect("should build partner registry");
+            let registry = partner_registry(&settings.ec).expect("should build partner registry");
 
-        // Assert
-        let lifetime = |source: &str| {
-            registry
-                .get(source)
-                .expect("should register the partner")
-                .uid_lifetime()
-        };
-        assert_eq!(
-            lifetime("pubcid.org"),
-            Some(Duration::from_secs(365 * 24 * 60 * 60)),
-            "should keep SharedID UIDs for 365 days"
-        );
-        assert_eq!(
-            lifetime("criteo.com"),
-            None,
-            "should leave a vendor's UIDs on its provider's expiry"
-        );
-    }
-
-    #[test]
-    fn partner_registry_does_not_mark_a_disabled_sharedid_providers_source_stable() {
-        // Arrange
-        let mut settings = settings_with_cookie_providers("page", "page");
-        settings.ec.identity_providers[0].enabled = false;
-
-        // Act
-        let registry = partner_registry(&settings.ec).expect("should build partner registry");
-
-        // Assert
-        assert_eq!(
-            registry
-                .get("pubcid.org")
-                .expect("should register the partner")
-                .uid_lifetime(),
-            None,
-            "should leave a disabled provider's source on the 30-day default"
-        );
-    }
-
-    #[test]
-    fn partner_registry_lets_a_partner_override_the_stable_lifetime() {
-        // Arrange
-        let mut settings = settings_with_cookie_providers("page", "page");
-        settings.ec.partners[0] = toml::from_str(
-            "name = \"pubcid.org\"\nsource_domain = \"pubcid.org\"\n\
-             bidstream_enabled = true\nuid_lifetime_days = 30",
-        )
-        .expect("should parse partner");
-
-        // Act
-        let registry = partner_registry(&settings.ec).expect("should build partner registry");
-
-        // Assert
-        assert_eq!(
-            registry
-                .get("pubcid.org")
-                .expect("should register the partner")
-                .uid_lifetime(),
-            Some(Duration::from_secs(30 * 24 * 60 * 60)),
-            "should prefer the configured lifetime over the stable default"
-        );
+            let expected = days.map(|days| Duration::from_secs(days * 24 * 60 * 60));
+            assert_eq!(
+                registry
+                    .get(source)
+                    .expect("should register partner")
+                    .uid_lifetime(),
+                expected,
+                "{case}: should choose the expected lifetime override"
+            );
+        }
     }
 
     #[test]

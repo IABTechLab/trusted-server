@@ -646,54 +646,42 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_reply_signature_as_refresh_state() {
+    fn reply_refresh_state_requires_a_signature() {
         let provider = provider();
         let headers = HeaderMap::new();
-        let body = json!({
-            "universal_uid": "id5-example",
-            "signature": "signature-example",
-            "cache_control": { "max_age_sec": 36_000 },
-        })
-        .to_string();
-
-        let outcome = respond(&*provider, &headers, body.as_bytes());
-
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the ID5 ID");
-        };
-        let refresh = eids[0].uids[0]
-            .refresh
-            .as_ref()
-            .expect("should keep the signature as refresh state");
-        assert_eq!(
-            refresh.state, "signature-example",
-            "should store the signature"
-        );
-        assert!(
-            matches!(refresh.from, ProviderExpiry::After(after) if after == REFRESH_AFTER),
-            "should refresh 8 hours after the reply"
-        );
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(ttl) if ttl == REPLY_TTL),
-            "should keep the UID for 30 days"
-        );
-    }
-
-    #[test]
-    fn keeps_no_refresh_state_without_a_signature() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = json!({ "universal_uid": "id5-example", "signature": "" }).to_string();
-
-        let outcome = respond(&*provider, &headers, body.as_bytes());
-
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the ID5 ID");
-        };
-        assert!(
-            eids[0].uids[0].refresh.is_none(),
-            "should keep no refresh state for an empty signature"
-        );
+        for (case, payload, signature) in [
+            (
+                "signed",
+                json!({"universal_uid": "id5-example", "signature": "signature-example", "cache_control": {"max_age_sec": 36_000}}),
+                Some("signature-example"),
+            ),
+            (
+                "empty signature",
+                json!({"universal_uid": "id5-example", "signature": ""}),
+                None,
+            ),
+        ] {
+            let body = payload.to_string();
+            let LookupOutcome::Found(eids) = respond(&*provider, &headers, body.as_bytes()) else {
+                panic!("{case}: should find the ID5 ID");
+            };
+            let uid = &eids[0].uids[0];
+            assert_eq!(
+                uid.refresh.as_ref().map(|refresh| refresh.state.as_ref()),
+                signature,
+                "{case}: should store only a nonempty signature"
+            );
+            if let Some(refresh) = &uid.refresh {
+                assert!(
+                    matches!(refresh.from, ProviderExpiry::After(after) if after == REFRESH_AFTER),
+                    "{case}: should refresh 8 hours after reply"
+                );
+            }
+            assert!(
+                matches!(uid.expiry, ProviderExpiry::After(ttl) if ttl == REPLY_TTL),
+                "{case}: should keep UID for 30 days"
+            );
+        }
     }
 
     #[test]
@@ -797,47 +785,43 @@ mod tests {
     }
 
     #[test]
-    fn sends_a_hashed_email_as_partner_data() {
-        // Arrange
+    fn hashed_email_partner_data_uses_url_encoding_then_url_safe_base64() {
         let provider = hashed_email_provider();
-        let hashed_email = HashedEmail::new("ab+c/=d").expect("should accept the hashed email");
-
-        // Act
-        let body = fetch_body(&*provider, Some(&hashed_email));
-
-        // Assert
-        let pd = body["pd"].as_str().expect("should send pd");
-        let decoded = URL_SAFE
-            .decode(pd)
-            .expect("should be padded URL-safe base64");
-        assert_eq!(
-            String::from_utf8(decoded).expect("should be UTF-8"),
-            "1=ab%2Bc%2F%3Dd",
-            "should percent-encode the value under key 1"
-        );
-    }
-
-    #[test]
-    fn encodes_partner_data_with_the_url_safe_alphabet() {
-        // Arrange: `1=~~` is `MT1+fg==` in the standard alphabet.
-        let provider = hashed_email_provider();
-        let hashed_email = HashedEmail::new("~~").expect("should accept the hashed email");
-
-        // Act
-        let body = fetch_body(&*provider, Some(&hashed_email));
-
-        // Assert
-        assert_eq!(
-            body["pd"], "MT1-fg==",
-            "should use `-` and `_` instead of `+` and `/`"
-        );
-    }
-
-    #[test]
-    fn sends_no_partner_data_without_a_hashed_email() {
-        let body = fetch_body(&*hashed_email_provider(), None);
-
-        assert!(body.get("pd").is_none(), "should omit pd");
+        for (case, input, decoded, exact) in [
+            (
+                "percent encoding",
+                Some("ab+c/=d"),
+                Some("1=ab%2Bc%2F%3Dd"),
+                None,
+            ),
+            (
+                "URL-safe alphabet",
+                Some("~~"),
+                Some("1=~~"),
+                Some("MT1-fg=="),
+            ),
+            ("no hashed email", None, None, None),
+        ] {
+            let input = input
+                .map(|value| HashedEmail::new(value).expect("should accept hashed email fixture"));
+            let body = fetch_body(&*provider, input.as_ref());
+            if let Some(decoded) = decoded {
+                let pd = body["pd"].as_str().expect("should send pd");
+                let bytes = URL_SAFE
+                    .decode(pd)
+                    .expect("should be padded URL-safe base64");
+                assert_eq!(
+                    bytes,
+                    decoded.as_bytes(),
+                    "{case}: should encode the input under key 1"
+                );
+                if let Some(exact) = exact {
+                    assert_eq!(pd, exact, "{case}: should use URL-safe alphabet");
+                }
+            } else {
+                assert!(body.get("pd").is_none(), "{case}: should omit partner data");
+            }
+        }
     }
 
     #[test]
@@ -1020,109 +1004,89 @@ mod tests {
     }
 
     #[test]
-    fn parses_complete_eids_for_configured_sources() {
+    fn reply_parsing_selects_eligible_eids_or_a_legacy_fallback() {
         let provider = provider();
         let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "ids": {
-                "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "id5-example", "atype": 1, "ext": { "linkType": 2 } }] } },
-                "other": { "eid": { "source": "unknown.example.com", "uids": [{ "id": "x" }] } },
-            },
-            "cache_control": { "max_age_sec": 3600 },
-        }))
-        .expect("should encode body");
-
-        let LookupOutcome::Found(eids) = respond(&*provider, &headers, &body) else {
-            panic!("should find an EID");
-        };
-
-        assert_eq!(eids.len(), 1, "should drop unconfigured sources");
-        assert_eq!(eids[0].source, "id5.example.com", "should keep the source");
-        assert_eq!(eids[0].uids[0].id, "id5-example", "should keep the UID");
-        assert!(eids[0].uids[0].ext.is_some(), "should keep the UID ext");
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == REPLY_TTL),
-            "should keep the UID for 30 days, ignoring cache_control"
-        );
-    }
-
-    #[test]
-    fn falls_back_to_the_legacy_universal_uid() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "universal_uid": "legacy-example",
-            "ext": { "linkType": 2 },
-            "ids": {
-                "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "0" }] } },
-                "broken": { "eid": "not an object" },
-            },
-            "cache_control": "not an object",
-        }))
-        .expect("should encode body");
-
-        let LookupOutcome::Found(eids) = respond(&*provider, &headers, &body) else {
-            panic!("should find an EID");
-        };
-
-        assert_eq!(
-            eids[0].source, "id5.example.com",
-            "should use the first source"
-        );
-        assert_eq!(eids.len(), 1, "should drop the opted-out EID");
-        assert_eq!(eids[0].uids[0].id, "legacy-example", "should keep the UID");
-        assert_eq!(
-            eids[0].uids[0].ext.as_deref().map(RawValue::get),
-            Some(r#"{"linkType":2}"#),
-            "should carry the reply linkType as UID ext"
-        );
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == REPLY_TTL),
-            "should keep the UID for 30 days"
-        );
-    }
-
-    #[test]
-    fn normalizes_sources_and_skips_bad_entries() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "ids": {
-                "a": { "eid": { "source": "ID5.Example.com.", "uids": [{ "id": "id5-example" }, { "id": "0" }] } },
-                "b": { "eid": { "source": 7 } },
-                "c": { "eid": { "source": "id5-link.example.com", "uids": [{ "id": "0" }] } },
-            },
-            "cache_control": { "max_age_sec": 0 },
-        }))
-        .expect("should encode body");
-
-        let LookupOutcome::Found(eids) = respond(&*provider, &headers, &body) else {
-            panic!("should find an EID");
-        };
-
-        assert_eq!(eids.len(), 1, "should skip bad and opted-out entries");
-        assert_eq!(
-            eids[0].source, "id5.example.com",
-            "should store the configured source"
-        );
-        assert_eq!(eids[0].uids.len(), 1, "should drop the opt-out UID");
-        assert_eq!(eids[0].uids[0].id, "id5-example", "should keep the UID");
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == REPLY_TTL),
-            "should ignore a zero cache max age"
-        );
-    }
-
-    #[test]
-    fn reports_no_match_for_an_empty_reply() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({})).expect("should encode body");
-
-        assert!(
-            matches!(respond(&*provider, &headers, &body), LookupOutcome::NoMatch),
-            "should report no match"
-        );
+        for (case, payload, expected, ext) in [
+            (
+                "configured source with ext",
+                json!({
+                    "ids": {
+                        "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "id5-example", "atype": 1, "ext": { "linkType": 2 } }] } },
+                        "other": { "eid": { "source": "unknown.example.com", "uids": [{ "id": "x" }] } },
+                    },
+                    "cache_control": { "max_age_sec": 3600 },
+                }),
+                Some("id5-example"),
+                Some(r#"{"linkType":2}"#),
+            ),
+            (
+                "fallback to universal UID",
+                json!({
+                    "universal_uid": "legacy-example",
+                    "ext": { "linkType": 2 },
+                    "ids": {
+                        "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "0" }] } },
+                        "broken": { "eid": "not an object" },
+                    },
+                    "cache_control": "not an object",
+                }),
+                Some("legacy-example"),
+                Some(r#"{"linkType":2}"#),
+            ),
+            (
+                "normalize source and skip malformed and opted-out EIDs",
+                json!({
+                    "ids": {
+                        "a": { "eid": { "source": "ID5.Example.com.", "uids": [{ "id": "id5-example" }, { "id": "0" }] } },
+                        "b": { "eid": { "source": 7 } },
+                        "c": { "eid": { "source": "id5-link.example.com", "uids": [{ "id": "0" }] } },
+                    },
+                    "cache_control": { "max_age_sec": 0 },
+                }),
+                Some("id5-example"),
+                None,
+            ),
+            ("empty reply", json!({}), None, None),
+        ] {
+            let body = serde_json::to_vec(&payload).expect("should encode reply");
+            let outcome = respond(&*provider, &headers, &body);
+            if let Some(expected) = expected {
+                let LookupOutcome::Found(eids) = outcome else {
+                    panic!("{case}: should find an EID");
+                };
+                assert_eq!(
+                    eids.len(),
+                    1,
+                    "{case}: should preserve only the configured EID"
+                );
+                assert_eq!(
+                    eids[0].source, "id5.example.com",
+                    "{case}: should use configured source"
+                );
+                assert_eq!(
+                    eids[0].uids.len(),
+                    1,
+                    "{case}: should keep only the eligible UID"
+                );
+                let uid = &eids[0].uids[0];
+                assert_eq!(uid.id, expected, "{case}: should keep the expected UID");
+                assert_eq!(
+                    uid.ext.as_deref().map(RawValue::get),
+                    ext,
+                    "{case}: should preserve exact UID extension"
+                );
+                assert!(
+                    matches!(uid.expiry, ProviderExpiry::After(d) if d == REPLY_TTL),
+                    "{case}: should use the configured reply TTL"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, LookupOutcome::NoMatch),
+                    "{case}: should report no match"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1212,47 +1176,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_plain_json_reply_cookie() {
-        let provider = provider();
-        let header = format!("other=1; id5id={}", reply_cookie());
-
-        let uids = read(&*provider, &header).expect("should read the cookie");
-
-        assert_eq!(
-            uids,
-            vec![(
-                "id5.example.com".to_owned(),
-                "id5-example".to_owned(),
-                Some(1),
-                true,
-                REPLY_TTL
-            )],
-            "should parse the reply like a lookup response"
-        );
-    }
-
-    #[test]
-    fn reads_a_percent_encoded_json_reply_cookie() {
-        let provider = provider();
-        let header = format!("id5id={}", urlencoding::encode(&reply_cookie().to_string()));
-
-        let uids = read(&*provider, &header).expect("should read the cookie");
-
-        assert_eq!(
-            uids,
-            vec![(
-                "id5.example.com".to_owned(),
-                "id5-example".to_owned(),
-                Some(1),
-                true,
-                REPLY_TTL
-            )],
-            "should decode the reply and keep ext objects"
-        );
-    }
-
-    #[test]
-    fn reads_a_bare_id_cookie_from_a_configured_name() {
+    fn reads_id5_plain_and_encoded_replies_or_configured_bare_id() {
+        let default = provider();
         let config: IdentityProviderConfig = serde_json::from_value(json!({
             "id": "id5",
             "kind": "id5",
@@ -1262,23 +1187,47 @@ mod tests {
             "settings": { "partner_id": 1234, "cookie_names": ["example_lockr_id5", "id5id"] },
         }))
         .expect("should parse provider config");
-        let provider =
+        let custom =
             build_kind::<Id5>(&config, &ProviderSecrets::default()).expect("should build provider");
-
-        let uids = read(&provider, "id5id=%7Bbroken; example_lockr_id5=bare-example")
-            .expect("should read the bare ID");
-
-        assert_eq!(
-            uids,
-            vec![(
-                "id5.example.com".to_owned(),
-                "bare-example".to_owned(),
-                Some(1),
+        for (case, provider, cookie, uid, ext, ttl) in [
+            (
+                "plain JSON",
+                &*default as &dyn IdentityProvider,
+                format!("other=1; id5id={}", reply_cookie()),
+                "id5-example",
+                true,
+                REPLY_TTL,
+            ),
+            (
+                "percent-encoded JSON",
+                &*default,
+                format!("id5id={}", urlencoding::encode(&reply_cookie().to_string())),
+                "id5-example",
+                true,
+                REPLY_TTL,
+            ),
+            (
+                "configured bare ID",
+                &custom,
+                "id5id=%7Bbroken; example_lockr_id5=bare-example".to_owned(),
+                "bare-example",
                 false,
-                crate::common::DEFAULT_TTL
-            )],
-            "should store the bare ID on the first source with the default TTL"
-        );
+                crate::common::DEFAULT_TTL,
+            ),
+        ] {
+            let uids = read(provider, &cookie).expect("should read the ID5 cookie");
+            assert_eq!(
+                uids,
+                vec![(
+                    "id5.example.com".to_owned(),
+                    uid.to_owned(),
+                    Some(1),
+                    ext,
+                    ttl
+                )],
+                "{case}: should preserve source, UID, device type, extension presence and TTL"
+            );
+        }
     }
 
     #[test]

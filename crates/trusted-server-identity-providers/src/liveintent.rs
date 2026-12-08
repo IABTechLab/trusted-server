@@ -640,211 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn omits_empty_or_null_segments() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-
-        for segments in [json!([]), json!(null), json!("s1")] {
-            let body = json!({ "nonId": "li-example", "segments": segments })
-                .to_string()
-                .into_bytes();
-            let outcome = provider
-                .parse_response(ProviderResponse {
-                    status: StatusCode::OK,
-                    headers: &headers,
-                    body: &body,
-                    context: None,
-                })
-                .expect("should parse response");
-            let LookupOutcome::Found(eids) = outcome else {
-                panic!("should find the nonId EID");
-            };
-
-            assert!(
-                eids[0].ext.is_none(),
-                "should omit segments {segments} from the nonId EID ext"
-            );
-        }
-    }
-
-    #[test]
-    fn omits_oversized_segments_but_keeps_the_non_id() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let segments: Vec<String> = (0..120).map(|n| format!("seg{n:04}")).collect();
-        let body = json!({ "nonId": "li-example", "segments": segments })
-            .to_string()
-            .into_bytes();
-
-        let outcome = provider
-            .parse_response(ProviderResponse {
-                status: StatusCode::OK,
-                headers: &headers,
-                body: &body,
-                context: None,
-            })
-            .expect("should parse response");
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the nonId EID");
-        };
-
-        assert_eq!(eids[0].uids[0].id, "li-example", "should keep the ID");
-        assert!(
-            eids[0].ext.is_none(),
-            "should omit segments that exceed the ext limit"
-        );
-    }
-
-    #[test]
-    fn maps_returned_attributes_to_sources_with_the_expires_header() {
-        let provider = provider();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            EXPIRES,
-            HeaderValue::from_static("Sun, 06 Nov 1994 10:49:37 GMT"),
-        );
-        headers.insert(
-            DATE,
-            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
-        );
-        // Escape the `nonId` key as `LiveIntent` may, which a borrowed key
-        // cannot hold.
-        let body = json!({
-            "nonId": "li-example",
-            "segments": ["s1", "s2"],
-            "thetradedesk": "tdid-example",
-            "pubmatic": "pubmatic-example",
-            "unknown": "x",
-        })
-        .to_string()
-        .replace("\"nonId\"", "\"non\\u0049d\"")
-        .into_bytes();
-
-        let outcome = provider
-            .parse_response(ProviderResponse {
-                status: StatusCode::OK,
-                headers: &headers,
-                body: &body,
-                context: None,
-            })
-            .expect("should parse response");
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find EIDs");
-        };
-
-        assert_eq!(eids.len(), 3, "should return each configured attribute");
-        assert_eq!(eids[0].source, "liveintent.com", "should map nonId");
-        assert_eq!(eids[0].uids[0].id, "li-example", "should keep the ID");
-        assert_eq!(eids[0].uids[0].atype, Some(3), "should set atype 3");
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == Duration::from_secs(7200)),
-            "should use Expires relative to Date"
-        );
-        assert!(
-            eids[0].uids[0].ext.is_none(),
-            "should keep nonId without ext"
-        );
-        assert_eq!(
-            eids[0].ext.as_deref().map(RawValue::get),
-            Some(r#"{"segments":["s1","s2"]}"#),
-            "should keep segments as the nonId EID ext"
-        );
-        assert!(
-            eids[0].matcher.is_none(),
-            "should keep nonId without matcher"
-        );
-        assert_eq!(eids[1].source, "adserver.org", "should map the TDID");
-        assert_eq!(
-            eids[1].uids[0].atype,
-            Some(1),
-            "should send the TDID as device-based, as Prebid does"
-        );
-        assert_eq!(
-            eids[1].matcher.as_deref(),
-            Some("liveintent.com"),
-            "should name LiveIntent as the TDID matcher"
-        );
-        assert_eq!(
-            eids[1].uids[0]
-                .ext
-                .as_deref()
-                .map(|ext| serde_json::from_str::<serde_json::Value>(ext.get())
-                    .expect("should parse TDID ext")),
-            Some(json!({ "rtiPartner": "TDID", "provider": "liveintent.com" })),
-            "should fall back to LiveIntent as the TDID provider without a publisher domain"
-        );
-        assert!(eids[1].ext.is_none(), "should keep segments on nonId only");
-        assert_eq!(eids[2].source, "pubmatic.com", "should map a partner ID");
-        assert_eq!(
-            eids[2].uids[0].ext.as_deref().map(RawValue::get),
-            Some(r#"{"provider":"liveintent.com"}"#),
-            "should name LiveIntent as the provider of a partner ID"
-        );
-    }
-
-    #[test]
-    fn names_the_publisher_domain_as_the_tdid_provider() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let consent = ConsentContext::default();
-        let due = due();
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: None,
-                user_agent: None,
-                referer: None,
-                accept_language: None,
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &due,
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
-        };
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body = json!({ "thetradedesk": "tdid-example" })
-            .to_string()
-            .into_bytes();
-
-        let outcome = provider
-            .parse_response(ProviderResponse {
-                status: StatusCode::OK,
-                headers: &headers,
-                body: &body,
-                context: request.context.as_deref(),
-            })
-            .expect("should parse response");
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the TDID EID");
-        };
-
-        let ext: serde_json::Value = serde_json::from_str(
-            eids[0].uids[0]
-                .ext
-                .as_deref()
-                .expect("should set the TDID ext")
-                .get(),
-        )
-        .expect("should parse TDID ext");
-        assert_eq!(
-            ext,
-            json!({ "rtiPartner": "TDID", "provider": "www.example.com" }),
-            "should name the publisher domain as the TDID provider, as Prebid does"
-        );
-        assert_eq!(
-            eids[0].matcher.as_deref(),
-            Some("liveintent.com"),
-            "should keep LiveIntent as the TDID matcher"
-        );
-    }
-
-    #[test]
-    fn copies_m_into_the_non_id_ext() {
+    fn non_id_extensions_keep_only_usable_segments_and_m() {
         let provider = provider();
         let headers = HeaderMap::new();
         let cases = [
@@ -866,27 +662,200 @@ mod tests {
                 }),
                 Some(json!({ "m": "m-example" })),
             ),
+            (json!({"nonId": "li-example", "segments": []}), None),
+            (json!({"nonId": "li-example", "segments": null}), None),
+            (json!({"nonId": "li-example", "segments": "s1"}), None),
+            (
+                json!({"nonId": "li-example", "segments": (0..120).map(|n| format!("seg{n:04}")).collect::<Vec<_>>()}),
+                None,
+            ),
         ];
 
         for (reply, expected) in cases {
-            let body = reply.to_string().into_bytes();
+            let body = reply.to_string();
+            let outcome = provider
+                .parse_response(ProviderResponse {
+                    status: StatusCode::OK,
+                    headers: &headers,
+                    body: body.as_bytes(),
+                    context: None,
+                })
+                .expect("should parse response");
+            let LookupOutcome::Found(eids) = outcome else {
+                panic!("{reply}: should find nonId");
+            };
+            assert_eq!(
+                eids[0].uids[0].id, "li-example",
+                "{reply}: should retain the ID"
+            );
+            let ext = eids[0].ext.as_deref().map(|ext| {
+                serde_json::from_str::<serde_json::Value>(ext.get())
+                    .expect("should parse nonId ext")
+            });
+            assert_eq!(
+                ext, expected,
+                "{reply}: should build only usable nonId extension fields"
+            );
+        }
+    }
+
+    #[test]
+    fn maps_returned_attributes_to_sources_with_the_expires_header() {
+        let provider = provider();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            EXPIRES,
+            HeaderValue::from_static("Sun, 06 Nov 1994 10:49:37 GMT"),
+        );
+        headers.insert(
+            DATE,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+        );
+        let current = headers;
+        let mut past = HeaderMap::new();
+        past.insert(
+            EXPIRES,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+        );
+        past.insert(
+            DATE,
+            HeaderValue::from_static("Mon, 07 Nov 1994 08:49:37 GMT"),
+        );
+
+        let consent = ConsentContext::default();
+        let due = due();
+        let lookup = LookupInput {
+            ec_id: "ec-example",
+            consent: &consent,
+            client: ClientSignals {
+                ip: None,
+                user_agent: None,
+                referer: None,
+                accept_language: None,
+            },
+            publisher_domain: "www.example.com",
+            due_sources: &due,
+            current: OwnedEntries::empty(),
+            cookies: RequestCookies::default(),
+            hashed_email: None,
+            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
+        };
+        let request = provider
+            .build_request(&lookup)
+            .expect("should build request");
+
+        // Escape the `nonId` key as `LiveIntent` may, which a borrowed key
+        // cannot hold.
+        let body = json!({
+            "nonId": "li-example",
+            "segments": ["s1", "s2"],
+            "thetradedesk": "tdid-example",
+            "pubmatic": "pubmatic-example",
+            "unknown": "x",
+        })
+        .to_string()
+        .replace("\"nonId\"", "\"non\\u0049d\"")
+        .into_bytes();
+
+        for (case, headers, context, ttl, expected_tdid_provider) in [
+            (
+                "valid Expires, no publisher context",
+                current,
+                None,
+                Duration::from_secs(7200),
+                "liveintent.com",
+            ),
+            (
+                "missing Expires, publisher context",
+                HeaderMap::new(),
+                request.context.as_deref(),
+                crate::common::DEFAULT_TTL,
+                "www.example.com",
+            ),
+            (
+                "past Expires",
+                past,
+                None,
+                crate::common::MIN_TTL,
+                "liveintent.com",
+            ),
+        ] {
             let outcome = provider
                 .parse_response(ProviderResponse {
                     status: StatusCode::OK,
                     headers: &headers,
                     body: &body,
-                    context: None,
+                    context,
                 })
                 .expect("should parse response");
             let LookupOutcome::Found(eids) = outcome else {
-                panic!("should find the nonId EID");
+                panic!("should find EIDs");
             };
 
-            let ext = eids[0].ext.as_deref().map(|ext| {
-                serde_json::from_str::<serde_json::Value>(ext.get())
-                    .expect("should parse nonId ext")
-            });
-            assert_eq!(ext, expected, "should build the nonId ext for {reply}");
+            assert_eq!(
+                eids.len(),
+                3,
+                "{case}: should return each configured attribute"
+            );
+            assert_eq!(eids[0].source, "liveintent.com", "{case}: should map nonId");
+            assert_eq!(
+                eids[0].uids[0].id, "li-example",
+                "{case}: should keep the ID"
+            );
+            assert_eq!(eids[0].uids[0].atype, Some(3), "{case}: should set atype 3");
+            assert!(
+                matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == ttl),
+                "{case}: should use Expires relative to Date"
+            );
+            assert!(
+                eids[0].uids[0].ext.is_none(),
+                "{case}: should keep nonId without ext"
+            );
+            assert_eq!(
+                eids[0].ext.as_deref().map(RawValue::get),
+                Some(r#"{"segments":["s1","s2"]}"#),
+                "{case}: should keep segments as the nonId EID ext"
+            );
+            assert!(
+                eids[0].matcher.is_none(),
+                "{case}: should keep nonId without matcher"
+            );
+            assert_eq!(
+                eids[1].source, "adserver.org",
+                "{case}: should map the TDID"
+            );
+            assert_eq!(
+                eids[1].uids[0].atype,
+                Some(1),
+                "{case}: should send the TDID as device-based, as Prebid does"
+            );
+            assert_eq!(
+                eids[1].matcher.as_deref(),
+                Some("liveintent.com"),
+                "{case}: should name LiveIntent as the TDID matcher"
+            );
+            assert_eq!(
+                eids[1].uids[0]
+                    .ext
+                    .as_deref()
+                    .map(|ext| serde_json::from_str::<serde_json::Value>(ext.get())
+                        .expect("should parse TDID ext")),
+                Some(json!({ "rtiPartner": "TDID", "provider": expected_tdid_provider })),
+                "{case}: should name the publisher when known and LiveIntent otherwise"
+            );
+            assert!(
+                eids[1].ext.is_none(),
+                "{case}: should keep segments on nonId only"
+            );
+            assert_eq!(
+                eids[2].source, "pubmatic.com",
+                "{case}: should map a partner ID"
+            );
+            assert_eq!(
+                eids[2].uids[0].ext.as_deref().map(RawValue::get),
+                Some(r#"{"provider":"liveintent.com"}"#),
+                "{case}: should name LiveIntent as the provider of a partner ID"
+            );
         }
     }
 
@@ -952,29 +921,6 @@ mod tests {
                 .any(|(key, value)| key == "did" && value == "did-0123"),
             "should send the distributor ID"
         );
-    }
-
-    #[test]
-    fn bounds_a_missing_or_past_expires() {
-        let mut past = HeaderMap::new();
-        past.insert(
-            EXPIRES,
-            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
-        );
-        past.insert(
-            DATE,
-            HeaderValue::from_static("Mon, 07 Nov 1994 08:49:37 GMT"),
-        );
-
-        for (headers, expected) in [
-            (HeaderMap::new(), crate::common::DEFAULT_TTL),
-            (past, crate::common::MIN_TTL),
-        ] {
-            assert!(
-                matches!(expiry(&headers), ProviderExpiry::After(d) if d == expected),
-                "should bound the expiry to {expected:?}"
-            );
-        }
     }
 
     #[test]
