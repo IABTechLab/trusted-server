@@ -147,20 +147,21 @@ concurrency:
       `line-tables-only` in `setup-rust` before the toolchain step, and grep
       for anything that depends on full debuginfo.
 - [x] Collapse the per-job `cache-key` values to one per compilation group
-      with a single saver each, the rest `save-cache: "false"`. A job benefits
-      from a restored cache only if the saver compiled the same units: same
-      target directory (`target/debug` or `target/<triple>/...`), same profile
-      (debug or release) and same mode (build and test, or check and clippy).
+      with a single saver each, the rest `save-cache: "false"`. Keys are grouped
+      by target directory (`target/debug` or `target/<triple>/...`), profile
+      (debug or release) and mode (build and test, or check and clippy). Each
+      key has one saver; restore-only jobs reuse what overlaps, which for
+      several of them is only partial (marked below).
       Keep `cache-save-if` main-only and pass `cache-on-failure: false`, so a
       failed saver run on `main` cannot pin a partial cache for the group.
 
       | Key                         | Saver                                    | Restore-only users                                                               |
       | --------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------- |
-      | `rust-native`               | `test-axum`                              | `test-parity`, health-startup Axum leg, integration setup action                              |
-      | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains`, `stock-celld-records` (explicit `--target` host-triple builds)   |
-      | `rust-wasip1`               | `test-rust`                              | `worker-auction-deadlines` Spin leg                                              |
-      | `rust-release-wasip1`       | health-startup Fastly leg                | `test-fastly-eof`, health-startup Spin leg                                       |
-      | `rust-wasm-unknown`         | `test-cloudflare` (debug check)          | `worker-auction-deadlines` Cloudflare leg                                        |
+      | `rust-native`               | `test-axum`                              | `test-parity` (partial), health-startup Axum leg (partial), integration setup action (partial) |
+      | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains`, `stock-celld-records` (partial; `--all-features`, explicit `--target` host-triple builds) |
+      | `rust-wasip1`               | `test-rust`                              | `worker-auction-deadlines` Spin leg (partial) |
+      | `rust-release-wasip1`       | health-startup Fastly leg                | `test-fastly-eof` (partial), health-startup Spin leg (partial) |
+      | `rust-wasm-unknown`         | `test-cloudflare` (debug check)          | `worker-auction-deadlines` Cloudflare leg (partial) |
       | `rust-release-wasm-unknown` | health-startup Cloudflare leg            | none                                                                             |
       | `cargo-spin`                | `test-spin`                              | none                                                                             |
       | `cargo-clippy`              | `format-rust`                            | none                                                                             |
@@ -187,11 +188,16 @@ concurrency:
       npm entries are created by new runs.
 - [ ] After `main` has saved the new keys: third-party `Compiling` counts per
       job drop on PRs.
-- [ ] After `main` has saved the new keys: `gh cache list` shows `rust-cli`,
-      `rust-wasm-unknown` and `rust-release-wasm-unknown` entries saved by
-      their savers, and their restore-only users (`lint-domains`,
-      `stock-celld-records`, the `worker-auction-deadlines` Cloudflare leg) show
-      few third-party `Compiling` lines.
+- [ ] After `main` has saved the new keys: `gh cache list` shows each key
+      saved by its saver. Jobs whose build matches a saver (`cargo test`, both
+      `test-cli` legs, `lint-domains`, `test-cloudflare`, and the Fastly and
+      Cloudflare health legs) show few third-party `Compiling` lines; partial
+      restorers (`test-fastly-eof`, `test-parity`, the Axum and Spin health
+      legs, integration artifact preparation, `stock-celld-records` and both
+      worker-deadline legs) show fewer than on the `e3b6819` run.
+- [ ] After open branches have merged `main`, and if storage stays above
+      10 GB: with the user's approval, delete `main`'s old Rust cache entries
+      (`v0-rust-...` keys from the previous per-job scheme).
 - [ ] After merge: 7-day comparison with the Task 0 baseline.
 
 ## Risks to watch

@@ -39,9 +39,11 @@ jobs:
           # Sole saver of rust-wasip1 (debug wasm32-wasip1 test builds).
           cache-key: rust-wasip1
 
-      - name: Cache Viceroy binary
+      # Restore on every run; only main saves, so PR runs cannot add a
+      # PR-scoped copy that evicts main's caches.
+      - name: Restore Viceroy binary
         id: cache-viceroy
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}
@@ -49,6 +51,13 @@ jobs:
       - name: Install Viceroy
         if: steps.cache-viceroy.outputs.cache-hit != 'true'
         run: cargo install viceroy --version "${{ steps.viceroy-version.outputs.viceroy-version }}" --locked --force
+
+      - name: Save Viceroy binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-viceroy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/viceroy
+          key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
@@ -120,9 +129,11 @@ jobs:
         with:
           node-version: ${{ steps.versions.outputs.node }}
 
-      - name: Cache Viceroy binary
+      # Restore on every run; only main saves, so PR runs cannot add a
+      # PR-scoped copy that evicts main's caches.
+      - name: Restore Viceroy binary
         id: cache-viceroy
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
@@ -130,6 +141,13 @@ jobs:
       - name: Install Viceroy
         if: steps.cache-viceroy.outputs.cache-hit != 'true'
         run: cargo install viceroy --version "${{ steps.versions.outputs.viceroy }}" --locked --force
+
+      - name: Save Viceroy binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-viceroy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/viceroy
+          key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
 
       - name: Verify actual Fastly HTML EOF completion and empty-bid assembly
         timeout-minutes: 15

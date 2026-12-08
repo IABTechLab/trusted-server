@@ -19,16 +19,13 @@ const repoRoot = path.resolve(
 )
 
 // End-to-end workflows that must be among those whose `pull_request.paths`
-// filter skips documentation, so a broken parser cannot empty the checked list.
+// filter excludes some paths, so a broken parser cannot empty the checked list.
 const knownFilteredWorkflows = [
   'integration-tests.yml',
   'health-startup-contract.yml',
   'worker-auction-deadlines.yml',
   'stock-celld-records.yml',
 ]
-
-// Patterns that make a `pull_request.paths` filter skip documentation.
-const documentationExclusions = ['!docs/**', '!*.md']
 
 const skippedDirectories = new Set(['target', 'node_modules'])
 
@@ -45,15 +42,72 @@ function* rustFiles(directory) {
 }
 
 // A plain or raw (`r"..."`, `r#"..."#`, any number of `#`) string literal.
-const literal = String.raw`(r(#*)"[\s\S]*?"\2|"(?:[^"\\]|\\.)*")`
-const plainInclude = new RegExp(
-  String.raw`\s*${literal}\s*,?\s*\)`,
-  'y',
-)
-const manifestInclude = new RegExp(
-  String.raw`\s*concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*${literal}\s*,?\s*\)\s*,?\s*\)`,
-  'y',
-)
+const literal = String.raw`(?:r(#*)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*")`
+const patterns = {
+  start: /\binclude(?:_str|_bytes)?!\s*\(/g,
+  space: /\s*/y,
+  literal: new RegExp(literal, 'y'),
+  concat: /concat!\s*\(/y,
+  manifest: /env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)/y,
+  comma: /,/y,
+  close: /\)/y,
+}
+
+// Consumes `pattern` at `position`; returns the match or null.
+function eat(source, pattern, position) {
+  pattern.lastIndex = position
+  return pattern.exec(source)
+}
+
+function skipSpace(source, position) {
+  return position + eat(source, patterns.space, position)[0].length
+}
+
+// Parses the argument of one include macro starting after its `(`: a literal,
+// or `concat!(...)` of string literals optionally led by
+// `env!("CARGO_MANIFEST_DIR")`. Returns null for any other form.
+function parseIncludeArgument(source, afterOpen) {
+  let position = skipSpace(source, afterOpen)
+  const parts = []
+  let manifest = false
+  const concat = eat(source, patterns.concat, position)
+  if (concat) {
+    position = skipSpace(source, position + concat[0].length)
+    for (;;) {
+      const manifestMatch = eat(source, patterns.manifest, position)
+      const literalMatch = eat(source, patterns.literal, position)
+      if (manifestMatch && parts.length === 0 && !manifest) {
+        manifest = true
+        position += manifestMatch[0].length
+      } else if (literalMatch) {
+        parts.push(literalValue(literalMatch[0]))
+        position += literalMatch[0].length
+      } else {
+        return null
+      }
+      position = skipSpace(source, position)
+      const comma = eat(source, patterns.comma, position)
+      if (comma) position = skipSpace(source, position + 1)
+      if (eat(source, patterns.close, position)) {
+        position += 1
+        break
+      }
+      if (!comma) return null
+    }
+    if (parts.length === 0) return null
+  } else {
+    const literalMatch = eat(source, patterns.literal, position)
+    if (!literalMatch) return null
+    parts.push(literalValue(literalMatch[0]))
+    position += literalMatch[0].length
+  }
+  position = skipSpace(source, position)
+  if (eat(source, patterns.comma, position)) {
+    position = skipSpace(source, position + 1)
+  }
+  if (!eat(source, patterns.close, position)) return null
+  return { value: parts.join(''), manifest }
+}
 
 function literalValue(text) {
   const raw = text.match(/^r(#*)"([\s\S]*)"\1$/)
@@ -73,30 +127,30 @@ function crateDirectory(file, root) {
   return directory
 }
 
-// Embedded paths found in one Rust source file, as absolute paths. Forms other
-// than a literal or `concat!(env!("CARGO_MANIFEST_DIR"), <literal>)` (for
-// example `env!("OUT_DIR")`) are ignored; an unparsable `CARGO_MANIFEST_DIR`
-// form is reported so it cannot silently escape the guard.
+// Embedded paths found in one Rust source file, as absolute paths. Handles
+// `include_str!`, `include_bytes!` and `include!` with a literal, or with
+// `concat!` of literals optionally led by `env!("CARGO_MANIFEST_DIR")`. Other
+// forms (for example `env!("OUT_DIR")`) are ignored; an unparsable form that
+// mentions `CARGO_MANIFEST_DIR` is reported so it cannot silently escape the
+// guard. Files read at runtime (for example `fs::read`) are out of scope: the
+// guard only covers compile-time embedding.
 function embeddedPaths(file, source, root) {
   const found = []
   const unsupported = []
-  const start = /include_(?:str|bytes)!\s*\(/g
-  for (const match of source.matchAll(start)) {
+  for (const match of source.matchAll(patterns.start)) {
     const afterOpen = match.index + match[0].length
-    plainInclude.lastIndex = afterOpen
-    manifestInclude.lastIndex = afterOpen
-    const plain = plainInclude.exec(source)
-    if (plain) {
-      found.push(path.resolve(path.dirname(file), literalValue(plain[1])))
-      continue
-    }
-    const manifest = manifestInclude.exec(source)
-    if (manifest) {
-      const relative = literalValue(manifest[1]).replace(/^[\\/]+/, '')
-      found.push(path.resolve(crateDirectory(file, root), relative))
-      continue
-    }
-    if (source.slice(afterOpen, afterOpen + 400).includes('CARGO_MANIFEST_DIR')) {
+    const parsed = parseIncludeArgument(source, afterOpen)
+    if (parsed) {
+      const base = parsed.manifest
+        ? crateDirectory(file, root)
+        : path.dirname(file)
+      const relative = parsed.manifest
+        ? parsed.value.replace(/^[\\/]+/, '')
+        : parsed.value
+      found.push(path.resolve(base, relative))
+    } else if (
+      source.slice(afterOpen, afterOpen + 400).includes('CARGO_MANIFEST_DIR')
+    ) {
       unsupported.push(`${path.relative(root, file)}: ${match[0]}...`)
     }
   }
@@ -120,15 +174,6 @@ function includedFiles(root) {
   return { included, unsupported }
 }
 
-// Documentation the `pull_request.paths` filter skips: anything under `docs/`
-// and Markdown files at the repository root.
-function isSkippedDocumentation(repoPath) {
-  const parts = repoPath.split('/')
-  return (
-    parts[0] === 'docs' || (parts.length === 1 && repoPath.endsWith('.md'))
-  )
-}
-
 function indentOf(line) {
   return line.length - line.trimStart().length
 }
@@ -137,16 +182,81 @@ function unquote(value) {
   return value.replace(/^(["'])(.*)\1$/, '$2')
 }
 
+const pullRequestTriggers = ['pull_request', 'pull_request_target']
+
+function significant(line) {
+  return line.trim() !== '' && !line.trim().startsWith('#')
+}
+
+// Lines of the block under `key:` (children are indented deeper than the
+// key), or null when the key is absent or has an inline value.
+function childBlock(lines, from, until, key) {
+  const keyLine = new RegExp(`^\\s*${key}\\s*:\\s*(?:#.*)?$`)
+  for (let i = from; i < until; i += 1) {
+    if (!significant(lines[i])) continue
+    if (!keyLine.test(lines[i])) continue
+    const indent = indentOf(lines[i])
+    let end = i + 1
+    while (
+      end < until &&
+      (!significant(lines[end]) || indentOf(lines[end]) > indent)
+    ) {
+      end += 1
+    }
+    return { start: i, end, indent }
+  }
+  return null
+}
+
+// Workflow forms the line-based parser cannot evaluate; each one would let a
+// filter go unchecked, so they are reported instead of skipped.
+function workflowFormProblems(workflow, lines) {
+  const problems = []
+  const fail = (reason) =>
+    problems.push(`${workflow}: ${reason}; the documentation-path guard cannot evaluate it`)
+  if (lines.some((line) => /^["']on["']\s*:/.test(line))) {
+    fail('top-level `on` key is quoted')
+  }
+  const inlineOn = lines.find((line) => /^on\s*:\s*[^\s#]/.test(line))
+  if (inlineOn && /paths/.test(inlineOn)) {
+    fail('`on:` uses an inline value with `paths`')
+  }
+  const onIndex = lines.findIndex((line) => /^on\s*:\s*(?:#.*)?$/.test(line))
+  if (onIndex === -1) return problems
+  let onEnd = onIndex + 1
+  while (
+    onEnd < lines.length &&
+    (!significant(lines[onEnd]) || indentOf(lines[onEnd]) > 0)
+  ) {
+    onEnd += 1
+  }
+  for (let i = onIndex + 1; i < onEnd; i += 1) {
+    const inline = lines[i].match(
+      /^\s+(pull_request(?:_target)?)\s*:\s*([^\s#].*)$/,
+    )
+    if (inline && /paths/.test(inline[2])) {
+      fail(`\`${inline[1]}\` uses an inline value with \`paths\``)
+    }
+  }
+  for (const trigger of pullRequestTriggers) {
+    const block = childBlock(lines, onIndex + 1, onEnd, trigger)
+    if (!block) continue
+    for (let i = block.start + 1; i < block.end; i += 1) {
+      if (/^\s+paths-ignore\s*:/.test(lines[i])) {
+        fail(`\`${trigger}\` uses \`paths-ignore\``)
+      }
+      if (/^\s+paths\s*:\s*[^\s#]/.test(lines[i])) {
+        fail(`\`${trigger}.paths\` is a flow-style list`)
+      }
+    }
+  }
+  return problems
+}
+
 // Reads the `on.pull_request.paths` list with a line-based scan so the test
 // needs no YAML dependency. Returns null when the workflow has no such list.
-function pullRequestPaths(root, workflow) {
-  const lines = readFileSync(
-    path.join(root, '.github/workflows', workflow),
-    'utf8',
-  ).split(/\r?\n/)
-  const significant = (line) => line.trim() !== '' && !line.trim().startsWith('#')
-
-  const onIndex = lines.findIndex((line) => /^on\s*:\s*$/.test(line))
+function pullRequestPaths(lines) {
+  const onIndex = lines.findIndex((line) => /^on\s*:\s*(?:#.*)?$/.test(line))
   if (onIndex === -1) return null
 
   let pullRequestIndex = -1
@@ -173,26 +283,41 @@ function pullRequestPaths(root, workflow) {
   if (pathsIndex === -1) return null
   const pathsIndent = indentOf(lines[pathsIndex])
 
-  const patterns = []
+  const found = []
   for (let i = pathsIndex + 1; i < lines.length; i += 1) {
     if (!significant(lines[i])) continue
     const item = lines[i].match(/^(\s*)-\s+(.*?)\s*(?:#.*)?$/)
     if (!item || item[1].length < pathsIndent) break
-    patterns.push(unquote(item[2]))
+    found.push(unquote(item[2]))
   }
-  return patterns.length > 0 ? patterns : null
+  return found.length > 0 ? found : null
 }
 
 // Minimal GitHub filter-pattern matcher: `*` matches zero or more characters
 // except `/`, `**` matches zero or more of any character, `?` matches one
-// character except `/`; everything else is literal.
+// character except `/`; `**/` matches zero or more directories and a trailing
+// `/**` also matches the directory itself. Everything else is literal.
 function globMatches(pattern, repoPath) {
   let expression = ''
   for (let i = 0; i < pattern.length; i += 1) {
     const character = pattern[i]
     if (character === '*' && pattern[i + 1] === '*') {
-      expression += '.*'
-      i += 1
+      const atStart = i === 0
+      const afterSlash = pattern[i - 1] === '/'
+      const beforeSlash = pattern[i + 2] === '/'
+      const atEnd = i + 2 === pattern.length
+      if (beforeSlash && (atStart || afterSlash)) {
+        // `**/` at the start or after a `/`: zero or more directories.
+        expression += '(?:.*/)?'
+        i += 2
+      } else if (atEnd && afterSlash) {
+        // Trailing `/**`: the directory itself or anything inside it.
+        expression = expression.slice(0, -1) + '(?:/.*)?'
+        i += 1
+      } else {
+        expression += '.*'
+        i += 1
+      }
     } else if (character === '*') {
       expression += '[^/]*'
     } else if (character === '?') {
@@ -217,32 +342,45 @@ function triggersWorkflow(patterns, repoPath) {
   return included
 }
 
-// Workflows whose `pull_request.paths` filter excludes documentation.
-function documentationFilteredWorkflows(root) {
+// Workflows whose `pull_request.paths` filter has any `!` pattern, plus the
+// workflow forms the parser cannot evaluate.
+function filteredWorkflows(root) {
   const filtered = new Map()
-  for (const entry of readdirSync(path.join(root, '.github/workflows'))) {
+  const problems = []
+  const directory = path.join(root, '.github/workflows')
+  for (const entry of readdirSync(directory)) {
+    if (entry.endsWith('.yaml')) {
+      problems.push(
+        `${entry}: workflows must use the .yml extension; the documentation-path guard only parses .yml files`,
+      )
+    }
     if (!entry.endsWith('.yml')) continue
-    const patterns = pullRequestPaths(root, entry)
-    if (patterns?.some((pattern) => documentationExclusions.includes(pattern))) {
-      filtered.set(entry, patterns)
+    const lines = readFileSync(path.join(directory, entry), 'utf8').split(
+      /\r?\n/,
+    )
+    problems.push(...workflowFormProblems(entry, lines))
+    const found = pullRequestPaths(lines)
+    if (found?.some((pattern) => pattern.startsWith('!'))) {
+      filtered.set(entry, found)
     }
   }
-  return filtered
+  return { filtered, problems }
 }
 
-// Every problem that would let a documentation change skip a filtered workflow
-// even though Rust embeds that documentation.
+// Every problem that would let a change to an embedded file skip a filtered
+// workflow even though Rust embeds that file.
 function findViolations(root) {
   const { included, unsupported } = includedFiles(root)
-  const violations = unsupported.map(
-    (use) => `unsupported CARGO_MANIFEST_DIR include form in ${use}`,
-  )
-  for (const [workflow, patterns] of documentationFilteredWorkflows(root)) {
+  const { filtered, problems } = filteredWorkflows(root)
+  const violations = [
+    ...unsupported.map(
+      (use) => `unsupported CARGO_MANIFEST_DIR include form in ${use}`,
+    ),
+    ...problems,
+  ]
+  for (const [workflow, workflowPatterns] of filtered) {
     for (const [repoPath, users] of included) {
-      if (
-        isSkippedDocumentation(repoPath) &&
-        !triggersWorkflow(patterns, repoPath)
-      ) {
+      if (!triggersWorkflow(workflowPatterns, repoPath)) {
         violations.push(
           `${workflow}: pull_request.paths must re-include "${repoPath}" after the exclusions (embedded by ${users.join(', ')}); otherwise a change to it skips this workflow`,
         )
@@ -253,18 +391,18 @@ function findViolations(root) {
 }
 
 test('documentation read by include_str!/include_bytes! re-triggers filtered workflows', () => {
-  const filtered = documentationFilteredWorkflows(repoRoot)
+  const { filtered } = filteredWorkflows(repoRoot)
   for (const workflow of knownFilteredWorkflows) {
     assert.ok(
       filtered.has(workflow),
-      `${workflow}: expected a documentation-skipping pull_request.paths list; the parser is probably broken`,
+      `${workflow}: expected a pull_request.paths list with exclusions; the parser is probably broken`,
     )
   }
 
   const { included } = includedFiles(repoRoot)
   assert.ok(
-    [...included.keys()].some(isSkippedDocumentation),
-    'expected at least one documentation file embedded by Rust code; the scan is probably broken',
+    [...included.keys()].some((repoPath) => repoPath.startsWith('docs/')),
+    'expected at least one file under docs/ embedded by Rust code; the scan is probably broken',
   )
 
   assert.deepEqual(findViolations(repoRoot), [], 'should have no violations')
@@ -294,6 +432,28 @@ test('glob matcher follows GitHub filter pattern semantics', () => {
     ),
     'a re-include after the exclusion should win',
   )
+  assert.ok(globMatches('docs/**', 'docs'), 'docs/** should match docs')
+  assert.ok(globMatches('docs/**', 'docs/x'), 'docs/** should match docs/x')
+  assert.ok(
+    globMatches('docs/**/*.md', 'docs/hello.md'),
+    'docs/**/*.md should match a direct child',
+  )
+  assert.ok(
+    globMatches('docs/**/*.md', 'docs/a/b.md'),
+    'docs/**/*.md should match a nested file',
+  )
+  assert.ok(
+    globMatches('**/*.md', 'README.md'),
+    '**/*.md should match a root file',
+  )
+  assert.ok(
+    globMatches('**/*.md', 'crates/x/README.md'),
+    '**/*.md should match a nested file',
+  )
+  assert.ok(
+    !globMatches('docs/**/*.md', 'docs/a.txt'),
+    'docs/**/*.md should not match other extensions',
+  )
   assert.ok(
     !triggersWorkflow(
       ['**', 'docs/guide/integration-guide.md', '!docs/**'],
@@ -304,19 +464,31 @@ test('glob matcher follows GitHub filter pattern semantics', () => {
 })
 
 // Builds a fake repository with one crate, one embedding source file and one
-// workflow, runs the guard, and removes the fixture.
-function violationsFor({ source, patterns }) {
+// workflow, runs the guard, and removes the fixture. `workflow` replaces the
+// generated workflow text and `workflowName` its file name.
+function violationsFor({
+  source,
+  patterns,
+  workflow,
+  workflowName = 'fake.yml',
+  extraFiles = [],
+}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ci-doc-paths-'))
   try {
     mkdirSync(path.join(root, 'crates/fake/src'), { recursive: true })
     mkdirSync(path.join(root, '.github/workflows'), { recursive: true })
     writeFileSync(path.join(root, 'crates/fake/Cargo.toml'), '[package]\n')
     writeFileSync(path.join(root, 'crates/fake/src/lib.rs'), source)
+    for (const file of extraFiles) {
+      mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
+      writeFileSync(path.join(root, file), '')
+    }
     writeFileSync(
-      path.join(root, '.github/workflows/fake.yml'),
-      `name: fake\non:\n  pull_request:\n    paths:\n${patterns
-        .map((pattern) => `      - "${pattern}"`)
-        .join('\n')}\n`,
+      path.join(root, '.github/workflows', workflowName),
+      workflow ??
+        `name: fake\non:\n  pull_request:\n    paths:\n${patterns
+          .map((pattern) => `      - "${pattern}"`)
+          .join('\n')}\n`,
     )
     return findViolations(root)
   } finally {
@@ -366,8 +538,91 @@ test('guard ignores OUT_DIR includes but reports unparsable manifest forms', () 
   )
   const violations = violationsFor({
     source:
-      'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/", "x.md"));',
+      'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/", name!()));',
     patterns: ['**', '!docs/**'],
   })
   assert.equal(violations.length, 1, 'should report the unsupported form')
+  assert.match(violations[0], /unsupported CARGO_MANIFEST_DIR/)
+})
+
+const multiLiteral = {
+  source: 'const A: &str = include_str!(concat!("../../../docs/", "guide/x.md"));',
+}
+
+test('guard resolves multi-literal concat without CARGO_MANIFEST_DIR', () => {
+  const missing = violationsFor({
+    ...multiLiteral,
+    patterns: ['**', '!docs/**', '!*.md'],
+  })
+  assert.equal(missing.length, 1, 'should report the missing re-include')
+  assert.match(missing[0], new RegExp(guide))
+  assert.deepEqual(
+    violationsFor({ ...multiLiteral, patterns: correctOrder }),
+    [],
+  )
+})
+
+test('guard resolves multi-literal concat with CARGO_MANIFEST_DIR', () => {
+  const source =
+    'const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/", "guide/x.md"));'
+  assert.equal(
+    violationsFor({ source, patterns: ['**', '!docs/**'] }).length,
+    1,
+    'should report the missing re-include',
+  )
+  assert.deepEqual(violationsFor({ source, patterns: correctOrder }), [])
+})
+
+test('guard scans include! as well as include_str!', () => {
+  const source = `include!("../../../${guide}");`
+  assert.equal(
+    violationsFor({ source, patterns: ['**', '!docs/**'] }).length,
+    1,
+    'should report the missing re-include',
+  )
+  assert.deepEqual(violationsFor({ source, patterns: correctOrder }), [])
+})
+
+test('guard reports a filtered embed under a nested Markdown exclusion', () => {
+  const source = 'include_str!("../README.md");'
+  const readme = 'crates/fake/README.md'
+  const violations = violationsFor({
+    source,
+    patterns: ['**', '!**/*.md'],
+  })
+  assert.equal(violations.length, 1, 'should report the nested README')
+  assert.match(violations[0], new RegExp(readme))
+  assert.deepEqual(
+    violationsFor({ source, patterns: ['**', '!**/*.md', readme] }),
+    [],
+  )
+})
+
+test('guard reports forms of workflow it cannot evaluate', () => {
+  const source = embeddingForms.plain
+  const withPaths = (body) => `name: fake\non:\n${body}\n`
+  const cases = {
+    'paths-ignore': withPaths(
+      '  pull_request:\n    paths-ignore:\n      - "docs/**"',
+    ),
+    'paths-ignore on pull_request_target': withPaths(
+      '  pull_request_target:\n    paths-ignore:\n      - "docs/**"',
+    ),
+    'flow-style paths': withPaths(
+      '  pull_request:\n    paths: ["**", "!docs/**"]',
+    ),
+    'quoted on key': `name: fake\n"on":\n  pull_request:\n    paths:\n      - "**"\n`,
+  }
+  for (const [name, workflow] of Object.entries(cases)) {
+    const violations = violationsFor({ source, workflow })
+    assert.equal(violations.length, 1, `${name}: should report one violation`)
+    assert.match(violations[0], /cannot evaluate/, name)
+  }
+  const yaml = violationsFor({
+    source,
+    workflow: 'name: fake\non:\n  push:\n',
+    workflowName: 'fake.yaml',
+  })
+  assert.equal(yaml.length, 1, 'should report the .yaml workflow')
+  assert.match(yaml[0], /\.yml extension/)
 })

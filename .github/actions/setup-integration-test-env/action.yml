@@ -72,10 +72,12 @@ runs:
         cache-key: rust-native
         save-cache: "false"
 
-    - name: Cache Viceroy binary
+    # Restore-only: this action runs on PRs, which must not save caches. The
+    # binary is saved by main-branch runs under the same key.
+    - name: Restore Viceroy binary
       if: ${{ inputs.install-viceroy == 'true' }}
       id: cache-viceroy
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: ~/.cargo/bin/viceroy
         key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}
