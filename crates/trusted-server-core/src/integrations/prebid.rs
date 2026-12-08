@@ -4388,12 +4388,11 @@ server_url = "https://prebid.example/openrtb2/auction"
         );
     }
     #[test]
-    fn managed_user_ids_parse_with_opaque_params() {
-        let config = parse_prebid_toml(
-            r#"
-[integrations.prebid]
-server_url = "https://prebid.example/openrtb2/auction"
-
+    fn managed_user_ids_parse_valid_configurations() {
+        let cases = [
+            (
+                "opaque params and HTML5 storage",
+                r#"
 [[integrations.prebid.managed_user_ids]]
 name = "exampleId"
 params = { pid = "999", notUse3P = false, nested = { depth = 2 } }
@@ -4404,40 +4403,18 @@ name = "example_env"
 expires = 30
 refresh_in_seconds = 3600
 "#,
-        );
-
-        let [entry] = config.managed_user_ids.as_slice() else {
-            panic!("should parse exactly one managed User ID entry");
-        };
-        assert_eq!(entry.name, "exampleId", "should preserve the module name");
-        assert_eq!(
-            Json::Object(entry.params.clone()),
-            json!({"pid": "999", "notUse3P": false, "nested": {"depth": 2}}),
-            "should carry module parameters through without inspecting them"
-        );
-
-        let storage = entry.storage.as_ref().expect("should parse storage");
-        assert_eq!(
-            storage.storage_type,
-            PrebidUserIdStorageType::Html5,
-            "should preserve the configured storage mechanism"
-        );
-        assert_eq!(storage.name, "example_env", "should preserve storage key");
-        assert_eq!(storage.expires, Some(30), "should preserve expiry");
-        assert_eq!(
-            storage.refresh_in_seconds,
-            Some(3600),
-            "should preserve refresh interval"
-        );
-    }
-
-    #[test]
-    fn managed_user_ids_accept_prebid_cookie_and_html5_storage() {
-        let config = parse_prebid_toml(
-            r#"
-[integrations.prebid]
-server_url = "https://prebid.example/openrtb2/auction"
-
+                ["exampleId"].as_slice(),
+                Some(json!({"pid": "999", "notUse3P": false, "nested": {"depth": 2}})),
+                Some((
+                    PrebidUserIdStorageType::Html5,
+                    "example_env",
+                    Some(30),
+                    Some(3600),
+                )),
+            ),
+            (
+                "combined storage",
+                r#"
 [[integrations.prebid.managed_user_ids]]
 name = "exampleId"
 
@@ -4445,83 +4422,112 @@ name = "exampleId"
 type = "cookie&html5"
 name = "example_env"
 "#,
-        );
-
-        let [entry] = config.managed_user_ids.as_slice() else {
-            panic!("should parse exactly one managed User ID entry");
-        };
-        let storage = entry.storage.as_ref().expect("should parse storage");
-
-        assert_eq!(
-            storage.storage_type,
-            PrebidUserIdStorageType::CookieAndHtml5,
-            "should accept Prebid's combined storage mechanism"
-        );
-        assert_eq!(
-            serde_json::to_value(storage.storage_type).expect("should serialize storage type"),
-            json!("cookie&html5"),
-            "should forward the combined mechanism to Prebid unchanged"
-        );
-    }
-
-    #[test]
-    fn managed_user_ids_leave_prebid_defaults_in_place_when_unset() {
-        let config = parse_prebid_toml(
-            r#"
-[integrations.prebid]
-server_url = "https://prebid.example/openrtb2/auction"
-
+                ["exampleId"].as_slice(),
+                Some(json!({})),
+                Some((
+                    PrebidUserIdStorageType::CookieAndHtml5,
+                    "example_env",
+                    None,
+                    None,
+                )),
+            ),
+            (
+                "default storage fields and optional params",
+                r#"
 [[integrations.prebid.managed_user_ids]]
 name = "exampleId"
 
 [integrations.prebid.managed_user_ids.storage]
 name = "example_env"
 "#,
-        );
-
-        let [entry] = config.managed_user_ids.as_slice() else {
-            panic!("should parse exactly one managed User ID entry");
-        };
-        assert!(
-            entry.params.is_empty(),
-            "should treat parameters as optional"
-        );
-
-        let storage = entry.storage.as_ref().expect("should parse storage");
-        assert_eq!(
-            storage.storage_type,
-            PrebidUserIdStorageType::Cookie,
-            "should default to cookie storage"
-        );
-        assert_eq!(
-            storage.expires, None,
-            "should leave Prebid's own expiry default in place"
-        );
-        assert_eq!(
-            storage.refresh_in_seconds, None,
-            "should leave Prebid's own refresh default in place"
-        );
-    }
-
-    #[test]
-    fn managed_user_ids_allow_an_entry_without_storage() {
-        let config = parse_prebid_toml(
-            r#"
-[integrations.prebid]
-server_url = "https://prebid.example/openrtb2/auction"
-
+                ["exampleId"].as_slice(),
+                Some(json!({})),
+                Some((PrebidUserIdStorageType::Cookie, "example_env", None, None)),
+            ),
+            (
+                "no storage",
+                r#"
 [[integrations.prebid.managed_user_ids]]
 name = "exampleId"
 "#,
-        );
+                ["exampleId"].as_slice(),
+                Some(json!({})),
+                None,
+            ),
+            (
+                "distinct names",
+                r#"
+[[integrations.prebid.managed_user_ids]]
+name = "exampleId"
 
-        let [entry] = config.managed_user_ids.as_slice() else {
-            panic!("should parse exactly one managed User ID entry");
-        };
-        assert!(
-            entry.storage.is_none(),
-            "should treat storage as optional for modules that need none"
-        );
+[[integrations.prebid.managed_user_ids]]
+name = "otherExampleId"
+"#,
+                ["exampleId", "otherExampleId"].as_slice(),
+                Some(json!({})),
+                None,
+            ),
+            (
+                "no managed modules configured",
+                "",
+                [].as_slice(),
+                None,
+                None,
+            ),
+        ];
+
+        for (label, entries, expected_names, expected_params, expected_storage) in cases {
+            let config = parse_prebid_toml_result(&format!(
+                r#"
+[integrations.prebid]
+server_url = "https://prebid.example/openrtb2/auction"
+{entries}
+"#
+            ))
+            .unwrap_or_else(|err| panic!("{label}: should parse managed User IDs, got {err:?}"));
+            let names: Vec<_> = config
+                .managed_user_ids
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            assert_eq!(
+                names, expected_names,
+                "{label}: should keep the expected modules"
+            );
+
+            let first = config.managed_user_ids.first();
+            let params = first.map(|entry| Json::Object(entry.params.clone()));
+            assert_eq!(
+                params, expected_params,
+                "{label}: should preserve opaque params"
+            );
+
+            let storage = first.and_then(|entry| entry.storage.as_ref());
+            let actual_storage = storage.map(|storage| {
+                (
+                    storage.storage_type,
+                    storage.name.as_str(),
+                    storage.expires,
+                    storage.refresh_in_seconds,
+                )
+            });
+            assert_eq!(
+                actual_storage, expected_storage,
+                "{label}: should preserve storage settings and defaults"
+            );
+
+            if let Some((PrebidUserIdStorageType::CookieAndHtml5, ..)) = expected_storage {
+                let storage = storage.unwrap_or_else(|| panic!("{label}: should have storage"));
+                let encoded = serde_json::to_value(storage.storage_type).unwrap_or_else(|err| {
+                    panic!("{label}: should serialize storage type, got {err}")
+                });
+                assert_eq!(
+                    encoded,
+                    json!("cookie&html5"),
+                    "{label}: should forward the combined mechanism to Prebid unchanged"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4559,6 +4565,24 @@ name = "exampleId"
                 "unknown storage field",
                 "name = \"exampleId\"\n\n[integrations.prebid.managed_user_ids.storage]\nname = \"example_env\"\nunsupported = true",
             ),
+            (
+                "repeated module name",
+                r#"name = "exampleId"
+params = { pid = "1" }
+
+[[integrations.prebid.managed_user_ids]]
+name = "exampleId"
+params = { pid = "2" }"#,
+            ),
+            (
+                "case variant of the same module name",
+                r#"name = "exampleId"
+params = { pid = "1" }
+
+[[integrations.prebid.managed_user_ids]]
+name = "exampleid"
+params = { pid = "2" }"#,
+            ),
         ] {
             let result = parse_prebid_toml_result(&format!(
                 r#"
@@ -4572,89 +4596,6 @@ server_url = "https://prebid.example/openrtb2/auction"
 
             assert!(result.is_err(), "should reject {name}");
         }
-    }
-
-    #[test]
-    fn managed_user_ids_reject_a_repeated_module_name() {
-        let result = parse_prebid_toml_result(
-            r#"
-[integrations.prebid]
-server_url = "https://prebid.example/openrtb2/auction"
-
-[[integrations.prebid.managed_user_ids]]
-name = "exampleId"
-params = { pid = "1" }
-
-[[integrations.prebid.managed_user_ids]]
-name = "exampleId"
-params = { pid = "2" }
-"#,
-        );
-
-        assert!(
-            result.is_err(),
-            "should reject the same module configured twice"
-        );
-    }
-
-    #[test]
-    fn managed_user_ids_reject_a_case_variant_module_name() {
-        let result = parse_prebid_toml_result(
-            r#"
-[integrations.prebid]
-server_url = "https://prebid.example/openrtb2/auction"
-
-[[integrations.prebid.managed_user_ids]]
-name = "exampleId"
-params = { pid = "1" }
-
-[[integrations.prebid.managed_user_ids]]
-name = "exampleid"
-params = { pid = "2" }
-"#,
-        );
-
-        assert!(
-            result.is_err(),
-            "should reject two names that address the same submodule under Prebid's case-insensitive match"
-        );
-    }
-
-    #[test]
-    fn managed_user_ids_accept_distinct_module_names() {
-        let config = parse_prebid_toml(
-            r#"
-[integrations.prebid]
-server_url = "https://prebid.example/openrtb2/auction"
-
-[[integrations.prebid.managed_user_ids]]
-name = "exampleId"
-
-[[integrations.prebid.managed_user_ids]]
-name = "otherExampleId"
-"#,
-        );
-
-        assert_eq!(
-            config.managed_user_ids.len(),
-            2,
-            "should keep every distinctly named module"
-        );
-    }
-
-    #[test]
-    fn managed_user_ids_default_to_none_configured() {
-        let config = parse_prebid_toml(
-            r#"
-[integrations.prebid]
-server_url = "https://prebid.example/openrtb2/auction"
-"#,
-        );
-
-        assert!(
-            config.managed_user_ids.is_empty(),
-            "should manage no User ID modules by default"
-        );
     }
 
     #[test]
@@ -4888,214 +4829,147 @@ server_url = "https://prebid.example"
     }
 
     #[test]
-    fn external_bundle_config_parses_with_optional_hash_metadata() {
-        let config = parse_prebid_toml(
-            r#"
+    fn external_bundle_config_cases() {
+        let bundle_url = "https://assets.example/prebid/trusted-prebid.js";
+        let cases = [
+            ("no hash metadata", bundle_url, "", None),
+            (
+                "malformed SHA-256",
+                bundle_url,
+                r#"external_bundle_sha256 = "not-a-sha""#,
+                Some("external_bundle_sha256"),
+            ),
+            (
+                "non-HTTPS bundle URL",
+                "http://assets.example/prebid/trusted-prebid.js",
+                "",
+                Some("external_bundle_url"),
+            ),
+            (
+                "invalid SRI base64",
+                bundle_url,
+                r#"external_bundle_sri = "sha384-not-valid!!!""#,
+                Some("external_bundle_sri"),
+            ),
+            (
+                "wrong SRI digest length",
+                bundle_url,
+                r#"external_bundle_sri = "sha384-AAAA""#,
+                Some("external_bundle_sri"),
+            ),
+        ];
+
+        for (label, url, metadata, invalid_field) in cases {
+            let result = parse_prebid_toml_result(&format!(
+                r#"
 [integrations.prebid]
 enabled = true
 server_url = "https://prebid.example"
-external_bundle_url = "https://assets.example/prebid/trusted-prebid.js"
-"#,
-        );
-
-        assert_eq!(
-            config.external_bundle_url.as_deref(),
-            Some("https://assets.example/prebid/trusted-prebid.js"),
-            "should preserve configured external bundle URL"
-        );
-        assert!(
-            config.external_bundle_sha256.is_none(),
-            "SHA-256 should be optional"
-        );
+external_bundle_url = "{url}"
+{metadata}
+"#
+            ));
+            if let Some(field) = invalid_field {
+                let Err(error) = result else {
+                    panic!("{label}: should reject {field}");
+                };
+                assert!(
+                    error.to_string().contains(field),
+                    "{label}: should report {field}, got {error:?}"
+                );
+            } else {
+                let config = result.unwrap_or_else(|err| {
+                    panic!("{label}: should parse external bundle config, got {err:?}")
+                });
+                assert_eq!(
+                    config.external_bundle_url.as_deref(),
+                    Some(url),
+                    "{label}: should preserve configured external bundle URL"
+                );
+                assert!(
+                    config.external_bundle_sha256.is_none(),
+                    "{label}: SHA-256 should be optional"
+                );
+            }
+        }
     }
 
     #[test]
-    fn external_bundle_config_rejects_malformed_hash_metadata() {
-        let err = parse_prebid_toml_result(
-            r#"
-[integrations.prebid]
-enabled = true
-server_url = "https://prebid.example"
-external_bundle_url = "https://assets.example/prebid/trusted-prebid.js"
-external_bundle_sha256 = "not-a-sha"
-"#,
-        )
-        .expect_err("should reject malformed SHA-256");
-
-        assert!(
-            err.to_string().contains("external_bundle_sha256"),
-            "error should mention malformed SHA-256: {err:?}"
-        );
-    }
-
-    #[test]
-    fn external_bundle_config_rejects_non_https_bundle_url() {
-        let err = parse_prebid_toml_result(
-            r#"
-[integrations.prebid]
-enabled = true
-server_url = "https://prebid.example"
-external_bundle_url = "http://assets.example/prebid/trusted-prebid.js"
-"#,
-        )
-        .expect_err("should reject non-HTTPS external bundle URL");
-
-        assert!(
-            err.to_string().contains("external_bundle_url"),
-            "error should mention external bundle URL: {err:?}"
-        );
-    }
-
-    #[test]
-    fn external_bundle_config_rejects_invalid_sri_base64() {
-        let err = parse_prebid_toml_result(
-            r#"
-[integrations.prebid]
-enabled = true
-server_url = "https://prebid.example"
-external_bundle_url = "https://assets.example/prebid/trusted-prebid.js"
-external_bundle_sri = "sha384-not-valid!!!"
-"#,
-        )
-        .expect_err("should reject invalid SRI base64");
-
-        assert!(
-            err.to_string().contains("external_bundle_sri"),
-            "error should mention external bundle SRI: {err:?}"
-        );
-    }
-
-    #[test]
-    fn external_bundle_config_rejects_sri_with_wrong_digest_length() {
-        let err = parse_prebid_toml_result(
-            r#"
-[integrations.prebid]
-enabled = true
-server_url = "https://prebid.example"
-external_bundle_url = "https://assets.example/prebid/trusted-prebid.js"
-external_bundle_sri = "sha384-AAAA"
-"#,
-        )
-        .expect_err("should reject SRI with wrong digest length");
-
-        assert!(
-            err.to_string().contains("external_bundle_sri"),
-            "error should mention external bundle SRI: {err:?}"
-        );
-    }
-
-    #[test]
-    fn external_bundle_registration_requires_bundle_url() {
-        let mut settings = make_settings();
-        settings
-            .integrations
-            .insert_config("prebid", &json!({ "enabled": true }))
-            .expect("should update prebid config");
-        let plan = Arc::new(
-            crate::auction::compile_auction_plan(&settings).expect("should compile auction plan"),
-        );
-
-        let error = match IntegrationRegistry::with_plan(&settings, plan) {
-            Ok(_) => panic!("should reject missing external bundle URL"),
-            Err(error) => error,
-        };
-
-        assert!(
-            error.to_string().contains("external_bundle_url"),
-            "error should mention missing external bundle URL: {error:?}"
-        );
-    }
-
-    #[test]
-    fn external_bundle_registration_allows_sha256_without_sri() {
-        let mut settings = make_settings();
-        settings
-            .integrations
-            .insert_config(
-                "prebid",
-                &json!({
+    fn external_bundle_registration_cases() {
+        let bundle_url = "https://assets.example/prebid/trusted-prebid.js";
+        let cases: &[(_, Json, &[&str], _)] = &[
+            (
+                "missing bundle URL",
+                json!({ "enabled": true }),
+                &[],
+                Some("external_bundle_url"),
+            ),
+            (
+                "SHA-256 without SRI",
+                json!({
                     "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                    "external_bundle_url": bundle_url,
                     "external_bundle_sha256": "0".repeat(64)
                 }),
-            )
-            .expect("should update prebid config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+                &[],
+                None,
             ),
-        )
-        .expect("should create registry with valid SHA-256 and no SRI");
-
-        assert!(
-            registry.has_route(&Method::GET, PREBID_BUNDLE_ROUTE),
-            "should register external bundle route"
-        );
-    }
-
-    #[test]
-    fn external_bundle_registration_allows_sha256_with_valid_sha384_sri() {
-        let mut settings = make_settings();
-        settings
-            .integrations
-            .insert_config(
-                "prebid",
-                &json!({
+            (
+                "SHA-256 with valid SHA-384 SRI",
+                json!({
                     "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                    "external_bundle_url": bundle_url,
                     "external_bundle_sha256": "0".repeat(64),
                     "external_bundle_sri": test_sri("sha384", &[0; 48])
                 }),
-            )
-            .expect("should update prebid config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+                &[],
+                None,
             ),
-        )
-        .expect("should create registry with valid SHA-256 and SHA-384 SRI");
-
-        assert!(
-            registry.has_route(&Method::GET, PREBID_BUNDLE_ROUTE),
-            "should register external bundle route"
-        );
-    }
-
-    #[test]
-    fn external_bundle_registration_uses_proxy_allowed_domains() {
-        let mut settings = make_settings();
-        settings.proxy.allowed_domains = vec!["allowed.example".to_string()];
-        settings
-            .integrations
-            .insert_config(
-                "prebid",
-                &json!({
+            (
+                "host outside proxy allowlist",
+                json!({
                     "enabled": true,
                     "external_bundle_url": "https://blocked.example/prebid/trusted-prebid.js"
                 }),
-            )
-            .expect("should update prebid config");
-
-        let err = match IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+                &["allowed.example"],
+                Some("proxy.allowed_domains"),
             ),
-        ) {
-            Ok(_) => panic!("should reject bundle host outside proxy.allowed_domains"),
-            Err(err) => err,
-        };
-        assert!(
-            err.to_string().contains("proxy.allowed_domains"),
-            "error should mention proxy.allowed_domains: {err:?}"
-        );
+        ];
+
+        for (label, config, allowed_domains, invalid_field) in cases {
+            let mut settings = make_settings();
+            if !allowed_domains.is_empty() {
+                settings.proxy.allowed_domains = allowed_domains
+                    .iter()
+                    .map(|domain| (*domain).to_string())
+                    .collect();
+            }
+            settings
+                .integrations
+                .insert_config("prebid", config)
+                .unwrap_or_else(|err| panic!("{label}: should update prebid config, got {err:?}"));
+            let plan = crate::auction::compile_auction_plan(&settings)
+                .unwrap_or_else(|err| panic!("{label}: should compile auction plan, got {err:?}"));
+            let result = IntegrationRegistry::with_plan(&settings, Arc::new(plan));
+
+            if let Some(field) = invalid_field {
+                let Err(error) = result else {
+                    panic!("{label}: should reject invalid external bundle configuration");
+                };
+                assert!(
+                    error.to_string().contains(field),
+                    "{label}: should report {field}, got {error:?}"
+                );
+            } else {
+                let registry = result.unwrap_or_else(|err| {
+                    panic!("{label}: should create registry with external bundle, got {err:?}")
+                });
+                assert!(
+                    registry.has_route(&Method::GET, PREBID_BUNDLE_ROUTE),
+                    "{label}: should register external bundle route"
+                );
+            }
+        }
     }
 
     #[test]
