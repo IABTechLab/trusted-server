@@ -96,6 +96,22 @@ describe('GPT script guard', () => {
     expect(nativeWriteSpy).toHaveBeenCalledWith(originalHtml);
   });
 
+  it('rewrites a GPT script src whose host is written with a character reference', () => {
+    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
+    document.write = nativeWriteSpy as unknown as typeof document.write;
+
+    installGptGuard();
+
+    document.write(
+      '<script src="https://securepubads&#46;g.doubleclick.net/tag/js/gpt.js"></script>'
+    );
+
+    expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
+    const [writtenHtml] = nativeWriteSpy.mock.calls[0] ?? [];
+    expect(writtenHtml).toContain(window.location.host);
+    expect(writtenHtml).not.toContain('doubleclick');
+  });
+
   it('rewrites through instance patch when src descriptor install is unavailable', () => {
     const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     const descriptorSpy = vi
