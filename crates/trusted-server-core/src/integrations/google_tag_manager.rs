@@ -1128,35 +1128,40 @@ mod tests {
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
 
     #[test]
-    fn container_id_validation_matches_gtm_pattern() {
-        use validator::Validate as _;
-
-        let config = |id: &str| -> GoogleTagManagerConfig {
-            serde_json::from_value(serde_json::json!({ "container_id": id }))
-                .expect("should deserialize GTM config")
-        };
-
-        // Well-formed container ids pass.
-        for good in ["GTM-ABCD", "GTM-ABCD1234", "GTM-A1B2C3D4E5"] {
-            config(good)
-                .validate()
-                .unwrap_or_else(|err| panic!("valid container id {good:?} should pass: {err:?}"));
-        }
-
-        // Malformed ids are rejected: wrong prefix, too short, lowercase, bad
-        // chars, empty.
-        for bad in [
-            "ABCD1234",
-            "GTM-abc",
-            "gtm-ABCD",
-            "GTM-AB",
-            "GTM_ABCD",
-            "GTM-ABCD!",
-            "",
+    fn validates_container_id_prefix_character_set_and_length() {
+        let long = format!("GTM-{}", "X".repeat(50));
+        for (case, id, valid) in [
+            ("minimum length", "GTM-ABCD", true),
+            ("letters and digits", "GTM-ABCD1234", true),
+            ("mixed alphanumeric", "GTM-A1B2C3D4E5", true),
+            ("alternate eight-character ID", "GTM-TEST1234", true),
+            ("alternate alphanumeric ID", "GTM-ABC123XYZ", true),
+            ("maximum length", "GTM-12345678901234567890", true),
+            ("mixed digits and letters", "GTM-MIXEDCASE123", true),
+            ("bare ID", "ABCD1234", false),
+            ("unprefixed word", "INVALID", false),
+            ("lowercase ID", "GTM-abc", false),
+            ("lowercase prefix", "gtm-ABCD", false),
+            ("too short", "GTM-AB", false),
+            ("just below minimum", "GTM-ABC", false),
+            ("empty suffix", "GTM-", false),
+            ("missing hyphen", "GTM_ABCD", false),
+            ("exclamation", "GTM-ABCD!", false),
+            ("at sign", "GTM-AB@CD", false),
+            ("space", "GTM-AB CD", false),
+            ("lowercase with digits", "GTM-abc123", false),
+            ("empty", "", false),
+            ("just above maximum", "GTM-123456789012345678901", false),
+            ("far above maximum", long.as_str(), false),
         ] {
-            config(bad)
-                .validate()
-                .expect_err(&format!("invalid container id {bad:?} should be rejected"));
+            let config: GoogleTagManagerConfig =
+                serde_json::from_value(serde_json::json!({"container_id": id}))
+                    .expect("should deserialize GTM config");
+            assert_eq!(
+                config.validate().is_ok(),
+                valid,
+                "{case}: should validate container ID {id:?}"
+            );
         }
     }
 
@@ -1271,136 +1276,152 @@ mod tests {
     }
 
     #[test]
-    fn gtm_js_answers_with_the_configured_container_whatever_is_asked_for() {
-        for (case, request_uri) in [
+    fn gtm_js_pins_its_container_and_preserves_environment_parameters() {
+        let second = ["GTM-SECOND1"];
+        let cases: [(_, _, _, &[&str], _); 5] = [
             (
-                "gtm js answers with the configured container whatever is asked for",
-                "https://edge.example.com/integrations/google_tag_manager/gtm.js?id=GTM-ATTACKER",
+                "unconfigured ID",
+                "?id=GTM-ATTACKER",
+                "GTM-CONFIGURED",
+                &[],
+                "id=GTM-CONFIGURED",
+            ),
+            ("omitted ID", "", "GTM-CONFIGURED", &[], "id=GTM-CONFIGURED"),
+            (
+                "mixed-case duplicate IDs",
+                "?ID=GTM-ATTACKER&Id=GTM-OTHER",
+                "GTM-CONFIGURED",
+                &[],
+                "id=GTM-CONFIGURED",
             ),
             (
-                "gtm js without a query uses the configured id",
-                "https://edge.example.com/integrations/google_tag_manager/gtm.js",
+                "ID only allowed for gtag",
+                "?id=GTM-SECOND1",
+                "GTM-FIRST01",
+                &second,
+                "id=GTM-FIRST01",
             ),
             (
-                "gtm js does not forward a second cased id parameter",
-                "https://edge.example.com/integrations/google_tag_manager/gtm.js\
-?ID=GTM-ATTACKER&Id=GTM-OTHER",
+                "environment parameters",
+                "?id=GTM-CONFIGURED&l=dataLayer2&gtm_auth=abc&gtm_preview=env-3",
+                "GTM-CONFIGURED",
+                &[],
+                "l=dataLayer2&gtm_auth=abc&gtm_preview=env-3&id=GTM-CONFIGURED",
             ),
-        ] {
-            let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-            let target =
-                resolve_target(&integration, request_uri).expect("should resolve a gtm.js target");
-
+        ];
+        for (case, query, configured, allowed, expected) in cases {
+            let integration = GoogleTagManagerIntegration::new(tag_config(configured, allowed));
+            let actual = resolve_target(
+                &integration,
+                &format!("https://edge.example.com/integrations/google_tag_manager/gtm.js{query}"),
+            )
+            .expect("should resolve container route");
             assert_eq!(
-                target,
-                GtmTarget::Proxy(
-                    "https://www.googletagmanager.com/gtm.js?id=GTM-CONFIGURED".to_string()
-                ),
-                "{case}: should match expected result"
+                actual,
+                GtmTarget::Proxy(format!(
+                    "https://www.googletagmanager.com/gtm.js?{expected}"
+                )),
+                "{case}: should pin the configured container and preserve unrelated safe parameters"
             );
         }
     }
 
     #[test]
-    fn gtm_js_is_not_widened_by_allowed_tag_ids() {
-        // `allowed_tag_ids` is documented for `gtag/js`. Honouring it here too
-        // would extend it silently, and would make `container_id` mean
-        // "whichever configured container the client asked for".
-        let integration =
-            GoogleTagManagerIntegration::new(tag_config("GTM-FIRST01", &["GTM-SECOND1"]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtm.js?id=GTM-SECOND1",
-        )
-        .expect("should resolve a gtm.js target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy("https://www.googletagmanager.com/gtm.js?id=GTM-FIRST01".to_string()),
-            "an allowed tag id must not select the container gtm.js serves"
-        );
-    }
-
-    #[test]
-    fn gtm_js_keeps_environment_parameters_alongside_the_configured_id() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtm.js\
-?id=GTM-CONFIGURED&l=dataLayer2&gtm_auth=abc&gtm_preview=env-3",
-        )
-        .expect("should resolve a gtm.js target");
-
-        assert_eq!(
-            into_proxy_url(target),
-            "https://www.googletagmanager.com/gtm.js\
-?l=dataLayer2&gtm_auth=abc&gtm_preview=env-3&id=GTM-CONFIGURED",
-            "should preserve environment parameters"
-        );
-    }
-
-    #[test]
-    fn gtag_js_redirects_a_tag_id_the_publisher_has_not_configured() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js?id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Redirect(
-                "https://www.googletagmanager.com/gtag/js?id=GTM-ATTACKER".to_string()
+    fn gtag_js_proxies_only_the_configured_tag_or_exact_allowlist_matches() {
+        let measured = ["G-MEASURE1"];
+        let merchant = ["MC-ABCD1234"];
+        let cases: [(_, _, _, &[&str], _, _); 10] = [
+            (
+                "configured container",
+                "/gtag/js",
+                "?id=GTM-CONFIGURED",
+                &measured,
+                false,
+                "id=GTM-CONFIGURED",
             ),
-            "should never serve an unconfigured tag from the publisher origin"
-        );
-    }
-
-    #[test]
-    fn gtag_js_proxies_the_configured_container_and_allowed_tag_ids() {
-        let integration =
-            GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &["G-MEASURE1"]));
-
-        for id in ["GTM-CONFIGURED", "G-MEASURE1"] {
-            let target = resolve_target(
+            (
+                "allowed measurement tag",
+                "/gtag/js",
+                "?id=G-MEASURE1",
+                &measured,
+                false,
+                "id=G-MEASURE1",
+            ),
+            (
+                "unconfigured tag",
+                "/gtag/js",
+                "?id=GTM-ATTACKER",
+                &[],
+                true,
+                "id=GTM-ATTACKER",
+            ),
+            (
+                "no gtag ID",
+                "/gtag/js",
+                "",
+                &[],
+                false,
+                "id=GTM-CONFIGURED",
+            ),
+            ("no gtm ID", "/gtm.js", "", &[], false, "id=GTM-CONFIGURED"),
+            (
+                "allowed merchant tag",
+                "/gtag/js",
+                "?id=MC-ABCD1234",
+                &merchant,
+                false,
+                "id=MC-ABCD1234",
+            ),
+            (
+                "mixed-case duplicate ID",
+                "/gtag/js",
+                "?ID=GTM-CONFIGURED&id=GTM-ATTACKER",
+                &[],
+                false,
+                "id=GTM-CONFIGURED",
+            ),
+            (
+                "duplicate ID",
+                "/gtag/js",
+                "?id=GTM-CONFIGURED&id=GTM-ATTACKER",
+                &[],
+                false,
+                "id=GTM-CONFIGURED",
+            ),
+            (
+                "semicolon in environment value",
+                "/gtag/js",
+                "?l=x;id=GTM-ATTACKER",
+                &[],
+                false,
+                "l=x%3Bid%3DGTM-ATTACKER&id=GTM-CONFIGURED",
+            ),
+            (
+                "case-changed measurement tag",
+                "/gtag/js",
+                "?id=g-measure1",
+                &measured,
+                true,
+                "id=g-measure1",
+            ),
+        ];
+        for (case, path, query, allowed, redirect, expected_query) in cases {
+            let integration =
+                GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", allowed));
+            let actual = resolve_target(
                 &integration,
-                &format!(
-                    "https://edge.example.com/integrations/google_tag_manager/gtag/js?id={id}"
-                ),
+                &format!("https://edge.example.com/integrations/google_tag_manager{path}{query}"),
             )
-            .expect("should resolve a gtag target");
-
+            .expect("should resolve script route");
+            let url = format!("https://www.googletagmanager.com{path}?{expected_query}");
+            let expected = if redirect {
+                GtmTarget::Redirect(url)
+            } else {
+                GtmTarget::Proxy(url)
+            };
             assert_eq!(
-                target,
-                GtmTarget::Proxy(format!("https://www.googletagmanager.com/gtag/js?id={id}")),
-                "should proxy the allowed tag id `{id}` unchanged"
-            );
-        }
-    }
-
-    #[test]
-    fn a_script_request_naming_no_tag_falls_back_to_the_configured_container() {
-        // Upstream answers 200 for anything, so a request naming no tag cannot
-        // be forwarded as-is. Pinning it to the configured container keeps the
-        // tag working without letting the request choose what is served.
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        for path in ["/gtag/js", "/gtm.js"] {
-            let target = resolve_target(
-                &integration,
-                &format!("https://edge.example.com/integrations/google_tag_manager{path}"),
-            )
-            .expect("should resolve a target");
-
-            let url = into_proxy_url(target);
-            assert!(
-                url.ends_with("?id=GTM-CONFIGURED"),
-                "should pin `{path}` to the configured container: {url}"
+                actual, expected,
+                "{case}: should choose exactly one authorized tag and preserve safe query pairs"
             );
         }
     }
@@ -1449,17 +1470,42 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_a_plaintext_upstream() {
-        let config = tag_config("GTM-CONFIGURED", &[]);
-        let insecure = GoogleTagManagerConfig {
-            upstream_url: "http://www.googletagmanager.com".to_string(),
-            ..config
-        };
-
-        assert!(
-            insecure.validate().is_err(),
-            "should reject a non-https upstream"
-        );
+    fn config_requires_a_concrete_https_origin() {
+        for (case, upstream, valid) in [
+            ("plaintext", "http://www.googletagmanager.com", false),
+            ("uppercase HTTPS", "HTTPS://www.googletagmanager.com", true),
+            (
+                "custom origin with trailing slash",
+                "https://tags.example.com/",
+                true,
+            ),
+            ("wildcard custom host", "https://*.attacker.example", false),
+            (
+                "wildcard vendor host",
+                "https://*.googletagmanager.com",
+                false,
+            ), // allow-domain: googletagmanager.com
+            ("password", "https://user:password@tags.example.com", false),
+            ("username", "https://user@tags.example.com", false),
+            ("fragment", "https://tags.example.com#f", false),
+            ("query", "https://tags.example.com?x=1", false),
+            ("path", "https://tags.example.com/sub", false),
+            (
+                "path with trailing slash",
+                "https://tags.example.com/sub/",
+                false,
+            ),
+        ] {
+            let config = GoogleTagManagerConfig {
+                upstream_url: upstream.to_string(),
+                ..tag_config("GTM-CONFIGURED", &[])
+            };
+            assert_eq!(
+                config.validate().is_ok(),
+                valid,
+                "{case}: should accept only a concrete credential-free HTTPS origin"
+            );
+        }
     }
 
     #[test]
@@ -1491,107 +1537,6 @@ mod tests {
         assert!(
             config.validate().is_ok(),
             "should accept the tag id prefixes Google serves"
-        );
-    }
-
-    #[test]
-    fn gtag_js_serves_an_allowlisted_merchant_center_tag_first_party() {
-        // Merchant Center tags are served from `/gtag/js` even though `MC-` is
-        // absent from Google's published prefix tables. Rejecting the prefix in
-        // config would leave this request redirected off-origin, where a
-        // `script-src 'self'` refuses it and the tag never runs.
-        let integration =
-            GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &["MC-ABCD1234"]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js?id=MC-ABCD1234",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy("https://www.googletagmanager.com/gtag/js?id=MC-ABCD1234".to_string()),
-            "an allowlisted Merchant Center tag should be served from this origin"
-        );
-    }
-
-    #[test]
-    fn gtag_js_does_not_forward_a_second_cased_id_parameter() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        // The upstream honors only an exact-case `id`, so forwarding the raw
-        // query would let `ID=` pass validation while `id=` selects the tag.
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js\
-?ID=GTM-CONFIGURED&id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtag target");
-
-        let target_url = into_proxy_url(target);
-        assert!(
-            !target_url.contains("GTM-ATTACKER"),
-            "should not forward a second tag id: {target_url}"
-        );
-        assert_eq!(
-            target_url, "https://www.googletagmanager.com/gtag/js?id=GTM-CONFIGURED",
-            "should send exactly the validated tag id"
-        );
-    }
-
-    #[test]
-    fn gtag_js_collapses_duplicate_id_parameters() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js\
-?id=GTM-CONFIGURED&id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy(
-                "https://www.googletagmanager.com/gtag/js?id=GTM-CONFIGURED".to_string()
-            ),
-            "should keep only the validated tag id"
-        );
-    }
-
-    #[test]
-    fn a_smuggled_separator_cannot_choose_the_tag() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        // No `id` key is visible to this parser, so the request names no tag and
-        // the configured container is pinned; the smuggled text is re-encoded so
-        // the upstream cannot split it back out.
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js\
-?l=x;id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            into_proxy_url(target),
-            "https://www.googletagmanager.com/gtag/js\
-?l=x%3Bid%3DGTM-ATTACKER&id=GTM-CONFIGURED",
-            "should pin the configured container and neutralise the separator"
-        );
-    }
-
-    #[test]
-    fn config_accepts_an_uppercase_https_scheme() {
-        let config = GoogleTagManagerConfig {
-            upstream_url: "HTTPS://www.googletagmanager.com".to_string(),
-            ..tag_config("GTM-CONFIGURED", &[])
-        };
-
-        assert!(
-            config.validate().is_ok(),
-            "should accept the scheme spelling the proxy accepts"
         );
     }
 
@@ -1644,28 +1589,6 @@ mod tests {
                 "should rewrite the routed path `{path}`: {result}"
             );
         }
-    }
-
-    #[test]
-    fn gtag_js_redirects_a_case_variant_of_an_allowed_tag_id() {
-        let integration =
-            GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &["G-MEASURE1"]));
-
-        // Whether the upstream folds case is its own business; serving a
-        // spelling the operator did not configure would widen the allowlist.
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js?id=g-measure1",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Redirect(
-                "https://www.googletagmanager.com/gtag/js?id=g-measure1".to_string()
-            ),
-            "should not serve a tag id spelled differently from the configured one"
-        );
     }
 
     #[tokio::test]
@@ -2057,26 +1980,6 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_an_upstream_host_that_would_widen_the_proxy_allowlist() {
-        // The host becomes an allowlist entry, where `*.example` matches every
-        // subdomain, so a wildcard must not survive config load.
-        for upstream in [
-            "https://*.attacker.example",
-            "https://*.googletagmanager.com", // allow-domain: googletagmanager.com
-        ] {
-            let config = GoogleTagManagerConfig {
-                upstream_url: upstream.to_string(),
-                ..tag_config("GTM-CONFIGURED", &[])
-            };
-
-            assert!(
-                config.validate().is_err(),
-                "should reject the wildcard upstream `{upstream}`"
-            );
-        }
-    }
-
-    #[test]
     fn the_proxy_allowlist_permits_a_regional_beacon_redirect() {
         let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
         let domains = &integration.proxy_allowed_domains;
@@ -2253,26 +2156,6 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_an_upstream_url_carrying_credentials() {
-        // The upstream is echoed to the browser in the redirect for an
-        // unconfigured tag, so anything embedded in it becomes visible.
-        for upstream in [
-            "https://user:password@tags.example.com",
-            "https://user@tags.example.com",
-        ] {
-            let config = GoogleTagManagerConfig {
-                upstream_url: upstream.to_string(),
-                ..tag_config("GTM-CONFIGURED", &[])
-            };
-
-            assert!(
-                config.validate().is_err(),
-                "should reject an upstream carrying credentials: {upstream}"
-            );
-        }
-    }
-
-    #[test]
     fn rewriter_rewrites_a_routed_path_inside_a_template_literal() {
         // A backtick and an interpolation both terminate the URL just as a
         // quote does; the previous host-only pattern rewrote these.
@@ -2351,28 +2234,6 @@ mod tests {
         );
 
         assert_eq!(result, "/integrations/google_tag_manager/gtm.js#bootstrap");
-    }
-
-    #[test]
-    fn config_rejects_an_upstream_that_is_more_than_an_origin() {
-        // Targets are built by appending to this value, so a path, query or
-        // fragment silently redirects them somewhere else.
-        for upstream in [
-            "https://tags.example.com#f",
-            "https://tags.example.com?x=1",
-            "https://tags.example.com/sub",
-            "https://tags.example.com/sub/",
-        ] {
-            let config = GoogleTagManagerConfig {
-                upstream_url: upstream.to_string(),
-                ..tag_config("GTM-CONFIGURED", &[])
-            };
-
-            assert!(
-                config.validate().is_err(),
-                "should reject `{upstream}` as an upstream"
-            );
-        }
     }
 
     #[test]
@@ -3400,90 +3261,6 @@ container_id = "GTM-DEFAULT"
         assert!(
             !processed.contains("j.src='https://www.googletagmanager.com/gtm.js"),
             "Original src should be gone"
-        );
-    }
-
-    #[test]
-    fn test_container_id_validation_accepts_valid_ids() {
-        // Valid container IDs with different lengths
-        let valid_ids = vec![
-            "GTM-ABCD",                 // Minimum length (4 chars)
-            "GTM-TEST1234",             // 8 chars
-            "GTM-ABC123XYZ",            // 10 chars
-            "GTM-12345678901234567890", // Maximum length (20 chars)
-            "GTM-MIXEDCASE123",         // Mixed alphanumeric
-        ];
-
-        for container_id in valid_ids {
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: container_id.to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: default_max_beacon_body_size(),
-                allowed_tag_ids: Vec::new(),
-            };
-
-            assert!(
-                config.validate().is_ok(),
-                "Container ID '{}' should be valid",
-                container_id
-            );
-        }
-    }
-
-    #[test]
-    fn test_container_id_validation_rejects_invalid_ids() {
-        // Invalid container IDs
-        let invalid_ids = vec![
-            ("GTM-ABC", "too short (3 chars)"),
-            ("GTM-123456789012345678901", "too long (21 chars)"),
-            ("INVALID", "missing GTM- prefix"),
-            ("GTM-", "empty after prefix"),
-            ("gtm-ABCD", "lowercase prefix"),
-            ("GTM-abc123", "lowercase chars"),
-            ("GTM-AB@CD", "special characters"),
-            ("GTM-AB CD", "spaces"),
-            ("", "empty string"),
-        ];
-
-        for (container_id, reason) in invalid_ids {
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: container_id.to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: default_max_beacon_body_size(),
-                allowed_tag_ids: Vec::new(),
-            };
-
-            assert!(
-                config.validate().is_err(),
-                "Container ID '{}' should be invalid ({})",
-                container_id,
-                reason
-            );
-        }
-    }
-
-    #[test]
-    fn test_container_id_validation_max_length() {
-        // Test that max length constraint is enforced
-        let too_long = "GTM-".to_string() + &"X".repeat(50); // 54 chars total
-
-        let config = GoogleTagManagerConfig {
-            enabled: true,
-            container_id: too_long.clone(),
-            upstream_url: default_upstream(),
-            cache_max_age: default_cache_max_age(),
-            max_beacon_body_size: default_max_beacon_body_size(),
-            allowed_tag_ids: Vec::new(),
-        };
-
-        assert!(
-            config.validate().is_err(),
-            "Container ID with {} chars should be rejected (max 50)",
-            too_long.len()
         );
     }
 

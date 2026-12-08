@@ -444,84 +444,111 @@ mod tests {
     }
 
     #[test]
-    fn strip_origin_host_with_optional_port_enforces_boundaries() {
-        assert_eq!(
-            strip_origin_host_with_optional_port(
+    fn strip_origin_host_enforces_host_and_port_boundaries() {
+        for (case, input, origin, expected) in [
+            (
+                "numeric port",
                 "origin.example.com:8443/path",
-                "origin.example.com"
+                "origin.example.com",
+                Some(":8443/path"),
             ),
-            Some(":8443/path")
-        );
-        assert_eq!(
-            strip_origin_host_with_optional_port("origin.example.com/path", "origin.example.com"),
-            Some("/path")
-        );
-        assert_eq!(
-            strip_origin_host_with_optional_port(
+            (
+                "no port",
+                "origin.example.com/path",
+                "origin.example.com",
+                Some("/path"),
+            ),
+            (
+                "host suffix",
                 "origin.example.com.evil/path",
-                "origin.example.com"
+                "origin.example.com",
+                None,
             ),
-            None
-        );
-        assert_eq!(
-            strip_origin_host_with_optional_port(
+            (
+                "invalid port",
                 "origin.example.com:not-a-port/path",
-                "origin.example.com"
+                "origin.example.com",
+                None,
             ),
-            None
-        );
-    }
-
-    #[test]
-    fn strip_origin_host_with_optional_port_does_not_match_bracketed_ipv6_authority() {
-        assert_eq!(
-            strip_origin_host_with_optional_port("[2001:db8::1]/path", "2001:db8::1"),
-            None
-        );
-    }
-
-    #[test]
-    fn find_rsc_push_payload_range_accepts_qualified_receivers() {
-        for script in [
-            r#"self.__next_f.push([1,"payload"])"#,
-            r#"window.__next_f.push([1,"payload"])"#,
-            r#";(self.__next_f=self.__next_f||[]).push([1,"payload"])"#,
+            (
+                "bracketed IPv6 vs unbracketed origin",
+                "[2001:db8::1]/path",
+                "2001:db8::1",
+                None,
+            ),
         ] {
-            let (start, end) = find_rsc_push_payload_range(script)
-                .unwrap_or_else(|| panic!("should match qualified receiver in `{script}`"));
             assert_eq!(
-                &script[start..end],
-                "payload",
-                "should capture the Flight payload of `{script}`"
+                strip_origin_host_with_optional_port(input, origin),
+                expected,
+                "{case}: should match only the exact host with a valid boundary"
             );
         }
     }
 
     #[test]
-    fn find_rsc_push_payload_range_requires_a_qualified_receiver() {
-        assert_eq!(
-            find_rsc_push_payload_range(r#"__next_f.push([1,"payload"])"#),
-            None,
-            "should not claim an unqualified push whose receiver cannot be verified"
-        );
-    }
-
-    #[test]
-    fn find_rsc_push_payload_range_rejects_foreign_receivers() {
-        for script in [
-            r#"myAnalytics.__next_f.push([1,"https://origin.example.com/track"])"#,
-            r#"foo.bar.__next_f.push([1,"payload"])"#,
-            r#"window.myapp.__next_f.push([1,"payload"])"#,
-            r#"a__next_f.push([1,"payload"])"#,
-            r#"var x=1; other.__next_f.push([1,"payload"])"#,
-            r#"foo.window.__next_f.push([1,"payload"])"#,
-            r#"myself.__next_f.push([1,"payload"])"#,
-            r#"(myself.__next_f=self.__next_f||[]).push([1,"payload"])"#,
-        ] {
-            assert_eq!(
-                find_rsc_push_payload_range(script),
+    fn finds_payload_only_for_qualified_flight_receivers() {
+        for (case, script, expected) in [
+            (
+                "self receiver",
+                r#"self.__next_f.push([1,"payload"])"#,
+                Some("payload"),
+            ),
+            (
+                "window receiver",
+                r#"window.__next_f.push([1,"payload"])"#,
+                Some("payload"),
+            ),
+            (
+                "self initializer",
+                r#";(self.__next_f=self.__next_f||[]).push([1,"payload"])"#,
+                Some("payload"),
+            ),
+            ("unqualified", r#"__next_f.push([1,"payload"])"#, None),
+            (
+                "application receiver",
+                r#"myAnalytics.__next_f.push([1,"https://origin.example.com/track"])"#,
                 None,
-                "should not treat `{script}` as a Next.js Flight push"
+            ),
+            (
+                "nested receiver",
+                r#"foo.bar.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "property of window",
+                r#"window.myapp.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "identifier suffix",
+                r#"a__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "ordinary statement then foreign receiver",
+                r#"var x=1; other.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "window-like property",
+                r#"foo.window.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "self-like object",
+                r#"myself.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "foreign initializer",
+                r#"(myself.__next_f=self.__next_f||[]).push([1,"payload"])"#,
+                None,
+            ),
+        ] {
+            let range = find_rsc_push_payload_range(script).map(|(start, end)| &script[start..end]);
+            assert_eq!(
+                range, expected,
+                "{case}: should capture only Next.js Flight payloads"
             );
         }
     }
