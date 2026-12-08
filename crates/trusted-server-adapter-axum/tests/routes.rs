@@ -77,8 +77,7 @@ fn registered_routes() -> Vec<(String, String)> {
         .collect()
 }
 
-fn assert_route_registered(method: &str, path: &str) {
-    let routes = registered_routes();
+fn assert_route_registered(routes: &[(String, String)], method: &str, path: &str) {
     assert!(
         routes.iter().any(|(m, p)| m == method && p == path),
         "{method} {path} must be explicitly registered; registered routes: {routes:?}"
@@ -384,10 +383,11 @@ fn axum_main_serves_the_failure_router_when_settings_fail() {
 async fn consent_route_rejects_other_methods_and_foreign_origins_locally() {
     // CONNECT is registered defensively, but HTTP authority-form targets cannot
     // address this path. Core's method tests cover its application rejection.
-    assert_route_registered("CONNECT", "/_ts/consent");
+    let routes = registered_routes();
+    assert_route_registered(&routes, "CONNECT", "/_ts/consent");
     let server = TestServer::with_test_settings().await;
     for method in ["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "TRACE"] {
-        assert_route_registered(method, "/_ts/consent");
+        assert_route_registered(&routes, method, "/_ts/consent");
         let response = send(server.request(method, "/_ts/consent")).await;
         assert_eq!(
             response.status().as_u16(),
@@ -514,30 +514,15 @@ fn all_explicit_routes_are_registered() {
         ("POST", "/_ts/api/v1/batch-sync"),
     ];
 
-    for (method, path) in expected {
-        assert_route_registered(method, path);
-    }
-}
-
-/// Verify the legacy non-`/_ts` admin aliases ARE registered — to the local
-/// deny handler — matching the Fastly and Cloudflare adapters.
-///
-/// The production basic-auth handler regex (`^/_ts/admin`) does not match
-/// `/admin/keys/*`, so these aliases are not auth-gated. Leaving them unrouted
-/// would let them fall through to the publisher fallback, which forwards the
-/// request (including `Authorization` and key body) to the origin, leaking admin
-/// credentials. Registering them to a local 404 deny fails closed instead. This
-/// guard pins the cross-adapter agreement so the divergence cannot silently
-/// reappear.
-#[test]
-fn legacy_admin_aliases_are_registered_to_local_deny() {
     let routes = registered_routes();
+    for (method, path) in expected {
+        assert_route_registered(&routes, method, path);
+    }
+
+    // Explicit local deny routes keep these legacy aliases off the publisher fallback.
     for path in ["/admin/keys/rotate", "/admin/keys/deactivate"] {
         for method in LEGACY_ADMIN_DENY_METHODS {
-            assert!(
-                routes.iter().any(|(m, p)| m == method && p == path),
-                "legacy {method} {path} must be registered (to the local deny) so it never reaches the publisher fallback; registered routes: {routes:?}"
-            );
+            assert_route_registered(&routes, method, path);
         }
     }
 }
@@ -559,6 +544,11 @@ async fn discovery_endpoint_is_routed() {
         404,
         "discovery endpoint must be routed"
     );
+    assert_ne!(
+        resp.status().as_u16(),
+        401,
+        "discovery must not require auth"
+    );
     server.assert_no_outbound_requests();
 }
 
@@ -579,68 +569,6 @@ async fn verify_signature_endpoint_is_routed() {
         404,
         "verify-signature must be routed"
     );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tsjs_route_prefix_is_handled_not_5xx() {
-    let server = TestServer::with_test_settings().await;
-
-    // /static/tsjs= is a GET /{*rest} catch-all path. The handler returns 404
-    // for an unknown hash, which is correct application behaviour (not a routing 404).
-    // This test verifies the handler is reached (no 5xx/panic) and that routing works.
-    let resp = send(server.request("GET", "/static/tsjs=0000000000000000")).await;
-    let status = resp.status().as_u16();
-
-    assert!(
-        status < 500,
-        "tsjs catch-all handler must not return 5xx: got {status}"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tsjs_route_matching_hash_uses_s_maxage_fallback() {
-    let server = TestServer::with_test_settings().await;
-    let src = trusted_server_core::tsjs::tsjs_script_src(&["creative"]);
-
-    let resp = send(server.request("GET", &src)).await;
-
-    assert_eq!(
-        resp.status().as_u16(),
-        200,
-        "matching TSJS hash should serve OK"
-    );
-    assert_eq!(
-        resp.headers()
-            .get("cache-control")
-            .and_then(|value| value.to_str().ok()),
-        Some("public, max-age=31536000, s-maxage=31536000, immutable"),
-        "Axum adapter should render the portable s-maxage fallback"
-    );
-    assert!(
-        resp.headers().get("surrogate-control").is_none(),
-        "s-maxage fallback must not emit Fastly Surrogate-Control"
-    );
-    server.assert_no_outbound_requests();
-}
-
-// ---------------------------------------------------------------------------
-// Middleware tests
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finalize_middleware_sets_geo_unavailable_header() {
-    let server = TestServer::with_test_settings().await;
-
-    let resp = send(
-        server
-            .request("POST", "/verify-signature")
-            .header("content-type", "application/json")
-            .body("{}"),
-    )
-    .await;
-
     assert_eq!(
         resp.headers()
             .get("x-geo-info-available")
@@ -651,27 +579,51 @@ async fn finalize_middleware_sets_geo_unavailable_header() {
     server.assert_no_outbound_requests();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tsjs_route_serves_only_the_matching_hash() {
+    let server = TestServer::with_test_settings().await;
+    let matching_src = trusted_server_core::tsjs::tsjs_script_src(&["creative"]);
+
+    for (case, src, matches) in [
+        ("matching hash", matching_src.as_str(), true),
+        ("unknown hash", "/static/tsjs=0000000000000000", false),
+    ] {
+        let resp = send(server.request("GET", src)).await;
+        if matches {
+            assert_eq!(
+                resp.status().as_u16(),
+                200,
+                "{case}: matching TSJS hash should serve OK"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("cache-control")
+                    .and_then(|value| value.to_str().ok()),
+                Some("public, max-age=31536000, s-maxage=31536000, immutable"),
+                "{case}: Axum adapter should render the portable s-maxage fallback"
+            );
+            assert!(
+                resp.headers().get("surrogate-control").is_none(),
+                "{case}: s-maxage fallback must not emit Fastly Surrogate-Control"
+            );
+        } else {
+            assert_eq!(
+                resp.status().as_u16(),
+                404,
+                "{case}: should reject an unknown hash"
+            );
+        }
+        server.assert_no_outbound_requests();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Middleware tests
+// ---------------------------------------------------------------------------
+
 // ---------------------------------------------------------------------------
 // Basic-auth parity tests
 // ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_without_credentials_returns_401() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/_ts/admin/keys/rotate")
-            .header("content-type", "application/json")
-            .body("{}"),
-    )
-    .await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin route must return 401 without credentials"
-    );
-    server.assert_no_outbound_requests();
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_admin_ec_routes_return_501() {
@@ -708,19 +660,6 @@ async fn authenticated_admin_ec_routes_return_501() {
             Some("no-store")
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_ec_route_without_credentials_returns_401() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(server.request("GET", "/_ts/admin/ec")).await;
-
-    assert_eq!(resp.status().as_u16(), 401);
-    assert!(
-        resp.headers().contains_key("www-authenticate"),
-        "admin EC 401 should include the Basic authentication challenge"
-    );
-    server.assert_no_outbound_requests();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -906,51 +845,34 @@ async fn scripted_origin_receives_publisher_fallback_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identify_and_batch_sync_answer_501_locally_without_record_store() {
+async fn partner_routes_answer_locally_without_record_store() {
     let server = TestServer::with_test_settings().await;
 
-    let identify = send_partner_api_request(&server, "GET", "/_ts/api/v1/identify").await;
-    let preflight = send_partner_api_request(&server, "OPTIONS", "/_ts/api/v1/identify").await;
-    let batch_sync = send_partner_api_request(&server, "POST", "/_ts/api/v1/batch-sync").await;
+    for (method, path, expected) in [
+        ("GET", "/_ts/api/v1/identify", 501),
+        ("OPTIONS", "/_ts/api/v1/identify", 200),
+        ("POST", "/_ts/api/v1/batch-sync", 501),
+        ("HEAD", "/_ts/api/v1/identify", 405),
+        ("POST", "/_ts/api/v1/identify", 405),
+        ("PUT", "/_ts/api/v1/identify", 405),
+        ("PATCH", "/_ts/api/v1/identify", 405),
+        ("DELETE", "/_ts/api/v1/identify", 405),
+        ("GET", "/_ts/api/v1/batch-sync", 405),
+        ("HEAD", "/_ts/api/v1/batch-sync", 405),
+        ("OPTIONS", "/_ts/api/v1/batch-sync", 405),
+        ("PUT", "/_ts/api/v1/batch-sync", 405),
+        ("PATCH", "/_ts/api/v1/batch-sync", 405),
+        ("DELETE", "/_ts/api/v1/batch-sync", 405),
+    ] {
+        let status = send_partner_api_request(&server, method, path).await;
 
-    assert_eq!(identify, 501, "identify should answer 501 locally");
-    assert_eq!(preflight, 200, "identify preflight should answer locally");
-    assert_eq!(batch_sync, 501, "batch sync should answer 501 locally");
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identify_and_batch_sync_answer_other_methods_405_locally() {
-    let server = TestServer::with_test_settings().await;
-    let cases = [
-        ("HEAD", "/_ts/api/v1/identify"),
-        ("POST", "/_ts/api/v1/identify"),
-        ("PUT", "/_ts/api/v1/identify"),
-        ("PATCH", "/_ts/api/v1/identify"),
-        ("DELETE", "/_ts/api/v1/identify"),
-        ("GET", "/_ts/api/v1/batch-sync"),
-        ("HEAD", "/_ts/api/v1/batch-sync"),
-        ("OPTIONS", "/_ts/api/v1/batch-sync"),
-        ("PUT", "/_ts/api/v1/batch-sync"),
-        ("PATCH", "/_ts/api/v1/batch-sync"),
-        ("DELETE", "/_ts/api/v1/batch-sync"),
-    ];
-
-    let mut statuses = Vec::new();
-    for (method, path) in cases {
-        statuses.push(send_partner_api_request(&server, method, path).await);
+        assert_eq!(status, expected, "{method} {path}: should answer locally");
+        server.assert_no_outbound_requests();
     }
-
-    assert_eq!(
-        statuses,
-        vec![405; cases.len()],
-        "should answer every other method on the partner API paths with 405: {cases:?}"
-    );
-    server.assert_no_outbound_requests();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unrouted_trusted_server_path_answers_404_locally() {
+async fn unknown_trusted_server_paths_answer_404_locally() {
     let origin = ScriptedHttpClient::new(&TestClock::new());
     origin.respond_to(
         edgezero_core::http::Method::POST,
@@ -961,181 +883,71 @@ async fn unrouted_trusted_server_path_answers_404_locally() {
     );
     let server = TestServer::with_origin(test_settings(), origin).await;
 
-    let status = send_partner_api_request(&server, "POST", "/_ts/api/v1/unknown").await;
+    for path in ["/_ts/api/v1/unknown", "//_ts/api/v1/unknown"] {
+        let status = send_partner_api_request(&server, "POST", path).await;
 
-    assert_eq!(status, 404, "should answer the unrouted /_ts/ path locally");
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repeated_slash_trusted_server_path_answers_404_locally() {
-    let origin = ScriptedHttpClient::new(&TestClock::new());
-    origin.respond_to(
-        edgezero_core::http::Method::POST,
-        "https://origin.test-publisher.example.com/_ts/api/v1/unknown",
-        ScriptedReply::status(edgezero_core::http::StatusCode::OK)
-            .header("content-type", "text/plain")
-            .body("served by origin"),
-    );
-    let server = TestServer::with_origin(test_settings(), origin).await;
-    let paths = ["//_ts/api/v1/unknown"];
-
-    let mut statuses = Vec::new();
-    for path in paths {
-        statuses.push(send_partner_api_request(&server, "POST", path).await);
+        assert_eq!(
+            status, 404,
+            "{path}: should answer the unrouted path locally"
+        );
+        server.assert_no_outbound_requests();
     }
-
-    assert_eq!(
-        statuses,
-        vec![404; paths.len()],
-        "should answer a repeated-slash /_ts/ path locally: {paths:?}"
-    );
-    server.assert_no_outbound_requests();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_without_credentials_includes_www_authenticate_header() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/_ts/admin/keys/rotate")
-            .header("content-type", "application/json")
-            .body("{}"),
-    )
-    .await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "should be 401 before checking header"
-    );
-    assert!(
-        resp.headers().contains_key("www-authenticate"),
-        "401 response must include WWW-Authenticate header"
-    );
-    let www_auth = resp
-        .headers()
-        .get("www-authenticate")
-        .expect("should have www-authenticate header")
-        .to_str()
-        .expect("should be valid UTF-8");
-    assert!(
-        www_auth.starts_with("Basic realm="),
-        "WWW-Authenticate must be Basic scheme, got: {www_auth}"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_with_wrong_credentials_returns_401() {
-    use base64::Engine as _;
-    let creds = base64::engine::general_purpose::STANDARD.encode("admin:wrong-password");
-    let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/_ts/admin/keys/rotate")
-            .header("content-type", "application/json")
-            .header("authorization", format!("Basic {creds}"))
-            .body("{}"),
-    )
-    .await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin route must reject wrong credentials with 401"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_endpoint_does_not_require_auth() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(server.request("GET", "/.well-known/trusted-server.json")).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        401,
-        "/.well-known/trusted-server.json must not require auth"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auction_endpoint_does_not_require_auth() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/auction")
-            .header("content-type", "application/json")
-            .body(r#"{"adUnits":[]}"#),
-    )
-    .await;
-    assert_ne!(
-        resp.status().as_u16(),
-        401,
-        "/auction must not apply admin basic-auth gate"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_returns_non_404_non_5xx() {
+async fn protected_admin_routes_reject_missing_or_wrong_credentials() {
+    let incorrect = "Basic YWRtaW46d3JvbmctcGFzc3dvcmQ=";
     let server = TestServer::with_test_settings().await;
 
-    let resp = send(
-        server
-            .request("POST", "/_ts/admin/keys/rotate")
-            .header("content-type", "application/json")
-            .body("{}"),
-    )
-    .await;
-    let status = resp.status().as_u16();
-
-    assert_ne!(status, 404, "admin route must be routed");
-    // The auth gate short-circuits with 401 before the handler; only an
-    // unhandled 500 indicates a panic or missing handler.
-    assert_ne!(status, 500, "admin route must not panic: got {status}");
-    server.assert_no_outbound_requests();
-}
-
-// ---------------------------------------------------------------------------
-// Admin key route full path coverage
-// ---------------------------------------------------------------------------
-
-// Exercises the auth-fail path with a realistic key body (complements the
-// generic `admin_route_without_credentials_returns_401` above).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_rotate_key_auth_fail_returns_401() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/_ts/admin/keys/rotate")
-            .header("content-type", "application/json")
-            .body(r#"{"keyId":"test-key"}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin/keys/rotate without credentials must return 401"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_deactivate_key_auth_fail_returns_401() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/_ts/admin/keys/deactivate")
-            .header("content-type", "application/json")
-            .body(r#"{"keyId":"test-key"}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin/keys/deactivate without credentials must return 401"
-    );
-    server.assert_no_outbound_requests();
+    for (case, method, path, body, credentials) in [
+        (
+            "no rotate credentials",
+            "POST",
+            "/_ts/admin/keys/rotate",
+            Some("{}"),
+            None,
+        ),
+        (
+            "wrong rotate credentials",
+            "POST",
+            "/_ts/admin/keys/rotate",
+            Some("{}"),
+            Some(incorrect),
+        ),
+        (
+            "no deactivate credentials",
+            "POST",
+            "/_ts/admin/keys/deactivate",
+            Some(r#"{"keyId":"test-key"}"#),
+            None,
+        ),
+        ("no EC credentials", "GET", "/_ts/admin/ec", None, None),
+    ] {
+        let mut request = server.request(method, path);
+        if let Some(credentials) = credentials {
+            request = request.header("authorization", credentials);
+        }
+        if let Some(body) = body {
+            request = request
+                .header("content-type", "application/json")
+                .body(body);
+        }
+        let response = send(request).await;
+        assert_eq!(
+            response.status().as_u16(),
+            401,
+            "{case}: should reject the admin request"
+        );
+        let challenge = response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|value| value.to_str().ok());
+        assert!(
+            challenge.is_some_and(|value| value.starts_with("Basic realm=")),
+            "{case}: should issue a Basic challenge, got {challenge:?}"
+        );
+        server.assert_no_outbound_requests();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,126 +955,150 @@ async fn admin_deactivate_key_auth_fail_returns_401() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_proxy_is_routed() {
+async fn first_party_routes_reject_missing_inputs_locally() {
     let server = TestServer::with_test_settings().await;
-    let resp = send(server.request("GET", "/first-party/proxy")).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "/first-party/proxy must be routed"
-    );
-    server.assert_no_outbound_requests();
-}
+    for (method, path, body) in [
+        ("GET", "/first-party/proxy", None),
+        ("GET", "/first-party/click", None),
+        ("GET", "/first-party/sign", None),
+        ("POST", "/first-party/proxy-rebuild", Some("{}")),
+    ] {
+        let mut request = server.request(method, path);
+        if let Some(body) = body {
+            request = request
+                .header("content-type", "application/json")
+                .body(body);
+        }
+        let response = send(request).await;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_click_is_routed() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(server.request("GET", "/first-party/click")).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "/first-party/click must be routed"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_sign_get_is_routed() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(server.request("GET", "/first-party/sign")).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "GET /first-party/sign must be routed"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_sign_post_is_routed() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/first-party/sign")
-            .header("content-type", "application/json")
-            .body("{}"),
-    )
-    .await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "POST /first-party/sign must be routed"
-    );
-    server.assert_no_outbound_requests();
+        assert_eq!(
+            response.status().as_u16(),
+            502,
+            "{method} {path}: should reject the missing input"
+        );
+        server.assert_no_outbound_requests();
+    }
 }
 
 /// The listener hands every POST body to the handler as a stream, so a signed
 /// URL in the answer proves the bounded reader collected it end to end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_sign_post_signs_the_url_in_its_body() {
+async fn first_party_sign_post_reads_and_validates_the_streamed_body() {
     let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/first-party/sign")
-            .header("content-type", "application/json")
-            .body(r#"{"url":"https://cdn.example.com/pixel.gif?a=1"}"#),
-    )
-    .await;
+    for (case, body, expected) in [
+        ("missing URL", "{}", 502),
+        (
+            "signed URL",
+            r#"{"url":"https://cdn.example.com/pixel.gif?a=1"}"#,
+            200,
+        ),
+    ] {
+        let response = send(
+            server
+                .request("POST", "/first-party/sign")
+                .header("content-type", "application/json")
+                .body(body),
+        )
+        .await;
 
-    let status = resp.status().as_u16();
-    let body = resp.text().await.expect("should read the sign response");
-    assert_eq!(status, 200, "POST /first-party/sign should sign: {body}");
-    assert!(
-        body.contains(r#""base":"https://cdn.example.com/pixel.gif""#),
-        "should sign the URL from the request body: {body}"
-    );
-    assert!(
-        body.contains(r#""href":"https://test-publisher.example.com/first-party/proxy?tsurl="#),
-        "should return the first-party proxy URL on the default public origin: {body}"
-    );
-    server.assert_no_outbound_requests();
+        assert_eq!(
+            response.status().as_u16(),
+            expected,
+            "{case}: should answer for the supplied signing input"
+        );
+        if expected == 200 {
+            let bytes = response.bytes().await.expect("should buffer sign response");
+            let data: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("should parse sign response");
+            let base = data["base"]
+                .as_str()
+                .expect("should return the clear asset URL");
+            assert_eq!(
+                base, "https://cdn.example.com/pixel.gif",
+                "{case}: should sign the URL from the request body"
+            );
+            let href =
+                reqwest::Url::parse(data["href"].as_str().expect("should return the signed URL"))
+                    .expect("should parse signed URL");
+            assert_eq!(
+                href.scheme(),
+                "https",
+                "{case}: should use the public origin scheme"
+            );
+            assert_eq!(
+                href.host_str(),
+                Some("test-publisher.example.com"),
+                "{case}: should use the public origin host"
+            );
+            assert_eq!(
+                href.path(),
+                "/first-party/proxy",
+                "{case}: should sign a proxy URL"
+            );
+            assert!(
+                href.query_pairs()
+                    .any(|(name, value)| name == "tsurl" && value == base),
+                "{case}: should carry the clear asset URL"
+            );
+            assert!(
+                href.query_pairs()
+                    .any(|(name, value)| name == "a" && value == "1"),
+                "{case}: should preserve the input query"
+            );
+            assert!(
+                href.query_pairs()
+                    .any(|(name, value)| name == "tstoken" && !value.is_empty()),
+                "{case}: should attach a signature"
+            );
+        }
+        server.assert_no_outbound_requests();
+    }
 }
 
 /// A JSON auction body reaches the handler instead of being read as empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auction_post_parses_its_json_body() {
+async fn public_auction_accepts_a_streamed_json_body_without_auth() {
     let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/auction")
-            .header("content-type", "application/json")
-            .body(
-                r#"{"adUnits":[{"code":"slot-1","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]}"#,
-            ),
-    )
-    .await;
+    for (case, body, populated) in [
+        ("empty adUnits", r#"{"adUnits":[]}"#, false),
+        (
+            "populated adUnits",
+            r#"{"adUnits":[{"code":"slot-1","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]}"#,
+            true,
+        ),
+    ] {
+        let response = send(
+            server
+                .request("POST", "/auction")
+                .header("content-type", "application/json")
+                .body(body),
+        )
+        .await;
 
-    let status = resp.status().as_u16();
-    let body = resp.text().await.expect("should read the auction response");
-    assert_eq!(status, 200, "POST /auction should parse its body: {body}");
-    assert!(
-        body.contains(r#""id":""#),
-        "should return an OpenRTB response with an auction id: {body}"
-    );
-    server.assert_no_outbound_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_proxy_rebuild_is_routed() {
-    let server = TestServer::with_test_settings().await;
-    let resp = send(
-        server
-            .request("POST", "/first-party/proxy-rebuild")
-            .header("content-type", "application/json")
-            .body("{}"),
-    )
-    .await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "/first-party/proxy-rebuild must be routed"
-    );
-    server.assert_no_outbound_requests();
+        assert_ne!(
+            response.status().as_u16(),
+            401,
+            "{case}: should not require admin auth"
+        );
+        if populated {
+            assert_eq!(
+                response.status().as_u16(),
+                200,
+                "{case}: should parse the auction body"
+            );
+            let bytes = response
+                .bytes()
+                .await
+                .expect("should buffer auction response");
+            let data: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("should return auction JSON");
+            assert!(
+                data["id"].as_str().is_some_and(|id| !id.is_empty()),
+                "{case}: should return a nonempty auction ID"
+            );
+        }
+        server.assert_no_outbound_requests();
+    }
 }
 
 const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
@@ -1607,50 +1443,37 @@ fn settings_with_response_headers(headers: &[(&str, &str)]) -> Settings {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn runtime_skips_malformed_connection_entry_and_serves_real_status() {
-    // A live config that predates validation can hold any of these. `x example`
-    // is not a field name, so egress would refuse it with a framing 500.
-    for value in ["keep-alive,", "", "x example"] {
-        let server =
-            TestServer::start(settings_with_response_headers(&[("connection", value)])).await;
+async fn runtime_skips_operator_connection_header_entries() {
+    // Skip malformed values and a valid nomination that would otherwise hide a field.
+    for (case, value, example) in [
+        ("trailing comma", "keep-alive,", None),
+        ("empty value", "", None),
+        ("invalid token", "x example", None),
+        ("valid nomination", "x-example", Some("example-value")),
+    ] {
+        let mut headers = vec![("connection", value)];
+        if let Some(value) = example {
+            headers.push(("x-example", value));
+        }
+        let server = TestServer::start(settings_with_response_headers(&headers)).await;
 
         let response = send(request_with_response_headers(&server)).await;
 
         assert_eq!(
             response.status().as_u16(),
             200,
-            "should skip the operator `connection: {value}` entry and serve the real status"
+            "{case}: should serve the real status"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-example")
+                .and_then(|value| value.to_str().ok()),
+            example,
+            "{case}: should preserve the field when the connection nomination is skipped"
         );
         server.assert_no_outbound_requests();
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn runtime_skip_of_connection_x_example_serves_x_example() {
-    let server = TestServer::start(settings_with_response_headers(&[
-        ("connection", "x-example"),
-        ("x-example", "example-value"),
-    ]))
-    .await;
-
-    let response = send(request_with_response_headers(&server)).await;
-
-    assert_eq!(
-        response.status().as_u16(),
-        200,
-        "should serve the real status"
-    );
-    // Skipping the `connection` entry also drops its nomination, so egress no
-    // longer removes the field it named.
-    assert_eq!(
-        response
-            .headers()
-            .get("x-example")
-            .and_then(|value| value.to_str().ok()),
-        Some("example-value"),
-        "should serve x-example once the connection entry naming it is skipped"
-    );
-    server.assert_no_outbound_requests();
 }
 
 // ---------------------------------------------------------------------------
