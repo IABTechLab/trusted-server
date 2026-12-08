@@ -11,7 +11,11 @@ required check names are unchanged. End-to-end gating by base branch is a
 documented follow-up, not part of this plan.
 
 **Files:** `.github/workflows/{test,format,integration-tests,health-startup-contract,worker-auction-deadlines,stock-celld-records,codeql,native-aws-workload,native-container,pbs-example}.yml`,
-`scripts/tests/ci-doc-paths.test.mjs` (new), `CLAUDE.md` (CI Gates section).
+`.github/actions/{npm-cache,setup-rust,setup-integration-test-env}/action.yml`,
+`scripts/tests/ci-doc-paths.test.mjs` (new), `deploy/runtime/native-aws/README.md`,
+`AGENTS.md` (CI Gates section; `CLAUDE.md` is a symlink to it),
+`docs/superpowers/specs/2026-12-08-ci-runner-load-design.md` and
+`docs/superpowers/plans/2026-12-08-ci-runner-load.md`.
 
 ## Shared definition
 
@@ -69,12 +73,15 @@ concurrency:
 - [x] Locally, for each of the four features, save
       `cargo test --locked -p trusted-server-adapter-axum --features <f> -- --list`.
       Then save the same list with all four features enabled together.
-- [x] Adopt the combined run only if every test in the four lists is in the Not adopted: the combined list lacks
-      `compiled_out_geo_selection_fails_before_store_preparation_and_listen`.
+- [x] Adopt the combined run only if every test in the four lists is in the
       combined list and passes in the combined run. Otherwise keep the four
-      steps and record which test needs its feature on its own.
-- [x] If adopted, replace the four steps with one step named (Not applicable.)
+      steps and record which test needs its feature on its own. Result: not
+      adopted, because
+      `compiled_out_geo_selection_fails_before_store_preparation_and_listen`
+      compiles only without `geo-cloudfront`, so the combined list lacks it.
+- [x] If adopted, replace the four steps with one step named
       `Run Axum feature-gated tests (geo-cloudfront, geo-kv, aws-dynamodb-ec, celld-ec)`.
+      Result: not applicable, because the combined run was not adopted.
 
 ### Task 5: Merge the small `format.yml` jobs
 
@@ -139,13 +146,25 @@ concurrency:
 - [x] Set `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
       `line-tables-only` in `setup-rust` before the toolchain step, and grep
       for anything that depends on full debuginfo.
-- [x] Collapse the per-job `cache-key` values to one per target and profile
-      with a single saver each, the rest `save-cache: "false"`:
-      `rust-native` (saver `test-axum`; macOS CLI leg saves its own entry),
-      `rust-wasip1` (saver `test-rust`), `rust-release-wasip1` (saver
-      health-startup Fastly leg), `rust-wasm-unknown` (saver health-startup
-      Cloudflare leg), plus `cargo-spin` and `cargo-clippy` unchanged. Keep
-      `cache-save-if` main-only.
+- [x] Collapse the per-job `cache-key` values to one per compilation group
+      with a single saver each, the rest `save-cache: "false"`. A job benefits
+      from a restored cache only if the saver compiled the same units: same
+      target directory (`target/debug` or `target/<triple>/...`), same profile
+      (debug or release) and same mode (build and test, or check and clippy).
+      Keep `cache-save-if` main-only and pass `cache-on-failure: false`, so a
+      failed saver run on `main` cannot pin a partial cache for the group.
+
+      | Key                         | Saver                                    | Restore-only users                                                               |
+      | --------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------- |
+      | `rust-native`               | `test-axum`                              | `test-parity`, health-startup Axum leg, integration setup action                              |
+      | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains`, `stock-celld-records` (explicit `--target` host-triple builds)   |
+      | `rust-wasip1`               | `test-rust`                              | `worker-auction-deadlines` Spin leg                                              |
+      | `rust-release-wasip1`       | health-startup Fastly leg                | `test-fastly-eof`, health-startup Spin leg                                       |
+      | `rust-wasm-unknown`         | `test-cloudflare` (debug check)          | `worker-auction-deadlines` Cloudflare leg                                        |
+      | `rust-release-wasm-unknown` | health-startup Cloudflare leg            | none                                                                             |
+      | `cargo-spin`                | `test-spin`                              | none                                                                             |
+      | `cargo-clippy`              | `format-rust`                            | none                                                                             |
+
 - [x] Cache the Viceroy and `worker-build` installs in
       `health-startup-contract.yml` by version key, restore on every run and
       save on `main` only.
@@ -168,11 +187,11 @@ concurrency:
       npm entries are created by new runs.
 - [ ] After `main` has saved the new keys: third-party `Compiling` counts per
       job drop on PRs.
-- [ ] After `main` has saved the new keys: if `test-cli` on Linux,
-      `lint-domains` or the health-startup Axum leg still compile hundreds of
-      third-party crates, add a `rust-cli` group saved by `test-cli` on Linux.
-      The `rust-native` saver (`test-axum`) no longer builds the CLI since the
-      browser fixtures moved.
+- [ ] After `main` has saved the new keys: `gh cache list` shows `rust-cli`,
+      `rust-wasm-unknown` and `rust-release-wasm-unknown` entries saved by
+      their savers, and their restore-only users (`lint-domains`,
+      `stock-celld-records`, the `worker-auction-deadlines` Cloudflare leg) show
+      few third-party `Compiling` lines.
 - [ ] After merge: 7-day comparison with the Task 0 baseline.
 
 ## Risks to watch

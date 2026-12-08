@@ -51,9 +51,9 @@ jobs:
           target: ${{ matrix.adapter == 'cloudflare' && 'wasm32-unknown-unknown' || 'wasm32-wasip1' }}
           # One cache per target and profile; axum is native debug, fastly and
           # spin are wasm32-wasip1 release, cloudflare is wasm32-unknown-unknown
-          # release. Only the leg that saves each group is listed in
-          # save-cache (fastly, cloudflare); the others restore only.
-          cache-key: ${{ matrix.adapter == 'axum' && 'rust-native' || matrix.adapter == 'cloudflare' && 'rust-wasm-unknown' || 'rust-release-wasip1' }}
+          # release (its own key, separate from the debug check in test.yml).
+          # Only fastly and cloudflare save; axum and spin restore only.
+          cache-key: ${{ matrix.adapter == 'axum' && 'rust-native' || matrix.adapter == 'cloudflare' && 'rust-release-wasm-unknown' || 'rust-release-wasip1' }}
           save-cache: ${{ (matrix.adapter == 'fastly' || matrix.adapter == 'cloudflare') && 'true' || 'false' }}
       - name: Install fixture prerequisites
         run: sudo apt-get update && sudo apt-get install --yes curl jq procps shellcheck

@@ -379,10 +379,7 @@ leg of the `ts CLI, native` job, and the HTML processor benchmark smoke test
 runs as `cargo test -p trusted-server-core --bench html_processor_bench`.
 Never use `cache: npm` on `actions/setup-node`: it saves a per-PR copy on every
 miss and evicts main's caches. Restore with `.github/actions/npm-cache` and save
-with `actions/cache/save` only on pushes to `main`. Rust cache keys are shared per
-target and profile (`rust-native`, `rust-wasip1`, `rust-release-wasip1`,
-`rust-wasm-unknown`, plus `cargo-spin` and `cargo-clippy`) with exactly one
-saver each; other jobs pass `save-cache: "false"`. Reuse a key instead of
+with `actions/cache/save` only on pushes to `main`. Rust cache keys are shared per compilation group (target directory, profile and mode) with exactly one saver each, and `setup-rust` passes `cache-on-failure: false`: `rust-native` (`test-axum`), `rust-cli` (`test-cli`), `rust-wasip1` (`test-rust`), `rust-release-wasip1` (health-startup Fastly), `rust-wasm-unknown` (`test-cloudflare`), `rust-release-wasm-unknown` (health-startup Cloudflare), `cargo-spin` and `cargo-clippy`; other jobs pass `save-cache: "false"`. Reuse a key instead of
 adding a per-job one.
 
 Every PR must pass:

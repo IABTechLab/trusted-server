@@ -258,9 +258,10 @@ jobs:
         with:
           target: wasm32-unknown-unknown
           components: clippy
-          # Restore-only: health-startup cloudflare (worker-build --release) is the saver.
+          # Sole saver of rust-wasm-unknown (debug check); the release build in
+          # health-startup uses rust-release-wasm-unknown.
           cache-key: rust-wasm-unknown
-          save-cache: "false"
+          save-cache: "true"
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
@@ -386,10 +387,9 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           components: "clippy, rustfmt"
-          # test-axum is the sole saver of rust-native on Linux; the macOS leg is the
-          # only member of its own entry (runner.os is appended) so it saves.
-          cache-key: rust-native
-          save-cache: ${{ runner.os == 'macOS' && 'true' || 'false' }}
+          # Sole saver of rust-cli; runner.os is appended, so each OS leg saves its own entry.
+          cache-key: rust-cli
+          save-cache: "true"
 
       - name: Read pinned Node.js version
         id: node-version
@@ -494,8 +494,8 @@ jobs:
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
-          # Restore `test-axum`'s rust-native cache read-only: this job only runs on PRs.
-          cache-key: rust-native
+          # Restore `test-cli`'s rust-cli cache read-only: this job only runs on PRs.
+          cache-key: rust-cli
           save-cache: "false"
 
       # Building `ts` compiles trusted-server-core, whose trusted-server-js

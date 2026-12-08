@@ -3,7 +3,7 @@ description: Install the .tool-versions Rust toolchain with a per-target cache t
 
 inputs:
   cache-key:
-    description: Shared rust-cache key prefix per target and profile (rust-native, rust-wasip1, rust-release-wasip1, rust-wasm-unknown, cargo-spin, cargo-clippy); the runner OS is appended. Exactly one job per key saves.
+    description: Shared rust-cache key prefix per target and profile (rust-native, rust-cli, rust-wasip1, rust-release-wasip1, rust-wasm-unknown, rust-release-wasm-unknown, cargo-spin, cargo-clippy); the runner OS is appended. Exactly one job per key and runner OS saves.
     required: true
   target:
     description: Comma-separated extra targets.
@@ -50,5 +50,8 @@ runs:
         target: ${{ inputs.target }}
         components: ${{ inputs.components }}
         cache-shared-key: ${{ inputs.cache-key }}-${{ runner.os }}
+        # rust-cache never overwrites an exact key, so a failed saver run on main
+        # would otherwise pin a partial cache for the whole group.
+        cache-on-failure: false
         # PR caches are scoped to their ref and only evict main's shared caches.
         cache-save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}

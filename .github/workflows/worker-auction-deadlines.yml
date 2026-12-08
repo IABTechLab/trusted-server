@@ -55,7 +55,7 @@ jobs:
           components: clippy
           # Restore-only: spin builds a debug wasm32-wasip1 example (saved by
           # test-rust as rust-wasip1); cloudflare restores rust-wasm-unknown
-          # (saved by health-startup).
+          # (saved by test-cloudflare).
           cache-key: ${{ matrix.adapter == 'cloudflare' && 'rust-wasm-unknown' || 'rust-wasip1' }}
           save-cache: "false"
       - name: Install JS dependencies
