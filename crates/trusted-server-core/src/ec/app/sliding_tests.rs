@@ -169,16 +169,20 @@ impl Fixture {
     }
 
     fn assert_no_store_io(&self) {
+        self.assert_no_store_io_for("fixture");
+    }
+
+    fn assert_no_store_io_for(&self, case: &str) {
         if let Some(store) = &self.store {
             assert_eq!(
                 store.reads.load(Ordering::SeqCst),
                 0,
-                "should add no identity record reads"
+                "{case}: should add no identity record reads"
             );
             assert_eq!(
                 store.writes.load(Ordering::SeqCst),
                 0,
-                "should add no identity record writes"
+                "{case}: should add no identity record writes"
             );
         }
     }
@@ -285,29 +289,33 @@ fn cookies(response: &Response) -> Vec<&str> {
         .map(|value| value.to_str().expect("should decode response cookie"))
         .collect()
 }
-fn assert_same_ec_renewed(response: &Response) {
+fn assert_same_ec_renewed(response: &Response, case: &str) {
     let set = cookies(response);
-    assert_eq!(set.len(), 1, "should renew only the EC cookie: {set:?}");
+    assert_eq!(
+        set.len(),
+        1,
+        "{case}: should renew only the EC cookie: {set:?}"
+    );
     assert!(
         set[0].starts_with(&format!("ts-ec={EC};")),
-        "should preserve the complete EC value"
+        "{case}: should preserve the complete EC value"
     );
     assert!(
         set[0].contains(CUSTOM_MAX_AGE),
-        "should apply the full configured thirty-day lifetime: {set:?}"
+        "{case}: should apply the full configured thirty-day lifetime: {set:?}"
     );
     assert!(
         !response.headers().contains_key("x-ts-ec"),
-        "should not expose a generated identity header"
+        "{case}: should not expose a generated identity header"
     );
     assert_eq!(
         response.headers()[header::CACHE_CONTROL],
         "private, max-age=0",
-        "should guard renewed identity against public caching"
+        "{case}: should guard renewed identity against public caching"
     );
     assert!(
         !response.headers().contains_key("surrogate-control"),
-        "should remove edge caching on renewed identity"
+        "{case}: should remove edge caching on renewed identity"
     );
 }
 fn present(live: bool) -> EcKvSnapshot {
@@ -337,73 +345,64 @@ fn known_live(context: &mut EcContext) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn unread_identity_renews_without_record_io() {
-    let fixture = Fixture::with_store(true, Some(Arc::new(FailingEcKv::new("unread-store"))));
-    let (response, snapshot) = fixture.visit(Case::default(), |_| {}).await;
-    assert_same_ec_renewed(&response);
-    assert_eq!(
-        snapshot,
-        EcKvSnapshot::NotRead,
-        "should preserve the unread snapshot"
-    );
-    fixture.assert_no_store_io();
-}
+async fn renewal_uses_known_snapshot_without_record_io() {
+    for (case, fixture, update, renew) in [
+        (
+            "unread with failing store",
+            Fixture::with_store(true, Some(Arc::new(FailingEcKv::new("unread-store")))),
+            (|_: &mut EcContext| {}) as fn(&mut EcContext),
+            true,
+        ),
+        (
+            "unread without store",
+            Fixture::new(true, false),
+            |_| {},
+            true,
+        ),
+        (
+            "known absent",
+            Fixture::new(true, true),
+            known_missing,
+            false,
+        ),
+        (
+            "known withdrawn",
+            Fixture::new(true, true),
+            known_revoked,
+            false,
+        ),
+        (
+            "known failed",
+            Fixture::new(true, true),
+            known_failed,
+            false,
+        ),
+        ("known live", Fixture::new(true, true), known_live, true),
+    ] {
+        let (response, snapshot) = fixture.visit(Case::default(), update).await;
 
-#[tokio::test(flavor = "current_thread")]
-async fn unavailable_record_store_still_renews_held_ec() {
-    let fixture = Fixture::new(true, false);
-    let (response, snapshot) = fixture.visit(Case::default(), |_| {}).await;
-    assert_same_ec_renewed(&response);
-    assert_eq!(
-        snapshot,
-        EcKvSnapshot::NotRead,
-        "should not invent a failed record read"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn known_missing_record_suppresses_renewal_without_recovery() {
-    let fixture = Fixture::new(true, true);
-    let (response, _) = fixture.visit(Case::default(), known_missing).await;
-    assert!(
-        cookies(&response).is_empty(),
-        "should not renew a known absent identity"
-    );
-    fixture.assert_no_store_io();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn known_revoked_record_suppresses_renewal() {
-    let fixture = Fixture::new(true, true);
-    let (response, _) = fixture.visit(Case::default(), known_revoked).await;
-    assert!(
-        cookies(&response).is_empty(),
-        "should not renew a revoked identity"
-    );
-    fixture.assert_no_store_io();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn failed_record_snapshot_suppresses_renewal() {
-    let fixture = Fixture::new(true, true);
-    let (response, _) = fixture.visit(Case::default(), known_failed).await;
-    assert!(
-        cookies(&response).is_empty(),
-        "should not renew after an actual record read failure"
-    );
-    fixture.assert_no_store_io();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn known_live_record_renews_without_reading_or_writing_it_again() {
-    let fixture = Fixture::new(true, true);
-    let (response, snapshot) = fixture.visit(Case::default(), known_live).await;
-    assert_same_ec_renewed(&response);
-    assert!(
-        snapshot.entry_for(EC).is_some_and(|entry| entry.consent.ok),
-        "should preserve the live snapshot"
-    );
-    fixture.assert_no_store_io();
+        if renew {
+            assert_same_ec_renewed(&response, case);
+            if case == "known live" {
+                assert!(
+                    snapshot.entry_for(EC).is_some_and(|entry| entry.consent.ok),
+                    "{case}: should preserve live snapshot"
+                );
+            } else {
+                assert_eq!(
+                    snapshot,
+                    EcKvSnapshot::NotRead,
+                    "{case}: should preserve unread snapshot"
+                );
+            }
+        } else {
+            assert!(
+                cookies(&response).is_empty(),
+                "{case}: should not renew held EC"
+            );
+        }
+        fixture.assert_no_store_io_for(case);
+    }
 }
 
 fn add_lookup(context: &mut EcContext) {
@@ -466,13 +465,14 @@ async fn failed_page_load_write_suppresses_renewal() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
-    for (method, path, status, content_type, document, expected) in [
+    for (method, path, status, content_type, document, conflicting_header, expected) in [
         (
             Method::GET,
             "/article",
             StatusCode::OK,
             "text/html",
             true,
+            false,
             true,
         ),
         (
@@ -481,6 +481,7 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             StatusCode::OK,
             "application/xhtml+xml",
             true,
+            false,
             true,
         ),
         (
@@ -489,6 +490,7 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             StatusCode::OK,
             "text/html; charset=utf-8",
             true,
+            false,
             true,
         ),
         (
@@ -497,6 +499,7 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             StatusCode::INTERNAL_SERVER_ERROR,
             "text/html",
             true,
+            false,
             true,
         ),
         (
@@ -505,6 +508,7 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             StatusCode::NOT_MODIFIED,
             "application/json",
             true,
+            false,
             true,
         ),
         (
@@ -514,6 +518,7 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             "text/html",
             true,
             false,
+            false,
         ),
         (
             Method::GET,
@@ -521,6 +526,7 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             StatusCode::TEMPORARY_REDIRECT,
             "text/html",
             true,
+            false,
             false,
         ),
         (
@@ -530,12 +536,14 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             "application/json",
             true,
             false,
+            false,
         ),
         (
             Method::GET,
             "/article",
             StatusCode::OK,
             "text/html",
+            false,
             false,
             false,
         ),
@@ -545,6 +553,7 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             StatusCode::OK,
             "text/html",
             true,
+            false,
             false,
         ),
         (
@@ -554,6 +563,7 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             "text/html",
             true,
             false,
+            false,
         ),
         (
             Method::POST,
@@ -561,9 +571,22 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
             StatusCode::OK,
             "text/html",
             true,
+            false,
+            true,
+        ),
+        (
+            Method::GET,
+            "/article",
+            StatusCode::OK,
+            "text/html",
+            true,
+            true,
             true,
         ),
     ] {
+        let case = format!(
+            "{method} {path} {status} {content_type} document={document} conflicting_header={conflicting_header}"
+        );
         let fixture = Fixture::new(true, true);
         let (response, _) = fixture
             .visit(
@@ -573,37 +596,22 @@ async fn renewal_obeys_existing_document_status_method_and_asset_gates() {
                     status,
                     content_type,
                     document,
+                    conflicting_header,
                     ..Case::default()
                 },
                 |_| {},
             )
             .await;
         if expected {
-            assert_same_ec_renewed(&response);
+            assert_same_ec_renewed(&response, &case);
         } else {
             assert!(
                 cookies(&response).is_empty(),
-                "should keep ineligible document or asset response unchanged at {status} {content_type}"
+                "{case}: should keep ineligible response unchanged"
             );
         }
-        fixture.assert_no_store_io();
+        fixture.assert_no_store_io_for(&case);
     }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn ignored_identity_header_does_not_block_cookie_renewal() {
-    let fixture = Fixture::new(true, true);
-    let (response, _) = fixture
-        .visit(
-            Case {
-                conflicting_header: true,
-                ..Case::default()
-            },
-            |_| {},
-        )
-        .await;
-    assert_same_ec_renewed(&response);
-    fixture.assert_no_store_io();
 }
 
 #[tokio::test(flavor = "current_thread")]
