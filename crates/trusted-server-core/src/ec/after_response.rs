@@ -299,8 +299,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn results_with_nothing_to_persist_skip_the_row_read() {
-        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let graph = KvIdentityGraph::counting("counting-store", std::sync::Arc::clone(&reads));
         let not_due = LookupResults::new(
             EC_ID,
             vec![ProviderLookup {
@@ -312,61 +310,94 @@ mod tests {
             }],
         );
 
-        let outcome = commit_after_response_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &not_due,
-        )
-        .await;
+        for (case, results) in [
+            ("no results", LookupResults::new(EC_ID, Vec::new())),
+            ("all providers not due", not_due),
+            (
+                "already-accounted opt-out",
+                opt_out(LookupStatus::Skipped(SkipReason::OptedOut), Vec::new()),
+            ),
+        ] {
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let graph = KvIdentityGraph::counting("counting-store", std::sync::Arc::clone(&reads));
 
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Unchanged,
-            "should report nothing to write"
-        );
-        assert_eq!(
-            reads.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "should not re-read the row when every provider was not due"
-        );
+            let outcome = commit_after_response_lookups(
+                &graph,
+                AfterResponseWrite::for_test(),
+                &registry(),
+                EC_ID,
+                &results,
+            )
+            .await;
+
+            assert_eq!(
+                outcome,
+                AfterResponseOutcome::Unchanged,
+                "{case}: should stop without work"
+            );
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "{case}: should not re-read the row"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn writes_after_response_results_to_an_existing_row() {
-        let graph = KvIdentityGraph::in_memory("after-response");
-        let mut entry = live_entry();
-        entry.ids.insert(
-            "browser.example.com".to_owned(),
-            KvPartnerId::single("b-1".to_owned()),
-        );
-        graph.create(EC_ID, &entry).await.expect("should seed row");
+    async fn writes_only_new_after_response_results_for_the_same_ec() {
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ABC123";
+        for (case, ec, expected, uid) in [
+            (
+                "matching EC",
+                EC_ID,
+                AfterResponseOutcome::Written,
+                Some("p-1"),
+            ),
+            ("wrong EC", other, AfterResponseOutcome::Unchanged, None),
+        ] {
+            let graph = KvIdentityGraph::in_memory("after-response");
+            let mut entry = live_entry();
+            entry.ids.insert(
+                "browser.example.com".to_owned(),
+                KvPartnerId::single("b-1".to_owned()),
+            );
+            graph.create(EC_ID, &entry).await.expect("should seed row");
+            let results = found(ec, "p-1");
 
-        let outcome = commit_after_response_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
+            let outcome = commit_after_response_lookups(
+                &graph,
+                AfterResponseWrite::for_test(),
+                &registry(),
+                EC_ID,
+                &results,
+            )
+            .await;
+            let repeated = commit_after_response_lookups(
+                &graph,
+                AfterResponseWrite::for_test(),
+                &registry(),
+                EC_ID,
+                &results,
+            )
+            .await;
 
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Written,
-            "should write the row"
-        );
-        assert_eq!(
-            stored_uid(&graph, "ids.example.com").await.as_deref(),
-            Some("p-1"),
-            "should store the provider UID"
-        );
-        assert_eq!(
-            stored_uid(&graph, "browser.example.com").await.as_deref(),
-            Some("b-1"),
-            "should keep the browser UID written by the page load"
-        );
+            assert_eq!(outcome, expected, "{case}: should classify the first write");
+            assert_eq!(
+                repeated,
+                AfterResponseOutcome::Unchanged,
+                "{case}: should not rewrite identical results"
+            );
+            assert_eq!(
+                stored_uid(&graph, "ids.example.com").await.as_deref(),
+                uid,
+                "{case}: should store results only for the right EC"
+            );
+            assert_eq!(
+                stored_uid(&graph, "browser.example.com").await.as_deref(),
+                Some("b-1"),
+                "{case}: should keep the browser UID written by the page load"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -417,171 +448,115 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_conflict_is_retried_against_a_fresh_read_of_the_row() {
-        // Arrange: another write lands between the first read and its CAS.
-        let store = racing(1, browser_write);
-        let graph = seeded_graph(&store).await;
-
-        // Act
-        let (outcome, conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Written,
-            "should land the retry after one conflict"
-        );
-        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
-        assert_eq!(
-            store.conflicts_remaining(),
-            0,
-            "should have raced the first write"
-        );
-        assert_eq!(
-            stored_uid(&graph, "browser.example.com").await.as_deref(),
-            Some("b-2"),
-            "should keep the write that won the first CAS"
-        );
-        assert_eq!(
-            stored_uid(&graph, "ids.example.com").await.as_deref(),
-            Some("p-1"),
-            "should store the provider UID on the retry"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_second_conflict_gives_up_without_a_third_attempt() {
-        // Arrange: other writes race every attempt.
-        let store = racing(3, browser_write);
-        let graph = seeded_graph(&store).await;
-
-        // Act
-        let (outcome, conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Conflict,
-            "should drop the results after the retry conflicts"
-        );
-        assert_eq!(conflicts, 2, "should count both attempts' conflicts");
-        assert_eq!(
-            store.conflicts_remaining(),
-            1,
-            "should make exactly two write attempts"
-        );
-        assert!(
-            stored_uid(&graph, "ids.example.com").await.is_none(),
-            "should not store the provider UID"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_stale_re_read_stops_without_a_second_write() {
-        // Arrange: the first CAS loses, but the row keeps the generation the
-        // write expected, as an eventually consistent store's stale read
-        // returns it.
-        let store = Arc::new(ConflictInjectingEcKv::new(2));
-        let graph = seeded_graph(&store).await;
-
-        // Act
-        let (outcome, conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::StaleRead,
-            "should report a re-read of the lost generation as stale"
-        );
-        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
-        assert_eq!(
-            store.conflicts_remaining(),
-            1,
-            "should not attempt a second write against the stale generation"
-        );
-        assert!(
-            stored_uid(&graph, "ids.example.com").await.is_none(),
-            "should not store the provider UID"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_missing_re_read_after_a_conflict_stops_as_stale() {
-        // Arrange: the first CAS loses, which proves the row exists, but the
-        // re-read finds no row, as a stale replica can.
-        let store = Arc::new(ConflictInjectingEcKv::new(2).missing_reads_after_conflict());
-        let graph = seeded_graph(&store).await;
-
-        // Act
-        let (outcome, conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::StaleRead,
-            "should report a missing re-read after a conflict as stale, not as no row"
-        );
-        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
-        assert_eq!(
-            store.conflicts_remaining(),
-            1,
-            "should not attempt a second write"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_failed_re_read_reports_failed() {
-        // Arrange: the first CAS loses and every read after it fails.
-        let store = Arc::new(
+    async fn after_response_retries_only_against_an_eligible_fresh_read() {
+        let stale = Arc::new(ConflictInjectingEcKv::new(2));
+        let missing = Arc::new(ConflictInjectingEcKv::new(2).missing_reads_after_conflict());
+        let failing = Arc::new(
             ConflictInjectingEcKv::racing(1, browser_write).failing_reads_after_conflict(),
         );
-        let graph = seeded_graph(&store).await;
+        let opted_out = racing(1, |entry| {
+            entry
+                .revocations
+                .insert(ProviderId::new("example-provider"), current_timestamp());
+        });
+        let withdrawn = racing(1, |entry| *entry = KvEntry::tombstone(1000));
 
-        // Act
-        let (outcome, conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
+        for (case, store, expected, attempts, remaining, expected_uid) in [
+            (
+                "retry succeeds after a competing write",
+                racing(1, browser_write),
+                AfterResponseOutcome::Written,
+                1,
+                Some(0),
+                Some(Some("p-1")),
+            ),
+            (
+                "retry also conflicts",
+                racing(3, browser_write),
+                AfterResponseOutcome::Conflict,
+                2,
+                Some(1),
+                Some(None),
+            ),
+            (
+                "stale generation",
+                stale,
+                AfterResponseOutcome::StaleRead,
+                1,
+                Some(1),
+                Some(None),
+            ),
+            (
+                "stale replica misses a known row",
+                missing,
+                AfterResponseOutcome::StaleRead,
+                1,
+                Some(1),
+                None,
+            ),
+            (
+                "read error",
+                failing,
+                AfterResponseOutcome::Failed,
+                1,
+                None,
+                None,
+            ),
+            (
+                "new provider opt-out",
+                opted_out,
+                AfterResponseOutcome::Unchanged,
+                1,
+                None,
+                Some(None),
+            ),
+            (
+                "new withdrawal",
+                withdrawn,
+                AfterResponseOutcome::NoRow,
+                1,
+                None,
+                Some(None),
+            ),
+        ] {
+            let graph = seeded_graph(&store).await;
 
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Failed,
-            "should report a failed re-read as failed, not as a missing row"
-        );
-        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
+            let (outcome, conflicts) = write_lookups(
+                &graph,
+                AfterResponseWrite::for_test(),
+                &registry(),
+                EC_ID,
+                &found(EC_ID, "p-1"),
+            )
+            .await;
+
+            assert_eq!(outcome, expected, "{case}: should report the write outcome");
+            assert_eq!(
+                conflicts, attempts,
+                "{case}: should count the expected conflicts"
+            );
+            if let Some(remaining) = remaining {
+                assert_eq!(
+                    store.conflicts_remaining(),
+                    remaining,
+                    "{case}: should stop after the expected attempts"
+                );
+            }
+            if let Some(expected_uid) = expected_uid {
+                assert_eq!(
+                    stored_uid(&graph, "ids.example.com").await.as_deref(),
+                    expected_uid,
+                    "{case}: should store the UID only after a successful write"
+                );
+            }
+            if expected == AfterResponseOutcome::Written {
+                assert_eq!(
+                    stored_uid(&graph, "browser.example.com").await.as_deref(),
+                    Some("b-2"),
+                    "{case}: should keep the write that won the first CAS"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -641,132 +616,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_retry_discards_lookups_superseded_by_an_opt_out_since_dispatch() {
-        // Arrange: a cookie opt-out records the provider's revocation between
-        // the first read and its CAS; the lookups were dispatched before it.
-        let store = racing(1, |entry| {
-            entry
-                .revocations
-                .insert(ProviderId::new("example-provider"), current_timestamp());
-        });
-        let graph = seeded_graph(&store).await;
+    async fn single_write_fallback_requires_a_live_row() {
+        for (case, entry, expected, uid) in [
+            (
+                "live",
+                live_entry(),
+                AfterResponseOutcome::Written,
+                Some("p-1"),
+            ),
+            (
+                "withdrawn",
+                KvEntry::tombstone(1000),
+                AfterResponseOutcome::NoRow,
+                None,
+            ),
+        ] {
+            let graph = KvIdentityGraph::new(InMemoryEcKv::new("single-write-store"));
+            graph.create(EC_ID, &entry).await.expect("should seed row");
 
-        // Act
-        let (outcome, conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
+            let (outcome, conflicts) = write_lookups(
+                &graph,
+                AfterResponseWrite::for_test(),
+                &registry(),
+                EC_ID,
+                &found(EC_ID, "p-1"),
+            )
+            .await;
 
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Unchanged,
-            "should re-plan against the opt-out and find nothing to write"
-        );
-        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
-        assert!(
-            stored_uid(&graph, "ids.example.com").await.is_none(),
-            "should not restore the opted-out provider's UID"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_retry_never_revives_a_row_withdrawn_since_the_first_read() {
-        // Arrange: consent is withdrawn between the first read and its CAS.
-        let store = racing(1, |entry| {
-            *entry = KvEntry::tombstone(1000);
-        });
-        let graph = seeded_graph(&store).await;
-
-        // Act
-        let (outcome, conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::NoRow,
-            "should skip the retry on a withdrawn row"
-        );
-        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
-        assert!(
-            stored_uid(&graph, "ids.example.com").await.is_none(),
-            "should not store the provider UID on a tombstone"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_store_without_a_conditional_update_writes_once_under_the_read_generation() {
-        // Arrange: the store has no bounded conditional update.
-        let graph = KvIdentityGraph::new(InMemoryEcKv::new("single-write-store"));
-        graph
-            .create(EC_ID, &live_entry())
-            .await
-            .expect("should seed row");
-
-        // Act
-        let (outcome, conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Written,
-            "should fall back to one write guarded by the read generation"
-        );
-        assert_eq!(conflicts, 0, "should count no conflict");
-        assert_eq!(
-            stored_uid(&graph, "ids.example.com").await.as_deref(),
-            Some("p-1"),
-            "should store the provider UID"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_single_write_fallback_still_skips_a_withdrawn_row() {
-        // Arrange: a withdrawn row on a store without a conditional update.
-        let graph = KvIdentityGraph::new(InMemoryEcKv::new("single-write-store"));
-        graph
-            .create(EC_ID, &KvEntry::tombstone(1000))
-            .await
-            .expect("should seed the tombstone");
-
-        // Act
-        let (outcome, _conflicts) = write_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::NoRow,
-            "should plan against the row it read and skip the tombstone"
-        );
-        assert!(
-            stored_uid(&graph, "ids.example.com").await.is_none(),
-            "should not store the provider UID on the tombstone"
-        );
+            assert_eq!(
+                outcome, expected,
+                "{case}: should report the fallback outcome"
+            );
+            assert_eq!(conflicts, 0, "{case}: should see no conflicts");
+            assert_eq!(
+                stored_uid(&graph, "ids.example.com").await.as_deref(),
+                uid,
+                "{case}: should store the UID only for the live row"
+            );
+        }
     }
 
     /// A store without a conditional update whose first write is preceded by
@@ -907,39 +794,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn skips_the_write_when_the_row_already_holds_the_results() {
-        let graph = KvIdentityGraph::in_memory("after-response");
-        graph
-            .create(EC_ID, &live_entry())
-            .await
-            .expect("should seed row");
-        let first = commit_after_response_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-        assert_eq!(first, AfterResponseOutcome::Written, "should write first");
-
-        let second = commit_after_response_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(EC_ID, "p-1"),
-        )
-        .await;
-
-        assert_eq!(
-            second,
-            AfterResponseOutcome::Unchanged,
-            "should not rewrite identical results"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn writes_nothing_without_a_row() {
         let graph = KvIdentityGraph::in_memory("after-response");
 
@@ -988,92 +842,6 @@ mod tests {
         assert!(
             stored_uid(&graph, "ids.example.com").await.is_none(),
             "should not store the provider UID on a tombstone"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn drops_results_made_for_another_ec() {
-        let graph = KvIdentityGraph::in_memory("after-response");
-        graph
-            .create(EC_ID, &live_entry())
-            .await
-            .expect("should seed row");
-        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ABC123";
-
-        let outcome = commit_after_response_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &found(other, "p-1"),
-        )
-        .await;
-
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Unchanged,
-            "should discard results dispatched for another EC"
-        );
-        assert!(
-            stored_uid(&graph, "ids.example.com").await.is_none(),
-            "should not store results for another EC"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn skips_the_write_without_results() {
-        let graph = KvIdentityGraph::in_memory("after-response");
-        graph
-            .create(EC_ID, &live_entry())
-            .await
-            .expect("should seed row");
-
-        let outcome = commit_after_response_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &LookupResults::new(EC_ID, Vec::new()),
-        )
-        .await;
-
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Unchanged,
-            "should make no write without results"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn skipped_results_need_no_re_read() {
-        // Arrange: no row, so a re-read would report `NoRow`.
-        let graph = KvIdentityGraph::in_memory("after-response");
-        let skipped = LookupResults::new(
-            EC_ID,
-            vec![ProviderLookup {
-                provider: ProviderId::new("example-provider"),
-                status: LookupStatus::Skipped(SkipReason::NotDue),
-                entries: Vec::new(),
-                cleared: Vec::new(),
-                opt_out: OptOutMemory::Unchanged,
-            }],
-        );
-
-        // Act
-        let outcome = commit_after_response_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &skipped,
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Unchanged,
-            "should return before reading the row"
         );
     }
 
@@ -1207,29 +975,6 @@ mod tests {
                 opt_out: OptOutMemory::Unchanged,
             }],
         )
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_remembered_opt_out_with_nothing_to_clear_skips_the_re_read() {
-        // Arrange: no row, so a re-read would report `NoRow`.
-        let graph = KvIdentityGraph::in_memory("after-response");
-
-        // Act
-        let outcome = commit_after_response_lookups(
-            &graph,
-            AfterResponseWrite::for_test(),
-            &registry(),
-            EC_ID,
-            &opt_out(LookupStatus::Skipped(SkipReason::OptedOut), Vec::new()),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            outcome,
-            AfterResponseOutcome::Unchanged,
-            "should return before reading the row"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]

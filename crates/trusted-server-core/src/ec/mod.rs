@@ -974,9 +974,7 @@ mod tests {
 
     #[test]
     fn generate_if_needed_completes_under_futures_block_on() {
-        // Fastly's dispatch runs under `futures::executor::block_on`, which
-        // panics if an awaited step nests a second blocking executor. Tokio
-        // tests tolerate that nesting.
+        // Keep Fastly's executor to catch nested block_on or Tokio runtime assumptions.
         futures::executor::block_on(async {
             let settings = create_test_settings();
             let mut ec = EcContext::new_for_test_with_ip(

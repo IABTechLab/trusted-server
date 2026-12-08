@@ -351,34 +351,6 @@ impl KvIdentityGraph {
         Ok(entry)
     }
 
-    /// Reads only the metadata for an EC ID key.
-    ///
-    /// Returns `Ok(None)` when the key does not exist or has no metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TrustedServerError::KvStore`] on store open or read failure.
-    pub async fn get_metadata(
-        &self,
-        ec_id: &str,
-    ) -> Result<Option<KvMetadata>, Report<TrustedServerError>> {
-        let Some(lookup) = self.store.lookup(ec_id).await? else {
-            return Ok(None);
-        };
-
-        let Some(meta_bytes) = lookup.metadata else {
-            return Ok(None);
-        };
-
-        let meta: KvMetadata =
-            serde_json::from_slice(&meta_bytes).change_context(TrustedServerError::KvStore {
-                store_name: self.store_name().to_owned(),
-                message: format!("Failed to deserialize metadata for key '{}'", log_id(ec_id)),
-            })?;
-
-        Ok(Some(meta))
-    }
-
     /// Creates a new entry. Fails if the key already exists.
     ///
     /// Uses [`EcKvWriteMode::Add`] so concurrent creates for the same EC ID
@@ -1840,20 +1812,6 @@ mod tests {
 
     fn snapshot_ec_id() -> String {
         format!("{}.ABC123", "a".repeat(64))
-    }
-
-    #[test]
-    fn constants_have_expected_values() {
-        assert_eq!(MAX_CAS_RETRIES, 5);
-        assert_eq!(ENTRY_TTL, Duration::from_secs(31_536_000));
-        assert_eq!(TOMBSTONE_TTL, Duration::from_secs(86_400));
-        assert_eq!(CLUSTER_LIST_LIMIT, 100);
-    }
-
-    #[test]
-    fn current_timestamp_is_nonzero() {
-        let ts = current_timestamp();
-        assert!(ts > 0, "should return a nonzero timestamp");
     }
 
     #[test]
@@ -4080,26 +4038,6 @@ mod tests {
                 "an authoritative tombstone should not access the backend"
             );
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn tombstone_existing_from_snapshot_succeeds_without_backend_for_tombstone() {
-        let graph = KvIdentityGraph::failing("unavailable-store");
-        let ec_id = snapshot_ec_id();
-        let snapshot = EcKvSnapshot::Present {
-            ec_id: ec_id.clone(),
-            entry: Box::new(KvEntry::tombstone(1_000)),
-            generation: Some(3),
-        };
-
-        let outcome = graph
-            .tombstone_existing_from_snapshot(&ec_id, snapshot.clone())
-            .await;
-
-        assert_eq!(
-            outcome, snapshot,
-            "authoritative tombstone should not touch unavailable backend"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
