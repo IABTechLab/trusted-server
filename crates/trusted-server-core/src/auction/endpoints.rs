@@ -2158,103 +2158,65 @@ mod tests {
             outbound_client: bidders.http_client(),
             ..services_with_telemetry(Arc::clone(&telemetry_sink))
         };
-        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-        let request = Request::builder()
-            .method("POST")
-            .header("cookie", "__Host-ts-console=1")
-            .uri("https://test-publisher.example/auction")
-            .body(EdgeBody::from("not json"))
-            .expect("should build turned-off auction request with a body that is not JSON");
+        for (label, length, body) in [
+            ("invalid JSON", None, EdgeBody::from("not json")),
+            (
+                "oversized Content-Length",
+                Some(MAX_AUCTION_BODY_SIZE + 1),
+                EdgeBody::empty(),
+            ),
+        ] {
+            let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+            let mut request = Request::builder()
+                .method("POST")
+                .header("cookie", "__Host-ts-console=1")
+                .uri("https://test-publisher.example/auction");
+            if let Some(length) = length {
+                request = request.header(header::CONTENT_LENGTH, length.to_string());
+            }
+            let request = request
+                .body(body)
+                .expect("should build turned-off auction request");
+            let hook = TracePreDispatchHook::new(
+                Arc::clone(&settings),
+                Arc::new(|_| panic!("should not load setup metadata on API capture")),
+            );
+            let request = run_pre_dispatch_hook(hook, request)
+                .await
+                .expect("should retain ordinary API routing");
 
-        let hook = TracePreDispatchHook::new(
-            Arc::clone(&settings),
-            Arc::new(|_| panic!("should not load setup metadata on API capture")),
-        );
-        let request = run_pre_dispatch_hook(hook, request)
-            .await
-            .expect("should retain ordinary API routing");
-
-        let capture = RecordCapture::start();
-        let response = handle_auction(
-            &settings,
-            &orchestrator,
-            AuctionIdentity::default(),
-            &mut ec_context,
-            &services,
-            request,
-        )
-        .await
-        .expect("should answer the turned-off auction locally");
-        let records = capture.take();
-
-        assert_turned_off_log(
-            &records,
-            "/auction",
-            "auction.enabled",
-            "POST /auction with the auction off",
-        );
-        assert!(
-            telemetry_sink
-                .batches
-                .lock()
-                .expect("should lock telemetry batches")
-                .is_empty(),
-            "should emit no telemetry"
-        );
-        assert!(
-            response
-                .extensions()
-                .get::<crate::trace::TraceAuctionCarry>()
-                .is_none(),
-            "should capture no trace"
-        );
-        assert_endpoint_turned_off(response, "POST /auction with the auction off");
-        bidders.assert_no_requests();
-    }
-
-    #[tokio::test]
-    async fn turned_off_auction_endpoint_answers_before_the_size_check() {
-        let settings = create_test_settings();
-        let config = AuctionConfig {
-            enabled: false,
-            providers: AuctionConfig::legacy_provider_map(&["never-contacted"]),
-            timeout_ms: 2000,
-            mediator: None,
-            ..Default::default()
-        };
-        let orchestrator = orchestrator_with(config);
-        let bidders = ScriptedHttpClient::forbidding();
-        let services = RuntimeServices {
-            outbound_client: bidders.http_client(),
-            ..noop_services()
-        };
-        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-        let request = Request::builder()
-            .method("POST")
-            .uri("https://test-publisher.example/auction")
-            .header(
-                header::CONTENT_LENGTH,
-                (MAX_AUCTION_BODY_SIZE + 1).to_string(),
+            let capture = RecordCapture::start();
+            let response = handle_auction(
+                &settings,
+                &orchestrator,
+                AuctionIdentity::default(),
+                &mut ec_context,
+                &services,
+                request,
             )
-            .body(EdgeBody::empty())
-            .expect("should build an over-limit turned-off auction request");
+            .await
+            .expect("should answer the turned-off auction locally");
+            let records = capture.take();
 
-        let response = handle_auction(
-            &settings,
-            &orchestrator,
-            AuctionIdentity::default(),
-            &mut ec_context,
-            &services,
-            request,
-        )
-        .await
-        .expect("should answer the over-limit turned-off auction locally");
-
-        assert_endpoint_turned_off(
-            response,
-            "POST /auction over the size limit with the auction off",
-        );
-        bidders.assert_no_requests();
+            assert_turned_off_log(&records, "/auction", "auction.enabled", label);
+            assert!(
+                telemetry_sink
+                    .batches
+                    .lock()
+                    .expect("should lock telemetry batches")
+                    .is_empty(),
+                "{label}: should emit no telemetry"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::trace::TraceAuctionCarry>()
+                    .is_none(),
+                "{label}: should capture no trace"
+            );
+            assert_endpoint_turned_off(response, label);
+            bidders.assert_no_requests();
+        }
     }
 
     #[tokio::test]
@@ -3282,46 +3244,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auction_omits_user_id_for_a_cookie_ec_without_a_row() {
-        // Arrange
-        let graph = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.norow1", "a".repeat(64));
-
-        // Act
-        let body = bid_request_for_cookie_ec(&graph, &ec_id).await;
-
-        // Assert
-        assert!(
-            body["user"]["id"].is_null(),
-            "should not send a cookie EC with no row as user.id: {body}"
-        );
-        assert!(
-            !body.to_string().contains(&ec_id),
-            "should not send the EC anywhere in the bid request"
-        );
-    }
-
-    #[tokio::test]
-    async fn auction_sends_user_id_for_a_cookie_ec_with_a_consented_row() {
-        // Arrange
-        let graph = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.hasrow", "a".repeat(64));
-        let mut live = crate::ec::kv_types::KvEntry::tombstone(1000);
-        live.consent.ok = true;
-        graph
-            .create(&ec_id, &live)
-            .await
-            .expect("should seed live row");
-
-        // Act
-        let body = bid_request_for_cookie_ec(&graph, &ec_id).await;
-
-        // Assert
-        assert_eq!(
-            body["user"]["id"].as_str(),
-            Some(ec_id.as_str()),
-            "should send an EC with a consented row as user.id"
-        );
+    async fn cookie_ec_is_exported_only_if_its_consented_record_exists() {
+        for (label, suffix, has_record) in [
+            ("missing row", "norow1", false),
+            ("consented row", "hasrow", true),
+        ] {
+            let graph = KvIdentityGraph::in_memory("test_store");
+            let ec_id = format!("{}.{suffix}", "a".repeat(64));
+            if has_record {
+                let mut live = crate::ec::kv_types::KvEntry::tombstone(1000);
+                live.consent.ok = true;
+                graph
+                    .create(&ec_id, &live)
+                    .await
+                    .expect("should seed live row");
+            }
+            let body = bid_request_for_cookie_ec(&graph, &ec_id).await;
+            if has_record {
+                assert_eq!(
+                    body["user"]["id"].as_str(),
+                    Some(ec_id.as_str()),
+                    "{label}: should forward the EC as user.id"
+                );
+            } else {
+                assert!(
+                    body["user"]["id"].is_null(),
+                    "{label}: should omit user.id: {body}"
+                );
+                assert!(
+                    !body.to_string().contains(&ec_id),
+                    "{label}: should omit the EC from every request field"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3373,7 +3328,7 @@ mod tests {
     }
 
     #[test]
-    fn bidder_ec_id_requires_a_consented_row_with_an_ec_store() {
+    fn bidder_ec_id_checks_consent_when_a_store_is_available() {
         // Arrange
         let graph = KvIdentityGraph::in_memory("test_store");
         let ec_id = format!("{}.ABC123", "a".repeat(64));
@@ -3415,21 +3370,12 @@ mod tests {
             // Assert
             assert_eq!(sent, expected, "should decide user.id for {label}");
         }
-    }
 
-    #[test]
-    fn bidder_ec_id_passes_the_ec_without_an_ec_store() {
-        // Arrange
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-
-        // Act
         let sent = bidder_ec_id(Some(&ec_id), None, &EcKvSnapshot::NotRead);
-
-        // Assert
         assert_eq!(
             sent,
             Some(ec_id.as_str()),
-            "should keep the EC where no EC store holds rows"
+            "no store: should retain the EC where no store holds rows"
         );
     }
 
@@ -3489,43 +3435,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auction_sends_no_ec_to_providers_without_purpose_four_consent() {
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-
-        let sent = bid_request_under_consent(
-            &ec_id,
-            crate::test_support::tests::purpose_one_only_consent(),
-        )
-        .await;
-
-        let encoded = sent.to_string();
-        assert!(
-            !encoded.contains(&"a".repeat(64)),
-            "providers should receive no EC when Purpose 4 is refused: {encoded}"
-        );
-    }
-
-    #[tokio::test]
-    async fn auction_sends_ec_only_as_user_id_with_purpose_one_and_four_consent() {
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-
-        let sent = bid_request_under_consent(
-            &ec_id,
-            crate::test_support::tests::purpose_one_and_four_consent(),
-        )
-        .await;
-
-        assert_eq!(
-            sent["user"]["id"],
-            json!(ec_id),
-            "providers should receive the EC as user.id with Purposes 1 and 4"
-        );
-        let encoded = sent.to_string();
-        assert_eq!(
-            encoded.matches(&"a".repeat(64)).count(),
-            1,
-            "providers should receive the EC only in user.id: {encoded}"
-        );
+    async fn bidder_receives_the_ec_exactly_once_and_only_with_purpose_four_consent() {
+        let prefix = "a".repeat(64);
+        let ec_id = format!("{prefix}.ABC123");
+        for (label, consent, expected_count) in [
+            (
+                "purpose one only",
+                crate::test_support::tests::purpose_one_only_consent(),
+                0,
+            ),
+            (
+                "purposes one and four",
+                crate::test_support::tests::purpose_one_and_four_consent(),
+                1,
+            ),
+        ] {
+            let sent = bid_request_under_consent(&ec_id, consent).await;
+            let encoded = sent.to_string();
+            assert_eq!(
+                encoded.matches(&prefix).count(),
+                expected_count,
+                "{label}: should disclose the EC only with consent and in at most one field: {encoded}"
+            );
+            if expected_count != 0 {
+                assert_eq!(
+                    sent["user"]["id"],
+                    json!(ec_id),
+                    "{label}: should place the EC in user.id"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3625,16 +3564,67 @@ mod tests {
     }
 
     #[test]
-    fn resolve_auction_eids_returns_empty_without_snapshot() {
+    fn resolving_auction_eids_distinguishes_missing_prerequisites_from_a_failed_read() {
         let registry = PartnerRegistry::empty();
         let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id));
-
-        let result = resolve_auction_eids(&EcKvSnapshot::NotRead, Some(&registry), &ec_context);
-        assert!(
-            result.is_some_and(|eids| eids.is_empty()),
-            "should degrade to empty EIDs without a snapshot"
-        );
+        for (label, registry, jurisdiction, ec, snapshot, expect_empty) in [
+            (
+                "not read",
+                Some(&registry),
+                Jurisdiction::NonRegulated,
+                Some(ec_id.as_str()),
+                EcKvSnapshot::NotRead,
+                true,
+            ),
+            (
+                "no registry",
+                None,
+                Jurisdiction::NonRegulated,
+                Some(ec_id.as_str()),
+                EcKvSnapshot::NotRead,
+                false,
+            ),
+            (
+                "consent denied",
+                Some(&registry),
+                Jurisdiction::Unknown,
+                Some(ec_id.as_str()),
+                EcKvSnapshot::NotRead,
+                false,
+            ),
+            (
+                "no EC",
+                Some(&registry),
+                Jurisdiction::NonRegulated,
+                None,
+                EcKvSnapshot::NotRead,
+                false,
+            ),
+            (
+                "failed read",
+                Some(&registry),
+                Jurisdiction::NonRegulated,
+                Some(ec_id.as_str()),
+                EcKvSnapshot::Failed {
+                    ec_id: ec_id.clone(),
+                },
+                true,
+            ),
+        ] {
+            let ec_context = make_ec_context(jurisdiction, ec);
+            let resolved = resolve_auction_eids(&snapshot, registry, &ec_context);
+            if expect_empty {
+                assert!(
+                    resolved.is_some_and(|eids| eids.is_empty()),
+                    "{label}: should report an empty set in degraded mode"
+                );
+            } else {
+                assert!(
+                    resolved.is_none(),
+                    "{label}: should not resolve EIDs without prerequisites"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3706,60 +3696,6 @@ mod tests {
             sources,
             vec!["other.example.com"],
             "should not send the opted-out source to bidders"
-        );
-    }
-
-    #[test]
-    fn resolve_auction_eids_returns_none_without_registry() {
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id));
-
-        let result = resolve_auction_eids(&EcKvSnapshot::NotRead, None, &ec_context);
-        assert!(
-            result.is_none(),
-            "should return None when registry is missing"
-        );
-    }
-
-    #[test]
-    fn resolve_auction_eids_returns_none_when_consent_denied() {
-        let registry = PartnerRegistry::empty();
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let ec_context = make_ec_context(Jurisdiction::Unknown, Some(&ec_id));
-
-        let result = resolve_auction_eids(&EcKvSnapshot::NotRead, Some(&registry), &ec_context);
-        assert!(
-            result.is_none(),
-            "should return None when consent is denied"
-        );
-    }
-
-    #[test]
-    fn resolve_auction_eids_returns_none_when_no_ec() {
-        let registry = PartnerRegistry::empty();
-        let ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-
-        let result = resolve_auction_eids(&EcKvSnapshot::NotRead, Some(&registry), &ec_context);
-        assert!(
-            result.is_none(),
-            "should return None when no EC value is present"
-        );
-    }
-
-    #[test]
-    fn resolve_auction_eids_returns_empty_on_kv_miss() {
-        let registry = PartnerRegistry::empty();
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id));
-
-        let snapshot = EcKvSnapshot::Failed {
-            ec_id: ec_id.clone(),
-        };
-        let result = resolve_auction_eids(&snapshot, Some(&registry), &ec_context);
-        let eids = result.expect("should return Some on KV error (degraded mode)");
-        assert!(
-            eids.is_empty(),
-            "should return empty vec on KV error (degraded mode)"
         );
     }
 
@@ -4245,45 +4181,43 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auction_rejects_oversized_body() {
-        futures::executor::block_on(async {
-            use edgezero_core::body::Body as EdgeBody;
-            use http::{Method, Request as HttpRequest, StatusCode};
+    #[tokio::test]
+    async fn auction_rejects_oversized_body() {
+        use edgezero_core::body::Body as EdgeBody;
+        use http::{Method, Request as HttpRequest, StatusCode};
 
-            use crate::auction::build_orchestrator;
-            use crate::consent::ConsentContext;
-            use crate::ec::EcContext;
-            use crate::platform::test_support::noop_services;
-            use crate::test_support::tests::create_test_settings;
+        use crate::auction::build_orchestrator;
+        use crate::consent::ConsentContext;
+        use crate::ec::EcContext;
+        use crate::platform::test_support::noop_services;
+        use crate::test_support::tests::create_test_settings;
 
-            let mut settings = create_test_settings();
-            settings.auction.enabled = true;
-            let orchestrator = build_orchestrator(&settings).expect("should build orchestrator");
-            let services = noop_services();
-            let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
-            let oversized = vec![b'x'; MAX_AUCTION_BODY_SIZE + 1];
-            let req = HttpRequest::builder()
-                .method(Method::POST)
-                .uri("https://test.com/auction")
-                .body(EdgeBody::from(oversized))
-                .expect("should build request");
-            let response = handle_auction(
-                &settings,
-                &orchestrator,
-                AuctionIdentity::default(),
-                &mut ec_context,
-                &services,
-                req,
-            )
-            .await
-            .expect("should return 413 response for oversized body");
-            assert_eq!(
-                response.status(),
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "should return 413 for auction body over limit"
-            );
-        });
+        let mut settings = create_test_settings();
+        settings.auction.enabled = true;
+        let orchestrator = build_orchestrator(&settings).expect("should build orchestrator");
+        let services = noop_services();
+        let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
+        let oversized = vec![b'x'; MAX_AUCTION_BODY_SIZE + 1];
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("https://test.com/auction")
+            .body(EdgeBody::from(oversized))
+            .expect("should build request");
+        let response = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            req,
+        )
+        .await
+        .expect("should return 413 response for oversized body");
+        assert_eq!(
+            response.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "should return 413 for auction body over limit"
+        );
     }
 
     /// Returns an orchestrator with the auction on and no providers, so a parsed
@@ -4296,32 +4230,64 @@ mod tests {
         })
     }
 
-    #[test]
-    fn auction_reads_a_streamed_body() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let orchestrator = enabled_orchestrator();
-            let services = noop_services();
-            let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
-            let body = serde_json::to_vec(&json!({
-                "adUnits": [{
-                    "code": "div-gpt-ad-1",
-                    "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-                }]
-            }))
-            .expect("should serialize the auction body");
-            let (head, tail) = body.split_at(body.len() / 2);
-            let chunks = [
-                bytes::Bytes::copy_from_slice(head),
-                bytes::Bytes::copy_from_slice(tail),
-            ];
-            let request = Request::builder()
-                .method("POST")
-                .uri("https://test-publisher.example/auction")
-                .body(EdgeBody::stream(futures::stream::iter(chunks)))
-                .expect("should build the streamed auction request");
+    #[tokio::test]
+    async fn auction_reads_a_streamed_body() {
+        let settings = create_test_settings();
+        let orchestrator = enabled_orchestrator();
+        let services = noop_services();
+        let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
+        let body = serde_json::to_vec(&json!({
+            "adUnits": [{
+                "code": "div-gpt-ad-1",
+                "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+            }]
+        }))
+        .expect("should serialize the auction body");
+        let (head, tail) = body.split_at(body.len() / 2);
+        let chunks = [
+            bytes::Bytes::copy_from_slice(head),
+            bytes::Bytes::copy_from_slice(tail),
+        ];
+        let request = Request::builder()
+            .method("POST")
+            .uri("https://test-publisher.example/auction")
+            .body(EdgeBody::stream(futures::stream::iter(chunks)))
+            .expect("should build the streamed auction request");
 
-            let response = handle_auction(
+        let response = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            request,
+        )
+        .await
+        .expect("should parse a streamed auction body");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should answer a streamed body as it answers a buffered one"
+        );
+    }
+
+    #[tokio::test]
+    async fn auction_body_read_failures_map_to_statuses() {
+        let settings = create_test_settings();
+        let orchestrator = enabled_orchestrator();
+        let services = noop_services();
+
+        for case in body_read_failure_cases(MAX_AUCTION_BODY_SIZE) {
+            let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
+            let (request, expectation) = case.into_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://test-publisher.example/auction"),
+            );
+
+            let capture = LogCapture::start();
+            let outcome = handle_auction(
                 &settings,
                 &orchestrator,
                 AuctionIdentity::default(),
@@ -4329,68 +4295,32 @@ mod tests {
                 &services,
                 request,
             )
-            .await
-            .expect("should parse a streamed auction body");
+            .await;
 
-            assert_eq!(
-                response.status(),
-                StatusCode::OK,
-                "should answer a streamed body as it answers a buffered one"
-            );
-        });
-    }
-
-    #[test]
-    fn auction_body_read_failures_map_to_statuses() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let orchestrator = enabled_orchestrator();
-            let services = noop_services();
-
-            for case in body_read_failure_cases(MAX_AUCTION_BODY_SIZE) {
-                let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
-                let (request, expectation) = case.into_request(
-                    Request::builder()
-                        .method("POST")
-                        .uri("https://test-publisher.example/auction"),
+            expectation.assert_outcome("/auction", &outcome);
+            if expectation.expected() == StatusCode::PAYLOAD_TOO_LARGE {
+                let levels: Vec<log::Level> = capture
+                    .take_all()
+                    .iter()
+                    .map(|record| record.level)
+                    .collect();
+                assert_eq!(
+                    levels,
+                    [log::Level::Warn],
+                    "should log the {} case once, at warn",
+                    expectation.name()
                 );
-
-                let capture = LogCapture::start();
-                let outcome = handle_auction(
-                    &settings,
-                    &orchestrator,
-                    AuctionIdentity::default(),
-                    &mut ec_context,
-                    &services,
-                    request,
-                )
-                .await;
-
-                expectation.assert_outcome("/auction", &outcome);
-                if expectation.expected() == StatusCode::PAYLOAD_TOO_LARGE {
-                    let levels: Vec<log::Level> = capture
-                        .take_all()
-                        .iter()
-                        .map(|record| record.level)
-                        .collect();
-                    assert_eq!(
-                        levels,
-                        [log::Level::Warn],
-                        "should log the {} case once, at warn",
-                        expectation.name()
-                    );
-                    let response = outcome.expect("should answer an overflow with a response");
-                    assert_eq!(
-                        response
-                            .headers()
-                            .get(header::CONTENT_TYPE)
-                            .and_then(|value| value.to_str().ok()),
-                        Some("text/plain"),
-                        "should keep the text/plain 413 body for the {} case",
-                        expectation.name()
-                    );
-                }
+                let response = outcome.expect("should answer an overflow with a response");
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("text/plain"),
+                    "should keep the text/plain 413 body for the {} case",
+                    expectation.name()
+                );
             }
-        });
+        }
     }
 }

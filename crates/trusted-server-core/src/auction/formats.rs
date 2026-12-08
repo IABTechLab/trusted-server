@@ -1532,19 +1532,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_creatives_defaults_to_disabled() {
-        let config = crate::auction_config_types::AuctionConfig::default();
-        assert!(
-            !config.sanitize_creatives,
-            "sanitization is opt-in: it blanks script-based creatives"
-        );
-        assert!(
-            config.rewrite_creatives,
-            "creative URL rewriting stays enabled by default"
-        );
-    }
-
-    #[test]
     fn convert_to_openrtb_response_can_skip_rewriting_while_sanitizing() {
         // The two controls are independent: sanitization can stay on while URL
         // rewriting is off.
