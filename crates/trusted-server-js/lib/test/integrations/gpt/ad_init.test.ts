@@ -5936,7 +5936,7 @@ describe('installTsRenderBridge', () => {
   });
 
   it('does not claim messages without an owned creative and requesting frame', async () => {
-    const tsjs = (window as TestWindow).tsjs;
+    const tsjs = (window as TestWindow).tsjs!;
     tsjs.bids!.homepage_footer = {
       hb_adid: 'footer-uuid',
       hb_bidder: 'kargo',

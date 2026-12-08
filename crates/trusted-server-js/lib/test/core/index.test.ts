@@ -27,8 +27,8 @@ describe('core/index', () => {
     expect(api.bids).toEqual({});
     expect(api.requestAds).toBe(requestAds);
 
-    api.setConfig({ logLevel: 'error' });
-    expect(api.getConfig().logLevel).toBe('error');
+    api.setConfig!({ logLevel: 'error' });
+    expect(api.getConfig!().logLevel).toBe('error');
   });
   it('installs the literal gated shared trace facade before queued publisher callbacks', async () => {
     window.__tsjs_trace_active = true;
