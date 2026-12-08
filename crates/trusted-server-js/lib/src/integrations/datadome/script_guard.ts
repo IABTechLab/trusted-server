@@ -79,10 +79,6 @@ const guard = createScriptGuard({
 export const installDataDomeGuard = guard.install;
 
 /**
- * Check if the guard is currently installed.
- */
-
-/**
  * Reset the guard installation state (primarily for testing).
  */
 export const resetGuardState = guard.reset;
