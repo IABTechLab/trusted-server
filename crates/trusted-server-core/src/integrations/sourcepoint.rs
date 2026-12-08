@@ -2146,83 +2146,49 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_quoted_cdn_urls_to_root_relative_paths() {
-        let input = r#"var fallback="https://cdn.privacy-mgmt.com";var api="https://cdn.privacy-mgmt.com/consent/tcfv2";"#;
-        let output = SourcepointIntegration::rewrite_script_content(input);
-
-        assert_eq!(
-            output,
-            r#"var fallback="/integrations/sourcepoint/cdn";var api="/integrations/sourcepoint/cdn/consent/tcfv2";"#
+    fn script_rewrites_cdn_literals_and_sourcepoint_chunk_paths() {
+        let composed = concat!(
+            r#"var e="https://cdn.privacy-mgmt.com";"#,
+            r#"try{var t=document.createElement("a");t.href=document.currentScript.src;"#,
+            r#"return t.origin+"/unified/4.40.1/"}catch(n){}return e+"/unified/4.40.1/""#,
         );
-    }
-
-    #[test]
-    fn rewrites_protocol_relative_cdn_urls() {
-        let input = r#"url="//cdn.privacy-mgmt.com/mms/v2/get_site_data""#;
-        let output = SourcepointIntegration::rewrite_script_content(input);
-
-        assert!(
-            output.contains("\"/integrations/sourcepoint/cdn/mms/v2/get_site_data\""),
-            "Should rewrite protocol-relative CDN URL. Got: {output}",
+        let rewritten = concat!(
+            r#"var e="/integrations/sourcepoint/cdn";"#,
+            r#"try{var t=document.createElement("a");t.href=document.currentScript.src;"#,
+            r#"return t.origin+"/integrations/sourcepoint/cdn/unified/4.40.1/"}catch(n){}return e+"/unified/4.40.1/""#,
         );
-    }
-
-    #[test]
-    fn rewrites_origin_plus_unified_chunk_pattern() {
+        let unrelated =
+            r#"var cdn="https://example.com/script.js";var x=t.origin+"/assets/app.js""#;
         for (case, input, expected) in [
+            ("composed webpack snippet", composed, rewritten),
             (
-                "rewrites origin plus unified chunk pattern",
+                "double quoted origin concatenation",
                 r#"return t.origin+"/unified/4.40.1/"}"#,
                 r#"return t.origin+"/integrations/sourcepoint/cdn/unified/4.40.1/"}"#,
             ),
             (
-                "rewrites single quoted origin plus unified pattern",
+                "single quoted origin concatenation",
                 r#"return t.origin+'/unified/4.40.1/'}"#,
                 r#"return t.origin+'/integrations/sourcepoint/cdn/unified/4.40.1/'}"#,
             ),
+            ("unrelated host and path", unrelated, unrelated),
+            (
+                "quoted CDN root and API path",
+                r#"var fallback="https://cdn.privacy-mgmt.com";var api="https://cdn.privacy-mgmt.com/consent/tcfv2";"#,
+                r#"var fallback="/integrations/sourcepoint/cdn";var api="/integrations/sourcepoint/cdn/consent/tcfv2";"#,
+            ),
+            (
+                "protocol-relative CDN literal",
+                r#"url="//cdn.privacy-mgmt.com/mms/v2/get_site_data""#,
+                r#"url="/integrations/sourcepoint/cdn/mms/v2/get_site_data""#,
+            ),
         ] {
-            let output = SourcepointIntegration::rewrite_script_content(input);
-
-            assert_eq!(output, expected, "{case}: should match expected result");
+            assert_eq!(
+                SourcepointIntegration::rewrite_script_content(input),
+                expected,
+                "{case}: should rewrite only recognized references"
+            );
         }
-    }
-
-    #[test]
-    fn rewrites_both_patterns_in_realistic_snippet() {
-        // Mirrors the real Sourcepoint webpack public path resolution:
-        //   try { ... return t.origin+"/unified/4.40.1/" }
-        //   catch(e) {} return e+"/unified/4.40.1/"
-        // where e defaults to "https://cdn.privacy-mgmt.com"
-        let input = concat!(
-            r#"var e="https://cdn.privacy-mgmt.com";"#,
-            r#"try{var t=document.createElement("a");"#,
-            r#"t.href=document.currentScript.src;"#,
-            r#"return t.origin+"/unified/4.40.1/"}"#,
-            r#"catch(n){}return e+"/unified/4.40.1/""#,
-        );
-
-        let output = SourcepointIntegration::rewrite_script_content(input);
-
-        assert!(
-            output.contains(r#"var e="/integrations/sourcepoint/cdn";"#),
-            "Fallback CDN default should be rewritten. Got: {output}",
-        );
-        assert!(
-            output.contains(r#"t.origin+"/integrations/sourcepoint/cdn/unified/4.40.1/"}"#),
-            "Origin chunk path should be prefixed. Got: {output}",
-        );
-        assert!(
-            output.contains(r#"e+"/unified/4.40.1/""#),
-            "Fallback concatenation should keep /unified/ since e is already rewritten. Got: {output}",
-        );
-    }
-
-    #[test]
-    fn preserves_non_sourcepoint_urls() {
-        let input = r#"var cdn="https://example.com/script.js";var x=t.origin+"/assets/app.js""#;
-        let output = SourcepointIntegration::rewrite_script_content(input);
-
-        assert_eq!(output, input, "Non-Sourcepoint URLs should be untouched");
     }
 
     #[test]
@@ -2626,50 +2592,35 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_auth_cookie_names() {
-        for auth_cookie_name in ["sp_auth", "sp-auth_01"] {
-            let cfg = SourcepointConfig {
-                enabled: true,
-                rewrite_sdk: true,
-                cdn_origin: default_cdn_origin(),
-                auth_cookie_name: Some(auth_cookie_name.to_string()),
-                cache_ttl_seconds: default_cache_ttl(),
-            };
-
-            assert!(
-                cfg.validate().is_ok(),
-                "should accept valid auth_cookie_name: {auth_cookie_name}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_auth_cookie_names() {
-        for auth_cookie_name in [
-            "",
-            "   ",
-            " sp_auth",
-            "sp_auth ",
-            "sp;auth",
-            "sp=auth",
-            "sp.auth",
-            "Domain",
-            "path",
-            "SameSite",
-            "max-age",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    fn validates_auth_cookie_names() {
+        for (case, name, valid) in [
+            ("underscore", "sp_auth", true),
+            ("hyphen and digits", "sp-auth_01", true),
+            ("empty", "", false),
+            ("blank", "   ", false),
+            ("leading space", " sp_auth", false),
+            ("trailing space", "sp_auth ", false),
+            ("semicolon", "sp;auth", false),
+            ("equals", "sp=auth", false),
+            ("dot", "sp.auth", false),
+            ("reserved Domain", "Domain", false),
+            ("reserved Path", "path", false),
+            ("reserved SameSite", "SameSite", false),
+            ("reserved Max-Age", "max-age", false),
+            (
+                "over length cap",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                false,
+            ),
         ] {
             let cfg = SourcepointConfig {
-                enabled: true,
-                rewrite_sdk: true,
-                cdn_origin: default_cdn_origin(),
-                auth_cookie_name: Some(auth_cookie_name.to_string()),
-                cache_ttl_seconds: default_cache_ttl(),
+                auth_cookie_name: Some(name.to_string()),
+                ..config(true)
             };
-
-            assert!(
-                cfg.validate().is_err(),
-                "should reject invalid auth_cookie_name: {auth_cookie_name:?}"
+            assert_eq!(
+                cfg.validate().is_ok(),
+                valid,
+                "{case}: should validate auth cookie name {name:?}"
             );
         }
     }
@@ -2800,104 +2751,73 @@ mod tests {
 
     #[test]
     fn forwards_only_allowlisted_sourcepoint_cookies() {
-        let integration = SourcepointIntegration::new(Arc::new(config(true)));
-        let mut req = make_req(Method::GET, "https://publisher.example.com/sourcepoint");
-        set_req_header(
-            &mut req,
-            header::COOKIE,
-            "consentUUID=uuid123; session_id=secret; euconsent-v2=tcf; _sp_su=1; theme=dark",
-        );
-
-        assert_eq!(
-            integration
-                .filtered_sourcepoint_cookie_header(&req)
-                .as_deref(),
-            Some("consentUUID=uuid123; euconsent-v2=tcf; _sp_su=1"),
-            "should forward only Sourcepoint cookie names"
-        );
+        for (case, auth_name, incoming_cookie, expected) in [
+            (
+                "built-in cookies",
+                None,
+                "consentUUID=uuid123; session_id=secret; euconsent-v2=tcf; _sp_su=1; theme=dark",
+                Some("consentUUID=uuid123; euconsent-v2=tcf; _sp_su=1"),
+            ),
+            (
+                "configured auth cookie",
+                Some("sp_auth"),
+                "sp_auth=token123; session_id=secret; consentUUID=uuid123",
+                Some("sp_auth=token123; consentUUID=uuid123"),
+            ),
+            (
+                "only publisher cookies",
+                None,
+                "session_id=secret; theme=dark",
+                None,
+            ),
+        ] {
+            let cfg = SourcepointConfig {
+                auth_cookie_name: auth_name.map(str::to_string),
+                ..config(true)
+            };
+            let integration = SourcepointIntegration::new(Arc::new(cfg));
+            let mut request = make_req(Method::GET, "https://publisher.example.com/sourcepoint");
+            set_req_header(&mut request, header::COOKIE, incoming_cookie);
+            assert_eq!(
+                integration
+                    .filtered_sourcepoint_cookie_header(&request)
+                    .as_deref(),
+                expected,
+                "{case}: should forward exactly the allowed cookie pairs"
+            );
+        }
     }
 
     #[test]
-    fn forwards_configured_auth_cookie_name() {
-        let mut cfg = config(true);
-        cfg.auth_cookie_name = Some("sp_auth".to_string());
-        let integration = SourcepointIntegration::new(Arc::new(cfg));
-        let mut req = make_req(Method::GET, "https://publisher.example.com/sourcepoint");
-        set_req_header(
-            &mut req,
-            header::COOKIE,
-            "sp_auth=token123; session_id=secret; consentUUID=uuid123",
-        );
-
-        assert_eq!(
-            integration
-                .filtered_sourcepoint_cookie_header(&req)
-                .as_deref(),
-            Some("sp_auth=token123; consentUUID=uuid123"),
-            "should forward configured Sourcepoint auth cookie alongside built-in cookies"
-        );
-    }
-
-    #[test]
-    fn drops_unrelated_publisher_cookies_from_upstream_request() {
+    fn cache_policy_reflects_forwarded_cookie_and_set_cookie() {
         let integration = SourcepointIntegration::new(Arc::new(config(true)));
-        let mut req = make_req(Method::GET, "https://publisher.example.com/sourcepoint");
-        set_req_header(&mut req, header::COOKIE, "session_id=secret; theme=dark");
-
-        assert_eq!(
-            integration.filtered_sourcepoint_cookie_header(&req),
-            None,
-            "should omit upstream Cookie header when no Sourcepoint cookies are present"
-        );
-    }
-
-    #[test]
-    fn apply_cache_headers_uses_private_no_store_for_cookie_setting_responses() {
-        let integration = SourcepointIntegration::new(Arc::new(config(true)));
-        let mut response = make_resp_with_status(StatusCode::OK);
-        set_header(
-            &mut response,
-            header::SET_COOKIE,
-            "consentUUID=uuid123; Path=/",
-        );
-        set_header(&mut response, header::CACHE_CONTROL, "public, max-age=3600");
-
-        integration.apply_cache_headers(&mut response, false);
-
-        assert_eq!(
-            get_header_str(&response, header::CACHE_CONTROL),
-            Some("private, no-store"),
-            "should prevent public caching for cookie-setting responses"
-        );
-    }
-
-    #[test]
-    fn apply_cache_headers_uses_private_policy_when_cookies_were_forwarded() {
-        let integration = SourcepointIntegration::new(Arc::new(config(true)));
-        let mut response = make_resp_with_status(StatusCode::OK);
-
-        integration.apply_cache_headers(&mut response, true);
-
-        assert_eq!(
-            get_header_str(&response, header::CACHE_CONTROL),
-            Some("private, max-age=0"),
-            "should not publicly cache responses that may vary by forwarded Cookie"
-        );
-    }
-
-    #[test]
-    fn apply_cache_headers_uses_public_default_without_forwarded_cookies() {
-        let integration = SourcepointIntegration::new(Arc::new(config(true)));
-        let mut response = make_resp_with_status(StatusCode::OK);
-
-        integration.apply_cache_headers(&mut response, false);
-
-        let expected_cache_control = format!("public, max-age={}", default_cache_ttl());
-        assert_eq!(
-            get_header_str(&response, header::CACHE_CONTROL),
-            Some(expected_cache_control.as_str()),
-            "should keep public default caching for non-personalized responses"
-        );
+        let public = format!("public, max-age={}", default_cache_ttl());
+        for (case, sets_cookie, forwarded_cookie, expected) in [
+            ("origin sets cookie", true, false, "private, no-store"),
+            (
+                "request forwarded cookie",
+                false,
+                true,
+                "private, max-age=0",
+            ),
+            ("no cookies", false, false, public.as_str()),
+        ] {
+            let mut response = make_resp_with_status(StatusCode::OK);
+            if sets_cookie {
+                set_header(
+                    &mut response,
+                    header::SET_COOKIE,
+                    "consentUUID=uuid123; Path=/",
+                );
+                set_header(&mut response, header::CACHE_CONTROL, "public, max-age=3600");
+            }
+            integration.apply_cache_headers(&mut response, forwarded_cookie);
+            assert_eq!(
+                get_header_str(&response, header::CACHE_CONTROL),
+                Some(expected),
+                "{case}: should send the exact cache policy"
+            );
+        }
     }
 
     #[test]
@@ -3079,47 +2999,39 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_absolute_redirect_location() {
-        for (case, location, expected) in [
+    fn rewrites_redirect_location_only_for_the_cdn() {
+        for (case, target, expected) in [
             (
-                "rewrites absolute redirect location",
+                "absolute",
                 "https://cdn.privacy-mgmt.com/consent/tcfv2?foo=bar",
-                "/integrations/sourcepoint/cdn/consent/tcfv2?foo=bar",
+                Some("/integrations/sourcepoint/cdn/consent/tcfv2?foo=bar"),
             ),
             (
-                "rewrites protocol relative redirect location",
+                "protocol relative",
                 "//cdn.privacy-mgmt.com/consent/tcfv2",
-                "/integrations/sourcepoint/cdn/consent/tcfv2",
+                Some("/integrations/sourcepoint/cdn/consent/tcfv2"),
             ),
             (
-                "preserves redirect fragment when rewriting location",
+                "fragment",
                 "https://cdn.privacy-mgmt.com/consent/tcfv2#hash",
-                "/integrations/sourcepoint/cdn/consent/tcfv2#hash",
+                Some("/integrations/sourcepoint/cdn/consent/tcfv2#hash"),
             ),
             (
-                "rewrites relative redirect location",
+                "relative",
                 "/consent/tcfv2/new-path",
-                "/integrations/sourcepoint/cdn/consent/tcfv2/new-path",
+                Some("/integrations/sourcepoint/cdn/consent/tcfv2/new-path"),
             ),
+            ("other host", "https://example.com/other", None),
         ] {
-            let result = SourcepointIntegration::rewrite_redirect_location(
-                location,
+            let actual = SourcepointIntegration::rewrite_redirect_location(
+                target,
                 "https://cdn.privacy-mgmt.com/original",
             );
             assert_eq!(
-                result.as_deref(),
-                Some(expected),
-                "{case}: should match expected result"
+                actual.as_deref(),
+                expected,
+                "{case}: should produce an exact same-origin route only for the CDN"
             );
         }
-    }
-
-    #[test]
-    fn ignores_redirect_to_other_host() {
-        let result = SourcepointIntegration::rewrite_redirect_location(
-            "https://example.com/other",
-            "https://cdn.privacy-mgmt.com/original",
-        );
-        assert_eq!(result, None, "should not rewrite redirect to non-CDN host");
     }
 }

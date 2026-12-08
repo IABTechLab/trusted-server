@@ -783,41 +783,25 @@ mod tests {
     }
 
     #[test]
-    fn geo_query_parameters_defaults_to_disabled() {
-        let settings = Settings::from_toml(&format!(
-            "{}\n[integrations.didomi]\nenabled = true\n",
-            crate_test_settings_str()
-        ))
-        .expect("should parse Didomi configuration");
-
-        let config = settings
-            .integration_config::<DidomiIntegrationConfig>(DIDOMI_INTEGRATION_ID)
-            .expect("should read Didomi configuration")
-            .expect("should enable Didomi");
-
-        assert!(
-            !config.geo_query_parameters,
-            "should disable geo query parameters when omitted"
-        );
-    }
-
-    #[test]
-    fn geo_query_parameters_parses_explicit_opt_in() {
-        let settings = Settings::from_toml(&format!(
-            "{}\n[integrations.didomi]\nenabled = true\ngeo_query_parameters = true\n",
-            crate_test_settings_str()
-        ))
-        .expect("should parse Didomi geo configuration");
-
-        let config = settings
-            .integration_config::<DidomiIntegrationConfig>(DIDOMI_INTEGRATION_ID)
-            .expect("should read Didomi configuration")
-            .expect("should enable Didomi");
-
-        assert!(
-            config.geo_query_parameters,
-            "should retain explicit geo query parameter opt-in"
-        );
+    fn geo_query_parameters_require_explicit_opt_in() {
+        for (case, setting, expected) in [
+            ("omitted", "", false),
+            ("explicit opt-in", "geo_query_parameters = true\n", true),
+        ] {
+            let settings = Settings::from_toml(&format!(
+                "{}\n[integrations.didomi]\nenabled = true\n{setting}",
+                crate_test_settings_str()
+            ))
+            .expect("should parse Didomi configuration");
+            let config = settings
+                .integration_config::<DidomiIntegrationConfig>(DIDOMI_INTEGRATION_ID)
+                .expect("should read Didomi configuration")
+                .expect("should enable Didomi");
+            assert_eq!(
+                config.geo_query_parameters, expected,
+                "{case}: should enable geo query parameters only when requested"
+            );
+        }
     }
 
     #[test]
@@ -843,102 +827,76 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_country_and_region() {
-        let geo = geo_info(" us \n", Some(" ca\t"));
-
-        assert_eq!(
-            normalize_didomi_geo(&geo).expect("should normalize geo"),
-            DidomiGeo {
-                country: "US".to_string(),
-                region: "CA".to_string(),
-            },
-            "should trim ASCII whitespace and uppercase both values"
-        );
-    }
-
-    #[test]
-    fn normalizes_matching_country_prefixed_region() {
-        let geo = geo_info("us", Some("us-ca"));
-
-        assert_eq!(
-            normalize_didomi_geo(&geo).expect("should normalize prefixed region"),
-            DidomiGeo {
-                country: "US".to_string(),
-                region: "CA".to_string(),
-            },
-            "should remove a matching country prefix"
-        );
-    }
-
-    #[test]
-    fn rejects_incomplete_or_invalid_geo() {
-        for (country, region) in [
-            ("", None),
-            ("US", None),
-            ("XX", Some("CA")),
-            ("ZZ", Some("CA")),
-            ("U1", Some("CA")),
-            ("USA", Some("CA")),
-            ("ÜS", Some("CA")),
-            ("US", Some("")),
-            ("US", Some("C-A")),
-            ("US", Some("CAL1")),
-            ("US", Some("CA!")),
-            ("US", Some("GB-LND")),
+    fn normalizes_only_complete_and_consistent_geo_pairs() {
+        let us_ca = DidomiGeo {
+            country: "US".to_string(),
+            region: "CA".to_string(),
+        };
+        for (case, country, region, expected) in [
+            (
+                "ASCII whitespace and lowercase",
+                " us \n",
+                Some(" ca\t"),
+                Some(&us_ca),
+            ),
+            ("matching country prefix", "us", Some("us-ca"), Some(&us_ca)),
+            ("both missing", "", None, None),
+            ("region missing", "US", None, None),
+            ("unknown country", "XX", Some("CA"), None),
+            ("reserved country", "ZZ", Some("CA"), None),
+            ("digit in country", "U1", Some("CA"), None),
+            ("long country", "USA", Some("CA"), None),
+            ("non-ASCII country", "ÜS", Some("CA"), None),
+            ("empty region", "US", Some(""), None),
+            ("invalid hyphen in region", "US", Some("C-A"), None),
+            ("invalid long region", "US", Some("CAL1"), None),
+            ("punctuation in region", "US", Some("CA!"), None),
+            ("conflicting prefix", "US", Some("GB-LND"), None),
         ] {
-            let geo = geo_info(country, region);
-
-            assert!(
-                normalize_didomi_geo(&geo).is_err(),
-                "should reject country {country:?} and region {region:?}"
+            let actual = normalize_didomi_geo(&geo_info(country, region));
+            assert_eq!(
+                actual.as_ref().ok(),
+                expected,
+                "{case}: should normalize only trusted geo pairs: {actual:?}"
             );
         }
     }
 
     #[test]
-    fn canonicalizes_loader_query_with_authoritative_geo() {
+    fn canonical_loader_query_replaces_geo_entries_and_is_idempotent() {
         let geo = DidomiGeo {
             country: "US".to_string(),
             region: "CA".to_string(),
         };
-        let canonical = canonical_loader_url(
-            "/integrations/didomi/consent/key/loader.js",
-            Some(
+        let path = "/integrations/didomi/consent/key/loader.js";
+        for (case, query, expected) in [
+            (
+                "mixed-case duplicate geo",
                 "target_type=notice&x=1&Country=gb&%63ountry=de&%72egion=lnd&Region=ny&x=2&empty=&space=a+b&plus=%2B",
+                "target_type=notice&x=1&x=2&empty=&space=a+b&plus=%2B&country=US&region=CA",
             ),
-            &geo,
-        );
-
-        assert_eq!(
-            canonical.query,
-            "target_type=notice&x=1&x=2&empty=&space=a+b&plus=%2B&country=US&region=CA",
-            "should preserve unrelated decoded pairs and replace all geo pairs"
-        );
-        assert_eq!(
-            canonical.browser_target,
-            "/integrations/didomi/consent/key/loader.js?target_type=notice&x=1&x=2&empty=&space=a+b&plus=%2B&country=US&region=CA",
-            "should build a relative same-origin target"
-        );
-    }
-
-    #[test]
-    fn canonical_loader_query_is_idempotent() {
-        let geo = DidomiGeo {
-            country: "US".to_string(),
-            region: "CA".to_string(),
-        };
-        let first = canonical_loader_url(
-            "/integrations/didomi/consent/key/loader.js",
-            Some("quote=%27&country=US&region=CA"),
-            &geo,
-        );
-        let second = canonical_loader_url(
-            "/integrations/didomi/consent/key/loader.js",
-            Some(&first.query),
-            &geo,
-        );
-
-        assert_eq!(second, first, "should remain stable after canonicalization");
+            (
+                "already canonical",
+                "quote=%27&country=US&region=CA",
+                "quote=%27&country=US&region=CA",
+            ),
+        ] {
+            let canonical = canonical_loader_url(path, Some(query), &geo);
+            assert_eq!(
+                canonical.query, expected,
+                "{case}: should preserve unrelated decoded pairs and replace all geo pairs"
+            );
+            assert_eq!(
+                canonical.browser_target,
+                format!("{path}?{expected}"),
+                "{case}: should build a relative same-origin target"
+            );
+            assert_eq!(
+                canonical_loader_url(path, Some(&canonical.query), &geo),
+                canonical,
+                "{case}: should stay unchanged on a second pass"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1710,127 +1668,91 @@ mod tests {
     }
 
     #[test]
-    fn registers_prefix_routes() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config(DIDOMI_INTEGRATION_ID, &config(true))
-            .expect("should insert config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+    fn registers_loader_and_api_routes_at_the_configured_prefix() {
+        for (case, custom, expected_prefix, absent_path) in [
+            (
+                "default prefix",
+                None,
+                "/integrations/didomi/consent",
+                "/other",
             ),
-        )
-        .expect("should create registry");
-        assert!(registry.has_route(&Method::GET, "/integrations/didomi/consent/loader.js"));
-        assert!(registry.has_route(&Method::POST, "/integrations/didomi/consent/api/events"));
-        assert!(!registry.has_route(&Method::GET, "/other"));
-    }
-
-    #[test]
-    fn copy_headers_sets_x_forwarded_for_from_client_ip() {
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        let backend = DidomiBackend::Sdk;
-        let original_req = http::Request::builder()
-            .method(Method::GET)
-            .uri("https://example.com/test")
-            .body(EdgeBody::empty())
-            .expect("should build original request");
-        let mut proxy_req = http::Request::builder()
-            .method(Method::GET)
-            .uri("https://sdk.privacy-center.org/test")
-            .body(EdgeBody::empty())
-            .expect("should build proxy request");
-        let client_ip = Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
-
-        integration.copy_headers(
-            &backend,
-            client_ip,
-            original_req.headers(),
-            proxy_req.headers_mut(),
-            None,
-        );
-
-        assert_eq!(
-            proxy_req
-                .headers()
-                .get("X-Forwarded-For")
-                .and_then(|v| v.to_str().ok()),
-            Some("1.2.3.4"),
-            "should set X-Forwarded-For from client_ip"
-        );
-    }
-
-    #[test]
-    fn copy_headers_strips_authorization() {
-        // Security regression guard: the publisher's Authorization header must
-        // not be forwarded to the Didomi upstream (credential leak).
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        let backend = DidomiBackend::Api;
-        let original_req = http::Request::builder()
-            .method(Method::POST)
-            .uri("https://example.com/test")
-            .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
-            .header(header::USER_AGENT, "test-agent")
-            .body(EdgeBody::empty())
-            .expect("should build original request");
-        let mut proxy_req = http::Request::builder()
-            .method(Method::POST)
-            .uri("https://api.privacy-center.org/test")
-            .body(EdgeBody::empty())
-            .expect("should build proxy request");
-
-        integration.copy_headers(
-            &backend,
-            None,
-            original_req.headers(),
-            proxy_req.headers_mut(),
-            None,
-        );
-
-        assert!(
-            proxy_req.headers().get(header::AUTHORIZATION).is_none(),
-            "should NOT forward the publisher's Authorization header to Didomi"
-        );
-        assert_eq!(
-            proxy_req
-                .headers()
-                .get(header::USER_AGENT)
-                .and_then(|v| v.to_str().ok()),
-            Some("test-agent"),
-            "should still forward required headers (user-agent)"
-        );
-    }
-
-    #[test]
-    fn registers_custom_proxy_path() {
-        let mut settings = create_test_settings();
-        let custom_config = DidomiIntegrationConfig {
-            enabled: true,
-            geo_query_parameters: false,
-            proxy_path: Some("my-custom-consent".to_string()),
-            sdk_origin: default_sdk_origin(),
-            api_origin: default_api_origin(),
-        };
-        settings
-            .integrations
-            .insert_config(DIDOMI_INTEGRATION_ID, &custom_config)
-            .expect("should insert config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+            (
+                "custom prefix",
+                Some("my-custom-consent"),
+                "/my-custom-consent",
+                "/integrations/didomi/consent/loader.js",
             ),
-        )
-        .expect("should create registry");
-        assert!(registry.has_route(&Method::GET, "/my-custom-consent/loader.js"));
-        assert!(registry.has_route(&Method::POST, "/my-custom-consent/api/events"));
-        assert!(!registry.has_route(&Method::GET, "/integrations/didomi/consent/loader.js"));
+        ] {
+            let mut settings = create_test_settings();
+            let mut config = config(true);
+            config.proxy_path = custom.map(str::to_string);
+            settings
+                .integrations
+                .insert_config(DIDOMI_INTEGRATION_ID, &config)
+                .expect("should insert config");
+            let plan = crate::auction::compile_auction_plan(&settings)
+                .expect("should compile auction plan");
+            let registry = IntegrationRegistry::with_plan(&settings, Arc::new(plan))
+                .expect("should create registry");
+            assert!(
+                registry.has_route(&Method::GET, &format!("{expected_prefix}/loader.js")),
+                "{case}: should register loader GET"
+            );
+            assert!(
+                registry.has_route(&Method::POST, &format!("{expected_prefix}/api/events")),
+                "{case}: should register API POST"
+            );
+            assert!(
+                !registry.has_route(&Method::GET, absent_path),
+                "{case}: should not register {absent_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_headers_forwards_only_allowed_headers_and_attested_client_ip() {
+        let integration = DidomiIntegration::new(Arc::new(config(true)));
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        for (case, backend, client_ip, expected) in [
+            (
+                "SDK with attested IP",
+                DidomiBackend::Sdk,
+                Some(ip),
+                Some("192.0.2.1"),
+            ),
+            ("SDK without IP", DidomiBackend::Sdk, None, None),
+            ("API without IP", DidomiBackend::Api, None, None),
+        ] {
+            let mut incoming = HeaderMap::new();
+            incoming.insert(
+                header::AUTHORIZATION,
+                http::HeaderValue::from_static("Basic fictional"),
+            );
+            incoming.insert(
+                header::USER_AGENT,
+                http::HeaderValue::from_static("test-agent"),
+            );
+            let mut forwarded = HeaderMap::new();
+            integration.copy_headers(&backend, client_ip, &incoming, &mut forwarded, None);
+            assert_eq!(
+                forwarded
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok()),
+                expected,
+                "{case}: should forward only an attested IP"
+            );
+            assert!(
+                !forwarded.contains_key(header::AUTHORIZATION),
+                "{case}: should not leak publisher authorization"
+            );
+            assert_eq!(
+                forwarded
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok()),
+                Some("test-agent"),
+                "{case}: should forward user-agent"
+            );
+        }
     }
 
     #[test]
@@ -1864,15 +1786,7 @@ mod tests {
     }
 
     #[test]
-    fn head_injector_emits_proxy_path() {
-        let custom_config = DidomiIntegrationConfig {
-            enabled: true,
-            geo_query_parameters: false,
-            proxy_path: Some("my-consent".to_string()),
-            sdk_origin: default_sdk_origin(),
-            api_origin: default_api_origin(),
-        };
-        let integration = DidomiIntegration::new(Arc::new(custom_config));
+    fn head_injector_emits_the_configured_proxy_path() {
         let doc_state = IntegrationDocumentState::default();
         let ctx = IntegrationHtmlContext {
             request_host: "example.com",
@@ -1880,57 +1794,21 @@ mod tests {
             origin_host: "example.com",
             document_state: &doc_state,
         };
-        let inserts = integration.head_inserts(&ctx);
-        assert_eq!(inserts.len(), 1);
-        assert_eq!(
-            inserts[0],
-            r#"<script>window.__tsjs_didomi={"proxyPath":"/my-consent/"};</script>"#
-        );
-    }
-
-    #[test]
-    fn copy_headers_omits_x_forwarded_for_when_no_client_ip() {
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        let backend = DidomiBackend::Sdk;
-        let original_req = http::Request::builder()
-            .method(Method::GET)
-            .uri("https://example.com/test")
-            .body(EdgeBody::empty())
-            .expect("should build original request");
-        let mut proxy_req = http::Request::builder()
-            .method(Method::GET)
-            .uri("https://sdk.privacy-center.org/test")
-            .body(EdgeBody::empty())
-            .expect("should build proxy request");
-
-        integration.copy_headers(
-            &backend,
-            None,
-            original_req.headers(),
-            proxy_req.headers_mut(),
-            None,
-        );
-
-        assert!(
-            proxy_req.headers().get("X-Forwarded-For").is_none(),
-            "should omit X-Forwarded-For when client_ip is None"
-        );
-    }
-
-    #[test]
-    fn head_injector_default_path() {
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        let doc_state = IntegrationDocumentState::default();
-        let ctx = IntegrationHtmlContext {
-            request_host: "example.com",
-            request_scheme: "https",
-            origin_host: "example.com",
-            document_state: &doc_state,
-        };
-        let inserts = integration.head_inserts(&ctx);
-        assert_eq!(
-            inserts[0],
-            r#"<script>window.__tsjs_didomi={"proxyPath":"/integrations/didomi/consent/"};</script>"#
-        );
+        for (case, custom, expected) in [
+            ("custom", Some("my-consent"), "/my-consent/"),
+            ("default", None, "/integrations/didomi/consent/"),
+        ] {
+            let mut config = config(true);
+            config.proxy_path = custom.map(str::to_string);
+            let integration = DidomiIntegration::new(Arc::new(config));
+            let inserts = integration.head_inserts(&ctx);
+            assert_eq!(
+                inserts,
+                [format!(
+                    r#"<script>window.__tsjs_didomi={{"proxyPath":"{expected}"}};</script>"#
+                )],
+                "{case}: should emit a single script with exact path"
+            );
+        }
     }
 }
