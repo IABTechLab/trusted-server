@@ -2366,7 +2366,6 @@ mod async_eof_contract_tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use futures::executor::block_on;
     use futures::future::LocalBoxFuture;
     use http::StatusCode;
 
@@ -2435,8 +2434,8 @@ mod async_eof_contract_tests {
         assert!(output.is_empty(), "should not write output");
     }
 
-    #[test]
-    fn async_eof_callback_borrows_non_send_state_and_driver_output() {
+    #[tokio::test]
+    async fn async_eof_callback_borrows_non_send_state_and_driver_output() {
         let calls = Rc::new(Cell::new(0));
         let mut processor = OptionalProcessor {
             calls: Rc::clone(&calls),
@@ -2444,18 +2443,17 @@ mod async_eof_contract_tests {
         let services = noop_services();
         let deadline = StreamFinishDeadline::new(Duration::from_secs(1), false);
         let mut replacement = StreamOutputWriter::new(8);
-        let outcome = block_on(
-            processor
-                .async_finish(StreamFinishInput {
-                    response_status: StatusCode::OK,
-                    output: b"tail",
-                    replacement: &mut replacement,
-                    services: &services,
-                    deadline: &deadline,
-                })
-                .expect("should provide optional EOF work"),
-        )
-        .expect("should complete borrowed callback");
+        let outcome = processor
+            .async_finish(StreamFinishInput {
+                response_status: StatusCode::OK,
+                output: b"tail",
+                replacement: &mut replacement,
+                services: &services,
+                deadline: &deadline,
+            })
+            .expect("should provide optional EOF work")
+            .await
+            .expect("should complete borrowed callback");
         assert_eq!(
             outcome,
             StreamFinish::Replace,

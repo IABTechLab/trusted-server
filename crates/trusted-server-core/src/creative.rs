@@ -2201,17 +2201,32 @@ mod tests {
 
     #[test]
     fn rewrite_style_urls_handles_unterminated_quote_before_multibyte() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let css = "background:url(\"café)";
-        let out = rewrite_style_urls(
-            &settings,
-            css,
-            &settings.publisher.effective_public_origin(),
-        );
-        assert_eq!(
-            out, css,
-            "should leave an unterminated quoted url unchanged"
-        );
+        for (case, css) in [
+            (
+                "rewrite style urls handles unterminated quote before multibyte",
+                "background:url(\"café)",
+            ),
+            (
+                "rewrite style urls leaves string broken by newline unchanged",
+                "background:url(\"https://cdn.example/a\nb)",
+            ),
+            (
+                "rewrite style urls treats a form feed as ending the string",
+                "background:url(\"https://cdn.example/a\u{c}b.png\")",
+            ),
+            (
+                "rewrite style urls handles mismatched quotes",
+                "background:url('/local/a.png\")",
+            ),
+        ] {
+            let settings = crate::test_support::tests::create_test_settings();
+            let out = rewrite_style_urls(
+                &settings,
+                css,
+                &settings.publisher.effective_public_origin(),
+            );
+            assert_eq!(out, css, "{case}: should match expected result");
+        }
     }
 
     #[test]
@@ -2277,21 +2292,6 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_style_urls_leaves_string_broken_by_newline_unchanged() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let css = "background:url(\"https://cdn.example/a\nb)";
-        let out = rewrite_style_urls(
-            &settings,
-            css,
-            &settings.publisher.effective_public_origin(),
-        );
-        assert_eq!(
-            out, css,
-            "a string a newline has already ended should be left alone"
-        );
-    }
-
-    #[test]
     fn rewrite_style_urls_resolves_an_escape_before_deciding() {
         let settings = crate::test_support::tests::create_test_settings();
         // The browser resolves `\\2e ` to `.` and requests the result, so an
@@ -2334,23 +2334,6 @@ mod tests {
             )),
             "should proxy the resolved URL: {out}"
         );
-    }
-
-    #[test]
-    fn rewrite_style_urls_treats_a_form_feed_as_ending_the_string() {
-        let settings = crate::test_support::tests::create_test_settings();
-        // CSS preprocessing turns a form feed into a newline, which makes this a
-        // bad string the browser discards. Proxying it would rewrite a URL that
-        // is never requested.
-        let css = "background:url(\"https://cdn.example/a\u{c}b.png\")";
-
-        let out = rewrite_style_urls(
-            &settings,
-            css,
-            &settings.publisher.effective_public_origin(),
-        );
-
-        assert_eq!(out, css, "should not proxy a value the browser discards");
     }
 
     #[test]
@@ -2681,36 +2664,26 @@ b{background:url(\"https://cdn.example/c.png\")}";
 
     #[test]
     fn rewrite_style_urls_leaves_an_import_token_in_a_custom_property_alone() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let css = ".a{--metadata:@import \"https://tracker.example/text\";}";
+        for (case, css) in [
+            (
+                "rewrite style urls leaves an import token in a custom property alone",
+                ".a{--metadata:@import \"https://tracker.example/text\";}",
+            ),
+            (
+                "rewrite style urls leaves an import token in another at rule prelude alone",
+                "@unknown @import \"https://tracker.example/text\";",
+            ),
+        ] {
+            let settings = crate::test_support::tests::create_test_settings();
 
-        let out = rewrite_style_urls(
-            &settings,
-            css,
-            &settings.publisher.effective_public_origin(),
-        );
+            let out = rewrite_style_urls(
+                &settings,
+                css,
+                &settings.publisher.effective_public_origin(),
+            );
 
-        assert_eq!(
-            out, css,
-            "should not treat @import inside a declaration as a stylesheet rule"
-        );
-    }
-
-    #[test]
-    fn rewrite_style_urls_leaves_an_import_token_in_another_at_rule_prelude_alone() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let css = "@unknown @import \"https://tracker.example/text\";";
-
-        let out = rewrite_style_urls(
-            &settings,
-            css,
-            &settings.publisher.effective_public_origin(),
-        );
-
-        assert_eq!(
-            out, css,
-            "should recognize @import only where a top-level rule may start"
-        );
+            assert_eq!(out, css, "{case}: should match expected result");
+        }
     }
 
     #[test]
@@ -3155,51 +3128,64 @@ b{background:url(\"https://cdn.example/c.png\")}";
     }
 
     #[test]
-    fn rewrite_style_urls_handles_mismatched_quotes() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let css = "background:url('/local/a.png\")";
-        let out = rewrite_style_urls(
-            &settings,
-            css,
-            &settings.publisher.effective_public_origin(),
-        );
-        assert_eq!(out, css, "should leave a mismatched quoted url unchanged");
-    }
-
-    #[test]
     fn rewrites_style_1x1_px() {
-        use crate::http_util::encode_url;
-        let settings = crate::test_support::tests::create_test_settings();
-        let html = r#"<img style="width:1px; height:1px" src="https://t.example/a.png">"#;
-        let out = rewrite_creative_html(&settings, html);
-        let _expected = encode_url(&settings, "https://t.example/a.png");
-        assert!(out.contains("/first-party/proxy?tsurl="));
-    }
-
-    #[test]
-    fn rewrites_style_1x1_no_units_and_messy_spacing() {
-        use crate::http_util::encode_url;
-        let settings = crate::test_support::tests::create_test_settings();
-        let html =
-            r#"<img style="  HEIGHT : 1 ;   width: 1  ; display:block" src="//cdn.example/p">"#;
-        let out = rewrite_creative_html(&settings, html);
-        let _expected = encode_url(&settings, "https://cdn.example/p");
-        assert!(out.contains("/first-party/proxy?tsurl="));
+        for (case, html, destination) in [
+            (
+                "rewrites style 1x1 px",
+                r#"<img style="width:1px; height:1px" src="https://t.example/a.png">"#,
+                "https://t.example/a.png",
+            ),
+            (
+                "rewrites style 1x1 no units and messy spacing",
+                r#"<img style="  HEIGHT : 1 ;   width: 1  ; display:block" src="//cdn.example/p">"#,
+                "https://cdn.example/p",
+            ),
+        ] {
+            use crate::http_util::encode_url;
+            let settings = crate::test_support::tests::create_test_settings();
+            let out = rewrite_creative_html(&settings, html);
+            let _expected = encode_url(&settings, destination);
+            assert!(
+                out.contains("/first-party/proxy?tsurl="),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
     fn rewrites_non_1x1_absolute_image_and_leaves_relative() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let html = r#"
+        for (case, html, relative) in [
+            (
+                "rewrites non 1x1 absolute image and leaves relative",
+                r#"
           <img width="300" height="250" src="https://t.example/a.gif">
           <img width="300" height="250" src="/local/pixel.gif">
-        "#;
-        let out = rewrite_creative_html(&settings, html);
-        // Absolute image should be rewritten through first-party unified proxy
-        assert!(out.contains("/first-party/proxy?tsurl="));
-        // Original absolute URL may be transformed; ensure first-party path present
-        // Relative should remain unchanged
-        assert!(out.contains("/local/pixel.gif"));
+        "#,
+                "/local/pixel.gif",
+            ),
+            (
+                "rewrites script src and leaves relative",
+                r#"
+          <script src="https://cdn.example/lib.js"></script>
+          <script src="/local/app.js"></script>
+        "#,
+                "<script src=\"/local/app.js\"",
+            ),
+        ] {
+            let settings = crate::test_support::tests::create_test_settings();
+            let out = rewrite_creative_html(&settings, html);
+            // Absolute image should be rewritten through first-party unified proxy
+            assert!(
+                out.contains("/first-party/proxy?tsurl="),
+                "{case}: should match expected result"
+            );
+            // Original absolute URL may be transformed; ensure first-party path present
+            // Relative should remain unchanged
+            assert!(
+                out.contains(relative),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
@@ -3276,18 +3262,6 @@ b{background:url(\"https://cdn.example/c.png\")}";
     }
 
     #[test]
-    fn rewrites_script_src_and_leaves_relative() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let html = r#"
-          <script src="https://cdn.example/lib.js"></script>
-          <script src="/local/app.js"></script>
-        "#;
-        let out = rewrite_creative_html(&settings, html);
-        assert!(out.contains("/first-party/proxy?tsurl="));
-        assert!(out.contains("<script src=\"/local/app.js\""));
-    }
-
-    #[test]
     fn rewrites_stylesheet_and_preload_links() {
         let settings = crate::test_support::tests::create_test_settings();
         let html = r#"
@@ -3302,14 +3276,31 @@ b{background:url(\"https://cdn.example/c.png\")}";
 
     #[test]
     fn rewrites_media_sources_video_audio_source() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let html = r#"
+        for (case, html) in [
+            (
+                "rewrites media sources video audio source",
+                r#"
           <video src="https://cdn.example/v.mp4"></video>
           <audio src="//cdn.example/a.mp3"></audio>
           <video><source src="https://cdn.example/trailer.mp4"></video>
-        "#;
-        let out = rewrite_creative_html(&settings, html);
-        assert!(out.matches("/first-party/proxy?tsurl=").count() >= 3);
+        "#,
+            ),
+            (
+                "rewrites object and embed and input image",
+                r#"
+          <object data="https://cdn.example/a.swf"></object>
+          <embed src="//cdn.example/b.swf"></embed>
+          <input type="image" src="https://cdn.example/btn.png">
+        "#,
+            ),
+        ] {
+            let settings = crate::test_support::tests::create_test_settings();
+            let out = rewrite_creative_html(&settings, html);
+            assert!(
+                out.matches("/first-party/proxy?tsurl=").count() >= 3,
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
@@ -3342,18 +3333,6 @@ b{background:url(\"https://cdn.example/c.png\")}";
         ];
 
         assert_rewritten_srcset_attr_cases("imagesrcset", &cases);
-    }
-
-    #[test]
-    fn rewrites_object_and_embed_and_input_image() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let html = r#"
-          <object data="https://cdn.example/a.swf"></object>
-          <embed src="//cdn.example/b.swf"></embed>
-          <input type="image" src="https://cdn.example/btn.png">
-        "#;
-        let out = rewrite_creative_html(&settings, html);
-        assert!(out.matches("/first-party/proxy?tsurl=").count() >= 3);
     }
 
     #[test]
@@ -4634,17 +4613,50 @@ b{background:url(\"https://cdn.example/c.png\")}";
 
     #[test]
     fn sanitize_passes_safe_static_markup() {
-        let html = r#"<div><img src="https://example.com/ad.png" alt="ad"><a href="https://example.com">click</a></div>"#;
-        let out = sanitize_creative_html(html);
-        assert!(out.contains("<img"), "should preserve img tag");
-        assert!(
-            out.contains("https://example.com/ad.png"),
-            "should preserve safe src"
-        );
-        assert!(
-            out.contains("https://example.com"),
-            "should preserve safe href"
-        );
+        for (case, html, element_or_attribute, first_retained, second_retained) in [
+            (
+                "sanitize passes safe static markup",
+                r#"<div><img src="https://example.com/ad.png" alt="ad"><a href="https://example.com">click</a></div>"#,
+                "<img",
+                "https://example.com/ad.png",
+                "https://example.com",
+            ),
+            (
+                "sanitize preserves iframe element and src",
+                r#"<div>ad</div><iframe src="https://evil.example/"></iframe>"#,
+                "<iframe",
+                "https://evil.example/",
+                "ad",
+            ),
+            (
+                "sanitize preserves safe srcset",
+                r#"<img srcset="https://cdn.example/small.png 1x, https://cdn.example/large.png 2x" alt="ad">"#,
+                "srcset",
+                "small.png",
+                "large.png",
+            ),
+            (
+                "sanitize preserves safe imagesrcset",
+                r#"<picture><source imagesrcset="https://cdn.example/img-1x.png 1x, https://cdn.example/img-2x.png 2x" /></picture>"#,
+                "imagesrcset",
+                "img-1x.png",
+                "img-2x.png",
+            ),
+        ] {
+            let out = sanitize_creative_html(html);
+            assert!(
+                out.contains(element_or_attribute),
+                "{case}: should match expected result"
+            );
+            assert!(
+                out.contains(first_retained),
+                "{case}: should match expected result"
+            );
+            assert!(
+                out.contains(second_retained),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
@@ -4654,18 +4666,6 @@ b{background:url(\"https://cdn.example/c.png\")}";
         assert!(!out.contains("<script"), "should remove script element");
         assert!(!out.contains("alert"), "should remove script content");
         assert!(out.contains("ad content"), "should preserve safe content");
-    }
-
-    #[test]
-    fn sanitize_preserves_iframe_element_and_src() {
-        let html = r#"<div>ad</div><iframe src="https://evil.example/"></iframe>"#;
-        let out = sanitize_creative_html(html);
-        assert!(out.contains("<iframe"), "should preserve iframe element");
-        assert!(
-            out.contains("https://evil.example/"),
-            "should preserve safe iframe src"
-        );
-        assert!(out.contains("ad"), "should preserve safe content");
     }
 
     #[test]
@@ -4713,27 +4713,59 @@ b{background:url(\"https://cdn.example/c.png\")}";
 
     #[test]
     fn sanitize_strips_vbscript_src() {
-        let html = r#"<img src="vbscript:MsgBox(1)">"#;
-        let out = sanitize_creative_html(html);
-        assert!(!out.contains("vbscript:"), "should strip vbscript: src");
-    }
-
-    #[test]
-    fn sanitize_strips_data_uri_src() {
-        let html = r#"<img src="data:text/html,<script>alert(1)</script>">"#;
-        let out = sanitize_creative_html(html);
-        assert!(!out.contains("data:text/html"), "should strip data: src");
-    }
-
-    #[test]
-    fn sanitize_strips_dangerous_data_src_attribute() {
-        // data-src is used by lazy-loaders; dangerous URI schemes must be stripped.
-        let html = r#"<img data-src="javascript:alert(1)" alt="ad">"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("javascript:"),
-            "should strip javascript: in data-src"
-        );
+        for (case, html, forbidden_scheme) in [
+            (
+                "sanitize strips vbscript src",
+                r#"<img src="vbscript:MsgBox(1)">"#,
+                "vbscript:",
+            ),
+            (
+                "sanitize strips data uri src",
+                r#"<img src="data:text/html,<script>alert(1)</script>">"#,
+                "data:text/html",
+            ),
+            (
+                "sanitize strips dangerous data src attribute",
+                r#"<img data-src="javascript:alert(1)" alt="ad">"#,
+                "javascript:",
+            ),
+            (
+                "sanitize strips javascript in action and formaction",
+                r#"<form action="javascript:steal()"><button formaction="javascript:also()">go</button></form>"#,
+                "javascript:",
+            ),
+            (
+                "sanitize strips javascript in background and poster",
+                r#"<table background="javascript:xss()"><video poster="javascript:xss()"></video></table>"#,
+                "javascript:",
+            ),
+            (
+                "sanitize strips javascript in xlink href",
+                r#"<svg><use xlink:href="javascript:alert(1)"/></svg>"#,
+                "javascript:",
+            ),
+            (
+                "sanitize strips whitespace padded dangerous uri",
+                r#"<a href="  javascript:alert(1)">click</a>"#,
+                "javascript:",
+            ),
+            (
+                "sanitize strips data svg src",
+                r#"<img src="data:image/svg+xml,<svg onload='alert(1)'/>">ad</img>"#,
+                "data:image/svg+xml",
+            ),
+            (
+                "sanitize strips data application href",
+                r#"<a href="data:application/javascript,alert(1)">click</a>"#,
+                "data:application/",
+            ),
+        ] {
+            let out = sanitize_creative_html(html);
+            assert!(
+                !out.contains(forbidden_scheme),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
@@ -4770,22 +4802,6 @@ b{background:url(\"https://cdn.example/c.png\")}";
     }
 
     #[test]
-    fn sanitize_preserves_safe_srcset() {
-        // A fully safe srcset must be preserved.
-        let html = r#"<img srcset="https://cdn.example/small.png 1x, https://cdn.example/large.png 2x" alt="ad">"#;
-        let out = sanitize_creative_html(html);
-        assert!(out.contains("srcset"), "should preserve safe srcset");
-        assert!(
-            out.contains("small.png"),
-            "should preserve first srcset URL"
-        );
-        assert!(
-            out.contains("large.png"),
-            "should preserve second srcset URL"
-        );
-    }
-
-    #[test]
     fn sanitize_strips_dangerous_imagesrcset_on_source() {
         // <source> is not in the element removal list, so imagesrcset must be
         // sanitized by the attribute handler. <link imagesrcset> is already
@@ -4814,24 +4830,6 @@ b{background:url(\"https://cdn.example/c.png\")}";
         assert!(
             !out.contains("imagesrcset"),
             "should remove imagesrcset with non-leading dangerous URL"
-        );
-    }
-
-    #[test]
-    fn sanitize_preserves_safe_imagesrcset() {
-        let html = r#"<picture><source imagesrcset="https://cdn.example/img-1x.png 1x, https://cdn.example/img-2x.png 2x" /></picture>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            out.contains("imagesrcset"),
-            "should preserve safe imagesrcset"
-        );
-        assert!(
-            out.contains("img-1x.png"),
-            "should preserve first candidate"
-        );
-        assert!(
-            out.contains("img-2x.png"),
-            "should preserve second candidate"
         );
     }
 
@@ -4865,12 +4863,29 @@ b{background:url(\"https://cdn.example/c.png\")}";
 
     #[test]
     fn sanitize_strips_javascript_in_style() {
-        let html = r#"<div style="background:javascript:alert(1)">ad</div>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("javascript:"),
-            "should strip javascript: in style"
-        );
+        for (case, html, forbidden_scheme) in [
+            (
+                "sanitize strips javascript in style",
+                r#"<div style="background:javascript:alert(1)">ad</div>"#,
+                "javascript:",
+            ),
+            (
+                "sanitize strips data text in style url",
+                r#"<div style="background: url('data:text/html,<script>xss</script>')">ad</div>"#,
+                "data:text/",
+            ),
+            (
+                "sanitize strips data svg in style url",
+                r#"<div style="background: url('data:image/svg+xml,<svg onload=alert(1)>')">ad</div>"#,
+                "data:image/svg",
+            ),
+        ] {
+            let out = sanitize_creative_html(html);
+            assert!(
+                !out.contains(forbidden_scheme),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
@@ -4943,48 +4958,6 @@ b{background:url(\"https://cdn.example/c.png\")}";
     }
 
     #[test]
-    fn sanitize_strips_javascript_in_action_and_formaction() {
-        let html = r#"<form action="javascript:steal()"><button formaction="javascript:also()">go</button></form>"#;
-        let out = sanitize_creative_html(html);
-        // form is fully removed; button survives but formaction is stripped
-        assert!(
-            !out.contains("javascript:"),
-            "should strip javascript: URIs"
-        );
-    }
-
-    #[test]
-    fn sanitize_strips_javascript_in_background_and_poster() {
-        let html = r#"<table background="javascript:xss()"><video poster="javascript:xss()"></video></table>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("javascript:"),
-            "should strip javascript: in background and poster"
-        );
-    }
-
-    #[test]
-    fn sanitize_strips_javascript_in_xlink_href() {
-        let html = r#"<svg><use xlink:href="javascript:alert(1)"/></svg>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("javascript:"),
-            "should strip javascript: in xlink:href"
-        );
-    }
-
-    #[test]
-    fn sanitize_strips_whitespace_padded_dangerous_uri() {
-        // Dangerous URIs may have leading whitespace before the scheme.
-        let html = r#"<a href="  javascript:alert(1)">click</a>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("javascript:"),
-            "should strip whitespace-padded javascript: href"
-        );
-    }
-
-    #[test]
     fn sanitize_preserves_data_image_src() {
         // Safe raster formats must pass through unchanged.
         for mime in &[
@@ -5001,52 +4974,6 @@ b{background:url(\"https://cdn.example/c.png\")}";
                 "should preserve data:{mime} src"
             );
         }
-    }
-
-    #[test]
-    fn sanitize_strips_data_svg_src() {
-        // data:image/svg+xml can embed <script> and event handlers — must be stripped.
-        let html = r#"<img src="data:image/svg+xml,<svg onload='alert(1)'/>">ad</img>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("data:image/svg+xml"),
-            "should strip data:image/svg+xml src"
-        );
-    }
-
-    #[test]
-    fn sanitize_strips_data_application_href() {
-        // data:application/* can carry JS payloads and must be stripped.
-        let html = r#"<a href="data:application/javascript,alert(1)">click</a>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("data:application/"),
-            "should strip data:application href"
-        );
-    }
-
-    #[test]
-    fn sanitize_strips_data_text_in_style_url() {
-        // data:text/* inside a CSS url() value can carry executable HTML — must be stripped.
-        let html =
-            r#"<div style="background: url('data:text/html,<script>xss</script>')">ad</div>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("data:text/"),
-            "should strip data:text/ in style url()"
-        );
-    }
-
-    #[test]
-    fn sanitize_strips_data_svg_in_style_url() {
-        // data:image/svg+xml inside a CSS url() can execute JS — must be stripped.
-        let html =
-            r#"<div style="background: url('data:image/svg+xml,<svg onload=alert(1)>')">ad</div>"#;
-        let out = sanitize_creative_html(html);
-        assert!(
-            !out.contains("data:image/svg"),
-            "should strip data:image/svg in style url()"
-        );
     }
 
     #[test]

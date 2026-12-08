@@ -295,69 +295,117 @@ mod tests {
 
     #[test]
     fn finds_double_quoted_payload() {
-        let script = r#"self.__next_f.push([1,"hello world"])"#;
-        let (start, end) = find_rsc_push_payload_range(script).expect("should find payload");
-        assert_eq!(&script[start..end], "hello world");
-    }
-
-    #[test]
-    fn finds_single_quoted_payload() {
-        let script = "self.__next_f.push([1,'hello world'])";
-        let (start, end) = find_rsc_push_payload_range(script).expect("should find payload");
-        assert_eq!(&script[start..end], "hello world");
-    }
-
-    #[test]
-    fn finds_assignment_form() {
-        let script = r#"(self.__next_f=self.__next_f||[]).push([1,"payload"])"#;
-        let (start, end) = find_rsc_push_payload_range(script).expect("should find payload");
-        assert_eq!(&script[start..end], "payload");
+        for (case, script, expected) in [
+            (
+                "finds double quoted payload",
+                r#"self.__next_f.push([1,"hello world"])"#,
+                "hello world",
+            ),
+            (
+                "finds single quoted payload",
+                "self.__next_f.push([1,'hello world'])",
+                "hello world",
+            ),
+            (
+                "finds assignment form",
+                r#"(self.__next_f=self.__next_f||[]).push([1,"payload"])"#,
+                "payload",
+            ),
+        ] {
+            let (start, end) = find_rsc_push_payload_range(script).expect("should find payload");
+            assert_eq!(
+                &script[start..end],
+                expected,
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
     fn returns_none_for_trailing_backslash() {
-        let script = r#"self.__next_f.push([1,"incomplete\"])"#;
-        assert!(find_rsc_push_payload_range(script).is_none());
-    }
-
-    #[test]
-    fn returns_none_for_unterminated_string() {
-        let script = r#"self.__next_f.push([1,"no closing quote"#;
-        assert!(find_rsc_push_payload_range(script).is_none());
+        for (case, script) in [
+            (
+                "returns none for trailing backslash",
+                r#"self.__next_f.push([1,"incomplete\"])"#,
+            ),
+            (
+                "returns none for unterminated string",
+                r#"self.__next_f.push([1,"no closing quote"#,
+            ),
+        ] {
+            assert!(
+                find_rsc_push_payload_range(script).is_none(),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     // RscUrlRewriter tests
 
     #[test]
     fn rsc_url_rewriter_rewrites_https_url() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"https://origin.example.com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"url":"https://proxy.example.com/path"}"#);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_rewrites_http_url() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"http://origin.example.com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "http");
-        assert_eq!(result, r#"{"url":"http://proxy.example.com/path"}"#);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_rewrites_protocol_relative_url() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"//origin.example.com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"url":"//proxy.example.com/path"}"#);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_rewrites_escaped_slashes() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"\/\/origin.example.com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"url":"\/\/proxy.example.com/path"}"#);
+        for (case, input, origin, scheme, expected) in [
+            (
+                "rsc url rewriter rewrites https url",
+                r#"{"url":"https://origin.example.com/path"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"url":"https://proxy.example.com/path"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites http url",
+                r#"{"url":"http://origin.example.com/path"}"#,
+                "origin.example.com",
+                "http",
+                r#"{"url":"http://proxy.example.com/path"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites protocol relative url",
+                r#"{"url":"//origin.example.com/path"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"url":"//proxy.example.com/path"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites escaped slashes",
+                r#"{"url":"\/\/origin.example.com/path"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"url":"\/\/proxy.example.com/path"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites bare host",
+                r#"{"siteProductionDomain":"origin.example.com"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"siteProductionDomain":"proxy.example.com"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites explicit port urls",
+                r#"{"url":"https://origin.example.com:8443/path","asset":"//origin.example.com:9443/file.js"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"url":"https://proxy.example.com:8443/path","asset":"//proxy.example.com:9443/file.js"}"#,
+            ),
+            (
+                "rsc url rewriter does not rewrite partial hostname",
+                r#"{"domain":"subexample.com"}"#,
+                "example.com",
+                "https",
+                r#"{"domain":"subexample.com"}"#,
+            ),
+            (
+                "rsc url rewriter supports regex metacharacters in origin literal",
+                r#"{"url":"https://origin.(example).com/path"}"#,
+                "origin.(example).com",
+                "https",
+                r#"{"url":"https://proxy.example.com/path"}"#,
+            ),
+        ] {
+            let rewriter = RscUrlRewriter::new();
+            let result = rewriter.rewrite(input, origin, "proxy.example.com", scheme);
+            assert_eq!(result, expected, "{case}: should match expected result");
+        }
     }
 
     #[test]
@@ -386,34 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn rsc_url_rewriter_rewrites_bare_host() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"siteProductionDomain":"origin.example.com"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"siteProductionDomain":"proxy.example.com"}"#);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_rewrites_explicit_port_urls() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"https://origin.example.com:8443/path","asset":"//origin.example.com:9443/file.js"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(
-            result,
-            r#"{"url":"https://proxy.example.com:8443/path","asset":"//proxy.example.com:9443/file.js"}"#
-        );
-    }
-
-    #[test]
-    fn rsc_url_rewriter_does_not_rewrite_partial_hostname() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"domain":"subexample.com"}"#;
-        let result = rewriter.rewrite(input, "example.com", "proxy.example.com", "https");
-        // Should not rewrite because "example.com" is not a standalone host here
-        assert_eq!(result, r#"{"domain":"subexample.com"}"#);
-    }
-
-    #[test]
     fn rsc_url_rewriter_no_change_when_origin_not_present() {
         let rewriter = RscUrlRewriter::new();
         let input = r#"{"url":"https://other.example.com/path"}"#;
@@ -421,14 +441,6 @@ mod tests {
         // Should return borrowed reference (no allocation)
         assert!(matches!(result, Cow::Borrowed(_)));
         assert_eq!(result, input);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_supports_regex_metacharacters_in_origin_literal() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"https://origin.(example).com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.(example).com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"url":"https://proxy.example.com/path"}"#);
     }
 
     #[test]

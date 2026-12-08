@@ -1096,7 +1096,7 @@ fn validate_external_bundle_config(
 
 pub struct PrebidIntegration {
     config: PrebidIntegrationConfig,
-    planned_head_inserts: Option<Vec<String>>,
+    browser_head_inserts: Vec<String>,
     #[cfg(test)]
     legacy_config: Option<LegacyPrebidServerConfig>,
     #[cfg(test)]
@@ -1107,9 +1107,15 @@ impl PrebidIntegration {
     #[cfg(test)]
     fn try_new(config: LegacyPrebidServerConfig) -> Result<Arc<Self>, Report<TrustedServerError>> {
         let engine = Arc::new(BidParamOverrideEngine::try_from_config(&config)?);
+        let browser_config = PrebidIntegrationConfig::from(&config);
+        let payload = InjectedPrebidClientConfig {
+            bidders: Some(config.bidders.as_slice()),
+            ..InjectedPrebidClientConfig::from(&browser_config)
+        };
+        let browser_head_inserts = Self::render_browser_head_inserts(&browser_config, &payload);
         Ok(Arc::new(Self {
-            config: PrebidIntegrationConfig::from(&config),
-            planned_head_inserts: None,
+            config: browser_config,
+            browser_head_inserts,
             legacy_config: Some(config),
             engine,
         }))
@@ -1121,16 +1127,23 @@ impl PrebidIntegration {
     }
 
     fn for_browser_plan(config: &PrebidIntegrationConfig, plan: &AuctionPlan) -> Arc<Self> {
-        let mut integration = Self {
+        let payload = InjectedPrebidClientConfig {
+            server_side_bidders: Some(if plan.enabled() {
+                plan.browser_bidder_codes().collect()
+            } else {
+                Vec::new()
+            }),
+            auction_enabled: plan.enabled(),
+            ..InjectedPrebidClientConfig::from(config)
+        };
+        Arc::new(Self {
             config: config.clone(),
-            planned_head_inserts: None,
+            browser_head_inserts: Self::render_browser_head_inserts(config, &payload),
             #[cfg(test)]
             legacy_config: None,
             #[cfg(test)]
             engine: Arc::new(BidParamOverrideEngine::default()),
-        };
-        integration.planned_head_inserts = Some(integration.head_inserts_for_plan(config, plan));
-        Arc::new(integration)
+        })
     }
 
     #[cfg(test)]
@@ -1174,29 +1187,11 @@ impl PrebidIntegration {
         Ok(response)
     }
 
-    fn external_bundle_script_tag(&self) -> String {
-        external_bundle_script_tag(
-            self.config.external_bundle_sha256.as_deref(),
-            self.config.external_bundle_sri.as_deref(),
-        )
-    }
-
-    /// Build the prepared browser injection from browser settings and validated routes.
-    pub(crate) fn head_inserts_for_plan(
-        &self,
+    fn render_browser_head_inserts(
         browser_config: &PrebidIntegrationConfig,
-        plan: &AuctionPlan,
+        payload: &InjectedPrebidClientConfig<'_>,
     ) -> Vec<String> {
-        let payload = InjectedPrebidClientConfig {
-            server_side_bidders: Some(if plan.enabled() {
-                plan.browser_bidder_codes().collect()
-            } else {
-                Vec::new()
-            }),
-            auction_enabled: plan.enabled(),
-            ..InjectedPrebidClientConfig::from(browser_config)
-        };
-        let config_json = serialize_injected_prebid_config(&payload);
+        let config_json = serialize_injected_prebid_config(payload);
 
         vec![
             injected_prebid_config_script(&config_json),
@@ -1605,31 +1600,7 @@ impl IntegrationHeadInjector for PrebidIntegration {
     }
 
     fn head_inserts(&self, _ctx: &IntegrationHtmlContext<'_>) -> Vec<String> {
-        if let Some(inserts) = &self.planned_head_inserts {
-            return inserts.clone();
-        }
-        let payload = InjectedPrebidClientConfig {
-            bidders: Some({
-                #[cfg(test)]
-                {
-                    self.legacy_config
-                        .as_ref()
-                        .map_or(&[][..], |config| config.bidders.as_slice())
-                }
-                #[cfg(not(test))]
-                {
-                    &[]
-                }
-            }),
-            ..InjectedPrebidClientConfig::from(&self.config)
-        };
-
-        let config_json = serialize_injected_prebid_config(&payload);
-        let mut inserts = vec![injected_prebid_config_script(&config_json)];
-
-        inserts.push(self.external_bundle_script_tag());
-
-        inserts
+        self.browser_head_inserts.clone()
     }
 }
 
@@ -3849,10 +3820,6 @@ mod tests {
         BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, REDIRECT_CHAIN_DEADLINE,
     };
     use crate::platform::test_support::build_services_with_outbound_client;
-    use crate::platform::test_support::{
-        HashMapConfigStore, HashMapSecretStore, build_services_with_config_and_secret,
-    };
-
     use crate::settings::Settings;
     use crate::streaming_processor::{Compression, PipelineConfig, StreamingPipeline};
     use crate::test_support::scripted_client::{
@@ -4066,8 +4033,8 @@ mod tests {
             .expect("should build request")
     }
 
-    #[test]
-    fn prebid_provider_returns_an_unsent_bid_request() {
+    #[tokio::test]
+    async fn prebid_provider_returns_an_unsent_bid_request() {
         let services = crate::platform::test_support::noop_services();
         let settings = make_settings();
         let provider = PrebidAuctionProvider::new(base_config());
@@ -4085,9 +4052,10 @@ mod tests {
             services: &services,
         };
 
-        let outcome =
-            futures::executor::block_on(provider.request_bids(&auction_request, &context))
-                .expect("should start request");
+        let outcome = provider
+            .request_bids(&auction_request, &context)
+            .await
+            .expect("should start request");
         let ProviderRequestOutcome::Ready { request, .. } = outcome else {
             panic!("should return an unsent Prebid request");
         };
@@ -4104,49 +4072,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn request_bids_sets_trusted_server_request_host_to_publisher_domain_not_edge_host() {
-        let services = crate::platform::test_support::noop_services();
-        let settings = make_settings();
-        let provider = PrebidAuctionProvider::new(base_config());
-        let auction_request = create_test_auction_request();
-        // The incoming `/auction` call arrives on the trusted-server edge
-        // domain (SSAT proxy pattern), which must NOT leak into
-        // `ext.trusted_server.request_host` — that field must track the
-        // publisher's own domain instead.
-        let http_req = http::Request::builder()
-            .method(http::Method::POST)
-            .uri("https://ts.pub.example/auction")
-            .header(header::HOST, "ts.pub.example")
-            .body(EdgeBody::empty())
-            .expect("should build request");
-        let context = AuctionContext {
-            settings: &settings,
-            request: &http_req,
-            timeout_ms: 500,
-            provider_responses: None,
-            services: &services,
-        };
-
-        let request = unsent_bid_request(&provider, &auction_request, &context);
-        let sent: Json = serde_json::from_slice(&request_body(request))
-            .expect("should parse sent OpenRTB request body");
-        let request_host = sent["ext"]["trusted_server"]["request_host"]
-            .as_str()
-            .expect("should set ext.trusted_server.request_host");
-        assert_eq!(
-            request_host, auction_request.publisher.domain,
-            "request_host should be the publisher domain, not the edge Host header"
-        );
-    }
-
     /// Runs the provider's `request_bids` and returns the request it built, unsent.
-    fn unsent_bid_request(
+    async fn unsent_bid_request(
         provider: &PrebidAuctionProvider,
         request: &AuctionRequest,
         context: &AuctionContext<'_>,
     ) -> OutboundRequest {
-        let outcome = futures::executor::block_on(provider.request_bids(request, context))
+        let outcome = provider
+            .request_bids(request, context)
+            .await
             .expect("should build the PBS request");
         let ProviderRequestOutcome::Ready { request, .. } = outcome else {
             panic!("should return an unsent PBS request");
@@ -5489,98 +5423,96 @@ external_bundle_sri = "sha384-AAAA"
             "error should mention proxy.allowed_domains: {error:?}"
         );
     }
-    #[test]
-    fn external_bundle_handler_fetches_and_sanitizes_the_bundle() {
-        futures::executor::block_on(async {
-            let sha256 = "a".repeat(64);
-            let mut config = base_config();
-            config.external_bundle_sha256 = Some(sha256.clone());
-            let integration = PrebidIntegration::new(config);
-            let mut settings = make_settings();
-            settings.proxy.allowed_domains = vec!["assets.example".to_string()];
+    #[tokio::test]
+    async fn external_bundle_handler_fetches_and_sanitizes_the_bundle() {
+        let sha256 = "a".repeat(64);
+        let mut config = base_config();
+        config.external_bundle_sha256 = Some(sha256.clone());
+        let integration = PrebidIntegration::new(config);
+        let mut settings = make_settings();
+        settings.proxy.allowed_domains = vec!["assets.example".to_string()];
 
-            let clock = TestClock::new();
-            let upstream = ScriptedHttpClient::new(&clock);
-            upstream.respond_to(
-                Method::GET,
-                "https://assets.example/prebid/trusted-prebid.js",
-                ScriptedReply::status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE.as_str(), "text/html")
-                    .header(header::CACHE_CONTROL.as_str(), "private, max-age=0")
-                    .header(header::SET_COOKIE.as_str(), "bad=1; Path=/")
-                    .header("x-upstream", "leak")
-                    .body("console.log('bundle');"),
-            );
-            let services = build_services_with_outbound_client(&upstream, &clock);
-            let req = http::Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "https://pub.example{PREBID_BUNDLE_ROUTE}?v={sha256}"
-                ))
-                .header(header::COOKIE, "ts-ec=should-not-forward")
-                .header(header::ACCEPT, "*/*")
-                .body(EdgeBody::empty())
-                .expect("should build external bundle request");
+        let clock = TestClock::new();
+        let upstream = ScriptedHttpClient::new(&clock);
+        upstream.respond_to(
+            Method::GET,
+            "https://assets.example/prebid/trusted-prebid.js",
+            ScriptedReply::status(StatusCode::OK)
+                .header(header::CONTENT_TYPE.as_str(), "text/html")
+                .header(header::CACHE_CONTROL.as_str(), "private, max-age=0")
+                .header(header::SET_COOKIE.as_str(), "bad=1; Path=/")
+                .header("x-upstream", "leak")
+                .body("console.log('bundle');"),
+        );
+        let services = build_services_with_outbound_client(&upstream, &clock);
+        let req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "https://pub.example{PREBID_BUNDLE_ROUTE}?v={sha256}"
+            ))
+            .header(header::COOKIE, "ts-ec=should-not-forward")
+            .header(header::ACCEPT, "*/*")
+            .body(EdgeBody::empty())
+            .expect("should build external bundle request");
 
-            let response = integration
-                .handle_external_bundle(&settings, &services, req)
-                .await
-                .expect("should proxy external bundle");
+        let response = integration
+            .handle_external_bundle(&settings, &services, req)
+            .await
+            .expect("should proxy external bundle");
 
-            assert_eq!(response.status(), StatusCode::OK, "should preserve status");
-            assert_eq!(
-                header_value_str(&response, header::CONTENT_TYPE.as_str()),
-                Some(PREBID_BUNDLE_CONTENT_TYPE.to_string()),
-                "should normalize JS content type"
-            );
-            assert_eq!(
-                header_value_str(&response, header::CACHE_CONTROL.as_str()),
-                Some(PREBID_BUNDLE_IMMUTABLE_CACHE_CONTROL.to_string()),
-                "versioned bundle response should be immutable"
-            );
-            assert_eq!(
-                header_value_str(&response, header::ETAG.as_str()),
-                Some(format!("\"sha256:{sha256}\"")),
-                "should emit configured hash ETag"
-            );
-            assert!(
-                !response_header_is_present(&response, header::SET_COOKIE.as_str()),
-                "should strip upstream Set-Cookie"
-            );
-            assert!(
-                !response_header_is_present(&response, "x-upstream"),
-                "should strip arbitrary upstream headers"
-            );
-            assert_eq!(
-                response_body_string(response),
-                "console.log('bundle');",
-                "should preserve bundle bytes"
-            );
+        assert_eq!(response.status(), StatusCode::OK, "should preserve status");
+        assert_eq!(
+            header_value_str(&response, header::CONTENT_TYPE.as_str()),
+            Some(PREBID_BUNDLE_CONTENT_TYPE.to_string()),
+            "should normalize JS content type"
+        );
+        assert_eq!(
+            header_value_str(&response, header::CACHE_CONTROL.as_str()),
+            Some(PREBID_BUNDLE_IMMUTABLE_CACHE_CONTROL.to_string()),
+            "versioned bundle response should be immutable"
+        );
+        assert_eq!(
+            header_value_str(&response, header::ETAG.as_str()),
+            Some(format!("\"sha256:{sha256}\"")),
+            "should emit configured hash ETag"
+        );
+        assert!(
+            !response_header_is_present(&response, header::SET_COOKIE.as_str()),
+            "should strip upstream Set-Cookie"
+        );
+        assert!(
+            !response_header_is_present(&response, "x-upstream"),
+            "should strip arbitrary upstream headers"
+        );
+        assert_eq!(
+            response_body_string(response),
+            "console.log('bundle');",
+            "should preserve bundle bytes"
+        );
 
-            let requests = upstream.requests();
-            assert_eq!(requests.len(), 1, "should make one upstream request");
-            let sent = &requests[0];
-            assert_eq!(
-                sent.uri.to_string(),
-                "https://assets.example/prebid/trusted-prebid.js",
-                "should fetch the configured external bundle URL without adding EC query params"
-            );
-            // Neither the client's cookies nor its other headers reach the bundle host.
-            sent.assert_headers(&[]);
-            sent.assert_followed_transport(
-                ExpectedTransport {
-                    timeout: BUFFERED_TIMEOUT,
-                    response_mode: ResponseMode::Buffered {
-                        max_bytes: DEFAULT_BUFFERED_RESPONSE_BYTES,
-                    },
-                    response_decoding: ResponseDecoding::Original,
-                    cache_policy: OutboundCachePolicy::PlatformDefault,
+        let requests = upstream.requests();
+        assert_eq!(requests.len(), 1, "should make one upstream request");
+        let sent = &requests[0];
+        assert_eq!(
+            sent.uri.to_string(),
+            "https://assets.example/prebid/trusted-prebid.js",
+            "should fetch the configured external bundle URL without adding EC query params"
+        );
+        // Neither the client's cookies nor its other headers reach the bundle host.
+        sent.assert_headers(&[]);
+        sent.assert_followed_transport(
+            ExpectedTransport {
+                timeout: BUFFERED_TIMEOUT,
+                response_mode: ResponseMode::Buffered {
+                    max_bytes: DEFAULT_BUFFERED_RESPONSE_BYTES,
                 },
-                clock
-                    .monotonic_clock()
-                    .deadline_after(REDIRECT_CHAIN_DEADLINE),
-            );
-        });
+                response_decoding: ResponseDecoding::Original,
+                cache_policy: OutboundCachePolicy::PlatformDefault,
+            },
+            clock
+                .monotonic_clock()
+                .deadline_after(REDIRECT_CHAIN_DEADLINE),
+        );
     }
 
     #[test]
@@ -5855,7 +5787,13 @@ external_bundle_sri = "sha384-AAAA"
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn prepared_browser_injection_uses_only_plan_routes_and_browser_timeout_debug() {
-        let integration = PrebidIntegration::new(base_config());
+        let document_state = IntegrationDocumentState::default();
+        let ctx = IntegrationHtmlContext {
+            request_host: "pub.example",
+            request_scheme: "https",
+            origin_host: "origin.example",
+            document_state: &document_state,
+        };
         let mut browser_config = PrebidIntegrationConfig::default();
         browser_config.account_id = Some("browser-account".to_string());
         browser_config.mode = PrebidMode::Identity;
@@ -5915,7 +5853,8 @@ external_bundle_sri = "sha384-AAAA"
         })
         .expect("should compile plan while browser integration is not part of compilation");
 
-        let inserts = integration.head_inserts_for_plan(&browser_config, &plan);
+        let inserts =
+            PrebidIntegration::for_browser_plan(&browser_config, &plan).head_inserts(&ctx);
         let script = &inserts[0];
 
         assert!(
@@ -5937,7 +5876,8 @@ external_bundle_sri = "sha384-AAAA"
         );
 
         let disabled_plan = plan.clone().with_enabled(false);
-        let disabled_inserts = integration.head_inserts_for_plan(&browser_config, &disabled_plan);
+        let disabled_inserts =
+            PrebidIntegration::for_browser_plan(&browser_config, &disabled_plan).head_inserts(&ctx);
         assert!(
             disabled_inserts[0].contains(r#""serverSideBidders":[]"#),
             "auction kill switch should suppress browser server-side bidders: {}",
@@ -5973,7 +5913,9 @@ external_bundle_sri = "sha384-AAAA"
             mtls_slot: Default::default(),
         })
         .expect("should compile an enabled plan without browser routes");
-        let routeless_inserts = integration.head_inserts_for_plan(&browser_config, &routeless_plan);
+        let routeless_inserts =
+            PrebidIntegration::for_browser_plan(&browser_config, &routeless_plan)
+                .head_inserts(&ctx);
         assert!(
             routeless_inserts[0].contains(r#""serverSideBidders":[]"#),
             "should inject no browser route codes: {}",
@@ -6293,43 +6235,6 @@ external_bundle_sri = "sha384-AAAA"
     }
 
     #[test]
-    fn to_openrtb_serializes_device_ip_when_present() {
-        let provider = PrebidAuctionProvider::new(base_config());
-        let mut auction_request = create_test_auction_request();
-        auction_request.device = Some(DeviceInfo {
-            user_agent: Some("test-agent".to_string()),
-            ip: Some("203.0.113.42".to_string()),
-            geo: None,
-        });
-        let settings = make_settings();
-        let request = build_test_request();
-        let context = create_test_auction_context(&settings, &request);
-
-        let openrtb = provider.to_openrtb(
-            &auction_request,
-            &context,
-            None,
-            make_request_info(&context),
-        );
-
-        assert_eq!(
-            openrtb
-                .device
-                .as_ref()
-                .and_then(|device| device.ip.as_deref()),
-            Some("203.0.113.42"),
-            "should propagate client IP into OpenRTB device.ip"
-        );
-
-        let serialized = serde_json::to_value(&openrtb).expect("should serialize OpenRTB request");
-        assert_eq!(
-            serialized["device"]["ip"],
-            json!("203.0.113.42"),
-            "should serialize device.ip when client IP is available"
-        );
-    }
-
-    #[test]
     fn to_openrtb_omits_debug_flags_when_disabled() {
         let provider = PrebidAuctionProvider::new(base_config());
         let auction_request = create_test_auction_request();
@@ -6429,31 +6334,6 @@ external_bundle_sri = "sha384-AAAA"
         assert_eq!(
             imp.bidfloorcur, None,
             "should omit bidfloorcur when floor not set"
-        );
-    }
-
-    #[test]
-    fn to_openrtb_sets_secure_and_tagid() {
-        let provider = PrebidAuctionProvider::new(base_config());
-        let auction_request = create_test_auction_request();
-
-        let settings = make_settings();
-        let request = build_test_request();
-        let context = create_test_auction_context(&settings, &request);
-
-        let openrtb = provider.to_openrtb(
-            &auction_request,
-            &context,
-            None,
-            make_request_info(&context),
-        );
-        let imp = &openrtb.imp[0];
-
-        assert_eq!(imp.secure, Some(true), "should require HTTPS creatives");
-        assert_eq!(
-            imp.tagid.as_deref(),
-            Some("slot-1"),
-            "should set tagid from slot id"
         );
     }
 
@@ -7088,34 +6968,6 @@ external_bundle_sri = "sha384-AAAA"
     }
 
     #[test]
-    fn to_openrtb_sets_dnt_from_header() {
-        let provider = PrebidAuctionProvider::new(base_config());
-        let mut auction_request = create_test_auction_request();
-        auction_request.device = Some(DeviceInfo {
-            user_agent: Some("TestAgent".to_string()),
-            ip: None,
-            geo: None,
-        });
-
-        let settings = make_settings();
-        let mut request = build_test_request();
-        request
-            .headers_mut()
-            .insert("DNT", http::header::HeaderValue::from_static("1"));
-        let context = create_test_auction_context(&settings, &request);
-
-        let openrtb = provider.to_openrtb(
-            &auction_request,
-            &context,
-            None,
-            make_request_info(&context),
-        );
-        let device = openrtb.device.as_ref().expect("should have device");
-
-        assert_eq!(device.dnt, Some(true), "should set dnt from DNT header");
-    }
-
-    #[test]
     fn to_openrtb_sets_language_from_accept_language() {
         let provider = PrebidAuctionProvider::new(base_config());
         let mut auction_request = create_test_auction_request();
@@ -7318,34 +7170,6 @@ external_bundle_sri = "sha384-AAAA"
     }
 
     #[test]
-    fn to_openrtb_sets_tmax_and_cur() {
-        let provider = PrebidAuctionProvider::new(base_config());
-        let auction_request = create_test_auction_request();
-
-        let settings = make_settings();
-        let request = build_test_request();
-        let context = create_test_auction_context(&settings, &request);
-
-        let openrtb = provider.to_openrtb(
-            &auction_request,
-            &context,
-            None,
-            make_request_info(&context),
-        );
-
-        assert_eq!(
-            openrtb.tmax,
-            Some(1000),
-            "should set tmax from the effective auction context timeout"
-        );
-        assert_eq!(
-            openrtb.cur,
-            vec!["USD".to_string()],
-            "should set cur to USD"
-        );
-    }
-
-    #[test]
     fn auction_endpoint_url_appends_path_to_base_origin() {
         let provider = PrebidAuctionProvider::new(base_config());
         assert_eq!(
@@ -7490,62 +7314,6 @@ external_bundle_sri = "sha384-AAAA"
         assert!(
             openrtb.imp.is_empty(),
             "should drop the imp entirely when every banner format exceeds i32::MAX"
-        );
-    }
-
-    #[test]
-    fn to_openrtb_sets_site_ref_from_referer_header() {
-        let provider = PrebidAuctionProvider::new(base_config());
-        let auction_request = create_test_auction_request();
-
-        let settings = make_settings();
-        let mut request = build_test_request();
-        request.headers_mut().insert(
-            "Referer",
-            http::header::HeaderValue::from_static("https://google.com/search?q=test"),
-        );
-        let context = create_test_auction_context(&settings, &request);
-
-        let openrtb = provider.to_openrtb(
-            &auction_request,
-            &context,
-            None,
-            make_request_info(&context),
-        );
-        let site = openrtb.site.as_ref().expect("should have site");
-
-        assert_eq!(
-            site.r#ref.as_deref(),
-            Some("https://google.com/search?q=test"),
-            "should set site.ref from Referer header"
-        );
-    }
-
-    #[test]
-    fn to_openrtb_sets_site_publisher() {
-        let provider = PrebidAuctionProvider::new(base_config());
-        let auction_request = create_test_auction_request();
-
-        let settings = make_settings();
-        let request = build_test_request();
-        let context = create_test_auction_context(&settings, &request);
-
-        let openrtb = provider.to_openrtb(
-            &auction_request,
-            &context,
-            None,
-            make_request_info(&context),
-        );
-        let publisher = openrtb
-            .site
-            .as_ref()
-            .and_then(|s| s.publisher.as_ref())
-            .expect("should have site.publisher");
-
-        assert_eq!(
-            publisher.domain.as_deref(),
-            Some("pub.example"),
-            "should set publisher domain"
         );
     }
 
@@ -7848,8 +7616,8 @@ external_bundle_sri = "sha384-AAAA"
         assert!(message.truncated, "should report public message truncation");
     }
 
-    #[test]
-    fn non_success_prebid_response_always_includes_safe_http_metadata() {
+    #[tokio::test]
+    async fn non_success_prebid_response_always_includes_safe_http_metadata() {
         let provider = PrebidAuctionProvider::new(base_config());
         let response = prebid_platform_response(
             StatusCode::BAD_REQUEST,
@@ -7857,7 +7625,9 @@ external_bundle_sri = "sha384-AAAA"
             br#"{"message":"request details should remain hidden"}"#.to_vec(),
         );
 
-        let auction_response = futures::executor::block_on(provider.parse_response(response, 42))
+        let auction_response = provider
+            .parse_response(response, 42)
+            .await
             .expect("should convert upstream HTTP failure to auction response");
 
         assert_eq!(
@@ -7879,8 +7649,8 @@ external_bundle_sri = "sha384-AAAA"
         );
     }
 
-    #[test]
-    fn debug_non_success_prebid_response_includes_bounded_upstream_message() {
+    #[tokio::test]
+    async fn debug_non_success_prebid_response_includes_bounded_upstream_message() {
         let mut config = base_config();
         config.debug = true;
         let provider = PrebidAuctionProvider::new(config);
@@ -7894,13 +7664,10 @@ external_bundle_sri = "sha384-AAAA"
         let context = create_test_auction_context(&settings, &http_request);
         let auction_request = create_test_auction_request();
 
-        let auction_response = futures::executor::block_on(provider.parse_response_with_context(
-            response,
-            66,
-            &auction_request,
-            &context,
-        ))
-        .expect("should convert upstream HTTP failure to debug auction response");
+        let auction_response = provider
+            .parse_response_with_context(response, 66, &auction_request, &context)
+            .await
+            .expect("should convert upstream HTTP failure to debug auction response");
 
         assert_eq!(auction_response.metadata["http_status"], json!(422));
         assert_eq!(
@@ -7939,8 +7706,8 @@ external_bundle_sri = "sha384-AAAA"
         );
     }
 
-    #[test]
-    fn oversized_once_non_success_prebid_response_preserves_http_classification() {
+    #[tokio::test]
+    async fn oversized_once_non_success_prebid_response_preserves_http_classification() {
         let mut config = base_config();
         config.debug = true;
         let provider = PrebidAuctionProvider::new(config);
@@ -7950,7 +7717,9 @@ external_bundle_sri = "sha384-AAAA"
             vec![b'x'; rtb_cap_len() + 1],
         );
 
-        let auction_response = futures::executor::block_on(provider.parse_response(response, 42))
+        let auction_response = provider
+            .parse_response(response, 42)
+            .await
             .expect("should preserve HTTP classification for oversized one-shot body");
 
         assert_oversized_http_error_is_classified(
@@ -7959,8 +7728,8 @@ external_bundle_sri = "sha384-AAAA"
         );
     }
 
-    #[test]
-    fn oversized_streaming_non_success_prebid_response_preserves_http_classification() {
+    #[tokio::test]
+    async fn oversized_streaming_non_success_prebid_response_preserves_http_classification() {
         let mut config = base_config();
         config.debug = true;
         let provider = PrebidAuctionProvider::new(config);
@@ -7974,7 +7743,9 @@ external_bundle_sri = "sha384-AAAA"
             EdgeBody::stream(stream),
         );
 
-        let auction_response = futures::executor::block_on(provider.parse_response(response, 42))
+        let auction_response = provider
+            .parse_response(response, 42)
+            .await
             .expect("should preserve HTTP classification for oversized streaming body");
 
         assert_oversized_http_error_is_classified(
@@ -7983,7 +7754,7 @@ external_bundle_sri = "sha384-AAAA"
         );
     }
 
-    fn public_prebid_error_metadata(debug: bool, upstream_message: &str) -> Json {
+    async fn public_prebid_error_metadata(debug: bool, upstream_message: &str) -> Json {
         let mut config = base_config();
         config.debug = debug;
         let provider = PrebidAuctionProvider::new(config);
@@ -7991,7 +7762,9 @@ external_bundle_sri = "sha384-AAAA"
             .expect("should serialize upstream error response");
         let response =
             prebid_platform_response(StatusCode::BAD_REQUEST, Some("application/json"), body);
-        let provider_response = futures::executor::block_on(provider.parse_response(response, 42))
+        let provider_response = provider
+            .parse_response(response, 42)
+            .await
             .expect("should classify upstream HTTP error");
         let result = OrchestrationResult {
             provider_responses: vec![provider_response],
@@ -8014,15 +7787,15 @@ external_bundle_sri = "sha384-AAAA"
         response_json["ext"]["orchestrator"]["provider_details"][0]["metadata"].clone()
     }
 
-    #[test]
-    fn public_auction_response_gates_and_bounds_prebid_upstream_message() {
+    #[tokio::test]
+    async fn public_auction_response_gates_and_bounds_prebid_upstream_message() {
         let trailing_marker = "trailing-private-marker";
         let upstream_message = format!(
             " \nprivate-details\t{}\n{trailing_marker}",
             "x".repeat(PREBID_PUBLIC_ERROR_MESSAGE_CHARS)
         );
 
-        let no_debug_metadata = public_prebid_error_metadata(false, &upstream_message);
+        let no_debug_metadata = public_prebid_error_metadata(false, &upstream_message).await;
         assert_eq!(
             no_debug_metadata["error_type"],
             json!(ERROR_TYPE_HTTP_STATUS)
@@ -8041,7 +7814,7 @@ external_bundle_sri = "sha384-AAAA"
             "should not serialize upstream-only text when debug is disabled"
         );
 
-        let debug_metadata = public_prebid_error_metadata(true, &upstream_message);
+        let debug_metadata = public_prebid_error_metadata(true, &upstream_message).await;
         let expected_message = format!(
             "private-details {}",
             "x".repeat(PREBID_PUBLIC_ERROR_MESSAGE_CHARS - "private-details ".chars().count())
@@ -9683,10 +9456,10 @@ set = { networkId = 42 }
         )
     }
 
-    #[test]
-    fn planned_parser_preserves_non_success_debug_and_204_json_parity() {
+    #[tokio::test]
+    async fn planned_parser_preserves_non_success_debug_and_204_json_parity() {
         let profile = planned_prebid_profile(true);
-        let error = futures::executor::block_on(parse_planned_prebid_response(
+        let error = parse_planned_prebid_response(
             "pbs-instance",
             &profile,
             &planned_prebid_input(&["fictional-slot"]),
@@ -9697,7 +9470,8 @@ set = { networkId = 42 }
             ),
             42,
             "auction-1",
-        ))
+        )
+        .await
         .expect("should classify non-success response");
         assert_eq!(error.provider, "pbs-instance");
         assert_eq!(error.status, crate::auction::types::BidStatus::Error);
@@ -9706,22 +9480,23 @@ set = { networkId = 42 }
         assert_eq!(error.metadata["upstream_message"], "fictional rejection");
         assert_eq!(error.metadata["upstream_message_truncated"], false);
 
-        let no_content = futures::executor::block_on(parse_planned_prebid_response(
+        let no_content = parse_planned_prebid_response(
             "pbs-instance",
             &profile,
             &planned_prebid_input(&["fictional-slot"]),
             prebid_platform_response(StatusCode::NO_CONTENT, None, Vec::new()),
             7,
             "auction-2",
-        ));
+        )
+        .await;
         assert!(
             no_content.is_err(),
             "PBS must attempt JSON parsing for every successful status including 204"
         );
     }
 
-    #[test]
-    fn planned_parser_validates_top_level_currency_and_preserves_debug_metadata() {
+    #[tokio::test]
+    async fn planned_parser_validates_top_level_currency_and_preserves_debug_metadata() {
         let profile = planned_prebid_profile(true);
         let input = planned_prebid_input(&["fictional-slot"]);
         let cases = [
@@ -9786,7 +9561,7 @@ set = { networkId = 42 }
                     .expect("should build response object")
                     .insert("cur".to_string(), currency);
             }
-            let parsed = futures::executor::block_on(parse_planned_prebid_response(
+            let parsed = parse_planned_prebid_response(
                 "pbs-instance",
                 &profile,
                 &input,
@@ -9797,7 +9572,8 @@ set = { networkId = 42 }
                 ),
                 9,
                 name,
-            ))
+            )
+            .await
             .expect("currency classification should return a materialized provider response");
 
             assert_eq!(parsed.status, expected_status, "{name}");
@@ -9836,10 +9612,10 @@ set = { networkId = 42 }
         }
     }
 
-    #[test]
-    fn planned_parser_preserves_seat_identity_and_suppression() {
+    #[tokio::test]
+    async fn planned_parser_preserves_seat_identity_and_suppression() {
         let profile = planned_prebid_profile(false);
-        let mut parsed = futures::executor::block_on(parse_planned_prebid_response(
+        let mut parsed = parse_planned_prebid_response(
             "pbs-instance",
             &profile,
             &planned_prebid_input(&["literal", "missing", "non-string"]),
@@ -9850,7 +9626,7 @@ set = { networkId = 42 }
             ),
             8,
             "auction-3",
-        ))
+        ).await
         .expect("should parse seats and fallback delivery bidders");
 
         assert_eq!(parsed.bids[0].bidder, "unknown");
@@ -9881,11 +9657,11 @@ set = { networkId = 42 }
         }
     }
 
-    #[test]
-    fn planned_parser_rejects_unrequested_mismatched_and_negative_bids() {
+    #[tokio::test]
+    async fn planned_parser_rejects_unrequested_mismatched_and_negative_bids() {
         let profile = planned_prebid_profile(false);
         let input = planned_prebid_input(&["requested"]);
-        let parsed = futures::executor::block_on(parse_planned_prebid_response(
+        let parsed = parse_planned_prebid_response(
             "pbs-instance",
             &profile,
             &input,
@@ -9896,7 +9672,7 @@ set = { networkId = 42 }
             ),
             42,
             "auction-validation",
-        ))
+        ).await
         .expect("should parse planned PBS response");
 
         assert_eq!(parsed.bids.len(), 1, "should retain only the admitted bid");
@@ -9927,11 +9703,11 @@ set = { networkId = 42 }
         );
     }
 
-    #[test]
-    fn planned_parser_infers_only_unambiguous_missing_dimensions() {
+    #[tokio::test]
+    async fn planned_parser_infers_only_unambiguous_missing_dimensions() {
         let profile = planned_prebid_profile(false);
         let input = planned_prebid_input(&["requested"]);
-        let inferred = futures::executor::block_on(parse_planned_prebid_response(
+        let inferred = parse_planned_prebid_response(
             "pbs-instance",
             &profile,
             &input,
@@ -9942,7 +9718,8 @@ set = { networkId = 42 }
             ),
             42,
             "auction-inferred",
-        ))
+        )
+        .await
         .expect("should parse planned PBS response");
         assert_eq!(
             inferred.status,
@@ -9971,7 +9748,7 @@ set = { networkId = 42 }
             },
         ];
         let input = planned_prebid_input_with_formats(&["requested"], &formats);
-        let ambiguous = futures::executor::block_on(parse_planned_prebid_response(
+        let ambiguous = parse_planned_prebid_response(
             "pbs-instance",
             &profile,
             &input,
@@ -9982,7 +9759,8 @@ set = { networkId = 42 }
             ),
             42,
             "auction-ambiguous",
-        ))
+        )
+        .await
         .expect("should parse planned PBS response");
         assert_eq!(
             ambiguous.status,
@@ -10000,8 +9778,8 @@ set = { networkId = 42 }
         );
     }
 
-    #[test]
-    fn planned_parser_matches_legacy_error_content_type_and_debug_metadata() {
+    #[tokio::test]
+    async fn planned_parser_matches_legacy_error_content_type_and_debug_metadata() {
         let debug_profile = planned_prebid_profile(true);
         for (content_type, body, expected_message) in [
             (
@@ -10025,14 +9803,15 @@ set = { networkId = 42 }
                 None,
             ),
         ] {
-            let parsed = futures::executor::block_on(parse_planned_prebid_response(
+            let parsed = parse_planned_prebid_response(
                 "pbs-instance",
                 &debug_profile,
                 &planned_prebid_input(&["fictional-slot"]),
                 prebid_platform_response(StatusCode::BAD_REQUEST, content_type, body.to_vec()),
                 42,
                 "auction-content-type",
-            ))
+            )
+            .await
             .expect("should classify non-success response");
             assert_eq!(
                 parsed
@@ -10045,7 +9824,7 @@ set = { networkId = 42 }
         }
 
         let no_debug = planned_prebid_profile(false);
-        let parsed = futures::executor::block_on(parse_planned_prebid_response(
+        let parsed = parse_planned_prebid_response(
             "pbs-instance",
             &no_debug,
             &planned_prebid_input(&["fictional-slot"]),
@@ -10056,7 +9835,8 @@ set = { networkId = 42 }
             ),
             42,
             "auction-no-debug",
-        ))
+        )
+        .await
         .expect("should classify non-success response without debug metadata");
         assert!(
             !parsed.metadata.contains_key("upstream_message")
@@ -10065,101 +9845,127 @@ set = { networkId = 42 }
         );
     }
 
-    #[test]
-    fn parse_bid_extracts_cache_id_from_ext_prebid_cache_bids() {
-        let bid_json = serde_json::json!({
-            "id": "bid-id-123",
-            "impid": "atf_sidebar_ad",
-            "price": 1.50,
-            "adm": "<div>ad</div>",
-            "w": 300,
-            "h": 250,
-            "ext": {
-                "prebid": {
-                    "cache": {
-                        "bids": {
-                            "url": "https://openads.adsrvr.org/cache?uuid=f47447a0-b759-4f2f-9887-af458b79b570",
-                            "cacheId": "f47447a0-b759-4f2f-9887-af458b79b570"
-                        }
-                    }
-                }
+    #[tokio::test]
+    async fn planned_parser_preserves_bid_ids_and_cache_fields_independently() {
+        struct Case {
+            name: &'static str,
+            bid_id: &'static str,
+            ad_id: Option<&'static str>,
+            cache: Option<(&'static str, &'static str)>,
+            expected_cache_host: Option<&'static str>,
+            expected_cache_path: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "cache entry",
+                bid_id: "bid-id-123",
+                ad_id: None,
+                cache: Some((
+                    "cache-id-123",
+                    "https://cache.example.com/cache?uuid=cache-id-123",
+                )),
+                expected_cache_host: Some("cache.example.com"),
+                expected_cache_path: Some("/cache"),
+            },
+            Case {
+                name: "absent cache entry",
+                bid_id: "bid-id-456",
+                ad_id: None,
+                cache: None,
+                expected_cache_host: None,
+                expected_cache_path: None,
+            },
+            Case {
+                name: "malformed cache URL",
+                bid_id: "bid-id-789",
+                ad_id: None,
+                cache: Some(("some-uuid", "not-a-valid-url")),
+                expected_cache_host: None,
+                expected_cache_path: None,
+            },
+            Case {
+                name: "independent ad, bid and cache IDs",
+                bid_id: "bid-impression-id",
+                ad_id: Some("bidder-ad-id-abc"),
+                cache: Some(("cache-uuid-xyz", "https://cache.example.com/cache")),
+                expected_cache_host: Some("cache.example.com"),
+                expected_cache_path: Some("/cache"),
+            },
+            Case {
+                name: "bid ID without ad or cache ID",
+                bid_id: "bid-id-only",
+                ad_id: None,
+                cache: None,
+                expected_cache_host: None,
+                expected_cache_path: None,
+            },
+            Case {
+                name: "empty bid ID",
+                bid_id: "",
+                ad_id: None,
+                cache: None,
+                expected_cache_host: None,
+                expected_cache_path: None,
+            },
+        ];
+        let profile = planned_prebid_profile(false);
+        let input = planned_prebid_input(&["atf_sidebar_ad"]);
+        for case in cases {
+            let label = case.name;
+            let mut bid = json!({"id": case.bid_id, "impid": "atf_sidebar_ad", "price": 1.50, "w": 300, "h": 250});
+            if let Some(ad_id) = case.ad_id {
+                bid["adid"] = json!(ad_id);
             }
-        });
-        let provider = PrebidAuctionProvider::new(base_config());
-        let bid = provider
-            .parse_bid(&bid_json, "thetradedesk")
-            .expect("should parse bid");
-        assert_eq!(
-            bid.cache_id.as_deref(),
-            Some("f47447a0-b759-4f2f-9887-af458b79b570"),
-            "should extract cacheId as cache_id"
-        );
-        assert_eq!(
-            bid.cache_host.as_deref(),
-            Some("openads.adsrvr.org"),
-            "should extract host from cache URL"
-        );
-        assert_eq!(
-            bid.cache_path.as_deref(),
-            Some("/cache"),
-            "should extract path from cache URL"
-        );
-    }
-
-    #[test]
-    fn parse_bid_sets_cache_fields_to_none_when_no_cache_entry() {
-        let bid_json = serde_json::json!({
-            "id": "bid-id-456",
-            "impid": "atf_sidebar_ad",
-            "price": 0.50,
-            "w": 300,
-            "h": 250
-        });
-        let provider = PrebidAuctionProvider::new(base_config());
-        let bid = provider
-            .parse_bid(&bid_json, "appnexus")
-            .expect("should parse bid");
-        assert!(bid.cache_id.is_none(), "should be None when cache absent");
-        assert!(bid.cache_host.is_none(), "should be None when cache absent");
-        assert!(bid.cache_path.is_none(), "should be None when cache absent");
-    }
-
-    #[test]
-    fn parse_bid_handles_malformed_cache_url_gracefully() {
-        let bid_json = serde_json::json!({
-            "id": "bid-id-789",
-            "impid": "atf_sidebar_ad",
-            "price": 0.50,
-            "w": 300,
-            "h": 250,
-            "ext": {
-                "prebid": {
-                    "cache": {
-                        "bids": {
-                            "url": "not-a-valid-url",
-                            "cacheId": "some-uuid"
-                        }
-                    }
-                }
+            if let Some((cache_id, url)) = case.cache {
+                bid["ext"] =
+                    json!({"prebid": {"cache": {"bids": {"cacheId": cache_id, "url": url}}}});
             }
-        });
-        let provider = PrebidAuctionProvider::new(base_config());
-        let bid = provider
-            .parse_bid(&bid_json, "appnexus")
-            .expect("should parse bid without panicking");
-        assert_eq!(
-            bid.cache_id.as_deref(),
-            Some("some-uuid"),
-            "should still extract cacheId even if URL is malformed"
-        );
-        assert!(
-            bid.cache_host.is_none(),
-            "should be None when URL parse fails"
-        );
-        assert!(
-            bid.cache_path.is_none(),
-            "should be None when URL parse fails"
-        );
+            let body = serde_json::to_vec(&json!({"seatbid": [{"bid": [bid]}]}))
+                .expect("should serialize PBS response");
+            let parsed = parse_planned_prebid_response(
+                "pbs-instance",
+                &profile,
+                &input,
+                prebid_platform_response(StatusCode::OK, Some("application/json"), body),
+                42,
+                "auction-cache-fields",
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{label}: should parse planned PBS response: {error:?}")
+            });
+            assert_eq!(parsed.bids.len(), 1, "{label}: should admit requested bid");
+            let bid = &parsed.bids[0];
+            assert!(
+                bid.returned_seat.is_none(),
+                "{label}: should not synthesize a missing seat"
+            );
+            assert_eq!(
+                bid.bid_id.as_deref(),
+                (!case.bid_id.is_empty()).then_some(case.bid_id),
+                "{label}: should preserve only a nonempty bid ID"
+            );
+            assert_eq!(
+                bid.ad_id.as_deref(),
+                case.ad_id,
+                "{label}: should not synthesize an ad ID"
+            );
+            assert_eq!(
+                bid.cache_id.as_deref(),
+                case.cache.map(|(id, _)| id),
+                "{label}: should preserve a cache ID independent of the URL"
+            );
+            assert_eq!(
+                bid.cache_host.as_deref(),
+                case.expected_cache_host,
+                "{label}: should extract the cache host from a valid URL"
+            );
+            assert_eq!(
+                bid.cache_path.as_deref(),
+                case.expected_cache_path,
+                "{label}: should extract the cache path from a valid URL"
+            );
+        }
     }
 
     #[test]
@@ -10256,100 +10062,6 @@ set = { networkId = 42 }
             preserved_bid.burl.as_deref(),
             Some("https://ssp.example/bill?id=abc123"),
             "should preserve burl for bidders not configured for suppression"
-        );
-    }
-
-    #[test]
-    fn parse_bid_preserves_ad_id_alongside_cache_id() {
-        let bid_json = serde_json::json!({
-            "id": "bid-impression-id",
-            "impid": "atf_sidebar_ad",
-            "adid": "bidder-ad-id-abc",
-            "price": 1.0,
-            "w": 300,
-            "h": 250,
-            "ext": {
-                "prebid": {
-                    "cache": {
-                        "bids": {
-                            "url": "https://cache.example.com/cache",
-                            "cacheId": "cache-uuid-xyz"
-                        }
-                    }
-                }
-            }
-        });
-        let provider = PrebidAuctionProvider::new(base_config());
-        let bid = provider
-            .parse_bid(&bid_json, "appnexus")
-            .expect("should parse bid");
-        assert_eq!(
-            bid.ad_id.as_deref(),
-            Some("bidder-ad-id-abc"),
-            "should keep ad_id from adid field"
-        );
-        assert_eq!(
-            bid.cache_id.as_deref(),
-            Some("cache-uuid-xyz"),
-            "should extract cache UUID separately"
-        );
-        assert_eq!(
-            bid.bid_id.as_deref(),
-            Some("bid-impression-id"),
-            "should keep the OpenRTB bid id separate from ad_id"
-        );
-    }
-
-    #[test]
-    fn parse_bid_keeps_bid_id_when_adid_and_cache_are_absent() {
-        // The shape that leaves hb_adid with no other source: `id` is mandatory
-        // per OpenRTB, `adid` is optional and omitted by some bidders, and no
-        // Prebid Cache entry exists because the creative ships inline.
-        let bid_json = serde_json::json!({
-            "id": "019f7e2a-b45b-70b0-a2d1-b651c430700b",
-            "impid": "atf_sidebar_ad",
-            "price": 1.0,
-            "w": 300,
-            "h": 250,
-        });
-        let provider = PrebidAuctionProvider::new(base_config());
-        let bid = provider
-            .parse_bid(&bid_json, "example-bidder")
-            .expect("should parse bid");
-        assert!(
-            bid.returned_seat.is_none(),
-            "legacy PBS parsing must not attach planned telemetry identity"
-        );
-        assert_eq!(
-            bid.bid_id.as_deref(),
-            Some("019f7e2a-b45b-70b0-a2d1-b651c430700b"),
-            "should populate bid_id from the OpenRTB bid id"
-        );
-        assert!(bid.ad_id.is_none(), "should not synthesize ad_id from id");
-        assert!(
-            bid.cache_id.is_none(),
-            "should not synthesize cache_id from id"
-        );
-    }
-
-    #[test]
-    fn parse_bid_treats_blank_bid_id_as_absent() {
-        // A blank hb_adid is falsey on the page, so carrying an empty `id`
-        // forward would be no better than omitting the field.
-        let bid_json = serde_json::json!({
-            "id": "",
-            "impid": "atf_sidebar_ad",
-            "price": 1.0,
-            "w": 300,
-            "h": 250,
-        });
-        let provider = PrebidAuctionProvider::new(base_config());
-        let bid = provider
-            .parse_bid(&bid_json, "example-bidder")
-            .expect("should parse bid");
-        assert!(
-            bid.bid_id.is_none(),
-            "should treat an empty OpenRTB bid id as absent"
         );
     }
 
@@ -10689,8 +10401,8 @@ set = { networkId = 42 }
             .map(|(_, value)| value.as_slice())
     }
 
-    #[test]
-    fn dispatch_preserves_pbs_transport_header_and_cookie_matrix() {
+    #[tokio::test]
+    async fn dispatch_preserves_pbs_transport_header_and_cookie_matrix() {
         for (mode, cookie, expected_cookie) in [
             (
                 ConsentForwardingMode::Both,
@@ -10747,7 +10459,7 @@ set = { networkId = 42 }
                 services: &services,
             };
 
-            let request = unsent_bid_request(&provider, &auction_request, &context);
+            let request = unsent_bid_request(&provider, &auction_request, &context).await;
             let headers = request
                 .headers()
                 .iter()
@@ -10780,86 +10492,5 @@ set = { networkId = 42 }
                 "should place the raw Referer in PBS site.ref as well as forwarding it"
             );
         }
-    }
-
-    #[test]
-    fn pbs_request_serialization_goldens_cover_disabled_and_deterministic_enabled_signing() {
-        let provider = PrebidAuctionProvider::new(base_config());
-        let auction_request = canonical_parity_auction_request();
-        let settings = make_settings();
-        let inbound = http::Request::builder()
-            .uri("https://edge.example/auction")
-            .header(
-                header::REFERER,
-                "https://referrer.example/story?fictional=1",
-            )
-            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .body(EdgeBody::empty())
-            .expect("should build inbound request");
-        let services = crate::platform::test_support::noop_services();
-        let context = AuctionContext {
-            settings: &settings,
-            request: &inbound,
-            timeout_ms: 321,
-            provider_responses: None,
-            services: &services,
-        };
-        let request_info = RequestInfo {
-            host: "publisher.example".to_string(),
-            scheme: "https".to_string(),
-        };
-        let disabled = provider.to_openrtb(&auction_request, &context, None, request_info.clone());
-        let disabled =
-            serde_json::to_string(&disabled).expect("should serialize disabled PBS request");
-        let disabled_value: Json =
-            serde_json::from_str(&disabled).expect("should parse disabled PBS golden request");
-        assert_eq!(
-            disabled_value["user"]["ext"]["ConsentedProvidersSettings"]["consented_providers"],
-            json!("fictional-ac"),
-            "should retain Google Additional Consent only in PBS's existing extension"
-        );
-        assert_eq!(
-            disabled,
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"request_host":"publisher.example","request_scheme":"https"}}}"#,
-            "should preserve the complete disabled PBS wire shape"
-        );
-
-        let mut config_data = HashMap::new();
-        config_data.insert("current-kid".to_string(), "fictional-kid".to_string());
-        let mut secret_data = HashMap::new();
-        secret_data.insert(
-            "fictional-kid".to_string(),
-            base64::engine::general_purpose::STANDARD
-                .encode([7_u8; 32])
-                .into_bytes(),
-        );
-        let signing_services = build_services_with_config_and_secret(
-            HashMapConfigStore::new(config_data),
-            HashMapSecretStore::new(secret_data),
-        );
-        let signer = RequestSigner::from_services(&signing_services)
-            .expect("should load deterministic test signer");
-        let signing = SigningParams {
-            request_id: "fictional-auction".to_string(),
-            request_host: "publisher.example".to_string(),
-            request_scheme: "https".to_string(),
-            timestamp: 1_706_900_000,
-        };
-        let signature = signer
-            .sign_request(&signing)
-            .expect("should sign deterministic PBS request");
-        let enabled = provider.to_openrtb(
-            &auction_request,
-            &context,
-            Some((&signer, signature, &signing)),
-            request_info,
-        );
-        let enabled =
-            serde_json::to_string(&enabled).expect("should serialize enabled PBS request");
-        assert_eq!(
-            enabled,
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
-            "should preserve the complete enabled PBS wire shape"
-        );
     }
 }

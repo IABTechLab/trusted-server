@@ -1252,37 +1252,27 @@ mod tests {
 
     #[test]
     fn invalid_or_unreasonable_tchunk_length_skips_rewriting() {
-        let content = r#"1a:T10000000,{"url":"https://origin.example.com/path"}"#;
-        let rewriter = RscUrlRewriter::new();
-        let result = rewrite_rsc_tchunks_with_rewriter(
-            content,
-            &rewriter,
-            "origin.example.com",
-            "test.example.com",
-            "https",
-        );
+        for (case, payload) in [
+            (
+                "invalid or unreasonable tchunk length skips rewriting",
+                r#"1a:T10000000,{"url":"https://origin.example.com/path"}"#,
+            ),
+            (
+                "incomplete tchunk skips rewriting",
+                r#"1a:Tff,{"url":"https://origin.example.com/path"}"#,
+            ),
+        ] {
+            let content = payload;
+            let rewriter = RscUrlRewriter::new();
+            let result = rewrite_rsc_tchunks_with_rewriter(
+                content,
+                &rewriter,
+                "origin.example.com",
+                "test.example.com",
+                "https",
+            );
 
-        assert_eq!(
-            result, content,
-            "Should skip rewriting when T-chunk length is unreasonable"
-        );
-    }
-
-    #[test]
-    fn incomplete_tchunk_skips_rewriting() {
-        let content = r#"1a:Tff,{"url":"https://origin.example.com/path"}"#;
-        let rewriter = RscUrlRewriter::new();
-        let result = rewrite_rsc_tchunks_with_rewriter(
-            content,
-            &rewriter,
-            "origin.example.com",
-            "test.example.com",
-            "https",
-        );
-
-        assert_eq!(
-            result, content,
-            "Should skip rewriting when T-chunk content is incomplete"
-        );
+            assert_eq!(result, content, "{case}: should match expected result");
+        }
     }
 }

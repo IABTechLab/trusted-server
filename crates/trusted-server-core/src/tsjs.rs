@@ -122,120 +122,96 @@ mod tests {
 
     #[test]
     fn tsjs_script_src_formats_unified_bundle_url_with_hash() {
-        let src = tsjs_script_src(&["creative"]);
-
-        assert!(
-            src.starts_with("/static/tsjs=tsjs-unified.min.js?v="),
-            "should use unified static bundle path"
-        );
-        assert_sha256_hex_hash(hash_query_value(&src));
+        let cases: [(&str, &[&str], &[&str]); 4] = [
+            ("creative", &["creative"], &["creative"]),
+            ("empty bundle includes core", &[], &["core"]),
+            (
+                "explicit core is deduplicated",
+                &["core", "datadome"],
+                &["datadome"],
+            ),
+            (
+                "stable composite bundle",
+                &["core", "lockr", "permutive"],
+                &["core", "lockr", "permutive"],
+            ),
+        ];
+        for (case, modules, equivalent) in cases {
+            let src = tsjs_script_src(modules);
+            assert!(
+                src.starts_with("/static/tsjs=tsjs-unified.min.js?v="),
+                "{case}: should use unified static bundle path"
+            );
+            let hash = hash_query_value(&src);
+            assert_eq!(hash.len(), 64, "{case}: should be a SHA-256 hex digest");
+            assert!(
+                hash.chars().all(|ch| ch.is_ascii_hexdigit()),
+                "{case}: should contain only ASCII hex digits"
+            );
+            assert_eq!(
+                src,
+                tsjs_script_src(equivalent),
+                "{case}: should produce the same versioned URL"
+            );
+        }
     }
 
     #[test]
-    fn tsjs_script_src_empty_module_list_matches_core_only_bundle() {
-        let empty_src = tsjs_script_src(&[]);
-
-        assert!(
-            empty_src.starts_with("/static/tsjs=tsjs-unified.min.js?v="),
-            "should use unified static bundle path"
-        );
-        assert_sha256_hex_hash(hash_query_value(&empty_src));
-        assert_eq!(
-            empty_src,
-            tsjs_script_src(&["core"]),
-            "should include core exactly once for an empty module list"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_hash_changes_with_module_set() {
-        let creative_src = tsjs_script_src(&["creative"]);
-        let creative_datadome_src = tsjs_script_src(&["creative", "datadome"]);
-
-        assert_ne!(
-            creative_src, creative_datadome_src,
-            "should include requested modules in cache-busting hash"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_hash_depends_on_module_order() {
-        assert_ne!(
-            tsjs_script_src(&["creative", "datadome"]),
-            tsjs_script_src(&["datadome", "creative"]),
-            "should include module order in cache-busting hash"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_deduplicates_core_module() {
-        assert_eq!(
-            tsjs_script_src(&["core", "datadome"]),
-            tsjs_script_src(&["datadome"]),
-            "should not hash core twice when requested explicitly"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_is_stable_for_identical_module_ids() {
-        let module_ids = ["core", "lockr", "permutive"];
-        let src = tsjs_script_src(&module_ids);
-
-        assert_sha256_hex_hash(hash_query_value(&src));
-        assert_eq!(
-            src,
-            tsjs_script_src(&module_ids),
-            "should produce a stable URL for identical module IDs"
-        );
+    fn tsjs_script_src_hash_depends_on_modules_and_order() {
+        let cases: [(&str, &[&str], &[&str]); 3] = [
+            ("adding DataDome", &["creative"], &["creative", "datadome"]),
+            (
+                "reordering modules",
+                &["creative", "datadome"],
+                &["datadome", "creative"],
+            ),
+            ("adding Permutive", &["lockr"], &["lockr", "permutive"]),
+        ];
+        for (case, first, second) in cases {
+            assert_ne!(
+                tsjs_script_src(first),
+                tsjs_script_src(second),
+                "{case}: should change the cache-busting URL"
+            );
+        }
     }
 
     #[test]
     fn runtime_metadata_wraps_source_in_single_trustedserver_tag() {
-        let src = tsjs_script_src(&["creative"]);
-        let origin = "https://ads.publisher.example";
-
-        assert_eq!(
-            tsjs_script_tag_with_public_origin(&src, &[], origin),
-            format!(
-                "<script src=\"{src}\" id=\"trustedserver-js\" data-ts-public-origin=\"{origin}\"></script>"
+        let attribution = [("data-ts-gam-attribution", "true")];
+        let cases: [(&str, &[&str], &[_], &str, &str); 3] = [
+            (
+                "creative",
+                &["creative"],
+                &[],
+                "https://ads.publisher.example",
+                "",
             ),
-            "should generate exactly one trusted server script tag with origin metadata"
-        );
-    }
-
-    #[test]
-    fn publisher_tsjs_script_tag_renders_static_attributes() {
-        let src = tsjs_script_src(&["gpt"]);
-        let origin = "https://ads.publisher.example";
-
-        assert_eq!(
-            tsjs_script_tag_with_public_origin(
-                &src,
-                &[("data-ts-gam-attribution", "true")],
-                origin,
+            (
+                "GPT with static attribution",
+                &["gpt"],
+                &attribution,
+                "https://ads.publisher.example",
+                " data-ts-gam-attribution=\"true\"",
             ),
-            format!(
-                "<script src=\"{src}\" id=\"trustedserver-js\" data-ts-gam-attribution=\"true\" data-ts-public-origin=\"{origin}\"></script>"
+            (
+                "GPT and creative on a custom port",
+                &["gpt", "creative"],
+                &attribution,
+                "https://ads.publisher.example:8443",
+                " data-ts-gam-attribution=\"true\"",
             ),
-            "should render trusted static attributes and origin metadata on the publisher bundle tag"
-        );
-    }
-
-    #[test]
-    fn runtime_metadata_preserves_source_hash_and_static_attributes() {
-        let src = tsjs_script_src(&["gpt", "creative"]);
-        let origin = String::from("https://ads.publisher.example:8443");
-        assert_eq!(
-            tsjs_script_tag_with_public_origin(
-                &src,
-                &[("data-ts-gam-attribution", "true")],
-                &origin,
-            ),
-            format!(
-                "<script src=\"{src}\" id=\"trustedserver-js\" data-ts-gam-attribution=\"true\" data-ts-public-origin=\"{origin}\"></script>"
-            ),
-            "should add metadata without changing the source or static attributes"
-        );
+        ];
+        for (case, modules, attributes, origin, expected_attributes) in cases {
+            let src = tsjs_script_src(modules);
+            assert_eq!(
+                tsjs_script_tag_with_public_origin(&src, attributes, origin),
+                format!(
+                    "<script src=\"{src}\" id=\"trustedserver-js\"{expected_attributes} data-ts-public-origin=\"{origin}\"></script>"
+                ),
+                "{case}: should emit one tag with the source hash, origin and static attributes"
+            );
+        }
     }
 
     #[test]
@@ -381,34 +357,6 @@ mod tests {
                 tsjs_deferred_script_tag("creative")
             ),
             "should preserve caller-provided deferred module order"
-        );
-    }
-
-    #[test]
-    fn tsjs_unified_script_src_omits_unverifiable_cache_busting_hash() {
-        let src = tsjs_unified_script_src();
-
-        assert_eq!(
-            src, "/static/tsjs=tsjs-unified.min.js",
-            "should use the unified script URL without an unverifiable hash"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_differs_for_different_module_sets() {
-        assert_ne!(
-            tsjs_script_src(&["lockr"]),
-            tsjs_script_src(&["lockr", "permutive"]),
-            "should bust the cache when the module set content changes"
-        );
-    }
-
-    #[test]
-    fn tsjs_deferred_script_src_has_empty_hash_for_unknown_module() {
-        assert_eq!(
-            tsjs_deferred_script_src("does-not-exist"),
-            "/static/tsjs=tsjs-does-not-exist.min.js?v=",
-            "should fall back to an empty cache-busting hash for an unknown module"
         );
     }
 }

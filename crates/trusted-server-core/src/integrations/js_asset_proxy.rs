@@ -1272,8 +1272,8 @@ mod tests {
         assert_eq!(selected.origin_url, "https://cdn.example.com/b.js");
     }
 
-    #[test]
-    fn successful_response_preserves_body_and_controls_expected_headers() {
+    #[tokio::test]
+    async fn successful_response_preserves_body_and_controls_expected_headers() {
         let mut configured_asset = asset(
             "/assets/vendor.js",
             "https://cdn.example.com/vendor.js",
@@ -1357,7 +1357,10 @@ mod tests {
             response.headers().get(header::SET_COOKIE).is_none(),
             "Set-Cookie should not be forwarded"
         );
-        let body = futures::executor::block_on(response.into_body().into_bytes_bounded(1024))
+        let body = response
+            .into_body()
+            .into_bytes_bounded(1024)
+            .await
             .expect("should read finalized JS asset body");
         assert_eq!(
             body.to_vec(),
@@ -1509,7 +1512,7 @@ mod tests {
     }
 
     /// Proxies `/assets/vendor.js` against an upstream that answers with `reply`.
-    fn handle_vendor_request(
+    async fn handle_vendor_request(
         request: Request<EdgeBody>,
         reply: Option<ScriptedReply>,
     ) -> (ScriptedHttpClient, Response<EdgeBody>) {
@@ -1520,12 +1523,10 @@ mod tests {
         }
         let services = build_services_with_outbound_client(&upstream, &clock);
 
-        let response = futures::executor::block_on(vendor_integration().handle(
-            &create_test_settings(),
-            &services,
-            request,
-        ))
-        .expect("should answer the JS asset request");
+        let response = vendor_integration()
+            .handle(&create_test_settings(), &services, request)
+            .await
+            .expect("should answer the JS asset request");
 
         (upstream, response)
     }
@@ -1537,8 +1538,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn js_asset_proxy_request_readback() {
+    #[tokio::test]
+    async fn js_asset_proxy_request_readback() {
         let request = Request::builder()
             .method(Method::GET)
             .uri("https://publisher.example.com/assets/vendor.js")
@@ -1556,7 +1557,8 @@ mod tests {
         let (upstream, response) = handle_vendor_request(
             request,
             Some(ScriptedReply::status(StatusCode::OK).body("vendor();")),
-        );
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::OK, "should serve the asset");
         let requests = upstream.requests();
@@ -1583,8 +1585,8 @@ mod tests {
         });
     }
 
-    #[test]
-    fn handle_forwards_conditional_headers_and_preserves_not_modified() {
+    #[tokio::test]
+    async fn handle_forwards_conditional_headers_and_preserves_not_modified() {
         let mut request = vendor_request();
         request.headers_mut().insert(
             header::IF_NONE_MATCH,
@@ -1602,7 +1604,8 @@ mod tests {
                     .header(header::ETAG.as_str(), "\"current\"")
                     .body("must not reach the client"),
             ),
-        );
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(
@@ -1612,9 +1615,11 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("\"current\"")
         );
-        let response_body =
-            futures::executor::block_on(response.into_body().into_bytes_bounded(1024))
-                .expect("should collect not-modified JS asset body");
+        let response_body = response
+            .into_body()
+            .into_bytes_bounded(1024)
+            .await
+            .expect("should collect not-modified JS asset body");
         assert!(
             response_body.is_empty(),
             "not-modified responses should not contain a body"
@@ -1636,26 +1641,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_maps_upstream_outcomes() {
+    #[tokio::test]
+    async fn handle_maps_upstream_outcomes() {
         let (_upstream, success) = handle_vendor_request(
             vendor_request(),
             Some(ScriptedReply::status(StatusCode::OK).chunks(vec![
                 bytes::Bytes::from_static(b"stream"),
                 bytes::Bytes::from_static(b"ed"),
             ])),
-        );
+        )
+        .await;
         assert_eq!(success.status(), StatusCode::OK);
         assert!(
             success.body().is_stream(),
             "should preserve the origin response stream"
         );
-        let streamed_body =
-            futures::executor::block_on(success.into_body().into_bytes_bounded(1024))
-                .expect("should collect streamed JS asset body");
+        let streamed_body = success
+            .into_body()
+            .into_bytes_bounded(1024)
+            .await
+            .expect("should collect streamed JS asset body");
         assert_eq!(streamed_body.as_ref(), b"streamed");
 
-        let (_upstream, unavailable) = handle_vendor_request(vendor_request(), None);
+        let (_upstream, unavailable) = handle_vendor_request(vendor_request(), None).await;
         assert_eq!(unavailable.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
             unavailable
@@ -1668,7 +1676,8 @@ mod tests {
         let (_upstream, status) = handle_vendor_request(
             vendor_request(),
             Some(ScriptedReply::status(StatusCode::NOT_FOUND)),
-        );
+        )
+        .await;
         assert_eq!(status.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
             status

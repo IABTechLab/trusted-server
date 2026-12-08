@@ -2634,566 +2634,534 @@ mod tests {
             .expect("should parse real cookie and consent input")
     }
 
-    #[test]
-    fn proxy_policy_denies_initial_and_redirect_sends_with_the_shared_decision() {
-        futures::executor::block_on(async {
-            for redirected in [false, true] {
-                let mut settings = proxy_policy_settings();
-                settings.proxy.allowed_domains = vec!["cdn.example.com".to_owned()];
-                let target = if redirected {
-                    "https://cdn.example.com/start"
-                } else {
-                    "https://blocked.example/asset"
-                };
-                let signed =
-                    creative::build_proxy_url(&settings, target, "https://publisher.example.com");
-                let (_clock, client, services) = scripted_services();
-                if redirected {
-                    client.respond_to(
-                        Method::GET,
-                        target,
-                        redirect_reply(302, "https://blocked.example/asset"),
-                    );
-                }
-                let request = build_http_request(Method::GET, signed);
-                let error =
-                    handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
-                        .await
-                        .expect_err("should block a denied creative target");
-                assert!(
-                    matches!(
-                        error.current_context(),
-                        TrustedServerError::AllowlistViolation { .. }
-                    ),
-                    "should preserve the allowlist error mapping"
-                );
-                assert_eq!(
-                    client.requests().len(),
-                    usize::from(redirected),
-                    "should never dispatch the denied target"
+    #[tokio::test]
+    async fn proxy_policy_denies_initial_and_redirect_sends_with_the_shared_decision() {
+        for redirected in [false, true] {
+            let mut settings = proxy_policy_settings();
+            settings.proxy.allowed_domains = vec!["cdn.example.com".to_owned()];
+            let target = if redirected {
+                "https://cdn.example.com/start"
+            } else {
+                "https://blocked.example/asset"
+            };
+            let signed =
+                creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+            let (_clock, client, services) = scripted_services();
+            if redirected {
+                client.respond_to(
+                    Method::GET,
+                    target,
+                    redirect_reply(302, "https://blocked.example/asset"),
                 );
             }
-        });
+            let request = build_http_request(Method::GET, signed);
+            let error =
+                handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
+                    .await
+                    .expect_err("should block a denied creative target");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    TrustedServerError::AllowlistViolation { .. }
+                ),
+                "should preserve the allowlist error mapping"
+            );
+            assert_eq!(
+                client.requests().len(),
+                usize::from(redirected),
+                "should never dispatch the denied target"
+            );
+        }
     }
 
-    #[test]
-    fn proxy_integration_custom_headers_remain_supported() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let target = "https://cdn.example.com/asset";
+    #[tokio::test]
+    async fn proxy_integration_custom_headers_remain_supported() {
+        let settings = create_test_settings();
+        let target = "https://cdn.example.com/asset";
+        let (_clock, client, services) = scripted_services();
+        client.respond_to(
+            Method::GET,
+            target,
+            ScriptedReply::status(StatusCode::OK).body("asset"),
+        );
+        let config = ProxyRequestConfig::new(target)
+            .with_header(
+                header::USER_AGENT,
+                HeaderValue::from_static("ExampleIntegration/1.0"),
+            )
+            .with_header(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer fictional-token"),
+            );
+        proxy_request(
+            &settings,
+            build_http_request(Method::GET, "https://publisher.example.com/asset"),
+            config,
+            &services,
+        )
+        .await
+        .expect("should retain integration custom headers");
+        let sent = client.requests();
+        assert_eq!(
+            sent[0].headers[header::USER_AGENT],
+            "ExampleIntegration/1.0",
+            "should retain integration user-agent override"
+        );
+        assert_eq!(
+            sent[0].headers[header::AUTHORIZATION],
+            "Bearer fictional-token",
+            "should retain integration authorization capability"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_identity_delivery_and_chain_privacy() {
+        let settings = proxy_policy_settings();
+        let target = "https://measurement.example.com/events/impression.gif?campaign=example";
+        let signed = creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+        let identity = crate::test_support::tests::VALID_SYNTHETIC_ID;
+        let (_clock, client, services) = scripted_services();
+        client
+            .respond_to(
+                Method::GET,
+                &format!("{target}&ts-ec={identity}"),
+                redirect_reply(
+                    302,
+                    "https://cdn.example.com/banner.jpg?size=728&ts-ec=echoed",
+                ),
+            )
+            .respond_to(
+                Method::GET,
+                "https://cdn.example.com/banner.jpg?size=728",
+                ScriptedReply::status(StatusCode::OK)
+                    .header("cache-control", "public, max-age=300")
+                    .header("etag", "reader-specific")
+                    .header("set-cookie", "origin_state=forbidden")
+                    .header("access-control-allow-origin", "*")
+                    .body("reader-specific"),
+            );
+        let request = HttpRequest::builder()
+            .uri(signed)
+            .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+            .body(EdgeBody::empty())
+            .expect("should build event request");
+        let context = proxy_policy_ec_context(&settings, &request, &services);
+        assert!(
+            context.ec_allowed(),
+            "should reach the positive consent path"
+        );
+        let response = handle_first_party_proxy(&settings, &services, &context, request)
+            .await
+            .expect("should deliver allowed identity");
+        let recorded = client.requests();
+        assert_eq!(
+            recorded[0].uri.to_string(),
+            format!("{target}&ts-ec={identity}"),
+            "should deliver canonical EC once to the authorized pixel"
+        );
+        assert_eq!(
+            recorded[0].cache_policy,
+            OutboundCachePolicy::Bypass,
+            "should deliver every event without cache reuse"
+        );
+        assert_eq!(
+            recorded[1].uri.to_string(),
+            "https://cdn.example.com/banner.jpg?size=728",
+            "should remove echoed EC from the static destination"
+        );
+        assert_eq!(
+            recorded[1].cache_policy,
+            OutboundCachePolicy::PlatformDefault,
+            "should classify the static hop independently"
+        );
+        assert_eq!(
+            response_header(&response, header::CACHE_CONTROL),
+            Some("no-store, private"),
+            "should keep whole chain private"
+        );
+        for name in [
+            header::ETAG,
+            header::SET_COOKIE,
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        ] {
+            assert!(
+                !response.headers().contains_key(name),
+                "should remove origin identity response authority"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_static_redirect_to_event_authorizes_new_destination() {
+        let settings = proxy_policy_settings();
+        let signed = creative::build_proxy_url(
+            &settings,
+            "https://cdn.example.com/start",
+            "https://publisher.example.com",
+        );
+        let identity = crate::test_support::tests::VALID_SYNTHETIC_ID;
+        let event =
+            format!("https://measurement.example.com/events/impression.gif?ts-ec={identity}");
+        let (_clock, client, services) = scripted_services();
+        client
+            .respond_to(
+                Method::GET,
+                "https://cdn.example.com/start",
+                redirect_reply(302, "https://measurement.example.com/events/impression.gif"),
+            )
+            .respond_to(
+                Method::GET,
+                &event,
+                ScriptedReply::status(StatusCode::OK).body("event"),
+            );
+        let request = HttpRequest::builder()
+            .uri(signed)
+            .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+            .body(EdgeBody::empty())
+            .expect("should build request");
+        let context = proxy_policy_ec_context(&settings, &request, &services);
+        let response = handle_first_party_proxy(&settings, &services, &context, request)
+            .await
+            .expect("should follow resource to event");
+        let recorded = client.requests();
+        assert_eq!(
+            recorded[0].uri.to_string(),
+            "https://cdn.example.com/start",
+            "should not inject EC at the resource"
+        );
+        assert_eq!(
+            recorded[1].uri.to_string(),
+            event,
+            "should inject EC at a later authorized hop"
+        );
+        assert_eq!(
+            recorded[1].cache_policy,
+            OutboundCachePolicy::Bypass,
+            "should bypass cache on later event hop"
+        );
+        assert_eq!(
+            response_header(&response, header::CACHE_CONTROL),
+            Some("no-store, private"),
+            "should enforce event response privacy"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_event_without_authorized_identity_still_delivers_uncached() {
+        let settings = proxy_policy_settings();
+        let target = "https://measurement.example.com/events/impression.gif";
+        let signed = creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+        for cookie in [
+            "us_privacy=1YNN".to_owned(),
+            format!(
+                "ts-ec={}; us_privacy=1YYN",
+                crate::test_support::tests::VALID_SYNTHETIC_ID
+            ),
+            "ts-ec=invalid; us_privacy=1YNN".to_owned(),
+        ] {
             let (_clock, client, services) = scripted_services();
             client.respond_to(
                 Method::GET,
                 target,
-                ScriptedReply::status(StatusCode::OK).body("asset"),
+                ScriptedReply::status(StatusCode::OK).body("event"),
             );
-            let config = ProxyRequestConfig::new(target)
-                .with_header(
-                    header::USER_AGENT,
-                    HeaderValue::from_static("ExampleIntegration/1.0"),
-                )
-                .with_header(
-                    header::AUTHORIZATION,
-                    HeaderValue::from_static("Bearer fictional-token"),
-                );
-            proxy_request(
-                &settings,
-                build_http_request(Method::GET, "https://publisher.example.com/asset"),
-                config,
-                &services,
-            )
-            .await
-            .expect("should retain integration custom headers");
-            let sent = client.requests();
-            assert_eq!(
-                sent[0].headers[header::USER_AGENT],
-                "ExampleIntegration/1.0",
-                "should retain integration user-agent override"
-            );
-            assert_eq!(
-                sent[0].headers[header::AUTHORIZATION],
-                "Bearer fictional-token",
-                "should retain integration authorization capability"
-            );
-        });
-    }
-
-    #[test]
-    fn proxy_policy_identity_delivery_and_chain_privacy() {
-        futures::executor::block_on(async {
-            let settings = proxy_policy_settings();
-            let target = "https://measurement.example.com/events/impression.gif?campaign=example";
-            let signed =
-                creative::build_proxy_url(&settings, target, "https://publisher.example.com");
-            let identity = crate::test_support::tests::VALID_SYNTHETIC_ID;
-            let (_clock, client, services) = scripted_services();
-            client
-                .respond_to(
-                    Method::GET,
-                    &format!("{target}&ts-ec={identity}"),
-                    redirect_reply(
-                        302,
-                        "https://cdn.example.com/banner.jpg?size=728&ts-ec=echoed",
-                    ),
-                )
-                .respond_to(
-                    Method::GET,
-                    "https://cdn.example.com/banner.jpg?size=728",
-                    ScriptedReply::status(StatusCode::OK)
-                        .header("cache-control", "public, max-age=300")
-                        .header("etag", "reader-specific")
-                        .header("set-cookie", "origin_state=forbidden")
-                        .header("access-control-allow-origin", "*")
-                        .body("reader-specific"),
-                );
             let request = HttpRequest::builder()
-                .uri(signed)
-                .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+                .uri(&signed)
+                .header(header::COOKIE, cookie)
+                .header("x-ts-ec", crate::test_support::tests::VALID_SYNTHETIC_ID)
                 .body(EdgeBody::empty())
-                .expect("should build event request");
+                .expect("should build denied request");
             let context = proxy_policy_ec_context(&settings, &request, &services);
-            assert!(
-                context.ec_allowed(),
-                "should reach the positive consent path"
-            );
             let response = handle_first_party_proxy(&settings, &services, &context, request)
                 .await
-                .expect("should deliver allowed identity");
+                .expect("should deliver an event without identity");
             let recorded = client.requests();
             assert_eq!(
                 recorded[0].uri.to_string(),
-                format!("{target}&ts-ec={identity}"),
-                "should deliver canonical EC once to the authorized pixel"
+                target,
+                "should not use header fallback or disclose denied identity"
             );
             assert_eq!(
                 recorded[0].cache_policy,
                 OutboundCachePolicy::Bypass,
-                "should deliver every event without cache reuse"
-            );
-            assert_eq!(
-                recorded[1].uri.to_string(),
-                "https://cdn.example.com/banner.jpg?size=728",
-                "should remove echoed EC from the static destination"
-            );
-            assert_eq!(
-                recorded[1].cache_policy,
-                OutboundCachePolicy::PlatformDefault,
-                "should classify the static hop independently"
+                "should preserve event delivery without identity"
             );
             assert_eq!(
                 response_header(&response, header::CACHE_CONTROL),
                 Some("no-store, private"),
-                "should keep whole chain private"
+                "should not cache events without EC"
             );
-            for name in [
-                header::ETAG,
-                header::SET_COOKIE,
-                header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            ] {
-                assert!(
-                    !response.headers().contains_key(name),
-                    "should remove origin identity response authority"
-                );
-            }
-        });
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "should not mint an EC from policy evaluation"
+            );
+        }
     }
 
-    #[test]
-    fn proxy_policy_static_redirect_to_event_authorizes_new_destination() {
-        futures::executor::block_on(async {
-            let settings = proxy_policy_settings();
-            let signed = creative::build_proxy_url(
-                &settings,
-                "https://cdn.example.com/start",
-                "https://publisher.example.com",
+    #[tokio::test]
+    async fn proxy_policy_static_readers_share_target() {
+        let settings = create_test_settings();
+        let target = "https://cdn.example.com/banner.jpg?size=728";
+        let signed = creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+        let (_clock, client, services) = scripted_services();
+        for identity in [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Ab1234",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.Cd5678",
+        ] {
+            assert!(
+                crate::ec::is_valid_ec_id(identity),
+                "should use a canonical cookie"
             );
-            let identity = crate::test_support::tests::VALID_SYNTHETIC_ID;
-            let event =
-                format!("https://measurement.example.com/events/impression.gif?ts-ec={identity}");
-            let (_clock, client, services) = scripted_services();
-            client
-                .respond_to(
-                    Method::GET,
-                    "https://cdn.example.com/start",
-                    redirect_reply(302, "https://measurement.example.com/events/impression.gif"),
-                )
-                .respond_to(
-                    Method::GET,
-                    &event,
-                    ScriptedReply::status(StatusCode::OK).body("event"),
-                );
-            let request = HttpRequest::builder()
-                .uri(signed)
-                .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
-                .body(EdgeBody::empty())
-                .expect("should build request");
-            let context = proxy_policy_ec_context(&settings, &request, &services);
-            let response = handle_first_party_proxy(&settings, &services, &context, request)
-                .await
-                .expect("should follow resource to event");
-            let recorded = client.requests();
-            assert_eq!(
-                recorded[0].uri.to_string(),
-                "https://cdn.example.com/start",
-                "should not inject EC at the resource"
-            );
-            assert_eq!(
-                recorded[1].uri.to_string(),
-                event,
-                "should inject EC at a later authorized hop"
-            );
-            assert_eq!(
-                recorded[1].cache_policy,
-                OutboundCachePolicy::Bypass,
-                "should bypass cache on later event hop"
-            );
-            assert_eq!(
-                response_header(&response, header::CACHE_CONTROL),
-                Some("no-store, private"),
-                "should enforce event response privacy"
-            );
-        });
-    }
-
-    #[test]
-    fn proxy_policy_event_without_authorized_identity_still_delivers_uncached() {
-        futures::executor::block_on(async {
-            let settings = proxy_policy_settings();
-            let target = "https://measurement.example.com/events/impression.gif";
-            let signed =
-                creative::build_proxy_url(&settings, target, "https://publisher.example.com");
-            for cookie in [
-                "us_privacy=1YNN".to_owned(),
-                format!(
-                    "ts-ec={}; us_privacy=1YYN",
-                    crate::test_support::tests::VALID_SYNTHETIC_ID
-                ),
-                "ts-ec=invalid; us_privacy=1YNN".to_owned(),
-            ] {
-                let (_clock, client, services) = scripted_services();
-                client.respond_to(
-                    Method::GET,
-                    target,
-                    ScriptedReply::status(StatusCode::OK).body("event"),
-                );
-                let request = HttpRequest::builder()
-                    .uri(&signed)
-                    .header(header::COOKIE, cookie)
-                    .header("x-ts-ec", crate::test_support::tests::VALID_SYNTHETIC_ID)
-                    .body(EdgeBody::empty())
-                    .expect("should build denied request");
-                let context = proxy_policy_ec_context(&settings, &request, &services);
-                let response = handle_first_party_proxy(&settings, &services, &context, request)
-                    .await
-                    .expect("should deliver an event without identity");
-                let recorded = client.requests();
-                assert_eq!(
-                    recorded[0].uri.to_string(),
-                    target,
-                    "should not use header fallback or disclose denied identity"
-                );
-                assert_eq!(
-                    recorded[0].cache_policy,
-                    OutboundCachePolicy::Bypass,
-                    "should preserve event delivery without identity"
-                );
-                assert_eq!(
-                    response_header(&response, header::CACHE_CONTROL),
-                    Some("no-store, private"),
-                    "should not cache events without EC"
-                );
-                assert!(
-                    !response.headers().contains_key(header::SET_COOKIE),
-                    "should not mint an EC from policy evaluation"
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn proxy_policy_static_readers_share_target() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let target = "https://cdn.example.com/banner.jpg?size=728";
-            let signed =
-                creative::build_proxy_url(&settings, target, "https://publisher.example.com");
-            let (_clock, client, services) = scripted_services();
-            for identity in [
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Ab1234",
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.Cd5678",
-            ] {
-                assert!(
-                    crate::ec::is_valid_ec_id(identity),
-                    "should use a canonical cookie"
-                );
-                client.respond_to(
-                    Method::GET,
-                    target,
-                    ScriptedReply::status(StatusCode::OK).body("banner"),
-                );
-                let request = HttpRequest::builder()
-                    .uri(&signed)
-                    .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
-                    .body(EdgeBody::empty())
-                    .expect("should build proxy request");
-                let context = proxy_policy_ec_context(&settings, &request, &services);
-                handle_first_party_proxy(&settings, &services, &context, request)
-                    .await
-                    .expect("should serve a signed static resource");
-            }
-            let recorded = sent_uris(&client);
-            assert_eq!(recorded.len(), 2, "should fetch for both reader requests");
-            assert_eq!(
-                recorded[0], target,
-                "should not disclose reader A to a resource"
-            );
-            assert_eq!(
-                recorded[1], target,
-                "should not disclose reader B to a resource"
-            );
-        });
-    }
-
-    #[test]
-    fn proxy_policy_resource_headers_are_restricted() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let signed = creative::build_proxy_url(
-                &settings,
-                "https://cdn.example.com/banner.jpg",
-                "https://publisher.example.com",
-            );
-            let (_clock, client, services) = scripted_services();
             client.respond_to(
                 Method::GET,
-                "https://cdn.example.com/banner.jpg",
+                target,
                 ScriptedReply::status(StatusCode::OK).body("banner"),
             );
             let request = HttpRequest::builder()
                 .uri(&signed)
-                .header(header::USER_AGENT, "ExampleBrowser/1.0")
-                .header(header::REFERER, "https://publisher.example.com/private")
-                .header("x-forwarded-for", "192.0.2.10")
-                .header(header::ACCEPT_LANGUAGE, "en")
+                .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
                 .body(EdgeBody::empty())
                 .expect("should build proxy request");
-            handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
+            let context = proxy_policy_ec_context(&settings, &request, &services);
+            handle_first_party_proxy(&settings, &services, &context, request)
                 .await
-                .expect("should fetch resource");
-            let recorded = client.requests();
-            assert_eq!(
-                recorded[0].headers[header::USER_AGENT],
-                "TrustedServer/1.0",
-                "should retain the fixed creative user agent"
-            );
-            assert_eq!(
-                recorded[0]
-                    .headers
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok()),
-                Some("TrustedServer/1.0"),
-                "should use fixed resource user agent"
-            );
-            assert!(
-                !recorded[0].headers.contains_key(header::REFERER),
-                "should withhold page context"
-            );
-            assert!(
-                !recorded[0].headers.contains_key("x-forwarded-for"),
-                "should withhold reader IP"
-            );
-            assert_eq!(
-                recorded[0]
-                    .headers
-                    .get(header::ACCEPT_LANGUAGE)
-                    .and_then(|v| v.to_str().ok()),
-                Some("en"),
-                "should preserve supported negotiation"
-            );
-        });
+                .expect("should serve a signed static resource");
+        }
+        let recorded = sent_uris(&client);
+        assert_eq!(recorded.len(), 2, "should fetch for both reader requests");
+        assert_eq!(
+            recorded[0], target,
+            "should not disclose reader A to a resource"
+        );
+        assert_eq!(
+            recorded[1], target,
+            "should not disclose reader B to a resource"
+        );
     }
 
-    #[test]
-    fn proxy_policy_terminal_redirect_distinguishes_retained_and_filtered_location() {
-        futures::executor::block_on(async {
-            for (has_location, filtered) in [(false, false), (true, false), (true, true)] {
-                let settings = create_test_settings();
-                let target = "https://cdn.example.com/terminal";
-                let signed =
-                    creative::build_proxy_url(&settings, target, "https://publisher.example.com");
-                let (_clock, client, services) = scripted_services();
-                let mut reply = ScriptedReply::status(StatusCode::USE_PROXY).body("terminal");
-                if has_location {
-                    reply = reply.header("location", "/next");
-                }
-                if filtered {
-                    reply = reply.header("connection", "location");
-                }
-                client.respond_to(Method::GET, target, reply);
-                let result = handle_first_party_proxy(
-                    &settings,
-                    &services,
-                    &EcContext::default(),
-                    build_http_request(Method::GET, signed),
-                )
-                .await;
-                if has_location && !filtered {
-                    assert!(result.is_err(), "should reject retained terminal Location");
-                } else {
-                    let response =
-                        result.expect("should preserve a normalized headerless terminal response");
-                    assert_eq!(
-                        response.status(),
-                        StatusCode::USE_PROXY,
-                        "should retain the headerless status"
-                    );
-                    assert!(
-                        !response.headers().contains_key(header::LOCATION),
-                        "should never expose a filtered Location"
-                    );
-                }
+    #[tokio::test]
+    async fn proxy_policy_resource_headers_are_restricted() {
+        let settings = create_test_settings();
+        let signed = creative::build_proxy_url(
+            &settings,
+            "https://cdn.example.com/banner.jpg",
+            "https://publisher.example.com",
+        );
+        let (_clock, client, services) = scripted_services();
+        client.respond_to(
+            Method::GET,
+            "https://cdn.example.com/banner.jpg",
+            ScriptedReply::status(StatusCode::OK).body("banner"),
+        );
+        let request = HttpRequest::builder()
+            .uri(&signed)
+            .header(header::USER_AGENT, "ExampleBrowser/1.0")
+            .header(header::REFERER, "https://publisher.example.com/private")
+            .header("x-forwarded-for", "192.0.2.10")
+            .header(header::ACCEPT_LANGUAGE, "en")
+            .body(EdgeBody::empty())
+            .expect("should build proxy request");
+        handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
+            .await
+            .expect("should fetch resource");
+        let recorded = client.requests();
+        assert_eq!(
+            recorded[0].headers[header::USER_AGENT],
+            "TrustedServer/1.0",
+            "should retain the fixed creative user agent"
+        );
+        assert_eq!(
+            recorded[0]
+                .headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("TrustedServer/1.0"),
+            "should use fixed resource user agent"
+        );
+        assert!(
+            !recorded[0].headers.contains_key(header::REFERER),
+            "should withhold page context"
+        );
+        assert!(
+            !recorded[0].headers.contains_key("x-forwarded-for"),
+            "should withhold reader IP"
+        );
+        assert_eq!(
+            recorded[0]
+                .headers
+                .get(header::ACCEPT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("en"),
+            "should preserve supported negotiation"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_terminal_redirect_distinguishes_retained_and_filtered_location() {
+        for (has_location, filtered) in [(false, false), (true, false), (true, true)] {
+            let settings = create_test_settings();
+            let target = "https://cdn.example.com/terminal";
+            let signed =
+                creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+            let (_clock, client, services) = scripted_services();
+            let mut reply = ScriptedReply::status(StatusCode::USE_PROXY).body("terminal");
+            if has_location {
+                reply = reply.header("location", "/next");
+            }
+            if filtered {
+                reply = reply.header("connection", "location");
+            }
+            client.respond_to(Method::GET, target, reply);
+            let result = handle_first_party_proxy(
+                &settings,
+                &services,
+                &EcContext::default(),
+                build_http_request(Method::GET, signed),
+            )
+            .await;
+            if has_location && !filtered {
+                assert!(result.is_err(), "should reject retained terminal Location");
+            } else {
+                let response =
+                    result.expect("should preserve a normalized headerless terminal response");
                 assert_eq!(
-                    client.requests().len(),
-                    1,
-                    "should not follow a non-followable status"
+                    response.status(),
+                    StatusCode::USE_PROXY,
+                    "should retain the headerless status"
+                );
+                assert!(
+                    !response.headers().contains_key(header::LOCATION),
+                    "should never expose a filtered Location"
                 );
             }
-        });
+            assert_eq!(
+                client.requests().len(),
+                1,
+                "should not follow a non-followable status"
+            );
+        }
     }
 
-    #[test]
-    fn proxy_policy_terminal_redirect_does_not_escape() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let signed = creative::build_proxy_url(
-                &settings,
-                "https://cdn.example.com/start",
-                "https://publisher.example.com",
-            );
-            let (_clock, client, services) = scripted_services();
+    #[tokio::test]
+    async fn proxy_policy_terminal_redirect_does_not_escape() {
+        let settings = create_test_settings();
+        let signed = creative::build_proxy_url(
+            &settings,
+            "https://cdn.example.com/start",
+            "https://publisher.example.com",
+        );
+        let (_clock, client, services) = scripted_services();
+        client.respond_to(
+            Method::GET,
+            "https://cdn.example.com/start",
+            redirect_reply(302, "https://cdn.example.com/loop?ts-ec=echoed"),
+        );
+        for _ in 0..MAX_REDIRECTS {
             client.respond_to(
                 Method::GET,
-                "https://cdn.example.com/start",
+                "https://cdn.example.com/loop",
                 redirect_reply(302, "https://cdn.example.com/loop?ts-ec=echoed"),
             );
-            for _ in 0..MAX_REDIRECTS {
-                client.respond_to(
-                    Method::GET,
-                    "https://cdn.example.com/loop",
-                    redirect_reply(302, "https://cdn.example.com/loop?ts-ec=echoed"),
-                );
-            }
-            let request = build_http_request(Method::GET, signed);
-            let result =
-                handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
-                    .await;
-            assert!(
-                result.is_err(),
-                "should reject a terminal Location instead of navigating the browser"
-            );
-            assert!(
-                sent_uris(&client)
-                    .iter()
-                    .skip(1)
-                    .all(|uri| uri == "https://cdn.example.com/loop"),
-                "should strip the echoed EC from every followed hop"
-            );
-        });
+        }
+        let request = build_http_request(Method::GET, signed);
+        let result =
+            handle_first_party_proxy(&settings, &services, &EcContext::default(), request).await;
+        assert!(
+            result.is_err(),
+            "should reject a terminal Location instead of navigating the browser"
+        );
+        assert!(
+            sent_uris(&client)
+                .iter()
+                .skip(1)
+                .all(|uri| uri == "https://cdn.example.com/loop"),
+            "should strip the echoed EC from every followed hop"
+        );
     }
 
-    #[test]
-    fn proxy_missing_param_returns_400() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let req = build_http_request(Method::GET, "https://example.com/first-party/proxy");
-            let err: Report<TrustedServerError> =
-                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
-                    .await
-                    .expect_err("expected error");
-            assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
-        });
-    }
-
-    #[test]
-    fn proxy_missing_or_invalid_token_returns_400() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            // missing tstoken should 400
-            let req = build_http_request(
-                Method::GET,
-                "https://example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example%2Fa.png",
-            );
-            let err: Report<TrustedServerError> =
-                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
-                    .await
-                    .expect_err("expected error");
-            assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
-        });
-    }
-
-    #[test]
-    fn proxy_sign_returns_signed_url() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            settings.publisher.public_origin =
-                Some("https://ads.publisher.example:8443".to_string());
-            let body = serde_json::json!({
-                "url": "https://cdn.example/asset.js?c=3&b=2",
-            });
-            let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
-            let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+    #[tokio::test]
+    async fn proxy_missing_param_returns_400() {
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://example.com/first-party/proxy");
+        let err: Report<TrustedServerError> =
+            handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
                 .await
-                .expect("sign ok");
-            assert_eq!(resp.status(), StatusCode::OK);
-            let json = response_body_string(resp);
-            assert!(
-                json.contains("https://ads.publisher.example:8443/first-party/proxy?tsurl="),
-                "{}",
-                json
-            );
-            assert!(json.contains("tsexp"), "{}", json);
-            assert!(
-                json.contains("\"base\":\"https://cdn.example/asset.js\""),
-                "{}",
-                json
-            );
-        });
+                .expect_err("expected error");
+        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
     }
 
-    #[test]
-    fn proxy_sign_refuses_non_public_ip_literals_in_open_mode() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            settings.proxy.allowed_domains = Vec::new();
-            // Built from typed addresses so the URL-host linter sees no
-            // internal host literals.
-            let metadata = Ipv4Addr::new(169, 254, 170, 2);
-            let private = Ipv4Addr::new(10, 0, 0, 5);
-            let mapped = Ipv4Addr::new(192, 168, 0, 1).to_ipv6_mapped();
-            let shared = Ipv4Addr::new(100, 64, 0, 1);
-            for target in [
-                format!("http://{metadata}/v2/metadata"),
-                "http://127.0.0.1:8080/secret".to_owned(),
-                format!("https://{private}/asset.js"),
-                "http://[::1]/secret".to_owned(),
-                format!("http://[{mapped}]/secret"),
-                format!("http://{shared}/secret"),
-            ] {
-                let body = serde_json::json!({ "url": target });
-                let req =
-                    build_http_post_json_request("https://edge.example/first-party/sign", &body);
-                let error = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                    .await
-                    .expect_err("should refuse a non-public IP literal in open mode");
-                assert!(
-                    matches!(
-                        error.current_context(),
-                        TrustedServerError::AllowlistViolation { .. }
-                    ),
-                    "should refuse {target} as a disallowed host"
-                );
-            }
+    #[tokio::test]
+    async fn proxy_missing_or_invalid_token_returns_400() {
+        let settings = create_test_settings();
+        // missing tstoken should 400
+        let req = build_http_request(
+            Method::GET,
+            "https://example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example%2Fa.png",
+        );
+        let err: Report<TrustedServerError> =
+            handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
+                .await
+                .expect_err("expected error");
+        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn proxy_sign_returns_signed_url() {
+        let mut settings = create_test_settings();
+        settings.publisher.public_origin = Some("https://ads.publisher.example:8443".to_string());
+        let body = serde_json::json!({
+            "url": "https://cdn.example/asset.js?c=3&b=2",
         });
+        let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
+        let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+            .await
+            .expect("sign ok");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = response_body_string(resp);
+        assert!(
+            json.contains("https://ads.publisher.example:8443/first-party/proxy?tsurl="),
+            "{}",
+            json
+        );
+        assert!(json.contains("tsexp"), "{}", json);
+        assert!(
+            json.contains("\"base\":\"https://cdn.example/asset.js\""),
+            "{}",
+            json
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_sign_refuses_non_public_ip_literals_in_open_mode() {
+        let mut settings = create_test_settings();
+        settings.proxy.allowed_domains = Vec::new();
+        // Built from typed addresses so the URL-host linter sees no
+        // internal host literals.
+        let metadata = Ipv4Addr::new(169, 254, 170, 2);
+        let private = Ipv4Addr::new(10, 0, 0, 5);
+        let mapped = Ipv4Addr::new(192, 168, 0, 1).to_ipv6_mapped();
+        let shared = Ipv4Addr::new(100, 64, 0, 1);
+        for target in [
+            format!("http://{metadata}/v2/metadata"),
+            "http://127.0.0.1:8080/secret".to_owned(),
+            format!("https://{private}/asset.js"),
+            "http://[::1]/secret".to_owned(),
+            format!("http://[{mapped}]/secret"),
+            format!("http://{shared}/secret"),
+        ] {
+            let body = serde_json::json!({ "url": target });
+            let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
+            let error = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+                .await
+                .expect_err("should refuse a non-public IP literal in open mode");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    TrustedServerError::AllowlistViolation { .. }
+                ),
+                "should refuse {target} as a disallowed host"
+            );
+        }
     }
 
     #[test]
@@ -3215,8 +3183,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_sign_enforces_allowed_domains_for_get_and_post() {
+    #[tokio::test]
+    async fn proxy_sign_enforces_allowed_domains_for_get_and_post() {
         struct Case {
             name: &'static str,
             allowed_domains: &'static [&'static str],
@@ -3285,7 +3253,7 @@ mod tests {
             },
         ];
 
-        futures::executor::block_on(async {
+        {
             for case in cases {
                 for method in [&Method::GET, &Method::POST] {
                     let label = format!("{} {}", method.as_str(), case.name);
@@ -3362,89 +3330,77 @@ mod tests {
                     }
                 }
             }
-        });
+        };
     }
 
-    #[test]
-    fn proxy_sign_rejects_invalid_url() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let body = serde_json::json!({
-                "url": "data:image/png;base64,AAAA",
-            });
-            let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
-            let err: Report<TrustedServerError> =
-                handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                    .await
-                    .expect_err("expected error");
-            assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
+    #[tokio::test]
+    async fn proxy_sign_rejects_invalid_url() {
+        let settings = create_test_settings();
+        let body = serde_json::json!({
+            "url": "data:image/png;base64,AAAA",
         });
+        let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
+        let err: Report<TrustedServerError> =
+            handle_first_party_proxy_sign(&settings, &noop_services(), req)
+                .await
+                .expect_err("expected error");
+        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
     }
 
-    #[test]
-    fn proxy_sign_rejects_excluded_urls() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            settings.rewrite.exclude_domains = vec!["cdn.example".to_owned()];
+    #[tokio::test]
+    async fn proxy_sign_rejects_excluded_urls() {
+        let mut settings = create_test_settings();
+        settings.rewrite.exclude_domains = vec!["cdn.example".to_owned()];
 
-            for method in [&Method::GET, &Method::POST] {
-                for url in [
-                    "https://cdn.example/asset.js",
-                    "//cdn.example/asset.js",
-                    "https://CDN.Example/asset.js",
-                ] {
-                    let req = build_proxy_sign_request(
-                        method,
-                        "https://edge.example/first-party/sign",
-                        url,
-                    );
-                    let err: Report<TrustedServerError> =
-                        handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                            .await
-                            .expect_err("should reject excluded URL");
+        for method in [&Method::GET, &Method::POST] {
+            for url in [
+                "https://cdn.example/asset.js",
+                "//cdn.example/asset.js",
+                "https://CDN.Example/asset.js",
+            ] {
+                let req =
+                    build_proxy_sign_request(method, "https://edge.example/first-party/sign", url);
+                let err: Report<TrustedServerError> =
+                    handle_first_party_proxy_sign(&settings, &noop_services(), req)
+                        .await
+                        .expect_err("should reject excluded URL");
 
-                    assert_eq!(
-                        err.current_context().status_code(),
-                        StatusCode::BAD_GATEWAY,
-                        "{} should reject excluded URL `{url}` as unsupported",
-                        method.as_str()
-                    );
-                }
+                assert_eq!(
+                    err.current_context().status_code(),
+                    StatusCode::BAD_GATEWAY,
+                    "{} should reject excluded URL `{url}` as unsupported",
+                    method.as_str()
+                );
             }
-        });
+        }
     }
 
-    #[test]
-    fn proxy_sign_rejects_excluded_urls_case_insensitively() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            settings.rewrite.exclude_domains = vec!["CDN.Example".to_owned()];
+    #[tokio::test]
+    async fn proxy_sign_rejects_excluded_urls_case_insensitively() {
+        let mut settings = create_test_settings();
+        settings.rewrite.exclude_domains = vec!["CDN.Example".to_owned()];
 
-            for method in [&Method::GET, &Method::POST] {
-                for url in ["https://cdn.example/asset.js", "//cdn.example/asset.js"] {
-                    let req = build_proxy_sign_request(
-                        method,
-                        "https://edge.example/first-party/sign",
-                        url,
-                    );
-                    let err: Report<TrustedServerError> =
-                        handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                            .await
-                            .expect_err("should reject a host excluded by a mixed-case entry");
+        for method in [&Method::GET, &Method::POST] {
+            for url in ["https://cdn.example/asset.js", "//cdn.example/asset.js"] {
+                let req =
+                    build_proxy_sign_request(method, "https://edge.example/first-party/sign", url);
+                let err: Report<TrustedServerError> =
+                    handle_first_party_proxy_sign(&settings, &noop_services(), req)
+                        .await
+                        .expect_err("should reject a host excluded by a mixed-case entry");
 
-                    assert_eq!(
-                        err.current_context().status_code(),
-                        StatusCode::BAD_GATEWAY,
-                        "{} should reject `{url}` excluded by a mixed-case entry as unsupported",
-                        method.as_str()
-                    );
-                }
+                assert_eq!(
+                    err.current_context().status_code(),
+                    StatusCode::BAD_GATEWAY,
+                    "{} should reject `{url}` excluded by a mixed-case entry as unsupported",
+                    method.as_str()
+                );
             }
-        });
+        }
     }
 
-    #[test]
-    fn proxy_sign_applies_rewrite_include_domains_for_get_and_post() {
+    #[tokio::test]
+    async fn proxy_sign_applies_rewrite_include_domains_for_get_and_post() {
         struct Case {
             name: &'static str,
             include_domains: &'static [&'static str],
@@ -3525,7 +3481,7 @@ mod tests {
             values.iter().map(|value| (*value).to_owned()).collect()
         };
 
-        futures::executor::block_on(async {
+        {
             for case in &cases {
                 for method in [&Method::GET, &Method::POST] {
                     let label = format!("{} {}", method.as_str(), case.name);
@@ -3553,17 +3509,17 @@ mod tests {
                     );
                 }
             }
-        });
+        };
     }
 
-    #[test]
-    fn proxy_sign_inherits_the_request_scheme_for_protocol_relative_urls() {
+    #[tokio::test]
+    async fn proxy_sign_inherits_the_request_scheme_for_protocol_relative_urls() {
         // A protocol-relative target adopts the scheme the visitor is on. It
         // must come from the request, not from the parser's placeholder base:
         // origin-form URIs (browsers, and the Axum adapter verbatim) carry no
         // scheme, so an HTTP dev server would otherwise sign an HTTPS target
         // and proxy TLS against a plaintext service.
-        futures::executor::block_on(async {
+        {
             let settings = create_test_settings();
 
             for (uri, expected) in [
@@ -3583,105 +3539,99 @@ mod tests {
                     "request `{uri}` should sign a {expected} target: {json}"
                 );
             }
-        });
+        };
     }
 
-    #[test]
-    fn checked_ingress_proxy_sign_overrides_absolute_request_target_scheme() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            for (wire_scheme, transport_scheme, checked_scheme) in [
-                ("https", Some("http"), "http"),
-                ("http", Some("https"), "https"),
-                ("https", None, "http"),
-            ] {
-                let body = serde_json::json!({ "url": "//cdn.example/asset.js" });
-                let mut req = build_http_post_json_request(
-                    format!("{wire_scheme}://edge.example/first-party/sign"),
-                    &body,
-                );
-                let origin = transport_scheme.map(|scheme| {
-                    InboundOrigin::parse(scheme, "edge.example", OriginSource::TransportBinding)
-                        .expect("should validate the adapter-owned origin")
-                });
-                req.extensions_mut().insert(RequestIngress::new(
-                    CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
-                    origin,
-                    HeaderFidelity::default(),
-                ));
-                let response = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                    .await
-                    .expect("should sign using checked ingress metadata");
-                let json = response_body_string(response);
-                assert!(
-                    json.contains(&format!(
-                        "\"base\":\"{checked_scheme}://cdn.example/asset.js\""
-                    )),
-                    "should not let an absolute request target override checked transport: {json}"
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn public_origin_proxy_sign_overrides_explicit_transport_scheme() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            settings.publisher.domain = "publisher.example.com".to_owned();
-            settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
-                auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
-                shared_secret: crate::redacted::Redacted::new(
-                    "fictional-forwarder-secret-0123456789".to_owned(),
-                ),
-            });
-            let body = serde_json::json!({ "url": "//cdn.example.com/asset.js" });
-            let mut req =
-                build_http_post_json_request("http://internal.example.com/first-party/sign", &body);
-            req.headers_mut().insert(
-                crate::forwarder::FORWARDER_AUTH_HEADER,
-                HeaderValue::from_static("fictional-forwarder-secret-0123456789"),
+    #[tokio::test]
+    async fn checked_ingress_proxy_sign_overrides_absolute_request_target_scheme() {
+        let settings = create_test_settings();
+        for (wire_scheme, transport_scheme, checked_scheme) in [
+            ("https", Some("http"), "http"),
+            ("http", Some("https"), "https"),
+            ("https", None, "http"),
+        ] {
+            let body = serde_json::json!({ "url": "//cdn.example/asset.js" });
+            let mut req = build_http_post_json_request(
+                format!("{wire_scheme}://edge.example/first-party/sign"),
+                &body,
             );
-            req.headers_mut().insert(
-                "x-forwarded-host",
-                HeaderValue::from_static("publisher.example.com:8443"),
-            );
-            req.headers_mut()
-                .insert("x-forwarded-proto", HeaderValue::from_static("https"));
-            crate::test_support::tests::with_request_parts(&mut req, |parts| {
-                crate::forwarder::prepare_trusted_forwarder(parts, &settings);
+            let origin = transport_scheme.map(|scheme| {
+                InboundOrigin::parse(scheme, "edge.example", OriginSource::TransportBinding)
+                    .expect("should validate the adapter-owned origin")
             });
-
-            let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+            req.extensions_mut().insert(RequestIngress::new(
+                CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+                origin,
+                HeaderFidelity::default(),
+            ));
+            let response = handle_first_party_proxy_sign(&settings, &noop_services(), req)
                 .await
-                .expect("should sign protocol-relative URL");
-            let json = response_body_string(resp);
+                .expect("should sign using checked ingress metadata");
+            let json = response_body_string(response);
             assert!(
-                json.contains("\"base\":\"https://cdn.example.com/asset.js\""),
-                "should inherit authenticated public HTTPS: {json}"
+                json.contains(&format!(
+                    "\"base\":\"{checked_scheme}://cdn.example/asset.js\""
+                )),
+                "should not let an absolute request target override checked transport: {json}"
             );
-        });
+        }
     }
 
-    #[test]
-    fn proxy_sign_preserves_non_standard_port() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let body = serde_json::json!({
-                "url": "https://cdn.example.com:9443/img/300x250.svg",
-            });
-            let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
-            let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                .await
-                .expect("should sign URL with non-standard port");
-            assert_eq!(resp.status(), StatusCode::OK);
-            let json = response_body_string(resp);
-            // Port 9443 should be preserved (URL-encoded as %3A9443)
-            assert!(
-                json.contains("%3A9443"),
-                "Port should be preserved in signed URL: {}",
-                json
-            );
+    #[tokio::test]
+    async fn public_origin_proxy_sign_overrides_explicit_transport_scheme() {
+        let mut settings = create_test_settings();
+        settings.publisher.domain = "publisher.example.com".to_owned();
+        settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+            auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+            shared_secret: crate::redacted::Redacted::new(
+                "fictional-forwarder-secret-0123456789".to_owned(),
+            ),
         });
+        let body = serde_json::json!({ "url": "//cdn.example.com/asset.js" });
+        let mut req =
+            build_http_post_json_request("http://internal.example.com/first-party/sign", &body);
+        req.headers_mut().insert(
+            crate::forwarder::FORWARDER_AUTH_HEADER,
+            HeaderValue::from_static("fictional-forwarder-secret-0123456789"),
+        );
+        req.headers_mut().insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("publisher.example.com:8443"),
+        );
+        req.headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        crate::test_support::tests::with_request_parts(&mut req, |parts| {
+            crate::forwarder::prepare_trusted_forwarder(parts, &settings);
+        });
+
+        let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+            .await
+            .expect("should sign protocol-relative URL");
+        let json = response_body_string(resp);
+        assert!(
+            json.contains("\"base\":\"https://cdn.example.com/asset.js\""),
+            "should inherit authenticated public HTTPS: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_sign_preserves_non_standard_port() {
+        let settings = create_test_settings();
+        let body = serde_json::json!({
+            "url": "https://cdn.example.com:9443/img/300x250.svg",
+        });
+        let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
+        let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+            .await
+            .expect("should sign URL with non-standard port");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = response_body_string(resp);
+        // Port 9443 should be preserved (URL-encoded as %3A9443)
+        assert!(
+            json.contains("%3A9443"),
+            "Port should be preserved in signed URL: {}",
+            json
+        );
     }
 
     #[test]
@@ -3774,97 +3724,91 @@ mod tests {
         );
     }
 
-    #[test]
-    fn click_missing_params_returns_400() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let req = build_http_request(Method::GET, "https://edge.example/first-party/click");
-            let err: Report<TrustedServerError> =
-                handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
-                    .await
-                    .expect_err("expected error");
-            assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
-        });
+    #[tokio::test]
+    async fn click_missing_params_returns_400() {
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://edge.example/first-party/click");
+        let err: Report<TrustedServerError> =
+            handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
+                .await
+                .expect_err("expected error");
+        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
     }
 
-    #[test]
-    fn click_valid_token_redirects() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let tsurl = "https://cdn.example/a.png";
-            let params = "foo=1&bar=2";
-            let full = format!("{}?{}", tsurl, params);
-            let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full);
-            let req = build_http_request(
-                Method::GET,
-                format!(
-                    "https://edge.example/first-party/click?tsurl={}&{}&tstoken={}",
-                    url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                    params,
-                    sig
-                ),
-            );
-            let resp =
-                handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
-                    .await
-                    .expect("should redirect");
-            assert_eq!(resp.status(), StatusCode::FOUND);
-            let loc = resp
-                .headers()
-                .get(http::header::LOCATION)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("");
-            assert_eq!(loc, full);
-        });
-    }
-
-    #[test]
-    fn click_appends_ec_id_when_present() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let tsurl = "https://cdn.example/a.png";
-            let params = "foo=1";
-            let full = format!("{}?{}", tsurl, params);
-            let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full);
-            let mut req = build_http_request(
-                Method::GET,
-                format!(
-                    "https://edge.example/first-party/click?tsurl={}&{}&tstoken={}",
-                    url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                    params,
-                    sig
-                ),
-            );
-            req.headers_mut().insert(
-                crate::constants::HEADER_X_TS_EC,
-                HeaderValue::from_static("ec-123"),
-            );
-
-            let ec = EcContext::new_for_test(
-                None,
-                crate::consent::ConsentContext {
-                    jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
-                    ..crate::consent::ConsentContext::default()
-                },
-            );
-            let resp = handle_first_party_click(&settings, &noop_services(), &ec, req)
+    #[tokio::test]
+    async fn click_valid_token_redirects() {
+        let settings = create_test_settings();
+        let tsurl = "https://cdn.example/a.png";
+        let params = "foo=1&bar=2";
+        let full = format!("{}?{}", tsurl, params);
+        let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full);
+        let req = build_http_request(
+            Method::GET,
+            format!(
+                "https://edge.example/first-party/click?tsurl={}&{}&tstoken={}",
+                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
+                params,
+                sig
+            ),
+        );
+        let resp =
+            handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
                 .await
                 .expect("should redirect");
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let loc = resp
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(loc, full);
+    }
 
-            let loc = resp
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|h| h.to_str().ok())
-                .expect("Location header should be present and valid");
-            let parsed = url::Url::parse(loc).expect("Location should be a valid URL");
-            let mut pairs: std::collections::HashMap<String, String> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            assert_eq!(pairs.remove("foo").as_deref(), Some("1"));
-            assert_eq!(pairs.remove("ts-ec").as_deref(), Some("ec-123"));
-            assert!(pairs.is_empty());
-        });
+    #[tokio::test]
+    async fn click_appends_ec_id_when_present() {
+        let settings = create_test_settings();
+        let tsurl = "https://cdn.example/a.png";
+        let params = "foo=1";
+        let full = format!("{}?{}", tsurl, params);
+        let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full);
+        let mut req = build_http_request(
+            Method::GET,
+            format!(
+                "https://edge.example/first-party/click?tsurl={}&{}&tstoken={}",
+                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
+                params,
+                sig
+            ),
+        );
+        req.headers_mut().insert(
+            crate::constants::HEADER_X_TS_EC,
+            HeaderValue::from_static("ec-123"),
+        );
+
+        let ec = EcContext::new_for_test(
+            None,
+            crate::consent::ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..crate::consent::ConsentContext::default()
+            },
+        );
+        let resp = handle_first_party_click(&settings, &noop_services(), &ec, req)
+            .await
+            .expect("should redirect");
+
+        let loc = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|h| h.to_str().ok())
+            .expect("Location header should be present and valid");
+        let parsed = url::Url::parse(loc).expect("Location should be a valid URL");
+        let mut pairs: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs.remove("foo").as_deref(), Some("1"));
+        assert_eq!(pairs.remove("ts-ec").as_deref(), Some("ec-123"));
+        assert!(pairs.is_empty());
     }
 
     fn click_tc_string(purpose_four: bool) -> String {
@@ -3921,312 +3865,292 @@ mod tests {
         GeoInfo::country_region(country, region.map(str::to_owned))
     }
 
-    #[test]
-    fn click_consent_purpose_four_controls_ec_disclosure() {
-        futures::executor::block_on(async {
-            let target = "https://example.com/landing?campaign=fake";
-            for purpose_four in [false, true] {
-                let cookie = format!("euconsent-v2={}", click_tc_string(purpose_four));
-                let response =
-                    click_with_consent(&cookie, false, &click_geo("DE", None), target).await;
-                assert_eq!(
-                    response.status(),
-                    StatusCode::FOUND,
-                    "should redirect in both consent states"
-                );
-                let location =
-                    response_header(&response, header::LOCATION).expect("should return Location");
-                if purpose_four {
-                    let parsed = url::Url::parse(location).expect("should parse Location");
-                    assert!(
-                        parsed.query_pairs().any(|(key, value)| key == "ts-ec"
-                            && value == "fictional-click-ec-1234567890"),
-                        "should disclose EC with full consent"
-                    );
-                } else {
-                    assert_eq!(
-                        location, target,
-                        "should preserve target exactly when Purpose 4 is refused"
-                    );
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn click_disclosure_applies_current_context_with_an_available_ec() {
-        futures::executor::block_on(async {
-            // Arrange: every case carries an EC; only consent differs.
-            let settings = create_test_settings();
-            let target = "https://example.com/landing?campaign=fake";
-            let ec_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.FAKE01";
-            let allowed = ConsentContext {
-                jurisdiction: Jurisdiction::NonRegulated,
-                ..ConsentContext::default()
-            };
-            for (name, consent, disclose) in [
-                ("allowed", allowed.clone(), true),
-                ("unknown jurisdiction", ConsentContext::default(), false),
-                (
-                    "expired consent",
-                    ConsentContext {
-                        expired: true,
-                        ..allowed.clone()
-                    },
-                    false,
-                ),
-                (
-                    "non-US GPC",
-                    ConsentContext {
-                        gpc: true,
-                        ..allowed.clone()
-                    },
-                    false,
-                ),
-            ] {
-                let signed = creative::build_click_url(
-                    &settings,
-                    target,
-                    &settings.publisher.effective_public_origin(),
-                );
-                let mut request = build_http_request(Method::GET, signed);
-                request.headers_mut().insert(
-                    header::COOKIE,
-                    HeaderValue::from_str(&format!("ts-ec={ec_id}"))
-                        .expect("should build EC cookie"),
-                );
-                assert_eq!(
-                    get_ec_id(&request)
-                        .expect("should read request EC")
-                        .as_deref(),
-                    Some(ec_id),
-                    "should make an EC available to the click handler for {name}"
-                );
-                let context = EcContext::new_for_test(Some(ec_id.to_owned()), consent);
-
-                // Act
-                let response =
-                    handle_first_party_click(&settings, &noop_services(), &context, request)
-                        .await
-                        .expect("should redirect a signed click");
-
-                // Assert
-                assert_eq!(
-                    response.status(),
-                    StatusCode::FOUND,
-                    "should preserve navigation for {name}"
-                );
-                let expected = if disclose {
-                    format!("{target}&ts-ec={ec_id}")
-                } else {
-                    target.to_owned()
-                };
-                assert_eq!(
-                    response_header(&response, header::LOCATION),
-                    Some(expected.as_str()),
-                    "should apply current-request disclosure consent for {name}"
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn click_decoded_non_us_gpc_withholds_ec() {
-        futures::executor::block_on(async {
-            let target = "https://example.com/landing?campaign=fake";
-            let cookie = format!("euconsent-v2={}", click_tc_string(true));
-            for gpc in [false, true] {
-                let response =
-                    click_with_consent(&cookie, gpc, &click_geo("DE", None), target).await;
-                let location =
-                    response_header(&response, header::LOCATION).expect("should return Location");
-                if gpc {
-                    assert_eq!(
-                        location, target,
-                        "should withhold an available EC for GPC outside the US"
-                    );
-                } else {
-                    assert!(
-                        location.ends_with("&ts-ec=fictional-click-ec-1234567890"),
-                        "should deliver the EC for the otherwise identical decoded consent"
-                    );
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn click_consent_refusal_preserves_existing_signed_query() {
-        futures::executor::block_on(async {
-            let target = "https://example.com/landing?campaign=fake&ts-ec=signed-example-value";
-            let cookie = format!("euconsent-v2={}", click_tc_string(false));
+    #[tokio::test]
+    async fn click_consent_purpose_four_controls_ec_disclosure() {
+        let target = "https://example.com/landing?campaign=fake";
+        for purpose_four in [false, true] {
+            let cookie = format!("euconsent-v2={}", click_tc_string(purpose_four));
             let response = click_with_consent(&cookie, false, &click_geo("DE", None), target).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::FOUND,
+                "should redirect in both consent states"
+            );
+            let location =
+                response_header(&response, header::LOCATION).expect("should return Location");
+            if purpose_four {
+                let parsed = url::Url::parse(location).expect("should parse Location");
+                assert!(
+                    parsed
+                        .query_pairs()
+                        .any(|(key, value)| key == "ts-ec"
+                            && value == "fictional-click-ec-1234567890"),
+                    "should disclose EC with full consent"
+                );
+            } else {
+                assert_eq!(
+                    location, target,
+                    "should preserve target exactly when Purpose 4 is refused"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn click_disclosure_applies_current_context_with_an_available_ec() {
+        // Arrange: every case carries an EC; only consent differs.
+        let settings = create_test_settings();
+        let target = "https://example.com/landing?campaign=fake";
+        let ec_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.FAKE01";
+        let allowed = ConsentContext {
+            jurisdiction: Jurisdiction::NonRegulated,
+            ..ConsentContext::default()
+        };
+        for (name, consent, disclose) in [
+            ("allowed", allowed.clone(), true),
+            ("unknown jurisdiction", ConsentContext::default(), false),
+            (
+                "expired consent",
+                ConsentContext {
+                    expired: true,
+                    ..allowed.clone()
+                },
+                false,
+            ),
+            (
+                "non-US GPC",
+                ConsentContext {
+                    gpc: true,
+                    ..allowed.clone()
+                },
+                false,
+            ),
+        ] {
+            let signed = creative::build_click_url(
+                &settings,
+                target,
+                &settings.publisher.effective_public_origin(),
+            );
+            let mut request = build_http_request(Method::GET, signed);
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("ts-ec={ec_id}")).expect("should build EC cookie"),
+            );
+            assert_eq!(
+                get_ec_id(&request)
+                    .expect("should read request EC")
+                    .as_deref(),
+                Some(ec_id),
+                "should make an EC available to the click handler for {name}"
+            );
+            let context = EcContext::new_for_test(Some(ec_id.to_owned()), consent);
+
+            // Act
+            let response = handle_first_party_click(&settings, &noop_services(), &context, request)
+                .await
+                .expect("should redirect a signed click");
+
+            // Assert
+            assert_eq!(
+                response.status(),
+                StatusCode::FOUND,
+                "should preserve navigation for {name}"
+            );
+            let expected = if disclose {
+                format!("{target}&ts-ec={ec_id}")
+            } else {
+                target.to_owned()
+            };
+            assert_eq!(
+                response_header(&response, header::LOCATION),
+                Some(expected.as_str()),
+                "should apply current-request disclosure consent for {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn click_decoded_non_us_gpc_withholds_ec() {
+        let target = "https://example.com/landing?campaign=fake";
+        let cookie = format!("euconsent-v2={}", click_tc_string(true));
+        for gpc in [false, true] {
+            let response = click_with_consent(&cookie, gpc, &click_geo("DE", None), target).await;
+            let location =
+                response_header(&response, header::LOCATION).expect("should return Location");
+            if gpc {
+                assert_eq!(
+                    location, target,
+                    "should withhold an available EC for GPC outside the US"
+                );
+            } else {
+                assert!(
+                    location.ends_with("&ts-ec=fictional-click-ec-1234567890"),
+                    "should deliver the EC for the otherwise identical decoded consent"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn click_consent_refusal_preserves_existing_signed_query() {
+        let target = "https://example.com/landing?campaign=fake&ts-ec=signed-example-value";
+        let cookie = format!("euconsent-v2={}", click_tc_string(false));
+        let response = click_with_consent(&cookie, false, &click_geo("DE", None), target).await;
+        assert_eq!(
+            response_header(&response, header::LOCATION),
+            Some(target),
+            "should preserve the signed target without replacing its existing query"
+        );
+    }
+
+    #[tokio::test]
+    async fn click_consent_us_opt_out_and_gpc_withhold_ec() {
+        let target = "https://example.com/landing?campaign=fake";
+        for (cookie, gpc) in [("us_privacy=1YYY", false), ("us_privacy=1YNN", true)] {
+            let response =
+                click_with_consent(cookie, gpc, &click_geo("US", Some("CA")), target).await;
             assert_eq!(
                 response_header(&response, header::LOCATION),
                 Some(target),
-                "should preserve the signed target without replacing its existing query"
+                "should leave the target unchanged after a US opt-out or GPC"
             );
-        });
+        }
     }
 
-    #[test]
-    fn click_consent_us_opt_out_and_gpc_withhold_ec() {
-        futures::executor::block_on(async {
-            let target = "https://example.com/landing?campaign=fake";
-            for (cookie, gpc) in [("us_privacy=1YYY", false), ("us_privacy=1YNN", true)] {
-                let response =
-                    click_with_consent(cookie, gpc, &click_geo("US", Some("CA")), target).await;
-                assert_eq!(
-                    response_header(&response, header::LOCATION),
-                    Some(target),
-                    "should leave the target unchanged after a US opt-out or GPC"
-                );
-            }
+    #[tokio::test]
+    async fn proxy_rebuild_adds_and_removes_params() {
+        let settings = create_test_settings();
+        // Build a properly signed click URL — rebuild validates tstoken before mutating.
+        let tsurl = "https://cdn.example/landing.html";
+        let full_for_token = format!("{}?x=1", tsurl);
+        let token = crate::http_util::compute_encrypted_sha256_token(&settings, &full_for_token);
+        let tsclick = format!(
+            "/first-party/click?tsurl={}&x=1&tstoken={}",
+            url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
+            token,
+        );
+        let body = serde_json::json!({
+            "tsclick": tsclick,
+            "add": {"y": "2"},
+            "del": ["x"],
         });
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("https://edge.example/first-party/proxy-rebuild")
+            .body(EdgeBody::from(
+                serde_json::to_string(&body).expect("test JSON should serialize"),
+            ))
+            .expect("should build proxy rebuild request");
+        let resp = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
+            .await
+            .expect("rebuild ok");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = response_body_string(resp);
+        assert!(json.contains("/first-party/click?tsurl="));
+        assert!(json.contains("tstoken"));
+        // Diagnostics
+        assert!(
+            json.contains("\"base\":\"https://cdn.example/landing.html\""),
+            "{}",
+            json
+        );
+        assert!(json.contains("\"added\":{\"y\":\"2\"}"), "{}", json);
+        assert!(json.contains("\"removed\":[\"x\"]"), "{}", json);
     }
 
-    #[test]
-    fn proxy_rebuild_adds_and_removes_params() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            // Build a properly signed click URL — rebuild validates tstoken before mutating.
-            let tsurl = "https://cdn.example/landing.html";
-            let full_for_token = format!("{}?x=1", tsurl);
-            let token =
-                crate::http_util::compute_encrypted_sha256_token(&settings, &full_for_token);
-            let tsclick = format!(
-                "/first-party/click?tsurl={}&x=1&tstoken={}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                token,
-            );
-            let body = serde_json::json!({
-                "tsclick": tsclick,
-                "add": {"y": "2"},
-                "del": ["x"],
-            });
+    #[tokio::test]
+    async fn proxy_rebuild_accepts_legacy_and_absolute_clicks_and_canonicalizes_output() {
+        let mut settings = create_test_settings();
+        settings.publisher.public_origin = Some("https://ads.publisher.example:8443".to_string());
+        let tsurl = "https://advertiser.example.com/landing";
+        let token = crate::http_util::compute_encrypted_sha256_token(&settings, tsurl);
+        let legacy = format!(
+            "/first-party/click?tsurl={}&tstoken={token}",
+            url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>()
+        );
+
+        for tsclick in [
+            legacy.clone(),
+            format!("https://alias.example{legacy}"),
+            format!("//alias.example{legacy}"),
+            format!(r"\\alias.example{legacy}"),
+            format!(r"/\alias.example{legacy}"),
+            format!(" //alias.example{legacy}"),
+            format!("\t//alias.example{legacy}"),
+            format!("https:/alias.example{legacy}"),
+        ] {
+            let body = serde_json::json!({ "tsclick": tsclick });
             let req = HttpRequest::builder()
                 .method(Method::POST)
                 .uri("https://edge.example/first-party/proxy-rebuild")
                 .body(EdgeBody::from(
-                    serde_json::to_string(&body).expect("test JSON should serialize"),
+                    serde_json::to_string(&body).expect("should serialize test JSON"),
                 ))
-                .expect("should build proxy rebuild request");
-            let resp = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
-                .await
-                .expect("rebuild ok");
-            assert_eq!(resp.status(), StatusCode::OK);
-            let json = response_body_string(resp);
-            assert!(json.contains("/first-party/click?tsurl="));
-            assert!(json.contains("tstoken"));
-            // Diagnostics
-            assert!(
-                json.contains("\"base\":\"https://cdn.example/landing.html\""),
-                "{}",
-                json
-            );
-            assert!(json.contains("\"added\":{\"y\":\"2\"}"), "{}", json);
-            assert!(json.contains("\"removed\":[\"x\"]"), "{}", json);
-        });
-    }
-
-    #[test]
-    fn proxy_rebuild_accepts_legacy_and_absolute_clicks_and_canonicalizes_output() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            settings.publisher.public_origin =
-                Some("https://ads.publisher.example:8443".to_string());
-            let tsurl = "https://advertiser.example.com/landing";
-            let token = crate::http_util::compute_encrypted_sha256_token(&settings, tsurl);
-            let legacy = format!(
-                "/first-party/click?tsurl={}&tstoken={token}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>()
-            );
-
-            for tsclick in [
-                legacy.clone(),
-                format!("https://alias.example{legacy}"),
-                format!("//alias.example{legacy}"),
-                format!(r"\\alias.example{legacy}"),
-                format!(r"/\alias.example{legacy}"),
-                format!(" //alias.example{legacy}"),
-                format!("\t//alias.example{legacy}"),
-                format!("https:/alias.example{legacy}"),
-            ] {
-                let body = serde_json::json!({ "tsclick": tsclick });
-                let req = HttpRequest::builder()
-                    .method(Method::POST)
-                    .uri("https://edge.example/first-party/proxy-rebuild")
-                    .body(EdgeBody::from(
-                        serde_json::to_string(&body).expect("should serialize test JSON"),
-                    ))
-                    .expect("should build rebuild request");
-                let response = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
-                    .await
-                    .expect("should rebuild a valid click");
-                let body: serde_json::Value = serde_json::from_str(&response_body_string(response))
-                    .expect("should return JSON");
-                assert!(
-                    body["href"]
-                        .as_str()
-                        .expect("should return href")
-                        .starts_with("https://ads.publisher.example:8443/first-party/click?"),
-                    "should canonicalize to public_origin"
-                );
-            }
-
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("tsclick", &legacy)
-                .finish();
-            let req = build_http_request(
-                Method::GET,
-                format!("https://edge.example/first-party/proxy-rebuild?{query}"),
-            );
+                .expect("should build rebuild request");
             let response = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
                 .await
-                .expect("should rebuild legacy GET click");
-            assert_eq!(response.status(), StatusCode::FOUND);
+                .expect("should rebuild a valid click");
+            let body: serde_json::Value =
+                serde_json::from_str(&response_body_string(response)).expect("should return JSON");
             assert!(
-                response_header(&response, header::LOCATION)
-                    .expect("should return a Location header")
-                    .starts_with("https://ads.publisher.example:8443/first-party/click?")
+                body["href"]
+                    .as_str()
+                    .expect("should return href")
+                    .starts_with("https://ads.publisher.example:8443/first-party/click?"),
+                "should canonicalize to public_origin"
             );
-        });
+        }
+
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("tsclick", &legacy)
+            .finish();
+        let req = build_http_request(
+            Method::GET,
+            format!("https://edge.example/first-party/proxy-rebuild?{query}"),
+        );
+        let response = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
+            .await
+            .expect("should rebuild legacy GET click");
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(
+            response_header(&response, header::LOCATION)
+                .expect("should return a Location header")
+                .starts_with("https://ads.publisher.example:8443/first-party/click?")
+        );
     }
 
-    #[test]
-    fn proxy_rebuild_rejects_invalid_click_schemes_and_paths_with_valid_tokens() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let signed = signed_click_target(&settings);
-            for tsclick in [
-                format!("ftp://edge.example{signed}"),
-                format!("data:{signed}"),
-                format!(
-                    "https://edge.example{}",
-                    signed.replace("/first-party/click", "/first-party/click-extra")
-                ),
-                format!(
-                    "https://edge.example{}",
-                    signed.replace("/first-party/click", "/other-path")
-                ),
-            ] {
-                let body = serde_json::json!({ "tsclick": tsclick });
-                let req = HttpRequest::builder()
-                    .method(Method::POST)
-                    .uri("https://edge.example/first-party/proxy-rebuild")
-                    .body(EdgeBody::from(
-                        serde_json::to_string(&body).expect("should serialize test JSON"),
-                    ))
-                    .expect("should build rebuild request");
-                let err = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
-                    .await
-                    .expect_err("should reject the scheme or path despite a valid token");
-                assert!(
-                    err.to_string().contains("invalid tsclick path"),
-                    "should reject {tsclick:?} before token validation: {err:?}"
-                );
-            }
-        });
+    #[tokio::test]
+    async fn proxy_rebuild_rejects_invalid_click_schemes_and_paths_with_valid_tokens() {
+        let settings = create_test_settings();
+        let signed = signed_click_target(&settings);
+        for tsclick in [
+            format!("ftp://edge.example{signed}"),
+            format!("data:{signed}"),
+            format!(
+                "https://edge.example{}",
+                signed.replace("/first-party/click", "/first-party/click-extra")
+            ),
+            format!(
+                "https://edge.example{}",
+                signed.replace("/first-party/click", "/other-path")
+            ),
+        ] {
+            let body = serde_json::json!({ "tsclick": tsclick });
+            let req = HttpRequest::builder()
+                .method(Method::POST)
+                .uri("https://edge.example/first-party/proxy-rebuild")
+                .body(EdgeBody::from(
+                    serde_json::to_string(&body).expect("should serialize test JSON"),
+                ))
+                .expect("should build rebuild request");
+            let err = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
+                .await
+                .expect_err("should reject the scheme or path despite a valid token");
+            assert!(
+                err.to_string().contains("invalid tsclick path"),
+                "should reject {tsclick:?} before token validation: {err:?}"
+            );
+        }
     }
 
     // Build a signed `/first-party/click` target with one extra param.
@@ -4263,8 +4187,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn creative_endpoints_follow_their_switches() {
+    #[tokio::test]
+    async fn creative_endpoints_follow_their_switches() {
         assert!(
             !create_test_settings().auction.enabled,
             "should build every case with the auction off, so the creative gates cannot depend on the auction switch"
@@ -4279,7 +4203,7 @@ mod tests {
             (true, None, true, true),
         ];
 
-        futures::executor::block_on(async {
+        {
             for (rewrite_creatives, rewrite_clicks, creatives_answer, clicks_answer) in cases {
                 let mut settings = create_test_settings();
                 settings.auction.rewrite_creatives = rewrite_creatives;
@@ -4367,144 +4291,138 @@ mod tests {
                     }
                 }
             }
-        });
+        };
     }
 
-    #[test]
-    fn turned_off_creative_endpoints_ignore_valid_signatures() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            settings.auction.rewrite_creatives = false;
-            settings.auction.rewrite_clicks = None;
-            let tsurl = "https://cdn.example/pixel.png";
-            let token = crate::http_util::compute_encrypted_sha256_token(&settings, tsurl);
-            let signed_proxy = format!(
-                "https://edge.example/first-party/proxy?tsurl={}&tstoken={token}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-            );
-            let signed_rebuild = format!(
-                "https://edge.example/first-party/proxy-rebuild?tsclick={}",
-                url::form_urlencoded::byte_serialize(signed_click_target(&settings).as_bytes())
-                    .collect::<String>(),
-            );
-            let unparsable_sign = HttpRequest::builder()
-                .method(Method::POST)
-                .uri("https://edge.example/first-party/sign")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(EdgeBody::from("not json"))
-                .expect("should build sign request with a body that is not JSON");
-            let requests = [
-                (
-                    "signed GET /first-party/proxy",
-                    build_http_request(Method::GET, signed_proxy),
-                ),
-                (
-                    "signed GET /first-party/click",
-                    build_http_request(Method::GET, signed_click_target(&settings)),
-                ),
-                (
-                    "signed GET /first-party/proxy-rebuild",
-                    build_http_request(Method::GET, signed_rebuild),
-                ),
-                (
-                    "POST /first-party/sign with a body that is not JSON",
-                    unparsable_sign,
-                ),
-            ];
+    #[tokio::test]
+    async fn turned_off_creative_endpoints_ignore_valid_signatures() {
+        let mut settings = create_test_settings();
+        settings.auction.rewrite_creatives = false;
+        settings.auction.rewrite_clicks = None;
+        let tsurl = "https://cdn.example/pixel.png";
+        let token = crate::http_util::compute_encrypted_sha256_token(&settings, tsurl);
+        let signed_proxy = format!(
+            "https://edge.example/first-party/proxy?tsurl={}&tstoken={token}",
+            url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
+        );
+        let signed_rebuild = format!(
+            "https://edge.example/first-party/proxy-rebuild?tsclick={}",
+            url::form_urlencoded::byte_serialize(signed_click_target(&settings).as_bytes())
+                .collect::<String>(),
+        );
+        let unparsable_sign = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("https://edge.example/first-party/sign")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(EdgeBody::from("not json"))
+            .expect("should build sign request with a body that is not JSON");
+        let requests = [
+            (
+                "signed GET /first-party/proxy",
+                build_http_request(Method::GET, signed_proxy),
+            ),
+            (
+                "signed GET /first-party/click",
+                build_http_request(Method::GET, signed_click_target(&settings)),
+            ),
+            (
+                "signed GET /first-party/proxy-rebuild",
+                build_http_request(Method::GET, signed_rebuild),
+            ),
+            (
+                "POST /first-party/sign with a body that is not JSON",
+                unparsable_sign,
+            ),
+        ];
 
-            for (label, req) in requests {
-                let response = call_creative_endpoint(&settings, req)
-                    .await
-                    .unwrap_or_else(|error| panic!("{label}: should answer locally: {error:?}"));
-                assert_endpoint_turned_off(response, label);
-            }
-        });
-    }
-
-    #[test]
-    fn creative_endpoints_work_when_only_their_own_switch_is_on() {
-        futures::executor::block_on(async {
-            // Click wrapping on, creative rewriting off: click and rebuild work.
-            let mut settings = create_test_settings();
-            settings.auction.rewrite_creatives = false;
-            settings.auction.rewrite_clicks = Some(true);
-
-            let click = call_creative_endpoint(
-                &settings,
-                build_http_request(
-                    Method::GET,
-                    format!("https://edge.example{}", signed_click_target(&settings)),
-                ),
-            )
-            .await
-            .expect("should redirect a signed click while click wrapping is on");
-            assert_eq!(
-                click.status(),
-                StatusCode::FOUND,
-                "should redirect a signed click with rewrite_creatives off"
-            );
-            assert_eq!(
-                click
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
-                Some("https://cdn.example/landing.html?x=1"),
-                "should redirect to the signed target"
-            );
-
-            let rebuild = call_creative_endpoint(
-                &settings,
-                build_http_post_json_request(
-                    "https://edge.example/first-party/proxy-rebuild",
-                    &serde_json::json!({
-                        "tsclick": signed_click_target(&settings),
-                        "add": {"y": "2"},
-                    }),
-                ),
-            )
-            .await
-            .expect("should rebuild a signed click while click wrapping is on");
-            assert_eq!(
-                rebuild.status(),
-                StatusCode::OK,
-                "should rebuild a signed click with rewrite_creatives off"
-            );
-            let rebuilt = response_body_string(rebuild);
-            assert!(
-                rebuilt.contains("/first-party/click?tsurl=") && rebuilt.contains("tstoken"),
-                "should answer a re-signed click URL: {rebuilt}"
-            );
-
-            // Creative rewriting on, click wrapping off: sign works.
-            settings.auction.rewrite_creatives = true;
-            settings.auction.rewrite_clicks = Some(false);
-            for method in [Method::GET, Method::POST] {
-                let sign = call_creative_endpoint(
-                    &settings,
-                    build_proxy_sign_request(
-                        &method,
-                        "https://edge.example/first-party/sign",
-                        "https://cdn.example/asset.js",
-                    ),
-                )
+        for (label, req) in requests {
+            let response = call_creative_endpoint(&settings, req)
                 .await
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "{method} /first-party/sign: should sign with rewrite_clicks off: {error:?}"
-                    )
-                });
-                assert_eq!(
-                    sign.status(),
-                    StatusCode::OK,
-                    "{method} /first-party/sign: should sign with rewrite_clicks off"
-                );
-                let signed = response_body_string(sign);
-                assert!(
-                    signed.contains("/first-party/proxy?tsurl="),
-                    "{method} /first-party/sign: should answer a signed proxy URL: {signed}"
-                );
-            }
-        });
+                .unwrap_or_else(|error| panic!("{label}: should answer locally: {error:?}"));
+            assert_endpoint_turned_off(response, label);
+        }
+    }
+
+    #[tokio::test]
+    async fn creative_endpoints_work_when_only_their_own_switch_is_on() {
+        // Click wrapping on, creative rewriting off: click and rebuild work.
+        let mut settings = create_test_settings();
+        settings.auction.rewrite_creatives = false;
+        settings.auction.rewrite_clicks = Some(true);
+
+        let click = call_creative_endpoint(
+            &settings,
+            build_http_request(
+                Method::GET,
+                format!("https://edge.example{}", signed_click_target(&settings)),
+            ),
+        )
+        .await
+        .expect("should redirect a signed click while click wrapping is on");
+        assert_eq!(
+            click.status(),
+            StatusCode::FOUND,
+            "should redirect a signed click with rewrite_creatives off"
+        );
+        assert_eq!(
+            click
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://cdn.example/landing.html?x=1"),
+            "should redirect to the signed target"
+        );
+
+        let rebuild = call_creative_endpoint(
+            &settings,
+            build_http_post_json_request(
+                "https://edge.example/first-party/proxy-rebuild",
+                &serde_json::json!({
+                    "tsclick": signed_click_target(&settings),
+                    "add": {"y": "2"},
+                }),
+            ),
+        )
+        .await
+        .expect("should rebuild a signed click while click wrapping is on");
+        assert_eq!(
+            rebuild.status(),
+            StatusCode::OK,
+            "should rebuild a signed click with rewrite_creatives off"
+        );
+        let rebuilt = response_body_string(rebuild);
+        assert!(
+            rebuilt.contains("/first-party/click?tsurl=") && rebuilt.contains("tstoken"),
+            "should answer a re-signed click URL: {rebuilt}"
+        );
+
+        // Creative rewriting on, click wrapping off: sign works.
+        settings.auction.rewrite_creatives = true;
+        settings.auction.rewrite_clicks = Some(false);
+        for method in [Method::GET, Method::POST] {
+            let sign = call_creative_endpoint(
+                &settings,
+                build_proxy_sign_request(
+                    &method,
+                    "https://edge.example/first-party/sign",
+                    "https://cdn.example/asset.js",
+                ),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{method} /first-party/sign: should sign with rewrite_clicks off: {error:?}")
+            });
+            assert_eq!(
+                sign.status(),
+                StatusCode::OK,
+                "{method} /first-party/sign: should sign with rewrite_clicks off"
+            );
+            let signed = response_body_string(sign);
+            assert!(
+                signed.contains("/first-party/proxy?tsurl="),
+                "{method} /first-party/sign: should answer a signed proxy URL: {signed}"
+            );
+        }
     }
 
     #[test]
@@ -4599,13 +4517,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn first_party_click_accepts_origin_form_uri() {
+    #[tokio::test]
+    async fn first_party_click_accepts_origin_form_uri() {
         // Browsers send origin-form request targets and the Axum adapter passes
         // them through verbatim, so the shared signed-target parser must accept
         // both forms — otherwise the second hop of the rebuild redirect chain
         // fails instead of reaching the advertiser.
-        futures::executor::block_on(async {
+        {
             let settings = create_test_settings();
             let req = HttpRequest::builder()
                 .method(Method::GET)
@@ -4632,14 +4550,14 @@ mod tests {
                 location.starts_with("https://cdn.example/landing.html"),
                 "should redirect to the signed target: {location}"
             );
-        });
+        };
     }
 
-    #[test]
-    fn first_party_proxy_accepts_origin_form_uri() {
+    #[tokio::test]
+    async fn first_party_proxy_accepts_origin_form_uri() {
         // Same parser, reached through the proxy endpoint: an origin-form target
         // must validate rather than fail as a relative URL.
-        futures::executor::block_on(async {
+        {
             let settings = create_test_settings();
             let tsurl = "https://cdn.example/pixel.png";
             let token = crate::http_util::compute_encrypted_sha256_token(&settings, tsurl);
@@ -4666,16 +4584,16 @@ mod tests {
                     "origin-form proxy target must parse: {rendered}"
                 );
             }
-        });
+        };
     }
 
-    #[test]
-    fn proxy_rebuild_get_with_origin_form_uri_redirects() {
+    #[tokio::test]
+    async fn proxy_rebuild_get_with_origin_form_uri_redirects() {
         // The opaque-origin creative click guard navigates to this endpoint,
         // and browsers (via the Axum/Spin adapters) deliver origin-form URIs
         // (`/path?query`) rather than absolute URLs. The handler must parse the
         // query and answer with the 302 recovery redirect.
-        futures::executor::block_on(async {
+        {
             let settings = create_test_settings();
             let tsurl = "https://cdn.example/landing.html";
             let full_for_token = format!("{}?x=1", tsurl);
@@ -4721,16 +4639,16 @@ mod tests {
                 location.contains("y=2") && !location.contains("x=1"),
                 "should apply the add/del mutations: {location}"
             );
-        });
+        };
     }
 
-    #[test]
-    fn proxy_rebuild_form_post_redirects_like_get() {
+    #[tokio::test]
+    async fn proxy_rebuild_form_post_redirects_like_get() {
         // The click guard falls back to a form POST when the GET recovery URL
         // would exceed the platform's request-URL limit. A form submission is a
         // navigation, so it must answer with the same 302 a GET does rather than
         // a JSON body the browser would render as text.
-        futures::executor::block_on(async {
+        {
             let settings = create_test_settings();
             let tsclick = signed_click_target(&settings);
             let mut form = url::form_urlencoded::Serializer::new(String::new());
@@ -4773,13 +4691,13 @@ mod tests {
                 location.contains("y=2") && !location.contains("x=1"),
                 "should apply the add/del mutations: {location}"
             );
-        });
+        };
     }
 
-    #[test]
-    fn proxy_rebuild_json_post_still_returns_json() {
+    #[tokio::test]
+    async fn proxy_rebuild_json_post_still_returns_json() {
         // The same-origin click guard depends on the JSON response shape.
-        futures::executor::block_on(async {
+        {
             let settings = create_test_settings();
             let body = serde_json::json!({
                 "tsclick": signed_click_target(&settings),
@@ -4803,16 +4721,16 @@ mod tests {
                 "\"href\":\"{}/first-party/click?tsurl=",
                 settings.publisher.effective_public_origin()
             )));
-        });
+        };
     }
 
-    #[test]
-    fn proxy_rebuild_accepts_absolute_tsclick() {
+    #[tokio::test]
+    async fn proxy_rebuild_accepts_absolute_tsclick() {
         // The creative runtime absolutizes hrefs so they resolve inside a
         // `srcdoc` frame; a client that echoes an absolute click back as the
         // rebuild payload must still be accepted, since the signature covers
         // `tsurl` plus params and never the origin.
-        futures::executor::block_on(async {
+        {
             let settings = create_test_settings();
             let absolute = format!(
                 "https://publisher.example{}",
@@ -4841,7 +4759,7 @@ mod tests {
                 "should rebuild a first-party click: {json}"
             );
             assert!(json.contains("\"added\":{\"y\":\"2\"}"), "{json}");
-        });
+        };
     }
 
     // Build a signed `/first-party/click` URL carrying a future `tsexp` replay
@@ -4866,59 +4784,55 @@ mod tests {
         (tsclick, tsexp)
     }
 
-    #[test]
-    fn proxy_rebuild_rejects_deleting_tsexp() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let (tsclick, _) = signed_click_with_tsexp(&settings);
-            let body = serde_json::json!({
-                "tsclick": tsclick,
-                "del": ["tsexp"],
-            });
-            let req = HttpRequest::builder()
-                .method(Method::POST)
-                .uri("https://edge.example/first-party/proxy-rebuild")
-                .body(EdgeBody::from(
-                    serde_json::to_string(&body).expect("test JSON should serialize"),
-                ))
-                .expect("should build proxy rebuild request");
-            let err = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
-                .await
-                .expect_err("deleting tsexp must be rejected");
-            assert_eq!(
-                err.current_context().status_code(),
-                StatusCode::BAD_GATEWAY,
-                "rejecting a reserved-param deletion should surface as a proxy error"
-            );
+    #[tokio::test]
+    async fn proxy_rebuild_rejects_deleting_tsexp() {
+        let settings = create_test_settings();
+        let (tsclick, _) = signed_click_with_tsexp(&settings);
+        let body = serde_json::json!({
+            "tsclick": tsclick,
+            "del": ["tsexp"],
         });
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("https://edge.example/first-party/proxy-rebuild")
+            .body(EdgeBody::from(
+                serde_json::to_string(&body).expect("test JSON should serialize"),
+            ))
+            .expect("should build proxy rebuild request");
+        let err = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
+            .await
+            .expect_err("deleting tsexp must be rejected");
+        assert_eq!(
+            err.current_context().status_code(),
+            StatusCode::BAD_GATEWAY,
+            "rejecting a reserved-param deletion should surface as a proxy error"
+        );
     }
 
-    #[test]
-    fn proxy_rebuild_retains_tsexp_when_not_deleted() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let (tsclick, tsexp) = signed_click_with_tsexp(&settings);
-            let body = serde_json::json!({
-                "tsclick": tsclick,
-                "add": {"y": "2"},
-            });
-            let req = HttpRequest::builder()
-                .method(Method::POST)
-                .uri("https://edge.example/first-party/proxy-rebuild")
-                .body(EdgeBody::from(
-                    serde_json::to_string(&body).expect("test JSON should serialize"),
-                ))
-                .expect("should build proxy rebuild request");
-            let resp = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
-                .await
-                .expect("rebuild ok");
-            assert_eq!(resp.status(), StatusCode::OK);
-            let json = response_body_string(resp);
-            assert!(
-                json.contains(&format!("tsexp={tsexp}")),
-                "rebuilt URL must retain the original tsexp replay bound: {json}"
-            );
+    #[tokio::test]
+    async fn proxy_rebuild_retains_tsexp_when_not_deleted() {
+        let settings = create_test_settings();
+        let (tsclick, tsexp) = signed_click_with_tsexp(&settings);
+        let body = serde_json::json!({
+            "tsclick": tsclick,
+            "add": {"y": "2"},
         });
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("https://edge.example/first-party/proxy-rebuild")
+            .body(EdgeBody::from(
+                serde_json::to_string(&body).expect("test JSON should serialize"),
+            ))
+            .expect("should build proxy rebuild request");
+        let resp = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
+            .await
+            .expect("rebuild ok");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = response_body_string(resp);
+        assert!(
+            json.contains(&format!("tsexp={tsexp}")),
+            "rebuilt URL must retain the original tsexp replay bound: {json}"
+        );
     }
 
     // --- Additional tests covering helper + edge cases ---
@@ -4974,69 +4888,63 @@ mod tests {
         assert_eq!(st.target_url, clear);
     }
 
-    #[test]
-    fn proxy_rejects_unsupported_scheme() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let clear = "ftp://cdn.example/file.gif";
-            // Build a first-party proxy URL with a token for the unsupported scheme.
-            let first_party = creative::build_proxy_url(
-                &settings,
-                clear,
-                &settings.publisher.effective_public_origin(),
-            );
-            let req = build_http_request(Method::GET, first_party);
-            let err: Report<TrustedServerError> =
-                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
-                    .await
-                    .expect_err("expected error");
-            assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
-        });
+    #[tokio::test]
+    async fn proxy_rejects_unsupported_scheme() {
+        let settings = create_test_settings();
+        let clear = "ftp://cdn.example/file.gif";
+        // Build a first-party proxy URL with a token for the unsupported scheme.
+        let first_party = creative::build_proxy_url(
+            &settings,
+            clear,
+            &settings.publisher.effective_public_origin(),
+        );
+        let req = build_http_request(Method::GET, first_party);
+        let err: Report<TrustedServerError> =
+            handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
+                .await
+                .expect_err("expected error");
+        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
     }
 
-    #[test]
-    fn proxy_invalid_target_url_errors() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            // Intentionally malformed target (host missing) but signed consistently
-            let tsurl = "https://"; // invalid URL
-            // Manually construct first-party URL matching creative's format
-            let full_for_token = tsurl.to_string();
-            let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full_for_token);
-            let url = format!(
-                "https://edge.example/first-party/proxy?tsurl={}&tstoken={}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                sig
-            );
-            let req = build_http_request(Method::GET, &url);
-            let err: Report<TrustedServerError> =
-                handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
-                    .await
-                    .expect_err("expected error");
-            assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
-        });
+    #[tokio::test]
+    async fn proxy_invalid_target_url_errors() {
+        let settings = create_test_settings();
+        // Intentionally malformed target (host missing) but signed consistently
+        let tsurl = "https://"; // invalid URL
+        // Manually construct first-party URL matching creative's format
+        let full_for_token = tsurl.to_string();
+        let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full_for_token);
+        let url = format!(
+            "https://edge.example/first-party/proxy?tsurl={}&tstoken={}",
+            url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
+            sig
+        );
+        let req = build_http_request(Method::GET, &url);
+        let err: Report<TrustedServerError> =
+            handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
+                .await
+                .expect_err("expected error");
+        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
     }
 
-    #[test]
-    fn click_sets_cache_control_no_store_private() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let clear = "https://cdn.example/landing.html?x=1";
-            let first_party = creative::build_click_url(
-                &settings,
-                clear,
-                &settings.publisher.effective_public_origin(),
-            );
-            let req = build_http_request(Method::GET, first_party);
-            let resp =
-                handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
-                    .await
-                    .expect("should redirect");
-            assert_eq!(resp.status(), StatusCode::FOUND);
-            let cc = response_header(&resp, header::CACHE_CONTROL).unwrap_or("");
-            assert!(cc.contains("no-store"));
-            assert!(cc.contains("private"));
-        });
+    #[tokio::test]
+    async fn click_sets_cache_control_no_store_private() {
+        let settings = create_test_settings();
+        let clear = "https://cdn.example/landing.html?x=1";
+        let first_party = creative::build_click_url(
+            &settings,
+            clear,
+            &settings.publisher.effective_public_origin(),
+        );
+        let req = build_http_request(Method::GET, first_party);
+        let resp =
+            handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
+                .await
+                .expect("should redirect");
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let cc = response_header(&resp, header::CACHE_CONTROL).unwrap_or("");
+        assert!(cc.contains("no-store"));
+        assert!(cc.contains("private"));
     }
 
     // --- Finalization path tests (no network) ---
@@ -5572,8 +5480,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn first_party_proxy_request_readback() {
+    #[tokio::test]
+    async fn first_party_proxy_request_readback() {
         let (clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -5599,13 +5507,9 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build the first-party proxy request");
 
-        let response = futures::executor::block_on(handle_first_party_proxy(
-            &settings,
-            &services,
-            &EcContext::default(),
-            req,
-        ))
-        .expect("should proxy the creative");
+        let response = handle_first_party_proxy(&settings, &services, &EcContext::default(), req)
+            .await
+            .expect("should proxy the creative");
 
         assert_eq!(response.status(), StatusCode::OK, "should relay the origin");
         let requests = client.requests();
@@ -5630,8 +5534,8 @@ mod tests {
         sent.assert_followed_transport(proxied_transport(), chain_deadline(&clock));
     }
 
-    #[test]
-    fn follow_disabled_uses_send_with_forward_headers() {
+    #[tokio::test]
+    async fn follow_disabled_uses_send_with_forward_headers() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::POST,
@@ -5658,9 +5562,9 @@ mod tests {
             .with_header(header::ACCEPT, HeaderValue::from_static("*/*"));
         config.follow_redirects = false;
 
-        let response =
-            futures::executor::block_on(proxy_request(&settings, req, config, &services))
-                .expect("should return the unfollowed redirect");
+        let response = proxy_request(&settings, req, config, &services)
+            .await
+            .expect("should return the unfollowed redirect");
 
         assert_eq!(
             response.status(),
@@ -5691,8 +5595,8 @@ mod tests {
         sent.assert_transport(proxied_transport());
     }
 
-    #[test]
-    fn proxy_request_streams_response_when_asked() {
+    #[tokio::test]
+    async fn proxy_request_streams_response_when_asked() {
         let (clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -5705,7 +5609,7 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        let response = futures::executor::block_on(proxy_request(
+        let response = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/resource"))
@@ -5713,14 +5617,18 @@ mod tests {
                 .with_streaming()
                 .with_stream_response(),
             &services,
-        ))
+        )
+        .await
         .expect("should proxy successfully");
 
         assert!(
             response.body().is_stream(),
             "should keep the origin body as a stream"
         );
-        let body = futures::executor::block_on(response.into_body().into_bytes_bounded(1024))
+        let body = response
+            .into_body()
+            .into_bytes_bounded(1024)
+            .await
             .expect("should read the streamed body");
         assert_eq!(body.as_ref(), b"streamed", "should stream every chunk");
         client.requests()[0].assert_followed_transport(
@@ -5734,8 +5642,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_target_with_fragment_is_sent_without_it() {
+    #[tokio::test]
+    async fn proxy_target_with_fragment_is_sent_without_it() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -5745,13 +5653,14 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        futures::executor::block_on(proxy_request(
+        proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/creative.html#landing"))
                 .without_forward_headers(),
             &services,
-        ))
+        )
+        .await
         .expect("should proxy a target that carries a fragment");
 
         assert_eq!(
@@ -5761,8 +5670,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_request_allows_open_mode_when_settings_allowlist_is_non_empty() {
+    #[tokio::test]
+    async fn proxy_request_allows_open_mode_when_settings_allowlist_is_non_empty() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -5776,16 +5685,16 @@ mod tests {
             .without_forward_headers();
         config.follow_redirects = false;
 
-        let response =
-            futures::executor::block_on(proxy_request(&settings, req, config, &services))
-                .expect("open mode should ignore settings.proxy.allowed_domains");
+        let response = proxy_request(&settings, req, config, &services)
+            .await
+            .expect("open mode should ignore settings.proxy.allowed_domains");
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response_body_string(response), "ok");
     }
 
-    #[test]
-    fn proxy_request_uses_config_allowlist_for_redirect_hops() {
+    #[tokio::test]
+    async fn proxy_request_uses_config_allowlist_for_redirect_hops() {
         let (_clock, client, services) = scripted_services();
         client
             .respond_to(
@@ -5802,13 +5711,14 @@ mod tests {
         settings.proxy.allowed_domains = vec!["origin.example.com".to_string()];
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        let response = futures::executor::block_on(proxy_request(
+        let response = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new("https://origin.example.com/start.js")
                 .without_forward_headers(),
             &services,
-        ))
+        )
+        .await
         .expect("open mode should allow redirect hops outside settings allowlist");
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -5821,7 +5731,7 @@ mod tests {
     ///
     /// A method that carries a body sends [`REDIRECT_TEST_BODY`] with body headers. `GET` and
     /// `HEAD` send none, because `EdgeZero` rejects a body on them.
-    fn proxy_through_redirect(
+    async fn proxy_through_redirect(
         method: &Method,
         status: u16,
     ) -> (ScriptedHttpClient, Response<EdgeBody>) {
@@ -5852,18 +5762,18 @@ mod tests {
                 .with_header(header::CONTENT_LANGUAGE, HeaderValue::from_static("en-US"));
         }
 
-        let response =
-            futures::executor::block_on(proxy_request(&settings, req, config, &services))
-                .expect("should proxy through the redirect");
+        let response = proxy_request(&settings, req, config, &services)
+            .await
+            .expect("should proxy through the redirect");
 
         (client, response)
     }
 
-    #[test]
-    fn proxy_request_post_redirect_drops_body_for_301_302_303() {
+    #[tokio::test]
+    async fn proxy_request_post_redirect_drops_body_for_301_302_303() {
         for status in [301, 302, 303] {
             let capture = LogCapture::start();
-            let (client, _response) = proxy_through_redirect(&Method::POST, status);
+            let (client, _response) = proxy_through_redirect(&Method::POST, status).await;
 
             let records = capture.take_all();
             drop(capture);
@@ -5919,11 +5829,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxy_request_returns_301_302_unfollowed_for_non_post_body_methods() {
+    #[tokio::test]
+    async fn proxy_request_returns_301_302_unfollowed_for_non_post_body_methods() {
         for method in [Method::PUT, Method::PATCH, Method::DELETE] {
             for status in [301, 302] {
-                let (client, response) = proxy_through_redirect(&method, status);
+                let (client, response) = proxy_through_redirect(&method, status).await;
 
                 assert_eq!(
                     response.status().as_u16(),
@@ -5944,9 +5854,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxy_request_put_redirect_becomes_bodyless_get_for_303() {
-        let (client, response) = proxy_through_redirect(&Method::PUT, 303);
+    #[tokio::test]
+    async fn proxy_request_put_redirect_becomes_bodyless_get_for_303() {
+        let (client, response) = proxy_through_redirect(&Method::PUT, 303).await;
 
         assert_eq!(
             response.status().as_u16(),
@@ -5965,11 +5875,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_request_post_redirect_retains_method_and_body_for_307_308() {
+    #[tokio::test]
+    async fn proxy_request_post_redirect_retains_method_and_body_for_307_308() {
         for status in [307, 308] {
             let capture = LogCapture::start();
-            let (client, _response) = proxy_through_redirect(&Method::POST, status);
+            let (client, _response) = proxy_through_redirect(&Method::POST, status).await;
 
             assert!(
                 capture
@@ -6002,8 +5912,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxy_request_post_body_stays_dropped_after_302_then_307() {
+    #[tokio::test]
+    async fn proxy_request_post_body_stays_dropped_after_302_then_307() {
         let (_clock, client, services) = scripted_services();
         client
             .respond_to(
@@ -6024,7 +5934,7 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::POST, "https://edge.example.com/");
 
-        futures::executor::block_on(proxy_request(
+        proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
@@ -6044,7 +5954,8 @@ mod tests {
                     HeaderValue::from_static("https://source.example.com/payload"),
                 ),
             &services,
-        ))
+        )
+        .await
         .expect("should follow the 302 then 307 chain");
 
         assert_eq!(
@@ -6091,8 +6002,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxy_request_redirect_limit_response_strips_cors_policy() {
+    #[tokio::test]
+    async fn proxy_request_redirect_limit_response_strips_cors_policy() {
         let (_clock, client, services) = scripted_services();
         script_redirect_limit(&client, || {
             redirect_reply(302, "https://redirect.example.com/next")
@@ -6101,12 +6012,13 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        let response = futures::executor::block_on(proxy_request(
+        let response = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
-        ))
+        )
+        .await
         .expect("should return the redirect once the limit is reached");
 
         assert_eq!(
@@ -6128,8 +6040,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_request_redirect_limit_response_honors_stream_passthrough() {
+    #[tokio::test]
+    async fn proxy_request_redirect_limit_response_honors_stream_passthrough() {
         let (_clock, client, services) = scripted_services();
         script_redirect_limit(&client, || {
             redirect_reply(302, "https://redirect.example.com/next")
@@ -6139,14 +6051,15 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        let response = futures::executor::block_on(proxy_request(
+        let response = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
                 .without_forward_headers()
                 .with_streaming(),
             &services,
-        ))
+        )
+        .await
         .expect("should return the redirect once the limit is reached");
 
         assert_eq!(
@@ -6161,10 +6074,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_request_head_redirect_stays_head_for_301_302_303() {
+    #[tokio::test]
+    async fn proxy_request_head_redirect_stays_head_for_301_302_303() {
         for status in [301, 302, 303] {
-            let (client, _response) = proxy_through_redirect(&Method::HEAD, status);
+            let (client, _response) = proxy_through_redirect(&Method::HEAD, status).await;
 
             assert_eq!(
                 sent_methods(&client),
@@ -6178,8 +6091,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxy_request_head_redirect_keeps_header_only_compressed_response() {
+    #[tokio::test]
+    async fn proxy_request_head_redirect_keeps_header_only_compressed_response() {
         for (content_type, content_encoding) in [("text/html", "gzip"), ("text/css", "br")] {
             let (_clock, client, services) = scripted_services();
             client
@@ -6200,12 +6113,13 @@ mod tests {
             let settings = create_test_settings();
             let req = build_http_request(Method::HEAD, "https://edge.example.com/");
 
-            let response = futures::executor::block_on(proxy_request(
+            let response = proxy_request(
                 &settings,
                 req,
                 ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
                 &services,
-            ))
+            )
+            .await
             .expect("should return the header-only HEAD response");
 
             assert_eq!(
@@ -6240,8 +6154,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxy_request_post_redirect_still_enforces_per_hop_allowlist() {
+    #[tokio::test]
+    async fn proxy_request_post_redirect_still_enforces_per_hop_allowlist() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::POST,
@@ -6252,7 +6166,7 @@ mod tests {
         let allowed_domains = vec!["source.example.com".to_string()];
         let req = build_http_request(Method::POST, "https://edge.example.com/");
 
-        let err = futures::executor::block_on(proxy_request(
+        let err = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
@@ -6260,7 +6174,8 @@ mod tests {
                 .with_body(REDIRECT_TEST_BODY.to_vec())
                 .with_allowed_domains(&allowed_domains),
             &services,
-        ))
+        )
+        .await
         .expect_err("should block a redirect to a host outside the allowlist");
 
         assert!(
@@ -6277,8 +6192,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn redirect_policy_blocks_https_downgrade_before_other_checks() {
+    #[tokio::test]
+    async fn redirect_policy_blocks_https_downgrade_before_other_checks() {
         for location in [
             "http://blocked.example.com/final",
             "ftp://files.example.com/final",
@@ -6293,7 +6208,7 @@ mod tests {
             let allowed_domains = vec!["source.example.com".to_string()];
             let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-            let err = futures::executor::block_on(proxy_request(
+            let err = proxy_request(
                 &settings,
                 req,
                 ProxyRequestConfig::new(&source_url("/start"))
@@ -6301,7 +6216,8 @@ mod tests {
                     .with_allowed_domains(&allowed_domains)
                     .with_https_only(),
                 &services,
-            ))
+            )
+            .await
             .expect_err("should block a redirect that leaves HTTPS");
 
             assert!(
@@ -6312,8 +6228,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn https_required_warnings_name_only_the_scheme_and_host() {
+    #[tokio::test]
+    async fn https_required_warnings_name_only_the_scheme_and_host() {
         let capture = LogCapture::start();
         let (_clock, client, services) = scripted_services();
         let settings = create_test_settings();
@@ -6322,13 +6238,14 @@ mod tests {
             crate::constants::HEADER_X_TS_EC,
             HeaderValue::from_static("ec-sentinel-123"),
         );
-        let error = futures::executor::block_on(proxy_request(
+        let error = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new("http://insecure.example.com/target-path?token=query-sentinel")
                 .with_https_only(),
             &services,
-        ))
+        )
+        .await
         .expect_err("should block a plain-HTTP target that must be HTTPS");
         assert!(
             matches!(
@@ -6352,12 +6269,13 @@ mod tests {
         );
         // The redirect target is the upstream's, so its query carries the token here.
         let req = build_http_request(Method::GET, "https://edge.example.com/");
-        let error = futures::executor::block_on(proxy_request(
+        let error = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start")).with_https_only(),
             &services,
-        ))
+        )
+        .await
         .expect_err("should block a redirect that leaves HTTPS");
         assert!(
             matches!(
@@ -6387,8 +6305,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn redirect_policy_returns_the_redirect_for_other_schemes() {
+    #[tokio::test]
+    async fn redirect_policy_returns_the_redirect_for_other_schemes() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -6398,12 +6316,13 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        let response = futures::executor::block_on(proxy_request(
+        let response = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
-        ))
+        )
+        .await
         .expect("should return the redirect to a scheme it cannot follow");
 
         assert_eq!(
@@ -6475,8 +6394,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn location_with_userinfo_fails_with_site_502() {
+    #[tokio::test]
+    async fn location_with_userinfo_fails_with_site_502() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -6486,12 +6405,13 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        let err = futures::executor::block_on(proxy_request(
+        let err = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
-        ))
+        )
+        .await
         .expect_err("should reject a Location that carries userinfo");
 
         assert_eq!(
@@ -6506,8 +6426,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cross_origin_hop_strips_authorization_and_cookie() {
+    #[tokio::test]
+    async fn cross_origin_hop_strips_authorization_and_cookie() {
         let (_clock, client, services) = scripted_services();
         client
             .respond_to(
@@ -6528,7 +6448,7 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        futures::executor::block_on(proxy_request(
+        proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start"))
@@ -6542,7 +6462,8 @@ mod tests {
                     HeaderValue::from_static("session=fictional"),
                 ),
             &services,
-        ))
+        )
+        .await
         .expect("should follow the chain");
 
         let requests = client.requests();
@@ -6566,8 +6487,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_ascii_location_is_percent_encoded_and_followed() {
+    #[tokio::test]
+    async fn non_ascii_location_is_percent_encoded_and_followed() {
         let (_clock, client, services) = scripted_services();
         client
             .respond_to(
@@ -6583,12 +6504,13 @@ mod tests {
         let settings = create_test_settings();
         let req = build_http_request(Method::GET, "https://edge.example.com/");
 
-        let response = futures::executor::block_on(proxy_request(
+        let response = proxy_request(
             &settings,
             req,
             ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
             &services,
-        ))
+        )
+        .await
         .expect("should follow the non-ASCII Location");
 
         assert_eq!(
@@ -6600,48 +6522,6 @@ mod tests {
             "should percent-encode the Location before following it"
         );
         assert_eq!(response_body_string(response), "followed");
-    }
-
-    #[test]
-    fn rebuild_response_with_body_preserves_multiple_set_cookie_headers() {
-        let mut beresp = Response::new(EdgeBody::empty());
-        *beresp.status_mut() = StatusCode::OK;
-        beresp.headers_mut().append(
-            header::SET_COOKIE,
-            HeaderValue::from_static("a=1; Path=/; Secure"),
-        );
-        beresp.headers_mut().append(
-            header::SET_COOKIE,
-            HeaderValue::from_static("b=2; Path=/; Secure"),
-        );
-
-        let rebuilt = rebuild_response_with_body(
-            beresp,
-            "text/html; charset=utf-8",
-            b"rewritten".to_vec(),
-            false,
-        );
-
-        let cookies: Vec<String> = rebuilt
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .into_iter()
-            .map(|value| {
-                value
-                    .to_str()
-                    .expect("should preserve UTF-8 Set-Cookie header values")
-                    .to_string()
-            })
-            .collect();
-
-        assert_eq!(
-            cookies,
-            vec![
-                "a=1; Path=/; Secure".to_string(),
-                "b=2; Path=/; Secure".to_string(),
-            ],
-            "should preserve every Set-Cookie value when rebuilding the response"
-        );
     }
 
     #[test]
@@ -6752,26 +6632,26 @@ mod tests {
 
     #[test]
     fn asset_origin_host_header_omits_standard_port() {
-        let target_url = url::Url::parse("https://assets.example.com/.images/foo.jpg")
-            .expect("should parse URL");
-        let host = asset_origin_host_header(&target_url).expect("should compute Host header");
-        assert_eq!(
-            host.to_str().expect("should serialize Host header"),
-            "assets.example.com",
-            "should omit standard HTTPS port from Host header"
-        );
-    }
-
-    #[test]
-    fn asset_origin_host_header_includes_non_standard_port() {
-        let target_url = url::Url::parse("https://assets.example.com:8443/.images/foo.jpg")
-            .expect("should parse URL");
-        let host = asset_origin_host_header(&target_url).expect("should compute Host header");
-        assert_eq!(
-            host.to_str().expect("should serialize Host header"),
-            "assets.example.com:8443",
-            "should include non-standard port in Host header"
-        );
+        for (case, origin, expected) in [
+            (
+                "asset origin host header omits standard port",
+                "https://assets.example.com/.images/foo.jpg",
+                "assets.example.com",
+            ),
+            (
+                "asset origin host header includes non standard port",
+                "https://assets.example.com:8443/.images/foo.jpg",
+                "assets.example.com:8443",
+            ),
+        ] {
+            let target_url = url::Url::parse(origin).expect("should parse URL");
+            let host = asset_origin_host_header(&target_url).expect("should compute Host header");
+            assert_eq!(
+                host.to_str().expect("should serialize Host header"),
+                expected,
+                "{case}: should match expected result"
+            );
+        }
     }
 
     /// Settings an asset `GET` carries: a streamed response in its original coding,
@@ -6808,10 +6688,12 @@ mod tests {
     }
 
     /// Reads an asset response's streamed body, returning the response without it.
-    fn streamed_asset(asset_response: AssetProxyResponse) -> (Response<EdgeBody>, Vec<u8>) {
+    async fn streamed_asset(asset_response: AssetProxyResponse) -> (Response<EdgeBody>, Vec<u8>) {
         let (parts, body) = asset_response.into_response().into_parts();
         assert!(body.is_stream(), "should keep the asset body as a stream");
-        let bytes = futures::executor::block_on(body.into_bytes_bounded(1024 * 1024))
+        let bytes = body
+            .into_bytes_bounded(1024 * 1024)
+            .await
             .expect("should stream the asset body");
         (
             Response::from_parts(parts, EdgeBody::empty()),
@@ -6819,8 +6701,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn handle_asset_proxy_request_omits_publisher_origin_client_ip_header() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_omits_publisher_origin_client_ip_header() {
         let (_clock, client, services) = scripted_services();
         let services = RuntimeServices {
             client_info: crate::platform::ClientInfo {
@@ -6839,10 +6721,9 @@ mod tests {
         let req = build_http_request(Method::GET, "https://www.example.com/.images/foo.jpg");
         let route = ProxyAssetRoute::new("/.images/", "https://assets.example.com");
 
-        futures::executor::block_on(handle_asset_proxy_request(
-            &settings, &services, req, &route,
-        ))
-        .expect("should proxy asset request");
+        handle_asset_proxy_request(&settings, &services, req, &route)
+            .await
+            .expect("should proxy asset request");
 
         let requests = client.requests();
         assert_eq!(requests.len(), 1, "should send one asset request");
@@ -6852,8 +6733,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn asset_proxy_get_request_readback() {
+    #[tokio::test]
+    async fn asset_proxy_get_request_readback() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -6886,11 +6767,11 @@ mod tests {
         let route = ProxyAssetRoute::new("/.images/", "https://assets.example.com:8443");
 
         let (response, body) = streamed_asset(
-            futures::executor::block_on(handle_asset_proxy_request(
-                &settings, &services, req, &route,
-            ))
-            .expect("should proxy asset request"),
-        );
+            handle_asset_proxy_request(&settings, &services, req, &route)
+                .await
+                .expect("should proxy asset request"),
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(body, b"ok", "should stream the asset body");
@@ -6917,8 +6798,8 @@ mod tests {
         sent.assert_transport(asset_get_transport());
     }
 
-    #[test]
-    fn handle_asset_proxy_request_strips_unsafe_response_headers() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_strips_unsafe_response_headers() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -6939,11 +6820,11 @@ mod tests {
         let route = ProxyAssetRoute::new("/.images/", "https://assets.example.com");
 
         let (response, body) = streamed_asset(
-            futures::executor::block_on(handle_asset_proxy_request(
-                &settings, &services, req, &route,
-            ))
-            .expect("should proxy asset request"),
-        );
+            handle_asset_proxy_request(&settings, &services, req, &route)
+                .await
+                .expect("should proxy asset request"),
+        )
+        .await;
 
         assert!(
             response.headers().get(header::SET_COOKIE).is_none(),
@@ -6987,8 +6868,8 @@ mod tests {
         .expect("should parse settings with cache asset rule")
     }
 
-    #[test]
-    fn handle_asset_proxy_request_replaces_third_party_cache_policy_for_rehosted_asset() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_replaces_third_party_cache_policy_for_rehosted_asset() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -7004,10 +6885,9 @@ mod tests {
         );
         let route = ProxyAssetRoute::new("/assets/", "https://assets.example.com");
 
-        let asset_response = futures::executor::block_on(handle_asset_proxy_request(
-            &settings, &services, req, &route,
-        ))
-        .expect("should proxy asset request");
+        let asset_response = handle_asset_proxy_request(&settings, &services, req, &route)
+            .await
+            .expect("should proxy asset request");
         assert_eq!(
             asset_response.cache_policy(),
             AssetProxyCachePolicy::Normalized(CachePolicy::public_immutable(Duration::from_secs(
@@ -7016,7 +6896,7 @@ mod tests {
             "should carry normalized cache policy metadata"
         );
 
-        let (mut response, _body) = streamed_asset(asset_response);
+        let (mut response, _body) = streamed_asset(asset_response).await;
         assert_eq!(
             response_header(&response, header::CACHE_CONTROL),
             Some("public, max-age=31536000, immutable"),
@@ -7078,8 +6958,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn handle_asset_proxy_request_leaves_non_matching_assets_origin_controlled() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_leaves_non_matching_assets_origin_controlled() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -7092,17 +6972,16 @@ mod tests {
         let req = build_http_request(Method::GET, "https://www.example.com/assets/app.js");
         let route = ProxyAssetRoute::new("/assets/", "https://assets.example.com");
 
-        let asset_response = futures::executor::block_on(handle_asset_proxy_request(
-            &settings, &services, req, &route,
-        ))
-        .expect("should proxy asset request");
+        let asset_response = handle_asset_proxy_request(&settings, &services, req, &route)
+            .await
+            .expect("should proxy asset request");
 
         assert_eq!(
             asset_response.cache_policy(),
             AssetProxyCachePolicy::OriginControlled,
             "non-fingerprinted file should not receive normalized immutable policy"
         );
-        let (response, _body) = streamed_asset(asset_response);
+        let (response, _body) = streamed_asset(asset_response).await;
         assert_eq!(
             response_header(&response, header::CACHE_CONTROL),
             Some("public, max-age=60"),
@@ -7191,8 +7070,8 @@ mod tests {
             .expect("should accept width 828")
     }
 
-    #[test]
-    fn handle_asset_proxy_request_signs_s3_and_strips_transform_query() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_signs_s3_and_strips_transform_query() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -7216,10 +7095,9 @@ mod tests {
             origin_query: Some(OriginQueryPolicy::Strip),
         }));
 
-        futures::executor::block_on(handle_asset_proxy_request(
-            &settings, &services, req, &route,
-        ))
-        .expect("should proxy signed S3 asset request");
+        handle_asset_proxy_request(&settings, &services, req, &route)
+            .await
+            .expect("should proxy signed S3 asset request");
 
         assert_eq!(
             sent_uris(&client),
@@ -7251,8 +7129,8 @@ mod tests {
         sent.assert_transport(asset_get_transport());
     }
 
-    #[test]
-    fn handle_asset_proxy_request_uses_resolved_s3_credentials_without_store_reads() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_uses_resolved_s3_credentials_without_store_reads() {
         let (_clock, client, outbound_services) = scripted_services();
         client
             .respond_to(
@@ -7288,10 +7166,9 @@ mod tests {
             origin_query: None,
         }));
 
-        futures::executor::block_on(handle_asset_proxy_request(
-            &settings, &services, req, &route,
-        ))
-        .expect("should proxy optimized S3 asset request");
+        handle_asset_proxy_request(&settings, &services, req, &route)
+            .await
+            .expect("should proxy optimized S3 asset request");
 
         assert_eq!(
             sent_methods(&client),
@@ -7312,8 +7189,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn asset_proxy_image_optimizer_options_read_back_on_final_get() {
+    #[tokio::test]
+    async fn asset_proxy_image_optimizer_options_read_back_on_final_get() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -7326,13 +7203,9 @@ mod tests {
             "https://www.example.com/.images/foo.jpg?profile=medium&ar=1-1&x=71&y=bad",
         );
 
-        futures::executor::block_on(handle_asset_proxy_request(
-            &settings,
-            &services,
-            req,
-            &image_optimizer_route(),
-        ))
-        .expect("should proxy optimized asset request");
+        handle_asset_proxy_request(&settings, &services, req, &image_optimizer_route())
+            .await
+            .expect("should proxy optimized asset request");
 
         assert_eq!(
             sent_uris(&client),
@@ -7345,8 +7218,8 @@ mod tests {
         client.requests()[0].assert_image_optimizer_transport(asset_get_transport(), &expected);
     }
 
-    #[test]
-    fn asset_proxy_image_optimizer_options_read_back_on_final_head() {
+    #[tokio::test]
+    async fn asset_proxy_image_optimizer_options_read_back_on_final_head() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::HEAD,
@@ -7359,14 +7232,11 @@ mod tests {
             "https://www.example.com/.images/foo.jpg?profile=medium",
         );
 
-        let response = futures::executor::block_on(handle_asset_proxy_request(
-            &settings,
-            &services,
-            req,
-            &image_optimizer_route(),
-        ))
-        .expect("should proxy optimized asset HEAD")
-        .into_response();
+        let response =
+            handle_asset_proxy_request(&settings, &services, req, &image_optimizer_route())
+                .await
+                .expect("should proxy optimized asset HEAD")
+                .into_response();
 
         assert_eq!(response.status(), StatusCode::OK, "should relay the HEAD");
         assert!(
@@ -7379,8 +7249,8 @@ mod tests {
             .assert_image_optimizer_transport(asset_head_transport(), &medium_profile_options());
     }
 
-    #[test]
-    fn asset_proxy_s3_preflight_is_buffered_without_image_optimizer_options() {
+    #[tokio::test]
+    async fn asset_proxy_s3_preflight_is_buffered_without_image_optimizer_options() {
         for (method, transport) in [
             (Method::GET, asset_get_transport()),
             (Method::HEAD, asset_head_transport()),
@@ -7403,13 +7273,9 @@ mod tests {
                 "https://www.example.com/.images/foo.jpg?profile=medium",
             );
 
-            futures::executor::block_on(handle_asset_proxy_request(
-                &settings,
-                &services,
-                req,
-                &test_s3_image_optimizer_route(),
-            ))
-            .expect("should proxy optimized S3 asset request");
+            handle_asset_proxy_request(&settings, &services, req, &test_s3_image_optimizer_route())
+                .await
+                .expect("should proxy optimized S3 asset request");
 
             let requests = client.requests();
             assert_eq!(
@@ -7427,8 +7293,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn handle_asset_proxy_request_preflights_s3_before_image_optimizer() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_preflights_s3_before_image_optimizer() {
         let (_clock, client, services) = scripted_services();
         client
             .respond_to(
@@ -7448,14 +7314,11 @@ mod tests {
         );
 
         let (response, body) = streamed_asset(
-            futures::executor::block_on(handle_asset_proxy_request(
-                &settings,
-                &services,
-                req,
-                &test_s3_image_optimizer_route(),
-            ))
-            .expect("should proxy optimized S3 asset request"),
-        );
+            handle_asset_proxy_request(&settings, &services, req, &test_s3_image_optimizer_route())
+                .await
+                .expect("should proxy optimized S3 asset request"),
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::OK, "should proxy the asset");
         assert_eq!(body, b"optimized", "should forward the complete asset body");
@@ -7478,8 +7341,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_asset_proxy_request_returns_raw_s3_error_before_image_optimizer() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_returns_raw_s3_error_before_image_optimizer() {
         let (_clock, client, services) = scripted_services();
         client
             .respond_to(
@@ -7504,19 +7367,16 @@ mod tests {
             "https://www.example.com/.images/foo.jpg?profile=medium",
         );
 
-        let asset_response = futures::executor::block_on(handle_asset_proxy_request(
-            &settings,
-            &services,
-            req,
-            &test_s3_image_optimizer_route(),
-        ))
-        .expect("should return raw S3 error response");
+        let asset_response =
+            handle_asset_proxy_request(&settings, &services, req, &test_s3_image_optimizer_route())
+                .await
+                .expect("should return raw S3 error response");
         assert_eq!(
             asset_response.cache_policy(),
             AssetProxyCachePolicy::NoStorePrivate,
             "should carry a typed no-store policy for router finalization"
         );
-        let (response, body) = streamed_asset(asset_response);
+        let (response, body) = streamed_asset(asset_response).await;
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(
@@ -7544,8 +7404,8 @@ mod tests {
         requests[1].assert_transport(uncached(asset_get_transport()));
     }
 
-    #[test]
-    fn handle_asset_proxy_request_returns_s3_head_errors_without_cache_or_io() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_returns_s3_head_errors_without_cache_or_io() {
         for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
             let (_clock, client, services) = scripted_services();
             client.respond_to(
@@ -7563,12 +7423,13 @@ mod tests {
                 "https://www.example.com/.images/foo.jpg?profile=medium",
             );
 
-            let asset_response = futures::executor::block_on(handle_asset_proxy_request(
+            let asset_response = handle_asset_proxy_request(
                 &settings,
                 &services,
                 req,
                 &test_s3_image_optimizer_route(),
-            ))
+            )
+            .await
             .expect("should return the raw S3 preflight error");
 
             assert_eq!(
@@ -7617,8 +7478,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn handle_asset_proxy_request_bypasses_cache_for_signed_raw_head() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_bypasses_cache_for_signed_raw_head() {
         let s3_logo = "https://examplebucket.s3.example.com/.images/logo.svg";
         for (case, uri, origin) in [
             (
@@ -7685,12 +7546,13 @@ mod tests {
                     _ => {}
                 }
 
-                let asset_response = futures::executor::block_on(handle_asset_proxy_request(
+                let asset_response = handle_asset_proxy_request(
                     &image_optimizer_settings(test_profile_set()),
                     &services,
                     build_http_request(Method::HEAD, uri),
                     &route,
-                ))
+                )
+                .await
                 .expect("should proxy the signed raw HEAD");
 
                 assert_eq!(
@@ -7742,8 +7604,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn handle_asset_proxy_request_keeps_cache_for_raw_get_and_unsigned_head() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_keeps_cache_for_raw_get_and_unsigned_head() {
         let origin = "https://examplebucket.s3.example.com/.images/logo.svg";
         for (method, signed, transport) in [
             (Method::GET, true, asset_get_transport()),
@@ -7761,7 +7623,7 @@ mod tests {
                 route.auth = None;
             }
 
-            futures::executor::block_on(handle_asset_proxy_request(
+            handle_asset_proxy_request(
                 &create_test_settings(),
                 &services,
                 build_http_request(
@@ -7769,7 +7631,8 @@ mod tests {
                     "https://www.example.com/.images/logo.svg?profile=medium",
                 ),
                 &route,
-            ))
+            )
+            .await
             .expect("should proxy the raw asset");
 
             assert_eq!(
@@ -7788,7 +7651,7 @@ mod tests {
     }
 
     /// Proxies `uri` through `route` and returns the one origin request it sent.
-    fn single_asset_request(
+    async fn single_asset_request(
         settings: &Settings,
         route: &ProxyAssetRoute,
         uri: &str,
@@ -7803,11 +7666,11 @@ mod tests {
         let req = build_http_request(Method::GET, uri);
 
         let (response, body) = streamed_asset(
-            futures::executor::block_on(handle_asset_proxy_request(
-                settings, &services, req, route,
-            ))
-            .expect("should proxy the asset"),
-        );
+            handle_asset_proxy_request(settings, &services, req, route)
+                .await
+                .expect("should proxy the asset"),
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::OK, "should proxy the asset");
         assert_eq!(body, b"raw", "should forward the complete asset body");
@@ -7826,14 +7689,15 @@ mod tests {
         profile_set
     }
 
-    #[test]
-    fn handle_asset_proxy_request_skips_image_optimizer_for_svg_assets() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_skips_image_optimizer_for_svg_assets() {
         let sent = single_asset_request(
             &image_optimizer_settings(rejecting_profile_set()),
             &image_optimizer_route(),
             "https://www.example.com/.images/logo.SVG?profile=unknown&ar=1-1",
             "https://assets.example.com/.images/logo.SVG",
-        );
+        )
+        .await;
 
         assert_eq!(
             sent.uri.to_string(),
@@ -7843,8 +7707,8 @@ mod tests {
         sent.assert_transport(asset_get_transport());
     }
 
-    #[test]
-    fn handle_asset_proxy_request_skips_image_optimizer_for_incoming_svg() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_skips_image_optimizer_for_incoming_svg() {
         let mut route = ProxyAssetRoute::new("/.image/", "https://assets.example.com");
         route.path_pattern = Some(r"^/\.image/([^/]+)/[^/]+\.([^/.]+)$".to_string());
         route.target_path = Some("/image/upload/$1".to_string());
@@ -7855,7 +7719,8 @@ mod tests {
             &route,
             "https://www.example.com/.image/object-id/logo.svg?profile=unknown&ar=1-1",
             "https://assets.example.com/image/upload/object-id",
-        );
+        )
+        .await;
 
         assert_eq!(
             sent.uri.to_string(),
@@ -7865,8 +7730,8 @@ mod tests {
         sent.assert_transport(asset_get_transport());
     }
 
-    #[test]
-    fn handle_asset_proxy_request_skips_image_optimizer_for_rewritten_svg_assets() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_skips_image_optimizer_for_rewritten_svg_assets() {
         let mut route = ProxyAssetRoute::new("/.image/", "https://assets.example.com");
         route.path_pattern = Some(r"^/\.image/(.*)/[^/]+\.([^/.]+)$".to_string());
         route.target_path = Some("/image/upload/$1.$2".to_string());
@@ -7877,7 +7742,8 @@ mod tests {
             &route,
             "https://www.example.com/.image/options/id/logo.svg?profile=medium",
             "https://assets.example.com/image/upload/options/id.svg",
-        );
+        )
+        .await;
 
         assert_eq!(
             sent.uri.to_string(),
@@ -7887,14 +7753,15 @@ mod tests {
         sent.assert_transport(asset_get_transport());
     }
 
-    #[test]
-    fn handle_asset_proxy_request_skips_s3_preflight_for_svg_image_optimizer_routes() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_skips_s3_preflight_for_svg_image_optimizer_routes() {
         let sent = single_asset_request(
             &create_test_settings(),
             &test_s3_image_optimizer_route(),
             "https://www.example.com/.images/logo.svg?profile=medium",
             "https://examplebucket.s3.example.com/.images/logo.svg",
-        );
+        )
+        .await;
 
         assert_eq!(
             (sent.method.clone(), sent.uri.to_string()),
@@ -7907,14 +7774,15 @@ mod tests {
         sent.assert_transport(asset_get_transport());
     }
 
-    #[test]
-    fn handle_asset_proxy_request_does_not_preflight_when_io_disabled() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_does_not_preflight_when_io_disabled() {
         let sent = single_asset_request(
             &image_optimizer_settings(test_profile_set()),
             &test_s3_image_optimizer_route(),
             "https://www.example.com/.images/foo.jpg?profile=medium&_io_debug=1",
             S3_OBJECT,
-        );
+        )
+        .await;
 
         assert_eq!(
             sent.method,
@@ -7924,20 +7792,21 @@ mod tests {
         sent.assert_transport(asset_get_transport());
     }
 
-    #[test]
-    fn handle_asset_proxy_request_debug_param_disables_image_optimizer() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_debug_param_disables_image_optimizer() {
         let sent = single_asset_request(
             &image_optimizer_settings(test_profile_set()),
             &image_optimizer_route(),
             "https://www.example.com/.images/foo.jpg?profile=medium&_io_debug=1",
             "https://assets.example.com/.images/foo.jpg",
-        );
+        )
+        .await;
 
         sent.assert_transport(asset_get_transport());
     }
 
-    #[test]
-    fn image_optimizer_builder_error_serves_unoptimized_with_warning() {
+    #[tokio::test]
+    async fn image_optimizer_builder_error_serves_unoptimized_with_warning() {
         // Settings validation keeps crop offsets within 0 to 100, so only a
         // profile set built past validation can make the options builder fail.
         let mut profile_set = test_profile_set();
@@ -7956,7 +7825,8 @@ mod tests {
             &image_optimizer_route(),
             "https://www.example.com/.images/foo.jpg?profile=medium&ar=1-1&x=10&y=10",
             "https://assets.example.com/.images/foo.jpg",
-        );
+        )
+        .await;
 
         sent.assert_transport(asset_get_transport());
         let warnings = capture.take_warnings();
@@ -7972,8 +7842,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_asset_proxy_request_streams_a_chunked_origin_body() {
+    #[tokio::test]
+    async fn handle_asset_proxy_request_streams_a_chunked_origin_body() {
         let (_clock, client, services) = scripted_services();
         client.respond_to(
             Method::GET,
@@ -7987,11 +7857,11 @@ mod tests {
         let route = ProxyAssetRoute::new("/.images/", "https://assets.example.com");
 
         let (response, body) = streamed_asset(
-            futures::executor::block_on(handle_asset_proxy_request(
-                &settings, &services, req, &route,
-            ))
-            .expect("should proxy a streaming asset response"),
-        );
+            handle_asset_proxy_request(&settings, &services, req, &route)
+                .await
+                .expect("should proxy a streaming asset response"),
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -8005,188 +7875,57 @@ mod tests {
     // --- is_host_allowed ---
 
     #[test]
-    fn exact_match() {
-        assert!(
-            is_host_allowed("example.com", "example.com"),
-            "should match exact domain"
-        );
-    }
-
-    #[test]
-    fn exact_no_match() {
-        assert!(
-            !is_host_allowed("other.com", "example.com"),
-            "should not match different domain"
-        );
-    }
-
-    #[test]
-    fn wildcard_subdomain() {
-        assert!(
-            is_host_allowed("ad.example.com", "*.example.com"),
-            "should match direct subdomain"
-        );
-    }
-
-    #[test]
-    fn wildcard_deep_subdomain() {
-        assert!(
-            is_host_allowed("a.b.example.com", "*.example.com"),
-            "should match deep subdomain"
-        );
-    }
-
-    #[test]
-    fn wildcard_apex_match() {
-        assert!(
-            is_host_allowed("example.com", "*.example.com"),
-            "wildcard should also match apex domain"
-        );
-    }
-
-    #[test]
-    fn wildcard_no_boundary_bypass() {
-        assert!(
-            !is_host_allowed("evil-example.com", "*.example.com"),
-            "should not match host that lacks dot boundary"
-        );
-    }
-
-    #[test]
-    fn case_insensitive_host() {
-        assert!(
-            is_host_allowed("AD.EXAMPLE.COM", "*.example.com"),
-            "should match uppercase host"
-        );
-    }
-
-    #[test]
-    fn case_insensitive_pattern() {
-        assert!(
-            is_host_allowed("ad.example.com", "*.EXAMPLE.COM"),
-            "should match uppercase pattern"
-        );
+    fn host_pattern_matching_respects_boundaries_and_ignores_case() {
+        for (case, host, pattern, expected) in [
+            ("exact", "example.com", "example.com", true),
+            ("different host", "other.example", "example.com", false),
+            ("subdomain", "ad.example.com", "*.example.com", true),
+            ("deep subdomain", "a.b.example.com", "*.example.com", true),
+            ("wildcard apex", "example.com", "*.example.com", true),
+            (
+                "non-dot boundary",
+                "evil-example.com",
+                "*.example.com",
+                false,
+            ),
+            ("uppercase host", "AD.EXAMPLE.COM", "*.example.com", true),
+            ("uppercase pattern", "ad.example.com", "*.EXAMPLE.COM", true),
+        ] {
+            assert_eq!(
+                is_host_allowed(host, pattern),
+                expected,
+                "{case}: should match only allowed hosts"
+            );
+        }
     }
 
     // --- redirect allowlist enforcement (logic tests via is_host_allowed) ---
 
-    #[test]
-    fn redirect_allowed_exact() {
-        let allowed = ["ad.example.com".to_string()];
-        assert!(
-            allowed.iter().any(|p| is_host_allowed("ad.example.com", p)),
-            "should permit exact-match host"
-        );
-    }
-
-    #[test]
-    fn redirect_allowed_wildcard() {
-        let allowed = ["*.example.com".to_string()];
-        assert!(
-            allowed
-                .iter()
-                .any(|p| is_host_allowed("sub.example.com", p)),
-            "should permit wildcard-matched host"
-        );
-    }
-
-    #[test]
-    fn redirect_blocked() {
-        let allowed = ["*.example.com".to_string()];
-        assert!(
-            !allowed.iter().any(|p| is_host_allowed("evil.com", p)),
-            "should block host not in allowlist"
-        );
-    }
-
-    #[test]
-    fn empty_allowlist_permits_any_host() {
-        let allowed: [String; 0] = [];
-        assert!(
-            is_host_permitted(&allowed, "evil.com"),
-            "empty allowlist should not block any host"
-        );
-    }
-
-    #[test]
-    fn redirect_bypass_attempt() {
-        let allowed = ["*.example.com".to_string()];
-        assert!(
-            !allowed
-                .iter()
-                .any(|p| is_host_allowed("evil-example.com", p)),
-            "should block dot-boundary bypass attempt"
-        );
-    }
-
     // --- is_host_permitted (full guard: empty-list bypass + is_host_allowed) ---
 
     #[test]
-    fn host_is_permitted_when_it_matches_allowlist() {
-        let allowed = vec!["ad.example.com".to_string(), "cdn.example.com".to_string()];
-        assert!(
-            is_host_permitted(&allowed, "ad.example.com"),
-            "should permit exact-match host"
-        );
-        assert!(
-            is_host_permitted(&allowed, "cdn.example.com"),
-            "should permit second allowed host"
-        );
-    }
-
-    #[test]
-    fn host_is_permitted_when_it_matches_wildcard() {
-        let allowed = vec!["*.example.com".to_string()];
-        assert!(
-            is_host_permitted(&allowed, "sub.example.com"),
-            "should permit wildcard-matched subdomain"
-        );
-    }
-
-    #[test]
-    fn host_is_blocked_when_not_in_allowlist() {
-        let allowed = vec!["ad.example.com".to_string()];
-        assert!(
-            !is_host_permitted(&allowed, "evil.com"),
-            "should block host not in allowlist"
-        );
-    }
-
-    #[test]
-    fn any_host_is_permitted_when_allowlist_is_empty() {
-        let allowed: Vec<String> = vec![];
-        assert!(
-            is_host_permitted(&allowed, "any-host.com"),
-            "should allow any host when allowlist is empty (open mode)"
-        );
-    }
-
-    #[test]
-    fn empty_host_is_blocked_when_allowlist_is_non_empty() {
-        let allowed = vec!["example.com".to_string()];
-        assert!(
-            !is_host_permitted(&allowed, ""),
-            "should block empty host when allowlist is non-empty"
-        );
-    }
-
-    #[test]
-    fn is_host_permitted_accepts_str_slices() {
-        // Verifies the &[impl AsRef<str>] bound works with &str literals,
-        // not just Vec<String>.
-        let allowed: &[&str] = &["example.com", "*.cdn.example.com"];
-        assert!(
-            is_host_permitted(allowed, "example.com"),
-            "should permit exact match via &str slice"
-        );
-        assert!(
-            is_host_permitted(allowed, "static.cdn.example.com"),
-            "should permit wildcard match via &str slice"
-        );
-        assert!(
-            !is_host_permitted(allowed, "evil.com"),
-            "should block host not in &str slice allowlist"
-        );
+    fn host_allowlist_checks_all_entries_or_permits_open_mode() {
+        let multiple = ["ad.example.com", "cdn.example.com"];
+        let cases: [(&str, &[&str], &str, bool); 6] = [
+            ("first entry", &multiple, "ad.example.com", true),
+            ("second entry", &multiple, "cdn.example.com", true),
+            ("wildcard", &["*.example.com"], "sub.example.com", true),
+            ("unlisted host", &["ad.example.com"], "evil.example", false),
+            ("open mode", &[], "any-host.example", true),
+            (
+                "empty host with restricted list",
+                &["example.com"],
+                "",
+                false,
+            ),
+        ];
+        for (case, allowed, host, expected) in cases {
+            assert_eq!(
+                is_host_permitted(allowed, host),
+                expected,
+                "{case}: should apply the configured allowlist"
+            );
+        }
     }
 
     #[test]
@@ -8216,8 +7955,8 @@ mod tests {
     // below verify that proxy_request threads config.allowed_domains through
     // the initial target check and redirect hops.
 
-    #[test]
-    fn proxy_request_blocks_non_https_target_when_https_only() {
+    #[tokio::test]
+    async fn proxy_request_blocks_non_https_target_when_https_only() {
         let upstream = ScriptedHttpClient::forbidding();
         let services = build_services_with_outbound_client(&upstream, &TestClock::new());
         let settings = create_test_settings();
@@ -8230,7 +7969,8 @@ mod tests {
             .with_streaming()
             .with_https_only();
 
-        let err = futures::executor::block_on(proxy_request(&settings, req, config, &services))
+        let err = proxy_request(&settings, req, config, &services)
+            .await
             .expect_err("should block non-HTTPS target before proxying");
 
         assert_eq!(
@@ -8245,85 +7985,79 @@ mod tests {
         upstream.assert_no_requests();
     }
 
-    #[test]
-    fn proxy_initial_target_blocked_by_allowlist() {
-        futures::executor::block_on(async {
-            use crate::http_util::compute_encrypted_sha256_token;
+    #[tokio::test]
+    async fn proxy_initial_target_blocked_by_allowlist() {
+        use crate::http_util::compute_encrypted_sha256_token;
 
-            let mut settings = create_test_settings();
-            settings.proxy.allowed_domains = vec!["allowed.com".to_string()];
+        let mut settings = create_test_settings();
+        settings.proxy.allowed_domains = vec!["allowed.com".to_string()];
 
-            let target = "https://blocked.com/pixel.gif";
-            let token = compute_encrypted_sha256_token(&settings, target);
-            let url = format!(
-                "https://edge.example/first-party/proxy?tsurl={}&tstoken={}",
-                urlencoding::encode(target),
-                token,
-            );
-            let req = build_http_request(Method::GET, url);
-            let services = crate::platform::test_support::noop_services();
-            let err = handle_first_party_proxy(&settings, &services, &EcContext::default(), req)
-                .await
-                .expect_err("should block initial target not in allowlist");
-            assert_eq!(
-                err.current_context().status_code(),
-                StatusCode::FORBIDDEN,
-                "should return 403 for allowlist violation"
-            );
-            assert!(
-                matches!(
-                    err.current_context(),
-                    TrustedServerError::AllowlistViolation { .. }
-                ),
-                "should be AllowlistViolation error"
-            );
-        });
+        let target = "https://blocked.com/pixel.gif";
+        let token = compute_encrypted_sha256_token(&settings, target);
+        let url = format!(
+            "https://edge.example/first-party/proxy?tsurl={}&tstoken={}",
+            urlencoding::encode(target),
+            token,
+        );
+        let req = build_http_request(Method::GET, url);
+        let services = crate::platform::test_support::noop_services();
+        let err = handle_first_party_proxy(&settings, &services, &EcContext::default(), req)
+            .await
+            .expect_err("should block initial target not in allowlist");
+        assert_eq!(
+            err.current_context().status_code(),
+            StatusCode::FORBIDDEN,
+            "should return 403 for allowlist violation"
+        );
+        assert!(
+            matches!(
+                err.current_context(),
+                TrustedServerError::AllowlistViolation { .. }
+            ),
+            "should be AllowlistViolation error"
+        );
     }
 
-    #[test]
-    fn sign_rejects_oversized_body() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let oversized = vec![b'x'; 65537];
-            let req = HttpRequest::builder()
-                .method(Method::POST)
-                .uri("https://edge.example/first-party/sign")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(EdgeBody::from(oversized))
-                .expect("should build request");
-            let err = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                .await
-                .expect_err("should reject oversized body");
-            assert_eq!(
-                err.current_context().status_code(),
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "should return 413 for oversized sign body"
-            );
-        });
+    #[tokio::test]
+    async fn sign_rejects_oversized_body() {
+        let settings = create_test_settings();
+        let oversized = vec![b'x'; 65537];
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("https://edge.example/first-party/sign")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(EdgeBody::from(oversized))
+            .expect("should build request");
+        let err = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+            .await
+            .expect_err("should reject oversized body");
+        assert_eq!(
+            err.current_context().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "should return 413 for oversized sign body"
+        );
     }
 
-    #[test]
-    fn sign_reads_a_streamed_body() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let req = build_http_post_streaming_request(
-                "https://edge.example/first-party/sign",
-                br#"{"url":"https://cdn.example/asset.js"}"#,
-            );
-            let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                .await
-                .expect("should sign the URL from a streamed body");
-            assert_eq!(resp.status(), StatusCode::OK);
-            let json = response_body_string(resp);
-            assert!(
-                json.contains("\"base\":\"https://cdn.example/asset.js\""),
-                "should sign the streamed target: {json}"
-            );
-        });
+    #[tokio::test]
+    async fn sign_reads_a_streamed_body() {
+        let settings = create_test_settings();
+        let req = build_http_post_streaming_request(
+            "https://edge.example/first-party/sign",
+            br#"{"url":"https://cdn.example/asset.js"}"#,
+        );
+        let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+            .await
+            .expect("should sign the URL from a streamed body");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = response_body_string(resp);
+        assert!(
+            json.contains("\"base\":\"https://cdn.example/asset.js\""),
+            "should sign the streamed target: {json}"
+        );
     }
 
-    #[test]
-    fn sign_body_read_failures_map_to_statuses() {
+    #[tokio::test]
+    async fn sign_body_read_failures_map_to_statuses() {
         let settings = create_test_settings();
         for case in body_read_failure_cases(SIGN_MAX_BODY_BYTES) {
             let (req, expectation) = case.into_request(
@@ -8333,18 +8067,14 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json"),
             );
 
-            let outcome = futures::executor::block_on(handle_first_party_proxy_sign(
-                &settings,
-                &noop_services(),
-                req,
-            ));
+            let outcome = handle_first_party_proxy_sign(&settings, &noop_services(), req).await;
 
             expectation.assert_outcome("first-party sign", &outcome);
         }
     }
 
-    #[test]
-    fn rebuild_body_read_failures_map_to_statuses() {
+    #[tokio::test]
+    async fn rebuild_body_read_failures_map_to_statuses() {
         let settings = create_test_settings();
         for case in body_read_failure_cases(REBUILD_MAX_BODY_BYTES) {
             let (req, expectation) = case.into_request(
@@ -8354,35 +8084,29 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json"),
             );
 
-            let outcome = futures::executor::block_on(handle_first_party_proxy_rebuild(
-                &settings,
-                &noop_services(),
-                req,
-            ));
+            let outcome = handle_first_party_proxy_rebuild(&settings, &noop_services(), req).await;
 
             expectation.assert_outcome("first-party rebuild", &outcome);
         }
     }
 
-    #[test]
-    fn rebuild_rejects_oversized_body() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let oversized = vec![b'x'; 65537];
-            let req = HttpRequest::builder()
-                .method(Method::POST)
-                .uri("https://edge.example/first-party/proxy-rebuild")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(EdgeBody::from(oversized))
-                .expect("should build request");
-            let err = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
-                .await
-                .expect_err("should reject oversized body");
-            assert_eq!(
-                err.current_context().status_code(),
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "should return 413 for oversized rebuild body"
-            );
-        });
+    #[tokio::test]
+    async fn rebuild_rejects_oversized_body() {
+        let settings = create_test_settings();
+        let oversized = vec![b'x'; 65537];
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("https://edge.example/first-party/proxy-rebuild")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(EdgeBody::from(oversized))
+            .expect("should build request");
+        let err = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
+            .await
+            .expect_err("should reject oversized body");
+        assert_eq!(
+            err.current_context().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "should return 413 for oversized rebuild body"
+        );
     }
 }

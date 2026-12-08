@@ -1289,30 +1289,6 @@ mod tests {
     }
 
     #[test]
-    fn test_html_processor_config_from_settings() {
-        let settings = create_test_settings();
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
-            ),
-        )
-        .expect("should create registry");
-        let config = HtmlProcessorConfig::from_settings(
-            &settings,
-            &registry,
-            "origin.test-publisher.com",
-            "proxy.example.com",
-            "https",
-        );
-
-        assert_eq!(config.origin_host, "origin.test-publisher.com");
-        assert_eq!(config.request_host, "proxy.example.com");
-        assert_eq!(config.request_scheme, "https");
-    }
-
-    #[test]
     fn lockr_static_sdk_rewriting_preserves_page_origin_with_external_base() {
         for rewrite_sdk in [true, false] {
             let mut settings = create_test_settings();

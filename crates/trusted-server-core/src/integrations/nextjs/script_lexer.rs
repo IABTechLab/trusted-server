@@ -495,50 +495,28 @@ mod tests {
     }
 
     #[test]
-    fn bounds_nested_braces() {
-        let mut lexer = ScriptLexer::default();
-        lexer.mask(&"{".repeat(MAX_LEXICAL_DEPTH + 1));
-        assert!(lexer.is_opaque(), "should refuse excessive brace nesting");
-        assert_eq!(
-            lexer.braces.len(),
-            MAX_LEXICAL_DEPTH,
-            "should bound the brace stack at the lexical depth limit"
-        );
-        assert!(
-            !lexer.mask("self.__next_f.push(").contains("__next_f"),
-            "should mask call heads after the lexical nesting cap is exceeded"
-        );
-    }
-
-    #[test]
-    fn bounds_pending_class_heads() {
-        let mut lexer = ScriptLexer::default();
-        lexer.mask(&"class extends (".repeat(MAX_LEXICAL_DEPTH + 1));
-        assert!(lexer.is_opaque(), "should refuse excessive class nesting");
-        assert_eq!(
-            lexer.classes.len(),
-            MAX_LEXICAL_DEPTH,
-            "should bound pending classes at the lexical depth limit"
-        );
-        assert!(
-            !lexer.mask("self.__next_f.push(").contains("__next_f"),
-            "should mask call heads after the lexical nesting cap is exceeded"
-        );
-    }
-
-    #[test]
-    fn bounds_nested_templates() {
-        let mut lexer = ScriptLexer::default();
-        lexer.mask(&"`${".repeat(MAX_LEXICAL_DEPTH + 1));
-        assert!(lexer.is_opaque(), "should refuse excessive nesting");
-        assert_eq!(
-            lexer.template_braces.len(),
-            MAX_LEXICAL_DEPTH,
-            "should bound the template stack at the lexical depth limit"
-        );
-        assert!(
-            !lexer.mask("self.__next_f.push(").contains("__next_f"),
-            "should mask call heads after the lexical nesting cap is exceeded"
-        );
+    fn bounds_lexical_stacks() {
+        for (case, prefix) in [
+            ("braces", "{"),
+            ("classes", "class extends ("),
+            ("templates", "`${"),
+        ] {
+            let mut lexer = ScriptLexer::default();
+            lexer.mask(&prefix.repeat(MAX_LEXICAL_DEPTH + 1));
+            assert!(lexer.is_opaque(), "{case}: should refuse excessive nesting");
+            let depth = match case {
+                "braces" => lexer.braces.len(),
+                "classes" => lexer.classes.len(),
+                _ => lexer.template_braces.len(),
+            };
+            assert_eq!(
+                depth, MAX_LEXICAL_DEPTH,
+                "{case}: should bound the corresponding stack"
+            );
+            assert!(
+                !lexer.mask("self.__next_f.push(").contains("__next_f"),
+                "{case}: should mask call heads after the lexical cap"
+            );
+        }
     }
 }

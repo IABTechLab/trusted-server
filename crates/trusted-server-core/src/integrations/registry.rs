@@ -1903,8 +1903,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_proxy_passes_http_request_without_fastly_round_trip() {
+    #[tokio::test]
+    async fn handle_proxy_passes_http_request_without_fastly_round_trip() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::from_routes(vec![(
             http::Method::GET,
@@ -1917,15 +1917,17 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &http::Method::GET,
-            path: "/integrations/test/echo",
-            settings: &settings,
-            services: &noop_services(),
-            req,
-        }))
-        .expect("should match route")
-        .expect("proxy should succeed");
+        let response = registry
+            .handle_proxy(ProxyDispatchInput {
+                method: &http::Method::GET,
+                path: "/integrations/test/echo",
+                settings: &settings,
+                services: &noop_services(),
+                req,
+            })
+            .await
+            .expect("should match route")
+            .expect("proxy should succeed");
 
         assert_eq!(
             response.status(),
@@ -1939,8 +1941,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn filter_request_applies_request_headers_and_returns_response_headers() {
+    #[tokio::test]
+    async fn filter_request_applies_request_headers_and_returns_response_headers() {
         let registry =
             IntegrationRegistry::from_request_filters(vec![Arc::new(EnrichingRequestFilter)]);
         let settings = crate::test_support::tests::create_test_settings();
@@ -1951,13 +1953,14 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let outcome =
-            futures::executor::block_on(registry.filter_request(RequestFilterRegistryInput {
+        let outcome = registry
+            .filter_request(RequestFilterRegistryInput {
                 settings: &settings,
                 services: &services,
                 req: &mut req,
                 geo_info: None,
-            }))
+            })
+            .await
             .expect("should run request filter");
 
         assert_eq!(
@@ -2245,8 +2248,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn handle_proxy_removes_ec_id_header_on_request() {
+    #[tokio::test]
+    async fn handle_proxy_removes_ec_id_header_on_request() {
         let settings = create_test_settings();
         let routes = vec![(
             Method::GET,
@@ -2270,13 +2273,15 @@ mod tests {
         let services = noop_services();
 
         // Call handle_proxy (uses futures executor in test environment)
-        let result = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &Method::GET,
-            path: "/integrations/test/ec",
-            settings: &settings,
-            services: &services,
-            req,
-        }));
+        let result = registry
+            .handle_proxy(ProxyDispatchInput {
+                method: &Method::GET,
+                path: "/integrations/test/ec",
+                settings: &settings,
+                services: &services,
+                req,
+            })
+            .await;
 
         // Should have matched and returned a response
         assert!(result.is_some(), "should find route and handle request");
@@ -2291,8 +2296,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_proxy_rejects_invalid_ec_request_header() {
+    #[tokio::test]
+    async fn handle_proxy_rejects_invalid_ec_request_header() {
         let settings = create_test_settings();
         let routes = vec![(
             Method::GET,
@@ -2316,14 +2321,16 @@ mod tests {
 
         let services = crate::platform::test_support::noop_services();
 
-        let result = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &Method::GET,
-            path: "/integrations/test/ec",
-            settings: &settings,
-            services: &services,
-            req,
-        }))
-        .expect("should handle proxy request");
+        let result = registry
+            .handle_proxy(ProxyDispatchInput {
+                method: &Method::GET,
+                path: "/integrations/test/ec",
+                settings: &settings,
+                services: &services,
+                req,
+            })
+            .await
+            .expect("should handle proxy request");
 
         let response = result.expect("handler should succeed");
 
@@ -2333,8 +2340,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_proxy_removes_request_ec_header_even_when_consent_denied() {
+    #[tokio::test]
+    async fn handle_proxy_removes_request_ec_header_even_when_consent_denied() {
         let settings = create_test_settings();
         let routes = vec![(
             Method::GET,
@@ -2361,14 +2368,16 @@ mod tests {
 
         let services = crate::platform::test_support::noop_services();
 
-        let result = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &Method::GET,
-            path: "/integrations/test/ec",
-            settings: &settings,
-            services: &services,
-            req,
-        }))
-        .expect("should handle proxy request");
+        let result = registry
+            .handle_proxy(ProxyDispatchInput {
+                method: &Method::GET,
+                path: "/integrations/test/ec",
+                settings: &settings,
+                services: &services,
+                req,
+            })
+            .await
+            .expect("should handle proxy request");
 
         let response = result.expect("proxy handle should succeed");
 
@@ -2378,8 +2387,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_proxy_works_with_post_method() {
+    #[tokio::test]
+    async fn handle_proxy_works_with_post_method() {
         let settings = create_test_settings();
         let routes = vec![(
             Method::POST,
@@ -2403,13 +2412,15 @@ mod tests {
 
         let services = crate::platform::test_support::noop_services();
 
-        let result = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &Method::POST,
-            path: "/integrations/test/ec",
-            settings: &settings,
-            services: &services,
-            req,
-        }));
+        let result = registry
+            .handle_proxy(ProxyDispatchInput {
+                method: &Method::POST,
+                path: "/integrations/test/ec",
+                settings: &settings,
+                services: &services,
+                req,
+            })
+            .await;
 
         assert!(result.is_some(), "Should find POST route");
         let response = result.unwrap();

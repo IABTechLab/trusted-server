@@ -1010,8 +1010,9 @@ pub fn register(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
-    use futures::executor::block_on;
 
     use super::*;
     use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
@@ -1631,8 +1632,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn datadome_tags_js_request_readback() {
+    #[tokio::test]
+    async fn datadome_tags_js_request_readback() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let target = "https://sdk.example.com/tags.js?key=example";
@@ -1655,7 +1656,9 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build tags.js request");
 
-        let response = block_on(integration.handle(&create_test_settings(), &services, req))
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
             .expect("should serve tags.js");
 
         assert_eq!(
@@ -1697,8 +1700,8 @@ mod tests {
         });
     }
 
-    #[test]
-    fn datadome_js_api_request_readback() {
+    #[tokio::test]
+    async fn datadome_js_api_request_readback() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let target = "https://api.example.com/js/?ddv=1";
@@ -1726,7 +1729,9 @@ mod tests {
             .body(EdgeBody::from(payload.to_vec()))
             .expect("should build signal request");
 
-        let response = block_on(integration.handle(&create_test_settings(), &services, req))
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
             .expect("should proxy the signal request");
 
         assert_eq!(response.status(), StatusCode::OK, "should relay the status");
@@ -1757,24 +1762,82 @@ mod tests {
         });
     }
 
-    #[test]
-    fn datadome_js_api_body_read_failures_map_to_statuses() {
-        let settings = create_test_settings();
-        let integration = DataDomeIntegration::new(test_config());
-        for case in body_read_failure_cases(INTEGRATION_MAX_BODY_BYTES) {
-            let clock = TestClock::new();
-            let client = ScriptedHttpClient::forbidding();
-            let services = build_services_with_outbound_client(&client, &clock);
-            let (req, expectation) = case.into_request(
-                http::Request::builder()
-                    .method(http::Method::POST)
-                    .uri("https://publisher.example/integrations/datadome/js/check"),
-            );
+    #[tokio::test]
+    async fn integration_post_body_read_failures_map_to_statuses_without_dispatch() {
+        for (id, integration, uri, config) in [
+            (
+                "datadome",
+                "DataDome /js/",
+                "https://publisher.example/integrations/datadome/js/check",
+                json!({"enabled": true}),
+            ),
+            (
+                "didomi",
+                "Didomi API",
+                "https://publisher.example/integrations/didomi/consent/api/events",
+                json!({"enabled": true}),
+            ),
+            (
+                "lockr",
+                "Lockr API",
+                "https://publisher.example/integrations/lockr/api/publisher/app/v2/identityLockr/settings",
+                json!({"enabled": true, "app_id": "example-app"}),
+            ),
+            (
+                "permutive",
+                "Permutive API",
+                "https://publisher.example/integrations/permutive/api/v2.0/events",
+                json!({"enabled": true, "organization_id": "example-org", "workspace_id": "example-workspace"}),
+            ),
+            (
+                "sourcepoint",
+                "Sourcepoint CDN",
+                "https://publisher.example.com/integrations/sourcepoint/cdn/asset",
+                json!({"enabled": true}),
+            ),
+            (
+                "testlight",
+                "Testlight auction",
+                "https://edge.example.com/integrations/testlight/auction",
+                json!({"enabled": true, "endpoint": "https://example.com/openrtb"}),
+            ),
+        ] {
+            let mut settings = create_test_settings();
+            settings
+                .integrations
+                .insert_config(id, &config)
+                .expect("should insert integration config");
+            let plan = crate::auction::compile_auction_plan(&settings)
+                .expect("should compile auction plan");
+            let registry =
+                crate::integrations::IntegrationRegistry::with_plan(&settings, Arc::new(plan))
+                    .expect("should register integration");
+            let method = http::Method::POST;
+            for case in body_read_failure_cases(INTEGRATION_MAX_BODY_BYTES) {
+                let client = ScriptedHttpClient::forbidding();
+                let services = build_services_with_outbound_client(&client, &TestClock::new());
+                let builder = http::Request::builder().method(method.clone()).uri(uri);
+                let (req, expectation) = case.into_request(builder);
+                let label = format!("{integration}: {}", expectation.name());
+                let path = req.uri().path().to_owned();
 
-            let outcome = block_on(integration.handle(&settings, &services, req));
+                let outcome = registry
+                    .handle_proxy(crate::integrations::ProxyDispatchInput {
+                        method: &method,
+                        path: &path,
+                        settings: &settings,
+                        services: &services,
+                        req,
+                    })
+                    .await
+                    .unwrap_or_else(|| panic!("{label}: should match registered POST route"));
 
-            expectation.assert_outcome("DataDome /js/", &outcome);
-            client.assert_no_requests();
+                expectation.assert_outcome(integration, &outcome);
+                assert!(
+                    client.requests().is_empty(),
+                    "{label}: should not dispatch upstream"
+                );
+            }
         }
     }
 }

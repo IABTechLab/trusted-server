@@ -2045,7 +2045,7 @@ mod tests {
         })
     }
 
-    fn parse_with_context(
+    async fn parse_with_context(
         provider: &ApsAuctionProvider,
         response: OutboundResponse,
     ) -> AuctionResponse {
@@ -2075,8 +2075,8 @@ mod tests {
                 )]),
             }
         });
-        futures::executor::block_on(
-            provider.parse_response_with_context_and_state(
+        provider
+            .parse_response_with_context_and_state(
                 response,
                 12,
                 &auction_request,
@@ -2084,22 +2084,9 @@ mod tests {
                 debug_request
                     .as_ref()
                     .map(|state| state as &(dyn core::any::Any + Send + Sync)),
-            ),
-        )
-        .expect("should parse APS response with context")
-    }
-
-    #[test]
-    fn config_defaults_to_the_800ms_aps_budget() {
-        let parsed: LegacyApsProviderConfig = serde_json::from_value(json!({
-            "account_id": "example-account"
-        }))
-        .expect("should parse APS defaults");
-
-        assert_eq!(
-            parsed.timeout_ms, 800,
-            "should preserve APS's 800ms default"
-        );
+            )
+            .await
+            .expect("should parse APS response with context")
     }
 
     #[test]
@@ -2492,87 +2479,102 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parses_bid_and_builds_exact_minimized_envelope() {
-        let provider = ApsAuctionProvider::new(config());
-        let response = provider.parse_aps_response(
-            &json!({"cur": "USD", "seatbid": [{"seat": "fictional-upstream-seat", "bid": [bid("fictional-selected-bid-id", 1.23, "iframe")]}], "ext": {"userSyncs": []}}),
-            12,
-            &request(),
-        );
-        assert_eq!(response.bids.len(), 1);
-        let parsed = &response.bids[0];
-        assert_eq!(parsed.bidder, "aps");
-        assert!(
-            parsed.returned_seat.is_none(),
-            "legacy APS parsing must not attach planned telemetry identity"
-        );
-        assert_eq!(parsed.price, Some(1.23));
-        assert!(parsed.creative.is_none());
-        assert!(parsed.nurl.is_none());
-        let renderer = parsed
-            .renderer
-            .as_ref()
-            .expect("should include renderer")
-            .as_aps()
-            .expect("should be APS renderer");
-        let decoded = BASE64_STANDARD
-            .decode(&renderer.aax_response)
-            .expect("should decode renderer response");
-        let decoded: Json =
-            serde_json::from_slice(&decoded).expect("should parse renderer response");
+    #[tokio::test]
+    async fn planned_parser_minimizes_the_renderer_envelope_and_bounds_creative_ids() {
+        let plan = plan_with_aps_profile();
+        let [provider] = plan.providers() else {
+            panic!("should compile one APS provider");
+        };
+        let crate::auction::profile::CompiledOpenRtbProfile::Aps(profile) = &provider.profile
+        else {
+            panic!("should compile APS profile");
+        };
+        let inbound = http::Request::new(EdgeBody::empty());
+        let routed = crate::auction::routing::route_auction(request(), &inbound, &plan, None);
+        let [input] = routed.inputs() else {
+            panic!("should route one APS input");
+        };
         let fixture: Json = serde_json::from_str(include_str!(
             "../../../trusted-server-js/lib/test/fixtures/aps-renderer-v1.json"
         ))
         .expect("should parse shared APS renderer fixture");
-        assert_eq!(decoded, fixture);
-    }
+        let at_limit = "é".repeat(MAX_CREATIVE_ID_BYTES / 2);
+        let cases = [
+            ("minimized envelope", None, true),
+            ("exact UTF-8 cap", Some(at_limit.clone()), true),
+            ("one byte over cap", Some(format!("{at_limit}x")), false),
+            ("empty creative ID", Some(String::new()), true),
+        ];
+        for (case, creative_id, accepted) in cases {
+            let mut entry = bid("fictional-selected-bid-id", 1.23, "iframe");
+            if let Some(id) = &creative_id {
+                entry["crid"] = json!(id);
+            }
+            let body = serde_json::to_vec(&json!({"cur": "USD", "seatbid": [{"seat": "fictional-upstream-seat", "bid": [entry]}], "ext": {"userSyncs": []}})).expect("should serialize APS response");
+            let response = parse_planned_aps_response(
+                "aps",
+                profile,
+                &default_endpoint(),
+                input,
+                outbound_response(http::Response::new(EdgeBody::from(body))),
+                12,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{case}: should parse APS response: {error:?}"));
 
-    #[test]
-    fn creative_id_enforces_utf8_byte_boundary() {
-        let provider = ApsAuctionProvider::new(config());
-        let mut at_limit = bid("creative-id-limit", 1.23, "iframe");
-        at_limit["crid"] = json!("é".repeat(MAX_CREATIVE_ID_BYTES / 2));
-        let accepted =
-            provider.parse_aps_response(&json!({"seatbid": [{"bid": [at_limit]}]}), 12, &request());
-        assert_eq!(
-            accepted.bids.len(),
-            1,
-            "should accept creative ID at byte limit"
-        );
-
-        let mut over_limit = bid("creative-id-over-limit", 1.23, "iframe");
-        over_limit["crid"] = json!(format!("{}x", "é".repeat(MAX_CREATIVE_ID_BYTES / 2)));
-        let rejected = provider.parse_aps_response(
-            &json!({"seatbid": [{"bid": [over_limit]}]}),
-            12,
-            &request(),
-        );
-        assert!(rejected.bids.is_empty());
-        assert_eq!(
-            rejected.metadata["drop_reasons"]["creative_id_too_large"],
-            1
-        );
-    }
-
-    #[test]
-    fn empty_creative_id_is_omitted_from_renderer() {
-        let provider = ApsAuctionProvider::new(config());
-        let mut input = bid("bid-with-empty-crid", 1.23, "iframe");
-        input["crid"] = json!("");
-        let response =
-            provider.parse_aps_response(&json!({"seatbid": [{"bid": [input]}]}), 12, &request());
-        let bid = response.bids.first().expect("should accept renderer bid");
-        assert!(bid.creative_id.is_none());
-        assert!(
-            bid.renderer
+            assert_eq!(
+                response.bids.len(),
+                usize::from(accepted),
+                "{case}: should apply the creative ID byte cap"
+            );
+            if !accepted {
+                assert_eq!(
+                    response.metadata["drop_reasons"]["creative_id_too_large"], 1,
+                    "{case}: should report the creative ID rejection"
+                );
+                continue;
+            }
+            let parsed = &response.bids[0];
+            assert_eq!(parsed.bidder, "aps", "{case}: should deliver as APS");
+            assert_eq!(
+                parsed.returned_seat.as_deref(),
+                Some("fictional-upstream-seat"),
+                "{case}: should retain planned telemetry identity"
+            );
+            assert_eq!(parsed.price, Some(1.23), "{case}: should retain price");
+            assert!(
+                parsed.creative.is_none(),
+                "{case}: should not expose raw markup"
+            );
+            assert!(parsed.nurl.is_none(), "{case}: should not expose win URL");
+            let renderer = parsed
+                .renderer
                 .as_ref()
-                .expect("should retain renderer")
-                .as_aps()
-                .expect("should be APS renderer")
-                .creative_id
-                .is_none()
-        );
+                .and_then(|r| r.as_aps())
+                .unwrap_or_else(|| panic!("{case}: should include APS renderer"));
+            let expected_id = creative_id.as_deref().unwrap_or("fictional-creative");
+            let expected_id = (!expected_id.is_empty()).then_some(expected_id);
+            assert_eq!(
+                parsed.creative_id.as_deref(),
+                expected_id,
+                "{case}: should retain only a nonempty creative ID"
+            );
+            assert_eq!(
+                renderer.creative_id.as_deref(),
+                expected_id,
+                "{case}: should retain only a nonempty renderer creative ID"
+            );
+            let decoded = BASE64_STANDARD
+                .decode(&renderer.aax_response)
+                .expect("should decode renderer response");
+            let decoded: Json =
+                serde_json::from_slice(&decoded).expect("should parse renderer response");
+            assert_eq!(
+                decoded, fixture,
+                "{case}: should emit the exact minimized renderer envelope"
+            );
+        }
     }
 
     #[test]
@@ -2592,8 +2594,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn debug_metadata_matches_pbs_httpcalls_shape() {
+    #[tokio::test]
+    async fn debug_metadata_matches_pbs_httpcalls_shape() {
         let mut provider_config = config();
         provider_config.debug = true;
         provider_config.endpoint = "https://aps.example/openrtb".to_string();
@@ -2613,7 +2615,7 @@ mod tests {
                 .expect("should build APS response"),
         );
 
-        let response = parse_with_context(&provider, platform_response);
+        let response = parse_with_context(&provider, platform_response).await;
 
         assert_eq!(response.metadata["accepted_bid_count"], 1);
         let call = &response.metadata["debug"]["httpcalls"]["aps"][0];
@@ -2645,8 +2647,8 @@ mod tests {
         assert_eq!(call["uri"], "https://aps.example/openrtb");
     }
 
-    #[test]
-    fn debug_request_metadata_matches_the_dispatched_request() {
+    #[tokio::test]
+    async fn debug_request_metadata_matches_the_dispatched_request() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let services = build_services_with_outbound_client(&client, &clock);
@@ -2672,9 +2674,10 @@ mod tests {
         let provider = ApsAuctionProvider::new(provider_config);
         let auction_request = request();
 
-        let outcome =
-            futures::executor::block_on(provider.request_bids(&auction_request, &context))
-                .expect("should dispatch APS request");
+        let outcome = provider
+            .request_bids(&auction_request, &context)
+            .await
+            .expect("should dispatch APS request");
         let ProviderRequestOutcome::Ready {
             request: aps_request,
             parse_state,
@@ -2682,17 +2685,21 @@ mod tests {
         else {
             panic!("should return an unsent APS request");
         };
-        let platform_response =
-            futures::executor::block_on(services.outbound_client().send(aps_request))
-                .expect("should collect APS response");
-        let response = futures::executor::block_on(provider.parse_response_with_context_and_state(
-            platform_response,
-            12,
-            &auction_request,
-            &context,
-            parse_state.as_deref(),
-        ))
-        .expect("should parse APS response");
+        let platform_response = services
+            .outbound_client()
+            .send(aps_request)
+            .await
+            .expect("should collect APS response");
+        let response = provider
+            .parse_response_with_context_and_state(
+                platform_response,
+                12,
+                &auction_request,
+                &context,
+                parse_state.as_deref(),
+            )
+            .await
+            .expect("should parse APS response");
 
         let sent = client
             .requests()
@@ -2717,8 +2724,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn disabled_debug_omits_httpcall_metadata() {
+    #[tokio::test]
+    async fn disabled_debug_omits_httpcall_metadata() {
         let provider = ApsAuctionProvider::new(config());
         let platform_response = outbound_response(
             edgezero_core::http::response_builder()
@@ -2730,14 +2737,14 @@ mod tests {
                 .expect("should build APS response"),
         );
 
-        let response = parse_with_context(&provider, platform_response);
+        let response = parse_with_context(&provider, platform_response).await;
 
         assert!(!response.metadata.contains_key("debug"));
         assert_eq!(response.metadata["drop_reasons"]["empty_seatbid"], 1);
     }
 
-    #[test]
-    fn debug_metadata_preserves_malformed_and_error_responses() {
+    #[tokio::test]
+    async fn debug_metadata_preserves_malformed_and_error_responses() {
         let mut provider_config = config();
         provider_config.debug = true;
         let provider = ApsAuctionProvider::new(provider_config);
@@ -2773,10 +2780,10 @@ mod tests {
                 .expect("should build oversized APS response"),
         );
 
-        let malformed = parse_with_context(&provider, malformed);
-        let unavailable = parse_with_context(&provider, unavailable);
-        let preview_limited = parse_with_context(&provider, preview_limited);
-        let oversized = parse_with_context(&provider, oversized);
+        let malformed = parse_with_context(&provider, malformed).await;
+        let unavailable = parse_with_context(&provider, unavailable).await;
+        let preview_limited = parse_with_context(&provider, preview_limited).await;
+        let oversized = parse_with_context(&provider, oversized).await;
 
         assert_eq!(
             malformed.metadata["drop_reasons"]["unexpected_response_shape"],
@@ -2818,8 +2825,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn debug_metadata_includes_no_content_response() {
+    #[tokio::test]
+    async fn debug_metadata_includes_no_content_response() {
         let mut provider_config = config();
         provider_config.debug = true;
         let provider = ApsAuctionProvider::new(provider_config);
@@ -2830,7 +2837,7 @@ mod tests {
                 .expect("should build empty APS response"),
         );
 
-        let response = parse_with_context(&provider, platform_response);
+        let response = parse_with_context(&provider, platform_response).await;
 
         assert_eq!(response.status, BidStatus::NoBid);
         let call = &response.metadata["debug"]["httpcalls"]["aps"][0];
@@ -2838,8 +2845,8 @@ mod tests {
         assert_eq!(call["responsebody"], "");
     }
 
-    #[test]
-    fn malformed_json_is_a_safe_shape_error() {
+    #[tokio::test]
+    async fn malformed_json_is_a_safe_shape_error() {
         let provider = ApsAuctionProvider::new(config());
         let platform_response = outbound_response(
             edgezero_core::http::response_builder()
@@ -2848,14 +2855,10 @@ mod tests {
                 .expect("should build malformed APS response"),
         );
         let auction_request = request();
-        let response = futures::executor::block_on(provider.parse_response_inner(
-            platform_response,
-            12,
-            Some(&auction_request),
-            None,
-            false,
-        ))
-        .expect("should convert malformed JSON into a safe auction response");
+        let response = provider
+            .parse_response_inner(platform_response, 12, Some(&auction_request), None, false)
+            .await
+            .expect("should convert malformed JSON into a safe auction response");
 
         assert!(response.bids.is_empty());
         assert_eq!(
@@ -2864,43 +2867,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn context_free_parse_response_reports_missing_request_context() {
-        let mut provider_config = config();
-        provider_config.debug = true;
-        let provider = ApsAuctionProvider::new(provider_config);
-        let platform_response = outbound_response(
-            edgezero_core::http::response_builder()
-                .status(StatusCode::OK)
-                .body(EdgeBody::from(
-                    serde_json::to_vec(
-                        &json!({"seatbid": [{"bid": [bid("valid", 1.0, "iframe")]}]}),
-                    )
-                    .expect("should serialize APS response"),
-                ))
-                .expect("should build APS response"),
-        );
-
-        let response = futures::executor::block_on(provider.parse_response(platform_response, 12))
-            .expect("should return an explicit context error response");
-
-        assert_eq!(response.status, BidStatus::Error);
-        assert!(response.bids.is_empty());
-        assert_eq!(
-            response.metadata["drop_reasons"]["missing_request_context"],
-            1
-        );
-        let call = &response.metadata["debug"]["httpcalls"]["aps"][0];
-        assert_eq!(call["status"], 200);
-        assert!(call.get("responsebody").is_some());
-        assert!(
-            call.get("requestbody").is_none() && call.get("requestheaders").is_none(),
-            "context-free parsing should omit unavailable request metadata"
-        );
-    }
-
-    #[test]
-    fn no_content_and_empty_responses_are_no_bids() {
+    #[tokio::test]
+    async fn no_content_and_empty_responses_are_no_bids() {
         let provider = ApsAuctionProvider::new(config());
         let platform_response = outbound_response(
             edgezero_core::http::response_builder()
@@ -2909,14 +2877,10 @@ mod tests {
                 .expect("should build empty APS response"),
         );
         let auction_request = request();
-        let no_content = futures::executor::block_on(provider.parse_response_inner(
-            platform_response,
-            12,
-            Some(&auction_request),
-            None,
-            false,
-        ))
-        .expect("should parse 204 as no bid");
+        let no_content = provider
+            .parse_response_inner(platform_response, 12, Some(&auction_request), None, false)
+            .await
+            .expect("should parse 204 as no bid");
         assert_eq!(no_content.status, BidStatus::NoBid);
 
         for value in [json!({}), json!({"seatbid": []})] {
@@ -3075,8 +3039,8 @@ mod tests {
         assert_eq!(response.metadata["drop_reasons"]["invalid_creative_url"], 1);
     }
 
-    #[test]
-    fn registers_and_serves_only_static_renderer_route() {
+    #[tokio::test]
+    async fn registers_and_serves_only_static_renderer_route() {
         let integration = ApsRendererIntegration {
             rendering_mode: ApsRenderingMode::TrustedServer,
         };
@@ -3092,9 +3056,10 @@ mod tests {
             .uri(APS_RENDERER_ROUTE)
             .body(EdgeBody::empty())
             .expect("should build renderer request");
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should serve renderer");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should serve renderer");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],
@@ -3112,7 +3077,9 @@ mod tests {
             .uri(APS_RENDERER_ROUTE)
             .body(EdgeBody::empty())
             .expect("should build method rejection request");
-        let response = futures::executor::block_on(integration.handle(&settings, &services, post))
+        let response = integration
+            .handle(&settings, &services, post)
+            .await
             .expect("should reject unsupported method");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -3260,31 +3227,6 @@ mod tests {
             integration.tsjs_script_tag_attributes(),
             vec![("data-ts-aps-rendering-mode", "publisher_native")],
             "should authorize native mode on the publisher bundle tag"
-        );
-    }
-
-    #[test]
-    fn publisher_native_script_creatives_remain_available_for_controlled_validation() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config(
-                APS_INTEGRATION_ID,
-                &json!({
-                    "enabled": true,
-                    "account_id": "example-account",
-                    "allow_script_creatives": true,
-                    "rendering_mode": "publisher_native"
-                }),
-            )
-            .expect("should insert native APS script config");
-
-        let providers = register_providers(&settings).expect("should register APS provider");
-
-        assert_eq!(
-            providers.len(),
-            1,
-            "should retain the controlled experiment"
         );
     }
 

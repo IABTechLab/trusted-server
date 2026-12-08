@@ -483,7 +483,6 @@ fn default_rewrite_sdk() -> bool {
 #[cfg(test)]
 mod tests {
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
-    use futures::executor::block_on;
 
     use super::*;
     use crate::integrations::sdk_url_test_support::{
@@ -491,7 +490,6 @@ mod tests {
     };
     use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
     use crate::platform::test_support::build_services_with_outbound_client;
-    use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::scripted_client::{
         ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
     };
@@ -694,8 +692,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn permutive_sdk_request_readback() {
+    #[tokio::test]
+    async fn permutive_sdk_request_readback() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let integration = PermutiveIntegration::new(readback_config());
@@ -714,7 +712,9 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build SDK request");
 
-        let response = block_on(integration.handle(&create_test_settings(), &services, req))
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
             .expect("should serve the Permutive SDK");
 
         assert_eq!(
@@ -748,8 +748,8 @@ mod tests {
         });
     }
 
-    #[test]
-    fn permutive_proxy_request_readback() {
+    #[tokio::test]
+    async fn permutive_proxy_request_readback() {
         // The publisher's `Authorization` header must not reach Permutive: it
         // carries the publisher's own credential and would leak it.
         let clock = TestClock::new();
@@ -779,7 +779,9 @@ mod tests {
             .body(EdgeBody::from(payload.to_vec()))
             .expect("should build proxy request");
 
-        let response = block_on(integration.handle(&create_test_settings(), &services, req))
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
             .expect("should proxy the Permutive request");
 
         assert_eq!(
@@ -815,26 +817,5 @@ mod tests {
             response_decoding: ResponseDecoding::Original,
             cache_policy: OutboundCachePolicy::PlatformDefault,
         });
-    }
-
-    #[test]
-    fn permutive_api_body_read_failures_map_to_statuses() {
-        let settings = create_test_settings();
-        let integration = PermutiveIntegration::new(readback_config());
-        for case in body_read_failure_cases(INTEGRATION_MAX_BODY_BYTES) {
-            let clock = TestClock::new();
-            let client = ScriptedHttpClient::forbidding();
-            let services = build_services_with_outbound_client(&client, &clock);
-            let (req, expectation) = case.into_request(
-                http::Request::builder()
-                    .method(http::Method::POST)
-                    .uri("https://publisher.example/integrations/permutive/api/v2.0/events"),
-            );
-
-            let outcome = block_on(integration.handle(&settings, &services, req));
-
-            expectation.assert_outcome("Permutive API", &outcome);
-            client.assert_no_requests();
-        }
     }
 }

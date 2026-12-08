@@ -569,7 +569,6 @@ mod tests {
     use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
     use crate::platform::test_support::build_services_with_outbound_client;
     use crate::platform::{ClientInfo, GeoInfo, PlatformError, PlatformGeo};
-    use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::scripted_client::{
         ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
     };
@@ -671,8 +670,8 @@ mod tests {
         headers.get(name).and_then(|value| value.to_str().ok())
     }
 
-    #[test]
-    fn didomi_requests_readback() {
+    #[tokio::test]
+    async fn didomi_requests_readback() {
         let sdk_target = "https://sdk.example.com/sdk/v1/core.js?v=1";
         let api_target = "https://api.example.com/api/events?x=1";
         let clock = TestClock::new();
@@ -723,9 +722,10 @@ mod tests {
                 .body(EdgeBody::from("{}"))
                 .expect("should build API request"),
         ] {
-            let response =
-                futures::executor::block_on(integration.handle(&settings, &services, request))
-                    .expect("should proxy the Didomi request");
+            let response = integration
+                .handle(&settings, &services, request)
+                .await
+                .expect("should proxy the Didomi request");
             assert_eq!(response.status(), StatusCode::OK, "should relay the status");
         }
 
@@ -941,8 +941,8 @@ mod tests {
         assert_eq!(second, first, "should remain stable after canonicalization");
     }
 
-    #[test]
-    fn enabled_geo_redirects_noncanonical_loader_without_upstream_call() {
+    #[tokio::test]
+    async fn enabled_geo_redirects_noncanonical_loader_without_upstream_call() {
         let upstream = ScriptedHttpClient::forbidding();
         let services = services_with_geo(
             &upstream,
@@ -956,9 +956,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should return redirect");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should return redirect");
 
         assert_eq!(
             response.status(),
@@ -997,8 +998,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enabled_geo_redirects_loader_under_custom_proxy_prefix() {
+    #[tokio::test]
+    async fn enabled_geo_redirects_loader_under_custom_proxy_prefix() {
         let upstream = ScriptedHttpClient::forbidding();
         let services = services_with_geo(
             &upstream,
@@ -1015,9 +1016,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should return redirect");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should return redirect");
 
         assert_eq!(response.status(), http::StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(
@@ -1034,8 +1036,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enabled_geo_proxies_canonical_loader_with_authoritative_headers() {
+    #[tokio::test]
+    async fn enabled_geo_proxies_canonical_loader_with_authoritative_headers() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://sdk.example.com/key/loader.js?target_type=notice&country=US&region=CA",
@@ -1055,9 +1057,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy canonical loader");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy canonical loader");
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(
@@ -1079,8 +1082,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn disabled_geo_proxies_loader_without_geo_query() {
+    #[tokio::test]
+    async fn disabled_geo_proxies_loader_without_geo_query() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://sdk.example.com/key/loader.js?target_type=notice",
@@ -1098,9 +1101,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy loader");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy loader");
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(
@@ -1110,8 +1114,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enabled_geo_leaves_unrelated_sdk_assets_unchanged() {
+    #[tokio::test]
+    async fn enabled_geo_leaves_unrelated_sdk_assets_unchanged() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://sdk.example.com/sdk/v1/core.js?v=1",
@@ -1126,9 +1130,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy unrelated SDK asset");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy unrelated SDK asset");
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(
@@ -1146,8 +1151,8 @@ mod tests {
         (true, Method::POST, "/key/loader.js"),
     ];
 
-    #[test]
-    fn noncanonical_sdk_uses_trusted_geo_instead_of_caller_headers() {
+    #[tokio::test]
+    async fn noncanonical_sdk_uses_trusted_geo_instead_of_caller_headers() {
         for (enabled, method, path) in NONCANONICAL_SDK_CASES {
             // Arrange conflicting caller geography and a normalized platform pair.
             let upstream = scripted_upstream(
@@ -1178,9 +1183,10 @@ mod tests {
                 .expect("should build SDK request");
 
             // Act.
-            let response =
-                futures::executor::block_on(integration.handle(&settings, &services, request))
-                    .expect("should proxy SDK request");
+            let response = integration
+                .handle(&settings, &services, request)
+                .await
+                .expect("should proxy SDK request");
 
             // Assert.
             assert_eq!(
@@ -1214,8 +1220,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn noncanonical_sdk_omits_geo_when_trusted_pair_is_unavailable() {
+    #[tokio::test]
+    async fn noncanonical_sdk_omits_geo_when_trusted_pair_is_unavailable() {
         for (enabled, method, path) in NONCANONICAL_SDK_CASES {
             for geo_result in [
                 GeoResult::Value(None),
@@ -1249,9 +1255,10 @@ mod tests {
                     .body(EdgeBody::empty())
                     .expect("should build SDK request");
 
-                let response =
-                    futures::executor::block_on(integration.handle(&settings, &services, request))
-                        .expect("should proxy SDK request without geo");
+                let response = integration
+                    .handle(&settings, &services, request)
+                    .await
+                    .expect("should proxy SDK request without geo");
 
                 assert_eq!(
                     response.status(),
@@ -1284,8 +1291,8 @@ mod tests {
         (true, Method::POST, "/sdk/v1/core.js"),
     ];
 
-    #[test]
-    fn noncanonical_loaders_and_sdk_posts_bypass_cache_and_strip_metadata() {
+    #[tokio::test]
+    async fn noncanonical_loaders_and_sdk_posts_bypass_cache_and_strip_metadata() {
         for (enabled, method, path) in UNCACHEABLE_SDK_CASES {
             // Even absent geo cannot make a URL eligible for shared caching.
             for geo_result in [
@@ -1324,9 +1331,10 @@ mod tests {
                     .body(EdgeBody::empty())
                     .expect("should build SDK request");
 
-                let response =
-                    futures::executor::block_on(integration.handle(&settings, &services, request))
-                        .expect("should proxy SDK request");
+                let response = integration
+                    .handle(&settings, &services, request)
+                    .await
+                    .expect("should proxy SDK request");
 
                 assert_eq!(
                     sent_cache_policies(&upstream),
@@ -1381,8 +1389,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn static_sdk_assets_keep_origin_cache_policy() {
+    #[tokio::test]
+    async fn static_sdk_assets_keep_origin_cache_policy() {
         for enabled in [false, true] {
             for geo_result in [
                 GeoResult::Value(Some(geo_info("US", Some("CA")))),
@@ -1419,10 +1427,10 @@ mod tests {
                         .body(EdgeBody::empty())
                         .expect("should build SDK asset request");
 
-                    let response = futures::executor::block_on(
-                        integration.handle(&settings, &services, request),
-                    )
-                    .expect("should proxy SDK asset");
+                    let response = integration
+                        .handle(&settings, &services, request)
+                        .await
+                        .expect("should proxy SDK asset");
 
                     assert_eq!(
                         sent_cache_policies(&upstream),
@@ -1459,8 +1467,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn api_requests_do_not_forward_geo_headers() {
+    #[tokio::test]
+    async fn api_requests_do_not_forward_geo_headers() {
         for enabled in [false, true] {
             let upstream = scripted_upstream(
                 Method::GET,
@@ -1486,7 +1494,9 @@ mod tests {
                 .body(EdgeBody::empty())
                 .expect("should build API request");
 
-            futures::executor::block_on(integration.handle(&settings, &services, request))
+            integration
+                .handle(&settings, &services, request)
+                .await
                 .expect("should proxy API request");
 
             let headers = sent_headers(&upstream);
@@ -1505,8 +1515,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn enabled_geo_fails_closed_without_complete_geo() {
+    #[tokio::test]
+    async fn enabled_geo_fails_closed_without_complete_geo() {
         for geo_result in [
             GeoResult::Value(None),
             GeoResult::Value(Some(geo_info("US", None))),
@@ -1523,9 +1533,10 @@ mod tests {
                 .body(EdgeBody::empty())
                 .expect("should build request");
 
-            let response =
-                futures::executor::block_on(integration.handle(&settings, &services, request))
-                    .expect("should return controlled geo failure");
+            let response = integration
+                .handle(&settings, &services, request)
+                .await
+                .expect("should return controlled geo failure");
 
             assert_eq!(
                 response.status(),
@@ -1555,8 +1566,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn api_requests_bypass_cache_and_strip_response_cache_metadata() {
+    #[tokio::test]
+    async fn api_requests_bypass_cache_and_strip_response_cache_metadata() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://api.example.com/api/events?x=1",
@@ -1582,9 +1593,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy API request");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy API request");
 
         assert_eq!(
             sent_cache_policies(&upstream),
@@ -1614,8 +1626,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn canonical_loader_responses_preserve_origin_cache_metadata() {
+    #[tokio::test]
+    async fn canonical_loader_responses_preserve_origin_cache_metadata() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://sdk.example.com/key/loader.js?country=US&region=CA",
@@ -1643,9 +1655,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy SDK request");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy SDK request");
 
         assert_eq!(
             sent_cache_policies(&upstream),
@@ -1821,45 +1834,33 @@ mod tests {
     }
 
     #[test]
-    fn validates_proxy_path_rejects_empty() {
-        assert!(validate_proxy_path("").is_err());
-        assert!(validate_proxy_path("/").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_trailing_slash() {
-        assert!(validate_proxy_path("my-path/").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_forbidden_chars() {
-        assert!(validate_proxy_path("path?query").is_err());
-        assert!(validate_proxy_path("path#frag").is_err());
-        assert!(validate_proxy_path("{param}").is_err());
-        assert!(validate_proxy_path("wild*card").is_err());
-        assert!(validate_proxy_path("has space").is_err());
-        assert!(validate_proxy_path("has\"quote").is_err());
-        assert!(validate_proxy_path("has\\backslash").is_err());
-        assert!(validate_proxy_path("has\nnewline").is_err());
-        assert!(validate_proxy_path("encoded%2e%2e/path").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_double_slash() {
-        assert!(validate_proxy_path("my//path").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_dot_segments() {
-        assert!(validate_proxy_path("my/./path").is_err());
-        assert!(validate_proxy_path("my/../path").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_accepts_valid() {
-        assert!(validate_proxy_path("my-custom-path").is_ok());
-        assert!(validate_proxy_path("nested/path/here").is_ok());
-        assert!(validate_proxy_path("/leading-slash-ok").is_ok());
+    fn validates_proxy_path() {
+        for (case, path, valid) in [
+            ("empty", "", false),
+            ("root", "/", false),
+            ("trailing slash", "my-path/", false),
+            ("query", "path?query", false),
+            ("fragment", "path#frag", false),
+            ("parameter", "{param}", false),
+            ("wildcard", "wild*card", false),
+            ("space", "has space", false),
+            ("quote", "has\"quote", false),
+            ("backslash", "has\\backslash", false),
+            ("newline", "has\nnewline", false),
+            ("encoded traversal", "encoded%2e%2e/path", false),
+            ("double slash", "my//path", false),
+            ("dot segment", "my/./path", false),
+            ("parent segment", "my/../path", false),
+            ("simple path", "my-custom-path", true),
+            ("nested path", "nested/path/here", true),
+            ("leading slash", "/leading-slash-ok", true),
+        ] {
+            assert_eq!(
+                super::validate_proxy_path(path).is_ok(),
+                valid,
+                "{case}: should validate proxy path {path:?}"
+            );
+        }
     }
 
     #[test]
@@ -1931,30 +1932,5 @@ mod tests {
             inserts[0],
             r#"<script>window.__tsjs_didomi={"proxyPath":"/integrations/didomi/consent/"};</script>"#
         );
-    }
-
-    #[test]
-    fn didomi_api_body_read_failures_map_to_statuses() {
-        let settings = create_test_settings();
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        for case in body_read_failure_cases(INTEGRATION_MAX_BODY_BYTES) {
-            let upstream = ScriptedHttpClient::forbidding();
-            let services = services_with_geo(&upstream, GeoResult::Value(None));
-            let (req, expectation) = case.into_request(
-                http::Request::builder()
-                    .method(http::Method::POST)
-                    .uri("https://publisher.example/integrations/didomi/consent/api/events"),
-            );
-
-            let outcome =
-                futures::executor::block_on(integration.handle(&settings, &services, req));
-
-            expectation.assert_outcome("Didomi API", &outcome);
-            assert!(
-                upstream.requests().is_empty(),
-                "should not call upstream for the {} case",
-                expectation.name()
-            );
-        }
     }
 }

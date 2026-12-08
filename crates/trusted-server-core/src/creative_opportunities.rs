@@ -1480,19 +1480,26 @@ mod tests {
 
     #[test]
     fn glob_matches_article_path() {
-        let slot = make_slot("atf", vec!["/20**"]);
-        assert!(
-            slot.matches_path("/2024/01/my-article/"),
-            "should match article path"
-        );
-        assert!(!slot.matches_path("/"), "should not match root");
-    }
-
-    #[test]
-    fn exact_match_homepage() {
-        let slot = make_slot("home", vec!["/"]);
-        assert!(slot.matches_path("/"), "should match root");
-        assert!(!slot.matches_path("/about"), "should not match /about");
+        for (case, slot_id, pattern, matched_path, unmatched_path) in [
+            (
+                "glob matches article path",
+                "atf",
+                "/20**",
+                "/2024/01/my-article/",
+                "/",
+            ),
+            ("exact match homepage", "home", "/", "/", "/about"),
+        ] {
+            let slot = make_slot(slot_id, vec![pattern]);
+            assert!(
+                slot.matches_path(matched_path),
+                "{case}: should match expected result"
+            );
+            assert!(
+                !slot.matches_path(unmatched_path),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]

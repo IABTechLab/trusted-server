@@ -925,36 +925,34 @@ mod tests {
 
     #[test]
     fn link_rewrites_each_origin_target() {
-        assert_eq!(
-            single(
-                &header::LINK,
+        for (case, value, expected) in [
+            (
+                "link rewrites each origin target",
                 "<http://origin.example.com/preload.css>; rel=preload; as=style, \
                  </local.js>; rel=preload; as=script, \
                  <https://cdn.example.net/font.woff2>; rel=preload; as=font, \
-                 <//origin.example.com/next>; rel=prefetch"
-            ),
-            "<https://www.example.com/preload.css>; rel=preload; as=style, \
+                 <//origin.example.com/next>; rel=prefetch",
+                "<https://www.example.com/preload.css>; rel=preload; as=style, \
              </local.js>; rel=preload; as=script, \
              <https://cdn.example.net/font.woff2>; rel=preload; as=font, \
              <//www.example.com/next>; rel=prefetch",
-            "should rewrite origin targets and keep params and other targets"
-        );
-    }
-
-    #[test]
-    fn link_rewrites_imagesrcset_candidates() {
-        assert_eq!(
-            single(
-                &header::LINK,
+            ),
+            (
+                "link rewrites imagesrcset candidates",
                 "<https://origin.example.com/a.jpg>; rel=preload; as=image; \
                  imagesrcset=\"https://origin.example.com/a.jpg 1x, /b.jpg 2x, \
-                 https://cdn.example.net/c.jpg 3x\"; imagesizes=\"100vw\""
-            ),
-            "<https://www.example.com/a.jpg>; rel=preload; as=image; \
+                 https://cdn.example.net/c.jpg 3x\"; imagesizes=\"100vw\"",
+                "<https://www.example.com/a.jpg>; rel=preload; as=image; \
              imagesrcset=\"https://www.example.com/a.jpg 1x, /b.jpg 2x, \
              https://cdn.example.net/c.jpg 3x\"; imagesizes=\"100vw\"",
-            "should rewrite origin srcset candidates and keep the rest"
-        );
+            ),
+        ] {
+            assert_eq!(
+                single(&header::LINK, value),
+                expected,
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
@@ -987,28 +985,26 @@ mod tests {
 
     #[test]
     fn csp_adds_serving_host_beside_origin_sources() {
-        assert_eq!(
-            single(
-                &header::CONTENT_SECURITY_POLICY,
+        for (case, value, expected) in [
+            (
+                "csp adds serving host beside origin sources",
                 "default-src http://origin.example.com 'unsafe-inline'; \
-                 img-src origin.example.com/images/ data:; script-src 'self'"
-            ),
-            "default-src http://origin.example.com https://www.example.com 'unsafe-inline'; \
+                 img-src origin.example.com/images/ data:; script-src 'self'",
+                "default-src http://origin.example.com https://www.example.com 'unsafe-inline'; \
              img-src origin.example.com/images/ www.example.com/images/ data:; script-src 'self'",
-            "should add the serving host and keep the origin sources"
-        );
-    }
-
-    #[test]
-    fn csp_adds_one_serving_host_source_for_equivalent_origin_sources() {
-        assert_eq!(
-            single(
-                &header::CONTENT_SECURITY_POLICY,
-                "img-src http://origin.example.com https://origin.example.com"
             ),
-            "img-src http://origin.example.com https://www.example.com https://origin.example.com",
-            "should not add the same serving-host source twice"
-        );
+            (
+                "csp adds one serving host source for equivalent origin sources",
+                "img-src http://origin.example.com https://origin.example.com",
+                "img-src http://origin.example.com https://www.example.com https://origin.example.com",
+            ),
+        ] {
+            assert_eq!(
+                single(&header::CONTENT_SECURITY_POLICY, value),
+                expected,
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]

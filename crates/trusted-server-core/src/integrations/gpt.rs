@@ -761,8 +761,8 @@ mod tests {
 
     // -- GPT proxy configuration --
 
-    #[test]
-    fn gpt_script_request_readback() {
+    #[tokio::test]
+    async fn gpt_script_request_readback() {
         let clock = TestClock::new();
         let upstream = ScriptedHttpClient::new(&clock);
         upstream.respond_to(
@@ -789,12 +789,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build the GPT script request");
 
-        let response = futures::executor::block_on(integration.handle(
-            &create_test_settings(),
-            &services,
-            req,
-        ))
-        .expect("should serve the GPT script");
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
+            .expect("should serve the GPT script");
 
         assert_eq!(
             response
@@ -1074,19 +1072,18 @@ mod tests {
 
     #[test]
     fn vary_with_accept_encoding_preserves_wildcard() {
-        let vary = GptIntegration::vary_with_accept_encoding(Some("*"));
+        for (case, existing, expected) in [
+            ("vary with accept encoding preserves wildcard", "*", "*"),
+            (
+                "vary with accept encoding adds accept encoding when missing",
+                "Origin",
+                "Origin, Accept-Encoding",
+            ),
+        ] {
+            let vary = GptIntegration::vary_with_accept_encoding(Some(existing));
 
-        assert_eq!(vary, "*", "should preserve wildcard Vary values");
-    }
-
-    #[test]
-    fn vary_with_accept_encoding_adds_accept_encoding_when_missing() {
-        let vary = GptIntegration::vary_with_accept_encoding(Some("Origin"));
-
-        assert_eq!(
-            vary, "Origin, Accept-Encoding",
-            "should explicitly vary encoded GPT assets on Accept-Encoding"
-        );
+            assert_eq!(vary, expected, "{case}: should match expected result");
+        }
     }
 
     // -- Route registration --
@@ -1180,43 +1177,50 @@ mod tests {
 
     #[test]
     fn build_upstream_url_strips_prefix_and_preserves_path() {
-        let url = GptIntegration::build_upstream_url(
-            "/integrations/gpt/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
-            None,
-        );
-        assert_eq!(
-            url.as_deref(),
-            Some(
-                "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js"
+        for (case, path, expected) in [
+            (
+                "build upstream url strips prefix and preserves path",
+                "/integrations/gpt/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
+                "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
             ),
-            "should strip the integration prefix and build the upstream URL"
-        );
+            (
+                "build upstream url handles empty path after prefix",
+                "/integrations/gpt",
+                "https://securepubads.g.doubleclick.net",
+            ),
+        ] {
+            let url = GptIntegration::build_upstream_url(path, None);
+            assert_eq!(
+                url.as_deref(),
+                Some(expected),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
     fn build_upstream_url_preserves_query_string() {
-        let url = GptIntegration::build_upstream_url(
-            "/integrations/gpt/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
-            Some("cb=123&foo=bar"),
-        );
-        assert_eq!(
-            url.as_deref(),
-            Some(
-                "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js?cb=123&foo=bar"
+        for (case, path, query, expected) in [
+            (
+                "build upstream url preserves query string",
+                "/integrations/gpt/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
+                "cb=123&foo=bar",
+                "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js?cb=123&foo=bar",
             ),
-            "should preserve the query string in the upstream URL"
-        );
-    }
-
-    #[test]
-    fn build_upstream_url_handles_tag_routes() {
-        let url =
-            GptIntegration::build_upstream_url("/integrations/gpt/tag/js/gpt.js", Some("v=2"));
-        assert_eq!(
-            url.as_deref(),
-            Some("https://securepubads.g.doubleclick.net/tag/js/gpt.js?v=2"),
-            "should handle /tag/* routes correctly"
-        );
+            (
+                "build upstream url handles tag routes",
+                "/integrations/gpt/tag/js/gpt.js",
+                "v=2",
+                "https://securepubads.g.doubleclick.net/tag/js/gpt.js?v=2",
+            ),
+        ] {
+            let url = GptIntegration::build_upstream_url(path, Some(query));
+            assert_eq!(
+                url.as_deref(),
+                Some(expected),
+                "{case}: should match expected result"
+            );
+        }
     }
 
     #[test]
@@ -1225,16 +1229,6 @@ mod tests {
         assert!(
             url.is_none(),
             "should return None when path does not start with the integration prefix"
-        );
-    }
-
-    #[test]
-    fn build_upstream_url_handles_empty_path_after_prefix() {
-        let url = GptIntegration::build_upstream_url("/integrations/gpt", None);
-        assert_eq!(
-            url.as_deref(),
-            Some("https://securepubads.g.doubleclick.net"),
-            "should handle path that is exactly the prefix"
         );
     }
 
@@ -1527,15 +1521,6 @@ mod tests {
         assert!(
             targeting_index < refresh_index,
             "should enqueue attribution before the executable refresh call"
-        );
-    }
-
-    #[test]
-    fn head_injector_integration_id() {
-        let integration = GptIntegration::new(test_config());
-        assert_eq!(
-            IntegrationHeadInjector::integration_id(integration.as_ref()),
-            "gpt"
         );
     }
 

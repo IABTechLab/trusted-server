@@ -471,8 +471,8 @@ mod tests {
         assert_eq!(calls.get(), 0, "should not start optional work");
     }
 
-    #[test]
-    fn async_eof_output_reaches_downstream_before_its_eof() {
+    #[tokio::test]
+    async fn async_eof_output_reaches_downstream_before_its_eof() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let mut chain = HtmlWithStreamingProcessors::from_stages(
@@ -512,29 +512,33 @@ mod tests {
         let services = noop_services();
         let deadline = StreamFinishDeadline::new(Duration::from_secs(1), false);
         let mut timer = None;
-        let first = block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit: 64,
-        }))
-        .expect("should finish upstream stage")
-        .expect("should produce a stage result");
+        let first = chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit: 64,
+            })
+            .await
+            .expect("should finish upstream stage")
+            .expect("should produce a stage result");
         assert_eq!(first, b"LATE", "should transform async output downstream");
         assert!(
             !events.borrow().iter().any(|event| event == "C:eof"),
             "should not close downstream early"
         );
-        let second = block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit: 64,
-        }))
-        .expect("should finish downstream stage")
-        .expect("should return its tail");
+        let second = chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit: 64,
+            })
+            .await
+            .expect("should finish downstream stage")
+            .expect("should return its tail");
         assert_eq!(second, b"end");
         for name in ["parser", "B", "C"] {
             assert_eq!(
@@ -549,8 +553,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn async_eof_buffer_overflow_replays_once_and_skips_io() {
+    #[tokio::test]
+    async fn async_eof_buffer_overflow_replays_once_and_skips_io() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let mut chain = HtmlWithStreamingProcessors::from_stages(
@@ -590,15 +594,17 @@ mod tests {
         let services = noop_services();
         let deadline = StreamFinishDeadline::new(Duration::from_secs(1), false);
         let mut timer = None;
-        let tail = block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit: 4,
-        }))
-        .expect("should finish bypassed stage")
-        .expect("should emit sync tail");
+        let tail = chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit: 4,
+            })
+            .await
+            .expect("should finish bypassed stage")
+            .expect("should emit sync tail");
         assert_eq!(tail, b"end");
         assert_eq!(
             calls.get(),
@@ -607,8 +613,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn async_eof_rejects_marker_removal_across_streamed_boundary() {
+    #[tokio::test]
+    async fn async_eof_rejects_marker_removal_across_streamed_boundary() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let mut chain = HtmlWithStreamingProcessors::from_stages(
@@ -632,38 +638,42 @@ mod tests {
         let services = noop_services();
         let deadline = StreamFinishDeadline::new(Duration::from_secs(1), false);
         let mut timer = None;
-        let tail = block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit: 64,
-        }))
-        .expect("should retain marker fallback")
-        .expect("should return EOF output");
+        let tail = chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit: 64,
+            })
+            .await
+            .expect("should retain marker fallback")
+            .expect("should return EOF output");
         assert_eq!(
             tail, b"EN",
             "should retain a marker completed across the earlier prefix"
         );
     }
 
-    fn finish_marker_stage(chain: &mut HtmlWithStreamingProcessors, limit: usize) -> Vec<u8> {
+    async fn finish_marker_stage(chain: &mut HtmlWithStreamingProcessors, limit: usize) -> Vec<u8> {
         let services = noop_services();
         let deadline = StreamFinishDeadline::new(Duration::from_secs(1), false);
         let mut timer = None;
-        block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit,
-        }))
-        .expect("should finish the marker-aware stage")
-        .expect("should return stage EOF output")
+        chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit,
+            })
+            .await
+            .expect("should finish the marker-aware stage")
+            .expect("should return stage EOF output")
     }
 
-    #[test]
-    fn async_eof_rejects_marker_creation_across_streamed_boundary() {
+    #[tokio::test]
+    async fn async_eof_rejects_marker_creation_across_streamed_boundary() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let mut chain = HtmlWithStreamingProcessors::from_stages(
@@ -686,15 +696,15 @@ mod tests {
         );
         chain.begin_finish().expect("should finish the parser");
         assert_eq!(
-            finish_marker_stage(&mut chain, 64),
+            finish_marker_stage(&mut chain, 64).await,
             b"ordinary",
             "should reject a candidate that creates a token across emitted output"
         );
         assert_eq!(calls.get(), 1, "should evaluate the candidate once");
     }
 
-    #[test]
-    fn async_eof_retained_output_preserves_a_marker_completed_at_eof() {
+    #[tokio::test]
+    async fn async_eof_retained_output_preserves_a_marker_completed_at_eof() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let mut chain = HtmlWithStreamingProcessors::from_stages(
@@ -717,15 +727,15 @@ mod tests {
         );
         chain.begin_finish().expect("should finish the parser");
         assert_eq!(
-            finish_marker_stage(&mut chain, 64),
+            finish_marker_stage(&mut chain, 64).await,
             b"TOKEN",
             "should retain the complete collected fallback when replacement removes its marker"
         );
         assert_eq!(calls.get(), 1, "should evaluate retained output once");
     }
 
-    #[test]
-    fn async_eof_overflow_replays_a_split_marker_and_skips_invalid_replacement() {
+    #[tokio::test]
+    async fn async_eof_overflow_replays_a_split_marker_and_skips_invalid_replacement() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let mut chain = HtmlWithStreamingProcessors::from_stages(
@@ -754,7 +764,7 @@ mod tests {
         );
         chain.begin_finish().expect("should finish the parser");
         assert_eq!(
-            finish_marker_stage(&mut chain, 4),
+            finish_marker_stage(&mut chain, 4).await,
             b"!",
             "should emit synchronous EOF after overflow"
         );
@@ -774,8 +784,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn async_eof_upstream_replacement_updates_downstream_marker_boundary() {
+    #[tokio::test]
+    async fn async_eof_upstream_replacement_updates_downstream_marker_boundary() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let mut chain = HtmlWithStreamingProcessors::from_stages(
@@ -800,12 +810,12 @@ mod tests {
         chain.set_finish_marker(Some(b"TOKEN"));
         chain.begin_finish().expect("should finish the parser");
         assert_eq!(
-            finish_marker_stage(&mut chain, 64),
+            finish_marker_stage(&mut chain, 64).await,
             b"TOK",
             "should accept upstream ordinary output"
         );
         assert_eq!(
-            finish_marker_stage(&mut chain, 64),
+            finish_marker_stage(&mut chain, 64).await,
             b"EN",
             "should preserve the downstream token completed from accepted upstream output"
         );
@@ -1328,8 +1338,8 @@ mod tests {
         assert!(observation.dropped.get(), "should release callback borrows");
     }
 
-    #[test]
-    fn async_eof_failed_later_stage_preserves_accepted_upstream_replacement() {
+    #[tokio::test]
+    async fn async_eof_failed_later_stage_preserves_accepted_upstream_replacement() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let upstream_calls = Rc::new(Cell::new(0));
         let observation = LeafObservation::default();
@@ -1367,15 +1377,17 @@ mod tests {
         let services = noop_services();
         let deadline = StreamFinishDeadline::new(Duration::from_secs(30), false);
         let mut timer = None;
-        let first = block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit: 64,
-        }))
-        .expect("should commit the upstream replacement")
-        .expect("should return the downstream stage's ready output");
+        let first = chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit: 64,
+            })
+            .await
+            .expect("should commit the upstream replacement")
+            .expect("should return the downstream stage's ready output");
         assert!(
             first.is_empty(),
             "should deliver accepted upstream bytes into downstream retention"
@@ -1386,15 +1398,17 @@ mod tests {
             0,
             "should preserve downstream EOF ordering"
         );
-        let output = block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit: 64,
-        }))
-        .expect("should retain downstream fallback on optional failure")
-        .expect("should release downstream retained output");
+        let output = chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit: 64,
+            })
+            .await
+            .expect("should retain downstream fallback on optional failure")
+            .expect("should release downstream retained output");
         assert_eq!(
             output, b"pageacceptedtail",
             "should retain accepted upstream output while discarding the later candidate"
@@ -1466,8 +1480,8 @@ mod tests {
         assert!(observation.dropped.get(), "should release callback borrows");
     }
 
-    #[test]
-    fn async_eof_oversized_streaming_fallback_skips_io_without_truncation_or_copy() {
+    #[tokio::test]
+    async fn async_eof_oversized_streaming_fallback_skips_io_without_truncation_or_copy() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let observation = LeafObservation::default();
@@ -1491,15 +1505,17 @@ mod tests {
         let services = noop_services();
         let deadline = StreamFinishDeadline::new(Duration::from_secs(30), false);
         let mut timer = None;
-        let output = block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit: 64,
-        }))
-        .expect("should deliver an oversized synchronous tail")
-        .expect("should return the complete tail");
+        let output = chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit: 64,
+            })
+            .await
+            .expect("should deliver an oversized synchronous tail")
+            .expect("should return the complete tail");
         assert_eq!(
             output.as_slice(),
             &[b'x'; 65],
@@ -1518,8 +1534,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn async_eof_small_chunks_keep_a_bounded_marker_suffix() {
+    #[tokio::test]
+    async fn async_eof_small_chunks_keep_a_bounded_marker_suffix() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let mut chain = HtmlWithStreamingProcessors::from_stages(
@@ -1552,15 +1568,15 @@ mod tests {
         );
         chain.begin_finish().expect("should finish the parser");
         assert_eq!(
-            finish_marker_stage(&mut chain, 64),
+            finish_marker_stage(&mut chain, 64).await,
             b"EN",
             "should reject removal of a marker completed after trimmed history"
         );
         assert_eq!(calls.get(), 1, "should evaluate the candidate once");
     }
 
-    #[test]
-    fn async_eof_single_byte_marker_rejects_creation_and_removal() {
+    #[tokio::test]
+    async fn async_eof_single_byte_marker_rejects_creation_and_removal() {
         for (tail, replacement) in [
             (b"|".as_slice(), b"wrong".as_slice()),
             (b"tail".as_slice(), b"|".as_slice()),
@@ -1589,15 +1605,17 @@ mod tests {
             let services = noop_services();
             let deadline = StreamFinishDeadline::new(Duration::from_secs(30), false);
             let mut timer = None;
-            let output = block_on(chain.finish_next(HtmlFinishContext {
-                response_status: StatusCode::OK,
-                services: &services,
-                deadline: &deadline,
-                timer: &mut timer,
-                limit: 64,
-            }))
-            .expect("should retain output after invalid marker replacement")
-            .expect("should return the fallback tail");
+            let output = chain
+                .finish_next(HtmlFinishContext {
+                    response_status: StatusCode::OK,
+                    services: &services,
+                    deadline: &deadline,
+                    timer: &mut timer,
+                    limit: 64,
+                })
+                .await
+                .expect("should retain output after invalid marker replacement")
+                .expect("should return the fallback tail");
             assert_eq!(
                 output, tail,
                 "should reject changing single-byte marker count"
@@ -1641,8 +1659,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn async_eof_exact_retention_and_replacement_cap_succeed_at_eof() {
+    #[tokio::test]
+    async fn async_eof_exact_retention_and_replacement_cap_succeed_at_eof() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let calls = Rc::new(Cell::new(0));
         let observation = LeafObservation::default();
@@ -1673,15 +1691,17 @@ mod tests {
         let services = noop_services();
         let deadline = StreamFinishDeadline::new(Duration::from_secs(30), false);
         let mut timer = None;
-        let output = block_on(chain.finish_next(HtmlFinishContext {
-            response_status: StatusCode::OK,
-            services: &services,
-            deadline: &deadline,
-            timer: &mut timer,
-            limit: 12,
-        }))
-        .expect("should accept exact-cap EOF completion")
-        .expect("should return retained output through its replacement");
+        let output = chain
+            .finish_next(HtmlFinishContext {
+                response_status: StatusCode::OK,
+                services: &services,
+                deadline: &deadline,
+                timer: &mut timer,
+                limit: 12,
+            })
+            .await
+            .expect("should accept exact-cap EOF completion")
+            .expect("should return retained output through its replacement");
         assert_eq!(
             output, b"pagemoretail",
             "should include the whole retained output"
