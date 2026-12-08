@@ -1,4 +1,5 @@
 name: Stock celld record integration
+# Temporary CI filter check; this branch is never merged.
 
 on:
   pull_request:
