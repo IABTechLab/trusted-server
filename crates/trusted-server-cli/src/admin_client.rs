@@ -221,10 +221,6 @@ mod tests {
                 "should refuse remote plaintext transport: {service}"
             );
         }
-    }
-
-    #[test]
-    fn service_urls_cannot_redirect_the_admin_path_or_embed_credentials() {
         for service in [
             "not a URL",
             "https://example.com/path",
