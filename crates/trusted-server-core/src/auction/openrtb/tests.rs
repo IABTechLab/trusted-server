@@ -1939,11 +1939,15 @@ async fn prebid_endpoint_normalization_reaches_generic_execution_and_preserves_c
             json!({}),
             configured_endpoint,
         ))
-        .expect("should compile Prebid Server endpoint");
+        .unwrap_or_else(|err| {
+            panic!("{configured_endpoint}: should compile Prebid Server endpoint, got {err:?}")
+        });
         let inbound = Request::builder()
             .uri("https://publisher.example/auction")
             .body(EdgeBody::empty())
-            .expect("should build inbound request");
+            .unwrap_or_else(|err| {
+                panic!("{configured_endpoint}: should build inbound request, got {err:?}")
+            });
         let routed = route_auction(canonical_parity_auction_request(), &inbound, &plan, None);
 
         let (response, client) = execute_through_provider(
@@ -1954,23 +1958,33 @@ async fn prebid_endpoint_normalization_reaches_generic_execution_and_preserves_c
         .await;
 
         let sent = client.requests();
-        assert_eq!(sent.len(), 1, "should send exactly one request");
+        assert_eq!(
+            sent.len(),
+            1,
+            "{configured_endpoint}: should send exactly one request"
+        );
         assert_eq!(
             response.provider, "fictional-provider",
-            "should parse the provider response"
+            "{configured_endpoint}: should parse the provider response"
         );
         assert_eq!(
             (sent[0].method.as_str(), sent[0].uri.to_string()),
-            ("POST", expected_endpoint.to_owned())
+            ("POST", expected_endpoint.to_owned()),
+            "{configured_endpoint}: should post to the expected endpoint"
         );
-        assert_eq!(sent[0].host_authority, "pbs.example");
-        let body: Value =
-            serde_json::from_slice(&sent[0].body).expect("should parse recorded body");
+        assert_eq!(
+            sent[0].host_authority, "pbs.example",
+            "{configured_endpoint}: should send to the configured authority"
+        );
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap_or_else(|err| {
+            panic!("{configured_endpoint}: should parse recorded body, got {err:?}")
+        });
         assert!(
             !body
                 .as_object()
-                .expect("should serialize an object")
-                .is_empty()
+                .unwrap_or_else(|| panic!("{configured_endpoint}: should serialize an object"))
+                .is_empty(),
+            "{configured_endpoint}: should send a nonempty request body"
         );
     }
 }

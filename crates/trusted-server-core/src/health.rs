@@ -218,37 +218,43 @@ mod tests {
                         .method(method.clone())
                         .uri(path)
                         .body(Body::empty())
-                        .expect("should build failed-router request"),
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "{method} {path}: should build failed-router request, got {err:?}"
+                            )
+                        }),
                 )
                 .await
-                .expect("should serve failed-router response");
+                .unwrap_or_else(|err| {
+                    panic!("{method} {path}: should serve failed-router response, got {err:?}")
+                });
             assert_eq!(
                 response.status().as_u16(),
                 status,
-                "should preserve method policy for {method} {path}"
+                "{method} {path}: should preserve method policy"
             );
             if status != 405 {
                 assert!(
                     response.extensions().get::<OperationalResponse>().is_some(),
-                    "should mark fixed response terminal"
+                    "{method} {path}: should mark fixed response terminal"
                 );
                 assert_eq!(
                     response.headers()[header::CACHE_CONTROL],
                     "no-store",
-                    "should prevent caching"
+                    "{method} {path}: should prevent caching"
                 );
                 assert!(
                     !response.headers().contains_key(header::SET_COOKIE),
-                    "should omit cookies"
+                    "{method} {path}: should omit cookies"
                 );
                 assert_eq!(
                     response
                         .into_body()
                         .into_bytes()
-                        .expect("should read fixed body")
+                        .unwrap_or_else(|| panic!("{method} {path}: should read fixed body"))
                         .as_ref(),
                     body.as_bytes(),
-                    "should preserve exact body"
+                    "{method} {path}: should preserve exact body"
                 );
             }
         }
@@ -313,26 +319,31 @@ mod tests {
                         .method(method.clone())
                         .uri(path)
                         .body(Body::empty())
-                        .expect("should build request");
+                        .unwrap_or_else(|err| {
+                            panic!("{state:?}, {method} {path}: should build request, got {err:?}")
+                        });
                     let Err(response) = run_pre_dispatch_hook(hook, request).await else {
-                        panic!("should intercept probe");
+                        panic!("{state:?}, {method} {path}: should intercept probe");
                     };
                     let ready = live || state == StartupState::Ready;
                     assert_eq!(
                         response.status().as_u16(),
                         if ready { 200 } else { 503 },
-                        "should report startup outcome"
+                        "{state:?}, {method} {path}: should report startup outcome"
                     );
                     assert_eq!(
                         response.headers()[header::CACHE_CONTROL],
                         "no-store",
-                        "should disable caching"
+                        "{state:?}, {method} {path}: should disable caching"
                     );
                     assert!(
                         response.extensions().get::<OperationalResponse>().is_some(),
-                        "should mark terminal response"
+                        "{state:?}, {method} {path}: should mark terminal response"
                     );
-                    let body = response.into_body().into_bytes().expect("should read body");
+                    let body = response
+                        .into_body()
+                        .into_bytes()
+                        .unwrap_or_else(|| panic!("{state:?}, {method} {path}: should read body"));
                     let expected = if method == Method::HEAD {
                         ""
                     } else if live {
@@ -345,7 +356,7 @@ mod tests {
                     assert_eq!(
                         body.as_ref(),
                         expected.as_bytes(),
-                        "should serve exact body"
+                        "{state:?}, {method} {path}: should serve exact body"
                     );
                 }
             }

@@ -1453,16 +1453,16 @@ mod tests {
                             ),
                         )
                         .await
-                        .expect("should pass through encoded responses regardless of size");
+                        .unwrap_or_else(|err| panic!("{content_type}, encodings={encodings:?}, oversized={oversized}: should pass through encoded responses regardless of size, got {err:?}"));
 
                     assert!(
                         response.body().is_stream(),
-                        "should leave encoded response bodies streaming"
+                        "{content_type}, encodings={encodings:?}, oversized={oversized}: should leave encoded response bodies streaming"
                     );
                     assert_eq!(
                         cdn.reads(),
                         0,
-                        "should not read encoded bodies for rewriting"
+                        "{content_type}, encodings={encodings:?}, oversized={oversized}: should not read encoded bodies for rewriting"
                     );
                     let returned_encodings: Vec<_> = response
                         .headers()
@@ -1474,27 +1474,27 @@ mod tests {
                         encodings.iter().map(|value| value.as_bytes()).collect();
                     assert_eq!(
                         returned_encodings, expected_encodings,
-                        "should preserve Content-Encoding {encodings:?} on pass-through"
+                        "{content_type}, encodings={encodings:?}, oversized={oversized}: should preserve Content-Encoding on pass-through"
                     );
                     assert_eq!(
                         get_header_str(&response, header::CACHE_CONTROL),
                         Some("no-store"),
-                        "should preserve upstream cache policy for {encodings:?}"
+                        "{content_type}, encodings={encodings:?}, oversized={oversized}: should preserve upstream cache policy"
                     );
                     assert_eq!(
                         get_header_str(&response, header::VARY),
                         Some("Accept-Encoding, Origin"),
-                        "should preserve upstream Vary for {encodings:?}"
+                        "{content_type}, encodings={encodings:?}, oversized={oversized}: should preserve upstream Vary"
                     );
                     assert_eq!(
                         response
                             .into_body()
                             .into_bytes_bounded(MAX_REWRITE_BODY_SIZE as usize + 1)
                             .await
-                            .expect("should collect unchanged encoded bytes")
+                            .unwrap_or_else(|err| panic!("{content_type}, encodings={encodings:?}, oversized={oversized}: should collect unchanged encoded bytes, got {err:?}"))
                             .as_ref(),
                         bytes,
-                        "should not alter encoded bytes even if they are valid UTF-8"
+                        "{content_type}, encodings={encodings:?}, oversized={oversized}: should not alter encoded bytes even if they are valid UTF-8"
                     );
                 }
             }
@@ -1540,20 +1540,20 @@ mod tests {
                         ),
                     )
                     .await
-                    .expect("should rewrite explicitly identity-encoded responses");
+                    .unwrap_or_else(|err| panic!("{content_type}, encoding={encoding:?}: should rewrite explicitly identity-encoded responses, got {err:?}"));
 
                 assert!(
                     response.headers().get(header::CONTENT_ENCODING).is_none(),
-                    "should drop {encoding:?} Content-Encoding after rewriting"
+                    "{content_type}, encoding={encoding:?}: should drop Content-Encoding after rewriting"
                 );
                 assert!(
                     cdn.reads() > 0,
-                    "should collect {encoding:?} bodies for rewriting"
+                    "{content_type}, encoding={encoding:?}: should collect bodies for rewriting"
                 );
                 assert_eq!(
                     take_body_bytes(response),
                     expected,
-                    "should rewrite identity content regardless of casing and whitespace"
+                    "{content_type}, encoding={encoding:?}: should rewrite identity content regardless of casing and whitespace"
                 );
             }
         }
@@ -1630,39 +1630,43 @@ mod tests {
                         .await;
 
                     if extra_bytes == 0 {
-                        let response = result.expect("should accept exactly 5 MiB");
+                        let response = result.unwrap_or_else(|err| panic!("{content_type}, declared_length={declared_length:?}, extra_bytes={extra_bytes}: should accept exactly 5 MiB, got {err:?}"));
                         assert!(
                             response.headers().get(header::CONTENT_LENGTH).is_none(),
-                            "should remove the advisory length after rewriting"
+                            "{content_type}, declared_length={declared_length:?}, extra_bytes={extra_bytes}: should remove the advisory length after rewriting"
                         );
                         assert_eq!(
                             take_body_bytes(response).len(),
                             limit,
-                            "should retain the entire body at the limit"
+                            "{content_type}, declared_length={declared_length:?}, extra_bytes={extra_bytes}: should retain the entire body at the limit"
                         );
                     } else {
-                        let error = result.expect_err("should reject an oversized streamed body");
+                        let Err(error) = result else {
+                            panic!(
+                                "{content_type}, declared_length={declared_length:?}, extra_bytes={extra_bytes}: should reject an oversized streamed body"
+                            );
+                        };
                         assert_eq!(
                             error.current_context().status_code(),
                             StatusCode::BAD_GATEWAY,
-                            "should report upstream overflow as 502"
+                            "{content_type}, declared_length={declared_length:?}, extra_bytes={extra_bytes}: should report upstream overflow as 502"
                         );
                         assert!(
                             matches!(error.current_context(), TrustedServerError::Integration { integration, .. } if integration == SOURCEPOINT_INTEGRATION_ID),
-                            "should identify Sourcepoint response overflow"
+                            "{content_type}, declared_length={declared_length:?}, extra_bytes={extra_bytes}: should identify Sourcepoint response overflow"
                         );
                         assert!(
                             matches!(
                                 error.downcast_ref::<EdgeError>(),
                                 Some(EdgeError::ResponseTooLarge { .. })
                             ),
-                            "should carry EdgeZero's response-limit error"
+                            "{content_type}, declared_length={declared_length:?}, extra_bytes={extra_bytes}: should carry EdgeZero's response-limit error"
                         );
                     }
                     assert_eq!(
                         cdn.reads(),
                         limit / TEST_CHUNK_SIZE + 1,
-                        "should stop at EOF or the first overflowing chunk without draining the stream"
+                        "{content_type}, declared_length={declared_length:?}, extra_bytes={extra_bytes}: should stop at EOF or the first overflowing chunk without draining the stream"
                     );
                 }
             }
@@ -1698,22 +1702,26 @@ mod tests {
                     ),
                 )
                 .await
-                .expect("should pass through a declared oversized response");
+                .unwrap_or_else(|err| panic!("{content_type}: should pass through a declared oversized response, got {err:?}"));
 
             assert!(
                 response.body().is_stream(),
-                "should retain the original stream"
+                "{content_type}: should retain the original stream"
             );
-            assert_eq!(cdn.reads(), 0, "should not poll a declared oversized body");
+            assert_eq!(
+                cdn.reads(),
+                0,
+                "{content_type}: should not poll a declared oversized body"
+            );
             assert_eq!(
                 get_header_str(&response, header::CONTENT_LENGTH),
                 Some(length.as_str()),
-                "should preserve the pass-through length"
+                "{content_type}: should preserve the pass-through length"
             );
             assert_eq!(
                 get_header_str(&response, header::CACHE_CONTROL),
                 Some("no-store"),
-                "should preserve upstream cache policy"
+                "{content_type}: should preserve upstream cache policy"
             );
         }
     }
@@ -1761,35 +1769,39 @@ mod tests {
             let response = integration
                 .handle(&settings, &cdn.services(), request)
                 .await
-                .expect("should pass through an ineligible response");
+                .unwrap_or_else(|err| panic!("{method} {status} {content_type}, rewrite_sdk={rewrite_sdk}: should pass through an ineligible response, got {err:?}"));
 
             // EdgeZero drops a HEAD body before the response reaches the proxy.
             if method != Method::HEAD {
                 assert!(
                     response.body().is_stream(),
-                    "should leave ineligible bodies streaming"
+                    "{method} {status} {content_type}, rewrite_sdk={rewrite_sdk}: should leave ineligible bodies streaming"
                 );
             }
-            assert_eq!(cdn.reads(), 0, "should not poll an ineligible body");
+            assert_eq!(
+                cdn.reads(),
+                0,
+                "{method} {status} {content_type}, rewrite_sdk={rewrite_sdk}: should not poll an ineligible body"
+            );
             assert_eq!(
                 get_header_str(&response, header::CONTENT_ENCODING),
                 Some("identity"),
-                "should preserve pass-through encoding"
+                "{method} {status} {content_type}, rewrite_sdk={rewrite_sdk}: should preserve pass-through encoding"
             );
             assert_eq!(
                 get_header_str(&response, header::CACHE_CONTROL),
                 Some("no-store"),
-                "should preserve pass-through cache policy"
+                "{method} {status} {content_type}, rewrite_sdk={rewrite_sdk}: should preserve pass-through cache policy"
             );
             assert_eq!(
                 response
                     .into_body()
                     .into_bytes_bounded(1024)
                     .await
-                    .expect("should collect pass-through body")
+                    .unwrap_or_else(|err| panic!("{method} {status} {content_type}, rewrite_sdk={rewrite_sdk}: should collect pass-through body, got {err:?}"))
                     .as_ref(),
                 expected_body,
-                "should preserve pass-through bytes or omit them for HEAD"
+                "{method} {status} {content_type}, rewrite_sdk={rewrite_sdk}: should preserve pass-through bytes or omit them for HEAD"
             );
             assert_eq!(
                 cdn.requests()[0]
@@ -1797,7 +1809,7 @@ mod tests {
                     .get(header::ACCEPT_ENCODING)
                     .and_then(|value| value.to_str().ok()),
                 Some("gzip, br"),
-                "should forward the client's encoding for non-script paths"
+                "{method} {status} {content_type}, rewrite_sdk={rewrite_sdk}: should forward the client's encoding for non-script paths"
             );
         }
     }
@@ -1836,35 +1848,37 @@ mod tests {
                     ),
                 )
                 .await
-                .expect("should rewrite the response");
+                .unwrap_or_else(|err| {
+                    panic!("has_length={has_length}: should rewrite the response, got {err:?}")
+                });
 
             assert!(
                 response.headers().get(header::CONTENT_LENGTH).is_none(),
-                "should not forward a stale upstream length"
+                "has_length={has_length}: should not forward a stale upstream length"
             );
             assert!(
                 response.headers().get(header::CONTENT_ENCODING).is_none(),
-                "should remove upstream encoding after rewriting"
+                "has_length={has_length}: should remove upstream encoding after rewriting"
             );
             assert_eq!(
                 get_header_str(&response, header::VARY),
                 Some("Origin"),
-                "should remove only Accept-Encoding from Vary"
+                "has_length={has_length}: should remove only Accept-Encoding from Vary"
             );
             assert_eq!(
                 get_header_str(&response, header::CACHE_CONTROL),
                 Some("public, max-age=3600"),
-                "should retain the static JavaScript cache policy"
+                "has_length={has_length}: should retain the static JavaScript cache policy"
             );
             assert_eq!(
                 get_header_str(&response, header::CONTENT_TYPE),
                 Some("application/javascript; charset=utf-8"),
-                "should identify rewritten JavaScript"
+                "has_length={has_length}: should identify rewritten JavaScript"
             );
             assert_eq!(
                 take_body_bytes(response),
                 br#"var api="/integrations/sourcepoint/cdn/consent/tcfv2";"#,
-                "should rewrite with either header state"
+                "has_length={has_length}: should rewrite with either header state"
             );
         }
     }

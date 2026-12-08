@@ -4812,7 +4812,7 @@ mod tests {
             );
             assert!(
                 cookies.iter().all(|cookie| !cookie.starts_with("ts-ec=;")),
-                "missing EC cookie should not add an EC-cookie expiry"
+                "{case}: missing EC cookie should not add an EC-cookie expiry"
             );
         }
     }

@@ -3020,24 +3020,27 @@ mod tests {
             )
             .await;
             if has_location && !filtered {
-                assert!(result.is_err(), "should reject retained terminal Location");
+                assert!(
+                    result.is_err(),
+                    "has_location={has_location}, filtered={filtered}: should reject retained terminal Location"
+                );
             } else {
                 let response =
-                    result.expect("should preserve a normalized headerless terminal response");
+                    result.unwrap_or_else(|err| panic!("has_location={has_location}, filtered={filtered}: should preserve a normalized headerless terminal response, got {err:?}"));
                 assert_eq!(
                     response.status(),
                     StatusCode::USE_PROXY,
-                    "should retain the headerless status"
+                    "has_location={has_location}, filtered={filtered}: should retain the headerless status"
                 );
                 assert!(
                     !response.headers().contains_key(header::LOCATION),
-                    "should never expose a filtered Location"
+                    "has_location={has_location}, filtered={filtered}: should never expose a filtered Location"
                 );
             }
             assert_eq!(
                 client.requests().len(),
                 1,
-                "should not follow a non-followable status"
+                "has_location={has_location}, filtered={filtered}: should not follow a non-followable status"
             );
         }
     }
