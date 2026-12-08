@@ -1018,24 +1018,37 @@ mod tests {
     }
 
     #[test]
-    fn enabled_unknown_kind_fails_the_build() {
-        let mut settings = create_test_settings();
-        settings.ec.identity_providers = vec![
-            toml::from_str(
-                "id = \"p\"\nkind = \"missing\"\nendpoint = \"https://ids.example.com/\"\nsources = [\"ids.example.com\"]",
-            )
-            .expect("should parse"),
-        ];
+    fn enabled_unknown_kind_fails_runtime_and_deploy_validation() {
+        for (case, deploy, id, source) in [
+            ("runtime build", false, "p", "ids.example.com"),
+            ("deploy validation", true, "missing", "criteo.com"),
+        ] {
+            let mut settings = if deploy {
+                settings_with_cookie_providers("page", "page")
+            } else {
+                create_test_settings()
+            };
+            settings.ec.identity_providers.push(
+                toml::from_str(&format!("id = {id:?}\nkind = \"missing\"\nendpoint = \"https://ids.example.com/\"\nsources = [{source:?}]"))
+                    .expect("should parse unregistered provider"),
+            );
 
-        let Err(error) = build_coordinator(&settings) else {
-            panic!("should fail instead of skipping an enabled provider of an unknown kind");
-        };
+            let result = if deploy {
+                validate_providers(&settings)
+            } else {
+                build_coordinator(&settings).map(|_| ())
+            };
+            let error = result.expect_err("should reject enabled provider whose kind is missing");
 
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("`p`") && message.contains("missing"),
-            "should name the provider and its unregistered kind: {message}"
-        );
+            assert!(
+                matches!(error.current_context(), ProviderConfigError::Invalid),
+                "{case}: should classify configuration error"
+            );
+            assert!(error.frames().filter_map(|frame| frame.downcast_ref::<TrustedServerError>()).any(|cause| matches!(
+                cause, TrustedServerError::Configuration { message }
+                if message.contains(&format!("`{id}`")) && message.contains("kind `missing`") && message.contains("which this build does not include")
+            )), "{case}: should name provider and unregistered kind: {error:?}");
+        }
     }
 
     fn settings_with_cookie_providers(sharedid_collect: &str, criteo_collect: &str) -> Settings {
@@ -1306,23 +1319,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_providers_rejects_an_enabled_unregistered_kind() {
-        let mut settings = settings_with_cookie_providers("page", "page");
-        settings.ec.identity_providers.push(
-            toml::from_str("id = \"missing\"\nkind = \"missing\"\nsources = [\"criteo.com\"]")
-                .expect("should parse provider"),
-        );
-
-        let error = validate_providers(&settings)
-            .expect_err("should refuse an enabled provider whose kind is not registered");
-
-        assert!(
-            format!("{error:?}").contains("which this build does not include"),
-            "should name the unregistered kind: {error:?}"
-        );
-    }
-
-    #[test]
     fn validate_providers_accepts_partner_tokens_that_are_still_key_names() {
         let mut settings = settings_with_cookie_providers("page", "page");
         settings.ec.partners[0] = toml::from_str(
@@ -1423,47 +1419,55 @@ mod tests {
     }
 
     #[test]
-    fn partner_registry_marks_sources_excluded_where_gdpr_applies() {
-        // Arrange: a disabled `uid2` provider still stored UIDs, and
-        // `liveintent` resolves UID2 next to its own source.
-        let mut settings = settings_with_cookie_providers("page", "page");
-        for source in ["uidapi.com", "liveintent.example.com"] {
-            settings.ec.partners.push(
-                toml::from_str(&format!(
-                    "name = \"{source}\"\nsource_domain = \"{source}\"\nbidstream_enabled = true"
-                ))
-                .expect("should parse partner"),
-            );
+    fn partner_registry_marks_uid2_sources_excluded_where_gdpr_applies() {
+        for (case, uid2_source, standalone) in [
+            (
+                "default sources with disabled UID2 provider",
+                "uidapi.com",
+                true,
+            ),
+            ("normalized LiveIntent UID2 source", "UIDAPI.COM.", false),
+        ] {
+            let mut settings = settings_with_cookie_providers("page", "page");
+            for source in ["uidapi.com", "liveintent.example.com"] {
+                settings.ec.partners.push(
+                    toml::from_str(&format!(
+                        "name = {source:?}\nsource_domain = {source:?}\nbidstream_enabled = true"
+                    ))
+                    .expect("should parse partner"),
+                );
+            }
+            if standalone {
+                settings.ec.identity_providers.push(toml::from_str(
+                    "id = \"uid2\"\nkind = \"uid2\"\nenabled = false\nsources = [\"uidapi.com\"]",
+                ).expect("should parse UID2"));
+            }
+            let sources = if standalone {
+                format!("[\"liveintent.example.com\", {uid2_source:?}]")
+            } else {
+                format!("[{uid2_source:?}]")
+            };
+            settings.ec.identity_providers.push(toml::from_str(&format!(
+                "id = \"liveintent\"\nkind = \"liveintent\"\nenabled = false\nsources = {sources}",
+            )).expect("should parse LiveIntent"));
+
+            let registry = partner_registry(&settings.ec).expect("should build partner registry");
+
+            for (source, excluded) in [
+                ("uidapi.com", true),
+                ("liveintent.example.com", false),
+                ("pubcid.org", false),
+            ] {
+                assert_eq!(
+                    registry
+                        .get(source)
+                        .expect("should have configured partner")
+                        .excluded_where_gdpr_applies,
+                    excluded,
+                    "{case}: should apply GDPR exclusion only to UID2 source {source}"
+                );
+            }
         }
-        settings.ec.identity_providers.push(
-            toml::from_str(
-                "id = \"uid2\"\nkind = \"uid2\"\nenabled = false\nsources = [\"uidapi.com\"]",
-            )
-            .expect("should parse uid2"),
-        );
-        settings.ec.identity_providers.push(
-            toml::from_str(
-                "id = \"liveintent\"\nkind = \"liveintent\"\nenabled = false\n\
-                 sources = [\"liveintent.example.com\", \"uidapi.com\"]",
-            )
-            .expect("should parse liveintent"),
-        );
-
-        // Act
-        let registry = partner_registry(&settings.ec).expect("should build partner registry");
-
-        // Assert
-        let excluded = |source: &str| {
-            registry
-                .get(source)
-                .is_some_and(|partner| partner.excluded_where_gdpr_applies)
-        };
-        assert!(excluded("uidapi.com"), "should mark the UID2 source");
-        assert!(
-            !excluded("liveintent.example.com"),
-            "should not mark LiveIntent's own source"
-        );
-        assert!(!excluded("pubcid.org"), "should not mark other sources");
     }
 
     #[test]
@@ -1494,37 +1498,6 @@ mod tests {
                 "{case}: should choose the expected lifetime override"
             );
         }
-    }
-
-    #[test]
-    fn partner_registry_marks_a_liveintent_uid2_source_spelled_differently() {
-        // Arrange: `liveintent` names the UID2 source in upper case with a
-        // trailing dot, which building the provider accepts.
-        let mut settings = settings_with_cookie_providers("page", "page");
-        settings.ec.partners.push(
-            toml::from_str(
-                "name = \"uidapi.com\"\nsource_domain = \"uidapi.com\"\nbidstream_enabled = true",
-            )
-            .expect("should parse partner"),
-        );
-        settings.ec.identity_providers.push(
-            toml::from_str(
-                "id = \"liveintent\"\nkind = \"liveintent\"\nenabled = false\n\
-                 sources = [\"UIDAPI.COM.\"]",
-            )
-            .expect("should parse liveintent"),
-        );
-
-        // Act
-        let registry = partner_registry(&settings.ec).expect("should build partner registry");
-
-        // Assert
-        assert!(
-            registry
-                .get("uidapi.com")
-                .is_some_and(|partner| partner.excluded_where_gdpr_applies),
-            "should mark the UID2 source despite its spelling"
-        );
     }
 
     #[test]
