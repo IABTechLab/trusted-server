@@ -1,16 +1,3 @@
-export async function waitForExpect(assertion: () => void, timeout = 200): Promise<void> {
-  const start = Date.now();
-  for (;;) {
-    try {
-      assertion();
-      return;
-    } catch (err) {
-      if (Date.now() - start >= timeout) throw err;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
-
 export const FIRST_PARTY_CLICK =
   '/first-party/click?tsurl=https%3A%2F%2Fexample.com%2Flanding&foo=1&tstoken=token123';
 export const MUTATED_CLICK = 'https://example.com/landing?bar=2';
