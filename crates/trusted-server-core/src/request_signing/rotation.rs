@@ -342,13 +342,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use error_stack::Report;
-    use futures::executor::block_on;
 
     use crate::platform::test_support::build_services_with_config_and_secret;
     use crate::platform::{
         PlatformConfigStore, PlatformError, PlatformSecretStore, StoreId, StoreName,
     };
-    use crate::request_signing::Keypair;
 
     use super::*;
 
@@ -356,9 +354,12 @@ mod tests {
     // Spy stores: record put/create/delete calls, serve preset get values
     // ---------------------------------------------------------------------------
 
+    type OperationLog = Arc<Mutex<Vec<&'static str>>>;
+
     #[derive(Clone)]
     struct SpyConfigStore {
         inner: Arc<SpyConfigStoreInner>,
+        operations: Option<OperationLog>,
     }
 
     struct SpyConfigStoreInner {
@@ -372,6 +373,7 @@ mod tests {
     impl SpyConfigStore {
         fn new(initial: HashMap<String, String>) -> Self {
             Self {
+                operations: None,
                 inner: Arc::new(SpyConfigStoreInner {
                     data: Mutex::new(initial),
                     puts: Mutex::new(vec![]),
@@ -385,6 +387,7 @@ mod tests {
         /// returns an error. Use `n = 0` to fail immediately.
         fn with_put_failure_after(n: usize) -> Self {
             Self {
+                operations: None,
                 inner: Arc::new(SpyConfigStoreInner {
                     data: Mutex::new(HashMap::new()),
                     puts: Mutex::new(vec![]),
@@ -432,6 +435,12 @@ mod tests {
             if remaining != usize::MAX {
                 self.inner.fail_after_n_puts.fetch_sub(1, Ordering::SeqCst);
             }
+            if let Some(operations) = &self.operations {
+                operations
+                    .lock()
+                    .expect("should lock operations")
+                    .push("write active kids");
+            }
             self.inner.puts.lock().expect("should lock puts").push((
                 store_id.to_string(),
                 key.to_owned(),
@@ -446,6 +455,12 @@ mod tests {
         }
 
         async fn delete(&self, store_id: &StoreId, key: &str) -> Result<(), Report<PlatformError>> {
+            if let Some(operations) = &self.operations {
+                operations
+                    .lock()
+                    .expect("should lock operations")
+                    .push("delete public JWK");
+            }
             self.inner
                 .deletes
                 .lock()
@@ -463,6 +478,7 @@ mod tests {
     #[derive(Clone)]
     struct SpySecretStore {
         inner: Arc<SpySecretStoreInner>,
+        operations: Option<OperationLog>,
     }
 
     struct SpySecretStoreInner {
@@ -475,6 +491,7 @@ mod tests {
     impl SpySecretStore {
         fn new() -> Self {
             Self {
+                operations: None,
                 inner: Arc::new(SpySecretStoreInner {
                     creates: Mutex::new(vec![]),
                     deletes: Mutex::new(vec![]),
@@ -487,6 +504,7 @@ mod tests {
         /// returns an error. Use `n = 0` to fail immediately.
         fn with_create_failure_after(n: usize) -> Self {
             Self {
+                operations: None,
                 inner: Arc::new(SpySecretStoreInner {
                     creates: Mutex::new(vec![]),
                     deletes: Mutex::new(vec![]),
@@ -546,6 +564,12 @@ mod tests {
             store_id: &StoreId,
             name: &str,
         ) -> Result<(), Report<PlatformError>> {
+            if let Some(operations) = &self.operations {
+                operations
+                    .lock()
+                    .expect("should lock operations")
+                    .push("delete private key");
+            }
             self.inner
                 .deletes
                 .lock()
@@ -562,36 +586,28 @@ mod tests {
     #[test]
     fn generate_date_based_kid_has_correct_format() {
         let kid = generate_date_based_kid();
-        assert!(kid.starts_with("ts-"), "should start with 'ts-'");
-        assert!(kid.len() >= 13, "should be at least 13 characters");
-        let parts: Vec<&str> = kid.split('-').collect();
-        assert_eq!(parts.len(), 4, "should have 4 dash-separated parts");
-        assert_eq!(parts[0], "ts", "first part should be 'ts'");
-    }
-
-    #[test]
-    fn new_is_infallible_and_stores_ids() {
-        let manager = KeyRotationManager::new("cfg-store-123", "sec-store-456");
+        let date = kid
+            .strip_prefix("ts-")
+            .expect("should include the ts- prefix");
+        let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .expect("should include a valid date");
         assert_eq!(
-            manager.config_store_id.as_ref(),
-            "cfg-store-123",
-            "should store config_store_id"
-        );
-        assert_eq!(
-            manager.secret_store_id.as_ref(),
-            "sec-store-456",
-            "should store secret_store_id"
+            kid,
+            format!("ts-{}", date.format("%Y-%m-%d")),
+            "should use the full YYYY-MM-DD spelling"
         );
     }
 
-    #[test]
-    fn rotate_key_stores_private_key_via_secret_store_create() {
+    #[tokio::test]
+    async fn rotate_key_stores_private_key_via_secret_store_create() {
         let config_store = SpyConfigStore::new(HashMap::new());
         let secret_store = SpySecretStore::new();
         let services = build_services_with_config_and_secret(config_store, secret_store);
 
         let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let result = block_on(manager.rotate_key(&services, Some("new-kid".to_owned())));
+        let result = manager
+            .rotate_key(&services, Some("new-kid".to_owned()))
+            .await;
 
         assert!(result.is_ok(), "should succeed when stores accept writes");
         let rotation = result.expect("should produce rotation result");
@@ -602,59 +618,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rotate_key_preserves_existing_active_kids() {
-        let mut data = HashMap::new();
-        data.insert("current-kid".to_owned(), "kid-b".to_owned());
-        data.insert("active-kids".to_owned(), "kid-a, kid-b".to_owned());
-
-        let config_store = SpyConfigStore::new(data);
-        let secret_store = SpySecretStore::new();
-        let services = build_services_with_config_and_secret(config_store, secret_store);
-
-        let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let rotation = block_on(manager.rotate_key(&services, Some("kid-c".to_owned())))
-            .expect("should rotate key successfully");
-
-        assert_eq!(
-            rotation.active_kids,
-            vec!["kid-a".to_owned(), "kid-b".to_owned(), "kid-c".to_owned()],
-            "should preserve previously active keys and append the new kid"
-        );
-
-        let active_kids = manager
-            .list_active_keys(&services)
-            .expect("should read back updated active kids");
-        assert_eq!(
-            active_kids,
-            vec!["kid-a".to_owned(), "kid-b".to_owned(), "kid-c".to_owned()],
-            "should store the full active kid list after rotation"
-        );
+    #[tokio::test]
+    async fn rotate_key_keeps_only_the_previously_active_kids_and_the_new_kid() {
+        for (label, current, active, expected) in [
+            (
+                "active previous kid",
+                "kid-b",
+                "kid-a, kid-b",
+                &["kid-a", "kid-b", "kid-c"][..],
+            ),
+            (
+                "deactivated previous kid",
+                "kid-a",
+                "kid-b",
+                &["kid-b", "kid-c"][..],
+            ),
+        ] {
+            let config_store = SpyConfigStore::new(HashMap::from([
+                ("current-kid".to_owned(), current.to_owned()),
+                ("active-kids".to_owned(), active.to_owned()),
+            ]));
+            let services =
+                build_services_with_config_and_secret(config_store, SpySecretStore::new());
+            let manager = KeyRotationManager::new("cfg-id", "sec-id");
+            let rotation = manager
+                .rotate_key(&services, Some("kid-c".to_owned()))
+                .await
+                .expect("should rotate key");
+            assert_eq!(
+                rotation.previous_kid.as_deref(),
+                Some(current),
+                "{label}: should report the previous current key"
+            );
+            assert_eq!(
+                rotation.active_kids, expected,
+                "{label}: should append the key without reactivation"
+            );
+            assert_eq!(
+                manager
+                    .list_active_keys(&services)
+                    .expect("should read active keys"),
+                expected,
+                "{label}: should store the updated active keys in order"
+            );
+        }
     }
 
-    #[test]
-    fn rotate_key_does_not_reactivate_deactivated_previous_kid() {
-        let mut data = HashMap::new();
-        data.insert("current-kid".to_owned(), "kid-a".to_owned());
-        data.insert("active-kids".to_owned(), "kid-b".to_owned());
-
-        let config_store = SpyConfigStore::new(data);
-        let secret_store = SpySecretStore::new();
-        let services = build_services_with_config_and_secret(config_store, secret_store);
-
-        let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let rotation = block_on(manager.rotate_key(&services, Some("kid-c".to_owned())))
-            .expect("should rotate key successfully");
-
-        assert_eq!(
-            rotation.active_kids,
-            vec!["kid-b".to_owned(), "kid-c".to_owned()],
-            "should not resurrect a previous kid that is no longer active"
-        );
-    }
-
-    #[test]
-    fn rotate_key_rejects_explicit_kid_that_is_already_active() {
+    #[tokio::test]
+    async fn rotate_key_rejects_explicit_kid_that_is_already_active() {
         let mut data = HashMap::new();
         data.insert("current-kid".to_owned(), "kid-b".to_owned());
         data.insert("active-kids".to_owned(), "kid-a,kid-b".to_owned());
@@ -665,7 +676,9 @@ mod tests {
             build_services_with_config_and_secret(config_store.clone(), secret_store.clone());
 
         let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let result = block_on(manager.rotate_key(&services, Some("kid-a".to_owned())));
+        let result = manager
+            .rotate_key(&services, Some("kid-a".to_owned()))
+            .await;
 
         assert!(
             result.is_err(),
@@ -681,8 +694,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rotate_key_uniquifies_generated_kid_when_date_based_kid_is_active() {
+    #[tokio::test]
+    async fn rotate_key_uniquifies_generated_kid_when_date_based_kid_is_active() {
         let base_kid = generate_date_based_kid();
         let mut data = HashMap::new();
         data.insert("current-kid".to_owned(), base_kid.clone());
@@ -693,7 +706,9 @@ mod tests {
         let services = build_services_with_config_and_secret(config_store, secret_store);
 
         let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let rotation = block_on(manager.rotate_key(&services, None))
+        let rotation = manager
+            .rotate_key(&services, None)
+            .await
             .expect("should rotate with a uniquified generated kid");
 
         assert_ne!(
@@ -714,8 +729,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deactivate_key_fails_when_only_one_key_remains() {
+    #[tokio::test]
+    async fn deactivate_key_fails_when_only_one_key_remains() {
         let mut data = HashMap::new();
         data.insert("active-kids".to_owned(), "only-key".to_owned());
         let config_store = SpyConfigStore::new(data);
@@ -723,7 +738,7 @@ mod tests {
         let services = build_services_with_config_and_secret(config_store, secret_store);
 
         let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let result = block_on(manager.deactivate_key(&services, "only-key"));
+        let result = manager.deactivate_key(&services, "only-key").await;
 
         assert!(
             result.is_err(),
@@ -731,147 +746,119 @@ mod tests {
         );
     }
 
-    #[test]
-    fn key_rotation_result_structure_is_valid() {
-        let jwk = Keypair::generate().get_jwk("test-key".to_owned());
-        let result = KeyRotationResult {
-            new_kid: "ts-2024-01-01".to_owned(),
-            previous_kid: Some("ts-2023-12-31".to_owned()),
-            active_kids: vec!["ts-2023-12-31".to_owned(), "ts-2024-01-01".to_owned()],
-            jwk: jwk.clone(),
-        };
-
-        assert_eq!(result.new_kid, "ts-2024-01-01");
-        assert_eq!(result.previous_kid, Some("ts-2023-12-31".to_owned()));
-        assert_eq!(result.active_kids.len(), 2);
-        assert_eq!(result.jwk.prm.kid, Some("test-key".to_owned()));
+    #[tokio::test]
+    async fn rotation_rolls_back_only_the_writes_that_succeeded() {
+        let rollback_secret = [("sec-id".to_owned(), "rollback-kid".to_owned())];
+        let rollback_jwk = [("cfg-id".to_owned(), "rollback-kid".to_owned())];
+        let rows = [
+            (
+                "private key create",
+                SpyConfigStore::new(HashMap::new()),
+                SpySecretStore::with_create_failure_after(0),
+                &[][..],
+                &[][..],
+            ),
+            (
+                "public JWK write",
+                SpyConfigStore::with_put_failure_after(0),
+                SpySecretStore::new(),
+                &rollback_secret[..],
+                &[][..],
+            ),
+            (
+                "active list write",
+                SpyConfigStore::with_put_failure_after(1),
+                SpySecretStore::new(),
+                &rollback_secret[..],
+                &rollback_jwk[..],
+            ),
+        ];
+        for (label, config, secret, expected_secret_deletes, expected_jwk_deletes) in rows {
+            let services = build_services_with_config_and_secret(config.clone(), secret.clone());
+            let manager = KeyRotationManager::new("cfg-id", "sec-id");
+            let result = manager
+                .rotate_key(&services, Some("rollback-kid".to_owned()))
+                .await;
+            assert!(result.is_err(), "{label}: should surface a write failure");
+            assert_eq!(
+                secret.deletes(),
+                expected_secret_deletes,
+                "{label}: should roll back only stored private material"
+            );
+            assert_eq!(
+                config.deletes(),
+                expected_jwk_deletes,
+                "{label}: should roll back only a stored JWK"
+            );
+        }
     }
 
-    #[test]
-    fn rotate_key_fails_when_private_key_store_write_fails() {
-        let config_store = SpyConfigStore::new(HashMap::new());
-        let secret_store = SpySecretStore::with_create_failure_after(0);
-        let services = build_services_with_config_and_secret(config_store, secret_store);
-
-        let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let result = block_on(manager.rotate_key(&services, Some("new-kid".to_owned())));
-
-        assert!(
-            result.is_err(),
-            "should fail when the secret store rejects the private key write"
-        );
+    #[tokio::test]
+    async fn current_key_cannot_be_deactivated_or_deleted() {
+        for (label, delete) in [("deactivate", false), ("delete", true)] {
+            let config = SpyConfigStore::new(HashMap::from([
+                ("current-kid".to_owned(), "kid-a".to_owned()),
+                ("active-kids".to_owned(), "kid-a,kid-b".to_owned()),
+            ]));
+            let secret = SpySecretStore::new();
+            let services = build_services_with_config_and_secret(config.clone(), secret.clone());
+            let manager = KeyRotationManager::new("cfg-id", "sec-id");
+            let result = if delete {
+                manager.delete_key(&services, "kid-a").await
+            } else {
+                manager.deactivate_key(&services, "kid-a").await
+            };
+            assert!(result.is_err(), "{label}: should reject the current key");
+            assert!(
+                config.puts().is_empty(),
+                "{label}: should not change active-kids"
+            );
+            assert!(
+                config.deletes().is_empty(),
+                "{label}: should not delete a JWK"
+            );
+            assert!(
+                secret.deletes().is_empty(),
+                "{label}: should not delete private material"
+            );
+        }
     }
 
-    #[test]
-    fn rotate_key_rolls_back_secret_when_jwk_write_fails() {
-        let config_store = SpyConfigStore::with_put_failure_after(0);
-        let secret_store = SpySecretStore::new();
-        let services =
-            build_services_with_config_and_secret(config_store.clone(), secret_store.clone());
-
-        let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let result = block_on(manager.rotate_key(&services, Some("rollback-kid".to_owned())));
-
-        assert!(result.is_err(), "should fail when JWK write fails");
-        assert_eq!(
-            secret_store.deletes(),
-            vec![("sec-id".to_owned(), "rollback-kid".to_owned())],
-            "should roll back private key material after JWK write failure"
-        );
-        assert!(
-            config_store.deletes().is_empty(),
-            "should not roll back a JWK that was never stored"
-        );
-    }
-
-    #[test]
-    fn rotate_key_rolls_back_secret_and_jwk_when_active_kids_write_fails() {
-        let config_store = SpyConfigStore::with_put_failure_after(1);
-        let secret_store = SpySecretStore::new();
-        let services =
-            build_services_with_config_and_secret(config_store.clone(), secret_store.clone());
-
-        let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let result = block_on(manager.rotate_key(&services, Some("rollback-kid".to_owned())));
-
-        assert!(result.is_err(), "should fail when active-kids write fails");
-        assert_eq!(
-            config_store.deletes(),
-            vec![("cfg-id".to_owned(), "rollback-kid".to_owned())],
-            "should roll back the stored JWK after active-kids write failure"
-        );
-        assert_eq!(
-            secret_store.deletes(),
-            vec![("sec-id".to_owned(), "rollback-kid".to_owned())],
-            "should roll back private key material after active-kids write failure"
-        );
-    }
-
-    #[test]
-    fn deactivate_key_rejects_current_kid() {
-        let mut data = HashMap::new();
-        data.insert("current-kid".to_owned(), "kid-a".to_owned());
-        data.insert("active-kids".to_owned(), "kid-a,kid-b".to_owned());
-
-        let config_store = SpyConfigStore::new(data);
-        let secret_store = SpySecretStore::new();
-        let services =
-            build_services_with_config_and_secret(config_store.clone(), secret_store.clone());
-
-        let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let result = block_on(manager.deactivate_key(&services, "kid-a"));
-
-        assert!(result.is_err(), "should reject deactivating current-kid");
-        assert!(
-            config_store.puts().is_empty(),
-            "should reject current-kid deactivation before updating active-kids"
-        );
-        assert!(
-            secret_store.deletes().is_empty(),
-            "should not touch secret store during failed deactivation"
-        );
-    }
-
-    #[test]
-    fn delete_key_rejects_current_kid_before_deleting_storage() {
-        let mut data = HashMap::new();
-        data.insert("current-kid".to_owned(), "kid-a".to_owned());
-        data.insert("active-kids".to_owned(), "kid-a,kid-b".to_owned());
-
-        let config_store = SpyConfigStore::new(data);
-        let secret_store = SpySecretStore::new();
-        let services =
-            build_services_with_config_and_secret(config_store.clone(), secret_store.clone());
-
-        let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        let result = block_on(manager.delete_key(&services, "kid-a"));
-
-        assert!(result.is_err(), "should reject deleting current-kid");
-        assert!(
-            secret_store.deletes().is_empty(),
-            "should reject current-kid deletion before deleting private key material"
-        );
-        assert!(
-            config_store.deletes().is_empty(),
-            "should reject current-kid deletion before deleting JWK storage"
-        );
-    }
-
-    #[test]
-    fn delete_key_removes_secret_before_jwk() {
+    #[tokio::test]
+    async fn delete_key_removes_secret_before_jwk() {
         let mut data = HashMap::new();
         data.insert("active-kids".to_owned(), "kid-a, kid-b".to_owned());
         data.insert(
             "kid-a".to_owned(),
-            r#"{"kty":"OKP","crv":"Ed25519"}"#.to_owned(),
+            serde_json::json!({"kty": "OKP", "crv": "Ed25519"}).to_string(),
         );
 
-        let config_store = SpyConfigStore::new(data);
-        let secret_store = SpySecretStore::new();
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let config_store = SpyConfigStore {
+            operations: Some(Arc::clone(&operations)),
+            ..SpyConfigStore::new(data)
+        };
+        let secret_store = SpySecretStore {
+            operations: Some(Arc::clone(&operations)),
+            ..SpySecretStore::new()
+        };
         let services = build_services_with_config_and_secret(config_store, secret_store);
 
         let manager = KeyRotationManager::new("cfg-id", "sec-id");
-        block_on(manager.delete_key(&services, "kid-a")).expect("should delete key successfully");
+        manager
+            .delete_key(&services, "kid-a")
+            .await
+            .expect("should delete key successfully");
+
+        assert_eq!(
+            *operations.lock().expect("should lock operations"),
+            [
+                "write active kids",
+                "delete private key",
+                "delete public JWK"
+            ],
+            "should deactivate the key before deleting its private material and public JWK, in order"
+        );
 
         // After deletion, the JWK entry should be gone from the config store.
         let jwk_gone = services
