@@ -239,38 +239,23 @@ mod tests {
 
     #[test]
     fn content_type_must_be_exactly_json() {
-        assert!(is_exactly_json("application/json"));
-        assert!(is_exactly_json("application/json; charset=utf-8"));
-        assert!(is_exactly_json("  APPLICATION/JSON  "));
-    }
-
-    #[test]
-    fn form_postable_content_types_are_refused() {
-        // These three are the only types a cross-origin form can send, and a form POST
-        // carries basic-auth credentials without a preflight.
-        for content_type in [
-            "text/plain",
-            "application/x-www-form-urlencoded",
-            "multipart/form-data",
-            "",
+        // A cross-origin form can send text, form or multipart content with Basic auth.
+        for (content_type, expected) in [
+            ("application/json", true),
+            ("application/json; charset=utf-8", true),
+            ("  APPLICATION/JSON  ", true),
+            ("text/plain", false),
+            ("application/x-www-form-urlencoded", false),
+            ("multipart/form-data", false),
+            ("", false),
+            ("application/jsonrequest", false),
+            ("text/json", false),
+            ("application/ld+json", false),
         ] {
-            assert!(
-                !is_exactly_json(content_type),
-                "{content_type} must not be accepted"
-            );
-        }
-    }
-
-    #[test]
-    fn json_lookalike_types_are_refused() {
-        for content_type in [
-            "application/jsonrequest",
-            "text/json",
-            "application/ld+json",
-        ] {
-            assert!(
-                !is_exactly_json(content_type),
-                "{content_type} must not be accepted"
+            assert_eq!(
+                is_exactly_json(content_type),
+                expected,
+                "{content_type:?}: should require application/json"
             );
         }
     }
@@ -303,70 +288,69 @@ mod tests {
     }
 
     #[test]
-    fn scope_parsing_accepts_both_documented_shapes() {
-        assert_eq!(
-            PurgeRequest::parse(br#"{"scope":"all"}"#).expect("should parse"),
-            PurgeRequest::All
-        );
-        assert_eq!(
-            PurgeRequest::parse(br#"{"scope":"url","url":"https://example.com/a"}"#)
-                .expect("should parse"),
-            PurgeRequest::Url("https://example.com/a".to_owned())
-        );
-    }
+    fn purge_scope_parsing_accepts_only_unambiguous_documented_shapes() {
+        for (label, body, expected) in [
+            (
+                "all",
+                serde_json::json!({"scope": "all"}),
+                PurgeRequest::All,
+            ),
+            (
+                "one page",
+                serde_json::json!({"scope": "url", "url": "https://example.com/a"}),
+                PurgeRequest::Url("https://example.com/a".to_owned()),
+            ),
+            (
+                "reader HTTPS",
+                serde_json::json!({"scope": "url", "url": "https://ts.example.com/article"}),
+                PurgeRequest::Url("https://ts.example.com/article".to_owned()),
+            ),
+            (
+                "reader HTTP with query",
+                serde_json::json!({"scope": "url", "url": "http://ts.example.com/article?a=1"}),
+                PurgeRequest::Url("http://ts.example.com/article?a=1".to_owned()),
+            ),
+            (
+                "reader root",
+                serde_json::json!({"scope": "url", "url": "https://ts.example.com"}),
+                PurgeRequest::Url("https://ts.example.com".to_owned()),
+            ),
+        ] {
+            let parsed = PurgeRequest::parse(body.to_string().as_bytes())
+                .expect("should parse a documented purge scope");
+            assert_eq!(
+                parsed, expected,
+                "{label}: should preserve the intended purge scope"
+            );
+        }
 
-    #[test]
-    fn a_url_alongside_scope_all_is_refused_rather_than_flushing_everything() {
-        // The dangerous typo: an operator means to purge one page, mistypes the scope, and
-        // would otherwise be told a full flush succeeded.
-        let error = PurgeRequest::parse(br#"{"scope":"all","url":"https://example.com/a"}"#)
-            .expect_err("should refuse");
+        for body in [
+            serde_json::json!({"scope":"everything"}),
+            serde_json::json!({"scope":"url"}),
+            serde_json::json!({"scope":"url","url":"   "}),
+            serde_json::json!({"scope":"url","url":"/article"}),
+            serde_json::json!({"scope":"url","url":"example.com/article"}),
+            serde_json::json!({"scope":"url","url":"ftp://example.com/article"}),
+            serde_json::json!({"scope":"all","url":"https://example.com/a"}),
+            serde_json::json!({}),
+            serde_json::json!({"scope":"ALL"}),
+            serde_json::json!({"scope":"all","extra":1}),
+        ] {
+            let error = PurgeRequest::parse(body.to_string().as_bytes())
+                .expect_err("should reject malformed scope");
+            if body["scope"] == "all" && body.get("url").is_some() {
+                assert!(
+                    error.contains("takes no url"),
+                    "{body}: should diagnose the contradictory target: {error}"
+                );
+            }
+        }
         assert!(
-            error.contains("takes no url"),
-            "the error must point at the confusion, got: {error}"
+            PurgeRequest::parse(b"not json").is_err(),
+            "non-JSON: should reject invalid payload"
         );
     }
 
-    #[test]
-    fn an_unknown_or_malformed_scope_is_refused() {
-        // A typo must not silently widen into a full flush.
-        for body in [
-            &br#"{"scope":"everything"}"#[..],
-            br#"{"scope":"url"}"#,
-            br#"{"scope":"url","url":"   "}"#,
-            // Hashed as given, these would each be acknowledged as purged under a key
-            // that can never match a stored object.
-            br#"{"scope":"url","url":"/article"}"#,
-            br#"{"scope":"url","url":"example.com/article"}"#,
-            br#"{"scope":"url","url":"ftp://example.com/article"}"#,
-            br#"{"scope":"all","url":"https://example.com/a"}"#,
-            br#"{}"#,
-            br#"{"scope":"ALL"}"#,
-            br#"{"scope":"all","extra":1}"#,
-            br#"not json"#,
-        ] {
-            assert!(
-                PurgeRequest::parse(body).is_err(),
-                "{} must not parse",
-                String::from_utf8_lossy(body)
-            );
-        }
-    }
-
-    #[test]
-    fn a_reader_facing_url_still_parses() {
-        for body in [
-            &br#"{"scope":"url","url":"https://ts.example.com/article"}"#[..],
-            br#"{"scope":"url","url":"http://ts.example.com/article?a=1"}"#,
-            br#"{"scope":"url","url":"https://ts.example.com"}"#,
-        ] {
-            assert!(
-                PurgeRequest::parse(body).is_ok(),
-                "{} is a URL a reader can address and must still purge",
-                String::from_utf8_lossy(body)
-            );
-        }
-    }
     /// Returns a JSON `POST` request builder for the purge route.
     fn purge_builder() -> http::request::Builder {
         Request::builder()
@@ -375,21 +359,21 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
     }
 
-    #[test]
-    fn cache_purge_body_read_failures_map_to_statuses() {
+    #[tokio::test]
+    async fn cache_purge_body_read_failures_map_to_statuses() {
         let services = noop_services();
 
         for case in body_read_failure_cases(PURGE_MAX_BODY_BYTES) {
             let (req, expectation) = case.into_request(purge_builder());
 
-            let outcome = futures::executor::block_on(handle_cache_purge(&services, req, None));
+            let outcome = handle_cache_purge(&services, req, None).await;
 
             expectation.assert_outcome("cache purge", &outcome);
         }
     }
 
-    #[test]
-    fn cache_purge_reads_a_streamed_body() {
+    #[tokio::test]
+    async fn cache_purge_reads_a_streamed_body() {
         let services = noop_services();
         let req = purge_builder()
             .body(EdgeBody::stream(futures::stream::iter([
@@ -398,7 +382,8 @@ mod tests {
             ])))
             .expect("should build the streamed purge request");
 
-        let error = futures::executor::block_on(handle_cache_purge(&services, req, None))
+        let error = handle_cache_purge(&services, req, None)
+            .await
             .expect_err("should reject the unknown scope it read");
 
         assert!(
