@@ -33,6 +33,11 @@ pub trait LookupTransport {
     /// Requests started together and not yet gathered.
     type Pending;
 
+    /// Monotonic time used to charge status-call latency against the lookup budget.
+    fn monotonic_now(&self) -> web_time::Instant {
+        web_time::Instant::now()
+    }
+
     /// Starts every request at once, without waiting for a response.
     ///
     /// The cutoff is `budget` from now, and each request carries `budget` as

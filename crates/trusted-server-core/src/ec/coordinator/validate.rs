@@ -366,166 +366,124 @@ mod tests {
     }
 
     #[test]
-    fn clamps_relative_expiry_to_thirty_days() {
-        let partners = registry();
+    fn validates_expiry_against_vendor_source_and_refresh_bounds() {
+        let ordinary = registry();
+        let custom = registry_with_lifetime();
         let provider = ProviderId::new("example-provider");
         let claimed = claimed();
-        let mut far = uid("u-far");
-        far.expiry = ProviderExpiry::After(Duration::from_secs(u64::MAX));
-
-        let (entries, dropped) = validate(
-            vec![eid("ids.example.com", vec![far])],
-            &policy(&provider, &claimed, &partners),
-        );
-
-        assert_eq!(dropped, DropCounts::default(), "should drop nothing");
-        assert_eq!(
-            entries[0].1[0].uids()[0].expiry(),
-            Expiry::At(UnixSeconds::new(1000 + MAX_EXPIRY_SECS)),
-            "should clamp a far relative expiry to now plus 30 days"
-        );
-    }
-
-    #[test]
-    fn clamps_absolute_expiry_to_thirty_days() {
-        let partners = registry();
-        let provider = ProviderId::new("example-provider");
-        let claimed = claimed();
-        let mut far = uid("u-far");
-        far.expiry = ProviderExpiry::At(UnixSeconds::new(u64::MAX));
-        let mut near = uid("u-near");
-        near.expiry = ProviderExpiry::At(UnixSeconds::new(5000));
-
-        let (entries, dropped) = validate(
-            vec![eid("ids.example.com", vec![far, near])],
-            &policy(&provider, &claimed, &partners),
-        );
-
-        assert_eq!(dropped, DropCounts::default(), "should drop nothing");
-        let uids = entries[0].1[0].uids();
-        assert_eq!(
-            uids[0].expiry(),
-            Expiry::At(UnixSeconds::new(1000 + MAX_EXPIRY_SECS)),
-            "should clamp a far expiry to now plus 30 days"
-        );
-        assert_eq!(
-            uids[1].expiry(),
-            Expiry::At(UnixSeconds::new(5000)),
-            "should keep a near expiry"
-        );
-    }
-
-    #[test]
-    fn source_lifetime_replaces_a_relative_expiry() {
-        let partners = registry_with_lifetime();
-        let provider = ProviderId::new("example-provider");
-        let claimed = claimed();
-        let mut short = uid("u-short");
-        short.expiry = ProviderExpiry::After(Duration::from_secs(60));
-        let mut far = uid("u-far");
-        far.expiry = ProviderExpiry::After(Duration::from_secs(u64::MAX));
-
-        let (entries, dropped) = validate(
-            vec![eid("ids.example.com", vec![short, far])],
-            &policy(&provider, &claimed, &partners),
-        );
-
-        assert_eq!(dropped, DropCounts::default(), "should drop nothing");
-        let kept_until = Expiry::At(UnixSeconds::new(1000 + 90 * DAY_SECS));
-        let uids = entries[0].1[0].uids();
-        assert_eq!(
-            uids[0].expiry(),
-            kept_until,
-            "should keep a short-lived UID for the source's lifetime"
-        );
-        assert_eq!(
-            uids[1].expiry(),
-            kept_until,
-            "should keep a long-lived UID for the source's lifetime, past 30 days"
-        );
-    }
-
-    #[test]
-    fn source_lifetime_keeps_an_earlier_exact_expiry_and_no_expiry() {
-        let partners = registry_with_lifetime();
-        let provider = ProviderId::new("example-provider");
-        let claimed = claimed();
-        let mut token = uid("u-token");
-        token.expiry = ProviderExpiry::At(UnixSeconds::new(5000));
-        let mut far = uid("u-far");
-        far.expiry = ProviderExpiry::At(UnixSeconds::new(u64::MAX));
-
-        let (entries, dropped) = validate(
-            vec![
-                eid("ids.example.com", vec![token, far]),
-                eid("ids.example.com", vec![uid("u-never")]),
-            ],
-            &policy(&provider, &claimed, &partners),
-        );
-
-        assert_eq!(dropped, DropCounts::default(), "should drop nothing");
-        let first = entries[0].1[0].uids();
-        assert_eq!(
-            first[0].expiry(),
-            Expiry::At(UnixSeconds::new(5000)),
-            "should keep a vendor's exact expiry that is earlier than the lifetime"
-        );
-        assert_eq!(
-            first[1].expiry(),
-            Expiry::At(UnixSeconds::new(1000 + 90 * DAY_SECS)),
-            "should cap a far exact expiry at the source's lifetime"
-        );
-        assert_eq!(
-            entries[0].1[1].uids()[0].expiry(),
-            Expiry::Never,
-            "should leave a UID with no stated expiry without one"
-        );
-    }
-
-    #[test]
-    fn source_lifetime_does_not_revive_an_expired_uid() {
-        let partners = registry_with_lifetime();
-        let provider = ProviderId::new("example-provider");
-        let claimed = claimed();
-        let mut past = uid("u-past");
-        past.expiry = ProviderExpiry::At(UnixSeconds::new(999));
-        let mut zero = uid("u-zero");
-        zero.expiry = ProviderExpiry::After(Duration::ZERO);
-
-        let (entries, dropped) = validate(
-            vec![eid("ids.example.com", vec![past, zero])],
-            &policy(&provider, &claimed, &partners),
-        );
-
-        assert!(entries.is_empty(), "should keep neither expired UID");
-        assert_eq!(dropped.expired, 2, "should count both as expired");
-    }
-
-    #[test]
-    fn source_lifetime_leaves_the_refresh_time_clamped_to_thirty_days() {
-        let partners = registry_with_lifetime();
-        let provider = ProviderId::new("example-provider");
-        let claimed = claimed();
-        let mut refreshed = uid("u-refresh");
-        refreshed.expiry = ProviderExpiry::After(Duration::from_secs(60));
-        refreshed.refresh = Some(ProviderRefresh {
+        let relative = |secs| ProviderExpiry::After(Duration::from_secs(secs));
+        let absolute = |secs| ProviderExpiry::At(UnixSeconds::new(secs));
+        let at = |secs| Expiry::At(UnixSeconds::new(secs));
+        let with_expiry = |id, expiry| ProviderUid { expiry, ..uid(id) };
+        let cap = at(1000 + MAX_EXPIRY_SECS);
+        let lifetime = at(1000 + 90 * DAY_SECS);
+        let one_eid = |uids| vec![eid("ids.example.com", uids)];
+        let mut refresh = with_expiry("u-refresh", relative(60));
+        refresh.refresh = Some(ProviderRefresh {
             state: Cow::Borrowed("state"),
-            from: ProviderExpiry::After(Duration::from_secs(u64::MAX)),
+            from: relative(u64::MAX),
         });
+        for (case, registry, eids, expected, expired, refresh_at) in [
+            (
+                "default relative cap",
+                &ordinary,
+                one_eid(vec![with_expiry("u-far", relative(u64::MAX))]),
+                vec![vec![cap]],
+                0,
+                None,
+            ),
+            (
+                "default absolute cap",
+                &ordinary,
+                one_eid(vec![
+                    with_expiry("u-far", absolute(u64::MAX)),
+                    with_expiry("u-near", absolute(5000)),
+                ]),
+                vec![vec![cap, at(5000)]],
+                0,
+                None,
+            ),
+            (
+                "source overrides relative expiry",
+                &custom,
+                one_eid(vec![
+                    with_expiry("u-short", relative(60)),
+                    with_expiry("u-far", relative(u64::MAX)),
+                ]),
+                vec![vec![lifetime, lifetime]],
+                0,
+                None,
+            ),
+            (
+                "source caps absolute but keeps earlier and never expiry",
+                &custom,
+                vec![
+                    eid(
+                        "ids.example.com",
+                        vec![
+                            with_expiry("u-token", absolute(5000)),
+                            with_expiry("u-far", absolute(u64::MAX)),
+                        ],
+                    ),
+                    eid("ids.example.com", vec![uid("u-never")]),
+                ],
+                vec![vec![at(5000), lifetime], vec![Expiry::Never]],
+                0,
+                None,
+            ),
+            (
+                "expired UIDs cannot be revived",
+                &custom,
+                one_eid(vec![
+                    with_expiry("u-past", absolute(999)),
+                    with_expiry("u-zero", relative(0)),
+                ]),
+                vec![],
+                2,
+                None,
+            ),
+            (
+                "refresh uses default cap despite source UID lifetime",
+                &custom,
+                one_eid(vec![refresh]),
+                vec![vec![lifetime]],
+                0,
+                Some(UnixSeconds::new(1000 + MAX_EXPIRY_SECS)),
+            ),
+        ] {
+            let (entries, dropped) = validate(eids, &policy(&provider, &claimed, registry));
+            let actual: Vec<_> = entries
+                .iter()
+                .flat_map(|(_, eids)| eids)
+                .map(|eid| eid.uids().iter().map(KvUid::expiry).collect::<Vec<_>>())
+                .collect();
 
-        let (entries, dropped) = validate(
-            vec![eid("ids.example.com", vec![refreshed])],
-            &policy(&provider, &claimed, &partners),
-        );
-
-        assert_eq!(dropped, DropCounts::default(), "should drop nothing");
-        assert_eq!(
-            entries[0].1[0].uids()[0]
-                .refresh()
-                .map(|refresh| refresh.from),
-            Some(UnixSeconds::new(1000 + MAX_EXPIRY_SECS)),
-            "should keep the 30-day bound on the refresh time"
-        );
+            assert_eq!(
+                actual, expected,
+                "{case}: should preserve the expected UIDs and expiries by EID"
+            );
+            if expired == 0 {
+                assert_eq!(
+                    dropped,
+                    DropCounts::default(),
+                    "{case}: should not drop valid UIDs"
+                );
+            } else {
+                assert_eq!(
+                    dropped.expired, expired,
+                    "{case}: should count expired UIDs"
+                );
+            }
+            if refresh_at.is_some() {
+                assert_eq!(
+                    entries[0].1[0].uids()[0]
+                        .refresh()
+                        .map(|refresh| refresh.from),
+                    refresh_at,
+                    "{case}: should use the bounded refresh time"
+                );
+            }
+        }
     }
 
     #[test]
@@ -596,75 +554,91 @@ mod tests {
     }
 
     #[test]
-    fn ignored_eid_level_fields_are_stripped_not_rejected() {
+    fn eid_level_fields_are_validated_only_for_preserving_providers() {
         let partners = registry();
         let provider = ProviderId::new("example-provider");
         let claimed = claimed();
-        let mut with_fields = eid("ids.example.com", vec![uid("a")]);
-        with_fields.inserter = Some(Cow::Borrowed("inserter.example.com"));
-        with_fields.mm = Some(99);
-        let mut policy = policy(&provider, &claimed, &partners);
-        policy.shape.eid_level_fields = EidLevelFields::Ignored;
-
-        let (entries, dropped) = validate(vec![with_fields], &policy);
-
-        assert_eq!(
-            dropped,
-            DropCounts::default(),
-            "should not count ignored fields"
-        );
-        assert_eq!(
-            entries[0].1[0].fields(),
-            &EidFields::default(),
-            "should strip EID-level fields"
-        );
-    }
-
-    #[test]
-    fn preserved_eid_level_fields_are_validated() {
-        let partners = registry();
-        let provider = ProviderId::new("example-provider");
-        let claimed = claimed();
+        let mut ignored = eid("ids.example.com", vec![uid("a")]);
+        ignored.inserter = Some(Cow::Borrowed("inserter.example.com"));
+        ignored.mm = Some(99);
         let mut bad_mm = eid("ids.example.com", vec![uid("a")]);
         bad_mm.mm = Some(99);
         let mut kept = eid("ids.example.com", vec![uid("b")]);
         kept.inserter = Some(Cow::Borrowed("inserter.example.com"));
         kept.mm = Some(3);
-
-        let (entries, dropped) =
-            validate(vec![bad_mm, kept], &policy(&provider, &claimed, &partners));
-
-        assert_eq!(dropped.invalid_field, 1, "should drop unknown mm entry");
-        assert_eq!(
-            entries[0].1[0].fields().inserter.as_deref(),
-            Some("inserter.example.com"),
-            "should keep valid inserter"
-        );
-        assert_eq!(
-            entries[0].1[0].fields().mm,
-            Some(MatchMethod::Authenticated),
-            "should keep valid mm"
-        );
-    }
-
-    #[test]
-    fn preserves_an_eid_ext_the_provider_built() {
-        let partners = registry();
-        let provider = ProviderId::new("example-provider");
-        let claimed = claimed();
+        let ext = serde_json::json!({ "segments": ["s1"] });
         let mut built = eid("ids.example.com", vec![uid("a")]);
         built.ext = Some(Cow::Owned(
-            RawValue::from_string(serde_json::json!({ "segments": ["s1"] }).to_string())
-                .expect("should build raw"),
+            RawValue::from_string(ext.to_string()).expect("should build raw ext"),
         ));
+        for (case, eids, ignore, rejected, inserter, mm, ext) in [
+            (
+                "ignored fields stripped",
+                vec![ignored],
+                true,
+                0,
+                None,
+                None,
+                None,
+            ),
+            (
+                "preserved fields validated",
+                vec![bad_mm, kept],
+                false,
+                1,
+                Some("inserter.example.com"),
+                Some(MatchMethod::Authenticated),
+                None,
+            ),
+            (
+                "provider-built ext",
+                vec![built],
+                false,
+                0,
+                None,
+                None,
+                Some(ext),
+            ),
+        ] {
+            let mut policy = policy(&provider, &claimed, &partners);
+            if ignore {
+                policy.shape.eid_level_fields = EidLevelFields::Ignored;
+            }
 
-        let (entries, dropped) = validate(vec![built], &policy(&provider, &claimed, &partners));
-
-        assert_eq!(dropped, DropCounts::default(), "should drop nothing");
-        assert_eq!(
-            entries[0].1[0].fields().ext.as_ref().map(RawJson::to_value),
-            Some(serde_json::json!({ "segments": ["s1"] })),
-            "should keep the built ext"
-        );
+            let (entries, dropped) = validate(eids, &policy);
+            let fields = entries[0].1[0].fields();
+            assert_eq!(
+                dropped.invalid_field, rejected,
+                "{case}: should reject invalid preserved fields only"
+            );
+            assert_eq!(
+                fields.inserter.as_deref(),
+                inserter,
+                "{case}: should preserve eligible inserter"
+            );
+            assert_eq!(
+                fields.mm, mm,
+                "{case}: should preserve eligible match method"
+            );
+            assert_eq!(
+                fields.ext.as_ref().map(RawJson::to_value),
+                ext,
+                "{case}: should preserve eligible extension"
+            );
+            if rejected == 0 {
+                assert_eq!(
+                    dropped,
+                    DropCounts::default(),
+                    "{case}: should not drop anything"
+                );
+            }
+            if ignore {
+                assert_eq!(
+                    fields,
+                    &EidFields::default(),
+                    "{case}: should strip all EID-level fields"
+                );
+            }
+        }
     }
 }
