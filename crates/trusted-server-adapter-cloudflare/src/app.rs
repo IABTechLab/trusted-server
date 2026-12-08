@@ -214,7 +214,6 @@ fn build_state_with_services(
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Cloudflare")?;
     settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
-    trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Cloudflare")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
@@ -394,6 +393,10 @@ fn startup_error_router() -> RouterService {
 pub struct TrustedServerApp;
 
 impl Hooks for TrustedServerApp {
+    fn manifest() -> edgezero_core::manifest::BakedManifest {
+        trusted_server_core::edgezero_manifest::baked_edgezero_manifest()
+    }
+
     fn configure(app: &mut App) -> Result<(), EdgeError> {
         install_edge_policies(app, synthesized_response_headers())
     }
@@ -851,20 +854,33 @@ mod tests {
     }
 
     #[test]
-    fn mtls_auction_provider_fails_startup() {
+    fn https_mtls_auction_provider_starts() {
         let mut settings = aps_profile_settings();
         let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
         settings.auction.providers.insert(id, provider);
 
-        let Err(error) = build_state_with_settings(settings) else {
-            panic!("should refuse to start with an mtls auction provider");
-        };
+        assert!(
+            build_state_with_settings(settings).is_ok(),
+            "should start with an HTTPS mTLS auction provider"
+        );
+    }
 
+    #[test]
+    fn http_mtls_auction_provider_fails_startup() {
+        let mut settings = aps_profile_settings();
+        let (id, mut provider) =
+            trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        provider.endpoint = "http://127.0.0.1/openrtb2/auction".to_owned();
+        settings.auction.providers.insert(id, provider);
+
+        let error = build_state_with_settings(settings)
+            .err()
+            .expect("should refuse to start with an HTTP mTLS provider");
         let message = format!("{error:?}");
         assert!(
             message.contains("example-mtls")
-                && message.contains("Cloudflare adapter cannot present client certificates"),
-            "should name the provider and the adapter: {message}"
+                && message.contains("sets mtls but its endpoint is not https"),
+            "should name the provider and require HTTPS: {message}"
         );
     }
 

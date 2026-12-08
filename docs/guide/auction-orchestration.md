@@ -864,9 +864,11 @@ Every provider with `mtls = true` presents the client identity of the active
 rotation slot. Trusted Server declares two in `edgezero.toml`,
 `auction-providers-blue` and `auction-providers-green`, and
 `[auction] mtls_slot` selects one, `blue` by default. See
-[Rotation](#rotation). Only the Fastly adapter presents client certificates. Axum, Cloudflare and Spin refuse to
-start when any provider sets `mtls`, even with the auction disabled, and
-`ts config push` and `ts config diff` refuse such a config for those adapters.
+[Fastly rotation](#rotation) or
+[Cloudflare provisioning and rotation](./auction-provider-mtls.md#cloudflare-workers).
+Axum and Spin refuse to start when any provider sets `mtls`, even with the
+auction disabled. `ts config push` and `ts config diff` also reject this
+setting for those adapters.
 
 #### Certificates
 
@@ -883,9 +885,10 @@ The recommended flow uses an offline CA:
    request locally.
 3. The CA signs a certificate with the `clientAuth` extended key usage and
    about a one-year lifetime.
-4. The key goes into the Fastly Secret Store, as below, and nowhere else. The
-   certificate goes into the Fastly Config Store. It is not secret: Trusted
-   Server presents it to the provider on every connection.
+4. On Fastly, put the key in the Secret Store and the certificate in the
+   Config Store. On Cloudflare, upload both with Wrangler and bind the
+   certificate to the Worker. Trusted Server presents the certificate to
+   the provider on each new TLS connection.
 5. The CA certificate goes to the verifier, such as an AWS load balancer trust
    store.
 
