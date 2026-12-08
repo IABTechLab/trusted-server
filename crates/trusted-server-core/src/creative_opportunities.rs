@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use glob::Pattern;
 
-use crate::auction::types::{AdFormat, AdSlot, MediaType};
+use crate::auction::types::{AdFormat, AdSlot, MediaType, is_valid_floor_price};
 use crate::price_bucket::PriceGranularity;
 use crate::settings::vec_from_seq_or_map;
 
@@ -680,11 +680,8 @@ impl CreativeOpportunitySlot {
             format.validate_runtime(&self.id)?;
         }
 
-        // A negative floor silently disables minimum-price enforcement, and a
-        // non-finite floor (NaN/infinity) produces surprising all-pass/all-drop
-        // comparisons and an invalid OpenRTB `bidfloor`.
         if let Some(floor_price) = self.floor_price
-            && (!floor_price.is_finite() || floor_price < 0.0)
+            && !is_valid_floor_price(floor_price)
         {
             return Err(format!(
                 "slot `{}` floor_price must be a finite value >= 0.0, got {floor_price}",

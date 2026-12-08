@@ -32,8 +32,11 @@ use crate::trace::{TraceAuctionCarry, TraceAuctionTransportV1, TraceClientSlotRe
 use super::orchestrator::OrchestrationResult;
 use super::types::{
     AdFormat, AdSlot, AuctionRequest, BidRenderer, DeviceInfo, MediaType, OrchestratorExt,
-    ProviderSummary, PublisherInfo, SiteInfo, UserInfo,
+    ProviderSummary, PublisherInfo, SiteInfo, UserInfo, is_valid_floor_price,
 };
+
+/// The only floor currency `/auction` accepts; providers price in USD.
+const FLOOR_CURRENCY: &str = "USD";
 
 /// Request body for `POST /auction` (tsjs / Prebid.js wire format).
 ///
@@ -65,6 +68,42 @@ pub struct AdUnit {
     pub code: String,
     pub media_types: Option<MediaTypes>,
     pub bids: Option<Vec<BidConfig>>,
+    /// Minimum CPM for this unit, which becomes [`AdSlot::floor_price`].
+    ///
+    /// Applied only when finite, `>= 0`, and priced in USD. Any other floor
+    /// is ignored with a debug log, and the unit is auctioned without one.
+    #[serde(default)]
+    pub bidfloor: Option<f64>,
+    /// Currency of [`bidfloor`](Self::bidfloor). Absent means USD, as in
+    /// `OpenRTB`; any other currency makes the floor ignored.
+    #[serde(default)]
+    pub bidfloorcur: Option<String>,
+}
+
+impl AdUnit {
+    /// Returns the unit's floor when it is a usable USD amount.
+    fn floor_price(&self) -> Option<f64> {
+        let floor = self.bidfloor?;
+        if self
+            .bidfloorcur
+            .as_deref()
+            .is_some_and(|currency| currency != FLOOR_CURRENCY)
+        {
+            log::debug!(
+                "Auction ad unit '{}': ignoring floor in a currency other than {FLOOR_CURRENCY}",
+                self.code
+            );
+            return None;
+        }
+        if !is_valid_floor_price(floor) {
+            log::debug!(
+                "Auction ad unit '{}': ignoring floor {floor} that is not a finite value >= 0",
+                self.code
+            );
+            return None;
+        }
+        Some(floor)
+    }
 }
 
 /// Inline bidder params for one SSP within an [`AdUnit`].
@@ -167,7 +206,8 @@ fn publisher_page_url(req: &Request<EdgeBody>, publisher_domain: &str) -> String
 /// # Errors
 ///
 /// Returns an error if the request contains invalid banner sizes
-/// (must be `[width, height]`).
+/// (must be `[width, height]`). An invalid ad unit floor is not an error; see
+/// [`AdUnit::bidfloor`].
 pub fn convert_tsjs_to_auction_request(
     body: &AdRequest,
     settings: &Settings,
@@ -214,7 +254,7 @@ pub fn convert_tsjs_to_auction_request(
             slots.push(AdSlot {
                 id: unit.code.clone(),
                 formats,
-                floor_price: None,
+                floor_price: unit.floor_price(),
                 targeting: HashMap::new(),
                 bidders,
             });
@@ -596,6 +636,7 @@ mod tests {
     };
     use crate::openrtb::{Eid, Uid};
     use crate::platform::test_support::noop_services;
+    use crate::test_support::logging::RecordCapture;
     use crate::test_support::tests::create_test_settings;
     use http::Method;
     use serde_json::json;
@@ -759,6 +800,8 @@ mod tests {
                         params: json!({ "accountId": 456 }),
                     },
                 ]),
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config,
             eids: None,
@@ -810,6 +853,8 @@ mod tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
@@ -1028,6 +1073,98 @@ mod tests {
         );
     }
 
+    fn floored_banner_body(bidfloor: Option<f64>, bidfloorcur: Option<&str>) -> AdRequest {
+        let mut body = make_banner_body(None);
+        body.ad_units[0].bidfloor = bidfloor;
+        body.ad_units[0].bidfloorcur = bidfloorcur.map(str::to_string);
+        body
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_maps_valid_floor_to_floor_price() {
+        let settings = make_settings();
+        let body: AdRequest = serde_json::from_value(json!({
+            "adUnits": [{
+                "code": "div-gpt-top",
+                "mediaTypes": { "banner": { "sizes": [[300, 250]] } },
+                "bids": [{ "bidder": "trustedServer", "params": {} }],
+                "bidfloor": 1.25,
+                "bidfloorcur": "USD"
+            }]
+        }))
+        .expect("should deserialize a floored ad unit");
+
+        let auction_request = convert_body_to_auction_request(&body, &settings);
+
+        assert_eq!(
+            auction_request.slots[0].floor_price,
+            Some(1.25),
+            "should map the ad unit floor to the slot floor price"
+        );
+
+        for (bidfloor, bidfloorcur) in [(0.5, None), (0.0, Some("USD"))] {
+            let body = floored_banner_body(Some(bidfloor), bidfloorcur);
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+            assert_eq!(
+                auction_request.slots[0].floor_price,
+                Some(bidfloor),
+                "should accept floor {bidfloor} with currency {bidfloorcur:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_ignores_invalid_floors() {
+        let settings = make_settings();
+        for (bidfloor, bidfloorcur, expected_log) in [
+            (-0.01, Some("USD"), "not a finite value >= 0"),
+            (f64::NAN, Some("USD"), "not a finite value >= 0"),
+            (f64::INFINITY, None, "not a finite value >= 0"),
+            (f64::NEG_INFINITY, None, "not a finite value >= 0"),
+            (1.0, Some("EUR"), "currency other than USD"),
+        ] {
+            let records = RecordCapture::start();
+            let body = floored_banner_body(Some(bidfloor), bidfloorcur);
+
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+
+            assert_eq!(
+                auction_request.slots.len(),
+                1,
+                "should still auction the unit with floor {bidfloor} {bidfloorcur:?}"
+            );
+            assert_eq!(
+                auction_request.slots[0].floor_price, None,
+                "should ignore floor {bidfloor} {bidfloorcur:?}"
+            );
+            assert!(
+                records
+                    .take()
+                    .iter()
+                    .any(|record| record.level == log::Level::Debug
+                        && record.message.contains("div-gpt-top")
+                        && record.message.contains(expected_log)),
+                "should log the ignored floor {bidfloor} {bidfloorcur:?} at debug"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_leaves_floor_unset_without_bidfloor() {
+        let settings = make_settings();
+        for body in [
+            make_banner_body(None),
+            floored_banner_body(None, Some("USD")),
+        ] {
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+
+            assert_eq!(
+                auction_request.slots[0].floor_price, None,
+                "should leave the slot floor unset without a bidfloor"
+            );
+        }
+    }
+
     #[test]
     fn convert_tsjs_to_auction_request_preserves_bidder_params() {
         let settings = make_settings();
@@ -1196,6 +1333,8 @@ mod tests {
                     banner: Some(BannerUnit { sizes: vec![] }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
@@ -1233,6 +1372,8 @@ mod tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
@@ -1266,11 +1407,15 @@ mod tests {
                     code: "no-media".to_string(),
                     media_types: None,
                     bids: None,
+                    bidfloor: None,
+                    bidfloorcur: None,
                 },
                 AdUnit {
                     code: "no-banner".to_string(),
                     media_types: Some(MediaTypes { banner: None }),
                     bids: None,
+                    bidfloor: None,
+                    bidfloorcur: None,
                 },
             ],
             config: None,
@@ -2249,6 +2394,8 @@ mod convert_tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
@@ -2281,6 +2428,8 @@ mod convert_tests {
                     bidder: "kargo".to_string(),
                     params: serde_json::json!({ "placementId": "client_123" }),
                 }]),
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
@@ -2355,6 +2504,8 @@ mod convert_tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
