@@ -202,10 +202,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.shared-setup.outputs.node-version }}
-          cache: npm
-          cache-dependency-path: |
-            crates/trusted-server-integration-tests/browser/package-lock.json
-            crates/trusted-server-js/lib/package-lock.json
+
+      # Restore-only keyed on the TSJS lockfile: this workflow is PR-only so it
+      # cannot save, and test.yml on main saves the TSJS lockfile's cache.
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Install browser dependencies
         run: |
@@ -295,10 +298,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.shared-setup.outputs.node-version }}
-          cache: npm
-          cache-dependency-path: |
-            crates/trusted-server-integration-tests/browser/package-lock.json
-            crates/trusted-server-js/lib/package-lock.json
+
+      # Restore-only keyed on the TSJS lockfile: this workflow is PR-only so it
+      # cannot save, and test.yml on main saves the TSJS lockfile's cache.
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Build TSJS browser fixtures
         working-directory: crates/trusted-server-js/lib

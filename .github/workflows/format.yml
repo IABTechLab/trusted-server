@@ -133,8 +133,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .tool-versions
-          cache: npm
-          cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Run cargo fmt
         uses: actions-rust-lang/rustfmt@v1
@@ -207,8 +210,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
-          cache: "npm"
-          cache-dependency-path: crates/trusted-server-js/lib/package.json
+
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -238,11 +244,23 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
-          cache: "npm"
-          cache-dependency-path: docs/package.json
+
+      - name: Restore npm cache
+        id: npm-cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: docs/package-lock.json
 
       - name: Install dependencies
         run: npm ci
+
+      # Only main saves: PR-scoped npm caches evict main's shared caches.
+      - name: Save npm cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('docs/package-lock.json') }}
 
       - name: Run ESLint
         run: npm run lint

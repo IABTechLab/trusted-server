@@ -129,6 +129,27 @@ concurrency:
       runs, repository script checks).
 - [x] Run the Markdown format gate.
 
+### Task 8: Stop cache eviction
+
+- [ ] Add `.github/actions/npm-cache/action.yml` (restore-only, keyed on the
+      lockfile hash) and replace every `cache: npm` on `actions/setup-node`
+      with it, restoring before each `npm ci`. Save with
+      `actions/cache/save` only on pushes to `main` after an exact-key miss,
+      in `test-typescript` (TSJS lockfile) and `format-docs` (docs lockfile).
+- [ ] Set `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
+      `line-tables-only` in `setup-rust` before the toolchain step, and grep
+      for anything that depends on full debuginfo.
+- [ ] Collapse the per-job `cache-key` values to one per target and profile
+      with a single saver each, the rest `save-cache: "false"`:
+      `rust-native` (saver `test-axum`; macOS CLI leg saves its own entry),
+      `rust-wasip1` (saver `test-rust`), `rust-release-wasip1` (saver
+      health-startup Fastly leg), `rust-wasm-unknown` (saver health-startup
+      Cloudflare leg), plus `cargo-spin` and `cargo-clippy` unchanged. Keep
+      `cache-save-if` main-only.
+- [ ] Cache the Viceroy and `worker-build` installs in
+      `health-startup-contract.yml` by version key, restore on every run and
+      save on `main` only.
+
 ## Verification
 
 - [x] `actionlint` on every changed workflow, and `shellcheck` on any changed
@@ -143,6 +164,10 @@ concurrency:
 - [ ] Documentation-only push on a scratch PR: end-to-end workflows do not
       start, and required checks run. Then a push touching only
       `docs/guide/integration-guide.md`: the integration workflow starts.
+- [ ] After merge: `gh cache list` totals under 10 GB and no `refs/pull/*`
+      npm entries are created by new runs.
+- [ ] After `main` has saved the new keys: third-party `Compiling` counts per
+      job drop on PRs.
 - [ ] After merge: 7-day comparison with the Task 0 baseline.
 
 ## Risks to watch

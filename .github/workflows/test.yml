@@ -36,7 +36,8 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           target: wasm32-wasip1
-          cache-key: cargo-fastly
+          # Sole saver of rust-wasip1 (debug wasm32-wasip1 test builds).
+          cache-key: rust-wasip1
 
       - name: Cache Viceroy binary
         id: cache-viceroy
@@ -111,7 +112,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           target: wasm32-wasip1
-          cache-key: cargo-fastly-eof
+          # Restore-only: the script builds --release; health-startup fastly is the saver.
+          cache-key: rust-release-wasip1
+          save-cache: "false"
 
       - uses: actions/setup-node@v4
         with:
@@ -156,7 +159,8 @@ jobs:
           # build" step below; the axum build and tests are native.
           target: wasm32-wasip1
           components: clippy
-          cache-key: cargo-axum
+          # Sole saver of rust-native (debug native builds and tests on Linux).
+          cache-key: rust-native
 
       - name: Read pinned Node.js version
         id: node-version
@@ -254,7 +258,9 @@ jobs:
         with:
           target: wasm32-unknown-unknown
           components: clippy
-          cache-key: cargo-cloudflare
+          # Restore-only: health-startup cloudflare (worker-build --release) is the saver.
+          cache-key: rust-wasm-unknown
+          save-cache: "false"
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
@@ -262,8 +268,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .tool-versions
-          cache: npm
-          cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Check Cloudflare adapter (native host)
         run: cargo check -p trusted-server-adapter-cloudflare
@@ -296,8 +305,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .tool-versions
-          cache: npm
-          cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Check Spin adapter (native host)
         run: cargo check -p trusted-server-adapter-spin
@@ -332,7 +344,9 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           components: clippy, rustfmt
-          cache-key: cargo-parity
+          # Restore-only: test-axum is the saver.
+          cache-key: rust-native
+          save-cache: "false"
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
@@ -340,8 +354,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .tool-versions
-          cache: npm
-          cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Format check (parity test crate)
         run: cargo fmt --manifest-path crates/trusted-server-integration-tests/Cargo.toml -- --check
@@ -369,7 +386,10 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           components: "clippy, rustfmt"
-          cache-key: cargo-cli
+          # test-axum is the sole saver of rust-native on Linux; the macOS leg is the
+          # only member of its own entry (runner.os is appended) so it saves.
+          cache-key: rust-native
+          save-cache: ${{ runner.os == 'macOS' && 'true' || 'false' }}
 
       - name: Read pinned Node.js version
         id: node-version
@@ -474,10 +494,8 @@ jobs:
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
-          # Restore `test-cli`'s cache read-only. The action only saves on
-          # main and this job only runs on PRs; `save-cache` keeps it
-          # restore-only if either changes.
-          cache-key: cargo-cli
+          # Restore `test-axum`'s rust-native cache read-only: this job only runs on PRs.
+          cache-key: rust-native
           save-cache: "false"
 
       # Building `ts` compiles trusted-server-core, whose trusted-server-js
@@ -514,11 +532,23 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
-          cache: "npm"
-          cache-dependency-path: crates/trusted-server-js/lib/package.json
+
+      - name: Restore npm cache
+        id: npm-cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Install dependencies
         run: npm ci
+
+      # Only main saves: PR-scoped npm caches evict main's shared caches.
+      - name: Save npm cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('crates/trusted-server-js/lib/package-lock.json') }}
 
       - name: Build bundle
         run: npm run build

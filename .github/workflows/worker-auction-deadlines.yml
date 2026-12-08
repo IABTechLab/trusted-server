@@ -39,6 +39,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.versions.outputs.node }}
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
       - name: Check Cloudflare smoke tool selection
         if: matrix.adapter == 'cloudflare'
         run: node --test scripts/smoke-cloudflare.test.mjs
@@ -49,7 +53,11 @@ jobs:
         with:
           target: ${{ matrix.adapter == 'cloudflare' && 'wasm32-unknown-unknown' || 'wasm32-wasip1' }}
           components: clippy
-          cache-key: worker-deadline-${{ matrix.adapter }}
+          # Restore-only: spin builds a debug wasm32-wasip1 example (saved by
+          # test-rust as rust-wasip1); cloudflare restores rust-wasm-unknown
+          # (saved by health-startup).
+          cache-key: ${{ matrix.adapter == 'cloudflare' && 'rust-wasm-unknown' || 'rust-wasip1' }}
+          save-cache: "false"
       - name: Install JS dependencies
         working-directory: crates/trusted-server-js/lib
         run: npm ci

@@ -135,6 +135,51 @@ branch that its base does not have yet includes those files too. Only 2 of
 147 recent PRs were documentation-only, so this part saves little; it is
 included because it costs no runner time.
 
+### 5. Stop cache eviction
+
+The repository's Actions cache is 10.66 GB against GitHub's 10 GB limit, so
+least-recently-used eviction runs constantly. Of 50 entries, 43 are per-PR
+npm caches (`node-cache-Linux-x64-npm-<hash>`, 76 to 138 MB each, scoped to
+`refs/pull/N/merge`). `actions/setup-node` with `cache: npm` saves on any
+cache miss regardless of branch; main's npm cache keeps being evicted, so
+every PR misses and saves its own copy. The Rust caches (0.8 to 2.8 GB each,
+about 17 distinct `cache-key` prefixes) cannot all fit, so only 4 main Rust
+caches survive and most jobs compile 250 to 900 third-party crates cold on
+every push.
+
+- **npm: restore everywhere, save only on main.** The composite action
+  `.github/actions/npm-cache` restores `~/.npm` with `actions/cache/restore`,
+  keyed on the lockfile hash with an OS-prefix fallback. It replaces every
+  `cache: npm` on `actions/setup-node`. `actions/cache/save` runs only on
+  pushes to `main`, and only on an exact-key miss: `test-typescript` saves the
+  TSJS lockfile and `format-docs` saves the `docs/` lockfile. The browser
+  lockfile is never saved because `integration-tests.yml` is PR-only, so
+  those jobs restore the TSJS key and download browser packages.
+- **Rust: fewer, smaller caches.** `setup-rust` sets
+  `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
+  `line-tables-only`, which keeps file and line in backtraces but shrinks
+  target directories and speeds linking; release and bench profiles are
+  untouched. The per-job `cache-key` values collapse to one per target and
+  build profile, because `cargo check` and release artifacts are not reused
+  by debug test builds. rust-cache saves a key only if it does not exist, so
+  each group has exactly one saver and every other member passes
+  `save-cache: "false"`. The groups are `rust-native` (saved by `test-axum`;
+  the macOS CLI leg saves its own OS-suffixed entry), `rust-wasip1` (saved by
+  `test-rust`, debug wasm tests), `rust-release-wasip1` (saved by the
+  health-startup Fastly leg), `rust-wasm-unknown` (saved by the
+  health-startup Cloudflare leg) and the unchanged `cargo-spin` and
+  `cargo-clippy`. Saving stays main-only.
+- **Tool installs.** The health-startup workflow's Fastly leg no longer runs
+  an uncached `cargo install viceroy` (about 5 minutes) and its Cloudflare leg
+  no longer runs an uncached `cargo install worker-build` (about 1.5
+  minutes). Both binaries are restored by version key and saved only on
+  `main`. The Viceroy key is the one `test.yml` and the integration setup
+  action already use.
+
+PR runs cannot save Rust caches, so the Rust-cache effect is measurable only
+after merge, once `main` has saved the new keys. The npm restore and
+tool-install caches are visible on the PR itself.
+
 ## Alternatives considered
 
 | Alternative                                                                   | Why not                                                                                                                                                                                                                                                                                                                                   |
@@ -147,16 +192,20 @@ included because it costs no runner time.
 
 ## Preservation obligations
 
-| Scenario                     | Current behaviour       | Intended change                         | Obligation                                                     | Evidence                                             |
-| ---------------------------- | ----------------------- | --------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------- |
-| Any code PR                  | Full suite              | Full suite                              | Same tests executed; required names unchanged                  | Test-name inventory of the draft vs a `main` run     |
-| Push to `main`               | Full suite              | Full suite, one group per run           | No `main` run is cancelled or replaced                         | Group expression uses `run_id` outside PRs           |
-| Two pushes to one PR         | Both runs finish        | Older run cancelled                     | Only same-PR, same-workflow runs cancel each other             | Two quick pushes to the draft                        |
-| Documentation-only PR        | Full suite              | Required checks run, end-to-end skipped | `integration-guide.md` still triggers the integration workflow | Filter guard test; guide-only and docs-only pushes   |
-| Linux browser-fixture tests  | Run in the Axum job     | Run in the Linux `test-cli` job         | Same filters, same zero-match guard                            | Test names in the new job's log                      |
-| Benchmark smoke test         | `cargo bench -- --test` | `cargo test --bench`                    | Every benchmark still runs once                                | Same two benchmarks reported by both commands        |
-| Axum feature selection tests | Four runs               | Four runs (unchanged)                   | A test compiled only without `geo-cloudfront` keeps running    | `--list` comparison showed the combined run drops it |
-| Repository script checks     | Seven jobs              | One job, seven steps                    | Every check runs and reports even after another fails          | Step list in the draft run                           |
+| Scenario                     | Current behaviour         | Intended change                           | Obligation                                                     | Evidence                                                |
+| ---------------------------- | ------------------------- | ----------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------- |
+| Any code PR                  | Full suite                | Full suite                                | Same tests executed; required names unchanged                  | Test-name inventory of the draft vs a `main` run        |
+| Push to `main`               | Full suite                | Full suite, one group per run             | No `main` run is cancelled or replaced                         | Group expression uses `run_id` outside PRs              |
+| Two pushes to one PR         | Both runs finish          | Older run cancelled                       | Only same-PR, same-workflow runs cancel each other             | Two quick pushes to the draft                           |
+| Documentation-only PR        | Full suite                | Required checks run, end-to-end skipped   | `integration-guide.md` still triggers the integration workflow | Filter guard test; guide-only and docs-only pushes      |
+| Linux browser-fixture tests  | Run in the Axum job       | Run in the Linux `test-cli` job           | Same filters, same zero-match guard                            | Test names in the new job's log                         |
+| Benchmark smoke test         | `cargo bench -- --test`   | `cargo test --bench`                      | Every benchmark still runs once                                | Same two benchmarks reported by both commands           |
+| Axum feature selection tests | Four runs                 | Four runs (unchanged)                     | A test compiled only without `geo-cloudfront` keeps running    | `--list` comparison showed the combined run drops it    |
+| Repository script checks     | Seven jobs                | One job, seven steps                      | Every check runs and reports even after another fails          | Step list in the draft run                              |
+| npm dependency cache         | `cache: npm` saves per PR | Restore on every run, save on `main` only | Same `npm ci` steps, run after the restore                     | Restore step precedes every `npm ci`; no PR cache saved |
+| Rust cache keys              | About 17 per-job keys     | One key per compilation target            | Same builds and tests; `cache-save-if` stays main-only         | `grep cache-key` over workflows and actions             |
+| Dev and test debuginfo       | Full debuginfo            | `line-tables-only`                        | Backtraces keep file and line; release profile unchanged       | No test reads DWARF; release profile not touched        |
+| Viceroy and `worker-build`   | Built on every run        | Restored by version key                   | Same pinned versions installed on a miss                       | Install steps run only on cache miss                    |
 
 ## Expected effect
 
@@ -170,6 +219,11 @@ and 36 jobs, median 159 and 33):
 - Merged script jobs: 6 fewer jobs per push, so about 30 instead of about 36. Every job waits for a runner slot, so fewer jobs matters even where
   minutes barely change.
 - Documentation filter: about 1% of PRs.
+- Cache eviction: the Rust-cache effect is measurable only after merge. Once
+  `main` has saved the shared keys, PR jobs should stop compiling hundreds of
+  third-party crates cold, and total cache storage should fall under the 10
+  GB limit. The Viceroy install (about 5 minutes) and `worker-build` install
+  (about 1.5 minutes) leave the health-startup critical path once cached.
 
 Together that is likely under 10% of runner load. It will not fix the queue
 alone. The follow-up below is where most of the reduction is.

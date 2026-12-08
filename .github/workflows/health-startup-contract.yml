@@ -41,11 +41,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.versions.outputs.nodejs }}
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
           target: ${{ matrix.adapter == 'cloudflare' && 'wasm32-unknown-unknown' || 'wasm32-wasip1' }}
-          cache-key: health-startup-${{ matrix.adapter }}
+          # One cache per target and profile; axum is native debug, fastly and
+          # spin are wasm32-wasip1 release, cloudflare is wasm32-unknown-unknown
+          # release. Only the leg that saves each group is listed in
+          # save-cache (fastly, cloudflare); the others restore only.
+          cache-key: ${{ matrix.adapter == 'axum' && 'rust-native' || matrix.adapter == 'cloudflare' && 'rust-wasm-unknown' || 'rust-release-wasip1' }}
+          save-cache: ${{ (matrix.adapter == 'fastly' || matrix.adapter == 'cloudflare') && 'true' || 'false' }}
       - name: Install fixture prerequisites
         run: sudo apt-get update && sudo apt-get install --yes curl jq procps shellcheck
       - name: Install JS dependencies
@@ -61,23 +70,56 @@ jobs:
         run: node --test scripts/smoke-axum.test.mjs
       - name: Build current operator CLI
         run: cargo build --locked -p trusted-server-cli --bin ts
+      # Restore on every run; only main saves, so PR runs cannot add a
+      # PR-scoped copy that evicts main's caches. Same key as test.yml and the
+      # integration setup action, so their saved binary is reused.
+      - name: Restore Viceroy binary
+        id: cache-viceroy
+        if: matrix.adapter == 'fastly'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/viceroy
+          key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
+      - name: Install Viceroy
+        if: matrix.adapter == 'fastly' && steps.cache-viceroy.outputs.cache-hit != 'true'
+        run: cargo install viceroy --version "${{ steps.versions.outputs.viceroy }}" --locked --force
+      - name: Save Viceroy binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.adapter == 'fastly' && steps.cache-viceroy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/viceroy
+          key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
       - name: Install pinned Fastly tools
         if: matrix.adapter == 'fastly'
         shell: bash
         run: |
-          cargo install viceroy --version "${{ steps.versions.outputs.viceroy }}" --locked --force
           mkdir -p "$RUNNER_TEMP/fastly"
           curl --fail --location --silent --show-error "https://github.com/fastly/cli/releases/download/v${{ steps.versions.outputs.fastly }}/fastly_v${{ steps.versions.outputs.fastly }}_linux-amd64.tar.gz" --output "$RUNNER_TEMP/fastly.tar.gz"
           test "${{ steps.versions.outputs.fastly }}" = 16.0.0
           echo "b1b89112f1f1291ff275393779ffdacba8724ac64091bda0fa6000ae06308459  $RUNNER_TEMP/fastly.tar.gz" | sha256sum --check
           tar -xz -C "$RUNNER_TEMP/fastly" -f "$RUNNER_TEMP/fastly.tar.gz"
           echo "$RUNNER_TEMP/fastly" >> "$GITHUB_PATH"
+      - name: Restore worker-build binary
+        id: cache-worker-build
+        if: matrix.adapter == 'cloudflare'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-${{ runner.os }}-v${{ steps.versions.outputs.worker }}
+      - name: Install worker-build
+        if: matrix.adapter == 'cloudflare' && steps.cache-worker-build.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "=${{ steps.versions.outputs.worker }}" worker-build
+      - name: Save worker-build binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.adapter == 'cloudflare' && steps.cache-worker-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-${{ runner.os }}-v${{ steps.versions.outputs.worker }}
       - name: Install local Cloudflare tools
         if: matrix.adapter == 'cloudflare'
         shell: bash
         run: |
           bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
-          cargo install --locked --version "=${{ steps.versions.outputs.worker }}" worker-build
           mkdir -p "$RUNNER_TEMP/bindgen"
           # Reuse the locked tool and published digest from the deadline fixture.
           test "${{ steps.versions.outputs.bindgen }}" = 0.2.126

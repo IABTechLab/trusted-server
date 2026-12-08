@@ -377,6 +377,13 @@ are never path-filtered. In `test.yml`, `./scripts/test-cli.sh` (CLI tests plus
 the ignored browser fixtures, with their zero-match guard) runs in the Linux
 leg of the `ts CLI, native` job, and the HTML processor benchmark smoke test
 runs as `cargo test -p trusted-server-core --bench html_processor_bench`.
+Never use `cache: npm` on `actions/setup-node`: it saves a per-PR copy on every
+miss and evicts main's caches. Restore with `.github/actions/npm-cache` and save
+with `actions/cache/save` only on pushes to `main`. Rust cache keys are shared per
+target and profile (`rust-native`, `rust-wasip1`, `rust-release-wasip1`,
+`rust-wasm-unknown`, plus `cargo-spin` and `cargo-clippy`) with exactly one
+saver each; other jobs pass `save-cache: "false"`. Reuse a key instead of
+adding a per-job one.
 
 Every PR must pass:
 

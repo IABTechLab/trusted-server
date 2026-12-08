@@ -59,7 +59,10 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           components: clippy
-          cache-key: cargo-stock-celld-records
+          # Restore-only: explicit --target builds live in target/<triple>/, so
+          # this job must not win the shared rust-native save from test-axum.
+          cache-key: rust-native
+          save-cache: "false"
 
       - name: Install the official pinned celld runtime
         shell: bash
