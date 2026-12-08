@@ -367,6 +367,17 @@ the `404` until they are reloaded or the cache expires. After the auction is
 turned on, open tabs and cached copies of pages served while it was off send no
 `trustedServer` demand until they are reloaded or the cache expires.
 
+Each `POST /auction` from the `trustedServer` adapter carries the auction
+context that browser integrations register, as `config`, the same object
+`tsjs.requestAds()` sends. Integrations served as separate bundles, such as
+Permutive, register in a registry the Prebid artifact shares, so their keys
+(`permutive_segments` for Permutive) reach `/auction` from Prebid auctions too.
+The adapter leaves `config` out when no integration returns data. The server
+keeps only the keys listed in
+[`[auction].allowed_context_keys`](/guide/configuration#auction-configuration),
+which defaults to none, and drops the rest. Bidders don't receive the context;
+only the `adserver_mock` mediator reads it.
+
 `pbjs.requestBids` selects ad units as Prebid does: `adUnitCodes`, one code or
 a list, narrows the explicit `adUnits`, or else `pbjs.adUnits`. An absent or
 empty `adUnitCodes`, such as `pbjs.requestBids({ adUnitCodes: [] })`, selects
@@ -1176,8 +1187,12 @@ In practice, this gives operators both:
 
 Browser and programmatic auction endpoint used by the Trusted Server Prebid adapter.
 
-**Request Body**: Ad units configuration
+**Request Body**: Ad units, current-request `eids`, and registered auction
+context as `config` when an integration returns any. The server keeps only the
+`config` keys in `[auction].allowed_context_keys`.
 **Response**: OpenRTB bid response with creatives
+
+See the [`/auction` reference](/guide/api-reference#post-auction) for the body.
 
 ### GET /integrations/prebid/bundle.js
 
