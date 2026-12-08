@@ -2030,3 +2030,254 @@ fn malformed_top_level_standard_response_is_error() {
     assert_eq!(response.status, BidStatus::Error);
     assert_eq!(response.metadata["error_type"], "parse_response");
 }
+
+/// One fictional Permutive fragment for `bidder`'s cohorts.
+fn permutive_fragment(cohort: &str) -> Value {
+    json!({
+        "user": {
+            "data": [
+                {"name": "permutive.com", "segment": [{"id": cohort}]},
+                {"name": "permutive.com", "ext": {"segtax": 600}, "segment": [{"id": "101"}]}
+            ],
+            "keywords": format!("p_standard={cohort}"),
+            "ext": {"data": {"p_standard": [cohort]}}
+        },
+        "site": {"ext": {"permutive": {"p_standard": [cohort]}}}
+    })
+}
+
+/// Context carrying both Permutive keys, with fragments for routed and
+/// unrouted bidders.
+fn permutive_context() -> HashMap<String, crate::auction::context::ContextValue> {
+    let parse = |value: Value| {
+        serde_json::from_value::<crate::auction::context::ContextValue>(value)
+            .expect("should parse context value")
+    };
+    HashMap::from([
+        (
+            "permutive_segments".to_string(),
+            parse(json!(["90000001", "90000002"])),
+        ),
+        (
+            "permutive_bidder_ortb2".to_string(),
+            parse(json!({
+                "alphaBidder": permutive_fragment("20000001"),
+                "betaBidder": permutive_fragment("20000002"),
+                "directBidder": permutive_fragment("20000003"),
+                "unroutedBidder": permutive_fragment("20000004")
+            })),
+        ),
+    ])
+}
+
+/// Plan with a Prebid Server provider owning two bidders, a standard provider
+/// owning one, and an all-eligible APS provider.
+fn permutive_plan() -> AuctionPlan {
+    let provider = |profile: &str, routing: RoutingMode, profile_config: Value| ProviderConfig {
+        allow_insecure_http: false,
+        mtls: false,
+        protocol: "openrtb-2.6".to_string(),
+        profile: profile.to_string(),
+        endpoint: format!("https://{profile}.example.test/openrtb"),
+        timeout_ms: Some(321),
+        routing,
+        notifications: NotificationConfig::default(),
+        profile_config,
+    };
+    let route = |bidder: &str, provider: &str| {
+        (
+            BidderId::from_str(bidder).expect("should parse bidder"),
+            BidderRouteConfig {
+                provider: ProviderId::from_str(provider).expect("should parse provider"),
+            },
+        )
+    };
+    AuctionPlan::compile(AuctionPlanConfig {
+        timeout_ms: 321,
+        providers: BTreeMap::from([
+            (
+                ProviderId::from_str("fictional-aps").expect("should parse provider"),
+                provider(
+                    "aps",
+                    RoutingMode::AllEligible,
+                    json!({"account_id": "example-account-id"}),
+                ),
+            ),
+            (
+                ProviderId::from_str("fictional-direct").expect("should parse provider"),
+                provider("standard", RoutingMode::Explicit, json!({})),
+            ),
+            (
+                ProviderId::from_str("fictional-pbs").expect("should parse provider"),
+                provider(
+                    "prebid-server",
+                    RoutingMode::Explicit,
+                    json!({"debug": true}),
+                ),
+            ),
+        ]),
+        bidders: BTreeMap::from([
+            route("alphaBidder", "fictional-pbs"),
+            route("betaBidder", "fictional-pbs"),
+            route("directBidder", "fictional-direct"),
+        ]),
+        mediator: None,
+        request_signing: None,
+        mtls_slot: Default::default(),
+    })
+    .expect("should compile Permutive plan")
+}
+
+/// Build every provider's request for `bidder_params` and `context`, keyed by
+/// provider ID.
+fn permutive_bodies(
+    bidder_params: &Value,
+    context: HashMap<String, crate::auction::context::ContextValue>,
+) -> BTreeMap<String, Value> {
+    let plan = permutive_plan();
+    let mut request = canonical_parity_auction_request();
+    request.slots[0].bidders = HashMap::from([(
+        "trustedServer".to_string(),
+        json!({"bidderParams": bidder_params}),
+    )]);
+    request.context = context;
+    let inbound = Request::builder()
+        .uri("https://publisher.example/auction")
+        .body(EdgeBody::empty())
+        .expect("should build inbound request");
+    let routed = route_auction(request, &inbound, &plan, None);
+    routed
+        .inputs()
+        .iter()
+        .map(|input| {
+            let provider = plan
+                .providers()
+                .iter()
+                .find(|provider| provider.id == *input.provider_id())
+                .expect("should find routed provider");
+            let built = match build_request(input, &routed, provider, 321, &finalization(None))
+                .expect("should build request")
+            {
+                OpenRtbBuildOutcome::Ready(request) => request,
+                OpenRtbBuildOutcome::NoImpressions => panic!("should retain impression"),
+            };
+            (
+                input.provider_id().to_string(),
+                serde_json::to_value(built).expect("should serialize request"),
+            )
+        })
+        .collect()
+}
+
+fn all_bidder_params() -> Value {
+    json!({
+        "alphaBidder": {"placement": "alpha"},
+        "betaBidder": {"placement": "beta"},
+        "directBidder": {"placement": "direct"}
+    })
+}
+
+#[test]
+fn pbs_bidderconfig_carries_permutive_data_for_routed_bidders_only() {
+    let bodies = permutive_bodies(&all_bidder_params(), permutive_context());
+    let pbs = &bodies["fictional-pbs"];
+
+    assert_eq!(
+        pbs["ext"]["prebid"]["bidderconfig"],
+        json!([
+            {"bidders": ["alphaBidder"], "config": {"ortb2": permutive_fragment("20000001")}},
+            {"bidders": ["betaBidder"], "config": {"ortb2": permutive_fragment("20000002")}}
+        ]),
+        "should write one entry per routed Prebid Server bidder under its imp bidder name"
+    );
+    assert_eq!(
+        pbs["imp"][0]["ext"]["prebid"]["bidder"],
+        json!({"alphaBidder": {"placement": "alpha"}, "betaBidder": {"placement": "beta"}}),
+        "should name bidders in bidderconfig as the impressions do"
+    );
+    assert_eq!(
+        (
+            &pbs["ext"]["prebid"]["debug"],
+            &pbs["ext"]["prebid"]["returnallbidstatus"],
+            &pbs["ext"]["trusted_server"]["request_host"],
+        ),
+        (&json!(true), &json!(true), &json!("publisher.example")),
+        "should keep the existing ext.prebid fields and the trusted_server extension"
+    );
+    let serialized = pbs.to_string();
+    for absent in ["directBidder", "unroutedBidder", "20000003", "20000004"] {
+        assert!(
+            !serialized.contains(absent),
+            "should drop data for bidders outside this provider: {absent}"
+        );
+    }
+    for segment in ["90000001", "90000002"] {
+        assert!(
+            !serialized.contains(segment),
+            "should never send permutive_segments to bidders"
+        );
+    }
+}
+
+#[test]
+fn pbs_bidderconfig_omits_bidders_absent_from_the_auction() {
+    let bodies = permutive_bodies(
+        &json!({"alphaBidder": {"placement": "alpha"}}),
+        permutive_context(),
+    );
+
+    assert_eq!(
+        bodies["fictional-pbs"]["ext"]["prebid"]["bidderconfig"],
+        json!([{"bidders": ["alphaBidder"], "config": {"ortb2": permutive_fragment("20000001")}}]),
+        "should write entries only for bidders this auction routes"
+    );
+}
+
+#[test]
+fn pbs_request_has_no_bidderconfig_without_routed_permutive_data() {
+    let without_context = permutive_bodies(&all_bidder_params(), HashMap::new());
+    let mut only_segments = permutive_context();
+    only_segments.remove("permutive_bidder_ortb2");
+    let segments_only = permutive_bodies(&all_bidder_params(), only_segments);
+    let unrouted_only = permutive_bodies(
+        &all_bidder_params(),
+        HashMap::from([(
+            "permutive_bidder_ortb2".to_string(),
+            serde_json::from_value(json!({"unroutedBidder": permutive_fragment("20000004")}))
+                .expect("should parse context value"),
+        )]),
+    );
+
+    for (case, bodies) in [
+        ("without context", without_context),
+        ("with only permutive_segments", segments_only),
+        ("with only unrouted bidders", unrouted_only),
+    ] {
+        assert_eq!(
+            bodies["fictional-pbs"]["ext"]["prebid"],
+            json!({"debug": true, "returnallbidstatus": true}),
+            "should leave ext.prebid unchanged {case}"
+        );
+    }
+}
+
+#[test]
+fn aps_and_standard_requests_carry_no_permutive_data() {
+    let bodies = permutive_bodies(&all_bidder_params(), permutive_context());
+
+    for provider in ["fictional-aps", "fictional-direct"] {
+        let serialized = bodies[provider].to_string();
+        for absent in [
+            "permutive",
+            "p_standard",
+            "bidderconfig",
+            "2000000",
+            "9000000",
+        ] {
+            assert!(
+                !serialized.contains(absent),
+                "{provider} should carry no Permutive data: found {absent}"
+            );
+        }
+    }
+}

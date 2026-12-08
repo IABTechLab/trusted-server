@@ -914,6 +914,9 @@ mod tests {
     use super::*;
     use crate::auction::config::AuctionConfig;
 
+    use crate::auction::plan::{
+        BidderRouteConfig, NotificationConfig, ProviderConfig, RoutingMode,
+    };
     use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
     use crate::auction::test_support::{assert_no_user_eids, user_eids};
 
@@ -944,6 +947,7 @@ mod tests {
     use edgezero_core::error::{BadGatewayReason, EdgeError};
     use edgezero_core::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -3388,6 +3392,137 @@ mod tests {
             "should send the auction request to the bidder"
         );
         serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    const PERMUTIVE_PBS_ENDPOINT: &str = "https://pbs.example/openrtb2/auction";
+
+    /// Send one `/auction` request carrying Permutive context through a Prebid
+    /// Server provider and return the outbound bid request.
+    async fn permutive_pbs_bid_request(allowed_context_keys: &[&str]) -> serde_json::Value {
+        let provider_id: crate::auction::plan::ProviderId =
+            "fictional-pbs".parse().expect("should parse provider");
+        let mut settings = create_test_settings();
+        settings.auction = AuctionConfig {
+            enabled: true,
+            providers: BTreeMap::from([(
+                provider_id.clone(),
+                ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
+                    protocol: "openrtb-2.6".to_string(),
+                    profile: "prebid-server".to_string(),
+                    endpoint: PERMUTIVE_PBS_ENDPOINT.to_string(),
+                    timeout_ms: None,
+                    routing: RoutingMode::Explicit,
+                    notifications: NotificationConfig::default(),
+                    profile_config: json!({}),
+                },
+            )]),
+            bidders: BTreeMap::from([(
+                "exampleBidder".parse().expect("should parse bidder"),
+                BidderRouteConfig {
+                    provider: provider_id,
+                },
+            )]),
+            allowed_context_keys: allowed_context_keys
+                .iter()
+                .map(|key| (*key).to_string())
+                .collect(),
+            timeout_ms: 2000,
+            ..Default::default()
+        };
+        let orchestrator =
+            crate::auction::build_orchestrator(&settings).expect("should build the orchestrator");
+        let clock = TestClock::new();
+        let bidders = ScriptedHttpClient::new(&clock);
+        bidders.respond_to(
+            http::Method::POST,
+            PERMUTIVE_PBS_ENDPOINT,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        );
+        let services = build_services_with_outbound_client(&bidders, &clock);
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+        let fragment = json!({
+            "user": {
+                "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
+                "keywords": "p_standard=20000001"
+            }
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example.com/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&json!({
+                    "adUnits": [{
+                        "code": "div-gpt-ad-1",
+                        "mediaTypes": { "banner": { "sizes": [[300, 250]] } },
+                        "bids": [{
+                            "bidder": "trustedServer",
+                            "params": {"bidderParams": {"exampleBidder": {"placement": "p"}}}
+                        }]
+                    }],
+                    "config": {
+                        "permutive_segments": ["90000001"],
+                        "permutive_bidder_ortb2": {
+                            "exampleBidder": fragment,
+                            "otherBidder": fragment
+                        }
+                    }
+                }))
+                .expect("should serialize body"),
+            ))
+            .expect("should build auction request");
+
+        let _ = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            req,
+        )
+        .await;
+
+        let sent = bidders.requests();
+        assert_eq!(sent.len(), 1, "should send the auction to Prebid Server");
+        serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    #[tokio::test]
+    async fn allowed_permutive_bidder_ortb2_reaches_prebid_server_bidderconfig() {
+        let sent =
+            permutive_pbs_bid_request(&["permutive_segments", "permutive_bidder_ortb2"]).await;
+
+        assert_eq!(
+            sent["ext"]["prebid"]["bidderconfig"],
+            json!([{
+                "bidders": ["exampleBidder"],
+                "config": {"ortb2": {"user": {
+                    "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
+                    "keywords": "p_standard=20000001"
+                }}}
+            }]),
+            "should carry the routed bidder's fragment only"
+        );
+        assert!(
+            !sent.to_string().contains("90000001"),
+            "should never send permutive_segments to a bidder"
+        );
+    }
+
+    #[tokio::test]
+    async fn permutive_bidder_ortb2_without_the_allowed_key_changes_nothing() {
+        let sent = permutive_pbs_bid_request(&["permutive_segments"]).await;
+
+        assert_eq!(
+            sent["ext"]["prebid"],
+            json!({}),
+            "should write no bidderconfig when the key is not allowed"
+        );
+        assert!(
+            !sent.to_string().contains("20000001"),
+            "should carry no Permutive cohort"
+        );
     }
 
     #[tokio::test]
