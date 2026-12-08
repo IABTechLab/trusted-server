@@ -91,11 +91,11 @@ its result and keeps saving caches.
 - Run the HTML processor benchmark smoke test in the test profile
   (`cargo test --bench html_processor_bench`). Today it builds an optimised
   profile for 1 minute 14 seconds just to run each benchmark once.
-- Replace the four separate Axum feature runs with one run that enables
-  `geo-cloudfront`, `geo-kv`, `aws-dynamodb-ec` and `celld-ec` together, but
-  only if every currently selected test passes and is still selected. Some
-  tests assert feature-specific selection, so this is verified before it is
-  adopted; if it fails, the four runs stay.
+- Keep the four separate Axum feature runs. Combining `geo-cloudfront`,
+  `geo-kv`, `aws-dynamodb-ec` and `celld-ec` in one run was checked and
+  rejected: `compiled_out_geo_selection_fails_before_store_preparation_and_listen`
+  in `tests/startup.rs` is compiled only when `geo-cloudfront` is off, so a
+  combined run would drop it.
 
 ### 3. Merge the small `format.yml` jobs
 
@@ -147,28 +147,27 @@ included because it costs no runner time.
 
 ## Preservation obligations
 
-| Scenario                     | Current behaviour       | Intended change                         | Obligation                                                     | Evidence                                           |
-| ---------------------------- | ----------------------- | --------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------- |
-| Any code PR                  | Full suite              | Full suite                              | Same tests executed; required names unchanged                  | Test-name inventory of the draft vs a `main` run   |
-| Push to `main`               | Full suite              | Full suite, one group per run           | No `main` run is cancelled or replaced                         | Group expression uses `run_id` outside PRs         |
-| Two pushes to one PR         | Both runs finish        | Older run cancelled                     | Only same-PR, same-workflow runs cancel each other             | Two quick pushes to the draft                      |
-| Documentation-only PR        | Full suite              | Required checks run, end-to-end skipped | `integration-guide.md` still triggers the integration workflow | Filter guard test; guide-only and docs-only pushes |
-| Linux browser-fixture tests  | Run in the Axum job     | Run in the Linux `test-cli` job         | Same filters, same zero-match guard                            | Test names in the new job's log                    |
-| Benchmark smoke test         | `cargo bench -- --test` | `cargo test --bench`, if equivalent     | Every benchmark still runs once                                | Benchmark list compared locally                    |
-| Axum feature selection tests | Four runs               | One combined run, if verified           | Every previously selected test passes and is still selected    | `--list` comparison before/after                   |
-| Repository script checks     | Seven jobs              | One job, seven steps                    | Every check runs and reports even after another fails          | Step list in the draft run                         |
+| Scenario                     | Current behaviour       | Intended change                         | Obligation                                                     | Evidence                                             |
+| ---------------------------- | ----------------------- | --------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------- |
+| Any code PR                  | Full suite              | Full suite                              | Same tests executed; required names unchanged                  | Test-name inventory of the draft vs a `main` run     |
+| Push to `main`               | Full suite              | Full suite, one group per run           | No `main` run is cancelled or replaced                         | Group expression uses `run_id` outside PRs           |
+| Two pushes to one PR         | Both runs finish        | Older run cancelled                     | Only same-PR, same-workflow runs cancel each other             | Two quick pushes to the draft                        |
+| Documentation-only PR        | Full suite              | Required checks run, end-to-end skipped | `integration-guide.md` still triggers the integration workflow | Filter guard test; guide-only and docs-only pushes   |
+| Linux browser-fixture tests  | Run in the Axum job     | Run in the Linux `test-cli` job         | Same filters, same zero-match guard                            | Test names in the new job's log                      |
+| Benchmark smoke test         | `cargo bench -- --test` | `cargo test --bench`                    | Every benchmark still runs once                                | Same two benchmarks reported by both commands        |
+| Axum feature selection tests | Four runs               | Four runs (unchanged)                   | A test compiled only without `geo-cloudfront` keeps running    | `--list` comparison showed the combined run drops it |
+| Repository script checks     | Seven jobs              | One job, seven steps                    | Every check runs and reports even after another fails          | Step list in the draft run                           |
 
 ## Expected effect
 
-This change is modest. Measured or estimated per PR push, against a mean of
-about 159 runner minutes and about 40 jobs:
+This change is modest. Measured or estimated per PR push, against the
+14-day baseline (60 sampled pushes since 2026-11-24: mean 164 runner minutes
+and 36 jobs, median 159 and 33):
 
 - Cancellation: about 4% of runs were superseded while running.
-- Repeated work: about 1–5 runner minutes, depending on whether the combined
-  Axum feature run is adopted (CLI recompile about 40 s, optimised benchmark
-  build about 74 s, three extra Axum feature builds and runs about 3
-  minutes).
-- Merged script jobs: 6 fewer jobs per push, so about 34 instead of about 40. Every job waits for a runner slot, so fewer jobs matters even where
+- Repeated work: about 2 runner minutes (CLI recompile about 40 s, optimised
+  benchmark build about 74 s).
+- Merged script jobs: 6 fewer jobs per push, so about 30 instead of about 36. Every job waits for a runner slot, so fewer jobs matters even where
   minutes barely change.
 - Documentation filter: about 1% of PRs.
 
