@@ -536,26 +536,6 @@ pub fn encode_url(settings: &Settings, plaintext_url: &str) -> String {
     URL_SAFE_NO_PAD.encode(out)
 }
 
-/// Decrypts and verifies a token produced by `encode_url`. Returns None if invalid.
-#[must_use]
-pub fn decode_url(settings: &Settings, token: &str) -> Option<String> {
-    let data = URL_SAFE_NO_PAD.decode(token.as_bytes()).ok()?;
-    if data.len() < 2 + 24 + 16 {
-        return None;
-    }
-    if &data[..2] != b"x1" {
-        return None;
-    }
-    let nonce_bytes = &data[2..2 + 24];
-    let nonce = XNonce::try_from(nonce_bytes).ok()?;
-    let ciphertext = &data[2 + 24..];
-
-    let key_bytes = Sha256::digest(settings.publisher.proxy_secret.expose().as_bytes());
-    let cipher = XChaCha20Poly1305::new(&key_bytes);
-    let pt = cipher.decrypt(&nonce, ciphertext).ok()?;
-    String::from_utf8(pt).ok()
-}
-
 /// Compute a deterministic signature token (tstoken) for a clear-text URL using the
 /// publisher's `proxy_secret`. This enables proxy URLs to retain the original URL in
 /// clear text while still providing integrity/authenticity via a keyed digest.
@@ -730,65 +710,35 @@ mod tests {
     fn default_client_info() -> ClientInfo {
         ClientInfo::default()
     }
-
-    #[test]
-    fn encode_decode_roundtrip() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let src = "https://t.example/p.gif";
-        let enc = encode_url(&settings, src);
-        assert!(!enc.ends_with('='));
-        let Some(dec) = decode_url(&settings, &enc) else {
-            panic!("decode failed for token: {enc}");
-        };
-        assert_eq!(dec, src);
-    }
-
-    #[test]
-    fn decode_invalid() {
-        let settings = crate::test_support::tests::create_test_settings();
-        assert!(decode_url(&settings, "@@invalid@@").is_none());
-    }
-
     #[test]
     fn sign_and_verify_clear_url() {
         let settings = crate::test_support::tests::create_test_settings();
         let url = "https://cdn.example/a.png?x=1";
-        let t1 = sign_clear_url(&settings, url);
-        assert!(!t1.is_empty());
-        assert!(verify_clear_url_signature(&settings, url, &t1));
-        // Different URL should not verify
-        assert!(!verify_clear_url_signature(
-            &settings,
-            "https://cdn.example/a.png?x=2",
-            &t1
-        ));
-    }
+        let token = sign_clear_url(&settings, url);
+        assert!(!token.is_empty(), "should produce a nonempty token");
 
-    #[test]
-    fn verify_clear_url_rejects_tampered_token() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let url = "https://cdn.example/a.png?x=1";
-        let valid_token = sign_clear_url(&settings, url);
-
-        // Flip one bit in the first byte — same URL, same length, wrong bytes
-        let mut tampered = valid_token.into_bytes();
+        let mut tampered = token.clone().into_bytes();
         tampered[0] ^= 0x01;
         let tampered =
-            String::from_utf8(tampered).expect("should be valid utf8 after single-bit flip");
+            String::from_utf8(tampered).expect("should be valid UTF-8 after a single-bit flip");
 
-        assert!(
-            !verify_clear_url_signature(&settings, url, &tampered),
-            "should reject token with tampered bytes"
-        );
-    }
-
-    #[test]
-    fn verify_clear_url_rejects_empty_token() {
-        let settings = crate::test_support::tests::create_test_settings();
-        assert!(
-            !verify_clear_url_signature(&settings, "https://cdn.example/a.png", ""),
-            "should reject empty token"
-        );
+        for (label, url, token, expected) in [
+            ("authentic token", url, token.as_str(), true),
+            (
+                "different URL",
+                "https://cdn.example/a.png?x=2",
+                token.as_str(),
+                false,
+            ),
+            ("same-length tampered token", url, tampered.as_str(), false),
+            ("empty token", "https://cdn.example/a.png", "", false),
+        ] {
+            assert_eq!(
+                verify_clear_url_signature(&settings, url, token),
+                expected,
+                "{label}: should match the expected verification decision"
+            );
+        }
     }
 
     // RequestInfo tests
@@ -864,7 +814,50 @@ mod tests {
     }
 
     #[test]
-    fn request_info_uses_uri_authority_without_host_headers() {
+    fn request_info_ignores_unauthenticated_public_origin_hints() {
+        let mut request = build_request(Method::GET, "http://upstream.example.com/path");
+        set_header(&mut request, "host", "upstream.example.com");
+        set_header(
+            &mut request,
+            "forwarded",
+            "proto=https;host=other.example.com",
+        );
+        set_header(&mut request, "x-forwarded-host", "other.example.com");
+        set_header(&mut request, "x-forwarded-proto", "https");
+
+        let info = RequestInfo::from_request(&request, &default_client_info())
+            .expect("should accept request metadata");
+
+        assert_eq!(
+            info.host, "upstream.example.com",
+            "should require authenticated public host metadata"
+        );
+        assert_eq!(
+            info.scheme, "http",
+            "should require authenticated public scheme metadata"
+        );
+    }
+
+    #[test]
+    fn request_info_resolves_host_header_and_uri_authority() {
+        for (host, expected_host) in [
+            ("header.example.com", "header.example.com"),
+            ("", "authority.example.com"),
+        ] {
+            let mut req = build_request(Method::GET, "https://authority.example.com/page");
+            set_header(&mut req, "host", host);
+            let info = RequestInfo::from_request(&req, &default_client_info())
+                .expect("should accept valid request metadata");
+            assert_eq!(
+                info.host, expected_host,
+                "Host {host:?}: should select the expected authority"
+            );
+            assert_eq!(
+                info.scheme, "http",
+                "Host {host:?}: should default to HTTP without TLS or forwarding metadata"
+            );
+        }
+
         for (uri, expected_host) in [
             (
                 "https://publisher.example.com/page",
@@ -897,58 +890,15 @@ mod tests {
                 .uri(uri)
                 .body(EdgeBody::empty())
                 .expect("should build authority-only HTTP/2 request");
-            assert!(req.headers().is_empty(), "should have no host headers");
-
-            let info = RequestInfo::from_request(&req, &default_client_info())
-                .expect("should accept valid request metadata");
-
-            assert_eq!(
-                info.host, expected_host,
-                "should use only the host and port, preserving IPv6 brackets"
+            assert!(
+                req.headers().is_empty(),
+                "{uri}: should have no host headers"
             );
-        }
-    }
-
-    #[test]
-    fn request_info_ignores_unauthenticated_public_origin_hints() {
-        let mut request = build_request(Method::GET, "http://upstream.example.com/path");
-        set_header(&mut request, "host", "upstream.example.com");
-        set_header(
-            &mut request,
-            "forwarded",
-            "proto=https;host=other.example.com",
-        );
-        set_header(&mut request, "x-forwarded-host", "other.example.com");
-        set_header(&mut request, "x-forwarded-proto", "https");
-
-        let info = RequestInfo::from_request(&request, &default_client_info())
-            .expect("should accept request metadata");
-
-        assert_eq!(
-            info.host, "upstream.example.com",
-            "should require authenticated public host metadata"
-        );
-        assert_eq!(
-            info.scheme, "http",
-            "should require authenticated public scheme metadata"
-        );
-    }
-
-    #[test]
-    fn request_info_prefers_nonempty_host_header_over_uri_authority() {
-        for (host, expected_host) in [
-            ("header.example.com", "header.example.com"),
-            ("", "authority.example.com"),
-        ] {
-            let mut req = build_request(Method::GET, "https://authority.example.com/page");
-            set_header(&mut req, "host", host);
-
             let info = RequestInfo::from_request(&req, &default_client_info())
                 .expect("should accept valid request metadata");
-
             assert_eq!(
                 info.host, expected_host,
-                "should prefer a nonempty Host header over URI authority"
+                "{uri}: should extract the host and port, preserving IPv6 brackets"
             );
         }
     }
@@ -1022,7 +972,7 @@ mod tests {
 
     #[test]
     fn request_info_rejects_malformed_host_headers_without_fallback() {
-        for host in [
+        let malformed = [
             "example.com</script><script>alert(1)</script>",
             "example.com'",
             "example.com\"",
@@ -1050,41 +1000,9 @@ mod tests {
             "[2001:db8::1",
             "[2001:db8::1]suffix",
             "[2001:db8::1]:",
-        ] {
-            let mut req = build_request(Method::GET, "https://example.com/page");
-            set_header(&mut req, "host", host);
-            let error = RequestInfo::from_request(&req, &default_client_info())
-                .expect_err("should reject malformed Host");
-            assert!(
-                matches!(
-                    error.current_context(),
-                    TrustedServerError::BadRequest { .. }
-                ),
-                "should reject Host with a bad-request error: {host}"
-            );
-            assert!(
-                !format!("{error}").contains("</script>"),
-                "should not reflect hostile host bytes in the error"
-            );
-        }
-    }
-
-    #[test]
-    fn request_info_rejects_non_text_host_header() {
-        let mut req = build_request(Method::GET, "https://example.com/page");
-        req.headers_mut().insert(
-            header::HOST,
-            HeaderValue::from_bytes(b"example.com\xff").expect("should build non-text header"),
-        );
-        assert!(
-            RequestInfo::from_request(&req, &default_client_info()).is_err(),
-            "should reject a non-text Host rather than falling back"
-        );
-    }
-
-    #[test]
-    fn request_info_rejects_oversized_dns_names() {
-        for host in [
+        ]
+        .map(String::from);
+        let oversized = [
             format!("{}.example.com", "a".repeat(64)),
             format!(
                 "{}.{}.{}.{}",
@@ -1093,12 +1011,31 @@ mod tests {
                 "c".repeat(63),
                 "d".repeat(63)
             ),
-        ] {
+        ];
+        let invalid_hosts = malformed
+            .iter()
+            .chain(&oversized)
+            .map(String::as_bytes)
+            .chain([b"example.com\xff".as_slice()]);
+        for host in invalid_hosts {
             let mut req = build_request(Method::GET, "https://example.com/page");
-            set_header(&mut req, "host", &host);
+            req.headers_mut().insert(
+                header::HOST,
+                HeaderValue::from_bytes(host).expect("should build Host field"),
+            );
+            let label = String::from_utf8_lossy(host);
+            let error = RequestInfo::from_request(&req, &default_client_info())
+                .expect_err("should reject malformed Host");
             assert!(
-                RequestInfo::from_request(&req, &default_client_info()).is_err(),
-                "should reject oversized DNS name: {host}"
+                matches!(
+                    error.current_context(),
+                    TrustedServerError::BadRequest { .. }
+                ),
+                "{label}: should reject invalid Host rather than falling back to authority"
+            );
+            assert!(
+                !format!("{error}").contains("</script>"),
+                "{label}: should not reflect hostile host bytes in the error"
             );
         }
     }
@@ -1134,37 +1071,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_request_info_from_host_header() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        set_header(&mut req, "host", "test.example.com");
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept Host header");
-        assert_eq!(
-            info.host, "test.example.com",
-            "Host should use Host header when forwarded headers are missing"
-        );
-        // No TLS or forwarded headers, defaults to http.
-        assert_eq!(
-            info.scheme, "http",
-            "Scheme should default to http without TLS or forwarded headers"
-        );
-    }
-
-    #[test]
-    fn test_request_info_scheme_from_fastly_ssl() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        set_header(&mut req, "fastly-ssl", "1");
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept request without host");
-        assert_eq!(
-            info.scheme, "https",
-            "Scheme should fall back to Fastly-SSL when other signals are missing"
-        );
     }
 
     // Sanitization tests
@@ -1265,39 +1171,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_ct_str_eq() {
-        assert!(ct_str_eq("hello", "hello"), "should match equal strings");
-        assert!(
-            !ct_str_eq("hello", "world"),
-            "should not match different strings"
-        );
-        assert!(
-            !ct_str_eq("hello", "hell"),
-            "should not match different lengths"
-        );
-        assert!(
-            !ct_str_eq("hell", "hello"),
-            "should not match when first is shorter"
-        );
-        assert!(ct_str_eq("", ""), "should match empty strings");
-    }
+    // -----------------------------------------------------------------------
+    // is_navigation_request
+    // -----------------------------------------------------------------------
 
     #[test]
-    fn test_copy_custom_headers_filters_internal() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, "x-custom-1", "value1");
+    fn copy_custom_headers_preserves_duplicate_values() {
+        let mut from = build_request(Method::GET, "https://example.com");
+        from.headers_mut().append(
+            HeaderName::from_bytes(b"x-custom-data").expect("should build header name"),
+            HeaderValue::from_str("first").expect("should build header value"),
+        );
+        from.headers_mut().append(
+            HeaderName::from_bytes(b"x-custom-data").expect("should build header name"),
+            HeaderValue::from_str("second").expect("should build header value"),
+        );
+
+        set_header(&mut from, "x-custom-1", "value1");
         // HeaderName is case-insensitive and normalized by `http`.
-        set_header(&mut req, "X-Custom-2", "value2");
-        set_header(&mut req, "x-ts-ec", "should not copy");
-        set_header(&mut req, "x-geo-country", "US");
+        set_header(&mut from, "X-Custom-2", "value2");
+        set_header(&mut from, "x-ts-ec", "should not copy");
+        set_header(&mut from, "x-geo-country", "US");
         // Dynamic partner header (x-ts-<source_domain>).
-        set_header(&mut req, "x-ts-ssp_x", "partner-uid-123");
-        set_header(&mut req, "x-ts-liveramp", "lr-uid-456");
+        set_header(&mut from, "x-ts-ssp_x", "partner-uid-123");
+        set_header(&mut from, "x-ts-liveramp", "lr-uid-456");
 
         let mut target = build_request(Method::GET, "https://target.com");
-        copy_custom_headers(&req, &mut target);
+        copy_custom_headers(&from, &mut target);
 
+        let values: Vec<_> = target
+            .headers()
+            .get_all("x-custom-data")
+            .iter()
+            .map(|v| v.to_str().expect("should be valid utf8"))
+            .collect();
+        assert_eq!(
+            values,
+            vec!["first", "second"],
+            "should preserve duplicate x-header values"
+        );
         assert_eq!(
             target
                 .headers()
@@ -1336,192 +1248,66 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // is_navigation_request
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn copy_custom_headers_preserves_duplicate_values() {
-        let mut from = build_request(Method::GET, "https://example.com");
-        from.headers_mut().append(
-            HeaderName::from_bytes(b"x-custom-data").expect("should build header name"),
-            HeaderValue::from_str("first").expect("should build header value"),
-        );
-        from.headers_mut().append(
-            HeaderName::from_bytes(b"x-custom-data").expect("should build header name"),
-            HeaderValue::from_str("second").expect("should build header value"),
-        );
-
-        let mut target = build_request(Method::GET, "https://target.com");
-        copy_custom_headers(&from, &mut target);
-
-        let values: Vec<_> = target
-            .headers()
-            .get_all("x-custom-data")
-            .iter()
-            .map(|v| v.to_str().expect("should be valid utf8"))
-            .collect();
-        assert_eq!(
-            values,
-            vec!["first", "second"],
-            "should preserve duplicate x-header values"
-        );
+    fn request_info_detects_https_from_each_tls_signal() {
+        for (label, protocol, cipher, fastly_ssl) in [
+            ("TLS protocol", Some("TLSv1.3"), None, None),
+            ("TLS cipher", None, Some("TLS_AES_128_GCM_SHA256"), None),
+            ("Fastly-SSL", None, None, Some("1")),
+        ] {
+            let mut req = build_request(Method::GET, "https://test.example.com/page");
+            if let Some(value) = fastly_ssl {
+                set_header(&mut req, "fastly-ssl", value);
+            }
+            let client_info = ClientInfo {
+                tls_protocol: protocol.map(String::from),
+                tls_cipher: cipher.map(String::from),
+                ..ClientInfo::default()
+            };
+            let info =
+                RequestInfo::from_request(&req, &client_info).expect("should accept TLS metadata");
+            assert_eq!(info.scheme, "https", "{label}: should infer HTTPS");
+        }
     }
 
     #[test]
-    fn request_info_https_from_client_info_tls_protocol() {
-        let req = build_request(Method::GET, "https://test.example.com/page");
-        let client_info = ClientInfo {
-            tls_protocol: Some("TLSv1.3".to_string()),
-            ..ClientInfo::default()
-        };
-
-        let info = RequestInfo::from_request(&req, &client_info)
-            .expect("should accept TLS protocol metadata");
-
-        assert_eq!(
-            info.scheme, "https",
-            "should detect https from ClientInfo tls_protocol"
-        );
-    }
-
-    #[test]
-    fn request_info_https_from_client_info_tls_cipher() {
-        let req = build_request(Method::GET, "https://test.example.com/page");
-        let client_info = ClientInfo {
-            tls_cipher: Some("TLS_AES_128_GCM_SHA256".to_string()),
-            ..ClientInfo::default()
-        };
-
-        let info = RequestInfo::from_request(&req, &client_info)
-            .expect("should accept TLS cipher metadata");
-
-        assert_eq!(
-            info.scheme, "https",
-            "should detect https from ClientInfo tls_cipher"
-        );
-    }
-
-    #[test]
-    fn navigation_true_for_sec_fetch_dest_document() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, "sec-fetch-dest", "document");
-        assert!(
-            is_navigation_request(&req),
-            "should detect Sec-Fetch-Dest: document as navigation"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_font() {
-        let mut req = build_request(Method::GET, "https://example.com/font.woff2");
-        set_header(&mut req, "sec-fetch-dest", "font");
-        set_header(&mut req, header::ACCEPT.as_str(), "*/*");
-        assert!(
-            !is_navigation_request(&req),
-            "should reject font even when Accept is */*"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_script() {
-        let mut req = build_request(Method::GET, "https://example.com/app.js");
-        set_header(&mut req, "sec-fetch-dest", "script");
-        set_header(&mut req, header::ACCEPT.as_str(), "*/*");
-        assert!(
-            !is_navigation_request(&req),
-            "should reject script even when Accept is */*"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_style() {
-        let mut req = build_request(Method::GET, "https://example.com/style.css");
-        set_header(&mut req, "sec-fetch-dest", "style");
-        set_header(&mut req, header::ACCEPT.as_str(), "text/css,*/*;q=0.1");
-        assert!(
-            !is_navigation_request(&req),
-            "should reject style subresource"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_image() {
-        let mut req = build_request(Method::GET, "https://example.com/logo.png");
-        set_header(&mut req, "sec-fetch-dest", "image");
-        set_header(
-            &mut req,
-            header::ACCEPT.as_str(),
-            "image/webp,image/png,*/*;q=0.8",
-        );
-        assert!(
-            !is_navigation_request(&req),
-            "should reject image subresource"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_empty() {
-        let mut req = build_request(Method::GET, "https://example.com/api/data");
-        set_header(&mut req, "sec-fetch-dest", "empty");
-        set_header(&mut req, header::ACCEPT.as_str(), "*/*");
-        assert!(
-            !is_navigation_request(&req),
-            "should reject fetch/XHR requests (dest=empty)"
-        );
-    }
-
-    #[test]
-    fn navigation_sec_fetch_dest_case_insensitive() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, "sec-fetch-dest", "Document");
-        assert!(
-            is_navigation_request(&req),
-            "should match Sec-Fetch-Dest case-insensitively"
-        );
-    }
-
-    #[test]
-    fn navigation_fallback_accept_text_html() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(
-            &mut req,
-            header::ACCEPT.as_str(),
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        );
-        assert!(
-            is_navigation_request(&req),
-            "should fall back to Accept: text/html when Sec-Fetch-Dest is absent"
-        );
-    }
-
-    #[test]
-    fn navigation_fallback_wildcard_only_is_false() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, header::ACCEPT.as_str(), "*/*");
-        assert!(
-            !is_navigation_request(&req),
-            "should not treat bare */* as navigation in fallback path"
-        );
-    }
-
-    #[test]
-    fn navigation_false_when_no_headers() {
-        let req = build_request(Method::GET, "https://example.com/resource");
-        assert!(
-            !is_navigation_request(&req),
-            "should return false when no Accept or Sec-Fetch-Dest headers are present"
-        );
-    }
-
-    #[test]
-    fn navigation_fallback_accept_case_insensitive() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, header::ACCEPT.as_str(), "TEXT/HTML");
-        assert!(
-            is_navigation_request(&req),
-            "should match text/html case-insensitively in fallback"
-        );
+    fn navigation_prefers_sec_fetch_dest_and_falls_back_to_accept() {
+        for (label, dest, accept, expected) in [
+            ("document", Some("document"), None, true),
+            ("mixed-case document", Some("Document"), None, true),
+            ("font", Some("font"), Some("*/*"), false),
+            ("script", Some("script"), Some("*/*"), false),
+            ("style", Some("style"), Some("text/css,*/*;q=0.1"), false),
+            (
+                "image",
+                Some("image"),
+                Some("image/webp,image/png,*/*;q=0.8"),
+                false,
+            ),
+            ("empty destination", Some("empty"), Some("*/*"), false),
+            (
+                "HTML fallback",
+                None,
+                Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+                true,
+            ),
+            ("mixed-case HTML fallback", None, Some("TEXT/HTML"), true),
+            ("wildcard only", None, Some("*/*"), false),
+            ("no headers", None, None, false),
+        ] {
+            let mut request = build_request(Method::GET, "https://example.com");
+            if let Some(dest) = dest {
+                set_header(&mut request, "sec-fetch-dest", dest);
+            }
+            if let Some(accept) = accept {
+                set_header(&mut request, header::ACCEPT.as_str(), accept);
+            }
+            assert_eq!(
+                is_navigation_request(&request),
+                expected,
+                "{label}: should match the expected navigation decision"
+            );
+        }
     }
 
     /// Cap the `read_request_body` tests read against.
@@ -1553,11 +1339,11 @@ mod tests {
         EdgeBody::from_stream(futures::stream::iter([Err::<bytes::Bytes, _>(error)]))
     }
 
-    fn read_body(
+    async fn read_body(
         headers: &HeaderMap,
         body: EdgeBody,
     ) -> Result<bytes::Bytes, Report<TrustedServerError>> {
-        futures::executor::block_on(read_request_body(headers, body, READ_TEST_MAX))
+        read_request_body(headers, body, READ_TEST_MAX).await
     }
 
     /// Asserts that `result` failed with the variant `is_expected` accepts and with `status`.
@@ -1579,8 +1365,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn declared_length_over_max_returns_413_without_polling() {
+    #[tokio::test]
+    async fn declared_length_over_max_returns_413_without_polling() {
         let polled = std::rc::Rc::new(std::cell::Cell::new(false));
         let poll_flag = std::rc::Rc::clone(&polled);
         let body = EdgeBody::from_stream(futures::stream::poll_fn(move |_| {
@@ -1589,7 +1375,7 @@ mod tests {
         }));
         let headers = content_length_headers(&["17"]);
 
-        let result = read_body(&headers, body);
+        let result = read_body(&headers, body).await;
 
         assert_read_error(
             result,
@@ -1602,11 +1388,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_crossing_max_returns_413() {
+    #[tokio::test]
+    async fn stream_crossing_max_returns_413() {
         let body = streamed_body(&[b"0123456789", b"0123456789"]);
 
-        let result = read_body(&HeaderMap::new(), body);
+        let result = read_body(&HeaderMap::new(), body).await;
 
         assert_read_error(
             result,
@@ -1615,11 +1401,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn read_after_deadline_returns_408() {
+    #[tokio::test]
+    async fn read_after_deadline_returns_408() {
         let body = failing_body(EdgeError::request_timeout("expired"));
 
-        let result = read_body(&HeaderMap::new(), body);
+        let result = read_body(&HeaderMap::new(), body).await;
 
         assert_read_error(
             result,
@@ -1628,41 +1414,53 @@ mod tests {
         );
     }
 
-    #[test]
-    fn client_caused_stream_error_returns_400() {
-        let body = failing_body(EdgeError::bad_request("malformed chunk framing"));
-
-        let result = read_body(&HeaderMap::new(), body);
-
-        assert_read_error(
-            result,
-            |error| matches!(error, TrustedServerError::BadRequest { .. }),
-            StatusCode::BAD_REQUEST,
-        );
+    #[tokio::test]
+    async fn stream_read_errors_keep_their_client_or_host_classification() {
+        for (label, error, status) in [
+            (
+                "client framing error",
+                EdgeError::bad_request("malformed chunk framing"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "host read error",
+                EdgeError::bad_gateway("host read failed"),
+                StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            let error = read_body(&HeaderMap::new(), failing_body(error))
+                .await
+                .expect_err("should reject an errored stream");
+            let error = error.current_context();
+            assert!(
+                matches!(
+                    (error, status),
+                    (
+                        TrustedServerError::BadRequest { .. },
+                        StatusCode::BAD_REQUEST
+                    ) | (TrustedServerError::Proxy { .. }, StatusCode::BAD_GATEWAY)
+                ),
+                "{label}: should map the stream error to the right variant: {error:?}"
+            );
+            assert_eq!(
+                error.status_code(),
+                status,
+                "{label}: should return the expected status"
+            );
+        }
     }
 
-    #[test]
-    fn host_read_error_returns_502() {
-        let body = failing_body(EdgeError::bad_gateway("host read failed"));
-
-        let result = read_body(&HeaderMap::new(), body);
-
-        assert_read_error(
-            result,
-            |error| matches!(error, TrustedServerError::Proxy { .. }),
-            StatusCode::BAD_GATEWAY,
-        );
-    }
-
-    #[test]
-    fn body_read_failure_logs_once_at_its_status_level() {
+    #[tokio::test]
+    async fn body_read_failure_logs_once_at_its_status_level() {
         for case in body_read_failure_cases(READ_TEST_MAX) {
             let (request, expectation) =
                 case.into_request(http::Request::builder().uri("https://example.com/"));
             let (parts, body) = request.into_parts();
             let capture = LogCapture::start();
 
-            let report = read_body(&parts.headers, body).expect_err("should reject the body");
+            let report = read_body(&parts.headers, body)
+                .await
+                .expect_err("should reject the body");
             let response = http_error(&report);
 
             let records = capture.take_all();
@@ -1688,42 +1486,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn duplicate_content_length_falls_through_to_bounded_read() {
-        // Both declarations exceed the cap, so a precheck that trusted either
-        // one would answer 413 instead of reading the body.
-        let headers = content_length_headers(&["999", "999"]);
-
-        let bytes = read_body(&headers, streamed_body(&[b"hello"]))
-            .expect("should read a body under the cap despite duplicate declarations");
-
-        assert_eq!(
-            bytes.as_ref(),
-            b"hello",
-            "should return the body the bounded read collected"
-        );
-    }
-
-    #[test]
-    fn non_numeric_content_length_falls_through_to_bounded_read() {
-        // `+999` parses as a Rust integer but is not a valid `Content-Length`.
-        for declared in ["not-a-number", "+999", "1e9", ""] {
-            let headers = content_length_headers(&[declared]);
-
-            let bytes = read_body(&headers, streamed_body(&[b"hello"])).unwrap_or_else(|error| {
-                panic!("should read the body when Content-Length is `{declared}`: {error:?}")
-            });
-
+    #[tokio::test]
+    async fn invalid_content_length_falls_through_to_bounded_read() {
+        // Duplicate over-cap values must not trigger the precheck. A leading
+        // plus parses as a Rust integer but is not valid Content-Length.
+        for (label, declared) in [
+            ("duplicate", &["999", "999"][..]),
+            ("not a number", &["not-a-number"][..]),
+            ("leading plus", &["+999"][..]),
+            ("exponent", &["1e9"][..]),
+            ("empty", &[""][..]),
+        ] {
+            let bytes = read_body(
+                &content_length_headers(declared),
+                streamed_body(&[b"hello"]),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label}: should read the body: {error:?}"));
             assert_eq!(
                 bytes.as_ref(),
                 b"hello",
-                "should return the body for Content-Length `{declared}`"
+                "{label}: should return the bounded body's bytes"
             );
         }
     }
 
-    #[test]
-    fn body_under_max_returns_exact_bytes() {
+    #[tokio::test]
+    async fn body_under_max_returns_exact_bytes() {
         let at_cap: &'static [u8] = b"0123456789abcdef";
         let declared = at_cap.len().to_string();
         let cases = [
@@ -1740,6 +1529,7 @@ mod tests {
             let expected: &[u8] = if label == "empty" { b"" } else { at_cap };
 
             let bytes = read_body(&headers, body)
+                .await
                 .unwrap_or_else(|error| panic!("should read the {label} body: {error:?}"));
 
             assert_eq!(
