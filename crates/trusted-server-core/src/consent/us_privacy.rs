@@ -82,83 +82,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_standard_string() {
-        let result = decode_us_privacy("1YNN").expect("should decode 1YNN");
-        assert_eq!(result.version, 1);
-        assert_eq!(result.notice_given, PrivacyFlag::Yes);
-        assert_eq!(result.opt_out_sale, PrivacyFlag::No);
-        assert_eq!(result.lspa_covered, PrivacyFlag::No);
-    }
-
-    #[test]
-    fn decodes_all_yes() {
-        let result = decode_us_privacy("1YYY").expect("should decode 1YYY");
-        assert_eq!(result.notice_given, PrivacyFlag::Yes);
-        assert_eq!(result.opt_out_sale, PrivacyFlag::Yes);
-        assert_eq!(result.lspa_covered, PrivacyFlag::Yes);
-    }
-
-    #[test]
-    fn decodes_all_not_applicable() {
-        let result = decode_us_privacy("1---").expect("should decode 1---");
-        assert_eq!(result.notice_given, PrivacyFlag::NotApplicable);
-        assert_eq!(result.opt_out_sale, PrivacyFlag::NotApplicable);
-        assert_eq!(result.lspa_covered, PrivacyFlag::NotApplicable);
-    }
-
-    #[test]
-    fn decodes_mixed_flags() {
-        let result = decode_us_privacy("1NYN").expect("should decode 1NYN");
-        assert_eq!(result.notice_given, PrivacyFlag::No);
-        assert_eq!(result.opt_out_sale, PrivacyFlag::Yes);
-        assert_eq!(result.lspa_covered, PrivacyFlag::No);
+    fn decodes_flag_combinations() {
+        for (input, flags) in [
+            ("1YNN", (PrivacyFlag::Yes, PrivacyFlag::No, PrivacyFlag::No)),
+            (
+                "1YYY",
+                (PrivacyFlag::Yes, PrivacyFlag::Yes, PrivacyFlag::Yes),
+            ),
+            (
+                "1---",
+                (
+                    PrivacyFlag::NotApplicable,
+                    PrivacyFlag::NotApplicable,
+                    PrivacyFlag::NotApplicable,
+                ),
+            ),
+            ("1NYN", (PrivacyFlag::No, PrivacyFlag::Yes, PrivacyFlag::No)),
+            ("1ynn", (PrivacyFlag::Yes, PrivacyFlag::No, PrivacyFlag::No)),
+        ] {
+            let result = decode_us_privacy(input).expect("should decode valid US Privacy string");
+            assert_eq!(result.version, 1, "{input}: should decode version");
+            assert_eq!(
+                (
+                    result.notice_given,
+                    result.opt_out_sale,
+                    result.lspa_covered
+                ),
+                flags,
+                "{input}: should decode notice, sale opt-out, and LSPA flags"
+            );
+        }
     }
 
     #[test]
     fn roundtrips_through_display() {
-        let result = decode_us_privacy("1YNN").expect("should decode");
-        assert_eq!(
-            result.to_string(),
-            "1YNN",
-            "should roundtrip through Display"
-        );
+        for input in ["1YNN", "1YN-"] {
+            let result = decode_us_privacy(input).expect("should decode");
+            assert_eq!(
+                result.to_string(),
+                input,
+                "{input}: should roundtrip through Display"
+            );
+        }
+        for (flag, expected) in [
+            (PrivacyFlag::Yes, "Y"),
+            (PrivacyFlag::No, "N"),
+            (PrivacyFlag::NotApplicable, "-"),
+        ] {
+            assert_eq!(
+                flag.to_string(),
+                expected,
+                "{flag:?}: should encode a single flag"
+            );
+        }
     }
 
     #[test]
-    fn rejects_too_short() {
-        let result = decode_us_privacy("1YN");
-        assert!(result.is_err(), "should reject 3-char string");
-    }
-
-    #[test]
-    fn rejects_too_long() {
-        let result = decode_us_privacy("1YNNN");
-        assert!(result.is_err(), "should reject 5-char string");
-    }
-
-    #[test]
-    fn rejects_empty() {
-        let result = decode_us_privacy("");
-        assert!(result.is_err(), "should reject empty string");
-    }
-
-    #[test]
-    fn rejects_bad_version() {
-        let result = decode_us_privacy("2YNN");
-        assert!(result.is_err(), "should reject version 2");
-    }
-
-    #[test]
-    fn rejects_invalid_flag() {
-        let result = decode_us_privacy("1XNN");
-        assert!(result.is_err(), "should reject invalid flag 'X'");
-    }
-
-    #[test]
-    fn accepts_lowercase_flags() {
-        let result = decode_us_privacy("1ynn").expect("should accept lowercase");
-        assert_eq!(result.notice_given, PrivacyFlag::Yes);
-        assert_eq!(result.opt_out_sale, PrivacyFlag::No);
-        assert_eq!(result.lspa_covered, PrivacyFlag::No);
+    fn rejects_invalid_us_privacy_strings() {
+        for (case, input) in [
+            ("too short", "1YN"),
+            ("too long", "1YNNN"),
+            ("empty", ""),
+            ("unsupported version", "2YNN"),
+            ("invalid flag", "1XNN"),
+        ] {
+            let error =
+                decode_us_privacy(input).expect_err("should reject invalid US Privacy string");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    ConsentDecodeError::InvalidUsPrivacy { .. }
+                ),
+                "{case}: should report an invalid US Privacy string"
+            );
+        }
     }
 }

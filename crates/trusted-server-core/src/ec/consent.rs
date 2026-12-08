@@ -37,41 +37,28 @@ mod tests {
     use crate::consent::jurisdiction::Jurisdiction;
 
     #[test]
-    fn ec_consent_granted_allows_non_regulated_requests() {
-        let ctx = ConsentContext {
-            jurisdiction: Jurisdiction::NonRegulated,
-            ..ConsentContext::default()
-        };
+    fn no_signal_policy_distinguishes_minting_from_withdrawal() {
+        for (jurisdiction, mint, withdraw) in [
+            (Jurisdiction::NonRegulated, true, false),
+            (Jurisdiction::Unknown, false, false),
+        ] {
+            let ctx = ConsentContext {
+                jurisdiction,
+                ..ConsentContext::default()
+            };
 
-        assert!(
-            ec_consent_granted(&ctx),
-            "non-regulated requests should be allowed"
-        );
-    }
-
-    #[test]
-    fn ec_consent_granted_blocks_unknown_jurisdiction() {
-        let ctx = ConsentContext {
-            jurisdiction: Jurisdiction::Unknown,
-            ..ConsentContext::default()
-        };
-
-        assert!(
-            !ec_consent_granted(&ctx),
-            "unknown jurisdiction should fail closed"
-        );
-    }
-
-    #[test]
-    fn ec_consent_withdrawn_does_not_treat_unknown_jurisdiction_as_revocation() {
-        let ctx = ConsentContext {
-            jurisdiction: Jurisdiction::Unknown,
-            ..ConsentContext::default()
-        };
-
-        assert!(
-            !ec_consent_withdrawn(&ctx),
-            "unknown jurisdiction should block creation without revoking existing EC"
-        );
+            assert_eq!(
+                ec_consent_granted(&ctx),
+                mint,
+                "{}: should decide EC minting",
+                ctx.jurisdiction
+            );
+            assert_eq!(
+                ec_consent_withdrawn(&ctx),
+                withdraw,
+                "{}: should decide explicit withdrawal",
+                ctx.jurisdiction
+            );
+        }
     }
 }

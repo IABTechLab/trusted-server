@@ -75,119 +75,54 @@ mod tests {
     }
 
     #[test]
-    fn no_cookies_no_headers() {
-        let req = build_request(None);
-        let signals = extract_consent_signals(None, &req);
-        assert!(signals.is_empty(), "should produce empty signals");
-    }
+    fn ignores_absent_or_unrelated_signals() {
+        for (case, cookies, gpc) in [
+            ("absent jar and header", None, None),
+            ("Sec-GPC: 0", None, Some("0")),
+            ("empty jar", Some(""), None),
+            (
+                "unrelated cookies",
+                Some("session_id=abc123; theme=dark"),
+                None,
+            ),
+        ] {
+            let jar = cookies.map(parse_cookies_to_jar);
+            let signals = extract_consent_signals(jar.as_ref(), &build_request(gpc));
 
-    #[test]
-    fn extracts_euconsent_v2() {
-        let jar = parse_cookies_to_jar("euconsent-v2=CPXxGfAPXxGfAAHABBENBCCsAP_AAH_AAAAAHftf");
-        let req = build_request(None);
-        let signals = extract_consent_signals(Some(&jar), &req);
-
-        assert_eq!(
-            signals.raw_tc_string.as_deref(),
-            Some("CPXxGfAPXxGfAAHABBENBCCsAP_AAH_AAAAAHftf"),
-            "should extract euconsent-v2 cookie value"
-        );
-    }
-
-    #[test]
-    fn extracts_gpp_cookies() {
-        let jar = parse_cookies_to_jar("__gpp=DBACNYA~CPXxGfA; __gpp_sid=2,6");
-        let req = build_request(None);
-        let signals = extract_consent_signals(Some(&jar), &req);
-
-        assert_eq!(
-            signals.raw_gpp_string.as_deref(),
-            Some("DBACNYA~CPXxGfA"),
-            "should extract __gpp cookie value"
-        );
-        assert_eq!(
-            signals.raw_gpp_sid.as_deref(),
-            Some("2,6"),
-            "should extract __gpp_sid cookie value"
-        );
-    }
-
-    #[test]
-    fn extracts_us_privacy() {
-        let jar = parse_cookies_to_jar("us_privacy=1YNN");
-        let req = build_request(None);
-        let signals = extract_consent_signals(Some(&jar), &req);
-
-        assert_eq!(
-            signals.raw_us_privacy.as_deref(),
-            Some("1YNN"),
-            "should extract us_privacy cookie value"
-        );
-    }
-
-    #[test]
-    fn extracts_sec_gpc_header() {
-        let req = build_request(Some("1"));
-        let signals = extract_consent_signals(None, &req);
-
-        assert!(signals.gpc, "should detect Sec-GPC: 1 header");
-    }
-
-    #[test]
-    fn sec_gpc_absent_when_not_set() {
-        let req = build_request(None);
-        let signals = extract_consent_signals(None, &req);
-
-        assert!(!signals.gpc, "should default gpc to false");
-    }
-
-    #[test]
-    fn sec_gpc_absent_when_not_one() {
-        let req = build_request(Some("0"));
-        let signals = extract_consent_signals(None, &req);
-
-        assert!(!signals.gpc, "should not treat Sec-GPC: 0 as opt-out");
+            assert!(signals.is_empty(), "{case}: should have no consent signals");
+        }
     }
 
     #[test]
     fn extracts_all_signals() {
-        let jar =
-            parse_cookies_to_jar("euconsent-v2=CPXxGf; __gpp=DBAC; __gpp_sid=2,6; us_privacy=1YNN");
-        let req = build_request(Some("1"));
-        let signals = extract_consent_signals(Some(&jar), &req);
+        let tcf = "CPXxGfAPXxGfAAHABBENBCCsAP_AAH_AAAAAHftf";
+        let gpp = "DBACNYA~CPXxGfA";
+        let jar = parse_cookies_to_jar(&format!(
+            "euconsent-v2={tcf}; __gpp={gpp}; __gpp_sid=2,6; us_privacy=1YNN"
+        ));
 
-        assert!(signals.raw_tc_string.is_some(), "should have tc_string");
-        assert!(signals.raw_gpp_string.is_some(), "should have gpp_string");
-        assert!(signals.raw_gpp_sid.is_some(), "should have gpp_sid");
-        assert!(signals.raw_us_privacy.is_some(), "should have us_privacy");
-        assert!(signals.gpc, "should have gpc");
-    }
+        let signals = extract_consent_signals(Some(&jar), &build_request(Some("1")));
 
-    #[test]
-    fn empty_jar_produces_no_cookie_signals() {
-        let jar = parse_cookies_to_jar("");
-        let req = build_request(None);
-        let signals = extract_consent_signals(Some(&jar), &req);
-
-        assert!(
-            signals.raw_tc_string.is_none(),
-            "should have no tc_string from empty jar"
+        assert_eq!(
+            signals.raw_tc_string.as_deref(),
+            Some(tcf),
+            "should extract euconsent-v2"
         );
-        assert!(
-            signals.raw_gpp_string.is_none(),
-            "should have no gpp_string from empty jar"
+        assert_eq!(
+            signals.raw_gpp_string.as_deref(),
+            Some(gpp),
+            "should extract __gpp"
         );
-    }
-
-    #[test]
-    fn unrelated_cookies_ignored() {
-        let jar = parse_cookies_to_jar("session_id=abc123; theme=dark");
-        let req = build_request(None);
-        let signals = extract_consent_signals(Some(&jar), &req);
-
-        assert!(
-            signals.is_empty(),
-            "should produce empty signals for unrelated cookies"
+        assert_eq!(
+            signals.raw_gpp_sid.as_deref(),
+            Some("2,6"),
+            "should extract __gpp_sid"
         );
+        assert_eq!(
+            signals.raw_us_privacy.as_deref(),
+            Some("1YNN"),
+            "should extract us_privacy"
+        );
+        assert!(signals.gpc, "should detect Sec-GPC: 1");
     }
 }

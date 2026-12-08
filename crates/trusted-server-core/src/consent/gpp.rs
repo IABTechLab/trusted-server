@@ -650,90 +650,24 @@ pub(crate) mod tests {
             result.section_ids.contains(&2),
             "should contain TCF EU v2 section ID (2)"
         );
-        // TCF section should be decoded (may or may not succeed depending
-        // on whether the section string is a valid base64-encoded TC String).
-        // The GPP TCF section format differs from standalone euconsent-v2,
-        // so eu_tcf might be None if our decoder can't parse the GPP-encoded
-        // TCF format. That's acceptable — we log and continue.
+        assert_eq!(
+            result.us_opt_out, None,
+            "should not infer US-state opt-out from legacy USP"
+        );
     }
 
     #[test]
-    fn rejects_invalid_gpp_string() {
-        let result = decode_gpp_string("totally-invalid");
-        assert!(result.is_err(), "should reject invalid GPP string");
-    }
-
-    #[test]
-    fn rejects_empty_string() {
-        let result = decode_gpp_string("");
-        assert!(result.is_err(), "should reject empty GPP string");
-    }
-
-    #[test]
-    fn rejects_oversized_gpp_string() {
+    fn rejects_invalid_gpp_strings() {
         let oversized = "D".repeat(MAX_GPP_STRING_LEN + 1);
-        let result = decode_gpp_string(&oversized);
-        assert!(
-            result.is_err(),
-            "should reject GPP string exceeding max length"
-        );
-    }
-
-    #[test]
-    fn parse_gpp_sid_simple() {
-        let ids = parse_gpp_sid_cookie("2,6").expect("should parse 2,6");
-        assert_eq!(ids, vec![2, 6]);
-    }
-
-    #[test]
-    fn parse_gpp_sid_single() {
-        let ids = parse_gpp_sid_cookie("2").expect("should parse single ID");
-        assert_eq!(ids, vec![2]);
-    }
-
-    #[test]
-    fn parse_gpp_sid_with_whitespace() {
-        let ids = parse_gpp_sid_cookie(" 2 , 6 , 8 ").expect("should handle whitespace");
-        assert_eq!(ids, vec![2, 6, 8]);
-    }
-
-    #[test]
-    fn parse_gpp_sid_empty_returns_none() {
-        assert!(parse_gpp_sid_cookie("").is_none(), "empty should be None");
-        assert!(
-            parse_gpp_sid_cookie("  ").is_none(),
-            "whitespace should be None"
-        );
-    }
-
-    #[test]
-    fn parse_gpp_sid_skips_invalid_entries() {
-        let ids = parse_gpp_sid_cookie("2,abc,6").expect("should skip invalid");
-        assert_eq!(ids, vec![2, 6]);
-    }
-
-    #[test]
-    fn parse_gpp_sid_all_invalid_returns_none() {
-        assert!(
-            parse_gpp_sid_cookie("abc,def").is_none(),
-            "all-invalid should be None"
-        );
-    }
-
-    #[test]
-    fn decodes_us_opt_out_not_opted_out() {
-        let result = decode_gpp_string("DBABLA~BVQqAAAAAgA.QA");
-        match &result {
-            Ok(gpp) => {
-                assert_eq!(
-                    gpp.us_opt_out,
-                    Some(false),
-                    "should extract sale_opt_out=false from UsNat section"
-                );
-            }
-            Err(e) => {
-                panic!("GPP decode failed: {e}");
-            }
+        for (case, input) in [
+            ("malformed", "totally-invalid"),
+            ("empty", ""),
+            ("oversized", oversized.as_str()),
+        ] {
+            assert!(
+                decode_gpp_string(input).is_err(),
+                "{case}: should reject GPP string"
+            );
         }
     }
 
@@ -805,76 +739,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn no_us_section_returns_none() {
-        let result = decode_gpp_string(GPP_TCF_AND_USP).expect("should decode GPP");
-        assert_eq!(
-            result.us_opt_out, None,
-            "should return None when no US section (7-23) is present"
-        );
-    }
-
-    #[test]
-    fn later_us_section_opt_out_overrides_earlier_non_opt_out() {
-        let gpp = gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (9, "BVVVVVVVVWA.AA")]);
-
-        let result = decode_gpp_string(&gpp).expect("should decode multi-section US GPP");
-
-        assert_eq!(
-            result.us_opt_out,
-            Some(true),
-            "should treat any later decodable opt-out as authoritative"
-        );
-    }
-
-    #[test]
-    fn multiple_us_sections_without_opt_out_return_false() {
-        // The previous Virginia fixture denied known-child consent even
-        // though its sale field did not opt out. Grant every child field here.
+    fn aggregates_decodable_us_opt_out_signals() {
         let national = us_test_section(7, 2, None, 2);
         let virginia = us_test_section(9, 1, None, 2);
-        let gpp = gpp_with_sections(&[(7, &national), (9, &virginia)]);
-
-        let result = decode_gpp_string(&gpp).expect("should decode multi-section US GPP");
-
-        assert_eq!(
-            result.us_opt_out,
-            Some(false),
-            "should return false when decodable US sections consistently do not opt out"
-        );
-    }
-
-    #[test]
-    fn valid_opt_out_wins_even_if_another_us_section_is_undecodable() {
-        let gpp = gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (9, "not-a-valid-usva-section")]);
-
-        let result = decode_gpp_string(&gpp).expect("should decode GPP header with raw sections");
-
-        assert_eq!(
-            result.us_opt_out,
-            Some(false),
-            "should keep a valid non-opt-out signal even when another US section fails to decode"
-        );
-
-        let gpp = gpp_with_sections(&[(7, "not-a-valid-usnat-section"), (9, "BVVVVVVVVWA.AA")]);
-        let result = decode_gpp_string(&gpp).expect("should decode GPP header with raw sections");
-
-        assert_eq!(
-            result.us_opt_out,
-            Some(true),
-            "should let a valid opt-out win even when another US section fails to decode"
-        );
-    }
-
-    #[test]
-    fn only_undecodable_us_sections_return_none() {
-        let gpp = gpp_with_sections(&[(7, "not-a-valid-usnat-section"), (9, "also-invalid")]);
-
-        let result = decode_gpp_string(&gpp).expect("should decode GPP header with raw sections");
-
-        assert_eq!(
-            result.us_opt_out, None,
-            "should return None when no US section decodes"
-        );
+        for (case, gpp, expected) in [
+            (
+                "single non-refusal",
+                "DBABLA~BVQqAAAAAgA.QA".to_owned(),
+                Some(false),
+            ),
+            (
+                "later refusal wins",
+                gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (9, "BVVVVVVVVWA.AA")]),
+                Some(true),
+            ),
+            (
+                "both permit",
+                gpp_with_sections(&[(7, &national), (9, &virginia)]),
+                Some(false),
+            ),
+            (
+                "valid non-refusal then malformed",
+                gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (9, "not-a-valid-usva-section")]),
+                Some(false),
+            ),
+            (
+                "malformed then valid refusal",
+                gpp_with_sections(&[(7, "not-a-valid-usnat-section"), (9, "BVVVVVVVVWA.AA")]),
+                Some(true),
+            ),
+            (
+                "both malformed",
+                gpp_with_sections(&[(7, "not-a-valid-usnat-section"), (9, "also-invalid")]),
+                None,
+            ),
+        ] {
+            let result = decode_gpp_string(&gpp)
+                .unwrap_or_else(|error| panic!("{case}: should decode GPP header: {error}"));
+            assert_eq!(
+                result.us_opt_out, expected,
+                "{case}: should aggregate valid US signals"
+            );
+        }
     }
 
     const NATIONAL_V1_CHILDREN: &[&str] = &["from_13_to_16", "under_13"];
@@ -993,8 +899,13 @@ pub(crate) mod tests {
         }
     }
 
-    fn us_test_context(section_id: u16, version: u8, refusal: Option<&str>) -> ConsentContext {
-        let section = us_test_section(section_id, version, refusal, 2);
+    fn us_test_context(
+        section_id: u16,
+        version: u8,
+        refusal: Option<&str>,
+        non_refusal_bits: u8,
+    ) -> ConsentContext {
+        let section = us_test_section(section_id, version, refusal, non_refusal_bits);
         let raw = gpp_with_sections(&[(section_id, &section)]);
         let parsed = iab_gpp::v1::GPPString::parse_str(&raw).expect("should parse generated GPP");
         let id = *parsed
@@ -1016,7 +927,7 @@ pub(crate) mod tests {
             };
             assert!(
                 format!("{decoded:?}").contains(&expected),
-                "should decode selected field {expected}"
+                "section {section_id} v{version}, field {field}: should decode {expected}"
             );
         }
         ConsentContext {
@@ -1026,119 +937,68 @@ pub(crate) mod tests {
         }
     }
 
-    fn assert_us_refusals(section_id: u16, version: u8, fields: &[&str]) {
-        let outcomes: Vec<_> = fields
-            .iter()
-            .map(|field| {
-                let context = us_test_context(section_id, version, Some(field));
-                (
-                    *field,
-                    allows_ec_creation(&context),
-                    has_explicit_ec_withdrawal(&context),
-                )
-            })
-            .collect();
-        assert!(
-            outcomes
-                .iter()
-                .all(|(_, mint, withdraw)| !mint && *withdraw),
-            "should block minting and withdraw EC for each field alone: {outcomes:?}"
-        );
-    }
-
     #[test]
-    fn us_national_v2_each_refusal_blocks_minting_and_withdraws_ec() {
-        assert_us_refusals(
-            7,
-            2,
-            &[
-                "sale_opt_out",
-                "sharing_opt_out",
-                "targeted_advertising_opt_out",
-                "process_sensitive_data_from_13_to_16",
-                "process_sensitive_data_under_13",
-                "process_personal_data_from_16_to_17",
-                "gpc",
-            ],
-        );
-    }
-
-    #[test]
-    fn us_national_v1_each_refusal_blocks_minting_and_withdraws_ec() {
-        assert_us_refusals(
-            7,
-            1,
-            &[
-                "sale_opt_out",
-                "sharing_opt_out",
-                "targeted_advertising_opt_out",
-                "from_13_to_16",
-                "under_13",
-                "gpc",
-            ],
-        );
-    }
-
-    #[test]
-    fn each_state_refusal_blocks_minting_and_withdraws_ec() {
-        for section_id in 8..=23 {
-            let (_, children) = us_test_layout(section_id, 1);
-            let mut fields = us_test_opt_out_fields(section_id).to_vec();
-            fields.extend_from_slice(children);
-            if us_test_has_gpc(section_id) {
-                fields.push("gpc");
+    fn us_sections_distinguish_refusal_from_non_refusal() {
+        let national_v1: &[&str] = &[
+            "sale_opt_out",
+            "sharing_opt_out",
+            "targeted_advertising_opt_out",
+            "from_13_to_16",
+            "under_13",
+            "gpc",
+        ];
+        let national_v2: &[&str] = &[
+            "sale_opt_out",
+            "sharing_opt_out",
+            "targeted_advertising_opt_out",
+            "process_sensitive_data_from_13_to_16",
+            "process_sensitive_data_under_13",
+            "process_personal_data_from_16_to_17",
+            "gpc",
+        ];
+        let mut cases = vec![];
+        for (version, fields) in [(1, national_v1), (2, national_v2)] {
+            for &field in fields {
+                cases.push((7, version, Some(field), 2, false, true));
             }
-            assert_us_refusals(section_id, 1, &fields);
         }
-    }
-
-    #[test]
-    fn california_sharing_alone_blocks_minting_and_withdraws_ec() {
-        let context = us_test_context(8, 1, Some("sharing_opt_out"));
-        assert_eq!(
-            (
-                allows_ec_creation(&context),
-                has_explicit_ec_withdrawal(&context)
-            ),
-            (false, true),
-            "should block minting and withdraw EC for California sharing alone"
-        );
-    }
-
-    #[test]
-    fn us_no_refusal_allows_minting_without_withdrawal() {
-        for section_id in 7..=23 {
-            let context = us_test_context(section_id, if section_id == 7 { 2 } else { 1 }, None);
-            assert_eq!(
-                (
-                    allows_ec_creation(&context),
-                    has_explicit_ec_withdrawal(&context)
-                ),
-                (true, false),
-                "should allow minting without withdrawal for section {section_id}"
-            );
+        for section in 8..=23 {
+            let (_, children) = us_test_layout(section, 1);
+            for &field in us_test_opt_out_fields(section).iter().chain(children) {
+                cases.push((section, 1, Some(field), 2, false, true));
+            }
+            if us_test_has_gpc(section) {
+                cases.push((section, 1, Some("gpc"), 2, false, true));
+            }
         }
-    }
-
-    #[test]
-    fn not_applicable_and_invalid_values_keep_existing_non_refusal_behavior() {
-        // iab_gpp maps both 0 (Not Applicable) and invalid 3 to NotApplicable.
-        // Preserve that behavior for #1698 to change separately.
+        // Section 8's generated opt-outs include California sharing alone.
+        for section in 7..=23 {
+            cases.push((
+                section,
+                if section == 7 { 2 } else { 1 },
+                None,
+                2,
+                true,
+                false,
+            ));
+        }
+        // Preserve the decoder's mapping of 0 and invalid 3 to NotApplicable for #1698.
         for value in [0, 3] {
-            let section = us_test_section(7, 2, None, value);
-            let raw = gpp_with_sections(&[(7, &section)]);
-            let context = ConsentContext {
-                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-                gpp: Some(decode_gpp_string(&raw).expect("should decode non-refusal fixture")),
-                ..ConsentContext::default()
-            };
+            cases.push((7, 2, None, value, true, false));
+        }
+
+        for (section, version, refusal, bits, mint, withdraw) in cases {
+            let context = us_test_context(section, version, refusal, bits);
+            let case = format!("section {section} v{version}, refusal {refusal:?}, bits {bits}");
             assert_eq!(
-                (
-                    allows_ec_creation(&context),
-                    has_explicit_ec_withdrawal(&context)
-                ),
-                (true, false),
-                "should preserve non-refusal behavior for value {value}"
+                allows_ec_creation(&context),
+                mint,
+                "{case}: should decide EC minting"
+            );
+            assert_eq!(
+                has_explicit_ec_withdrawal(&context),
+                withdraw,
+                "{case}: should decide explicit withdrawal"
             );
         }
     }
@@ -1157,42 +1017,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parse_gpp_sid_accepts_sentinels_and_rejects_out_of_range() {
-        assert_eq!(
-            parse_gpp_sid_cookie("-1"),
-            Some(vec![-1]),
-            "should accept -1 not-applicable sentinel"
-        );
-        assert_eq!(
-            parse_gpp_sid_cookie(" -1 "),
-            Some(vec![-1]),
-            "should trim whitespace around -1"
-        );
-        assert_eq!(
-            parse_gpp_sid_cookie("0"),
-            Some(vec![0]),
-            "should accept 0 undetermined sentinel"
-        );
-        assert_eq!(
-            parse_gpp_sid_cookie("65535"),
-            Some(vec![65535]),
-            "should accept maximum u16 section ID"
-        );
-        assert_eq!(
-            parse_gpp_sid_cookie("-2"),
-            None,
-            "should reject values below -1"
-        );
-        assert_eq!(
-            parse_gpp_sid_cookie("65536"),
-            None,
-            "should reject values above 65535"
-        );
-        assert_eq!(
-            parse_gpp_sid_cookie("-2, 7, 65536, 8"),
-            Some(vec![7, 8]),
-            "should skip out-of-range entries and retain valid IDs"
-        );
+    fn parses_gpp_sid_lists_and_sentinels() {
+        for (input, expected) in [
+            ("-1", Some(vec![-1])),
+            (" -1 ", Some(vec![-1])),
+            ("0", Some(vec![0])),
+            ("65535", Some(vec![65535])),
+            ("-2", None),
+            ("65536", None),
+            ("-2, 7, 65536, 8", Some(vec![7, 8])),
+            ("2,6", Some(vec![2, 6])),
+            ("2", Some(vec![2])),
+            (" 2 , 6 , 8 ", Some(vec![2, 6, 8])),
+            ("", None),
+            ("  ", None),
+            ("2,abc,6", Some(vec![2, 6])),
+            ("abc,def", None),
+        ] {
+            assert_eq!(
+                parse_gpp_sid_cookie(input),
+                expected,
+                "SID {input:?}: should parse valid entries only"
+            );
+        }
     }
 
     #[test]
@@ -1240,177 +1087,121 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decode_scoped_to_us_section_skips_header_tcf_and_other_us_sections() {
-        let tcf_and_usnat = gpp_with_sections(&[
-            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-            (7, "BVQqAAAAAgA.QA"),
-        ]);
+    fn decodes_only_applicable_gpp_sections() {
+        let tcf = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let national = "BVQqAAAAAgA.QA";
+        let virginia = "BVVVVVVVVWA.AA";
+        let tcf_and_usnat = gpp_with_sections(&[(2, tcf), (7, national)]);
+        let multi_us = gpp_with_sections(&[(7, national), (9, virginia)]);
+        let tcf_and_virginia = gpp_with_sections(&[(2, tcf), (9, virginia)]);
+        let national_only = gpp_with_sections(&[(7, national)]);
 
-        let us_nat_only = decode_gpp_string_with_applicability(
-            &tcf_and_usnat,
-            &GppApplicability::Explicit(vec![7]),
-        )
-        .expect("should decode GPP scoped to section 7");
-        assert_eq!(
-            us_nat_only.section_ids,
-            vec![2, 7],
-            "should preserve header section IDs"
-        );
-        assert!(
-            us_nat_only.eu_tcf.is_none(),
-            "should skip EU TCF when section 2 is not applicable"
-        );
-        assert_eq!(
-            us_nat_only.us_opt_out,
-            Some(false),
-            "should evaluate US National section 7"
-        );
-
-        let eu_only = decode_gpp_string_with_applicability(
-            &tcf_and_usnat,
-            &GppApplicability::Explicit(vec![2]),
-        )
-        .expect("should decode GPP scoped to section 2");
-        assert!(
-            eu_only.eu_tcf.is_some(),
-            "should decode EU TCF when section 2 is applicable"
-        );
-        assert_eq!(
-            eu_only.us_opt_out, None,
-            "should skip US sections when only section 2 is applicable"
-        );
-
-        let multi_us = gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (9, "BVVVVVVVVWA.AA")]);
-
-        let us_nat_ignoring_va =
-            decode_gpp_string_with_applicability(&multi_us, &GppApplicability::Explicit(vec![7]))
-                .expect("should decode multi-US GPP scoped to section 7");
-        assert_eq!(
-            us_nat_ignoring_va.us_opt_out,
-            Some(false),
-            "should evaluate only section 7 and ignore section 9 opt-out"
-        );
-
-        let us_va_only =
-            decode_gpp_string_with_applicability(&multi_us, &GppApplicability::Explicit(vec![9]))
-                .expect("should decode multi-US GPP scoped to section 9");
-        assert_eq!(
-            us_va_only.us_opt_out,
-            Some(true),
-            "should evaluate section 9 opt-out when section 9 is applicable"
-        );
-
-        let both_us = decode_gpp_string_with_applicability(
-            &multi_us,
-            &GppApplicability::Explicit(vec![7, 9]),
-        )
-        .expect("should decode multi-US GPP scoped to sections 7 and 9");
-        assert_eq!(
-            both_us.us_opt_out,
-            Some(true),
-            "should aggregate opt-out across all applicable US sections"
-        );
-    }
-
-    #[test]
-    fn decode_with_none_applicable_disables_all_gpp_signals() {
-        let gpp = gpp_with_sections(&[
-            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-            (9, "BVVVVVVVVWA.AA"),
-        ]);
-
-        let result = decode_gpp_string_with_applicability(&gpp, &GppApplicability::NoneApplicable)
-            .expect("should parse header even when no section applies");
-
-        assert_eq!(
-            result.section_ids,
-            vec![2, 9],
-            "should preserve header section IDs"
-        );
-        assert!(
-            result.eu_tcf.is_none(),
-            "should omit EU TCF when applicableSections is [-1]"
-        );
-        assert_eq!(
-            result.us_opt_out, None,
-            "should omit US opt-out when applicableSections is [-1]"
-        );
-    }
-
-    #[test]
-    fn decode_with_fallback_evaluates_header_sections() {
-        let gpp = gpp_with_sections(&[
-            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-            (7, "BVQqAAAAAgA.QA"),
-        ]);
-
-        let result =
-            decode_gpp_string_with_applicability(&gpp, &GppApplicability::FallbackToHeader)
-                .expect("should decode GPP using header fallback");
-
-        assert!(
-            result.eu_tcf.is_some(),
-            "should decode EU TCF on header fallback"
-        );
-        assert_eq!(
-            result.us_opt_out,
-            Some(false),
-            "should evaluate US section on header fallback"
-        );
-    }
-
-    #[test]
-    fn decode_with_applicable_us_section_absent_from_header_returns_none() {
-        let gpp = gpp_with_sections(&[(7, "BVQqAAAAAgA.QA")]);
-
-        let result =
-            decode_gpp_string_with_applicability(&gpp, &GppApplicability::Explicit(vec![8]))
-                .expect("should decode header cleanly");
-
-        assert_eq!(
-            result.us_opt_out, None,
-            "should return None when the applicable US section is not in the string"
-        );
-    }
-
-    #[test]
-    fn resolve_gpp_section_ids_without_header_normalizes_cmp_list() {
-        for (raw, expected) in [
-            (Some(vec![-1]), Some(vec![-1])),
-            (Some(vec![0]), None),
-            (Some(vec![7]), Some(vec![7])),
-            (Some(vec![2, 6]), Some(vec![2, 6])),
-            (Some(vec![-1, 7]), Some(vec![7])),
-            (Some(vec![0, 7]), Some(vec![7])),
-            (Some(vec![-1, 0]), None),
-            (None, None),
+        for (case, gpp, scope, header, tcf, opt_out) in [
+            (
+                "only US National applies",
+                &tcf_and_usnat,
+                GppApplicability::Explicit(vec![7]),
+                &[2, 7][..],
+                false,
+                Some(false),
+            ),
+            (
+                "only EU TCF applies",
+                &tcf_and_usnat,
+                GppApplicability::Explicit(vec![2]),
+                &[2, 7],
+                true,
+                None,
+            ),
+            (
+                "ignore inapplicable state refusal",
+                &multi_us,
+                GppApplicability::Explicit(vec![7]),
+                &[7, 9],
+                false,
+                Some(false),
+            ),
+            (
+                "applicable state refusal",
+                &multi_us,
+                GppApplicability::Explicit(vec![9]),
+                &[7, 9],
+                false,
+                Some(true),
+            ),
+            (
+                "both US sections apply",
+                &multi_us,
+                GppApplicability::Explicit(vec![7, 9]),
+                &[7, 9],
+                false,
+                Some(true),
+            ),
+            (
+                "no section applies",
+                &tcf_and_virginia,
+                GppApplicability::NoneApplicable,
+                &[2, 9],
+                false,
+                None,
+            ),
+            (
+                "fall back to header",
+                &tcf_and_usnat,
+                GppApplicability::FallbackToHeader,
+                &[2, 7],
+                true,
+                Some(false),
+            ),
+            (
+                "applicable section absent",
+                &national_only,
+                GppApplicability::Explicit(vec![8]),
+                &[7],
+                false,
+                None,
+            ),
         ] {
-            let applicability = classify_applicable_sections(raw.as_deref());
+            let result = decode_gpp_string_with_applicability(gpp, &scope)
+                .unwrap_or_else(|error| panic!("{case}: should decode GPP header: {error}"));
             assert_eq!(
-                resolve_gpp_section_ids(&applicability, None),
-                expected,
-                "should resolve {raw:?} without a decoded header"
+                result.section_ids, header,
+                "{case}: should preserve advertised section IDs"
+            );
+            assert_eq!(
+                result.eu_tcf.is_some(),
+                tcf,
+                "{case}: should decode applicable TCF only"
+            );
+            assert_eq!(
+                result.us_opt_out, opt_out,
+                "{case}: should aggregate applicable US decisions"
             );
         }
     }
 
     #[test]
-    fn resolve_gpp_section_ids_with_header_prefers_explicit_cmp_list() {
-        let header: &[u16] = &[2, 7];
-        for (raw, expected) in [
-            (Some(vec![-1]), Some(vec![-1])),
-            (Some(vec![0]), Some(vec![2, 7])),
-            (None, Some(vec![2, 7])),
-            (Some(vec![-1, 0]), Some(vec![2, 7])),
-            (Some(vec![7]), Some(vec![7])),
-            (Some(vec![9]), Some(vec![9])),
+    fn resolves_cmp_section_ids_with_or_without_a_header() {
+        for (raw, without_header, with_header) in [
+            (Some(vec![-1]), Some(vec![-1]), Some(vec![-1])),
+            (Some(vec![0]), None, Some(vec![2, 7])),
+            (None, None, Some(vec![2, 7])),
+            (Some(vec![-1, 0]), None, Some(vec![2, 7])),
+            (Some(vec![7]), Some(vec![7]), Some(vec![7])),
+            (Some(vec![9]), Some(vec![9]), Some(vec![9])),
+            (Some(vec![2, 6]), Some(vec![2, 6]), Some(vec![2, 6])),
+            (Some(vec![-1, 7]), Some(vec![7]), Some(vec![7])),
+            (Some(vec![0, 7]), Some(vec![7]), Some(vec![7])),
         ] {
             let applicability = classify_applicable_sections(raw.as_deref());
-            assert_eq!(
-                resolve_gpp_section_ids(&applicability, Some(header)),
-                expected,
-                "should resolve {raw:?} against header {header:?}"
-            );
+            for (header, expected) in [(None, without_header), (Some(&[2_u16, 7][..]), with_header)]
+            {
+                assert_eq!(
+                    resolve_gpp_section_ids(&applicability, header),
+                    expected,
+                    "CMP SID {raw:?}, header {header:?}: should resolve governing section IDs"
+                );
+            }
         }
     }
 
