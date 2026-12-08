@@ -5204,7 +5204,6 @@ mod tests {
     };
     use crate::redacted::Redacted;
     use crate::test_support::tests::{crate_test_settings_str, create_test_settings};
-    use regex::Regex;
     use serde_json::json;
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -6105,6 +6104,14 @@ mod tests {
             settings.trusted_client_ip.is_none(),
             "should leave trusted client IP configuration disabled by default"
         );
+
+        // A pre-feature binary with deny_unknown_fields rejects even a null entry.
+        let value = serde_json::to_value(&settings).expect("should serialize settings");
+
+        assert!(
+            value.get("trusted_client_ip").is_none(),
+            "unset trusted_client_ip should not be serialized, got {value}"
+        );
     }
 
     /// Mirrors the `Settings` schema of the revision that predates
@@ -6151,22 +6158,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_client_ip_is_omitted_from_serialized_config_when_unset() {
-        // `ts config push` serializes `Settings` verbatim. Emitting the key —
-        // even as `null` — makes a `deny_unknown_fields` binary from the base
-        // revision reject the blob during rollout or rollback.
-        let settings = Settings::from_toml(&crate_test_settings_str())
-            .expect("should parse settings without trusted client IP configuration");
-
-        let value = serde_json::to_value(&settings).expect("should serialize settings");
-
-        assert!(
-            value.get("trusted_client_ip").is_none(),
-            "unset trusted_client_ip should not be serialized, got {value}"
-        );
-    }
-
-    #[test]
     fn serialized_default_config_stays_readable_by_the_base_revision_schema() {
         let settings = Settings::from_toml(&crate_test_settings_str())
             .expect("should parse settings without trusted client IP configuration");
@@ -6179,27 +6170,35 @@ mod tests {
 
     #[test]
     fn trusted_client_ip_parses_and_redacts_shared_secret_in_debug_output() {
-        let settings = Settings::from_toml(&trusted_client_ip_toml(
-            "fastly-client-ip",
-            "x-trusted-client-auth",
-            "fictional-shared-secret-0123456789",
-        ))
-        .expect("should parse valid trusted client IP configuration");
-        let config = settings
-            .trusted_client_ip
-            .expect("should retain trusted client IP configuration");
+        for ip_header in ["fastly-client-ip", "x-trusted-client-ip"] {
+            let settings = Settings::from_toml(&trusted_client_ip_toml(
+                ip_header,
+                "x-trusted-client-auth",
+                "fictional-shared-secret-0123456789",
+            ))
+            .expect("should parse valid trusted client IP configuration");
+            let config = settings
+                .trusted_client_ip
+                .expect("should retain trusted client IP configuration");
 
-        assert_eq!(config.ip_header, "fastly-client-ip");
-        assert_eq!(config.auth_header, "x-trusted-client-auth");
-        let debug = format!("{config:?}");
-        assert!(
-            debug.contains("[REDACTED]"),
-            "should redact trusted client IP shared secret in debug output"
-        );
-        assert!(
-            !debug.contains("fictional-shared-secret-0123456789"),
-            "should not expose trusted client IP shared secret in debug output"
-        );
+            assert_eq!(
+                config.ip_header, ip_header,
+                "{ip_header}: should keep the configured IP header"
+            );
+            assert_eq!(
+                config.auth_header, "x-trusted-client-auth",
+                "{ip_header}: should keep the configured auth header"
+            );
+            let debug = format!("{config:?}");
+            assert!(
+                debug.contains("[REDACTED]"),
+                "{ip_header}: should redact trusted client IP shared secret in debug output"
+            );
+            assert!(
+                !debug.contains("fictional-shared-secret-0123456789"),
+                "{ip_header}: should not expose trusted client IP shared secret in debug output"
+            );
+        }
     }
 
     // One distinctive canary per `Redacted<String>` field reachable from
@@ -6375,24 +6374,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_client_ip_accepts_x_prefixed_ip_header() {
-        let settings = Settings::from_toml(&trusted_client_ip_toml(
-            "x-trusted-client-ip",
-            "x-trusted-client-auth",
-            "fictional-shared-secret-0123456789",
-        ))
-        .expect("should accept an x-prefixed trusted client IP header");
-        let config = settings
-            .trusted_client_ip
-            .expect("should retain trusted client IP configuration");
-
-        assert_eq!(
-            config.ip_header, "x-trusted-client-ip",
-            "should retain the x-prefixed trusted client IP header"
-        );
-    }
-
-    #[test]
     fn trusted_client_ip_authentication_requires_an_exact_match() {
         let settings = Settings::from_toml(&trusted_client_ip_toml(
             "fastly-client-ip",
@@ -6423,27 +6404,8 @@ mod tests {
     }
 
     #[test]
-    fn trusted_client_ip_rejects_identical_header_names() {
-        for (ip_header, auth_header) in [
-            ("x-trusted-client", "x-trusted-client"),
-            ("X-Trusted-Client", "x-trusted-client"),
-        ] {
-            let error = Settings::from_toml(&trusted_client_ip_toml(
-                ip_header,
-                auth_header,
-                "fictional-shared-secret-0123456789",
-            ))
-            .expect_err("should reject identical trusted client IP header names");
-
-            assert!(
-                format!("{error:?}").contains("identical_trusted_client_ip_headers"),
-                "should identify duplicate trusted client IP header names"
-            );
-        }
-    }
-
-    #[test]
     fn trusted_client_ip_rejects_unsafe_header_names() {
+        const SECRET: &str = "fictional-shared-secret-0123456789";
         for (ip_header, auth_header, expected_code) in [
             (
                 "host",
@@ -6455,49 +6417,90 @@ mod tests {
                 "authorization",
                 "unsafe_trusted_client_ip_auth_header",
             ),
+            (
+                "x-trusted-client",
+                "x-trusted-client",
+                "identical_trusted_client_ip_headers",
+            ),
+            (
+                "X-Trusted-Client",
+                "x-trusted-client",
+                "identical_trusted_client_ip_headers",
+            ),
+            (
+                "x-ts-tls-protocol",
+                "x-trusted-client-auth",
+                "reserved_trusted_client_ip_header",
+            ),
+            (
+                "x-ts-tls-cipher",
+                "x-trusted-client-auth",
+                "reserved_trusted_client_ip_header",
+            ),
+            (
+                "fastly-client-ip",
+                "x-ts-tls-protocol",
+                "reserved_trusted_client_ip_header",
+            ),
+            (
+                "fastly-client-ip",
+                "x-ts-tls-cipher",
+                "reserved_trusted_client_ip_header",
+            ),
+            (
+                "x-forwarded-for",
+                "x-trusted-client-auth",
+                "reserved_trusted_client_ip_header",
+            ),
+            (
+                "x-geo-info-available",
+                "x-trusted-client-auth",
+                "reserved_trusted_client_ip_header",
+            ),
+            (
+                "fastly-client-ip",
+                "x-ts-ec",
+                "reserved_trusted_client_ip_header",
+            ),
         ] {
-            let error = Settings::from_toml(&trusted_client_ip_toml(
-                ip_header,
-                auth_header,
-                "fictional-shared-secret-0123456789",
-            ))
-            .expect_err("should reject unsafe trusted client IP header names");
+            let error =
+                Settings::from_toml(&trusted_client_ip_toml(ip_header, auth_header, SECRET))
+                    .expect_err("should reject invalid header names");
             let message = format!("{error:?}");
-
             assert!(
                 message.contains(expected_code),
-                "should identify unsafe trusted client IP header names"
+                "IP {ip_header}, auth {auth_header}: should identify {expected_code}"
             );
             assert!(
-                !message.contains("fictional-shared-secret-0123456789"),
-                "should not include the shared secret in validation errors"
+                !message.contains(SECRET),
+                "IP {ip_header}, auth {auth_header}: should not leak the shared secret"
             );
         }
-    }
 
-    #[test]
-    fn trusted_client_ip_rejects_reserved_internal_headers() {
-        for (ip_header, auth_header) in [
-            ("x-ts-tls-protocol", "x-trusted-client-auth"),
-            ("x-ts-tls-cipher", "x-trusted-client-auth"),
-            ("fastly-client-ip", "x-ts-tls-protocol"),
-            ("fastly-client-ip", "x-ts-tls-cipher"),
-            ("x-forwarded-for", "x-trusted-client-auth"),
-            ("x-geo-info-available", "x-trusted-client-auth"),
-            ("fastly-client-ip", "x-ts-ec"),
-        ] {
-            let error = Settings::from_toml(&trusted_client_ip_toml(
-                ip_header,
-                auth_header,
-                "fictional-shared-secret-0123456789",
-            ))
-            .expect_err("should reject reserved internal headers");
+        // Test control bytes via JSON, which can represent bytes the TOML loader would reject first.
+        let mut settings = serde_json::to_value(
+            Settings::from_toml(&crate_test_settings_str())
+                .expect("should parse base settings for JSON validation"),
+        )
+        .expect("should serialize base settings for JSON validation");
+        settings["trusted_client_ip"] = json!({
+            "ip_header": "fastly-client-ip",
+            "auth_header": "x-trusted\u{0000}client-auth",
+            "shared_secret": "fictional-control-byte-secret-0123",
+        });
 
-            assert!(
-                format!("{error:?}").contains("reserved_trusted_client_ip_header"),
-                "should identify reserved internal headers"
-            );
-        }
+        let error = Settings::from_json_value(settings)
+            .expect_err("should reject a control byte in the trusted client IP auth header");
+        let message = format!("{error:?}");
+
+        assert!(
+            message.contains("invalid_trusted_client_ip_auth_header"),
+            "should identify the malformed trusted client IP auth header"
+        );
+        assert!(
+            !message.contains("fictional-control-byte-secret-0123"),
+            "should not expose the trusted client IP shared secret in validation errors"
+        );
     }
 
     #[test]
@@ -6552,55 +6555,74 @@ mod tests {
     }
 
     #[test]
-    fn trusted_client_ip_rejects_control_byte_auth_header_without_exposing_secret() {
-        let mut settings = serde_json::to_value(
-            Settings::from_toml(&crate_test_settings_str())
-                .expect("should parse base settings for JSON validation"),
+    fn trusted_client_ip_secret_validation_retains_valid_secrets_and_redacts_invalid_ones() {
+        let base = serde_json::to_value(
+            Settings::from_toml(&crate_test_settings_str()).expect("should load fixture"),
         )
-        .expect("should serialize base settings for JSON validation");
-        settings["trusted_client_ip"] = json!({
-            "ip_header": "fastly-client-ip",
-            "auth_header": "x-trusted\u{0000}client-auth",
-            "shared_secret": "fictional-control-byte-secret-0123",
-        });
+        .expect("should serialize fixture for JSON validation");
+        for (label, secret, via_json, expected_code) in [
+            (
+                "31 bytes",
+                "1234567890123456789012345678901",
+                false,
+                "short_trusted_client_ip_shared_secret",
+            ),
+            (
+                "non-ASCII",
+                "ascii-graphic-secret-0123456789é",
+                false,
+                "invalid_trusted_client_ip_shared_secret",
+            ),
+            (
+                "embedded space",
+                "valid-shared-secret-with space-012345",
+                false,
+                "invalid_trusted_client_ip_shared_secret",
+            ),
+            (
+                "embedded tab",
+                "valid-shared-secret-with\t-tab-012345",
+                true,
+                "invalid_trusted_client_ip_shared_secret",
+            ),
+            (
+                "DEL",
+                "valid-shared-secret-with\u{007f}-del-012345",
+                true,
+                "invalid_trusted_client_ip_shared_secret",
+            ),
+            (
+                "control byte",
+                "valid-shared-secret-with\u{0001}-control-012345",
+                true,
+                "invalid_trusted_client_ip_shared_secret",
+            ),
+        ] {
+            let result = if via_json {
+                let mut settings = base.clone();
+                settings["trusted_client_ip"] = json!({"ip_header": "fastly-client-ip", "auth_header": "x-trusted-client-auth", "shared_secret": secret});
+                Settings::from_json_value(settings)
+            } else {
+                Settings::from_toml(&trusted_client_ip_toml(
+                    "fastly-client-ip",
+                    "x-trusted-client-auth",
+                    secret,
+                ))
+            };
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("{label}: should reject invalid shared secret"));
+            let message = format!("{error:?}");
+            assert!(
+                message.contains(expected_code),
+                "{label}: should identify {expected_code}"
+            );
+            assert!(
+                !message.contains(secret),
+                "{label}: should not expose the shared secret"
+            );
+        }
 
-        let error = Settings::from_json_value(settings)
-            .expect_err("should reject a control byte in the trusted client IP auth header");
-        let message = format!("{error:?}");
-
-        assert!(
-            message.contains("invalid_trusted_client_ip_auth_header"),
-            "should identify the malformed trusted client IP auth header"
-        );
-        assert!(
-            !message.contains("fictional-control-byte-secret-0123"),
-            "should not expose the trusted client IP shared secret in validation errors"
-        );
-    }
-
-    #[test]
-    fn trusted_client_ip_rejects_a_31_byte_shared_secret_without_exposing_it() {
-        let shared_secret = "1234567890123456789012345678901";
-        let error = Settings::from_toml(&trusted_client_ip_toml(
-            "fastly-client-ip",
-            "x-trusted-client-auth",
-            shared_secret,
-        ))
-        .expect_err("should reject a shared secret below the minimum length");
-        let message = format!("{error:?}");
-
-        assert!(
-            message.contains("short_trusted_client_ip_shared_secret"),
-            "should identify the undersized trusted client IP shared secret"
-        );
-        assert!(
-            !message.contains(shared_secret),
-            "should not expose the undersized trusted client IP shared secret"
-        );
-    }
-
-    #[test]
-    fn trusted_client_ip_accepts_an_exactly_32_byte_ascii_graphic_shared_secret() {
         let shared_secret = "0123456789abcdef0123456789ABCDEF";
         let settings = Settings::from_toml(&trusted_client_ip_toml(
             "fastly-client-ip",
@@ -6616,132 +6638,6 @@ mod tests {
             config.shared_secret.expose(),
             shared_secret,
             "should retain the accepted shared secret"
-        );
-    }
-
-    #[test]
-    fn trusted_client_ip_rejects_a_non_ascii_shared_secret_without_exposing_it() {
-        let shared_secret = "ascii-graphic-secret-0123456789é";
-        let error = Settings::from_toml(&trusted_client_ip_toml(
-            "fastly-client-ip",
-            "x-trusted-client-auth",
-            shared_secret,
-        ))
-        .expect_err("should reject a non-ASCII shared secret that exceeds 32 bytes");
-        let message = format!("{error:?}");
-
-        assert!(
-            message.contains("invalid_trusted_client_ip_shared_secret"),
-            "should identify the non-header-safe trusted client IP shared secret"
-        );
-        assert!(
-            !message.contains(shared_secret),
-            "should not expose the non-ASCII trusted client IP shared secret"
-        );
-    }
-
-    #[test]
-    fn trusted_client_ip_rejects_a_shared_secret_with_an_embedded_space_without_exposing_it() {
-        let shared_secret = "valid-shared-secret-with space-012345";
-        let error = Settings::from_toml(&trusted_client_ip_toml(
-            "fastly-client-ip",
-            "x-trusted-client-auth",
-            shared_secret,
-        ))
-        .expect_err("should reject a shared secret containing an ASCII space");
-        let message = format!("{error:?}");
-
-        assert!(
-            message.contains("invalid_trusted_client_ip_shared_secret"),
-            "should identify the non-header-safe trusted client IP shared secret"
-        );
-        assert!(
-            !message.contains(shared_secret),
-            "should not expose the shared secret containing an ASCII space"
-        );
-    }
-
-    #[test]
-    fn trusted_client_ip_rejects_a_shared_secret_with_an_embedded_tab_without_exposing_it() {
-        let shared_secret = "valid-shared-secret-with\t-tab-012345";
-        let mut settings = serde_json::to_value(
-            Settings::from_toml(&crate_test_settings_str())
-                .expect("should parse base settings for JSON validation"),
-        )
-        .expect("should serialize base settings for JSON validation");
-        settings["trusted_client_ip"] = json!({
-            "ip_header": "fastly-client-ip",
-            "auth_header": "x-trusted-client-auth",
-            "shared_secret": shared_secret,
-        });
-
-        let error = Settings::from_json_value(settings)
-            .expect_err("should reject a shared secret containing a horizontal tab");
-        let message = format!("{error:?}");
-
-        assert!(
-            message.contains("invalid_trusted_client_ip_shared_secret"),
-            "should identify the non-header-safe trusted client IP shared secret"
-        );
-        assert!(
-            !message.contains(shared_secret),
-            "should not expose the shared secret containing a horizontal tab"
-        );
-    }
-
-    #[test]
-    fn trusted_client_ip_rejects_a_shared_secret_with_del_without_exposing_it() {
-        let shared_secret = "valid-shared-secret-with\u{007f}-del-012345";
-        let mut settings = serde_json::to_value(
-            Settings::from_toml(&crate_test_settings_str())
-                .expect("should parse base settings for JSON validation"),
-        )
-        .expect("should serialize base settings for JSON validation");
-        settings["trusted_client_ip"] = json!({
-            "ip_header": "fastly-client-ip",
-            "auth_header": "x-trusted-client-auth",
-            "shared_secret": shared_secret,
-        });
-
-        let error = Settings::from_json_value(settings)
-            .expect_err("should reject a shared secret containing DEL");
-        let message = format!("{error:?}");
-
-        assert!(
-            message.contains("invalid_trusted_client_ip_shared_secret"),
-            "should identify the non-header-safe trusted client IP shared secret"
-        );
-        assert!(
-            !message.contains(shared_secret),
-            "should not expose the shared secret containing DEL"
-        );
-    }
-
-    #[test]
-    fn trusted_client_ip_rejects_a_shared_secret_with_a_control_byte_without_exposing_it() {
-        let shared_secret = "valid-shared-secret-with\u{0001}-control-012345";
-        let mut settings = serde_json::to_value(
-            Settings::from_toml(&crate_test_settings_str())
-                .expect("should parse base settings for JSON validation"),
-        )
-        .expect("should serialize base settings for JSON validation");
-        settings["trusted_client_ip"] = json!({
-            "ip_header": "fastly-client-ip",
-            "auth_header": "x-trusted-client-auth",
-            "shared_secret": shared_secret,
-        });
-
-        let error = Settings::from_json_value(settings)
-            .expect_err("should reject a shared secret containing a control byte");
-        let message = format!("{error:?}");
-
-        assert!(
-            message.contains("invalid_trusted_client_ip_shared_secret"),
-            "should identify the non-header-safe trusted client IP shared secret"
-        );
-        assert!(
-            !message.contains(shared_secret),
-            "should not expose the shared secret containing a control byte"
         );
     }
 
@@ -8171,73 +8067,74 @@ origin_host_header_overide = "www.example.com""#,
     }
 
     #[test]
-    fn test_settings_missing_required_fields() {
-        let re = Regex::new(r"origin_url = .*").expect("regex should compile");
-
-        let toml_str = crate_test_settings_str();
-        let toml_str = re.replace(&toml_str, "");
-
-        let settings = Settings::from_toml(&toml_str);
-        assert!(
-            settings.is_err(),
-            "Should fail when required fields are missing"
-        );
-    }
-
-    #[test]
-    fn is_placeholder_passphrase_rejects_all_known_placeholders() {
-        for placeholder in Ec::PASSPHRASE_PLACEHOLDERS {
+    fn settings_toml_requires_valid_syntax_and_required_sections() {
+        let text = crate_test_settings_str();
+        let mut missing_origin: toml::Table =
+            toml::from_str(&text).expect("should parse base fixture");
+        missing_origin
+            .get_mut("publisher")
+            .and_then(toml::Value::as_table_mut)
+            .expect("should contain publisher table")
+            .remove("origin_url");
+        let mut missing_publisher = missing_origin.clone();
+        missing_publisher.remove("publisher");
+        for (label, input, expected_detail) in [
+            (
+                "required origin",
+                toml::to_string(&missing_origin).expect("should render fixture"),
+                "missing field `origin_url`",
+            ),
+            ("empty document", String::new(), "missing field"),
+            ("invalid syntax", "[publisher".to_owned(), "unclosed table"),
+            (
+                "required publisher",
+                toml::to_string(&missing_publisher).expect("should render fixture"),
+                "missing field `publisher`",
+            ),
+        ] {
+            let err = Settings::from_toml(&input)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: should reject invalid TOML"));
             assert!(
-                Ec::is_placeholder_passphrase(placeholder),
-                "should detect placeholder passphrase '{placeholder}'"
+                format!("{err:?}").contains(expected_detail),
+                "{label}: should explain the invalid TOML: {err:?}"
             );
         }
     }
 
     #[test]
-    fn is_placeholder_passphrase_is_case_insensitive() {
-        assert!(
-            Ec::is_placeholder_passphrase("SECRET-KEY"),
-            "should detect case-insensitive placeholder passphrase"
-        );
-        assert!(
-            Ec::is_placeholder_passphrase("Trusted-Server"),
-            "should detect mixed-case placeholder passphrase"
-        );
-    }
-
-    #[test]
-    fn is_placeholder_passphrase_accepts_non_placeholder() {
-        assert!(
-            !Ec::is_placeholder_passphrase("test-secret-key-32-bytes-minimum"),
-            "should accept non-placeholder passphrase"
-        );
-    }
-
-    #[test]
-    fn is_placeholder_api_token_rejects_all_known_placeholders() {
-        for placeholder in EcPartner::API_TOKEN_PLACEHOLDERS {
-            assert!(
-                EcPartner::is_placeholder_api_token(placeholder),
-                "should detect placeholder api_token '{placeholder}'"
+    fn is_placeholder_passphrase_classifies_known_and_non_placeholder_values() {
+        let known = Ec::PASSPHRASE_PLACEHOLDERS
+            .iter()
+            .map(|&value| (value, true));
+        for (value, expected) in known.chain([
+            ("SECRET-KEY", true),
+            ("Trusted-Server", true),
+            ("test-secret-key-32-bytes-minimum", false),
+        ]) {
+            assert_eq!(
+                Ec::is_placeholder_passphrase(value),
+                expected,
+                "{value:?}: should classify the passphrase fixture"
             );
         }
     }
 
     #[test]
-    fn is_placeholder_api_token_is_case_insensitive() {
-        assert!(
-            EcPartner::is_placeholder_api_token("SHAREDID-INTERNAL-TOKEN-32-BYTES"),
-            "should detect case-insensitive placeholder api_token"
-        );
-    }
-
-    #[test]
-    fn is_placeholder_api_token_accepts_non_placeholder() {
-        assert!(
-            !EcPartner::is_placeholder_api_token("production-partner-token-32-bytes-min"),
-            "should accept non-placeholder api_token"
-        );
+    fn is_placeholder_api_token_classifies_known_and_non_placeholder_values() {
+        let known = EcPartner::API_TOKEN_PLACEHOLDERS
+            .iter()
+            .map(|&value| (value, true));
+        for (value, expected) in known.chain([
+            ("SHAREDID-INTERNAL-TOKEN-32-BYTES", true),
+            ("production-partner-token-32-bytes-min", false),
+        ]) {
+            assert_eq!(
+                EcPartner::is_placeholder_api_token(value),
+                expected,
+                "{value:?}: should classify the api_token fixture"
+            );
+        }
     }
 
     #[test]
@@ -8259,49 +8156,33 @@ source_domain = "partner.example.com"
     }
 
     #[test]
-    fn validate_passphrase_rejects_under_32_characters() {
-        let passphrase = Redacted::new("a".repeat(31));
-
-        let err = Ec::validate_passphrase(&passphrase).expect_err("should reject short passphrase");
-
-        assert_eq!(
-            err.code.as_ref(),
-            "short_passphrase",
-            "should report short passphrase validation error"
-        );
-    }
-
-    #[test]
-    fn validate_passphrase_accepts_32_characters() {
-        let passphrase = Redacted::new("a".repeat(32));
-
-        Ec::validate_passphrase(&passphrase).expect("should accept 32-character passphrase");
-    }
-
-    #[test]
-    fn is_placeholder_proxy_secret_rejects_all_known_placeholders() {
-        for placeholder in Publisher::PROXY_SECRET_PLACEHOLDERS {
-            assert!(
-                Publisher::is_placeholder_proxy_secret(placeholder),
-                "should detect placeholder proxy_secret '{placeholder}'"
+    fn validate_passphrase_enforces_the_minimum_length() {
+        for (length, expected_error) in [(31, Some("short_passphrase")), (32, None)] {
+            let passphrase = Redacted::new("a".repeat(length));
+            let error = Ec::validate_passphrase(&passphrase).err();
+            assert_eq!(
+                error.as_ref().map(|error| error.code.as_ref()),
+                expected_error,
+                "{length} bytes: should report only the too-short passphrase"
             );
         }
     }
 
     #[test]
-    fn is_placeholder_proxy_secret_is_case_insensitive() {
-        assert!(
-            Publisher::is_placeholder_proxy_secret("CHANGE-ME-PROXY-SECRET"),
-            "should detect case-insensitive placeholder proxy_secret"
-        );
-    }
-
-    #[test]
-    fn is_placeholder_proxy_secret_accepts_non_placeholder() {
-        assert!(
-            !Publisher::is_placeholder_proxy_secret("unit-test-proxy-secret"),
-            "should accept non-placeholder proxy_secret"
-        );
+    fn is_placeholder_proxy_secret_classifies_known_and_non_placeholder_values() {
+        let known = Publisher::PROXY_SECRET_PLACEHOLDERS
+            .iter()
+            .map(|&value| (value, true));
+        for (value, expected) in known.chain([
+            ("CHANGE-ME-PROXY-SECRET", true),
+            ("unit-test-proxy-secret", false),
+        ]) {
+            assert_eq!(
+                Publisher::is_placeholder_proxy_secret(value),
+                expected,
+                "{value:?}: should classify the proxy_secret fixture"
+            );
+        }
     }
 
     #[test]
@@ -8528,34 +8409,6 @@ source_domain = "partner.example.com"
             !RequestSigning::is_unusable_store_id("01GCFG"),
             "should accept a clean store id"
         );
-    }
-
-    #[test]
-    fn test_settings_empty_toml() {
-        let toml_str = "";
-        let settings = Settings::from_toml(toml_str);
-
-        assert!(settings.is_err(), "Should fail with empty TOML");
-    }
-
-    #[test]
-    fn test_settings_invalid_toml_syntax() {
-        let re = Regex::new(r"\]").expect("regex should compile");
-        let toml_str = crate_test_settings_str();
-        let toml_str = re.replace(&toml_str, "");
-
-        let settings = Settings::from_toml(&toml_str);
-        assert!(settings.is_err(), "Should fail with invalid TOML syntax");
-    }
-
-    #[test]
-    fn test_settings_partial_config() {
-        let re = Regex::new(r"\[publisher\]").expect("regex should compile");
-        let toml_str = crate_test_settings_str();
-        let toml_str = re.replace(&toml_str, "");
-
-        let settings = Settings::from_toml(&toml_str);
-        assert!(settings.is_err(), "Should fail when sections are missing");
     }
 
     #[test]
@@ -8859,30 +8712,6 @@ source_domain = "partner.example.com"
             Some("https://change-publisher.com"),
             || {
                 let settings = Settings::from_toml_and_env(&crate_test_settings_str());
-
-                assert!(settings.is_ok(), "Settings should load from embedded TOML");
-                assert_eq!(
-                    settings.expect("should load settings").publisher.origin_url,
-                    "https://change-publisher.com"
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn test_override_env() {
-        let toml_str = crate_test_settings_str();
-
-        temp_env::with_var(
-            format!(
-                "{}{}PUBLISHER{}ORIGIN_URL",
-                ENVIRONMENT_VARIABLE_PREFIX,
-                ENVIRONMENT_VARIABLE_SEPARATOR,
-                ENVIRONMENT_VARIABLE_SEPARATOR
-            ),
-            Some("https://change-publisher.com"),
-            || {
-                let settings = Settings::from_toml_and_env(&toml_str);
 
                 assert!(settings.is_ok(), "Settings should load from embedded TOML");
                 assert_eq!(
@@ -9745,89 +9574,37 @@ source_domain = "partner.example.com"
     // --- Proxy::normalize ---
 
     #[test]
-    fn proxy_normalize_trims_and_lowercases() {
-        let mut proxy = Proxy {
-            certificate_check: true,
-            allowed_domains: vec![
-                "  AD.EXAMPLE.COM  ".to_string(),
-                "*.Example.Org".to_string(),
-            ],
-            asset_routes: vec![],
-            ..Proxy::default()
-        };
-        proxy.normalize();
-        assert_eq!(
-            proxy.allowed_domains,
-            vec!["ad.example.com".to_string(), "*.example.org".to_string()],
-            "should trim and lowercase each entry"
-        );
-    }
-
-    #[test]
-    fn proxy_normalize_drops_empty_and_whitespace_entries() {
-        let mut proxy = Proxy {
-            certificate_check: true,
-            allowed_domains: vec![
-                "example.com".to_string(),
-                "   ".to_string(),
-                "".to_string(),
-                "cdn.example.com".to_string(),
-            ],
-            asset_routes: vec![],
-            ..Proxy::default()
-        };
-        proxy.normalize();
-        assert_eq!(
-            proxy.allowed_domains,
-            vec!["example.com".to_string(), "cdn.example.com".to_string()],
-            "should drop blank and whitespace-only entries"
-        );
-    }
-
-    #[test]
-    fn proxy_normalize_removes_bare_wildcard() {
-        let mut proxy = Proxy {
-            certificate_check: true,
-            allowed_domains: vec!["*".to_string(), "tracker.com".to_string()],
-            asset_routes: vec![],
-            ..Proxy::default()
-        };
-        proxy.normalize();
-        assert_eq!(
-            proxy.allowed_domains,
-            vec!["tracker.com".to_string()],
-            "should remove bare \"*\" (invalid pattern that blocks all traffic)"
-        );
-    }
-
-    #[test]
-    fn proxy_normalize_bare_wildcard_alone_yields_open_mode() {
-        let mut proxy = Proxy {
-            certificate_check: true,
-            allowed_domains: vec!["*".to_string()],
-            asset_routes: vec![],
-            ..Proxy::default()
-        };
-        proxy.normalize();
-        assert!(
-            proxy.allowed_domains.is_empty(),
-            "bare \"*\" alone should normalize to empty list (open mode)"
-        );
-    }
-
-    #[test]
-    fn proxy_normalize_all_blank_yields_empty_list() {
-        let mut proxy = Proxy {
-            certificate_check: true,
-            allowed_domains: vec!["  ".to_string(), "\t".to_string()],
-            asset_routes: vec![],
-            ..Proxy::default()
-        };
-        proxy.normalize();
-        assert!(
-            proxy.allowed_domains.is_empty(),
-            "all-blank list should normalize to empty (open mode)"
-        );
+    fn proxy_normalization_trims_and_filters_allowed_domains() {
+        for (label, input, expected) in [
+            (
+                "mixed case and whitespace",
+                &["  AD.EXAMPLE.COM  ", "*.Example.Org"][..],
+                &["ad.example.com", "*.example.org"][..],
+            ),
+            (
+                "blank entries",
+                &["example.com", "   ", "", "cdn.example.com"][..],
+                &["example.com", "cdn.example.com"][..],
+            ),
+            (
+                "bare wildcard plus explicit host",
+                &["*", "tracker.example.com"][..],
+                &["tracker.example.com"][..],
+            ),
+            ("only bare wildcard", &["*"][..], &[][..]),
+            ("only blanks", &["  ", "\t"][..], &[][..]),
+        ] {
+            let mut proxy = Proxy {
+                certificate_check: true,
+                allowed_domains: input.iter().map(|&host| String::from(host)).collect(),
+                ..Proxy::default()
+            };
+            proxy.normalize();
+            assert_eq!(
+                proxy.allowed_domains, expected,
+                "{label}: should preserve only normalized domains"
+            );
+        }
     }
 
     #[test]
@@ -9838,6 +9615,8 @@ source_domain = "partner.example.com"
             asset_routes: vec![ProxyAssetRoute {
                 prefix: "  /.images/  ".to_string(),
                 origin_url: "  https://assets.example.com  ".to_string(),
+                path_pattern: Some("  ^/(.*)$  ".to_owned()),
+                target_path: Some("  /rewritten/$1  ".to_owned()),
                 ..Default::default()
             }],
             ..Proxy::default()
@@ -9851,24 +9630,6 @@ source_domain = "partner.example.com"
             proxy.asset_routes[0].origin_url, "https://assets.example.com",
             "should trim asset-route origin_url"
         );
-    }
-
-    #[test]
-    fn proxy_normalize_trims_asset_route_rewrite_fields() {
-        let mut proxy = Proxy {
-            certificate_check: true,
-            allowed_domains: vec![],
-            asset_routes: vec![ProxyAssetRoute {
-                prefix: "/.images/".to_string(),
-                origin_url: "https://assets.example.com".to_string(),
-                path_pattern: Some("  ^/(.*)$  ".to_string()),
-                target_path: Some("  /rewritten/$1  ".to_string()),
-                ..Default::default()
-            }],
-            ..Proxy::default()
-        };
-        proxy.normalize();
-
         assert_eq!(
             proxy.asset_routes[0].path_pattern.as_deref(),
             Some("^/(.*)$"),
@@ -10650,129 +10411,72 @@ source_domain = "partner.example.com"
     }
 
     #[test]
-    fn proxy_asset_route_validation_rejects_prefix_without_leading_slash() {
-        let toml_str = crate_test_settings_str()
-            + r#"
-            [proxy]
-
-            [[proxy.asset_routes]]
-            prefix = ".images/"
-            origin_url = "https://assets.example.com"
-            "#;
-        let err =
-            Settings::from_toml(&toml_str).expect_err("should reject invalid asset-route prefix");
-        assert!(
-            format!("{err:?}").contains("asset-route prefix must start with '/'"),
-            "should mention the prefix validation failure: {err:?}"
-        );
-    }
-
-    #[test]
-    fn proxy_asset_route_validation_rejects_non_http_origin_url() {
-        let toml_str = crate_test_settings_str()
-            + r#"
-            [proxy]
-
-            [[proxy.asset_routes]]
-            prefix = "/.images/"
-            origin_url = "ftp://assets.example.com"
-            "#;
-        let err = Settings::from_toml(&toml_str)
-            .expect_err("should reject non-http asset-route origin_url");
-        assert!(
-            format!("{err:?}").contains("origin_url must use http or https"),
-            "should mention the origin_url validation failure: {err:?}"
-        );
-    }
-
-    #[test]
-    fn proxy_asset_route_validation_rejects_origin_url_path() {
-        let toml_str = crate_test_settings_str()
-            + r#"
-            [proxy]
-
-            [[proxy.asset_routes]]
-            prefix = "/.images/"
-            origin_url = "https://assets.example.com/api"
-            "#;
-        let err = Settings::from_toml(&toml_str)
-            .expect_err("should reject asset-route origin_url with path");
-        assert!(
-            format!("{err:?}").contains("origin_url must not include a path"),
-            "should mention the origin_url path validation failure: {err:?}"
-        );
-    }
-
-    #[test]
-    fn proxy_asset_route_validation_rejects_origin_url_query() {
-        let toml_str = crate_test_settings_str()
-            + r#"
-            [proxy]
-
-            [[proxy.asset_routes]]
-            prefix = "/.images/"
-            origin_url = "https://assets.example.com?token=abc"
-            "#;
-        let err = Settings::from_toml(&toml_str)
-            .expect_err("should reject asset-route origin_url with query");
-        assert!(
-            format!("{err:?}").contains("origin_url must not include a query string"),
-            "should mention the origin_url query validation failure: {err:?}"
-        );
-    }
-
-    #[test]
-    fn proxy_asset_route_validation_rejects_origin_url_userinfo() {
-        let toml_str = crate_test_settings_str()
-            + r#"
-            [proxy]
-
-            [[proxy.asset_routes]]
-            prefix = "/.images/"
-            origin_url = "https://user:pass@assets.example.com"
-            "#;
-        let err = Settings::from_toml(&toml_str)
-            .expect_err("should reject asset-route origin_url with userinfo");
-        assert!(
-            format!("{err:?}").contains("origin_url must not include username or password"),
-            "should mention the origin_url userinfo validation failure: {err:?}"
-        );
-    }
-
-    #[test]
-    fn proxy_asset_route_validation_rejects_origin_url_fragment() {
-        let toml_str = crate_test_settings_str()
-            + r#"
-            [proxy]
-
-            [[proxy.asset_routes]]
-            prefix = "/.images/"
-            origin_url = "https://assets.example.com#fragment"
-            "#;
-        let err = Settings::from_toml(&toml_str)
-            .expect_err("should reject asset-route origin_url with fragment");
-        assert!(
-            format!("{err:?}").contains("origin_url must not include a fragment"),
-            "should mention the origin_url fragment validation failure: {err:?}"
-        );
-    }
-
-    #[test]
-    fn proxy_asset_route_validation_accepts_origin_url_host_and_port() {
-        let toml_str = crate_test_settings_str()
-            + r#"
-            [proxy]
-
-            [[proxy.asset_routes]]
-            prefix = "/.images/"
-            origin_url = "https://assets.example.com:8443"
-            "#;
-        let settings =
-            Settings::from_toml(&toml_str).expect("should accept asset-route origin host and port");
-        assert_eq!(
-            settings.proxy.asset_routes[0].origin_url, "https://assets.example.com:8443",
-            "should preserve valid origin URL with non-standard port"
-        );
+    fn proxy_asset_route_validation_checks_path_prefix_and_origin_components() {
+        for (label, prefix, origin_url, expected_error) in [
+            (
+                "rejects prefix without leading slash",
+                ".images/",
+                "https://assets.example.com",
+                Some("asset-route prefix must start with '/'"),
+            ),
+            (
+                "rejects non http origin url",
+                "/.images/",
+                "ftp://assets.example.com",
+                Some("origin_url must use http or https"),
+            ),
+            (
+                "rejects origin url path",
+                "/.images/",
+                "https://assets.example.com/api",
+                Some("origin_url must not include a path"),
+            ),
+            (
+                "rejects origin url query",
+                "/.images/",
+                "https://assets.example.com?token=abc",
+                Some("origin_url must not include a query string"),
+            ),
+            (
+                "rejects origin url userinfo",
+                "/.images/",
+                "https://user:pass@assets.example.com",
+                Some("origin_url must not include username or password"),
+            ),
+            (
+                "rejects origin url fragment",
+                "/.images/",
+                "https://assets.example.com#fragment",
+                Some("origin_url must not include a fragment"),
+            ),
+            (
+                "accepts origin url host and port",
+                "/.images/",
+                "https://assets.example.com:8443",
+                None,
+            ),
+        ] {
+            let input = format!(
+                "{}\n[proxy]\n[[proxy.asset_routes]]\nprefix = {prefix:?}\norigin_url = {origin_url:?}\n",
+                crate_test_settings_str()
+            );
+            let result = Settings::from_toml(&input);
+            if let Some(detail) = expected_error {
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{label}: should reject invalid route"));
+                assert!(
+                    format!("{error:?}").contains(detail),
+                    "{label}: should identify the validation error: {error:?}"
+                );
+            } else {
+                let settings = result.expect("should accept asset-route origin host and port");
+                assert_eq!(
+                    settings.proxy.asset_routes[0].origin_url, origin_url,
+                    "{label}: should preserve the host and non-standard port"
+                );
+            }
+        }
     }
 
     #[test]

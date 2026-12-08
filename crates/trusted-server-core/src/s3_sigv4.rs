@@ -406,46 +406,39 @@ mod tests {
     }
 
     #[test]
-    fn canonical_uri_preserves_existing_percent_encoded_path() {
-        let url = Url::parse("https://bucket.s3.us-east-1.amazonaws.com/foo%20bar/%e2%9c%93.jpg")
-            .expect("should parse URL");
-
-        assert_eq!(canonical_uri(&url), "/foo%20bar/%E2%9C%93.jpg");
-    }
-
-    #[test]
     fn canonical_uri_encodes_raw_path_bytes_without_double_encoding() {
-        let url = Url::parse("https://bucket.s3.us-east-1.amazonaws.com/image*name%20raw.jpg")
-            .expect("should parse URL");
-
-        assert_eq!(canonical_uri(&url), "/image%2Aname%20raw.jpg");
+        for (input, expected) in [
+            ("/foo%20bar/%e2%9c%93.jpg", "/foo%20bar/%E2%9C%93.jpg"),
+            ("/image*name%20raw.jpg", "/image%2Aname%20raw.jpg"),
+        ] {
+            let url = Url::parse(&format!("https://bucket.example.com{input}"))
+                .expect("should parse fixture URL");
+            assert_eq!(
+                canonical_uri(&url),
+                expected,
+                "{input}: should use the exact path encoding"
+            );
+        }
     }
 
     #[test]
     fn canonical_query_sorts_and_encodes() {
-        let url = Url::parse("https://bucket.s3.us-east-1.amazonaws.com/object?z=two&a=sp ace")
-            .expect("should parse URL");
-        assert_eq!(canonical_query(&url), "a=sp%20ace&z=two");
-    }
-
-    #[test]
-    fn canonical_query_empty_query_is_empty() {
-        let url = Url::parse("https://bucket.s3.us-east-1.amazonaws.com/object?")
-            .expect("should parse URL");
-
-        assert_eq!(canonical_query(&url), "");
-    }
-
-    #[test]
-    fn canonical_query_preserves_plus_and_existing_escapes() {
-        let url = Url::parse(
-            "https://bucket.s3.us-east-1.amazonaws.com/object?v=a+b&space=a%20b&slash=a/b&encoded=a%2bb&empty",
-        )
-        .expect("should parse URL");
-
-        assert_eq!(
-            canonical_query(&url),
-            "empty=&encoded=a%2Bb&slash=a%2Fb&space=a%20b&v=a%2Bb"
-        );
+        for (label, query, expected) in [
+            ("sorting and spaces", "z=two&a=sp ace", "a=sp%20ace&z=two"),
+            ("empty query", "", ""),
+            (
+                "escaped and unescaped characters",
+                "v=a+b&space=a%20b&slash=a/b&encoded=a%2bb&empty",
+                "empty=&encoded=a%2Bb&slash=a%2Fb&space=a%20b&v=a%2Bb",
+            ),
+        ] {
+            let url = Url::parse(&format!("https://bucket.example.com/object?{query}"))
+                .expect("should parse fixture URL");
+            assert_eq!(
+                canonical_query(&url),
+                expected,
+                "{label}: should use the exact query encoding"
+            );
+        }
     }
 }

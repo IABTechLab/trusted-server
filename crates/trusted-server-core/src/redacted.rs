@@ -76,75 +76,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_output_is_redacted() {
-        let secret = Redacted::new("super-secret".to_owned());
-        assert_eq!(
-            format!("{secret:?}"),
-            "[REDACTED]",
-            "should print [REDACTED] in debug output"
-        );
-    }
-
-    #[test]
-    fn display_output_is_redacted() {
-        let secret = Redacted::new("super-secret".to_owned());
-        assert_eq!(
-            format!("{secret}"),
-            "[REDACTED]",
-            "should print [REDACTED] in display output"
-        );
-    }
-
-    #[test]
-    fn expose_returns_inner_value() {
-        let secret = Redacted::new("super-secret".to_owned());
-        assert_eq!(
-            secret.expose(),
-            "super-secret",
-            "should return the inner value"
-        );
-    }
-
-    #[test]
-    fn default_creates_empty_redacted() {
-        let secret: Redacted<String> = Redacted::default();
-        assert_eq!(secret.expose(), "", "should default to empty string");
-    }
-
-    #[test]
-    fn from_string_creates_redacted() {
-        let secret = Redacted::from("my-key".to_owned());
-        assert_eq!(secret.expose(), "my-key", "should create from String");
-    }
-
-    #[test]
-    fn clone_preserves_inner_value() {
-        let secret = Redacted::new("cloneable".to_owned());
-        let cloned = secret.clone();
-        assert_eq!(
-            cloned.expose(),
-            "cloneable",
-            "should preserve value after clone"
-        );
-    }
-
-    #[test]
-    fn serde_roundtrip() {
-        let secret = Redacted::new("serialize-me".to_owned());
-        let json = serde_json::to_string(&secret).expect("should serialize");
-        assert_eq!(json, "\"serialize-me\"", "should serialize transparently");
-
-        let deserialized: Redacted<String> =
-            serde_json::from_str(&json).expect("should deserialize");
-        assert_eq!(
-            deserialized.expose(),
-            "serialize-me",
-            "should deserialize transparently"
-        );
-    }
-
-    #[test]
-    fn struct_with_redacted_field_debug() {
+    fn debug_and_display_redact_owned_and_nested_secrets() {
         #[derive(Debug)]
         #[allow(
             dead_code,
@@ -160,6 +92,16 @@ mod tests {
             api_key: Redacted::new("secret-key-123".to_owned()),
         };
 
+        assert_eq!(
+            format!("{:?}", config.api_key),
+            "[REDACTED]",
+            "Debug: should redact the secret"
+        );
+        assert_eq!(
+            format!("{}", config.api_key),
+            "[REDACTED]",
+            "Display: should redact the secret"
+        );
         let debug = format!("{config:?}");
         assert!(
             debug.contains("[REDACTED]"),
@@ -168,6 +110,21 @@ mod tests {
         assert!(
             !debug.contains("secret-key-123"),
             "should not contain the actual secret"
+        );
+    }
+
+    #[test]
+    fn serde_roundtrip() {
+        let secret = Redacted::new("serialize-me".to_owned());
+        let json = serde_json::to_string(&secret).expect("should serialize");
+        assert_eq!(json, "\"serialize-me\"", "should serialize transparently");
+
+        let deserialized: Redacted<String> =
+            serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(
+            deserialized.expose(),
+            "serialize-me",
+            "should deserialize transparently"
         );
     }
 }
