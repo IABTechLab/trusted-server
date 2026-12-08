@@ -51,7 +51,7 @@ concurrency:
       four ignored browser filters with their zero-match guard. Remove the
       existing Linux plain `cargo test` step, which the script repeats.
 - [x] Remove `Run host-target CLI tests` from `test-axum`.
-- [ ] Confirm Chrome is available to the Linux job as it is today in
+- [x] Confirm Chrome is available to the Linux job as it is today in
       `test-axum`, which installs nothing. If the run shows otherwise, add
       `browser-actions/setup-chrome@v1` for Linux too.
 
@@ -131,22 +131,22 @@ concurrency:
 
 ### Task 8: Stop cache eviction
 
-- [ ] Add `.github/actions/npm-cache/action.yml` (restore-only, keyed on the
+- [x] Add `.github/actions/npm-cache/action.yml` (restore-only, keyed on the
       lockfile hash) and replace every `cache: npm` on `actions/setup-node`
       with it, restoring before each `npm ci`. Save with
       `actions/cache/save` only on pushes to `main` after an exact-key miss,
       in `test-typescript` (TSJS lockfile) and `format-docs` (docs lockfile).
-- [ ] Set `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
+- [x] Set `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
       `line-tables-only` in `setup-rust` before the toolchain step, and grep
       for anything that depends on full debuginfo.
-- [ ] Collapse the per-job `cache-key` values to one per target and profile
+- [x] Collapse the per-job `cache-key` values to one per target and profile
       with a single saver each, the rest `save-cache: "false"`:
       `rust-native` (saver `test-axum`; macOS CLI leg saves its own entry),
       `rust-wasip1` (saver `test-rust`), `rust-release-wasip1` (saver
       health-startup Fastly leg), `rust-wasm-unknown` (saver health-startup
       Cloudflare leg), plus `cargo-spin` and `cargo-clippy` unchanged. Keep
       `cache-save-if` main-only.
-- [ ] Cache the Viceroy and `worker-build` installs in
+- [x] Cache the Viceroy and `worker-build` installs in
       `health-startup-contract.yml` by version key, restore on every run and
       save on `main` only.
 
@@ -156,23 +156,33 @@ concurrency:
       inline shell.
 - [x] Local: Tasks 3 and 4 comparisons, `node --test scripts/tests/*.test.mjs`,
       `node scripts/check-ci-node-pin.mjs`, docs and Markdown format checks.
-- [ ] Draft PR into `main`: the same required check names appear and pass;
+- [x] Draft PR into `main`: the same required check names appear and pass;
       the test-name inventory equals the Task 0 baseline apart from reported
       moves between jobs; record job count and runner minutes.
-- [ ] Two quick pushes to the draft: the first run of each workflow is
+- [x] Two quick pushes to the draft: the first run of each workflow is
       cancelled.
-- [ ] Documentation-only push on a scratch PR: end-to-end workflows do not
+- [x] Documentation-only push on a scratch PR: end-to-end workflows do not
       start, and required checks run. Then a push touching only
       `docs/guide/integration-guide.md`: the integration workflow starts.
 - [ ] After merge: `gh cache list` totals under 10 GB and no `refs/pull/*`
       npm entries are created by new runs.
 - [ ] After `main` has saved the new keys: third-party `Compiling` counts per
       job drop on PRs.
+- [ ] After `main` has saved the new keys: if `test-cli` on Linux,
+      `lint-domains` or the health-startup Axum leg still compile hundreds of
+      third-party crates, add a `rust-cli` group saved by `test-cli` on Linux.
+      The `rust-native` saver (`test-axum`) no longer builds the CLI since the
+      browser fixtures moved.
 - [ ] After merge: 7-day comparison with the Task 0 baseline.
 
 ## Risks to watch
 
 - Open branches keep running the old workflow files until they merge `main`,
   so the effect ramps up after merge.
-- The combined Axum feature run may hide a test that only runs with one
-  feature on its own. Task 4 adopts it only after a list comparison.
+- PRs into `main` pick up the new workflows on their next push; stacked PRs
+  only after their base merges `main`. Until then old-workflow PRs keep
+  saving their own npm caches, so cache storage may stay above 10 GB for a
+  while. Check `gh cache list` about a week after merge before considering
+  deleting old per-PR `node-cache-*` entries.
+- The first run of each restore-only job after merge is cold until its
+  group's saver has run on `main`.

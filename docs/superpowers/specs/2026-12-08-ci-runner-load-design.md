@@ -225,8 +225,19 @@ and 36 jobs, median 159 and 33):
   GB limit. The Viceroy install (about 5 minutes) and `worker-build` install
   (about 1.5 minutes) leave the health-startup critical path once cached.
 
-Together that is likely under 10% of runner load. It will not fix the queue
-alone. The follow-up below is where most of the reduction is.
+Measured on this PR (one run of each workflow before and after, so noisy):
+31 jobs instead of 37 across the workflows that ran on both commits, and 159
+runner minutes instead of 168, with the same 6,196 distinct test results.
+
+The cache fix is an estimate, not a measurement. A warm native check of the
+Cloudflare adapter took about 50 s; the same check compiling 405 third-party
+crates cold took about 118 s. About 18 jobs per push currently compile
+hundreds of third-party crates, so warm caches might save 1 to 2 minutes in
+each, about 20 to 35 runner minutes per push (roughly 10 to 20% of the
+baseline). This is checked after merge.
+
+Even with the estimate, this change will not fix the queue alone. The
+follow-up below is where most of the reduction is.
 
 Queue time cannot be measured before merge: it depends on everyone's load,
 and open branches keep running the old workflows until they merge `main`.
