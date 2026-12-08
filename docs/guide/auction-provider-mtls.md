@@ -264,5 +264,6 @@ the prior slot available until the switch is verified.
 
 To roll back, select the prior slot and deploy with the refreshed app config
 in `TRUSTED_SERVER_CONFIG`. Before downgrading to a Worker version that rejects
-`mtls`, clear the setting from the app config and deploy the updated variable
-with the supported version first.
+`mtls`, clear the provider flag. Remove `[auction] mtls_slot` too if the target
+version predates that field. Deploy the updated variable with the supported
+version first.

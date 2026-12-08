@@ -976,6 +976,9 @@ change.
 
 #### Rollout and rollback
 
+These steps apply to Fastly. For Workers, follow the
+[Cloudflare rollout and rotation procedure](./auction-provider-mtls.md#cloudflare-workers).
+
 Versions of Trusted Server without this setting reject a config that has
 `mtls`, so the order matters:
 
@@ -1002,7 +1005,16 @@ When Trusted Server refuses to send a request because the identity's material
 or hosts list is wrong, the provider returns no bids for that auction, with
 `error_type` `transport`; other providers are unaffected. The request is never
 retried without the certificate. Trusted Server logs one warning that names the
-identity and the reason:
+identity and the reason.
+
+On Cloudflare, a missing or invalid certificate calls for checking the
+active slot's `[[mtls_certificates]]` binding and uploaded certificate ID.
+For a missing or invalid hosts list, or an origin absent from the list,
+check the slot's `EDGEZERO_MTLS_HOSTS_*` variable. Verify the bindings are
+deployed in the environment that serves the auction. See
+[Cloudflare provisioning](./auction-provider-mtls.md#cloudflare-workers).
+
+On Fastly, the warning can identify a missing private key:
 
 ```text
 Planned provider 'pbs-main' request failed: ... outbound client identity auction-providers-blue: private key is missing
