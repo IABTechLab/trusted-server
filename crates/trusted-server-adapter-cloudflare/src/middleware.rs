@@ -8,6 +8,7 @@ use edgezero_core::middleware::{Middleware, Next};
 use trusted_server_core::auth::enforce_basic_auth;
 use trusted_server_core::constants::HEADER_X_GEO_INFO_AVAILABLE;
 use trusted_server_core::error::{handler_error_response, http_error};
+use trusted_server_core::geo::remove_geo_detail_headers;
 use trusted_server_core::http_util::sanitize_trusted_client_ip_headers;
 use trusted_server_core::settings::Settings;
 
@@ -75,6 +76,11 @@ impl FinalizeResponseMiddleware {
 #[async_trait(?Send)]
 impl Middleware for FinalizeResponseMiddleware {
     async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        let creative_error_privacy =
+            trusted_server_core::response_privacy::CreativeProxyErrorPrivacy::for_request(
+                ctx.method(),
+                ctx.uri(),
+            );
         let geo_available = ctx
             .headers()
             .get("cf-ipcountry")
@@ -86,6 +92,7 @@ impl Middleware for FinalizeResponseMiddleware {
             Ok(response) => response,
             Err(error) => handler_error_response(error)?,
         };
+        creative_error_privacy.apply(&mut response);
         apply_finalize_headers(&self.settings, geo_available, &mut response);
         Ok(response)
     }
@@ -141,6 +148,8 @@ pub(crate) fn apply_finalize_headers(
     geo_available: bool,
     response: &mut Response,
 ) {
+    // This adapter supplies no geo detail, so none from the origin may remain.
+    remove_geo_detail_headers(response.headers_mut());
     response.headers_mut().insert(
         HEADER_X_GEO_INFO_AVAILABLE,
         HeaderValue::from_static(if geo_available { "true" } else { "false" }),
@@ -248,6 +257,28 @@ mod tests {
             !response.headers().contains_key("connection"),
             "should skip the operator entry"
         );
+    }
+
+    #[test]
+    fn strips_origin_geo_detail_headers() {
+        let settings = settings_with_response_headers(vec![]);
+        for geo_available in [false, true] {
+            let mut response = empty_response();
+            response
+                .headers_mut()
+                .insert("x-geo-country", HeaderValue::from_static("FR"));
+            response
+                .headers_mut()
+                .insert("x-geo-city", HeaderValue::from_static("Example City"));
+
+            apply_finalize_headers(&settings, geo_available, &mut response);
+
+            assert!(
+                response.headers().get("x-geo-country").is_none()
+                    && response.headers().get("x-geo-city").is_none(),
+                "should not keep the origin's location, which this adapter never supplies"
+            );
+        }
     }
 
     #[test]
