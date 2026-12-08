@@ -3136,40 +3136,28 @@ describe('installTsAdInit', () => {
 });
 
 describe('parseCachedBid', () => {
-  async function parseCachedBid(body: string) {
-    const mod = await import('../../../src/integrations/gpt/index');
-    return mod.parseCachedBid(body);
-  }
-
-  it('decodes adm, dimensions, and price from a PBS Cache bid object', async () => {
-    const bid = await parseCachedBid(
-      JSON.stringify({ adm: '<div>cached</div>', w: 300, h: 250, price: 1.23 })
-    );
-    expect(bid).toEqual({ adm: '<div>cached</div>', width: 300, height: 250, price: 1.23 });
-  });
-
-  it('accepts width/height as an alternate dimension spelling', async () => {
-    const bid = await parseCachedBid(
-      JSON.stringify({ adm: '<div>cached</div>', width: 728, height: 90 })
-    );
-    expect(bid?.width).toBe(728);
-    expect(bid?.height).toBe(90);
-  });
-
-  it('treats zero dimensions as absent so the caller falls back', async () => {
-    const bid = await parseCachedBid(JSON.stringify({ adm: '<div>cached</div>', w: 0, h: 0 }));
-    expect(bid?.width).toBeUndefined();
-    expect(bid?.height).toBeUndefined();
-  });
-
-  it('treats a non-JSON body as raw creative markup with no metadata', async () => {
-    const bid = await parseCachedBid('<div>raw</div>');
-    expect(bid).toEqual({ adm: '<div>raw</div>' });
-  });
-
-  it('returns undefined when the JSON payload carries no usable adm', async () => {
-    expect(await parseCachedBid(JSON.stringify({ w: 300, h: 250 }))).toBeUndefined();
-    expect(await parseCachedBid('   ')).toBeUndefined();
+  it('parses cached bids and distinguishes raw markup from an unusable JSON bid', async () => {
+    const { parseCachedBid } = await import('../../../src/integrations/gpt/index');
+    const adm = '<div>cached</div>';
+    const cases = [
+      {
+        name: 'short dimensions and price',
+        body: JSON.stringify({ adm, w: 300, h: 250, price: 1.23 }),
+        expected: { adm, width: 300, height: 250, price: 1.23 },
+      },
+      {
+        name: 'long dimensions',
+        body: JSON.stringify({ adm, width: 728, height: 90 }),
+        expected: { adm, width: 728, height: 90 },
+      },
+      { name: 'zero dimensions', body: JSON.stringify({ adm, w: 0, h: 0 }), expected: { adm } },
+      { name: 'raw HTML', body: '<div>raw</div>', expected: { adm: '<div>raw</div>' } },
+      { name: 'no markup', body: JSON.stringify({ w: 300, h: 250 }), expected: undefined },
+      { name: 'whitespace', body: '   ', expected: undefined },
+    ];
+    for (const { name, body, expected } of cases) {
+      expect(parseCachedBid(body), name).toEqual(expected);
+    }
   });
 });
 
@@ -3226,6 +3214,17 @@ describe('installTsRenderBridge', () => {
     document.getElementById('div-header')?.remove();
     delete (window as TestWindow).tsjs;
   });
+
+  async function settleCacheWork(): Promise<void> {
+    // Fetch and response bodies are test-controlled. Drain their promise handlers
+    // without running an unrelated bridge timer or assuming a microtask count.
+    vi.useFakeTimers();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
 
   function createTrustedSlotIframe(divId = 'div-header'): Window {
     const slot = document.createElement('div');
@@ -4855,25 +4854,7 @@ describe('installTsRenderBridge', () => {
       text: () => Promise.resolve(JSON.stringify({ adm: mockAd, width: 728, height: 90 })),
     } as Response);
 
-    // Capture the bridge's 'message' listener at module-init time.
-    let bridgeListener: ((e: MessageEvent) => unknown) | undefined;
-    const origAdd = window.addEventListener.bind(window);
-    const addSpy = vi
-      .spyOn(window, 'addEventListener')
-      .mockImplementation(
-        (type: string, handler: EventListenerOrEventListenerObject, opts?: unknown) => {
-          if (type === 'message') bridgeListener = handler as (e: MessageEvent) => unknown;
-          origAdd(
-            type,
-            handler as EventListener,
-            opts as boolean | AddEventListenerOptions | undefined
-          );
-        }
-      );
-    await import('../../../src/integrations/gpt/index');
-    addSpy.mockRestore(); // Restore only addEventListener — fetchStub must stay stubbed
-
-    expect(bridgeListener, 'bridge listener should be registered').toBeDefined();
+    const bridgeListener = await captureBridgeListener();
 
     const stopSpy = vi.fn();
     const portMessages: string[] = [];
@@ -4892,8 +4873,7 @@ describe('installTsRenderBridge', () => {
       }) as unknown as MessageEvent
     );
 
-    // Flush microtasks so the fetch mock resolves and .then chains fire.
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(fetchStub).toHaveBeenCalledWith(
       'https://openads.example.com/cache?uuid=test-cache-uuid',
@@ -4924,7 +4904,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: stopSpy,
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
     expect(beaconSpy).toHaveBeenCalledTimes(2);
     beaconSpy.mockRestore();
   });
@@ -4963,7 +4943,7 @@ describe('installTsRenderBridge', () => {
         );
 
       dispatch();
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      await settleCacheWork();
 
       expect(postMessage).toHaveBeenCalledTimes(1);
       expect(recordTrustedServerCreativeResponse).toHaveBeenCalledWith(54);
@@ -4972,7 +4952,7 @@ describe('installTsRenderBridge', () => {
       // A second request must run after the first downstream failure, proving
       // the in-flight key was still cleared by the promise's finally handler.
       dispatch();
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      await settleCacheWork();
       expect(fetchStub).toHaveBeenCalledTimes(2);
       expect(postMessage).toHaveBeenCalledTimes(2);
       expect(recordTrustedServerCreativeFailure).not.toHaveBeenCalled();
@@ -5022,7 +5002,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: vi.fn(),
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(recordTrustedServerCreativeRequest).toHaveBeenCalledWith('homepage_header');
     expect(recordTrustedServerCreativeFailure).toHaveBeenCalledTimes(1);
@@ -5063,7 +5043,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: vi.fn(),
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(recordTrustedServerCreativeFailure).toHaveBeenCalledTimes(1);
     expect(recordTrustedServerCreativeFailure).toHaveBeenCalledWith(48, 'response_post_failed');
@@ -5148,7 +5128,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: vi.fn(),
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(postMessage).toHaveBeenCalledTimes(1);
     expect(recordTrustedServerCreativeResponse).toHaveBeenCalledWith(50);
@@ -5309,7 +5289,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: stopSpy,
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(fetchStub).toHaveBeenCalledWith(
       'https://openads.example.com/cache?uuid=test-cache-uuid',
@@ -5353,7 +5333,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: stopSpy,
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     // TS owns the adId so Prebid is still stopped, but with nothing renderable
     // the bridge sends no Prebid Response and fires no win/billing beacons.
@@ -5392,7 +5372,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: stopSpy,
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(portMessages).toHaveLength(1);
 
@@ -5424,7 +5404,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: vi.fn(),
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(portMessages).toHaveLength(1);
 
@@ -5470,7 +5450,7 @@ describe('installTsRenderBridge', () => {
     expect(resolveText).toBeDefined();
     (window as TestWindow).tsjs!.navGeneration = 1;
     resolveText?.(JSON.stringify({ adm: '<div>cached</div>', w: 300, h: 250 }));
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await settleCacheWork();
 
     expect(postMessage).not.toHaveBeenCalled();
     expect(recordTrustedServerCreativeResponse).not.toHaveBeenCalled();
@@ -5506,7 +5486,7 @@ describe('installTsRenderBridge', () => {
         stopImmediatePropagation: vi.fn(),
       }) as unknown as MessageEvent
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(portMessages).toHaveLength(1);
 
@@ -5558,7 +5538,7 @@ describe('installTsRenderBridge', () => {
 
     // Resolve the single fetch and flush its .then chain.
     resolveFetch({ ok: true, text: () => Promise.resolve(mockAd) } as Response);
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await settleCacheWork();
 
     expect(fetchStub).toHaveBeenCalledTimes(1);
     expect(portMessages).toHaveLength(1);
@@ -5709,8 +5689,6 @@ describe('installTsRenderBridge', () => {
       }) as unknown as MessageEvent
     );
 
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
-
     expect(fetchStub).not.toHaveBeenCalled();
     expect(stopSpy).toHaveBeenCalled();
     expect(portMessages).toHaveLength(1);
@@ -5773,7 +5751,6 @@ describe('installTsRenderBridge', () => {
           stopImmediatePropagation: stopSpy,
         }) as unknown as MessageEvent
       );
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
 
       expect(portMessages).toHaveLength(1);
 
@@ -5849,7 +5826,6 @@ describe('installTsRenderBridge', () => {
           stopImmediatePropagation: stopSpy,
         }) as unknown as MessageEvent
       );
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
 
       expect(portMessages).toHaveLength(1);
 
@@ -5959,61 +5935,9 @@ describe('installTsRenderBridge', () => {
     beaconSpy.mockRestore();
   });
 
-  it('ignores message when adId does not match any TS bid', async () => {
-    await import('../../../src/integrations/gpt/index');
-    fetchStub.mockResolvedValue({ ok: true, text: () => Promise.resolve('') } as Response);
-
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        data: JSON.stringify({ message: 'Prebid Request', adId: 'unknown-id' }),
-        ports: [],
-      })
-    );
-
-    await new Promise<void>((r) => setTimeout(r, 100));
-    expect(fetchStub).not.toHaveBeenCalled();
-  });
-
-  it('ignores matching adId messages from outside configured slot iframes', async () => {
-    const recordTrustedServerCreativeRequest = vi.fn().mockReturnValue(52);
-    const recordTrustedServerCreativeResponse = vi.fn();
-    const recordTrustedServerCreativeFailure = vi.fn();
-    (window as TestWindow).tsjs!.gptDiagnosticsRecorder = {
-      recordTrustedServerCreativeRequest,
-      recordTrustedServerCreativeResponse,
-      recordTrustedServerCreativeFailure,
-    } as unknown as TsjsApi['gptDiagnosticsRecorder'];
-    await import('../../../src/integrations/gpt/index');
-    fetchStub.mockResolvedValue({ ok: true, text: () => Promise.resolve('') } as Response);
-
-    const foreignIframe = document.createElement('iframe');
-    document.body.appendChild(foreignIframe);
-    const portMessages: string[] = [];
-    const fakePort = { postMessage: (s: string) => portMessages.push(s) };
-    const stopSpy = vi.fn();
-
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        data: JSON.stringify({ message: 'Prebid Request', adId: 'test-cache-uuid' }),
-        ports: [fakePort as unknown as MessagePort],
-        source: foreignIframe.contentWindow,
-      })
-    );
-
-    await new Promise<void>((r) => setTimeout(r, 50));
-    expect(fetchStub).not.toHaveBeenCalled();
-    expect(stopSpy).not.toHaveBeenCalled();
-    expect(portMessages).toHaveLength(0);
-    expect(recordTrustedServerCreativeRequest).not.toHaveBeenCalled();
-    expect(recordTrustedServerCreativeResponse).not.toHaveBeenCalled();
-    expect(recordTrustedServerCreativeFailure).not.toHaveBeenCalled();
-    foreignIframe.remove();
-  });
-
-  it('ignores a request whose source slot does not own the resolved adId', async () => {
-    // Two configured slots; slot A's iframe requests slot B's hb_adid. The
-    // bridge must not return slot B's creative or fire slot B's beacons.
-    (window as TestWindow).tsjs!.bids!.homepage_footer = {
+  it('does not claim messages without an owned creative and requesting frame', async () => {
+    const tsjs = (window as TestWindow).tsjs;
+    tsjs.bids!.homepage_footer = {
       hb_adid: 'footer-uuid',
       hb_bidder: 'kargo',
       hb_pb: '2.00',
@@ -6022,56 +5946,68 @@ describe('installTsRenderBridge', () => {
       nurl: 'https://ssp.example/footer-win',
       burl: 'https://ssp.example/footer-bill',
     };
-    (window as TestWindow).tsjs!.adSlots!.push({
+    tsjs.adSlots!.push({
       id: 'homepage_footer',
-      formats: [[300, 250]] as [number, number][],
+      formats: [[300, 250]],
       gam_unit_path: '/a/b/footer',
       div_id: 'div-footer',
       targeting: {},
     });
-    const recordTrustedServerCreativeRequest = vi.fn().mockReturnValue(53);
+    const recordTrustedServerCreativeRequest = vi.fn().mockReturnValue(52);
     const recordTrustedServerCreativeResponse = vi.fn();
     const recordTrustedServerCreativeFailure = vi.fn();
-    (window as TestWindow).tsjs!.gptDiagnosticsRecorder = {
+    tsjs.gptDiagnosticsRecorder = {
       recordTrustedServerCreativeRequest,
       recordTrustedServerCreativeResponse,
       recordTrustedServerCreativeFailure,
     } as unknown as TsjsApi['gptDiagnosticsRecorder'];
 
     const beaconSpy = vi.spyOn(navigator, 'sendBeacon').mockReturnValue(true);
-    await import('../../../src/integrations/gpt/index');
-    fetchStub.mockResolvedValue({ ok: true, text: () => Promise.resolve('') } as Response);
-
-    // Source iframe lives under slot A (div-header).
-    const source = createTrustedSlotIframe();
-    const portMessages: string[] = [];
-    const fakePort = { postMessage: (s: string) => portMessages.push(s) };
-
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        // adId belongs to slot B (homepage_footer), not slot A's iframe.
-        data: JSON.stringify({ message: 'Prebid Request', adId: 'footer-uuid' }),
-        ports: [fakePort as unknown as MessagePort],
-        source,
-      })
-    );
-
-    await new Promise<void>((r) => setTimeout(r, 50));
-    expect(fetchStub).not.toHaveBeenCalled();
-    expect(portMessages).toHaveLength(0);
-    expect(beaconSpy).not.toHaveBeenCalled();
-    expect(recordTrustedServerCreativeRequest).not.toHaveBeenCalled();
-    expect(recordTrustedServerCreativeResponse).not.toHaveBeenCalled();
-    expect(recordTrustedServerCreativeFailure).not.toHaveBeenCalled();
-    document.getElementById('div-footer')?.remove();
-  });
-
-  it('ignores non-Prebid messages', async () => {
-    await import('../../../src/integrations/gpt/index');
-    window.dispatchEvent(
-      new MessageEvent('message', { data: JSON.stringify({ message: 'Other' }) })
-    );
-    await new Promise<void>((r) => setTimeout(r, 50));
-    expect(fetchStub).not.toHaveBeenCalled();
+    const foreignIframe = document.createElement('iframe');
+    try {
+      await import('../../../src/integrations/gpt/index');
+      fetchStub.mockResolvedValue({ ok: true, text: () => Promise.resolve('') } as Response);
+      document.body.appendChild(foreignIframe);
+      const slotFrame = createTrustedSlotIframe();
+      const cases = [
+        {
+          name: 'unknown ad ID',
+          source: slotFrame,
+          data: { message: 'Prebid Request', adId: 'unknown-id' },
+        },
+        {
+          name: 'unconfigured frame',
+          source: foreignIframe.contentWindow,
+          data: { message: 'Prebid Request', adId: 'test-cache-uuid' },
+        },
+        {
+          name: 'configured sibling slot',
+          source: slotFrame,
+          data: { message: 'Prebid Request', adId: 'footer-uuid' },
+        },
+        { name: 'non-Prebid event', source: slotFrame, data: { message: 'Other' } },
+      ];
+      for (const { name, source, data } of cases) {
+        const postMessage = vi.fn();
+        const event = new MessageEvent('message', {
+          data: JSON.stringify(data),
+          ports: [{ postMessage } as unknown as MessagePort],
+          source,
+        });
+        const stop = vi.spyOn(event, 'stopImmediatePropagation');
+        window.dispatchEvent(event);
+        expect(stop, name).not.toHaveBeenCalled();
+        await settleCacheWork();
+        expect(fetchStub, name).not.toHaveBeenCalled();
+        expect(postMessage, name).not.toHaveBeenCalled();
+        expect(beaconSpy, name).not.toHaveBeenCalled();
+        expect(recordTrustedServerCreativeRequest, name).not.toHaveBeenCalled();
+        expect(recordTrustedServerCreativeResponse, name).not.toHaveBeenCalled();
+        expect(recordTrustedServerCreativeFailure, name).not.toHaveBeenCalled();
+      }
+    } finally {
+      beaconSpy.mockRestore();
+      foreignIframe.remove();
+    }
   });
 });
