@@ -8,6 +8,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test-rust:
     name: cargo test
@@ -226,11 +230,9 @@ jobs:
         run: cargo test -p trusted-server-core --test template_build_digest --test aws_example_config
 
       - name: Run HTML processor benchmarks (smoke)
-        # -- --test runs each benchmark as a regular test (no timing harness) so CI stays fast
-        run: cargo bench -p trusted-server-core --bench html_processor_bench -- --test
-
-      - name: Run host-target CLI tests
-        run: ./scripts/test-cli.sh
+        # `cargo test --bench` runs each benchmark once in the test profile, which
+        # skips the optimised bench build that `cargo bench -- --test` needs.
+        run: cargo test -p trusted-server-core --bench html_processor_bench
 
       # The codegen crate is not a default member and no adapter alias builds it,
       # so its tests only run if invoked explicitly on the host target.
@@ -394,10 +396,12 @@ jobs:
         id: setup-chrome
         uses: browser-actions/setup-chrome@v1
 
-      - name: cargo test
+      # Runs the plain CLI tests plus the ignored browser fixtures with their
+      # zero-match guard. Linux uses the runner image's Chrome; this is the only
+      # Linux run of the browser fixtures.
+      - name: cargo test (browser fixtures)
         if: runner.os == 'Linux'
-        run: |
-          cargo test --manifest-path crates/trusted-server-cli/Cargo.toml --target "$(rustc -vV | sed -n 's/host: //p')"
+        run: ./scripts/test-cli.sh
 
       # Release builds take their facts from these inputs; check that the
       # actual CLI binary embeds them unchanged. The fictional commit differs

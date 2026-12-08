@@ -364,6 +364,20 @@ IntegrationRegistration::builder(ID)
 
 ## CI Gates
 
+Superseded PR runs are cancelled: each workflow's `concurrency` group is the PR
+number, and pushes to `main` and manual runs get a group per run, so none of
+them is cancelled. `integration-tests.yml`, `health-startup-contract.yml`,
+`worker-auction-deadlines.yml` and `stock-celld-records.yml` skip
+documentation-only PRs through a `pull_request` `paths` filter (`docs/**` and
+root-level `*.md` are ignored). Documentation that Rust embeds with
+`include_str!` must be re-included in each filter, currently
+`docs/guide/integration-guide.md`; `scripts/tests/ci-doc-paths.test.mjs`
+fails when one is missing. `test.yml` and `format.yml` hold required checks and
+are never path-filtered. In `test.yml`, `./scripts/test-cli.sh` (CLI tests plus
+the ignored browser fixtures, with their zero-match guard) runs in the Linux
+leg of the `ts CLI, native` job, and the HTML processor benchmark smoke test
+runs as `cargo test -p trusted-server-core --bench html_processor_bench`.
+
 Every PR must pass:
 
 1. `cargo fmt --all -- --check`
@@ -378,7 +392,7 @@ Every PR must pass:
 10. Wasm clock lint: `scripts/lint-wasm-clock.sh` (crates built into the Cloudflare Worker must use `web_time`, not the `std::time::{Instant,SystemTime}` `now`/`elapsed` methods, which panic there)
 11. Documentation proposal scripts: `shellcheck scripts/docs-proposal/*.sh && node --test scripts/docs-proposal/hunks.test.mjs && scripts/docs-proposal/test.sh`
 12. URL-host linter on lines the PR adds (`lint-domains` job, PRs only); run it locally with `cargo run --manifest-path crates/trusted-server-cli/Cargo.toml --target <host-triple> --bin ts -- dev lint domains --changed-vs origin/main`, using the PR's base branch in place of `main` when it targets another branch
-13. CI Node pin guard: `node --test scripts/check-ci-node-pin.test.mjs && node scripts/check-ci-node-pin.mjs` with the `.tool-versions` Node (every CI job that compiles Rust sets up the `.tool-versions` Node before its first cargo step)
+13. CI Node pin guard (`format.yml` job `repository scripts`, as are items 11, 16, 17, 19 and 24, plus the CLAUDE.md symlink guard): `node --test scripts/check-ci-node-pin.test.mjs && node scripts/check-ci-node-pin.mjs` with the `.tool-versions` Node (every CI job that compiles Rust sets up the `.tool-versions` Node before its first cargo step)
 14. Fastly absolute-deadline network fixtures under Viceroy (the harness builds the adapter test binary itself): `node crates/trusted-server-adapter-fastly/tests/deadline-origin.mjs "$(command -v viceroy)"`; the creative-proxy identity policy fixture, `node --test crates/trusted-server-adapter-fastly/tests/proxy-policy-origin.test.mjs && node crates/trusted-server-adapter-fastly/tests/proxy-policy-origin.mjs "$(command -v viceroy)"`; and the identity conformance launcher, `node --test scripts/test-identity-conformance.test.mjs && node scripts/test-identity-conformance.mjs fastly` with `cargo test -p trusted-server-core --lib identity_conformance`
 15. Worker auction-deadline runtime fixtures (`worker-auction-deadlines.yml`): build and lint the runtime fixture, then run it under the local runtime. For Cloudflare, `cargo build --locked -p trusted-server-adapter-cloudflare --example deadline-runtime --target wasm32-unknown-unknown --features cloudflare` and `node scripts/test-worker-auction-deadlines.mjs cloudflare --runtime "$(command -v wrangler)"` (requires wrangler and the `Cargo.lock` wasm-bindgen CLI). For Spin, `cargo build --locked -p trusted-server-adapter-spin --example deadline-runtime --target wasm32-wasip1 --features spin` and `node scripts/test-worker-auction-deadlines.mjs spin --runtime "$(command -v spin)"`. The request-store fixture follows the same steps with `--example store-runtime` in place of `--example deadline-runtime`: check its harness with `node --test scripts/test-runtime-stores.test.mjs`, build it, then run `node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)"` or `node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"`. CI lints each fixture with the same `cargo clippy` arguments plus `-- -D warnings`
 16. Release producer checks: `node --test scripts/release/phase1.test.mjs && shellcheck scripts/release/phase1-build.sh`
@@ -389,7 +403,7 @@ Every PR must pass:
 21. Serving runtime process-environment guard: `scripts/test-runtime-env.sh && scripts/lint-runtime-env.sh`. Production code must use `trusted_server_core::runtime_env!` with a compile-time `TRUSTED_SERVER__` name or a justified Fastly metadata exception. Build scripts, compile-time inputs, tests, operator tools, platform bindings and EdgeZero internals are outside this gate.
 22. Native Axum feature suites: `cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront`, `--features geo-kv` and `--features aws-dynamodb-ec`, each run on its own
 23. Native AWS example (`native-aws-workload.yml`), with the `.tool-versions` Terraform and Node: `node --test deploy/examples/native-aws-workload/test-workflow.mjs deploy/examples/native-aws-workload/test-operator-guide.mjs`, then `terraform fmt -check -recursive`, `terraform init -backend=false -input=false -lockfile=readonly` and `terraform validate` in `deploy/examples/native-aws-workload`, its `retained` root and its `bootstrap` root
-24. Native AWS runtime wrapper (`format.yml` job `native-aws-wrapper`): `shellcheck deploy/runtime/native-aws/entrypoint.sh && node --test deploy/runtime/native-aws/test-entrypoint.mjs`
+24. Native AWS runtime wrapper (`format.yml` job `repository scripts`): `shellcheck deploy/runtime/native-aws/entrypoint.sh && node --test deploy/runtime/native-aws/test-entrypoint.mjs`
 25. Native container and record image (`native-container.yml`, Docker): `docker build -t ts-rc-local:test .` and `node scripts/test-native-container.mjs ts-rc-local:test`, then the DynamoDB Local record image run, `node scripts/test-native-ec-image.mjs` (see the workflow for its arguments)
 26. Stock celld records (`stock-celld-records.yml`): the ignored `real_celld` Axum tests against EdgeZero's stock celld service; the workflow sets up the service and its sentinels
 27. Geo consent conformance: `node --test --test-timeout=60000 scripts/test-geo-consent.test.mjs && node scripts/test-geo-consent.mjs "$(command -v viceroy)"` (the real Fastly geo lookup under Viceroy), and the native identity and geo conformance rejection controls: `cargo test -p trusted-server-core --lib identity_conformance && cargo test -p trusted-server-core --lib geo_consent`

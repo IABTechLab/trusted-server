@@ -8,12 +8,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check-claude-md-symlink:
-    name: CLAUDE.md symlink guard
+  repository-scripts:
+    name: repository scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .tool-versions
 
       # AGENTS.md is the source of truth and CLAUDE.md must stay a symlink to
       # it. A checkout with core.symlinks=false (the Git for Windows default)
@@ -22,6 +31,7 @@ jobs:
       # project instructions. Guard the tree entry so the broken form cannot
       # land (see issue #1091).
       - name: Verify CLAUDE.md is a symlink to AGENTS.md
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           mode=$(git ls-tree HEAD CLAUDE.md | awk '{print $1}')
@@ -39,58 +49,58 @@ jobs:
             exit 1
           fi
 
-  check-ci-node-pin:
-    name: CI Node pin guard
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
       # The guard's tests check the tree before the guard landed; fetch only
       # that commit instead of the full history.
       - name: Fetch the pre-guard commit
+        if: ${{ !cancelled() }}
         run: git fetch --no-tags --depth=1 origin 7a0ecb4cbfa39af3d83f7e1ed2733d7eabdc4cb1
 
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .tool-versions
-
       - name: Test the guard
+        if: ${{ !cancelled() }}
         run: node --test scripts/check-ci-node-pin.test.mjs
 
       # Every job that compiles trusted-server-core also runs the TSJS build, so
       # it must set up the `.tool-versions` Node first (see issue #1204).
       - name: Verify jobs pin Node before compiling Rust
+        if: ${{ !cancelled() }}
         run: node scripts/check-ci-node-pin.mjs
 
-  fastly-response-diff:
-    name: Fastly response diff script
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .tool-versions
-
       - name: Test the response comparison
+        if: ${{ !cancelled() }}
         run: node --test scripts/fastly-response-diff.test.mjs
-
-  native-providers-script:
-    name: Native provider acceptance script
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .tool-versions
 
       # Unit tests only; the provider acceptance run needs a built binary and Docker.
       - name: Test the provider acceptance helpers
+        if: ${{ !cancelled() }}
         run: node --test scripts/tests/*.test.mjs
+
+      - name: Run shellcheck (docs-proposal scripts)
+        if: ${{ !cancelled() }}
+        run: shellcheck scripts/docs-proposal/*.sh
+
+      - name: Test hunk review builder
+        if: ${{ !cancelled() }}
+        run: node --test scripts/docs-proposal/hunks.test.mjs
+
+      - name: Test proposal scripts
+        if: ${{ !cancelled() }}
+        run: scripts/docs-proposal/test.sh
+
+      - name: Run shellcheck (release scripts)
+        if: ${{ !cancelled() }}
+        run: shellcheck scripts/release/phase1-build.sh
+
+      - name: Test release producer scripts
+        if: ${{ !cancelled() }}
+        run: node --test scripts/release/phase1.test.mjs
+
+      - name: Run shellcheck (native AWS runtime wrapper)
+        if: ${{ !cancelled() }}
+        run: shellcheck deploy/runtime/native-aws/entrypoint.sh
+
+      - name: Test entrypoint publication, signals and image contract
+        if: ${{ !cancelled() }}
+        run: node --test deploy/runtime/native-aws/test-entrypoint.mjs
 
   format-rust:
     name: cargo fmt
@@ -248,72 +258,3 @@ jobs:
 
       - name: Build with VitePress (fails on dead links)
         run: npm run build
-
-  docs-proposal-scripts:
-    name: docs-proposal scripts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Retrieve Node.js version
-        id: node-version
-        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> $GITHUB_OUTPUT
-        shell: bash
-
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ steps.node-version.outputs.node-version }}
-
-      - name: Run shellcheck
-        run: shellcheck scripts/docs-proposal/*.sh
-
-      - name: Test hunk review builder
-        run: node --test scripts/docs-proposal/hunks.test.mjs
-
-      - name: Test proposal scripts
-        run: scripts/docs-proposal/test.sh
-
-  release-scripts:
-    name: release scripts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Retrieve Node.js version
-        id: node-version
-        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
-        shell: bash
-
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ steps.node-version.outputs.node-version }}
-
-      - name: Run shellcheck
-        run: shellcheck scripts/release/phase1-build.sh
-
-      - name: Test release producer scripts
-        run: node --test scripts/release/phase1.test.mjs
-
-  native-aws-wrapper:
-    name: native AWS runtime wrapper
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Retrieve Node.js version
-        id: node-version
-        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
-        shell: bash
-
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ steps.node-version.outputs.node-version }}
-
-      - name: Run shellcheck
-        run: shellcheck deploy/runtime/native-aws/entrypoint.sh
-
-      - name: Test entrypoint publication, signals and image contract
-        run: node --test deploy/runtime/native-aws/test-entrypoint.mjs

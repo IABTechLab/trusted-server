@@ -8,6 +8,11 @@ on:
   # expected to arrive through PR merges, which already run this workflow.
   pull_request:
     types: [opened, synchronize, reopened]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!*.md"
+      - "docs/guide/integration-guide.md"
   workflow_dispatch:
 
 env:
@@ -17,6 +22,10 @@ env:
   AXUM_ARTIFACT_PATH: /tmp/integration-test-artifacts/axum/trusted-server-axum
   DOCKER_ARTIFACT_PATH: /tmp/integration-test-artifacts/docker/test-images.tar
   CF_BUILD_ARTIFACT_PATH: /tmp/integration-test-artifacts/cloudflare/build
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare-artifacts:
