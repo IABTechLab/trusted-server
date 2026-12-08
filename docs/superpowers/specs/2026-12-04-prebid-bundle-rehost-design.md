@@ -2,13 +2,13 @@
 
 - Date: 2026-12-04
 - Status: Draft
-- Base: `origin/main` at `3a41515cc`
+- Rebased on `origin/main` at `d929b01fb`
 
 ## Decision
 
 `ts prebid client` will take an existing, compiled publisher Prebid.js file and prepend a TS installer. It won't upload the file or edit deployment config. The operator uploads the combined file and points the existing first-party bundle route at it. There is no module list to reconstruct, no package version for TS to choose and no bidder pruning. The publisher's bytes, including any custom modules, stay intact.
 
-This is a hard cutover. Remove TS's npm generator and `[integrations.prebid.bundle]`, rather than adding a second mode. An operator upgrading TS must switch to a newly packaged artifact. PBS commands and routing stay in place. Remove the deleted module lists from `ts prebid server inspect` text and JSON; they no longer describe the deployed browser artifact.
+This is a hard cutover. Remove TS's npm generator and `[integrations.prebid.bundle]`, rather than supporting two ways to build and serve the browser bundle. An operator upgrading TS must switch to a newly packaged artifact. PBS commands and routing stay in place. Remove the deleted module lists from `ts prebid server inspect` text and JSON; they no longer describe the deployed browser artifact.
 
 Fastly, Cloudflare, Spin and Axum use the same core configuration, Prebid registration, HTML rewrite and bundle route. The cutover applies to all four. The packager runs in the operator CLI, not in an adapter. Adapter parity checks exercise shared dispatch behavior, not the enabled Prebid bundle route on each platform.
 
@@ -23,10 +23,15 @@ flowchart TD
     C --> D[TS suppresses the original script and injects browser config and one deferred script]
     D --> E[Prelude puts the installer first in pbjs.que]
     E --> F[Publisher bytes load modules and process the queue]
-    F --> G[Installer registers trustedServer and wraps requestBids]
-    G --> H[Publisher callbacks run]
-    H --> I[Owned bids go to /auction]
-    H --> J[Unowned bids go to native adapters]
+    F --> G{Injected mode}
+    G -->|Auction| H[Register trustedServer and wrap requestBids]
+    H --> I{Auction enabled?}
+    I -->|Yes| J[Fold owned bids into trustedServer and send them to /auction]
+    I -->|No| K[Remove trustedServer bids and send no /auction request]
+    J --> L[Unowned bids stay native]
+    K --> M[Other bids stay native]
+    G -->|Identity| N[Install mirror merge and native ID capture only]
+    N --> O[Publisher bidders and GPT refresh stay unchanged]
 ```
 
 ### CLI and artifact
@@ -49,15 +54,17 @@ The prepended code puts a callback at the front of `pbjs.que`. The callback eval
 
 Check `window.pbjs.libLoaded` in the prelude, before enqueuing. If another build ran first, diagnose it there and don't install into that instance. The publisher's duplicate-load protection can skip the entire second Prebid core, so a warning inside our queued callback would never run. Also diagnose a queue that cannot be prepended to; don't throw before the original script can run. Check late or dynamic publisher loaders during qualification.
 
-Use an explicit rehost protocol version shared by the Rust packager and server. It covers both the injected browser config and the `window.tsjs` interfaces used by the shim. The server announces the protocol and its compiled-in Git version; the prelude supplies the packager's Git version. Warn when both Git versions are known and differ. This is a release diagnostic, not a gate on platform-dependent shim bytes. The queued callback checks the protocol and required APIs before it changes Prebid. If they are missing or incompatible, it reports and declines installation without blocking the publisher queue. On a compatible page it registers `trustedServer`, installs the `requestBids` wrapper once and reports readiness after both steps. Do not promise native fallback after a partial install or on an `/auction` failure. A failed script fetch or SRI mismatch prevents the combined file from running at all.
+Use an explicit rehost protocol version shared by the Rust packager and server. It covers both the injected browser config and the `window.tsjs` interfaces used by the shim. The server announces the protocol and its compiled-in Git version; the prelude supplies the packager's Git version. Warn when both Git versions are known and differ. This is a release diagnostic, not a gate on platform-dependent shim bytes. The queued callback checks the protocol and required APIs before it changes Prebid. If they are missing or incompatible, it reports and declines installation without blocking the publisher queue. On a compatible page it installs the server-selected mode once and reports readiness only after that mode's setup completes. Do not promise native fallback after a partial install or on an `/auction` failure. A failed script fetch or SRI mismatch prevents the combined file from running at all.
 
-Keep the existing auction plan, first-impression and refresh handling, and bid/response conversion. Preserve the original hook methods on `requestBids` (`before`, `after`, `getHooks`, `removeAll`) through the wrapper, including hooks a publisher registers after the TS installer runs. The shim routes by bidder code, not adapter presence. It folds only TS-owned entries into `trustedServer`; all other entries remain native.
+In auction mode, register `trustedServer` and preserve the auction plan, first-impression and refresh handling, and bid/response conversion. When `auctionEnabled` is absent or true, fold only TS-owned bidder codes into `trustedServer`; all other entries remain native. When it is false, remove `trustedServer` bids before folding and send no `/auction` request, even if a publisher alias reaches the adapter.
+
+In identity mode, merge the server EID mirror into request-local first-party data when Prebid admits the auction, deduplicate at bidder delivery, and capture native IDs for server ingestion even without an auction. Do not register `trustedServer`, change publisher bidders, or wrap GPT refresh. In both modes, preserve the original hook methods on `requestBids` (`before`, `after`, `getHooks`, `removeAll`), including hooks a publisher registers after installation.
 
 ### Identity and diagnostics
 
 Remove the generated module manifest and its bidder/analytics projections. Before TS modifies consent config or seeds any managed entry, check `pbjs.installedModules` for `userId`, the provider stem from the existing TS registry, `consentManagementTcf` and `tcfControl`. Check any other consent module the managed path explicitly relies on, such as `consentManagementGpp` for a GPP path. If the installed list or requirements cannot be verified, report it and leave the affected entry out of TS-managed setup. Preserve CMP readiness and enforcement for eligible entries. Do not turn that check into a filter for publisher-owned User ID configuration.
 
-Remove the post-load `installUserIdModules()` preset. It enabled syncs for all bidders and reset publisher filters and delays. Keep the publisher's `userSync` policy; the existing managed merge may add or update only the verified TS-owned `userIds` entries. Do not add sync policy to the packager.
+Keep `installUserIdModules()` for managed config and consent-gated seeding, including the load retry. Remove only the generator-era sync preset, which enabled syncs for all bidders and reset publisher filters and delays. Keep the publisher's `userSync` policy; the managed merge may add or update only the verified TS-owned `userIds` entries. Do not add sync policy to the packager.
 
 Keep the useful diagnostic about known configured User ID providers, now based on the installed inventory. Do not infer native bidder codes from filename suffixes or use `installedModules` as a bidder registration map. Keep the server's ownership conflict validation; prove native adapter coverage in the deployment browser check. Publisher analytics, RTD and other modules still use the publisher's own runtime config.
 
@@ -66,15 +73,15 @@ Keep the useful diagnostic about known configured User ID providers, now based o
 1. Remove `[integrations.prebid.bundle]` from the deploy config. Enabling Prebid now requires the combined artifact URL, SHA-256 and SRI. Retain the existing HTTPS/host allowlist and content-addressed first-party route. Format validation and browser SRI are not a claim that the serving route verifies every proxied byte.
 2. Use the new server's matching `ts` release to package the approved publisher file. Upload under the new digest and verify the artifact; don't overwrite the old URL. Stage the new server, URL, SHA-256 and SRI on an isolated config store. Expire or purge transformed HTML that references the old digest during the switch. Keeping the old object in storage does not help if the first-party handler rejects its `?v=` on a cache miss.
 3. On a shared config store, **do not deploy the new binary against the old config**. The old build table fails strict validation and can take down all routes. A config push and deploy are not atomic on Fastly. If the platform cannot switch a verified server/config pair together, first push a temporary config with the Prebid integration removed. Validate it with both releases and verify the original publisher script is restored. Then deploy the new server, check health, and push the final enabled config with the new artifact tuple. Use a controlled maintenance window or isolated store if the temporary state is not safe for the publisher.
-4. Roll back in reverse through the config without Prebid: remove the integration, restore and check the previous binary, then restore its matching old config and asset. Never restore the removed table against the new binary. Neither mismatched server/artifact pair is supported. Repackage when the publisher file or TS installer changes. Bump the protocol version for incompatible changes to server config or shared TSJS interfaces.
+4. Roll back in reverse through the config without Prebid: remove the integration, restore and check the previous binary, then restore its matching old config and asset. Never restore the removed table against the new binary. Neither mismatched server/artifact pair is supported. Repackage from the original publisher file when it or the TS installer changes. A bundle packaged against the pre-rebase draft also announces protocol 1 but ignores identity mode and the auction switch. Rebuild it using the matching CLI; the Git version warning does not block those older bytes. Bump the protocol version for incompatible changes to server config or shared TSJS interfaces.
 
 Install only publisher code approved for that origin. The digest identifies the exact input reviewed; it does not establish that the code is trustworthy. The combined SRI does not cover scripts fetched later. Preserve the prior decisions in the [first-party proxy design](2026-05-28-external-prebid-first-party-proxy-design.md). This supersedes the build and shim-delivery portions of the [CLI design](2026-06-17-prebid-bundle-cli-design.md) and [module-map design](2026-08-28-prebid-bundle-module-map-design.md). The additional rollout coupling is deliberate; [#1029](https://github.com/IABTechLab/trusted-server/issues/1029) explains why it needs an explicit deployment contract.
 
 ## Acceptance and exclusions
 
-- Chromium loads the CLI-packaged fixture with synchronous queue draining. The first and repeat auctions each reach TS once for owned demand and use a native adapter for unowned demand. Changing the artifact bytes must fail SRI. The JSDOM artifact tests exercise both queue timings, retained analytics, an already-loaded Prebid instance, a queue that cannot be modified, and missing or mismatched protocol. Tests may use npm to prepare fictional publisher input; the CLI does not.
+- Chromium loads the CLI-packaged fixture with synchronous queue draining. The first and repeat auctions each reach TS once for owned demand and use a native adapter for unowned demand. Changing the artifact bytes must fail SRI. Exercise identity mode and the auction switch with the same packaged artifact. The JSDOM artifact tests exercise both queue timings, retained analytics, an already-loaded Prebid instance, a queue that cannot be modified, and missing or mismatched protocol. Tests may use npm to prepare fictional publisher input; the CLI does not.
 - An Axum and dev-proxy smoke verifies injection, the first-party artifact's exact bytes, the original-path no-op and upstream bidder routing. Before production, qualify the actual publisher's first auction and refresh with its CMP and loader. A synthetic consent fixture does not prove that setup.
-- No change to floor forwarding [#1742](https://github.com/IABTechLab/trusted-server/issues/1742), auction EID forwarding [#1668](https://github.com/IABTechLab/trusted-server/issues/1668), RTD context, provider selection, or creative handling. Bundling a module still does not make `/auction` carry new fields. No automated discovery, remote build service, bundled dependency mirroring or generic passthrough mode.
+- No change to floor forwarding [#1742](https://github.com/IABTechLab/trusted-server/issues/1742), the auction EID wire contract [#1668](https://github.com/IABTechLab/trusted-server/issues/1668), RTD context, provider selection, or creative handling. Preserve main's collection of User ID Module EIDs and configured `ortb2.user.ext.eids` for `/auction` and auction-mode `ts-eids` sync. Identity mode captures native EIDs only; configured EIDs remain under publisher control. Bundling a module still does not make `/auction` carry new fields. No automated discovery, remote build service, bundled dependency mirroring or generic passthrough mode.
 
 ## Review log
 
