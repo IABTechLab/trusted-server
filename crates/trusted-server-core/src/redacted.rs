@@ -87,9 +87,10 @@ mod tests {
             api_key: Redacted<String>,
         }
 
+        let secret = "secret-key-123";
         let config = Config {
             name: "test".to_owned(),
-            api_key: Redacted::new("secret-key-123".to_owned()),
+            api_key: Redacted::from(secret.to_owned()),
         };
 
         assert_eq!(
@@ -108,8 +109,13 @@ mod tests {
             "should contain [REDACTED] for the api_key field"
         );
         assert!(
-            !debug.contains("secret-key-123"),
+            !debug.contains(secret),
             "should not contain the actual secret"
+        );
+        assert_eq!(
+            config.api_key.expose(),
+            secret,
+            "should expose the original string unchanged after conversion"
         );
     }
 
