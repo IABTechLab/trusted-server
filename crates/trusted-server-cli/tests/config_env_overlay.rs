@@ -901,13 +901,13 @@ fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
         ),
         ("diff", &[][..], "no remote at key"),
     ] {
-        let run = || {
+        let run = |adapter: &str| {
             Command::new(env!("CARGO_BIN_EXE_ts"))
                 .args([
                     "config",
                     command,
                     "--adapter",
-                    "cloudflare",
+                    adapter,
                     "--local",
                     "--manifest",
                 ])
@@ -924,21 +924,23 @@ fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
         config["auction"]["providers"]["pbs-main"]["endpoint"] =
             value("https://original.example/openrtb2/auction");
         fs::write(&project.config_path, config.to_string()).expect("should write HTTPS config");
-        let output = run();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success()
-                && (stderr.contains(expected_message) || stdout.contains(expected_message)),
-            "{command} should accept HTTPS mTLS and reach the local store: {stderr} {stdout}"
-        );
+        for adapter in ["cloudflare", "Cloudflare"] {
+            let output = run(adapter);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success()
+                    && (stderr.contains(expected_message) || stdout.contains(expected_message)),
+                "{command} should accept HTTPS mTLS for {adapter}: {stderr} {stdout}"
+            );
+        }
 
         fs::write(
             &project.config_path,
             format!("{config}{ENABLED_IDENTITY_PROVIDER}"),
         )
         .expect("should write enabled EC provider config");
-        let output = run();
+        let output = run("Cloudflare");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success() && stderr.contains("does not run identity providers"),
@@ -948,7 +950,7 @@ fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
         config["auction"]["providers"]["pbs-main"]["endpoint"] =
             value("http://127.0.0.1/openrtb2/auction");
         fs::write(&project.config_path, config.to_string()).expect("should write HTTP config");
-        let output = run();
+        let output = run("Cloudflare");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success() && stderr.contains("sets mtls but its endpoint is not https"),

@@ -247,14 +247,22 @@ mTLS traffic. Cloudflare reports HTTP 520 when an mTLS request targets a
 Cloudflare-proxied destination.
 
 Deploy the supporting Worker with its bindings before enabling `mtls = true`
-on the HTTPS provider. Send an auction that routes to that provider. Confirm
-its bid in the response and match the certificate fingerprint observed at the
-bidder to the active slot. A missing binding or disallowed origin fails that
-provider before fetch.
+on the HTTPS provider. Follow the [Worker configuration handoff](./cloudflare.md#configure-a-deployed-worker)
+to publish the validated app config, put the new nested envelope in the
+Worker's `TRUSTED_SERVER_CONFIG` variable, and deploy the Worker. A config push
+writes the envelope to KV. The serving Worker reads the variable at startup.
+
+Send an auction that routes to the provider. Confirm its bid in the response
+and match the certificate fingerprint observed at the bidder to the active
+slot. A missing binding or disallowed origin fails that provider before fetch.
 
 For rotation, upload a replacement for the idle slot and deploy the updated
-binding. Switch `[auction] mtls_slot` after the updated Worker is serving.
+binding. Switch `[auction] mtls_slot` after the updated Worker is serving,
+then repeat the configuration handoff and deploy with the refreshed variable.
 Repeat the auction and confirm the bidder observes the new fingerprint. Keep
-the prior slot available until the switch is verified. To roll back, select
-the prior slot. Clear `mtls` from the provider configuration before downgrading
-to a Worker version that rejects the setting.
+the prior slot available until the switch is verified.
+
+To roll back, select the prior slot and deploy with the refreshed app config
+in `TRUSTED_SERVER_CONFIG`. Before downgrading to a Worker version that rejects
+`mtls`, clear the setting from the app config and deploy the updated variable
+with the supported version first.
