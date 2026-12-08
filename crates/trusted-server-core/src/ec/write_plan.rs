@@ -557,72 +557,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn legacy_sharedid_is_refiled_under_pubcid_on_the_next_write() {
+    async fn refiles_stored_sharedid_only_with_a_real_update() {
         let registry = sharedid_registry();
-        let mut entry = live_entry();
-        entry
-            .ids
-            .insert("sharedid.org".to_owned(), KvPartnerId::single("shared-1"));
-        let snapshot = present(&entry).await;
-        let ingest = [PartnerIdUpdate::new("browser.example.com", "b-1")];
-        let lookups = LookupResults::default();
+        for (case, stored, ingest, writes) in [
+            (
+                "real change",
+                "shared-1",
+                vec![PartnerIdUpdate::new("browser.example.com", "b-1")],
+                true,
+            ),
+            ("refiling alone", "shared-1", vec![], false),
+            (
+                "different carried value",
+                "stored",
+                vec![
+                    PartnerIdUpdate::new("pubcid.org", "cookie"),
+                    PartnerIdUpdate::new("browser.example.com", "b-1"),
+                ],
+                true,
+            ),
+        ] {
+            let mut entry = live_entry();
+            entry
+                .ids
+                .insert("sharedid.org".to_owned(), KvPartnerId::single(stored));
+            let snapshot = present(&entry).await;
+            let lookups = LookupResults::default();
 
-        let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
-            .expect("should plan an update for the new browser uid");
+            let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry));
 
-        let RowChange::Update { entry, .. } = change else {
-            panic!("should update the returning row")
-        };
-        assert!(
-            !entry.ids.contains_key("sharedid.org"),
-            "should drop the legacy SharedID source"
-        );
-        assert_eq!(
-            entry.ids["pubcid.org"].uid, "shared-1",
-            "should re-file the SharedID under pubcid.org"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn refiling_alone_plans_no_write() {
-        let registry = sharedid_registry();
-        let mut entry = live_entry();
-        entry
-            .ids
-            .insert("sharedid.org".to_owned(), KvPartnerId::single("shared-1"));
-        let snapshot = present(&entry).await;
-        let lookups = LookupResults::default();
-
-        assert!(
-            plan_write(&input(&snapshot, None, &[], &lookups, &registry)).is_none(),
-            "should wait for a real change before re-filing"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn refiled_sharedid_keeps_the_stored_value_over_the_cookie() {
-        let registry = sharedid_registry();
-        let mut entry = live_entry();
-        entry
-            .ids
-            .insert("sharedid.org".to_owned(), KvPartnerId::single("stored"));
-        let snapshot = present(&entry).await;
-        let ingest = [
-            PartnerIdUpdate::new("pubcid.org", "cookie"),
-            PartnerIdUpdate::new("browser.example.com", "b-1"),
-        ];
-        let lookups = LookupResults::default();
-
-        let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
-            .expect("should plan an update");
-
-        let RowChange::Update { entry, .. } = change else {
-            panic!("should update the returning row")
-        };
-        assert_eq!(
-            entry.ids["pubcid.org"].uid, "stored",
-            "should keep the stored SharedID over a different cookie value"
-        );
+            if writes {
+                let Some(RowChange::Update { entry, .. }) = change else {
+                    panic!("{case}: should update returning row");
+                };
+                assert!(
+                    !entry.ids.contains_key("sharedid.org"),
+                    "{case}: should drop legacy source"
+                );
+                assert_eq!(
+                    entry.ids["pubcid.org"].uid, stored,
+                    "{case}: should refile and preserve stored value"
+                );
+            } else {
+                assert!(change.is_none(), "{case}: should wait for a real change");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -649,94 +628,85 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn tombstoned_row_plans_nothing() {
+    async fn write_plan_requires_live_row_with_generation() {
         let registry = registry(&[]);
-        let snapshot = present(&KvEntry::tombstone(1000)).await;
-        let lookups = found("ids.example.com", &["p-1"]);
-        assert!(
-            plan_write(&input(&snapshot, None, &[], &lookups, &registry)).is_none(),
-            "should never write over a tombstone"
-        );
-    }
-
-    #[test]
-    fn snapshot_without_generation_plans_nothing() {
-        let registry = registry(&[]);
-        let snapshot = EcKvSnapshot::Present {
-            ec_id: EC_ID.to_owned(),
-            entry: Box::new(live_entry()),
-            generation: None,
-        };
-        let ingest = [PartnerIdUpdate::new("browser.example.com", "b-1")];
-        let lookups = LookupResults::default();
-        assert!(
-            plan_write(&input(&snapshot, None, &ingest, &lookups, &registry)).is_none(),
-            "should not overwrite blindly"
-        );
-    }
-
-    #[test]
-    fn oversized_row_without_provider_uids_drops_records_until_it_fits() {
-        let registry = registry(&[]);
-        let mut entry = live_entry();
-        for i in 0..40 {
-            entry.ids.insert(
-                format!("source{i:02}.example.com"),
-                KvPartnerId::single(format!("{i:03}{}", "x".repeat(500))),
+        for (case, snapshot, ingest, lookups) in [
+            (
+                "withdrawn row",
+                present(&KvEntry::tombstone(1000)).await,
+                vec![],
+                found("ids.example.com", &["p-1"]),
+            ),
+            (
+                "generation unavailable",
+                EcKvSnapshot::Present {
+                    ec_id: EC_ID.to_owned(),
+                    entry: Box::new(live_entry()),
+                    generation: None,
+                },
+                vec![PartnerIdUpdate::new("browser.example.com", "b-1")],
+                LookupResults::default(),
+            ),
+        ] {
+            assert!(
+                plan_write(&input(&snapshot, None, &ingest, &lookups, &registry)).is_none(),
+                "{case}: should not plan a write"
             );
         }
-        let snapshot = EcKvSnapshot::Missing {
-            ec_id: EC_ID.to_owned(),
-        };
-        let lookups = LookupResults::default();
-
-        let change = plan_write(&input(&snapshot, Some(&entry), &[], &lookups, &registry))
-            .expect("should plan create");
-
-        let RowChange::Create(entry) = change else {
-            panic!("should create")
-        };
-        let size = serde_json::to_vec(&entry).expect("should serialize").len();
-        assert!(
-            size <= MAX_ENTRY_BYTES,
-            "should fit the row cap, got {size}"
-        );
-        assert!(!entry.ids.is_empty(), "should keep the records that fit");
     }
 
     #[test]
-    fn oversized_row_drops_provider_uids_until_it_fits() {
-        let registry = registry(&["ids.example.com"]);
+    fn new_row_keeps_only_uids_that_fit_the_byte_cap() {
         let snapshot = EcKvSnapshot::Missing {
             ec_id: EC_ID.to_owned(),
         };
-        let new_entry = live_entry();
-        let big: Vec<String> = (0..40)
+        let big: Vec<_> = (0..40)
             .map(|i| format!("{i:03}{}", "x".repeat(500)))
             .collect();
-        let ids: Vec<&str> = big.iter().map(String::as_str).collect();
-        let lookups = found("ids.example.com", &ids);
+        let ids: Vec<_> = big.iter().map(String::as_str).collect();
+        for (case, provider_owned, entry, lookups) in [
+            (
+                "provider UIDs",
+                true,
+                live_entry(),
+                found("ids.example.com", &ids),
+            ),
+            (
+                "legacy records",
+                false,
+                over_cap_legacy_entry(),
+                LookupResults::default(),
+            ),
+        ] {
+            let registry = registry(if provider_owned {
+                &["ids.example.com"]
+            } else {
+                &[]
+            });
+            let change = plan_write(&input(&snapshot, Some(&entry), &[], &lookups, &registry));
 
-        let change = plan_write(&input(
-            &snapshot,
-            Some(&new_entry),
-            &[],
-            &lookups,
-            &registry,
-        ))
-        .expect("should plan create");
-
-        let RowChange::Create(entry) = change else {
-            panic!("should create")
-        };
-        let size = serde_json::to_vec(&entry).expect("should serialize").len();
-        assert!(
-            size <= MAX_ENTRY_BYTES,
-            "should fit the row cap, got {size}"
-        );
-        let kept = entry.ids["ids.example.com"].eids()[0].uids();
-        assert!(kept.len() < 40, "should drop some uids");
-        assert_eq!(kept[0].id().as_str(), ids[0], "should drop from the end");
+            let Some(RowChange::Create(entry)) = change else {
+                panic!("{case}: should plan a new entry");
+            };
+            let size = serde_json::to_vec(&entry).expect("should serialize").len();
+            assert!(
+                size <= MAX_ENTRY_BYTES,
+                "{case}: should fit row cap, got {size}"
+            );
+            assert!(
+                !entry.ids.is_empty(),
+                "{case}: should keep records that fit"
+            );
+            if provider_owned {
+                let kept = entry.ids["ids.example.com"].eids()[0].uids();
+                assert!(kept.len() < 40, "{case}: should drop some UIDs");
+                assert_eq!(
+                    kept[0].id().as_str(),
+                    ids[0],
+                    "{case}: should drop from end"
+                );
+            }
+        }
     }
 
     fn ingest_owned() -> [PartnerIdUpdate; 1] {
@@ -989,56 +959,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn lapsed_opt_out_alone_plans_no_write() {
+    async fn pruning_is_planned_only_alongside_a_real_update() {
         let registry = registry(&["ids.example.com"]);
-        let ingest: [PartnerIdUpdate; 0] = [];
-        let mut entry = live_entry();
-        entry
+        let mut lapsed = live_entry();
+        lapsed
             .opt_outs
             .insert(ProviderId::new("example-provider"), 1000);
-        let lookups = LookupResults::default();
-
-        let change = plan_write(&input(
-            &present(&entry).await,
-            None,
-            &ingest,
-            &lookups,
-            &registry,
-        ));
-
-        assert!(change.is_none(), "should not write only to prune");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn lapsed_opt_out_is_pruned_with_a_real_change() {
-        let registry = registry(&["ids.example.com"]);
-        let ingest = [PartnerIdUpdate::new("browser.example.com", "b-1")];
-        let mut entry = live_entry();
-        entry
-            .opt_outs
-            .insert(ProviderId::new("example-provider"), 1000);
-        let lookups = LookupResults::default();
-
-        let change = plan_write(&input(
-            &present(&entry).await,
-            None,
-            &ingest,
-            &lookups,
-            &registry,
-        ))
-        .expect("should plan update");
-
-        let RowChange::Update { entry, .. } = change else {
-            panic!("should update existing row")
-        };
-        assert!(entry.opt_outs.is_empty(), "should forget a lapsed opt-out");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn not_due_skip_with_an_expired_uid_plans_no_write() {
-        let registry = registry(&["ids.example.com"]);
-        let ingest: [PartnerIdUpdate; 0] = [];
-        let mut entry = live_entry();
+        let mut expired_row = live_entry();
         let expired = KvUid::new(
             UidValue::try_from("old-1").expect("should build uid"),
             AgentType::try_from(1).expect("should build atype"),
@@ -1046,7 +973,7 @@ mod tests {
             Some(ProviderId::new("example-provider")),
             Expiry::At(UnixSeconds::new(1500)),
         );
-        entry.ids.insert(
+        expired_row.ids.insert(
             "ids.example.com".to_owned(),
             KvPartnerId::from_eids(
                 vec![KvEid::new(EidFields::default(), vec![expired])],
@@ -1054,7 +981,7 @@ mod tests {
             )
             .expect("should build provider record"),
         );
-        let lookups = LookupResults::new(
+        let not_due = LookupResults::new(
             EC_ID,
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
@@ -1065,18 +992,43 @@ mod tests {
             }],
         );
 
-        let change = plan_write(&input(
-            &present(&entry).await,
-            None,
-            &ingest,
-            &lookups,
-            &registry,
-        ));
+        for (case, entry, lookups, new_uid) in [
+            (
+                "lapsed opt-out and new UID",
+                &lapsed,
+                LookupResults::default(),
+                true,
+            ),
+            (
+                "lapsed opt-out alone",
+                &lapsed,
+                LookupResults::default(),
+                false,
+            ),
+            ("expired UID and not-due skip", &expired_row, not_due, false),
+        ] {
+            let ingest = new_uid.then(|| PartnerIdUpdate::new("browser.example.com", "b-1"));
+            let snapshot = present(entry).await;
+            let change = plan_write(&input(
+                &snapshot,
+                None,
+                ingest.as_slice(),
+                &lookups,
+                &registry,
+            ));
 
-        assert!(
-            change.is_none(),
-            "should not write only to prune an expired UID"
-        );
+            if new_uid {
+                let Some(RowChange::Update { entry, .. }) = change else {
+                    panic!("{case}: should update row");
+                };
+                assert!(
+                    entry.opt_outs.is_empty(),
+                    "{case}: should prune lapsed opt-out"
+                );
+            } else {
+                assert!(change.is_none(), "{case}: should not write only to prune");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1136,50 +1088,81 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn browser_ingest_skips_a_provider_owned_source() {
-        // Arrange
-        let registry = registry(&["ids.example.com"]);
-        let snapshot = present(&live_entry()).await;
-        let ingest = ingest_owned();
-
-        for status in [
-            LookupStatus::NoMatch,
-            LookupStatus::Timeout,
-            LookupStatus::Skipped(SkipReason::NotDue),
-        ] {
-            let lookups = failed_lookup(status);
-
-            // Act
-            let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry));
-
-            // Assert
-            assert!(
-                change.is_none(),
-                "should not store a browser UID for a provider-owned source"
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn browser_ingest_fills_a_source_owned_only_by_pull_sync() {
-        // Arrange: pull sync runs for the source, but no configured provider owns it.
-        let registry = registry(&[]);
-        let snapshot = present(&live_entry()).await;
-        let ingest = ingest_owned();
-        let lookups = failed_lookup(LookupStatus::Skipped(SkipReason::NotDue));
-
-        // Act
-        let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
-            .expect("should plan an update");
-
-        // Assert
-        let RowChange::Update { entry, .. } = change else {
-            panic!("should update the existing row")
+    async fn browser_ingest_skips_provider_owned_sources_but_can_fill_pull_sync() {
+        let new = live_entry();
+        let existing = present(&new).await;
+        let missing = EcKvSnapshot::Missing {
+            ec_id: EC_ID.to_owned(),
         };
-        assert_eq!(
-            entry.ids["ids.example.com"].uid, "browser-id",
-            "should store the browser UID for a pull-sync source"
-        );
+        let ingest = ingest_owned();
+        for (case, provider_owned, create, lookups) in [
+            (
+                "provider no match",
+                true,
+                false,
+                failed_lookup(LookupStatus::NoMatch),
+            ),
+            (
+                "provider timeout",
+                true,
+                false,
+                failed_lookup(LookupStatus::Timeout),
+            ),
+            (
+                "provider not due",
+                true,
+                false,
+                failed_lookup(LookupStatus::Skipped(SkipReason::NotDue)),
+            ),
+            (
+                "pull sync only",
+                false,
+                false,
+                failed_lookup(LookupStatus::Skipped(SkipReason::NotDue)),
+            ),
+            (
+                "new row with provider owner",
+                true,
+                true,
+                LookupResults::default(),
+            ),
+        ] {
+            let registry = registry(if provider_owned {
+                &["ids.example.com"]
+            } else {
+                &[]
+            });
+            let snapshot = if create { &missing } else { &existing };
+            let change = plan_write(&input(
+                snapshot,
+                create.then_some(&new),
+                &ingest,
+                &lookups,
+                &registry,
+            ));
+            if create {
+                let Some(RowChange::Create(entry)) = change else {
+                    panic!("{case}: should create row");
+                };
+                assert!(
+                    !entry.ids.contains_key("ids.example.com"),
+                    "{case}: should not store provider-owned browser UID"
+                );
+            } else if provider_owned {
+                assert!(
+                    change.is_none(),
+                    "{case}: should not store provider-owned browser UID"
+                );
+            } else {
+                let Some(RowChange::Update { entry, .. }) = change else {
+                    panic!("{case}: should update existing row");
+                };
+                assert_eq!(
+                    entry.ids["ids.example.com"].uid, "browser-id",
+                    "{case}: should store browser UID"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1200,108 +1183,44 @@ mod tests {
         );
     }
 
-    #[test]
-    fn new_row_skips_browser_uid_for_a_provider_owned_source() {
-        let registry = registry(&["ids.example.com"]);
-        let snapshot = EcKvSnapshot::Missing {
-            ec_id: EC_ID.to_owned(),
-        };
-        let new_entry = live_entry();
-        let ingest = ingest_owned();
-        let lookups = LookupResults::default();
-
-        let change = plan_write(&input(
-            &snapshot,
-            Some(&new_entry),
-            &ingest,
-            &lookups,
-            &registry,
-        ))
-        .expect("should plan create");
-
-        let RowChange::Create(entry) = change else {
-            panic!("should create a new row")
-        };
-        assert!(
-            !entry.ids.contains_key("ids.example.com"),
-            "should not store a browser UID when creating the row"
-        );
-    }
-
     #[tokio::test(flavor = "current_thread")]
-    async fn browser_fallback_is_not_stored_when_provider_found_the_source() {
+    async fn browser_fallback_never_overwrites_live_ids_and_yields_to_provider() {
         let registry = registry(&["ids.example.com"]);
-        let snapshot = present(&live_entry()).await;
         let ingest = ingest_owned();
-        let lookups = found("ids.example.com", &["p-1"]);
+        let legacy = |uid| KvEntry::minimal("ids.example.com", uid, 1000);
 
-        let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
-            .expect("should plan update");
+        for (case, entry, fresh) in [
+            ("provider fills source", live_entry(), true),
+            ("held live provider UID", provider_entry(&["p-1"]), false),
+            ("held browser fallback", legacy("older"), false),
+            (
+                "later provider replaces browser fallback",
+                legacy("browser-id"),
+                true,
+            ),
+        ] {
+            let lookups = if fresh {
+                found("ids.example.com", &["p-1"])
+            } else {
+                failed_lookup(LookupStatus::NoMatch)
+            };
+            let snapshot = present(&entry).await;
+            let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry));
 
-        let RowChange::Update { entry, .. } = change else {
-            panic!("should update existing row")
-        };
-        let record = &entry.ids["ids.example.com"];
-        assert_eq!(record.uid, "p-1", "should store the provider uid");
-        assert!(record.is_provider_written(), "should keep provider eids");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn browser_fallback_never_overwrites_a_live_provider_uid() {
-        let registry = registry(&["ids.example.com"]);
-        let snapshot = present(&provider_entry(&["p-1"])).await;
-        let ingest = ingest_owned();
-        let lookups = failed_lookup(LookupStatus::NoMatch);
-
-        assert!(
-            plan_write(&input(&snapshot, None, &ingest, &lookups, &registry)).is_none(),
-            "should leave the live provider uid untouched"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn browser_fallback_does_not_overwrite_an_existing_fallback() {
-        let registry = registry(&["ids.example.com"]);
-        let mut entry = live_entry();
-        entry
-            .ids
-            .insert("ids.example.com".to_owned(), KvPartnerId::single("older"));
-        let snapshot = present(&entry).await;
-        let ingest = ingest_owned();
-        let lookups = failed_lookup(LookupStatus::NoMatch);
-
-        assert!(
-            plan_write(&input(&snapshot, None, &ingest, &lookups, &registry)).is_none(),
-            "should not overwrite an existing browser uid"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn later_provider_result_replaces_browser_fallback() {
-        let registry = registry(&["ids.example.com"]);
-        let mut entry = live_entry();
-        entry.ids.insert(
-            "ids.example.com".to_owned(),
-            KvPartnerId::single("browser-id"),
-        );
-        let snapshot = present(&entry).await;
-        let lookups = found("ids.example.com", &["p-1"]);
-
-        let change = plan_write(&input(
-            &snapshot,
-            None,
-            &ingest_owned(),
-            &lookups,
-            &registry,
-        ))
-        .expect("should plan update");
-
-        let RowChange::Update { entry, .. } = change else {
-            panic!("should update existing row")
-        };
-        let record = &entry.ids["ids.example.com"];
-        assert_eq!(record.uid, "p-1", "should replace the fallback");
-        assert!(record.is_provider_written(), "should store provider eids");
+            if fresh {
+                let Some(RowChange::Update { entry, .. }) = change else {
+                    panic!("{case}: should update returning row");
+                };
+                let record = &entry.ids["ids.example.com"];
+                assert_eq!(record.uid, "p-1", "{case}: should write provider ID");
+                assert!(
+                    record.is_provider_written(),
+                    "{case}: should retain provider EIDs"
+                );
+            } else {
+                assert!(change.is_none(), "{case}: should not rewrite held record");
+            }
+        }
     }
 
     fn over_cap_legacy_entry() -> KvEntry {
@@ -1313,32 +1232,6 @@ mod tests {
             );
         }
         entry
-    }
-
-    #[test]
-    fn over_cap_row_with_no_change_plans_no_write() {
-        // Arrange: a row written before the cap existed.
-        let registry = registry(&[]);
-        let entry = over_cap_legacy_entry();
-        assert!(
-            serde_json::to_vec(&entry).expect("should serialize").len() > MAX_ENTRY_BYTES,
-            "should start over the cap"
-        );
-        let lookups = LookupResults::default();
-        let snapshot = EcKvSnapshot::Present {
-            ec_id: EC_ID.to_owned(),
-            entry: Box::new(entry),
-            generation: Some(1),
-        };
-
-        // Act
-        let change = plan_write(&input(&snapshot, None, &[], &lookups, &registry));
-
-        // Assert
-        assert!(
-            change.is_none(),
-            "should not write when only the cap would trim"
-        );
     }
 
     fn over_cap_snapshot() -> EcKvSnapshot {
@@ -1354,63 +1247,122 @@ mod tests {
         }
     }
 
-    fn assert_fits(entry: &KvEntry) {
-        let size = serde_json::to_vec(entry).expect("should serialize").len();
-        assert!(
-            size <= MAX_ENTRY_BYTES,
-            "should fit the row cap, got {size}"
-        );
-    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_budget_keeps_new_or_existing_uids_by_priority() {
+        let plain = registry(&[]);
+        let owned = registry(&["ids.example.com"]);
+        let short_browser = vec![PartnerIdUpdate::new("browser.example.com", "b-1")];
+        let large_browser = vec![PartnerIdUpdate::new("browser.example.com", "b".repeat(300))];
+        let large_provider = "p".repeat(300);
+        let refresh = "p".repeat(900);
+        let big: Vec<String> = (0..18)
+            .map(|i| format!("{i:03}{}", "x".repeat(500)))
+            .collect();
+        let ids: Vec<&str> = big.iter().map(String::as_str).collect();
+        let mut near_full = provider_entry(&ids);
+        let mut filler = 0;
+        loop {
+            let mut candidate = near_full.clone();
+            candidate.ids.insert(
+                format!("filler{filler:03}.example.com"),
+                KvPartnerId::single("f".repeat(100)),
+            );
+            if serde_json::to_vec(&candidate)
+                .expect("should serialize")
+                .len()
+                > MAX_ENTRY_BYTES - 200
+            {
+                break;
+            }
+            near_full = candidate;
+            filler += 1;
+        }
 
-    #[test]
-    fn over_cap_row_keeps_this_navigations_browser_uid() {
-        // Arrange
-        let registry = registry(&[]);
-        let snapshot = over_cap_snapshot();
-        let ingest = [PartnerIdUpdate::new("browser.example.com", "b-1")];
-        let lookups = LookupResults::default();
+        for (case, registry, snapshot, browser, lookups, expected, absent) in [
+            (
+                "no change on over-cap legacy row",
+                &plain,
+                over_cap_snapshot(),
+                vec![],
+                LookupResults::default(),
+                None,
+                None,
+            ),
+            (
+                "legacy row accepts new browser UID",
+                &plain,
+                over_cap_snapshot(),
+                short_browser,
+                LookupResults::default(),
+                Some(("browser.example.com", "b-1")),
+                None,
+            ),
+            (
+                "legacy row accepts new provider UID",
+                &owned,
+                over_cap_snapshot(),
+                vec![],
+                found("ids.example.com", &["p-1"]),
+                Some(("ids.example.com", "p-1")),
+                None,
+            ),
+            (
+                "provider wins shared space",
+                &owned,
+                present(&fill_to(live_entry(), MAX_ENTRY_BYTES - 800)).await,
+                large_browser,
+                found("ids.example.com", &[large_provider.as_str()]),
+                Some(("ids.example.com", large_provider.as_str())),
+                Some("browser.example.com"),
+            ),
+            (
+                "oversized refresh leaves existing record",
+                &owned,
+                present(&fill_to(provider_entry(&["p-old"]), MAX_ENTRY_BYTES - 300)).await,
+                vec![],
+                found("ids.example.com", &[refresh.as_str()]),
+                None,
+                None,
+            ),
+            (
+                "browser ingestion cannot evict provider record",
+                &owned,
+                present(&near_full).await,
+                vec![PartnerIdUpdate::new("browser.example.com", "b".repeat(500))],
+                LookupResults::default(),
+                None,
+                None,
+            ),
+        ] {
+            let change = plan_write(&input(&snapshot, None, &browser, &lookups, registry));
 
-        // Act
-        let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry));
-
-        // Assert
-        let Some(RowChange::Update { entry, .. }) = change else {
-            panic!("should plan an update")
-        };
-        assert_fits(&entry);
-        assert_eq!(
-            entry
-                .ids
-                .get("browser.example.com")
-                .map(|record| record.uid.as_str()),
-            Some("b-1"),
-            "should keep the browser UID that triggered the write"
-        );
-    }
-
-    #[test]
-    fn over_cap_row_keeps_this_navigations_provider_uid() {
-        // Arrange
-        let registry = registry(&["ids.example.com"]);
-        let snapshot = over_cap_snapshot();
-        let lookups = found("ids.example.com", &["p-1"]);
-
-        // Act
-        let change = plan_write(&input(&snapshot, None, &[], &lookups, &registry));
-
-        // Assert
-        let Some(RowChange::Update { entry, .. }) = change else {
-            panic!("should plan an update")
-        };
-        assert_fits(&entry);
-        assert_eq!(
-            entry
-                .ids
-                .get("ids.example.com")
-                .map(|record| record.uid.as_str()),
-            Some("p-1"),
-            "should keep the provider UID that triggered the write"
-        );
+            if let Some((source, uid)) = expected {
+                let Some(RowChange::Update { entry, .. }) = change else {
+                    panic!("{case}: should update existing row");
+                };
+                let size = serde_json::to_vec(&entry).expect("should serialize").len();
+                assert!(
+                    size <= MAX_ENTRY_BYTES,
+                    "{case}: should fit row cap, got {size}"
+                );
+                assert_eq!(
+                    entry.ids.get(source).map(|record| record.uid.as_str()),
+                    Some(uid),
+                    "{case}: should keep the priority UID"
+                );
+                if let Some(absent) = absent {
+                    assert!(
+                        !entry.ids.contains_key(absent),
+                        "{case}: should drop lower-priority update"
+                    );
+                }
+            } else {
+                assert!(
+                    change.is_none(),
+                    "{case}: should preserve the stored row unchanged"
+                );
+            }
+        }
     }
 
     fn fill_to(mut entry: KvEntry, limit: usize) -> KvEntry {
@@ -1434,136 +1386,55 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn provider_uid_wins_over_browser_uid_when_only_one_fits() {
-        // Arrange: room for either new UID alone, not both.
+    async fn result_dispatched_before_a_newer_opt_out_cannot_restore_uids() {
         let registry = registry(&["ids.example.com"]);
-        let entry = fill_to(live_entry(), MAX_ENTRY_BYTES - 800);
-        let ingest = [PartnerIdUpdate::new("browser.example.com", "b".repeat(300))];
-        let provider_uid = "p".repeat(300);
-        let lookups = found("ids.example.com", &[provider_uid.as_str()]);
+        let provider = ProviderId::new("example-provider");
+        let mut server_opt_out = live_entry();
+        server_opt_out
+            .opt_outs
+            .insert(provider.clone(), 2000 + OPT_OUT_MEMORY_SECONDS);
+        let mut cookie_opt_out = live_entry();
+        cookie_opt_out.revocations.insert(provider.clone(), 1990);
+        let fresh = found("ids.example.com", &["new-id"])
+            .dispatched_with(std::iter::once((provider, 1990)).collect());
+        for (case, entry, lookups, allowed) in [
+            (
+                "stale result after provider opt-out",
+                &server_opt_out,
+                found("ids.example.com", &["p-restored"]),
+                false,
+            ),
+            (
+                "stale result after cookie opt-out",
+                &cookie_opt_out,
+                found("ids.example.com", &["late-result"]),
+                false,
+            ),
+            (
+                "fresh result dispatched with cookie revocation",
+                &cookie_opt_out,
+                fresh,
+                true,
+            ),
+        ] {
+            let snapshot = present(entry).await;
+            let change = plan_write(&input(&snapshot, None, &[], &lookups, &registry));
 
-        // Act
-        let change = plan_write(&input(
-            &present(&entry).await,
-            None,
-            &ingest,
-            &lookups,
-            &registry,
-        ));
-
-        // Assert
-        let Some(RowChange::Update { entry, .. }) = change else {
-            panic!("should plan an update")
-        };
-        assert_fits(&entry);
-        assert_eq!(
-            entry
-                .ids
-                .get("ids.example.com")
-                .map(|record| record.uid.as_str()),
-            Some(provider_uid.as_str()),
-            "should store the provider UID"
-        );
-        assert!(
-            !entry.ids.contains_key("browser.example.com"),
-            "should drop the browser UID, which the browser offers again"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn refresh_that_no_longer_fits_keeps_the_stored_provider_record() {
-        // Arrange: the stored provider UID fits; its larger refresh does not.
-        let registry = registry(&["ids.example.com"]);
-        let entry = fill_to(provider_entry(&["p-old"]), MAX_ENTRY_BYTES - 300);
-        let fresh = "p".repeat(900);
-        let lookups = found("ids.example.com", &[fresh.as_str()]);
-
-        // Act
-        let change = plan_write(&input(
-            &present(&entry).await,
-            None,
-            &[],
-            &lookups,
-            &registry,
-        ));
-
-        // Assert
-        assert!(
-            change.is_none(),
-            "should keep the stored provider record rather than delete it"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn browser_ingest_never_evicts_a_stored_record_to_fit() {
-        // Arrange: a stored provider record plus fillers, just under the cap.
-        let registry = registry(&["ids.example.com"]);
-        let big: Vec<String> = (0..18)
-            .map(|i| format!("{i:03}{}", "x".repeat(500)))
-            .collect();
-        let ids: Vec<&str> = big.iter().map(String::as_str).collect();
-        let mut entry = provider_entry(&ids);
-        let mut filler = 0;
-        loop {
-            let mut candidate = entry.clone();
-            candidate.ids.insert(
-                format!("filler{filler:03}.example.com"),
-                KvPartnerId::single("f".repeat(100)),
-            );
-            if serde_json::to_vec(&candidate)
-                .expect("should serialize")
-                .len()
-                > MAX_ENTRY_BYTES - 200
-            {
-                break;
+            if allowed {
+                let Some(RowChange::Update { entry, .. }) = change else {
+                    panic!("{case}: should plan update");
+                };
+                assert_eq!(
+                    entry.ids["ids.example.com"].uid, "new-id",
+                    "{case}: should write fresh result"
+                );
+            } else {
+                assert!(
+                    change.is_none(),
+                    "{case}: should not restore an opted-out UID"
+                );
             }
-            entry = candidate;
-            filler += 1;
         }
-        let ingest = [PartnerIdUpdate::new("browser.example.com", "b".repeat(500))];
-        let lookups = LookupResults::default();
-
-        // Act
-        let change = plan_write(&input(
-            &present(&entry).await,
-            None,
-            &ingest,
-            &lookups,
-            &registry,
-        ));
-
-        // Assert: the browser UID is dropped, so nothing changes.
-        assert!(
-            change.is_none(),
-            "should drop the new browser UID rather than evict a stored record"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn found_result_never_restores_uids_over_a_newer_opt_out() {
-        // Arrange: another request recorded the opt-out after this lookup ran.
-        let registry = registry(&["ids.example.com"]);
-        let mut entry = live_entry();
-        entry.opt_outs.insert(
-            ProviderId::new("example-provider"),
-            2000 + OPT_OUT_MEMORY_SECONDS,
-        );
-        let lookups = found("ids.example.com", &["p-restored"]);
-
-        // Act
-        let change = plan_write(&input(
-            &present(&entry).await,
-            None,
-            &[],
-            &lookups,
-            &registry,
-        ));
-
-        // Assert
-        assert!(
-            change.is_none(),
-            "should not write the opted-out provider's older result"
-        );
     }
 
     fn cookie_opt_out() -> LookupResults {
@@ -1618,37 +1489,6 @@ mod tests {
         assert!(
             removing_nothing.is_none(),
             "should not write only to record a revocation"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn found_result_dispatched_before_a_newer_cookie_opt_out_is_discarded() {
-        // Arrange: a cookie opt-out removed the source at 1990, after this
-        // lookup was dispatched against a row without that revocation.
-        let registry = registry(&["ids.example.com"]);
-        let provider = ProviderId::new("example-provider");
-        let mut entry = live_entry();
-        entry.revocations.insert(provider.clone(), 1990);
-        let stale = found("ids.example.com", &["late-result"]);
-        let fresh = found("ids.example.com", &["new-id"])
-            .dispatched_with(std::iter::once((provider, 1990)).collect());
-
-        // Act
-        let stale_change = plan_write(&input(&present(&entry).await, None, &[], &stale, &registry));
-        let fresh_change = plan_write(&input(&present(&entry).await, None, &[], &fresh, &registry))
-            .expect("should plan update");
-
-        // Assert
-        assert!(
-            stale_change.is_none(),
-            "should not restore the source with a result the opt-out superseded"
-        );
-        let RowChange::Update { entry, .. } = fresh_change else {
-            panic!("should update existing row")
-        };
-        assert_eq!(
-            entry.ids["ids.example.com"].uid, "new-id",
-            "should write a result dispatched after the opt-out"
         );
     }
 }
