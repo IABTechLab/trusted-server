@@ -2890,7 +2890,7 @@ describe('prebid/installPrebidNpm', () => {
         expect(getFloor).toHaveBeenCalledWith({ currency: 'USD', mediaType: 'banner', size: '*' });
       });
 
-      it('sends the lowest per-size floor when the wildcard has none', () => {
+      it('sends the lowest per-size floor when the wildcard has none and every size has one', () => {
         const getFloor = vi.fn(({ size }: { size: unknown }) => {
           if (size === '*') return {};
           const [width] = size as number[];
@@ -2905,6 +2905,25 @@ describe('prebid/installPrebidNpm', () => {
           [300, 250],
           [728, 90],
         ]);
+      });
+
+      it.each([
+        ['no rule', {}],
+        ['a null result', null],
+        ['a non-USD currency', { currency: 'EUR', floor: 0.3 }],
+        ['a NaN floor', { currency: 'USD', floor: Number.NaN }],
+      ])('sends no floor when one size has %s', (_label, unfloored) => {
+        const getFloor = vi.fn(({ size }: { size: unknown }) => {
+          if (size === '*') return {};
+          const [width] = size as number[];
+          return width === 300 ? { currency: 'USD', floor: 0.8 } : unfloored;
+        });
+
+        const [unit] = builtUnits([floorBid({ getFloor })]);
+
+        expect(getFloor).toHaveBeenCalledTimes(3);
+        expect(unit).not.toHaveProperty('bidfloor');
+        expect(unit).not.toHaveProperty('bidfloorcur');
       });
 
       it.each([

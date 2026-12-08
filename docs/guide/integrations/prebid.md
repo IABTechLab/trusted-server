@@ -834,7 +834,9 @@ unit it posts to `/auction`. For the ad unit's `trustedServer` bid:
 
 1. With the `priceFloors` module in the publisher's build, the shim calls
    `bid.getFloor({ currency: 'USD', mediaType: 'banner', size: '*' })`. If that
-   gives no floor, it calls `getFloor` once per banner size and uses the lowest.
+   gives no floor, it calls `getFloor` once per banner size. When every size
+   has a floor, it sends the lowest. When any size has none, it sends no floor,
+   so no size is held to a floor it doesn't have.
 2. Without `priceFloors`, it uses `ortb2Imp.bidfloor` when
    `ortb2Imp.bidfloorcur` is absent or `USD`.
 3. It keeps only a USD floor that is finite and `>= 0`. If `getFloor` throws,
@@ -852,8 +854,9 @@ Limits:
   `trustedServer`, not the folded bidders, and per-bidder bid adjustments for
   the folded codes don't change the floor.
 - One floor goes with each ad unit, for banner only. When sizes have different
-  floors, the server enforces the lowest. Per-format floors
-  (`imp.banner.format[].ext.bidfloor`) are not sent.
+  floors, the server enforces the lowest, and a unit with an unfloored size
+  gets no server floor. Per-format floors (`imp.banner.format[].ext.bidfloor`)
+  are not sent.
 - The shim asks for USD. With floor data in another currency, Prebid.js
   converts it only when its currency module can; otherwise it returns the
   original currency, and the shim sends no floor.

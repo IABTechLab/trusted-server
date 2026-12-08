@@ -1137,8 +1137,10 @@ function usdFloor(result: unknown): number | undefined {
 /**
  * Reads the USD banner floor Prebid.js computed for one `trustedServer` bid.
  *
- * Prefers the priceFloors wildcard-size floor, then the lowest per-size floor.
- * Without priceFloors, falls back to a USD `ortb2Imp.bidfloor`.
+ * Prefers the priceFloors wildcard-size floor. Otherwise it sends the lowest
+ * per-size floor, but only when every size has one, so no size is held to a
+ * floor it doesn't have. Without priceFloors, falls back to a USD
+ * `ortb2Imp.bidfloor`.
  */
 function auctionFloorFor(bid: TrustedServerBidRequest): number | undefined {
   if (typeof bid.getFloor !== 'function') {
@@ -1154,9 +1156,8 @@ function auctionFloorFor(bid: TrustedServerBidRequest): number | undefined {
     const floors = (Array.isArray(sizes) ? sizes : [])
       .map(parseBannerSize)
       .filter(isDefined)
-      .map(query)
-      .filter(isDefined);
-    return floors.length > 0 ? Math.min(...floors) : undefined;
+      .map(query);
+    return floors.length > 0 && floors.every(isDefined) ? Math.min(...floors) : undefined;
   } catch (error) {
     log.debug('[tsjs-prebid] getFloor failed; sending no floor', error);
     return undefined;
