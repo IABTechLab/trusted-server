@@ -20,7 +20,7 @@ function apsRenderer(creativeId?: string) {
 }
 
 describe('auction/buildAdRequest', () => {
-  it('builds from tsjs AdUnit objects', () => {
+  it('builds from tsjs AdUnit objects with and without mediaTypes', () => {
     const units = [
       {
         code: 'div-1',
@@ -50,6 +50,10 @@ describe('auction/buildAdRequest', () => {
     expect(result.adUnits[0].bids).toHaveLength(2);
     expect(result.adUnits[0].bids[0]).toEqual({ bidder: 'appnexus', params: { placementId: 123 } });
     expect(result.adUnits[0].bids[1]).toEqual({ bidder: 'rubicon', params: {} });
+
+    const withoutMediaTypes = buildAdRequest([{ code: 'div-1', bids: [{ bidder: 'appnexus' }] }]);
+    expect(withoutMediaTypes.adUnits, 'without mediaTypes').toHaveLength(1);
+    expect(withoutMediaTypes.adUnits[0].mediaTypes, 'without mediaTypes').toEqual({});
   });
 
   it('builds from Prebid BidRequest objects (adUnitCode + bidder)', () => {
@@ -90,29 +94,31 @@ describe('auction/buildAdRequest', () => {
     expect(unit2!.bids[0].bidder).toBe('openx');
   });
 
-  it.each([{}, { storedRequest: false }, { storedRequest: true }, { storedRequest: null }])(
-    'passes bid params through verbatim in serialized shared requests: %j',
-    (intent) => {
+  it('preserves specified bid params and omits undefined params on the wire', () => {
+    const cases = [
+      { name: 'omitted', intent: {} },
+      { name: 'false', intent: { storedRequest: false } },
+      { name: 'true', intent: { storedRequest: true } },
+      { name: 'null', intent: { storedRequest: null } },
+      { name: 'undefined', intent: { storedRequest: undefined } },
+    ];
+    for (const { name, intent } of cases) {
       const params = { bidderParams: {}, ...intent };
-      for (const input of [
-        [{ code: 'example-slot', bids: [{ bidder: 'trustedServer', params }] }],
-        [{ adUnitCode: 'example-slot', bidder: 'trustedServer', params }],
-      ]) {
+      const inputs = {
+        'TSJS unit': [{ code: 'example-slot', bids: [{ bidder: 'trustedServer', params }] }],
+        'Prebid bid request': [{ adUnitCode: 'example-slot', bidder: 'trustedServer', params }],
+      };
+      for (const [format, input] of Object.entries(inputs)) {
         const wire = JSON.parse(JSON.stringify(buildAdRequest(input)));
-        expect(wire.adUnits[0].bids[0].params).toEqual(params);
+        const actual = wire.adUnits[0].bids[0].params;
+        const label = `${name} / ${format}`;
+        if (name === 'undefined') {
+          expect(actual, label).toEqual({ bidderParams: {} });
+          expect(actual, label).not.toHaveProperty('storedRequest');
+        } else {
+          expect(actual, label).toEqual(params);
+        }
       }
-    }
-  );
-
-  it('omits explicitly undefined bid params from serialized shared requests', () => {
-    const params = { bidderParams: {}, storedRequest: undefined };
-    for (const input of [
-      [{ code: 'example-slot', bids: [{ bidder: 'trustedServer', params }] }],
-      [{ adUnitCode: 'example-slot', bidder: 'trustedServer', params }],
-    ]) {
-      const wire = JSON.parse(JSON.stringify(buildAdRequest(input)));
-      expect(wire.adUnits[0].bids[0].params).toEqual({ bidderParams: {} });
-      expect(wire.adUnits[0].bids[0].params).not.toHaveProperty('storedRequest');
     }
   });
 
@@ -158,14 +164,6 @@ describe('auction/buildAdRequest', () => {
         ],
       },
     ]);
-  });
-
-  it('handles units without mediaTypes', () => {
-    const units = [{ code: 'div-1', bids: [{ bidder: 'appnexus' }] }];
-    const result = buildAdRequest(units);
-
-    expect(result.adUnits).toHaveLength(1);
-    expect(result.adUnits[0].mediaTypes).toEqual({});
   });
 
   it('deduplicates by code/adUnitCode', () => {
@@ -218,61 +216,47 @@ describe('auction/parseAuctionResponse', () => {
     });
   });
 
-  it('parses an APS typed renderer without requiring adm', () => {
-    const renderer = apsRenderer('fictional-creative-id');
-    const bids = parseAuctionResponse({
-      seatbid: [
-        {
-          seat: 'aps',
-          bid: [
-            {
-              id: renderer.bidId,
-              impid: 'fictional-slot',
-              price: 1.23,
-              crid: renderer.creativeId,
-              w: 300,
-              h: 250,
-              ext: { trusted_server: { renderer } },
-            },
-          ],
-        },
-      ],
-    });
+  it('parses APS renderers without adm and fills omitted creative IDs', () => {
+    const cases = [
+      {
+        name: 'explicit creativeId',
+        creativeId: 'fictional-creative-id',
+        expected: 'fictional-creative-id',
+      },
+      { name: 'missing creativeId', creativeId: undefined, expected: 'aps-fictional-slot' },
+    ];
+    for (const { name, creativeId, expected } of cases) {
+      const renderer = apsRenderer(creativeId);
+      const bids = parseAuctionResponse({
+        seatbid: [
+          {
+            seat: 'aps',
+            bid: [
+              {
+                id: renderer.bidId,
+                impid: 'fictional-slot',
+                price: 1.23,
+                ...(creativeId ? { crid: creativeId } : {}),
+                w: 300,
+                h: 250,
+                ext: { trusted_server: { renderer } },
+              },
+            ],
+          },
+        ],
+      });
 
-    expect(bids).toHaveLength(1);
-    expect(bids[0]).toEqual(
-      expect.objectContaining({
+      expect(bids, name).toHaveLength(1);
+      expect(bids[0], name).toMatchObject({
         impid: 'fictional-slot',
         adm: '',
         renderer,
         width: 300,
         height: 250,
-        creativeId: 'fictional-creative-id',
-      })
-    );
-  });
-
-  it('parses an APS renderer with optional creativeId omitted', () => {
-    const renderer = apsRenderer();
-    const bids = parseAuctionResponse({
-      seatbid: [
-        {
-          seat: 'aps',
-          bid: [
-            {
-              impid: 'fictional-slot',
-              price: 1.23,
-              w: 300,
-              h: 250,
-              ext: { trusted_server: { renderer } },
-            },
-          ],
-        },
-      ],
-    });
-
-    expect(bids[0].renderer).toEqual(renderer);
-    expect(bids[0].creativeId).toBe('aps-fictional-slot');
+        creativeId: expected,
+      });
+      expect(bids[0].renderer, name).toEqual(renderer);
+    }
   });
 
   it('ignores unrelated or malformed renderer extensions while retaining ordinary adm', () => {
@@ -316,14 +300,15 @@ describe('auction/parseAuctionResponse', () => {
     expect(bids).toHaveLength(3);
   });
 
-  it('returns empty array for null/undefined body', () => {
-    expect(parseAuctionResponse(null)).toEqual([]);
-    expect(parseAuctionResponse(undefined)).toEqual([]);
-    expect(parseAuctionResponse({})).toEqual([]);
-  });
-
-  it('returns empty array for empty seatbid', () => {
-    expect(parseAuctionResponse({ seatbid: [] })).toEqual([]);
+  it('returns no bids for absent or empty seatbid payloads', () => {
+    for (const [name, payload] of [
+      ['null body', null],
+      ['undefined body', undefined],
+      ['missing seatbid', {}],
+      ['empty seatbid', { seatbid: [] }],
+    ] as const) {
+      expect(parseAuctionResponse(payload), name).toEqual([]);
+    }
   });
 
   it('defaults missing fields gracefully', () => {
@@ -394,36 +379,26 @@ describe('auction/sendAuction', () => {
     expect(bids[0].price).toBe(2.5);
   });
 
-  it('returns empty array on network error', async () => {
-    globalThis.fetch = vi
-      .fn()
-      .mockRejectedValue(new Error('network error')) as unknown as typeof fetch;
-
-    const bids = await sendAuction('/auction', { adUnits: [] });
-    expect(bids).toEqual([]);
-  });
-
-  it('returns empty array for non-JSON response', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'text/html' },
-      json: async () => ({}),
-    }) as unknown as typeof fetch;
-
-    const bids = await sendAuction('/auction', { adUnits: [] });
-    expect(bids).toEqual([]);
-  });
-
-  it('returns empty array for non-OK response', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 500,
-      headers: { get: () => 'application/json' },
-      json: async () => ({}),
-    }) as unknown as typeof fetch;
-
-    const bids = await sendAuction('/auction', { adUnits: [] });
-    expect(bids).toEqual([]);
+  it('returns no bids on network, content-type, or HTTP errors', async () => {
+    for (const [name, stub] of [
+      ['network rejection', vi.fn().mockRejectedValue(new Error('network error'))],
+      [
+        'non-JSON',
+        vi.fn().mockResolvedValue(new Response(null, { headers: { 'content-type': 'text/html' } })),
+      ],
+      [
+        'non-OK',
+        vi.fn().mockResolvedValue(
+          new Response(null, {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          })
+        ),
+      ],
+    ] as const) {
+      globalThis.fetch = stub;
+      const bids = await sendAuction('/auction', { adUnits: [] });
+      expect(bids, name).toEqual([]);
+    }
   });
 });

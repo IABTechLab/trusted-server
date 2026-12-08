@@ -5,8 +5,8 @@ import type { AuctionBidData, AuctionSlot, TsjsApi } from '../../src/core/types'
 const ORIGINAL_FETCH = global.fetch;
 
 describe('core/index', () => {
-  beforeEach(async () => {
-    await vi.resetModules();
+  beforeEach(() => {
+    vi.resetModules();
     document.body.innerHTML = '';
     delete window.tsjs;
     delete window.__tsjs_trace_active;
@@ -16,32 +16,39 @@ describe('core/index', () => {
     global.fetch = ORIGINAL_FETCH;
   });
 
-  it('initializes tsjs API with expected surface', async () => {
+  it('initializes the publisher API on a page without edge-injected state', async () => {
+    const { requestAds } = await import('../../src/core/request');
     await import('../../src/core/index');
     const api = window.tsjs as TsjsApi;
-    expect(api).toBeDefined();
-    expect(typeof api.version).toBe('string');
+
+    expect(api.version).toEqual(expect.any(String));
     expect(Array.isArray(api.que)).toBe(true);
-    expect(typeof api.addAdUnits).toBe('function');
-    expect(typeof api.renderAdUnit).toBe('function');
-    expect(typeof api.renderAllAdUnits).toBe('function');
-    expect(typeof api.setConfig).toBe('function');
-    expect(typeof api.getConfig).toBe('function');
-    expect(typeof api.requestAds).toBe('function');
+    expect(api.adSlots).toEqual([]);
+    expect(api.bids).toEqual({});
+    expect(api.requestAds).toBe(requestAds);
+
+    api.setConfig({ logLevel: 'error' });
+    expect(api.getConfig().logLevel).toBe('error');
   });
   it('installs the literal gated shared trace facade before queued publisher callbacks', async () => {
     window.__tsjs_trace_active = true;
     let observed: unknown;
-    window.tsjs = {
-      que: [
-        () => {
-          observed = window.tsjs?.traceEvidence;
-        },
-      ],
-    } as TsjsApi;
+    const queued = vi.fn(function (this: TsjsApi) {
+      observed = this.traceEvidence;
+    });
+    window.tsjs = { que: [queued] } as unknown as TsjsApi;
+
     await import('../../src/core/index');
+    const api = window.tsjs as TsjsApi;
+    expect(queued).toHaveBeenCalledTimes(1);
+    expect(queued.mock.instances[0]).toBe(api);
     expect(observed).toBeDefined();
-    expect(observed).toBe(window.tsjs?.traceEvidence);
+    expect(observed).toBe(api.traceEvidence);
+
+    const immediate = vi.fn();
+    api.que.push(immediate);
+    expect(immediate).toHaveBeenCalledTimes(1);
+    expect(immediate.mock.instances[0]).toBe(api);
   });
   it.each([undefined, false, 'true', 1])(
     'keeps the trace facade absent for nonliteral gate %s',
@@ -51,13 +58,6 @@ describe('core/index', () => {
       expect(window.tsjs?.traceEvidence).toBeUndefined();
     }
   );
-
-  it('defaults adSlots and bids so gated-off pages never see undefined', async () => {
-    await import('../../src/core/index');
-    const api = window.tsjs as TsjsApi;
-    expect(api.adSlots).toEqual([]);
-    expect(api.bids).toEqual({});
-  });
 
   it('preserves edge-injected adSlots and bids set before the bundle loads', async () => {
     window.tsjs = {
@@ -71,48 +71,33 @@ describe('core/index', () => {
     expect(window.tsjs!.bids).toEqual({ 'pre-injected': { hb_pb: '1.00' } });
   });
 
-  it('flushes queued callbacks that existed before initialization', async () => {
-    const callback = vi.fn(function (this: TsjsApi) {
-      expect(this).toBe(window.tsjs);
-    });
-    window.tsjs = { que: [callback] as Array<() => void> } as TsjsApi;
-
-    await import('../../src/core/index');
-
-    expect(callback).toHaveBeenCalledTimes(1);
-  });
-
-  it('installs queue that executes callbacks immediately with api context', async () => {
-    await import('../../src/core/index');
-    const api = window.tsjs as TsjsApi;
-    const fn = vi.fn();
-
-    api.que.push(fn);
-
-    expect(fn).toHaveBeenCalledTimes(1);
-    expect(fn.mock.instances[0]).toBe(api);
-  });
-
   it('renders registered ad units using core rendering helpers', async () => {
     await import('../../src/core/index');
     const api = window.tsjs as TsjsApi;
 
+    api.addAdUnits({
+      code: 'slot-1',
+      mediaTypes: {
+        banner: {
+          sizes: [
+            [320, 50],
+            [300, 250],
+          ],
+        },
+      },
+    });
+    api.renderAllAdUnits();
+    expect(document.body.querySelectorAll('[id]')).toHaveLength(1);
+    expect(document.getElementById('slot-1')?.textContent).toContain('320x50');
+
     api.addAdUnits([
-      { code: 'slot-1', mediaTypes: { banner: { sizes: [[300, 250]] } } },
-      { code: 'slot-2', mediaTypes: { banner: { sizes: [[320, 50]] } } },
+      { code: 'slot-2', mediaTypes: { banner: { sizes: [[300, 250]] } } },
+      { code: 'slot-3', mediaTypes: { banner: { sizes: [[728, 90]] } } },
     ]);
+    api.renderAdUnit('slot-2');
+    expect(document.getElementById('slot-2')?.textContent).toContain('300x250');
 
     api.renderAllAdUnits();
-
-    expect(document.getElementById('slot-1')?.textContent).toContain('300x250');
-    expect(document.getElementById('slot-2')?.textContent).toContain('320x50');
-  });
-
-  it('exposes requestAds from the core request module', async () => {
-    const { requestAds } = await import('../../src/core/request');
-    await import('../../src/core/index');
-    const api = window.tsjs as TsjsApi;
-
-    expect(api.requestAds).toBe(requestAds);
+    expect(document.getElementById('slot-3')?.textContent).toContain('728x90');
   });
 });

@@ -20,40 +20,24 @@ describe('context provider registry', () => {
     expect(collectContext()).toEqual({});
   });
 
-  it('collects data from a single provider', async () => {
+  it('merges distinct keys and uses the later provider on collision', async () => {
     const { registerContextProvider, collectContext } = await import('../../src/core/context');
-    registerContextProvider('test', () => ({ foo: 'bar' }));
-    expect(collectContext()).toEqual({ foo: 'bar' });
+    registerContextProvider('a', () => ({ a: 1, key: 'first' }));
+    registerContextProvider('b', () => ({ b: 2, key: 'second' }));
+    expect(collectContext()).toEqual({ a: 1, b: 2, key: 'second' });
   });
 
-  it('merges data from multiple providers', async () => {
+  it('skips providers that return undefined or throw', async () => {
     const { registerContextProvider, collectContext } = await import('../../src/core/context');
-    registerContextProvider('a', () => ({ a: 1 }));
-    registerContextProvider('b', () => ({ b: 2 }));
-    expect(collectContext()).toEqual({ a: 1, b: 2 });
-  });
-
-  it('later providers overwrite earlier ones on key collision', async () => {
-    const { registerContextProvider, collectContext } = await import('../../src/core/context');
-    registerContextProvider('first', () => ({ key: 'first' }));
-    registerContextProvider('second', () => ({ key: 'second' }));
-    expect(collectContext()).toEqual({ key: 'second' });
-  });
-
-  it('skips providers that return undefined', async () => {
-    const { registerContextProvider, collectContext } = await import('../../src/core/context');
-    registerContextProvider('noop', () => undefined);
     registerContextProvider('kept', () => ({ kept: true }));
-    expect(collectContext()).toEqual({ kept: true });
-  });
+    registerContextProvider('noop', () => undefined);
+    expect(collectContext(), 'undefined provider').toEqual({ kept: true });
 
-  it('skips providers that throw', async () => {
-    const { registerContextProvider, collectContext } = await import('../../src/core/context');
     registerContextProvider('boom', () => {
       throw new Error('boom');
     });
     registerContextProvider('survivor', () => ({ survived: true }));
-    expect(collectContext()).toEqual({ survived: true });
+    expect(collectContext(), 'throwing provider').toEqual({ kept: true, survived: true });
   });
 
   it('shares providers between separately loaded module instances', async () => {
