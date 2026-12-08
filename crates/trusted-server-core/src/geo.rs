@@ -83,39 +83,6 @@ fn insert_geo_header(headers: &mut http::HeaderMap, name: http::header::HeaderNa
     }
 }
 
-use std::collections::HashSet;
-use std::sync::LazyLock;
-
-/// EU-27 + EEA-3 (Iceland, Liechtenstein, Norway) + UK (UK GDPR).
-///
-/// Two-letter ISO 3166-1 alpha-2 country codes for jurisdictions where GDPR
-/// or equivalent legislation applies. Used to infer GDPR applicability from
-/// IP-derived geolocation when a more authoritative signal (e.g. TCF consent
-/// string) is not yet available.
-static GDPR_COUNTRIES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    [
-        // EU-27
-        "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT",
-        "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE",
-        // EEA (non-EU)
-        "IS", "LI", "NO", // UK GDPR
-        "GB",
-    ]
-    .into_iter()
-    .collect()
-});
-
-/// Returns `true` if the given two-letter country code falls under GDPR
-/// jurisdiction (EU-27, EEA, or UK).
-///
-/// The comparison is case-insensitive. Returns `false` for empty or
-/// unrecognised codes.
-#[must_use]
-pub fn is_gdpr_country(country_code: &str) -> bool {
-    let upper = country_code.to_ascii_uppercase();
-    GDPR_COUNTRIES.contains(upper.as_str())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,138 +191,96 @@ mod tests {
     }
 
     #[test]
-    fn set_response_headers_omits_metro_code_when_zero() {
-        let geo = GeoInfo {
-            metro_code: Some(0),
-            ..sample_geo_info()
-        };
-        let mut response = build_response();
-
-        geo.set_response_headers(&mut response);
-
-        assert!(
-            response.headers().get(HEADER_X_GEO_METRO_CODE).is_none(),
-            "should not set metro code header when metro_code is 0"
-        );
-        assert!(
-            response.headers().get(HEADER_X_GEO_CITY).is_some(),
-            "should still set city header"
-        );
-    }
-
-    #[test]
-    fn set_response_headers_omits_unavailable_partial_geo() {
-        for region in [None, Some("CA".to_owned())] {
-            let geo = GeoInfo::country_region("US", region.clone());
+    fn set_response_headers_only_emits_available_detail() {
+        let partial = |region| GeoInfo::country_region("US", region);
+        for (case, geo, region, city, continent, coordinates, metro) in [
+            (
+                "partial without region",
+                partial(None),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "partial with region",
+                partial(Some("CA".to_owned())),
+                Some("CA"),
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "otherwise complete with no region",
+                GeoInfo {
+                    region: None,
+                    ..sample_geo_info()
+                },
+                None,
+                Some("San Francisco"),
+                Some("NorthAmerica"),
+                Some("37.7749,-122.4194"),
+                Some("807"),
+            ),
+            (
+                "metro zero",
+                GeoInfo {
+                    metro_code: Some(0),
+                    ..sample_geo_info()
+                },
+                Some("CA"),
+                Some("San Francisco"),
+                Some("NorthAmerica"),
+                Some("37.7749,-122.4194"),
+                None,
+            ),
+            (
+                "zero coordinates",
+                GeoInfo {
+                    coordinates: Some(crate::platform::GeoCoordinates {
+                        latitude: 0.0,
+                        longitude: 0.0,
+                    }),
+                    ..partial(None)
+                },
+                None,
+                None,
+                None,
+                Some("0,0"),
+                None,
+            ),
+        ] {
             let mut response = build_response();
             sample_geo_info().set_response_headers(&mut response);
+
             geo.set_response_headers(&mut response);
+
             let headers = response.headers();
             assert_eq!(
                 headers[HEADER_X_GEO_COUNTRY], "US",
-                "should retain the US country header for partial geography with region {region:?}"
+                "{case}: should retain country"
             );
             assert_eq!(
                 headers[HEADER_X_GEO_INFO_AVAILABLE], "true",
-                "should mark partial US geography available with region {region:?}"
+                "{case}: should mark geo available"
             );
-            for name in [
-                HEADER_X_GEO_CITY,
-                HEADER_X_GEO_CONTINENT,
-                HEADER_X_GEO_COORDINATES,
-                HEADER_X_GEO_METRO_CODE,
+            for (name, expected) in [
+                (HEADER_X_GEO_REGION, region),
+                (HEADER_X_GEO_CITY, city),
+                (HEADER_X_GEO_CONTINENT, continent),
+                (HEADER_X_GEO_COORDINATES, coordinates),
+                (HEADER_X_GEO_METRO_CODE, metro),
             ] {
-                assert!(
-                    !headers.contains_key(name),
-                    "should remove unavailable detail headers from partial US geography with region {region:?}"
+                assert_eq!(
+                    headers
+                        .get(&name)
+                        .map(|value| value.to_str().expect("should be valid header")),
+                    expected,
+                    "{case}: should emit {name} only when available"
                 );
             }
-            assert_eq!(
-                headers
-                    .get(HEADER_X_GEO_REGION)
-                    .map(|value| value.to_str().expect("should be valid header")),
-                region.as_deref(),
-                "should emit only the supplied region for partial US geography with region {region:?}"
-            );
         }
-    }
-
-    #[test]
-    fn set_response_headers_preserves_supplied_zero_coordinates() {
-        let mut geo = GeoInfo::country_region("US", None);
-        geo.coordinates = Some(crate::platform::GeoCoordinates {
-            latitude: 0.0,
-            longitude: 0.0,
-        });
-        let mut response = build_response();
-        geo.set_response_headers(&mut response);
-        assert_eq!(
-            response.headers()[HEADER_X_GEO_COORDINATES],
-            "0,0",
-            "should emit a supplied zero coordinate pair rather than treat it as unavailable"
-        );
-    }
-
-    #[test]
-    fn is_gdpr_country_detects_eu_members() {
-        assert!(is_gdpr_country("DE"), "Germany is EU");
-        assert!(is_gdpr_country("FR"), "France is EU");
-        assert!(is_gdpr_country("IT"), "Italy is EU");
-    }
-
-    #[test]
-    fn is_gdpr_country_detects_eea_and_uk() {
-        assert!(is_gdpr_country("NO"), "Norway is EEA");
-        assert!(is_gdpr_country("IS"), "Iceland is EEA");
-        assert!(is_gdpr_country("GB"), "UK has UK GDPR");
-    }
-
-    #[test]
-    fn is_gdpr_country_rejects_non_gdpr() {
-        assert!(!is_gdpr_country("US"), "US is not GDPR");
-        assert!(!is_gdpr_country("CN"), "China is not GDPR");
-        assert!(!is_gdpr_country("BR"), "Brazil is not GDPR");
-    }
-
-    #[test]
-    fn is_gdpr_country_is_case_insensitive() {
-        assert!(is_gdpr_country("de"), "lowercase should match");
-        assert!(is_gdpr_country("De"), "mixed case should match");
-    }
-
-    #[test]
-    fn is_gdpr_country_handles_empty_and_unknown() {
-        assert!(!is_gdpr_country(""), "empty string is not GDPR");
-        assert!(!is_gdpr_country("XX"), "unknown code is not GDPR");
-    }
-
-    #[test]
-    fn set_response_headers_omits_region_when_none() {
-        let geo = GeoInfo {
-            region: None,
-            ..sample_geo_info()
-        };
-        let mut response = build_response();
-
-        geo.set_response_headers(&mut response);
-
-        assert!(
-            response.headers().get(HEADER_X_GEO_REGION).is_none(),
-            "should not set region header when region is None"
-        );
-        assert!(
-            response.headers().get(HEADER_X_GEO_CITY).is_some(),
-            "should still set city header"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(HEADER_X_GEO_INFO_AVAILABLE)
-                .expect("should have info available header")
-                .to_str()
-                .expect("should be valid str"),
-            "true",
-            "should still set geo info available to true"
-        );
     }
 }
