@@ -166,33 +166,6 @@ fn assert_route_registered(method: &str, path: &str) {
     );
 }
 
-/// Build a router from explicit test settings so routes resolve to their real
-/// handlers. The settings baked into the binary carry placeholder secrets that
-/// `get_settings()` rejects, which would otherwise fail startup.
-fn make_router() -> RouterService {
-    let settings = trusted_server_core::settings::Settings::from_toml(
-        r#"
-            [[handlers]]
-            path = "^/_ts/admin"
-            username = "admin"
-            password = "admin-pass"
-
-            [publisher]
-            domain = "test-publisher.example.com"
-            cookie_domain = ".test-publisher.example.com"
-            origin_url = "https://origin.test-publisher.example.com"
-            proxy_secret = "integration-test-proxy-secret"
-
-            [ec]
-            passphrase = "test-secret-key-32-bytes-minimum"
-        "#,
-    )
-    .expect("should parse route test settings");
-
-    TrustedServerApp::routes_with_settings(settings)
-        .expect("should build router from test settings")
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn routes_serve_the_failure_router_without_a_worker_config() {
     // Host targets have no Worker config binding, so startup fails and
@@ -359,78 +332,44 @@ async fn canonical_method_not_allowed_carries_allow_and_x_ts_version() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finalize_middleware_injects_geo_header() {
-    // The X-Geo-Info-Available header is injected by FinalizeResponseMiddleware.
-    // Its absence on any response means the middleware was not wired.
-    let router = test_router();
-
-    let req = request_builder()
-        .method("GET")
-        .uri("/.well-known/trusted-server.json")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-
-    assert!(
-        resp.headers().contains_key("x-geo-info-available"),
-        "FinalizeResponseMiddleware must inject X-Geo-Info-Available on every response"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auth_middleware_runs_in_chain_for_protected_routes() {
-    // Verifies that AuthMiddleware is wired by asserting the 401 + WWW-Authenticate
-    // challenge on a protected route (/_ts/admin/keys/rotate). Only AuthMiddleware
-    // short-circuits with this response — FinalizeResponseMiddleware alone would not.
-    let router = test_router();
-
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "AuthMiddleware must short-circuit with 401 on protected routes without credentials"
-    );
-    assert!(
-        resp.headers().contains_key("www-authenticate"),
-        "AuthMiddleware must include WWW-Authenticate on 401 responses"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_admin_aliases_denied_locally_not_proxied_to_publisher() {
-    // Regression for the credential-leak finding: the production basic-auth regex
-    // `^/_ts/admin` does not match `/admin/keys/*`, so those aliases are not
-    // auth-gated. Any publisher-fallback method carrying an `Authorization`
-    // header must be denied locally with 404, never proxied to the publisher
-    // origin (which would leak the admin credentials and key body). A
-    // publisher-fallback proxy without a backend would surface as a 5xx, so 404
-    // proves the local deny ran.
-    for path in ["/admin/keys/rotate", "/admin/keys/deactivate"] {
-        for method in LEGACY_ADMIN_DENY_METHODS {
-            let router = test_router();
-            let req = request_builder()
-                .method(*method)
-                .uri(path)
-                .header("authorization", "Basic YWRtaW46YWRtaW4tcGFzcw==")
-                .header("content-type", "application/json")
-                .body(edgezero_core::body::Body::from("{\"key_id\":\"leak-me\"}"))
-                .expect("should build authorized legacy-alias request");
+    let router = test_router();
+    let origin = ScriptedHttpClient::forbidding();
 
-            let resp = route(router, req).await;
+    for path in ["/admin/keys/rotate", "/admin/keys/deactivate"] {
+        let cases = LEGACY_ADMIN_DENY_METHODS
+            .iter()
+            .copied()
+            .map(|method| {
+                (
+                    "authorized",
+                    method,
+                    Some("Basic YWRtaW46YWRtaW4tcGFzcw=="),
+                    r#"{"key_id":"example"}"#,
+                )
+            })
+            .chain([("no credentials", "POST", None, "{}")]);
+        for (case, method, authorization, body) in cases {
+            let mut request = request_builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json");
+            if let Some(authorization) = authorization {
+                request = request.header("authorization", authorization);
+            }
+            let request = request
+                .body(Body::from(body))
+                .expect("should build alias request");
+            let response = route_to_origin(router.clone(), request, &origin).await;
 
             assert_eq!(
-                resp.status().as_u16(),
-                404,
-                "legacy {method} {path} with Authorization must be denied locally (404), not proxied to publisher"
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{case} {method} {path}: should deny the alias locally"
+            );
+            assert!(
+                origin.requests().is_empty(),
+                "{case} {method} {path}: should not reach the publisher"
             );
         }
     }
@@ -441,55 +380,57 @@ async fn legacy_admin_aliases_denied_locally_not_proxied_to_publisher() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tsjs_route_is_routed_not_5xx() {
+async fn tsjs_route_serves_only_the_matching_hash() {
     let router = test_router();
-    let req = request_builder()
-        .method("GET")
-        .uri("/static/tsjs=0000000000000000")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    let status = resp.status().as_u16();
-    // The tsjs route is matched by the /{*rest} catch-all. The handler returns 404
-    // for an unknown hash — that is correct application behaviour, not a routing miss.
-    assert!(status < 500, "tsjs route must not 5xx: got {status}");
-}
+    let origin = ScriptedHttpClient::forbidding();
+    let matching_src = trusted_server_core::tsjs::tsjs_script_src(&["creative"]);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tsjs_route_emits_cloudflare_cache_header_for_matching_hash() {
-    let router = test_router();
-    let src = trusted_server_core::tsjs::tsjs_script_src(&["creative"]);
-    let req = request_builder()
-        .method("GET")
-        .uri(src)
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-
-    assert_eq!(
-        resp.status().as_u16(),
-        200,
-        "matching TSJS hash should serve OK"
-    );
-    assert_eq!(
-        resp.headers()
-            .get("cache-control")
-            .and_then(|value| value.to_str().ok()),
-        Some("public, max-age=31536000, immutable"),
-        "browser cache policy should be immutable for matching TSJS hash"
-    );
-    assert_eq!(
-        resp.headers()
-            .get("cloudflare-cdn-cache-control")
-            .and_then(|value| value.to_str().ok()),
-        Some("max-age=31536000"),
-        "Cloudflare adapter should emit the Cloudflare-specific edge header"
-    );
-    assert!(
-        resp.headers().get("surrogate-control").is_none(),
-        "Cloudflare adapter must not emit Fastly Surrogate-Control"
-    );
+    for (case, src, matches) in [
+        ("matching hash", matching_src.as_str(), true),
+        ("unknown hash", "/static/tsjs=0000000000000000", false),
+    ] {
+        let request = request_builder()
+            .method("GET")
+            .uri(src)
+            .body(Body::empty())
+            .expect("should build TSJS request");
+        let resp = route_to_origin(router.clone(), request, &origin).await;
+        if matches {
+            assert_eq!(
+                resp.status().as_u16(),
+                200,
+                "{case}: matching TSJS hash should serve OK"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("cache-control")
+                    .and_then(|value| value.to_str().ok()),
+                Some("public, max-age=31536000, immutable"),
+                "{case}: browser cache policy should be immutable for matching TSJS hash"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("cloudflare-cdn-cache-control")
+                    .and_then(|value| value.to_str().ok()),
+                Some("max-age=31536000"),
+                "{case}: Cloudflare adapter should emit the Cloudflare-specific edge header"
+            );
+            assert!(
+                resp.headers().get("surrogate-control").is_none(),
+                "{case}: Cloudflare adapter must not emit Fastly Surrogate-Control"
+            );
+        } else {
+            assert_eq!(
+                resp.status().as_u16(),
+                404,
+                "{case}: should reject an unknown hash"
+            );
+        }
+        assert!(
+            origin.requests().is_empty(),
+            "{case}: should not reach the publisher"
+        );
+    }
 }
 
 /// Verify that every expected explicit route is registered in the route table.
@@ -609,22 +550,6 @@ async fn authenticated_admin_ec_routes_return_501() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_ec_route_without_credentials_returns_401() {
-    let req = request_builder()
-        .method("GET")
-        .uri("/_ts/admin/ec")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build unauthenticated admin EC request");
-    let resp = route(test_router(), req).await;
-
-    assert_eq!(resp.status().as_u16(), 401);
-    assert!(
-        resp.headers().contains_key("www-authenticate"),
-        "admin EC 401 should include the Basic authentication challenge"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_admin_eids_route_returns_200() {
     // The EIDs echo is pure request inspection (no KV), so this adapter
     // serves the real handler.
@@ -727,71 +652,63 @@ async fn authenticated_admin_diagnostic_fallback_is_denied_locally() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_without_credentials_returns_401() {
+async fn protected_admin_routes_reject_missing_or_wrong_credentials() {
+    let incorrect = "Basic YWRtaW46d3JvbmctcGFzc3dvcmQ=";
     let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin route must return 401 without credentials"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_without_credentials_includes_www_authenticate_header() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "should be 401 before checking header"
-    );
-    assert!(
-        resp.headers().contains_key("www-authenticate"),
-        "401 response must include WWW-Authenticate header"
-    );
-    let www_auth = resp
-        .headers()
-        .get("www-authenticate")
-        .expect("should have www-authenticate header")
-        .to_str()
-        .expect("should be valid UTF-8");
-    assert!(
-        www_auth.starts_with("Basic realm="),
-        "WWW-Authenticate must be Basic scheme, got: {www_auth}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_with_wrong_credentials_returns_401() {
-    use base64::Engine as _;
-    let creds = base64::engine::general_purpose::STANDARD.encode("admin:wrong-password");
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Basic {creds}"))
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin route must reject wrong credentials with 401"
-    );
+    let origin = ScriptedHttpClient::forbidding();
+    for (case, method, path, body, credentials) in [
+        (
+            "no rotate credentials",
+            "POST",
+            "/_ts/admin/keys/rotate",
+            Some("{}"),
+            None,
+        ),
+        (
+            "wrong rotate credentials",
+            "POST",
+            "/_ts/admin/keys/rotate",
+            Some("{}"),
+            Some(incorrect),
+        ),
+        (
+            "no deactivate credentials",
+            "POST",
+            "/_ts/admin/keys/deactivate",
+            Some(r#"{"keyId":"test-key"}"#),
+            None,
+        ),
+        ("no EC credentials", "GET", "/_ts/admin/ec", None, None),
+    ] {
+        let mut request = request_builder().method(method).uri(path);
+        if let Some(credentials) = credentials {
+            request = request.header("authorization", credentials);
+        }
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        let request = request
+            .body(Body::from(body.unwrap_or_default()))
+            .expect("should build admin request");
+        let response = route_to_origin(router.clone(), request, &origin).await;
+        assert_eq!(
+            response.status().as_u16(),
+            401,
+            "{case}: should reject the admin request"
+        );
+        let challenge = response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|value| value.to_str().ok());
+        assert!(
+            challenge.is_some_and(|value| value.starts_with("Basic realm=")),
+            "{case}: should issue a Basic challenge, got {challenge:?}"
+        );
+        assert!(
+            origin.requests().is_empty(),
+            "{case}: should not reach the publisher"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -803,6 +720,13 @@ async fn discovery_endpoint_does_not_require_auth() {
         .body(edgezero_core::body::Body::empty())
         .expect("should build request");
     let resp = route(router, req).await;
+    assert_eq!(
+        resp.headers()
+            .get("x-geo-info-available")
+            .and_then(|value| value.to_str().ok()),
+        Some("false"),
+        "finalize middleware should report geo unavailable on discovery"
+    );
     assert_ne!(
         resp.status().as_u16(),
         401,
@@ -824,110 +748,6 @@ async fn auction_endpoint_does_not_require_auth() {
         resp.status().as_u16(),
         401,
         "/auction must not apply admin basic-auth gate"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Admin key route full path coverage
-// ---------------------------------------------------------------------------
-
-// Exercises the auth-fail path with a realistic key body (complements the
-// generic `admin_route_without_credentials_returns_401` above).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_rotate_key_auth_fail_returns_401() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from(r#"{"keyId":"test-key"}"#))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin/keys/rotate without credentials must return 401"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_deactivate_key_auth_fail_returns_401() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/deactivate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from(r#"{"keyId":"test-key"}"#))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin/keys/deactivate without credentials must return 401"
-    );
-}
-
-#[tokio::test]
-async fn legacy_admin_rotate_alias_returns_404() {
-    // The legacy non-`/_ts` alias is denied locally rather than routed to the
-    // admin handler or publisher fallback.
-    let router = make_router();
-
-    let req = request_builder()
-        .method("POST")
-        .uri("/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-
-    assert_eq!(
-        resp.status().as_u16(),
-        404,
-        "legacy admin key rotation alias must return local 404"
-    );
-}
-
-#[tokio::test]
-async fn legacy_admin_deactivate_alias_returns_404() {
-    let router = make_router();
-
-    let req = request_builder()
-        .method("POST")
-        .uri("/admin/keys/deactivate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-
-    assert_eq!(
-        resp.status().as_u16(),
-        404,
-        "legacy admin key deactivation alias must return local 404"
-    );
-}
-
-#[tokio::test]
-async fn tsjs_route_prefix_is_handled_not_5xx() {
-    // `/static/tsjs=` is a GET catch-all path. The handler returns 404 for an
-    // unknown hash, which is correct application behavior (not a routing 404).
-    // This verifies the handler is reached without a 5xx/panic.
-    let router = make_router();
-
-    let req = request_builder()
-        .method("GET")
-        .uri("/static/tsjs=0000000000000000")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-    let status = resp.status().as_u16();
-
-    assert!(
-        status < 500,
-        "tsjs catch-all handler must not return 5xx: got {status}"
     );
 }
 
@@ -1203,64 +1023,67 @@ async fn processed_output_keeps_its_own_bound_cloudflare() {
     .await;
 }
 
-/// Serves `path` from a gzip origin to a client that sends no `Accept-Encoding`.
-async fn fetch_gzip_origin(path: &str, content_type: &str, body: &[u8]) -> (Response, Vec<u8>) {
-    let origin = ScriptedHttpClient::new(&TestClock::new());
-    origin.respond_to(
-        Method::GET,
-        &format!("{ORIGIN}{path}"),
-        gzip_origin_reply(content_type, body),
-    );
-    let request = publisher_get(path);
-    assert!(
-        !request.headers().contains_key(header::ACCEPT_ENCODING),
-        "should send no Accept-Encoding"
-    );
-    let mut response = route_to_origin(test_router(), request, &origin).await;
-    let served = std::mem::replace(response.body_mut(), Body::empty())
-        .into_bytes()
-        .expect("should buffer the served body");
-    (response, served.to_vec())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gzip_origin_html_reaches_a_client_without_accept_encoding_as_identity_cloudflare() {
+async fn gzip_origin_reaches_clients_without_accept_encoding_as_identity() {
+    let router = test_router();
     let page = b"<html><head><title>Example</title></head><body><p>example</p></body></html>";
-
-    let (response, served) =
-        fetch_gzip_origin("/gzip-page", "text/html; charset=utf-8", page).await;
-
-    assert_eq!(
+    for (case, path, mime, body, html) in [
         (
-            response.status(),
-            response.headers().get(header::CONTENT_ENCODING)
+            "processed HTML",
+            "/gzip-page",
+            "text/html; charset=utf-8",
+            page.as_slice(),
+            true,
         ),
-        (StatusCode::OK, None),
-        "should serve the processed page as identity"
-    );
-    let html = String::from_utf8(served).expect("should serve UTF-8 HTML");
-    assert!(
-        html.contains("/static/tsjs=") && html.contains("<p>example</p>"),
-        "should serve the decoded page with the TSJS tag: {html}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gzip_origin_raw_body_reaches_a_client_without_accept_encoding_as_identity_cloudflare() {
-    let bytes = b"example raw origin bytes";
-
-    let (response, served) =
-        fetch_gzip_origin("/asset.bin", "application/octet-stream", bytes).await;
-
-    assert_eq!(
         (
-            response.status(),
-            response.headers().get(header::CONTENT_ENCODING),
-            served.as_slice()
+            "raw bytes",
+            "/asset.bin",
+            "application/octet-stream",
+            b"example raw origin bytes",
+            false,
         ),
-        (StatusCode::OK, None, bytes.as_slice()),
-        "should relay the raw body decoded, as identity"
-    );
+    ] {
+        let origin = ScriptedHttpClient::new(&TestClock::new());
+        origin.respond_to(
+            Method::GET,
+            &format!("{ORIGIN}{path}"),
+            gzip_origin_reply(mime, body),
+        );
+        let request = publisher_get(path);
+        assert!(
+            !request.headers().contains_key(header::ACCEPT_ENCODING),
+            "{case}: should send no Accept-Encoding"
+        );
+
+        let response = route_to_origin(router.clone(), request, &origin).await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{case}: should relay origin success"
+        );
+        assert!(
+            response.headers().get(header::CONTENT_ENCODING).is_none(),
+            "{case}: should omit content coding"
+        );
+        let served = response
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the served body");
+        if html {
+            let html = std::str::from_utf8(&served).expect("should serve UTF-8 HTML");
+            assert!(
+                html.contains("/static/tsjs=") && html.contains("<p>example</p>"),
+                "{case}: should retain content and inject TSJS: {html}"
+            );
+        } else {
+            assert_eq!(
+                served.as_ref(),
+                body,
+                "{case}: should relay raw decoded bytes"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1336,76 +1159,89 @@ async fn scripted_origin_receives_publisher_fallback_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identify_and_batch_sync_answer_501_locally_without_record_store() {
+async fn partner_routes_answer_locally_without_record_store() {
+    let router = test_router();
     let origin = ScriptedHttpClient::forbidding();
 
-    let identify = route_to_origin(
-        test_router(),
-        partner_api_request(Method::GET, "/_ts/api/v1/identify"),
-        &origin,
-    )
-    .await;
-    let preflight = route_to_origin(
-        test_router(),
-        partner_api_request(Method::OPTIONS, "/_ts/api/v1/identify"),
-        &origin,
-    )
-    .await;
-    let batch_sync = route_to_origin(
-        test_router(),
-        partner_api_request(Method::POST, "/_ts/api/v1/batch-sync"),
-        &origin,
-    )
-    .await;
+    for (method, path, expected) in [
+        (
+            Method::GET,
+            "/_ts/api/v1/identify",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (Method::OPTIONS, "/_ts/api/v1/identify", StatusCode::OK),
+        (
+            Method::POST,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            Method::HEAD,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::POST,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PUT,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PATCH,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::DELETE,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::GET,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::HEAD,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::OPTIONS,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PUT,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PATCH,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::DELETE,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ] {
+        let request = partner_api_request(method.clone(), path);
+        let status = route_to_origin(router.clone(), request, &origin)
+            .await
+            .status();
 
-    assert_eq!(
-        identify.status(),
-        StatusCode::NOT_IMPLEMENTED,
-        "identify should answer 501 locally"
-    );
-    assert_eq!(
-        preflight.status(),
-        StatusCode::OK,
-        "identify preflight should answer locally"
-    );
-    assert_eq!(
-        batch_sync.status(),
-        StatusCode::NOT_IMPLEMENTED,
-        "batch sync should answer 501 locally"
-    );
-    origin.assert_no_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identify_and_batch_sync_answer_other_methods_405_locally() {
-    let origin = ScriptedHttpClient::forbidding();
-    let cases = [
-        (Method::HEAD, "/_ts/api/v1/identify"),
-        (Method::POST, "/_ts/api/v1/identify"),
-        (Method::PUT, "/_ts/api/v1/identify"),
-        (Method::PATCH, "/_ts/api/v1/identify"),
-        (Method::DELETE, "/_ts/api/v1/identify"),
-        (Method::GET, "/_ts/api/v1/batch-sync"),
-        (Method::HEAD, "/_ts/api/v1/batch-sync"),
-        (Method::OPTIONS, "/_ts/api/v1/batch-sync"),
-        (Method::PUT, "/_ts/api/v1/batch-sync"),
-        (Method::PATCH, "/_ts/api/v1/batch-sync"),
-        (Method::DELETE, "/_ts/api/v1/batch-sync"),
-    ];
-
-    let mut statuses = Vec::new();
-    for (method, path) in cases.clone() {
-        let response =
-            route_to_origin(test_router(), partner_api_request(method, path), &origin).await;
-        statuses.push(response.status());
+        assert_eq!(status, expected, "{method} {path}: should answer locally");
+        assert!(
+            origin.requests().is_empty(),
+            "{method} {path}: should not contact the publisher"
+        );
     }
-
-    assert_eq!(
-        statuses,
-        vec![StatusCode::METHOD_NOT_ALLOWED; cases.len()],
-        "should answer every other method on the partner API paths with 405: {cases:?}"
-    );
-    origin.assert_no_requests();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
