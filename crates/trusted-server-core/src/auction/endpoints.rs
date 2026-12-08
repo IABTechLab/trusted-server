@@ -2375,12 +2375,15 @@ mod tests {
     const FLOOR_PBS_ENDPOINT: &str = "https://pbs.example.com/openrtb2/auction";
     const FLOOR_APS_ENDPOINT: &str = "https://aps.example.com/e/pb/bid";
 
-    /// Runs `/auction` for one ad unit with `bidfloor` against Prebid Server and
-    /// APS providers. Prebid Server answers with a 0.50 bid and APS with no bid.
+    /// Runs `/auction` for one ad unit carrying `floor_fields` against Prebid
+    /// Server and APS providers. Prebid Server answers with a 0.50 bid and APS
+    /// with no bid.
     ///
     /// Returns the `/auction` response body and each provider's request body,
     /// keyed by endpoint.
-    async fn run_floored_auction(bidfloor: Option<f64>) -> (JsonValue, HashMap<String, JsonValue>) {
+    async fn run_floored_auction(
+        floor_fields: &JsonValue,
+    ) -> (JsonValue, HashMap<String, JsonValue>) {
         let settings_toml = format!(
             "{}\n[auction]\nenabled = true\n\n\
              [auction.providers.pbs-main]\nprotocol = \"openrtb-2.6\"\nprofile = \"prebid-server\"\nendpoint = \"{FLOOR_PBS_ENDPOINT}\"\nrouting = \"explicit\"\n\n\
@@ -2430,9 +2433,11 @@ mod tests {
                 "params": {"bidderParams": {"example-bidder": {"placementId": 1}}}
             }]
         });
-        if let Some(bidfloor) = bidfloor {
-            unit["bidfloor"] = json!(bidfloor);
-            unit["bidfloorcur"] = json!("USD");
+        for (key, value) in floor_fields
+            .as_object()
+            .expect("should pass floor fields as an object")
+        {
+            unit[key] = value.clone();
         }
         let request = Request::builder()
             .method("POST")
@@ -2486,7 +2491,8 @@ mod tests {
 
     #[tokio::test]
     async fn auction_body_floor_reaches_pbs_and_aps_and_drops_a_lower_winner() {
-        let (response, provider_bodies) = run_floored_auction(Some(1.0)).await;
+        let (response, provider_bodies) =
+            run_floored_auction(&json!({"bidfloor": 1.0, "bidfloorcur": "USD"})).await;
 
         for endpoint in [FLOOR_PBS_ENDPOINT, FLOOR_APS_ENDPOINT] {
             let imp = &provider_bodies
@@ -2511,23 +2517,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auction_body_without_floor_sends_no_bidfloor_and_keeps_the_winner() {
-        let (response, provider_bodies) = run_floored_auction(None).await;
+    async fn auction_body_without_usable_floor_sends_no_bidfloor_and_keeps_the_winner() {
+        // A missing floor, and floors of the wrong JSON type, which cost only
+        // the floor and not the impression.
+        for floor_fields in [
+            json!({}),
+            json!({"bidfloor": "1.0", "bidfloorcur": "USD"}),
+            json!({"bidfloor": 1.0, "bidfloorcur": 840}),
+        ] {
+            let (response, provider_bodies) = run_floored_auction(&floor_fields).await;
 
-        for endpoint in [FLOOR_PBS_ENDPOINT, FLOOR_APS_ENDPOINT] {
-            let imp = &provider_bodies
-                .get(endpoint)
-                .unwrap_or_else(|| panic!("should send a bid request to {endpoint}"))["imp"][0];
-            assert!(
-                imp.get("bidfloor").is_none() && imp.get("bidfloorcur").is_none(),
-                "should send no floor to {endpoint}: {imp}"
+            for endpoint in [FLOOR_PBS_ENDPOINT, FLOOR_APS_ENDPOINT] {
+                let imp = &provider_bodies.get(endpoint).unwrap_or_else(|| {
+                    panic!("should send a bid request to {endpoint} for {floor_fields}")
+                })["imp"][0];
+                assert!(
+                    imp.get("bidfloor").is_none() && imp.get("bidfloorcur").is_none(),
+                    "should send no floor to {endpoint} for {floor_fields}: {imp}"
+                );
+            }
+            assert_eq!(
+                delivered_prices(&response),
+                vec![0.5],
+                "should deliver the 0.50 winner for {floor_fields}: {response}"
             );
         }
-        assert_eq!(
-            delivered_prices(&response),
-            vec![0.5],
-            "should deliver the 0.50 winner without a floor: {response}"
-        );
     }
 
     #[tokio::test]

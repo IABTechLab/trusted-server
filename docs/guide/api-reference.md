@@ -255,14 +255,17 @@ from it. See [Route availability](#route-availability).
 }
 ```
 
-`bidfloor` and `bidfloorcur` are optional. A `bidfloor` that is finite, `>= 0`
-and in USD becomes the slot floor: providers receive it as `imp.bidfloor` with
-`bidfloorcur: "USD"`, and winning bids below it are dropped. An absent
-`bidfloorcur` means USD. A negative, NaN, infinite or non-USD floor is ignored
-with a debug log, and the unit is auctioned without one. A `bidfloor` that
-isn't a JSON number, or a `bidfloorcur` that isn't a string, fails parsing like
-any other malformed field. `/auction` doesn't apply the `floor_price` of a
-configured slot with the same ID. See
+`bidfloor` and `bidfloorcur` are optional. A `bidfloor` that is a JSON number,
+`>= 0` and in USD becomes the slot floor: providers receive it as
+`imp.bidfloor` with `bidfloorcur: "USD"`, and winning bids below it are
+dropped. An absent or `null` `bidfloorcur` means USD, and a `null` `bidfloor`
+means no floor. Any other floor is ignored with a debug log, and the unit is
+auctioned without one: a negative `bidfloor`, one that isn't a JSON number
+(such as the string `"1.0"`, a boolean or an object), a currency other than
+`"USD"`, or a `bidfloorcur` that isn't a string. A bad floor never rejects the
+request. JSON can't carry NaN or infinity, and a number too large for a 64-bit
+float, such as `1e400`, fails JSON parsing anywhere in the body. `/auction`
+doesn't apply the `floor_price` of a configured slot with the same ID. See
 [Floor Prices](/guide/auction-orchestration#floor-prices).
 
 **Example:**

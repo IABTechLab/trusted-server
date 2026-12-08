@@ -450,6 +450,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn is_valid_floor_price_accepts_only_finite_nonnegative_values() {
+        for floor in [0.0, 0.01, 1.0, 1_000.0] {
+            assert!(is_valid_floor_price(floor), "should accept floor {floor}");
+        }
+        for floor in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!is_valid_floor_price(floor), "should reject floor {floor}");
+        }
+    }
+
+    #[test]
     fn auction_user_carries_ec_only_when_eid_consent_allows_it() {
         let cases = [
             (

@@ -1123,10 +1123,11 @@ orchestrator enforces it after winner selection:
 | Any path                                                 | A bidder's own floor param inside its bidder params                           | No. Forwarded to that bidder only, as a param         |
 | Browser bidders (`client_side_bidders`, unowned demand)  | The publisher's Prebid.js floors                                              | Not applicable. Prebid.js applies them in the browser |
 
-`/auction` applies an ad unit's `bidfloor` only when it is finite, `>= 0`, and
-in USD. An absent `bidfloorcur` means USD, as in OpenRTB. A negative, NaN,
-infinite, or non-USD floor is ignored with a debug log, and the unit is still
-auctioned without a floor; the request is not rejected. See the
+`/auction` applies an ad unit's `bidfloor` only when it is a JSON number,
+`>= 0`, and in USD. An absent `bidfloorcur` means USD, as in OpenRTB. A
+negative or non-USD floor, a `bidfloor` that isn't a number, or a
+`bidfloorcur` that isn't a string is ignored with a debug log, and the unit is
+still auctioned without a floor; the request is not rejected. See the
 [`/auction` request body](/guide/api-reference#post-auction).
 
 The Prebid shim computes floors for the `trustedServer` bidder, because it folds

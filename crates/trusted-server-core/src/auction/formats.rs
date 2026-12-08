@@ -70,30 +70,47 @@ pub struct AdUnit {
     pub bids: Option<Vec<BidConfig>>,
     /// Minimum CPM for this unit, which becomes [`AdSlot::floor_price`].
     ///
-    /// Applied only when finite, `>= 0`, and priced in USD. Any other floor
-    /// is ignored with a debug log, and the unit is auctioned without one.
+    /// Applied only when it is a JSON number that is finite, `>= 0`, and
+    /// priced in USD. Any other value is ignored with a debug log, and the unit
+    /// is auctioned without a floor. It is kept as raw JSON so that a floor of
+    /// the wrong type costs the floor, not the request. `null` means no floor.
     #[serde(default)]
-    pub bidfloor: Option<f64>,
-    /// Currency of [`bidfloor`](Self::bidfloor). Absent means USD, as in
-    /// `OpenRTB`; any other currency makes the floor ignored.
+    pub bidfloor: Option<JsonValue>,
+    /// Currency of [`bidfloor`](Self::bidfloor). Absent or `null` means USD,
+    /// as in `OpenRTB`. Any value other than the string `"USD"` makes the floor
+    /// ignored.
     #[serde(default)]
-    pub bidfloorcur: Option<String>,
+    pub bidfloorcur: Option<JsonValue>,
 }
 
 impl AdUnit {
     /// Returns the unit's floor when it is a usable USD amount.
     fn floor_price(&self) -> Option<f64> {
-        let floor = self.bidfloor?;
-        if self
-            .bidfloorcur
-            .as_deref()
-            .is_some_and(|currency| currency != FLOOR_CURRENCY)
-        {
+        let floor = self.bidfloor.as_ref().filter(|value| !value.is_null())?;
+        let Some(floor) = floor.as_f64() else {
             log::debug!(
-                "Auction ad unit '{}': ignoring floor in a currency other than {FLOOR_CURRENCY}",
+                "Auction ad unit '{}': ignoring bidfloor that is not a JSON number",
                 self.code
             );
             return None;
+        };
+        match &self.bidfloorcur {
+            None | Some(JsonValue::Null) => {}
+            Some(JsonValue::String(currency)) if currency == FLOOR_CURRENCY => {}
+            Some(JsonValue::String(_)) => {
+                log::debug!(
+                    "Auction ad unit '{}': ignoring floor in a currency other than {FLOOR_CURRENCY}",
+                    self.code
+                );
+                return None;
+            }
+            Some(_) => {
+                log::debug!(
+                    "Auction ad unit '{}': ignoring floor with a bidfloorcur that is not a string",
+                    self.code
+                );
+                return None;
+            }
         }
         if !is_valid_floor_price(floor) {
             log::debug!(
@@ -1073,42 +1090,40 @@ mod tests {
         );
     }
 
-    fn floored_banner_body(bidfloor: Option<f64>, bidfloorcur: Option<&str>) -> AdRequest {
-        let mut body = make_banner_body(None);
-        body.ad_units[0].bidfloor = bidfloor;
-        body.ad_units[0].bidfloorcur = bidfloorcur.map(str::to_string);
-        body
+    /// Deserializes a one-unit `/auction` body whose unit also carries `floor_fields`.
+    fn floored_wire_body(floor_fields: &JsonValue) -> AdRequest {
+        let mut unit = json!({
+            "code": "div-gpt-top",
+            "mediaTypes": { "banner": { "sizes": [[300, 250]] } },
+            "bids": [{ "bidder": "trustedServer", "params": {} }]
+        });
+        for (key, value) in floor_fields
+            .as_object()
+            .expect("should pass floor fields as an object")
+        {
+            unit[key] = value.clone();
+        }
+        serde_json::from_value(json!({ "adUnits": [unit] }))
+            .expect("should deserialize any floor field types")
     }
 
     #[test]
     fn convert_tsjs_to_auction_request_maps_valid_floor_to_floor_price() {
         let settings = make_settings();
-        let body: AdRequest = serde_json::from_value(json!({
-            "adUnits": [{
-                "code": "div-gpt-top",
-                "mediaTypes": { "banner": { "sizes": [[300, 250]] } },
-                "bids": [{ "bidder": "trustedServer", "params": {} }],
-                "bidfloor": 1.25,
-                "bidfloorcur": "USD"
-            }]
-        }))
-        .expect("should deserialize a floored ad unit");
+        for (floor_fields, expected) in [
+            (json!({ "bidfloor": 1.25, "bidfloorcur": "USD" }), 1.25),
+            (json!({ "bidfloor": 0.5 }), 0.5),
+            (json!({ "bidfloor": 2, "bidfloorcur": null }), 2.0),
+            (json!({ "bidfloor": 0.0, "bidfloorcur": "USD" }), 0.0),
+        ] {
+            let body = floored_wire_body(&floor_fields);
 
-        let auction_request = convert_body_to_auction_request(&body, &settings);
-
-        assert_eq!(
-            auction_request.slots[0].floor_price,
-            Some(1.25),
-            "should map the ad unit floor to the slot floor price"
-        );
-
-        for (bidfloor, bidfloorcur) in [(0.5, None), (0.0, Some("USD"))] {
-            let body = floored_banner_body(Some(bidfloor), bidfloorcur);
             let auction_request = convert_body_to_auction_request(&body, &settings);
+
             assert_eq!(
                 auction_request.slots[0].floor_price,
-                Some(bidfloor),
-                "should accept floor {bidfloor} with currency {bidfloorcur:?}"
+                Some(expected),
+                "should map {floor_fields} to the slot floor price"
             );
         }
     }
@@ -1116,26 +1131,44 @@ mod tests {
     #[test]
     fn convert_tsjs_to_auction_request_ignores_invalid_floors() {
         let settings = make_settings();
-        for (bidfloor, bidfloorcur, expected_log) in [
-            (-0.01, Some("USD"), "not a finite value >= 0"),
-            (f64::NAN, Some("USD"), "not a finite value >= 0"),
-            (f64::INFINITY, None, "not a finite value >= 0"),
-            (f64::NEG_INFINITY, None, "not a finite value >= 0"),
-            (1.0, Some("EUR"), "currency other than USD"),
+        for (floor_fields, expected_log) in [
+            (
+                json!({ "bidfloor": -0.01, "bidfloorcur": "USD" }),
+                "not a finite value >= 0",
+            ),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": "EUR" }),
+                "currency other than USD",
+            ),
+            (
+                json!({ "bidfloor": "1.0", "bidfloorcur": "USD" }),
+                "not a JSON number",
+            ),
+            (json!({ "bidfloor": true }), "not a JSON number"),
+            (json!({ "bidfloor": { "floor": 1.0 } }), "not a JSON number"),
+            (json!({ "bidfloor": [1.0] }), "not a JSON number"),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": 840 }),
+                "bidfloorcur that is not a string",
+            ),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": ["USD"] }),
+                "bidfloorcur that is not a string",
+            ),
         ] {
             let records = RecordCapture::start();
-            let body = floored_banner_body(Some(bidfloor), bidfloorcur);
+            let body = floored_wire_body(&floor_fields);
 
             let auction_request = convert_body_to_auction_request(&body, &settings);
 
             assert_eq!(
                 auction_request.slots.len(),
                 1,
-                "should still auction the unit with floor {bidfloor} {bidfloorcur:?}"
+                "should still auction the unit with {floor_fields}"
             );
             assert_eq!(
                 auction_request.slots[0].floor_price, None,
-                "should ignore floor {bidfloor} {bidfloorcur:?}"
+                "should ignore the floor in {floor_fields}"
             );
             assert!(
                 records
@@ -1144,7 +1177,7 @@ mod tests {
                     .any(|record| record.level == log::Level::Debug
                         && record.message.contains("div-gpt-top")
                         && record.message.contains(expected_log)),
-                "should log the ignored floor {bidfloor} {bidfloorcur:?} at debug"
+                "should log the ignored floor in {floor_fields} at debug"
             );
         }
     }
@@ -1152,17 +1185,43 @@ mod tests {
     #[test]
     fn convert_tsjs_to_auction_request_leaves_floor_unset_without_bidfloor() {
         let settings = make_settings();
-        for body in [
-            make_banner_body(None),
-            floored_banner_body(None, Some("USD")),
+        for floor_fields in [
+            json!({}),
+            json!({ "bidfloor": null }),
+            json!({ "bidfloorcur": "USD" }),
         ] {
+            let records = RecordCapture::start();
+            let body = floored_wire_body(&floor_fields);
+
             let auction_request = convert_body_to_auction_request(&body, &settings);
 
             assert_eq!(
                 auction_request.slots[0].floor_price, None,
-                "should leave the slot floor unset without a bidfloor"
+                "should leave the slot floor unset for {floor_fields}"
+            );
+            assert!(
+                !records
+                    .take()
+                    .iter()
+                    .any(|record| record.message.contains("ignoring")),
+                "should not report an ignored floor for {floor_fields}"
             );
         }
+    }
+
+    #[test]
+    fn auction_body_rejects_a_floor_beyond_the_json_number_range() {
+        // `serde_json` rejects a number it cannot hold as `f64` while parsing,
+        // before any field type applies, as it would anywhere in the body.
+        // Browsers cannot produce one: `JSON.stringify` writes `Infinity` as `null`.
+        let result = serde_json::from_slice::<AdRequest>(
+            br#"{"adUnits":[{"code":"div-gpt-top","bidfloor":1e400}]}"#,
+        );
+
+        assert!(
+            result.is_err(),
+            "should fail JSON parsing for an out-of-range number"
+        );
     }
 
     #[test]
