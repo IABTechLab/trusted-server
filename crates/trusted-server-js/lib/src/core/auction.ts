@@ -25,6 +25,10 @@ export interface AdRequestUnit {
     banner?: { sizes: number[][] };
   };
   bids: Array<{ bidder: string; params: Record<string, unknown> }>;
+  /** Minimum CPM for the unit, as the server maps it to `imp.bidfloor`. */
+  bidfloor?: number;
+  /** Currency of {@link AdRequestUnit.bidfloor}; the server accepts only USD. */
+  bidfloorcur?: 'USD';
 }
 
 /** A user identifier within an auction-level EID entry. */
@@ -78,9 +82,15 @@ export interface AuctionBid {
  *
  * Accepts both plain tsjs `AdUnit` objects and Prebid-style `BidRequest`
  * objects (which carry `adUnitCode` instead of `code`).
+ *
+ * `floors` maps an ad unit code to a validated USD floor. A unit whose code
+ * is present gets `bidfloor` and `bidfloorcur: 'USD'`.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function buildAdRequest(units: any[], options?: { eids?: AuctionEid[] }): AdRequest {
+export function buildAdRequest(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  units: any[],
+  options?: { eids?: AuctionEid[]; floors?: ReadonlyMap<string, number> }
+): AdRequest {
   const unitMap = new Map<string, AdRequestUnit>();
 
   for (const unit of units) {
@@ -93,7 +103,13 @@ export function buildAdRequest(units: any[], options?: { eids?: AuctionEid[] }):
           sizes: unit.mediaTypes.banner.sizes ?? unit.sizes ?? [],
         };
       }
-      unitMap.set(code, { code, mediaTypes, bids: [] });
+      const floor = options?.floors?.get(code);
+      unitMap.set(code, {
+        code,
+        mediaTypes,
+        bids: [],
+        ...(floor === undefined ? {} : { bidfloor: floor, bidfloorcur: 'USD' }),
+      });
     }
 
     // If the source object carries a `bidder` field (Prebid BidRequest style),

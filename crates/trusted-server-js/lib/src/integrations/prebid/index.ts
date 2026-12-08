@@ -993,6 +993,11 @@ type TrustedServerBidRequest = {
   code?: string;
   bidId?: string;
   bidderRequestId?: string;
+  mediaTypes?: { banner?: { sizes?: unknown } };
+  sizes?: unknown;
+  // Added by the publisher's priceFloors module.
+  getFloor?: (params: { currency: 'USD'; mediaType: 'banner'; size: '*' | BannerSize }) => unknown;
+  ortb2Imp?: { bidfloor?: unknown; bidfloorcur?: unknown };
 };
 function traceHookBindings(bids: TrustedServerBidRequest[]) {
   return bids.map((bid) => ({ bidId: bid.bidId ?? '', bidderRequestId: bid.bidderRequestId }));
@@ -1119,6 +1124,57 @@ function parseBannerSize(size: unknown): BannerSize | undefined {
   }
 
   return undefined;
+}
+
+function usdFloor(result: unknown): number | undefined {
+  if (!isRecord(result)) return undefined;
+  const { floor, currency } = result;
+  return currency === 'USD' && typeof floor === 'number' && Number.isFinite(floor) && floor >= 0
+    ? floor
+    : undefined;
+}
+
+/**
+ * Reads the USD banner floor Prebid.js computed for one `trustedServer` bid.
+ *
+ * Prefers the priceFloors wildcard-size floor, then the lowest per-size floor.
+ * Without priceFloors, falls back to a USD `ortb2Imp.bidfloor`.
+ */
+function auctionFloorFor(bid: TrustedServerBidRequest): number | undefined {
+  if (typeof bid.getFloor !== 'function') {
+    const imp = bid.ortb2Imp;
+    return usdFloor({ floor: imp?.bidfloor, currency: imp?.bidfloorcur ?? 'USD' });
+  }
+  try {
+    const query = (size: '*' | BannerSize) =>
+      usdFloor(bid.getFloor!({ currency: 'USD', mediaType: 'banner', size }));
+    const wildcard = query('*');
+    if (wildcard !== undefined) return wildcard;
+    const sizes = bid.mediaTypes?.banner?.sizes ?? bid.sizes;
+    const floors = (Array.isArray(sizes) ? sizes : [])
+      .map(parseBannerSize)
+      .filter(isDefined)
+      .map(query)
+      .filter(isDefined);
+    return floors.length > 0 ? Math.min(...floors) : undefined;
+  } catch (error) {
+    log.debug('[tsjs-prebid] getFloor failed; sending no floor', error);
+    return undefined;
+  }
+}
+
+/** Maps each ad unit code to the floor of its first `trustedServer` bid. */
+function auctionFloors(bids: TrustedServerBidRequest[]): Map<string, number> {
+  const floors = new Map<string, number>();
+  const seen = new Set<string>();
+  for (const bid of bids) {
+    const code = bid.adUnitCode ?? bid.code ?? '';
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const floor = auctionFloorFor(bid);
+    if (floor !== undefined) floors.set(code, floor);
+  }
+  return floors;
 }
 
 function bannerSizesFromGptSlot(slot: RefreshGptSlot): BannerSize[] | undefined {
@@ -2556,7 +2612,10 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       if (optedOut || (hasUserIdApi && !auctionEids)) {
         clearPrebidEidsCookie();
       }
-      const payload = buildAdRequest(validBidRequests, { eids: auctionEids });
+      const payload = buildAdRequest(validBidRequests, {
+        eids: auctionEids,
+        floors: auctionFloors(validBidRequests),
+      });
       const traceCarry = activeTracePending ? prepareTraceAuctionRequest(payload) : undefined;
       let traceHandle: TracePendingHandle | undefined;
       if (activeTracePending && traceCarry) {
