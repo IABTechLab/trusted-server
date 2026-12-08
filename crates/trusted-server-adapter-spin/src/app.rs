@@ -1016,38 +1016,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mtls_auction_provider_fails_startup() {
-        let mut settings = multi_provider_settings();
-        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
-        settings.auction.providers.insert(id, provider);
+    fn unsupported_providers_fail_startup() {
+        for (case, use_mtls, diagnostic) in [
+            (
+                "mTLS auction provider",
+                true,
+                &[
+                    "example-mtls",
+                    "Spin adapter cannot present client certificates",
+                ][..],
+            ),
+            ("identity provider", false, &["example-provider", "Spin"]),
+        ] {
+            let mut settings = multi_provider_settings();
+            if use_mtls {
+                let (id, provider) =
+                    trusted_server_core::test_support::fixtures::mtls_auction_provider();
+                settings.auction.providers.insert(id, provider);
+            } else {
+                settings.ec.identity_providers =
+                    vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
+            }
 
-        let Err(error) = build_state_with_settings(settings) else {
-            panic!("should refuse to start with an mtls auction provider");
-        };
+            let Err(error) = build_state_with_settings(settings) else {
+                panic!("{case}: should reject unsupported provider at startup");
+            };
 
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("example-mtls")
-                && message.contains("Spin adapter cannot present client certificates"),
-            "should name the provider and the adapter: {message}"
-        );
-    }
-
-    #[test]
-    fn enabled_identity_provider_fails_startup() {
-        let mut settings = multi_provider_settings();
-        settings.ec.identity_providers =
-            vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
-
-        let Err(error) = build_state_with_settings(settings) else {
-            panic!("should refuse to start with an enabled identity provider");
-        };
-
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("example-provider") && message.contains("Spin"),
-            "should name the provider and the adapter: {message}"
-        );
+            let message = format!("{error:?}");
+            for expected in diagnostic {
+                assert!(
+                    message.contains(expected),
+                    "{case}: should report {expected}: {message}"
+                );
+            }
+        }
     }
 
     // Runs the production normalizer on the head of a whole test request.
@@ -1170,39 +1172,39 @@ mod tests {
     }
 
     #[test]
-    fn scheme_host_from_spin_url_extracts_localhost_with_port() {
-        assert_eq!(
-            scheme_host_from_spin_url("http://localhost:3000/some/path"),
-            Some(("http".to_string(), "localhost:3000".to_string())),
-            "should extract scheme and host:port from http URL"
-        );
-    }
-
-    #[test]
-    fn scheme_host_from_spin_url_extracts_production_domain() {
-        assert_eq!(
-            scheme_host_from_spin_url("https://www.publisher.example/cars/"),
-            Some(("https".to_string(), "www.publisher.example".to_string())),
-            "should extract https scheme and domain without port"
-        );
-    }
-
-    #[test]
-    fn scheme_host_from_spin_url_handles_root_path() {
-        assert_eq!(
-            scheme_host_from_spin_url("http://127.0.0.1:3000/"),
-            Some(("http".to_string(), "127.0.0.1:3000".to_string())),
-            "should extract scheme and host from root path URL"
-        );
-    }
-
-    #[test]
-    fn scheme_host_from_spin_url_rejects_no_scheme() {
-        assert_eq!(
-            scheme_host_from_spin_url("localhost:3000/path"),
-            None,
-            "should return None when no scheme separator"
-        );
+    fn scheme_host_from_spin_url_returns_scheme_and_authority() {
+        for (case, url, expected) in [
+            (
+                "port",
+                "http://localhost:3000/some/path",
+                Some(("http", "localhost:3000")),
+            ),
+            (
+                "HTTPS",
+                "https://www.publisher.example/cars/",
+                Some(("https", "www.publisher.example")),
+            ),
+            (
+                "root path",
+                "http://127.0.0.1:3000/",
+                Some(("http", "127.0.0.1:3000")),
+            ),
+            ("no scheme", "localhost:3000/path", None),
+            (
+                "userinfo",
+                "https://user:pass@www.publisher.example/path",
+                Some(("https", "www.publisher.example")),
+            ),
+        ] {
+            let origin = scheme_host_from_spin_url(url);
+            assert_eq!(
+                origin
+                    .as_ref()
+                    .map(|(scheme, authority)| (scheme.as_str(), authority.as_str())),
+                expected,
+                "{case}: should report only scheme and authority"
+            );
+        }
     }
 
     fn request_with(headers: &[(&str, &str)]) -> Request {
@@ -1552,17 +1554,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scheme_host_from_spin_url_strips_userinfo() {
-        assert_eq!(
-            scheme_host_from_spin_url("https://user:pass@www.publisher.example/path"),
-            Some(("https".to_string(), "www.publisher.example".to_string())),
-            "should strip userinfo and keep only the host authority"
-        );
-    }
-
-    #[test]
-    fn routes_answer_startup_failure_with_generic_service_unavailable() {
+    #[tokio::test]
+    async fn routes_answer_startup_failure_with_generic_service_unavailable() {
         // Host targets have no production config store, so startup fails and
         // `routes()` serves the failure router instead of failing assembly.
         let router =
@@ -1581,15 +1574,16 @@ mod tests {
                 "Service Unavailable\n",
             ),
         ] {
-            let response = futures::executor::block_on(
-                router.clone().oneshot(
+            let response = router
+                .clone()
+                .oneshot(
                     edgezero_core::http::request_builder()
                         .uri(path)
                         .body(edgezero_core::body::Body::empty())
                         .expect("should build request"),
-                ),
-            )
-            .expect("should route startup-failure request");
+                )
+                .await
+                .expect("should route startup-failure request");
 
             assert_eq!(response.status(), status, "should answer {path}");
             assert_eq!(
@@ -1603,7 +1597,6 @@ mod tests {
 #[cfg(test)]
 mod trace_dispatch_tests {
     use super::*;
-    use futures::executor::block_on;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
     use trusted_server_core::trace::TraceTerminalResponse;
@@ -1639,8 +1632,8 @@ mod trace_dispatch_tests {
             .expect("should build adapter routes")
     }
 
-    #[test]
-    fn trace_dispatch_reserves_all_methods_before_ordinary_lifecycle() {
+    #[tokio::test]
+    async fn trace_dispatch_reserves_all_methods_before_ordinary_lifecycle() {
         let router = router(true);
         for (method, path, status) in [
             (Method::GET, "/_ts/trace/state", StatusCode::OK),
@@ -1666,8 +1659,10 @@ mod trace_dispatch_tests {
                 .uri(format!("https://publisher.example.com{path}"))
                 .body(edgezero_core::body::Body::empty())
                 .expect("should build trace request");
-            let response =
-                block_on(router.oneshot(request)).expect("should return local trace policy");
+            let response = router
+                .oneshot(request)
+                .await
+                .expect("should return local trace policy");
             assert_eq!(response.status(), status, "should bypass ordinary dispatch");
             assert!(
                 response
@@ -1692,15 +1687,15 @@ mod trace_dispatch_tests {
                 );
             }
         }
-        let response = block_on(
-            self::router(false).oneshot(
+        let response = self::router(false)
+            .oneshot(
                 edgezero_core::http::request_builder()
                     .uri("/_ts/trace/state")
                     .body(edgezero_core::body::Body::empty())
                     .expect("should build disabled request"),
-            ),
-        )
-        .expect("should reserve disabled namespace");
+            )
+            .await
+            .expect("should reserve disabled namespace");
         assert_eq!(
             response.status(),
             StatusCode::NOT_FOUND,
@@ -1715,8 +1710,8 @@ mod trace_dispatch_tests {
         );
     }
 
-    #[test]
-    fn trace_dispatch_setup_uses_last_runtime_client_addr_without_normalizing_request() {
+    #[tokio::test]
+    async fn trace_dispatch_setup_uses_last_runtime_client_addr_without_normalizing_request() {
         let router = router(true);
         let mut request = edgezero_core::http::request_builder()
             .uri("/_ts/trace")
@@ -1739,7 +1734,10 @@ mod trace_dispatch_tests {
                 full_url: Some("https://untrusted.example.com/other".to_owned()),
             },
         );
-        let response = block_on(router.oneshot(request)).expect("should render setup locally");
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("should render setup locally");
         let bytes = response
             .into_body()
             .into_bytes()
@@ -1759,8 +1757,8 @@ mod trace_dispatch_tests {
         );
     }
 
-    #[test]
-    fn trace_setup_honors_authenticated_client_ip_and_preserves_runtime_fallback() {
+    #[tokio::test]
+    async fn trace_setup_honors_authenticated_client_ip_and_preserves_runtime_fallback() {
         for (ip_header, auth_header) in [
             ("x-example-client-ip", "x-example-client-auth"),
             ("fastly-client-ip", "x-example-client-auth"),
@@ -1857,8 +1855,10 @@ mod trace_dispatch_tests {
                     "spin-client-addr",
                     HeaderValue::from_static("192.0.2.99:4321"),
                 );
-                let response =
-                    block_on(router.oneshot(request)).expect("should render trace setup");
+                let response = router
+                    .oneshot(request)
+                    .await
+                    .expect("should render trace setup");
                 assert_eq!(
                     response.status(),
                     StatusCode::OK,
@@ -1886,64 +1886,62 @@ mod trace_dispatch_tests {
 mod startup_contract_tests {
     use super::*;
 
-    #[test]
-    fn startup_failure_matrix_preserves_liveness_without_disclosure() {
-        futures::executor::block_on(async {
-            let router = startup_error_router();
-            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
-                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
-                    let response = router
-                        .clone()
-                        .oneshot(
-                            edgezero_core::http::request_builder()
-                                .method(method)
-                                .uri(path)
-                                .body(edgezero_core::body::Body::empty())
-                                .expect("should construct startup request"),
-                        )
-                        .await
-                        .expect("should serve startup response");
-                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
-                    assert_eq!(
-                        response.status().as_u16(),
-                        if live { 200 } else { 503 },
-                        "should classify {method} {path}"
-                    );
-                    assert_eq!(
-                        response.headers()["cache-control"],
-                        "no-store",
-                        "should prevent startup caching"
-                    );
-                    assert_eq!(
-                        response.headers()["content-type"],
-                        if live {
-                            "text/plain"
-                        } else {
-                            "text/plain; charset=utf-8"
-                        },
-                        "should preserve startup content type"
-                    );
-                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
-                        assert!(!response.headers().contains_key(name), "should omit {name}");
-                    }
-                    let body = response
-                        .into_body()
-                        .into_bytes()
-                        .expect("should read startup body");
-                    let expected: &[u8] = if method == "HEAD" {
-                        b""
-                    } else if live {
-                        b"ok"
+    #[tokio::test]
+    async fn startup_failure_matrix_preserves_liveness_without_disclosure() {
+        let router = startup_error_router();
+        for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+            for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        edgezero_core::http::request_builder()
+                            .method(method)
+                            .uri(path)
+                            .body(edgezero_core::body::Body::empty())
+                            .expect("should construct startup request"),
+                    )
+                    .await
+                    .expect("should serve startup response");
+                let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                assert_eq!(
+                    response.status().as_u16(),
+                    if live { 200 } else { 503 },
+                    "should classify {method} {path}"
+                );
+                assert_eq!(
+                    response.headers()["cache-control"],
+                    "no-store",
+                    "should prevent startup caching"
+                );
+                assert_eq!(
+                    response.headers()["content-type"],
+                    if live {
+                        "text/plain"
                     } else {
-                        b"Service Unavailable\n"
-                    };
-                    assert_eq!(
-                        body.as_ref(),
-                        expected,
-                        "should emit exact safe body for {method} {path}"
-                    );
+                        "text/plain; charset=utf-8"
+                    },
+                    "should preserve startup content type"
+                );
+                for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                    assert!(!response.headers().contains_key(name), "should omit {name}");
                 }
+                let body = response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read startup body");
+                let expected: &[u8] = if method == "HEAD" {
+                    b""
+                } else if live {
+                    b"ok"
+                } else {
+                    b"Service Unavailable\n"
+                };
+                assert_eq!(
+                    body.as_ref(),
+                    expected,
+                    "should emit exact safe body for {method} {path}"
+                );
             }
-        });
+        }
     }
 }

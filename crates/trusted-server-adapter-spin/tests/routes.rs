@@ -298,22 +298,6 @@ async fn authenticated_admin_ec_routes_return_501() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_ec_route_without_credentials_returns_401() {
-    let req = request_builder()
-        .method("GET")
-        .uri("/_ts/admin/ec")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build unauthenticated admin EC request");
-    let resp = route(test_router(), req).await;
-
-    assert_eq!(resp.status().as_u16(), 401);
-    assert!(
-        resp.headers().contains_key("www-authenticate"),
-        "admin EC 401 should include the Basic authentication challenge"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_admin_eids_route_returns_200() {
     // The EIDs echo is pure request inspection (no KV), so this adapter
     // serves the real handler.
@@ -439,57 +423,6 @@ async fn health_route_returns_ok() {
     assert_eq!(&body[..], b"ok", "health probe should return the body `ok`");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finalize_middleware_injects_geo_header() {
-    // The X-Geo-Info-Available header is injected by FinalizeResponseMiddleware.
-    // Its absence on any response means the middleware was not wired.
-    let router = test_router();
-
-    let req = request_builder()
-        .method("GET")
-        .uri("/.well-known/trusted-server.json")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-
-    assert!(
-        resp.headers().contains_key("x-geo-info-available"),
-        "FinalizeResponseMiddleware must inject X-Geo-Info-Available on every response"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auth_middleware_runs_in_chain_for_protected_routes() {
-    // Verifies that AuthMiddleware is wired into the middleware chain for auction
-    // requests. Without it, FinalizeResponseMiddleware would still run but auth
-    // challenges would be skipped silently.
-    //
-    // CI settings may not have basic_auth configured, so this test does not
-    // assert 401 — it asserts that both middleware layers ran (X-Geo-Info-Available
-    // present) and that the route is actually reached (status != 404).
-    let router = test_router();
-
-    let req = request_builder()
-        .method("POST")
-        .uri("/auction")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-
-    assert!(
-        resp.headers().contains_key("x-geo-info-available"),
-        "middleware chain must inject X-Geo-Info-Available even on auth-rejected responses"
-    );
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "auction endpoint must be routed"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Route smoke tests — verify all adapter routes are registered. Some handlers
 // depend on platform stores or outbound proxy settings, so those tests assert
@@ -497,48 +430,50 @@ async fn auth_middleware_runs_in_chain_for_protected_routes() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tsjs_route_is_routed_not_5xx() {
+async fn tsjs_route_serves_only_the_matching_hash() {
     let router = test_router();
-    let req = request_builder()
-        .method("GET")
-        .uri("/static/tsjs=0000000000000000")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    let status = resp.status().as_u16();
-    // The tsjs route is matched by the /{*rest} catch-all. The handler returns
-    // 404 for an unknown hash; that is application behaviour, not a route miss.
-    assert!(status < 500, "tsjs route must not 5xx: got {status}");
-}
+    let origin = ScriptedHttpClient::forbidding();
+    let matching_src = trusted_server_core::tsjs::tsjs_script_src(&["creative"]);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tsjs_route_matching_hash_uses_s_maxage_fallback() {
-    let router = test_router();
-    let src = trusted_server_core::tsjs::tsjs_script_src(&["creative"]);
-    let req = request_builder()
-        .method("GET")
-        .uri(src)
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-
-    let resp = route(router, req).await;
-
-    assert_eq!(
-        resp.status().as_u16(),
-        200,
-        "matching TSJS hash should serve OK"
-    );
-    assert_eq!(
-        resp.headers()
-            .get("cache-control")
-            .and_then(|value| value.to_str().ok()),
-        Some("public, max-age=31536000, s-maxage=31536000, immutable"),
-        "Spin adapter should render the portable s-maxage fallback"
-    );
-    assert!(
-        resp.headers().get("surrogate-control").is_none(),
-        "s-maxage fallback must not emit Fastly Surrogate-Control"
-    );
+    for (case, src, matches) in [
+        ("matching hash", matching_src.as_str(), true),
+        ("unknown hash", "/static/tsjs=0000000000000000", false),
+    ] {
+        let request = request_builder()
+            .method("GET")
+            .uri(src)
+            .body(Body::empty())
+            .expect("should build TSJS request");
+        let resp = route_to_origin(router.clone(), request, &origin).await;
+        if matches {
+            assert_eq!(
+                resp.status().as_u16(),
+                200,
+                "{case}: matching TSJS hash should serve OK"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("cache-control")
+                    .and_then(|value| value.to_str().ok()),
+                Some("public, max-age=31536000, s-maxage=31536000, immutable"),
+                "{case}: Spin adapter should render the portable s-maxage fallback"
+            );
+            assert!(
+                resp.headers().get("surrogate-control").is_none(),
+                "{case}: s-maxage fallback must not emit Fastly Surrogate-Control"
+            );
+        } else {
+            assert_eq!(
+                resp.status().as_u16(),
+                404,
+                "{case}: should reject an unknown hash"
+            );
+        }
+        assert!(
+            origin.requests().is_empty(),
+            "{case}: should not reach the publisher"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -555,31 +490,6 @@ async fn verify_signature_is_routed() {
         resp.status().as_u16(),
         404,
         "/verify-signature must be routed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn verify_signature_put_falls_through_to_publisher_fallback() {
-    // PUT is one of the publisher-fallback methods, and /verify-signature only
-    // handles POST directly. Mirroring Fastly/Axum, a non-primary method on a
-    // named path must fall through to the publisher/integration fallback (which
-    // 502s here without a live origin) rather than returning a router-level 405.
-    let router = test_router();
-    let req = request_builder()
-        .method("PUT")
-        .uri("/verify-signature")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-
-    let status = resp.status().as_u16();
-    assert_ne!(
-        status, 405,
-        "PUT /verify-signature must fall through to publisher fallback, not 405"
-    );
-    assert_ne!(
-        status, 404,
-        "PUT /verify-signature must be routed to the fallback, not a route miss"
     );
 }
 
@@ -650,16 +560,35 @@ async fn legacy_admin_aliases_denied_locally_not_proxied_to_publisher() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auction_is_routed() {
+async fn public_auction_is_routed_and_finalized_without_auth() {
     let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/auction")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from(r#"{"adUnits":[]}"#))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(resp.status().as_u16(), 404, "/auction must be routed");
+    for (case, body) in [
+        ("empty adUnits", r#"{"adUnits":[]}"#),
+        ("missing adUnits", "{}"),
+    ] {
+        let request = request_builder()
+            .method("POST")
+            .uri("/auction")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("should build auction request");
+        let response = route(router.clone(), request).await;
+
+        assert_ne!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{case}: should reach the auction route"
+        );
+        assert_ne!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{case}: should not require admin auth"
+        );
+        assert!(
+            response.headers().contains_key("x-geo-info-available"),
+            "{case}: should pass through finalization"
+        );
+    }
 }
 
 /// `GET` on the SPA re-auction endpoint must reach the page-bids handler on
@@ -718,156 +647,81 @@ async fn page_bids_get_is_routed_on_canonical_path_and_alias() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn head_root_reaches_publisher_fallback() {
+async fn nonprimary_route_methods_reach_the_publisher_fallback() {
     let router = test_router();
-    let req = request_builder()
-        .method("HEAD")
-        .uri("/")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        405,
-        "HEAD / must reach the publisher fallback, not return 405"
-    );
+    for (method, path) in [
+        (Method::HEAD, "/"),
+        (Method::OPTIONS, "/some/page"),
+        (Method::HEAD, "/first-party/proxy"),
+        (Method::PUT, "/verify-signature"),
+    ] {
+        let origin = ScriptedHttpClient::new(&TestClock::new());
+        origin.respond_to(
+            method.clone(),
+            &format!("{ORIGIN}{path}"),
+            ScriptedReply::status(StatusCode::OK).header("content-type", "text/plain"),
+        );
+        let request = request_builder()
+            .method(method.clone())
+            .uri(path)
+            .body(Body::empty())
+            .expect("should build fallback request");
+        let response = route_to_origin(router.clone(), request, &origin).await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{method} {path}: should relay the publisher status"
+        );
+        assert_eq!(
+            origin
+                .requests()
+                .iter()
+                .map(RecordedRequest::method_and_path)
+                .collect::<Vec<_>>(),
+            [format!("{method} {path}")],
+            "{method} {path}: should forward exactly one request to the publisher"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn options_page_reaches_publisher_fallback() {
+async fn first_party_routes_reject_missing_or_unsigned_inputs_locally() {
     let router = test_router();
-    let req = request_builder()
-        .method("OPTIONS")
-        .uri("/some/page")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        405,
-        "OPTIONS /some/page (CORS preflight) must reach the publisher fallback, not 405"
-    );
-}
+    let origin = ScriptedHttpClient::forbidding();
+    for (method, path, body) in [
+        ("GET", "/first-party/proxy", None),
+        ("GET", "/first-party/click", None),
+        ("GET", "/first-party/sign", None),
+        ("POST", "/first-party/sign", Some("{}")),
+        ("POST", "/first-party/proxy-rebuild", Some("{}")),
+        // The opaque-origin click guard recovers via GET. Keep a query with
+        // an unsigned click to exercise that handler's validation.
+        (
+            "GET",
+            "/first-party/proxy-rebuild?tsclick=%2Ffirst-party%2Fclick%3Ftsurl%3Dhttps%253A%252F%252Fexample.com",
+            None,
+        ),
+    ] {
+        let mut request = request_builder().method(method).uri(path);
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        let request = request
+            .body(Body::from(body.unwrap_or_default()))
+            .expect("should build first-party request");
+        let response = route_to_origin(router.clone(), request, &origin).await;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn head_named_get_route_reaches_publisher_fallback() {
-    // /first-party/proxy handles GET directly; HEAD is non-primary and must fall
-    // through to the publisher fallback rather than returning a router-level 405.
-    let router = test_router();
-    let req = request_builder()
-        .method("HEAD")
-        .uri("/first-party/proxy")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        405,
-        "HEAD /first-party/proxy must reach the publisher fallback, not 405"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_proxy_is_routed() {
-    let router = test_router();
-    let req = request_builder()
-        .method("GET")
-        .uri("/first-party/proxy")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "/first-party/proxy must be routed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_click_is_routed() {
-    let router = test_router();
-    let req = request_builder()
-        .method("GET")
-        .uri("/first-party/click")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "/first-party/click must be routed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_sign_get_is_routed() {
-    let router = test_router();
-    let req = request_builder()
-        .method("GET")
-        .uri("/first-party/sign")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "GET /first-party/sign must be routed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_sign_post_is_routed() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/first-party/sign")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "POST /first-party/sign must be routed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_proxy_rebuild_is_routed() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/first-party/proxy-rebuild")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "/first-party/proxy-rebuild must be routed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_proxy_rebuild_get_is_routed() {
-    // The opaque-origin creative click guard recovers via GET navigation, so the
-    // route must be registered for GET and must not fall through to the
-    // publisher origin. This asserts routing only; the 302 and its rebuilt
-    // Location are covered by `proxy_rebuild_get_with_origin_form_uri_redirects`
-    // in the core crate, which can sign a real `tsclick`.
-    let router = test_router();
-    let req = request_builder()
-        .method("GET")
-        .uri("/first-party/proxy-rebuild?tsclick=%2Ffirst-party%2Fclick%3Ftsurl%3Dhttps%253A%252F%252Fexample.com")
-        .body(edgezero_core::body::Body::empty())
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        404,
-        "GET /first-party/proxy-rebuild must be routed"
-    );
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "{method} {path}: should reject the request"
+        );
+        assert!(
+            origin.requests().is_empty(),
+            "{method} {path}: should not reach the publisher"
+        );
+    }
 }
 
 const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
@@ -1103,71 +957,63 @@ async fn first_party_proxy_round_trip_through_spin_router() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_without_credentials_returns_401() {
+async fn protected_admin_routes_reject_missing_or_wrong_credentials() {
+    let incorrect = "Basic YWRtaW46d3JvbmctcGFzc3dvcmQ=";
     let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin route must return 401 without credentials"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_without_credentials_includes_www_authenticate_header() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "should be 401 before checking header"
-    );
-    assert!(
-        resp.headers().contains_key("www-authenticate"),
-        "401 response must include WWW-Authenticate header"
-    );
-    let www_auth = resp
-        .headers()
-        .get("www-authenticate")
-        .expect("should have www-authenticate header")
-        .to_str()
-        .expect("should be valid UTF-8");
-    assert!(
-        www_auth.starts_with("Basic realm="),
-        "WWW-Authenticate must be Basic scheme, got: {www_auth}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_route_with_wrong_credentials_returns_401() {
-    use base64::Engine as _;
-    let creds = base64::engine::general_purpose::STANDARD.encode("admin:wrong-password");
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Basic {creds}"))
-        .body(edgezero_core::body::Body::from("{}"))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin route must reject wrong credentials with 401"
-    );
+    let origin = ScriptedHttpClient::forbidding();
+    for (case, method, path, body, credentials) in [
+        (
+            "no rotate credentials",
+            "POST",
+            "/_ts/admin/keys/rotate",
+            Some("{}"),
+            None,
+        ),
+        (
+            "wrong rotate credentials",
+            "POST",
+            "/_ts/admin/keys/rotate",
+            Some("{}"),
+            Some(incorrect),
+        ),
+        (
+            "no deactivate credentials",
+            "POST",
+            "/_ts/admin/keys/deactivate",
+            Some(r#"{"keyId":"test-key"}"#),
+            None,
+        ),
+        ("no EC credentials", "GET", "/_ts/admin/ec", None, None),
+    ] {
+        let mut request = request_builder().method(method).uri(path);
+        if let Some(credentials) = credentials {
+            request = request.header("authorization", credentials);
+        }
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        let request = request
+            .body(Body::from(body.unwrap_or_default()))
+            .expect("should build admin request");
+        let response = route_to_origin(router.clone(), request, &origin).await;
+        assert_eq!(
+            response.status().as_u16(),
+            401,
+            "{case}: should reject the admin request"
+        );
+        let challenge = response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|value| value.to_str().ok());
+        assert!(
+            challenge.is_some_and(|value| value.starts_with("Basic realm=")),
+            "{case}: should issue a Basic challenge, got {challenge:?}"
+        );
+        assert!(
+            origin.requests().is_empty(),
+            "{case}: should not reach the publisher"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1179,65 +1025,17 @@ async fn discovery_endpoint_does_not_require_auth() {
         .body(edgezero_core::body::Body::empty())
         .expect("should build request");
     let resp = route(router, req).await;
+    assert_eq!(
+        resp.headers()
+            .get("x-geo-info-available")
+            .and_then(|value| value.to_str().ok()),
+        Some("false"),
+        "finalize middleware should report geo unavailable on discovery"
+    );
     assert_ne!(
         resp.status().as_u16(),
         401,
         "/.well-known/trusted-server.json must not require auth"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auction_endpoint_does_not_require_auth() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/auction")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from(r#"{"adUnits":[]}"#))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_ne!(
-        resp.status().as_u16(),
-        401,
-        "/auction must not apply admin basic-auth gate"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Admin key route full path coverage
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_rotate_key_auth_fail_returns_401() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/rotate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from(r#"{"keyId":"test-key"}"#))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin/keys/rotate without credentials must return 401"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_deactivate_key_auth_fail_returns_401() {
-    let router = test_router();
-    let req = request_builder()
-        .method("POST")
-        .uri("/_ts/admin/keys/deactivate")
-        .header("content-type", "application/json")
-        .body(edgezero_core::body::Body::from(r#"{"keyId":"test-key"}"#))
-        .expect("should build request");
-    let resp = route(router, req).await;
-    assert_eq!(
-        resp.status().as_u16(),
-        401,
-        "admin/keys/deactivate without credentials must return 401"
     );
 }
 
@@ -1463,76 +1261,89 @@ async fn scripted_origin_receives_publisher_fallback_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identify_and_batch_sync_answer_501_locally_without_record_store() {
+async fn partner_routes_answer_locally_without_record_store() {
+    let router = test_router();
     let origin = ScriptedHttpClient::forbidding();
 
-    let identify = route_to_origin(
-        test_router(),
-        partner_api_request(Method::GET, "/_ts/api/v1/identify"),
-        &origin,
-    )
-    .await;
-    let preflight = route_to_origin(
-        test_router(),
-        partner_api_request(Method::OPTIONS, "/_ts/api/v1/identify"),
-        &origin,
-    )
-    .await;
-    let batch_sync = route_to_origin(
-        test_router(),
-        partner_api_request(Method::POST, "/_ts/api/v1/batch-sync"),
-        &origin,
-    )
-    .await;
+    for (method, path, expected) in [
+        (
+            Method::GET,
+            "/_ts/api/v1/identify",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (Method::OPTIONS, "/_ts/api/v1/identify", StatusCode::OK),
+        (
+            Method::POST,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            Method::HEAD,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::POST,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PUT,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PATCH,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::DELETE,
+            "/_ts/api/v1/identify",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::GET,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::HEAD,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::OPTIONS,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PUT,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::PATCH,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::DELETE,
+            "/_ts/api/v1/batch-sync",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ] {
+        let request = partner_api_request(method.clone(), path);
+        let status = route_to_origin(router.clone(), request, &origin)
+            .await
+            .status();
 
-    assert_eq!(
-        identify.status(),
-        StatusCode::NOT_IMPLEMENTED,
-        "identify should answer 501 locally"
-    );
-    assert_eq!(
-        preflight.status(),
-        StatusCode::OK,
-        "identify preflight should answer locally"
-    );
-    assert_eq!(
-        batch_sync.status(),
-        StatusCode::NOT_IMPLEMENTED,
-        "batch sync should answer 501 locally"
-    );
-    origin.assert_no_requests();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identify_and_batch_sync_answer_other_methods_405_locally() {
-    let origin = ScriptedHttpClient::forbidding();
-    let cases = [
-        (Method::HEAD, "/_ts/api/v1/identify"),
-        (Method::POST, "/_ts/api/v1/identify"),
-        (Method::PUT, "/_ts/api/v1/identify"),
-        (Method::PATCH, "/_ts/api/v1/identify"),
-        (Method::DELETE, "/_ts/api/v1/identify"),
-        (Method::GET, "/_ts/api/v1/batch-sync"),
-        (Method::HEAD, "/_ts/api/v1/batch-sync"),
-        (Method::OPTIONS, "/_ts/api/v1/batch-sync"),
-        (Method::PUT, "/_ts/api/v1/batch-sync"),
-        (Method::PATCH, "/_ts/api/v1/batch-sync"),
-        (Method::DELETE, "/_ts/api/v1/batch-sync"),
-    ];
-
-    let mut statuses = Vec::new();
-    for (method, path) in cases.clone() {
-        let response =
-            route_to_origin(test_router(), partner_api_request(method, path), &origin).await;
-        statuses.push(response.status());
+        assert_eq!(status, expected, "{method} {path}: should answer locally");
+        assert!(
+            origin.requests().is_empty(),
+            "{method} {path}: should not contact the publisher"
+        );
     }
-
-    assert_eq!(
-        statuses,
-        vec![StatusCode::METHOD_NOT_ALLOWED; cases.len()],
-        "should answer every other method on the partner API paths with 405: {cases:?}"
-    );
-    origin.assert_no_requests();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
