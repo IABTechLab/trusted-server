@@ -451,34 +451,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn read_only_stores_reject_writes() {
+    #[tokio::test]
+    async fn read_only_stores_reject_writes() {
         let config = FastlyPlatformConfigStore::read_only();
         let secrets = FastlyPlatformSecretStore::read_only();
         let store_id = StoreId::from("example-store-id");
 
-        let errors = futures::executor::block_on(async {
-            [
-                (
-                    config.put(&store_id, "example-key", "example-value").await,
-                    PlatformError::ConfigStore,
-                ),
-                (
-                    config.delete(&store_id, "example-key").await,
-                    PlatformError::ConfigStore,
-                ),
-                (
-                    secrets
-                        .create(&store_id, "example-name", "example-value")
-                        .await,
-                    PlatformError::SecretStore,
-                ),
-                (
-                    secrets.delete(&store_id, "example-name").await,
-                    PlatformError::SecretStore,
-                ),
-            ]
-        });
+        let errors = [
+            (
+                config.put(&store_id, "example-key", "example-value").await,
+                PlatformError::ConfigStore,
+            ),
+            (
+                config.delete(&store_id, "example-key").await,
+                PlatformError::ConfigStore,
+            ),
+            (
+                secrets
+                    .create(&store_id, "example-name", "example-value")
+                    .await,
+                PlatformError::SecretStore,
+            ),
+            (
+                secrets.delete(&store_id, "example-name").await,
+                PlatformError::SecretStore,
+            ),
+        ];
 
         for (result, expected) in errors {
             let error = result.expect_err("should reject a write without an outbound client");
@@ -500,136 +498,76 @@ mod tests {
     }
 
     #[test]
-    fn resolve_client_ip_accepts_authenticated_ipv4() {
-        let req = authenticated_request("198.51.100.7");
+    fn resolve_client_ip_accepts_authenticated_ip() {
+        let config = trusted_client_ip_config();
+        for (case, text) in [("IPv4", "198.51.100.7"), ("IPv6", "2001:db8::7")] {
+            let req = authenticated_request(text);
+            let expected = text
+                .parse::<IpAddr>()
+                .expect("should parse accepted IP fixture");
 
-        let resolved = resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
-
-        assert_eq!(
-            resolved,
-            Some(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7))),
-            "should use the authenticated IPv4 address"
-        );
+            assert_eq!(
+                resolve_client_ip(&req, Some(PEER_IP), Some(&config)),
+                Some(expected),
+                "{case}: should use the authenticated forwarded address"
+            );
+        }
     }
 
     #[test]
-    fn resolve_client_ip_accepts_authenticated_ipv6() {
-        let req = authenticated_request("2001:db8::7");
-
-        let resolved = resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
-
-        assert_eq!(
-            resolved,
-            Some(IpAddr::V6(std::net::Ipv6Addr::new(
-                0x2001, 0xdb8, 0, 0, 0, 0, 0, 7,
-            ))),
-            "should use the authenticated IPv6 address"
-        );
-    }
-
-    #[test]
-    fn resolve_client_ip_uses_peer_when_auth_is_missing_empty_or_wrong() {
-        for auth_value in [None, Some(""), Some("fictional-wrong-secret")] {
+    fn resolve_client_ip_uses_peer_for_untrusted_forwarding_headers() {
+        let config = trusted_client_ip_config();
+        let valid_auth = &[b"fictional-shared-secret-0123456789".as_slice()];
+        let valid_address = &[b"198.51.100.7".as_slice()];
+        type HeaderValues<'a> = &'a [&'a [u8]];
+        let cases: &[(&str, HeaderValues<'_>, HeaderValues<'_>)] = &[
+            ("missing auth", &[], valid_address),
+            ("empty auth", &[b""], valid_address),
+            ("wrong auth", &[b"fictional-wrong-secret"], valid_address),
+            (
+                "duplicate auth",
+                &[valid_auth[0], valid_auth[0]],
+                valid_address,
+            ),
+            (
+                "non-UTF-8 auth",
+                &[b"fictional-shared-secret-0123456789\xff"],
+                valid_address,
+            ),
+            ("missing IP", valid_auth, &[]),
+            ("leading IP whitespace", valid_auth, &[b" 198.51.100.7"]),
+            ("trailing IP whitespace", valid_auth, &[b"198.51.100.7 "]),
+            ("IP with port", valid_auth, &[b"198.51.100.7:443"]),
+            ("IPv6 with zone", valid_auth, &[b"2001:db8::7%example0"]),
+            ("IP list", valid_auth, &[b"198.51.100.7, 203.0.113.10"]),
+            ("empty IP", valid_auth, &[b""]),
+            (
+                "duplicate IP",
+                valid_auth,
+                &[valid_address[0], b"203.0.113.10"],
+            ),
+            ("non-UTF-8 IP", valid_auth, &[b"198.51.100.7\xff"]),
+        ];
+        for &(case, auth, addresses) in cases {
             let mut req = Request::get("https://example.com/");
-            if let Some(auth_value) = auth_value {
-                req.set_header("x-trusted-client-auth", auth_value);
+            for (name, values) in [
+                ("x-trusted-client-auth", auth),
+                ("fastly-client-ip", addresses),
+            ] {
+                for value in values {
+                    req.append_header(
+                        name,
+                        HeaderValue::from_bytes(value).expect("should build header fixture"),
+                    );
+                }
             }
-            req.set_header("fastly-client-ip", "198.51.100.7");
-
-            let resolved =
-                resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
 
             assert_eq!(
-                resolved,
+                resolve_client_ip(&req, Some(PEER_IP), Some(&config)),
                 Some(PEER_IP),
-                "should fall back for auth value {auth_value:?}"
+                "{case}: should reject forwarded address and use the peer"
             );
         }
-    }
-
-    #[test]
-    fn resolve_client_ip_uses_peer_when_auth_is_duplicated() {
-        let mut req = authenticated_request("198.51.100.7");
-        req.append_header(
-            "x-trusted-client-auth",
-            "fictional-shared-secret-0123456789",
-        );
-
-        let resolved = resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
-
-        assert_eq!(resolved, Some(PEER_IP), "should reject duplicate auth");
-    }
-
-    #[test]
-    fn resolve_client_ip_uses_peer_when_auth_is_not_utf8() {
-        let mut req = Request::get("https://example.com/");
-        req.set_header(
-            "x-trusted-client-auth",
-            HeaderValue::from_bytes(b"fictional-shared-secret-0123456789\xff")
-                .expect("should build non-UTF-8 auth header"),
-        );
-        req.set_header("fastly-client-ip", "198.51.100.7");
-
-        let resolved = resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
-
-        assert_eq!(resolved, Some(PEER_IP), "should reject non-UTF-8 auth");
-    }
-
-    #[test]
-    fn resolve_client_ip_uses_peer_when_ip_is_missing() {
-        let mut req = Request::get("https://example.com/");
-        req.set_header(
-            "x-trusted-client-auth",
-            "fictional-shared-secret-0123456789",
-        );
-
-        let resolved = resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
-
-        assert_eq!(resolved, Some(PEER_IP), "should require an IP header");
-    }
-
-    #[test]
-    fn resolve_client_ip_uses_peer_when_ip_text_is_invalid() {
-        for ip_value in [
-            " 198.51.100.7",
-            "198.51.100.7 ",
-            "198.51.100.7:443",
-            "2001:db8::7%example0",
-            "198.51.100.7, 203.0.113.10",
-            "",
-        ] {
-            let req = authenticated_request(ip_value);
-
-            let resolved =
-                resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
-
-            assert_eq!(
-                resolved,
-                Some(PEER_IP),
-                "should reject invalid IP value {ip_value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_client_ip_uses_peer_when_ip_is_duplicated() {
-        let mut req = authenticated_request("198.51.100.7");
-        req.append_header("fastly-client-ip", "203.0.113.10");
-
-        let resolved = resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
-
-        assert_eq!(resolved, Some(PEER_IP), "should reject duplicate IP values");
-    }
-
-    #[test]
-    fn resolve_client_ip_uses_peer_when_ip_is_not_utf8() {
-        let req = authenticated_request(
-            HeaderValue::from_bytes(b"198.51.100.7\xff").expect("should build non-UTF-8 IP header"),
-        );
-
-        let resolved = resolve_client_ip(&req, Some(PEER_IP), Some(&trusted_client_ip_config()));
-
-        assert_eq!(resolved, Some(PEER_IP), "should reject non-UTF-8 IP");
     }
 
     #[test]

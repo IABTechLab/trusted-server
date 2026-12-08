@@ -329,82 +329,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn events_uri_targets_dataset_on_region_host() {
-        assert_eq!(
-            tinybird_events_uri("api.tinybird.example.com", "auction_events_raw"),
-            EVENTS_URI
-        );
+    fn events_uri_targets_the_encoded_dataset_on_its_region_host() {
+        for (case, dataset, expected) in [
+            ("plain", "auction_events_raw", EVENTS_URI),
+            (
+                "escaped",
+                "auction events/raw",
+                "https://api.tinybird.example.com/v0/events?name=auction%20events%2Fraw",
+            ),
+        ] {
+            assert_eq!(
+                tinybird_events_uri("api.tinybird.example.com", dataset),
+                expected,
+                "{case}: should target the exact regional Events API URL"
+            );
+        }
     }
 
-    #[test]
-    fn events_uri_urlencodes_dataset_name() {
-        assert_eq!(
-            tinybird_events_uri("api.tinybird.example.com", "auction events/raw"),
-            "https://api.tinybird.example.com/v0/events?name=auction%20events%2Fraw"
-        );
-    }
+    #[tokio::test]
+    async fn sink_queues_only_nonempty_batches_within_the_row_limit() {
+        for (case, count, expected_queued) in [
+            ("one row", 1, 1),
+            ("empty", 0, 0),
+            ("over limit", TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH + 1, 0),
+        ] {
+            let client = ScriptedHttpClient::forbidding();
+            let queue = TelemetryQueue::default();
+            let sink = QueueingTelemetrySink::new(&enabled_config(), queue.clone());
 
-    #[test]
-    fn sink_queues_ndjson_with_the_full_user_agent_and_sends_nothing() {
-        let client = ScriptedHttpClient::forbidding();
-        let queue = TelemetryQueue::default();
-        let sink = QueueingTelemetrySink::new(&enabled_config(), queue.clone());
+            let result = sink
+                .emit_auction_events(
+                    &test_services(&client),
+                    AuctionEventBatch::new(vec![test_row(); count]),
+                )
+                .await;
 
-        futures::executor::block_on(sink.emit_auction_events(
-            &test_services(&client),
-            AuctionEventBatch::new(vec![test_row()]),
-        ))
-        .expect("should queue the batch");
-
-        client.assert_no_requests();
-
-        let bodies = queue.take();
-        let [body] = bodies.as_slice() else {
-            panic!("should queue one body, got {bodies:?}");
-        };
-        assert!(body.ends_with('\n'), "should queue newline-delimited JSON");
-        assert!(
-            body.contains(TEST_USER_AGENT),
-            "should keep the complete user agent for Tinybird"
-        );
-    }
-
-    #[test]
-    fn empty_batch_queues_nothing() {
-        let client = ScriptedHttpClient::forbidding();
-        let queue = TelemetryQueue::default();
-        let sink = QueueingTelemetrySink::new(&enabled_config(), queue.clone());
-
-        futures::executor::block_on(
-            sink.emit_auction_events(&test_services(&client), AuctionEventBatch::new(Vec::new())),
-        )
-        .expect("should ignore the empty batch");
-
-        client.assert_no_requests();
-        assert!(queue.take().is_empty(), "should queue no empty batch");
-    }
-
-    #[test]
-    fn sink_rejects_a_row_count_oversize_before_queueing() {
-        let client = ScriptedHttpClient::forbidding();
-        let queue = TelemetryQueue::default();
-        let sink = QueueingTelemetrySink::new(&enabled_config(), queue.clone());
-        let rows = vec![test_row(); TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH + 1];
-
-        let result = futures::executor::block_on(
-            sink.emit_auction_events(&test_services(&client), AuctionEventBatch::new(rows)),
-        );
-
-        client.assert_no_requests();
-
-        assert!(
-            result.is_err(),
-            "best-effort caller will suppress this error"
-        );
-        assert!(
-            queue.take().is_empty(),
-            "should not queue an oversized row batch"
-        );
+            assert_eq!(
+                result.is_err(),
+                count > TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH,
+                "{case}: should reject only the oversized batch: {result:?}"
+            );
+            assert!(
+                client.requests().is_empty(),
+                "{case}: should not send while queueing"
+            );
+            let bodies = queue.take();
+            assert_eq!(
+                bodies.len(),
+                expected_queued,
+                "{case}: should queue only valid nonempty batches"
+            );
+            if let [body] = bodies.as_slice() {
+                assert!(
+                    body.ends_with('\n'),
+                    "{case}: should keep the NDJSON newline"
+                );
+                assert!(
+                    body.contains(TEST_USER_AGENT),
+                    "{case}: should preserve the complete user agent"
+                );
+            }
+        }
     }
 
     #[test]
@@ -534,16 +519,17 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn an_empty_queue_sends_nothing() {
+    #[tokio::test]
+    async fn an_empty_queue_sends_nothing() {
         let client = ScriptedHttpClient::forbidding();
 
-        futures::executor::block_on(send_queued_batches(
+        send_queued_batches(
             &client.http_client(),
             &enabled_config(),
             &TelemetryQueue::default(),
             &"",
-        ));
+        )
+        .await;
 
         client.assert_no_requests();
     }

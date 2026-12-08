@@ -342,8 +342,7 @@ mod tests {
         }
     }
 
-    /// The trait is `async_trait(?Send)` and this crate has no async test runtime,
-    /// so drive the futures directly.
+    // Exercise Fastly's SDK-backed cache without an ambient Tokio runtime.
     fn run<T>(fut: impl core::future::Future<Output = T>) -> T {
         futures::executor::block_on(fut)
     }
@@ -366,8 +365,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_template_reads_back_intact() {
-        let cache = cache();
+    fn stored_template_round_trips_through_platform_trait_object() {
+        let cache: std::sync::Arc<dyn PlatformTemplateCache> = std::sync::Arc::new(cache());
         let key = key("https://example.com/roundtrip");
         let body = b"<html><body>template</body></html>".to_vec();
         let metadata = metadata_for(&body);
@@ -402,60 +401,39 @@ mod tests {
     }
 
     #[test]
-    fn length_mismatch_cancels_the_reservation_obligation() {
+    fn invalid_insert_releases_the_reservation_obligation() {
         let cache = cache();
-        let key = key("https://example.com/reservation-length-mismatch");
-        let body = b"template".to_vec();
-        let mut metadata = metadata_for(&body);
-        metadata.body_len += 1;
-        let reservation = match run(cache.lookup_or_reserve(&key)).expect("lookup should work") {
-            TemplateCacheLookup::Reserved(reservation) => reservation,
-            _ => panic!("a cold lookup should reserve the key"),
-        };
+        for (case, reason) in [
+            ("length-mismatch", "does not match"),
+            ("metadata-encoding", "encoding template metadata failed"),
+        ] {
+            let key = key(&format!("https://example.com/reservation-{case}"));
+            let body = b"template".to_vec();
+            let mut metadata = metadata_for(&body);
+            if case == "length-mismatch" {
+                metadata.body_len += 1;
+            } else {
+                metadata.content_type = "text/html\ninjected".to_owned();
+            }
+            let reservation = match run(cache.lookup_or_reserve(&key)).expect("should look up key")
+            {
+                TemplateCacheLookup::Reserved(reservation) => reservation,
+                _ => panic!("{case}: should reserve the cold key"),
+            };
 
-        let error = reservation
-            .insert(&metadata, body, Duration::from_secs(60))
-            .expect_err("length mismatch should fail insertion");
-
-        assert!(
-            error.to_string().contains("does not match"),
-            "should preserve the original validation reason: {error}"
-        );
-        match run(cache.lookup_or_reserve(&key)).expect("second lookup should work") {
-            TemplateCacheLookup::Reserved(reservation) => reservation
-                .cancel()
-                .expect("should cancel the proof reservation"),
-            _ => panic!("the invalid insert should release the reservation obligation"),
-        }
-    }
-
-    #[test]
-    fn metadata_encoding_failure_cancels_the_reservation_obligation() {
-        let cache = cache();
-        let key = key("https://example.com/reservation-metadata-encoding");
-        let body = b"template".to_vec();
-        let mut metadata = metadata_for(&body);
-        metadata.content_type = "text/html\ninjected".to_string();
-        let reservation = match run(cache.lookup_or_reserve(&key)).expect("lookup should work") {
-            TemplateCacheLookup::Reserved(reservation) => reservation,
-            _ => panic!("a cold lookup should reserve the key"),
-        };
-
-        let error = reservation
-            .insert(&metadata, body, Duration::from_secs(60))
-            .expect_err("invalid metadata should fail insertion");
-
-        assert!(
-            error
-                .to_string()
-                .contains("encoding template metadata failed"),
-            "should preserve the original validation reason: {error}"
-        );
-        match run(cache.lookup_or_reserve(&key)).expect("second lookup should work") {
-            TemplateCacheLookup::Reserved(reservation) => reservation
-                .cancel()
-                .expect("should cancel the proof reservation"),
-            _ => panic!("the invalid insert should release the reservation obligation"),
+            let error = reservation
+                .insert(&metadata, body, Duration::from_secs(60))
+                .expect_err("should reject the invalid insert");
+            assert!(
+                error.to_string().contains(reason),
+                "{case}: should retain the original error: {error}"
+            );
+            match run(cache.lookup_or_reserve(&key)).expect("should look up key again") {
+                TemplateCacheLookup::Reserved(reservation) => reservation
+                    .cancel()
+                    .expect("should cancel proof reservation"),
+                _ => panic!("{case}: should release the reservation after invalid insert"),
+            }
         }
     }
 
@@ -479,42 +457,35 @@ mod tests {
     }
 
     #[test]
-    fn a_different_assembly_mode_does_not_read_the_same_entry() {
-        // The arms emit different bytes. If they shared an entry, one would serve
-        // the other's template.
+    fn changed_mode_or_schema_uses_a_distinct_cache_key() {
         let cache = cache();
-        let esi = key("https://example.com/mode-split");
-        let mut inline = esi.clone();
-        inline.assembly_mode = AssemblyMode::Inline;
-
+        let original = key("https://example.com/mode-and-schema");
         let body = b"esi-template".to_vec();
-        run(cache.put(&esi, &metadata_for(&body), body, Duration::from_secs(60)))
-            .expect("should store");
+        run(cache.put(
+            &original,
+            &metadata_for(&body),
+            body.clone(),
+            Duration::from_secs(60),
+        ))
+        .expect("should store original template");
 
+        let mut inline = original.clone();
+        inline.assembly_mode = AssemblyMode::Inline;
+        let mut bumped = original.clone();
+        bumped.schema_version = TEMPLATE_SCHEMA_VERSION + 1;
+        for (case, key) in [("inline mode", inline), ("new schema", bumped)] {
+            assert_eq!(
+                run(cache.get(&key)).err(),
+                Some(TemplateCacheMiss::NotFound),
+                "{case}: should not use original entry"
+            );
+        }
         assert_eq!(
-            run(cache.get(&inline)).err(),
-            Some(TemplateCacheMiss::NotFound),
-            "inline must not read the ESI arm's template"
-        );
-    }
-
-    #[test]
-    fn a_schema_bump_reads_a_miss_rather_than_a_stale_shape() {
-        let cache = cache();
-        let key_v1 = key("https://example.com/schema");
-        let body = b"old-shape".to_vec();
-        run(cache.put(&key_v1, &metadata_for(&body), body, Duration::from_secs(60)))
-            .expect("should store");
-
-        // A deploy that changes the transform bumps the constant. The old entry must
-        // not be assembled against.
-        let mut key_v2 = key_v1.clone();
-        key_v2.schema_version = TEMPLATE_SCHEMA_VERSION + 1;
-
-        assert_eq!(
-            run(cache.get(&key_v2)).err(),
-            Some(TemplateCacheMiss::NotFound),
-            "a bumped schema changes the key, so the old entry is simply not found"
+            run(cache.get(&original))
+                .expect("should read original key")
+                .body,
+            body,
+            "should preserve the original template"
         );
     }
 
@@ -598,31 +569,6 @@ mod tests {
             run(cache.get(&key)).expect("should read").body,
             first,
             "a fresh entry must not be overwritten by a racing writer"
-        );
-    }
-
-    #[test]
-    fn the_cache_round_trips_through_the_platform_trait_object() {
-        // Every other test here calls `FastlyTemplateCache` concretely. The publisher
-        // never does — it reaches the cache as a `dyn PlatformTemplateCache` behind
-        // `RuntimeServices`. That join is what `app.rs` wires, and until this test it
-        // was only type-checked, never executed.
-        let cache: std::sync::Arc<dyn PlatformTemplateCache> = std::sync::Arc::new(cache());
-        let key = key("https://example.com/via-trait-object");
-        let body = b"<html><body>template</body></html>".to_vec();
-
-        run(cache.put(
-            &key,
-            &metadata_for(&body),
-            body.clone(),
-            Duration::from_secs(60),
-        ))
-        .expect("should store");
-
-        assert_eq!(
-            run(cache.get(&key)).expect("should read back").body,
-            body,
-            "the trait object must reach the same Core Cache the concrete type does"
         );
     }
 

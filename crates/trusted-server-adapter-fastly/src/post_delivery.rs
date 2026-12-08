@@ -152,6 +152,7 @@ mod tests {
         let body = batch
             .to_ndjson(enabled_config().max_body_bytes)
             .expect("should serialize the auction's telemetry");
+        // Queue telemetry without Tokio before driving the synchronous delivery callback.
         futures::executor::block_on(sink.emit_auction_events(&test_services(client), batch))
             .expect("should queue the auction's telemetry");
         (queue, body)
@@ -337,6 +338,7 @@ mod tests {
         )
         .expect("should read the reader's EC context");
         let kv = require_identity_graph(&identity).expect("should open the local identity store");
+        // Read the real KV snapshot outside the manually driven post-delivery work.
         ec_context.set_kv_snapshot(futures::executor::block_on(kv.load_snapshot(ec_id)));
         FinalizeState {
             identity,
@@ -375,6 +377,7 @@ mod tests {
             .status(StatusCode::OK)
             .body(edgezero_core::body::Body::empty())
             .expect("should build the page response");
+        // Run the same executor-free-runtime bridge as the Fastly response callback.
         futures::executor::block_on(ec_finalize_response(
             settings,
             &mut state.ec_state.ec_context,
@@ -473,6 +476,7 @@ mod tests {
         let kv = require_identity_graph(&identity).expect("should open the local identity store");
         let mut live = KvEntry::tombstone(trusted_server_core::ec::current_timestamp());
         live.consent.ok = true;
+        // Seed and read the SDK record without Tokio around the TestClock callback.
         futures::executor::block_on(kv.create(&ec_id, &live)).expect("should seed a live row");
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);

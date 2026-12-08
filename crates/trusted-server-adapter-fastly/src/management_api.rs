@@ -336,7 +336,6 @@ mod tests {
     use edgezero_core::error::EdgeError;
     use edgezero_core::key_value_store::NoopKvStore;
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseMode};
-    use futures::executor::block_on;
     use trusted_server_core::platform::{
         ClientInfo, PlatformConfigStore, PlatformSecretStore, RuntimeServices, StoreId,
     };
@@ -403,16 +402,6 @@ mod tests {
             json["method"], "create_or_recreate",
             "should request upsert semantics so re-rotation of the same kid succeeds"
         );
-    }
-
-    #[test]
-    fn truncate_error_body_limits_length_after_trimming() {
-        let body = format!("  {}  ", "a".repeat(250));
-
-        let truncated = truncate_error_body(&body);
-
-        assert_eq!(truncated.len(), 200, "should cap error bodies at 200 chars");
-        assert_eq!(truncated, "a".repeat(200), "should trim before truncating");
     }
 
     /// Config and secret stores whose writes go through the management client
@@ -502,13 +491,12 @@ mod tests {
             .build()
     }
 
-    fn rotate_example_kid(
+    async fn rotate_example_kid(
         services: &RuntimeServices,
     ) -> Result<KeyRotationResult, Report<TrustedServerError>> {
-        block_on(
-            KeyRotationManager::new("config-store-id", "secret-store-id")
-                .rotate_key(services, Some("example-kid".to_owned())),
-        )
+        KeyRotationManager::new("config-store-id", "secret-store-id")
+            .rotate_key(services, Some("example-kid".to_owned()))
+            .await
     }
 
     fn secrets_uri() -> String {
@@ -526,8 +514,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn rotation_sends_expected_method_headers_and_body() {
+    #[tokio::test]
+    async fn rotation_sends_expected_method_headers_and_body() {
         let clock = TestClock::new();
         let upstream = ScriptedHttpClient::new(&clock);
         upstream.respond_to(
@@ -544,6 +532,7 @@ mod tests {
         }
 
         let rotation = rotate_example_kid(&rotation_services(&upstream, &clock))
+            .await
             .expect("should rotate through the management API");
 
         assert_eq!(rotation.new_kid, "example-kid", "should use the given kid");
@@ -622,8 +611,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rotation_rolls_back_jwk_and_private_key_when_active_kids_write_fails() {
+    #[tokio::test]
+    async fn rotation_rolls_back_jwk_and_private_key_when_active_kids_write_fails() {
         let clock = TestClock::new();
         let upstream = ScriptedHttpClient::new(&clock);
         let secret_uri = format!("{}/example-kid", secrets_uri());
@@ -655,6 +644,7 @@ mod tests {
             );
 
         let error = rotate_example_kid(&rotation_services(&upstream, &clock))
+            .await
             .expect_err("should fail when the active-kids write fails");
 
         assert!(
@@ -686,8 +676,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_2xx_management_response_truncates_body_to_200_chars() {
+    #[tokio::test]
+    async fn non_2xx_management_response_truncates_body_to_200_chars() {
         let clock = TestClock::new();
         let upstream = ScriptedHttpClient::new(&clock);
         let uri = format!("{BASE_URL}/resources/stores/config/config-store-id/item/current-kid");
@@ -698,13 +688,15 @@ mod tests {
                 .body(format!("  {}example-tail  ", "x".repeat(200))),
         );
 
-        let error = block_on(test_management_client().update_config_item(
-            &upstream.http_client(),
-            "config-store-id",
-            "current-kid",
-            "example-kid",
-        ))
-        .expect_err("should fail when the management API answers 500");
+        let error = test_management_client()
+            .update_config_item(
+                &upstream.http_client(),
+                "config-store-id",
+                "current-kid",
+                "example-kid",
+            )
+            .await
+            .expect_err("should fail when the management API answers 500");
 
         assert!(
             matches!(error.current_context(), PlatformError::ConfigStore),
@@ -715,18 +707,27 @@ mod tests {
             .filter_map(|frame| frame.downcast_ref::<String>())
             .find(|text| text.starts_with("management API answered"))
             .expect("should attach the management API answer");
+        let (status, body) = answer
+            .split_once(" - ")
+            .expect("should attach status and body");
+        assert!(
+            status.contains("HTTP 500"),
+            "should retain failing HTTP status: {status}"
+        );
         assert_eq!(
-            answer,
-            &format!(
-                "management API answered HTTP 500 Internal Server Error - {}",
-                "x".repeat(200)
-            ),
-            "should keep the trimmed body truncated to 200 chars"
+            body.chars().count(),
+            200,
+            "should cap the error body at 200 characters"
+        );
+        assert_eq!(
+            body,
+            "x".repeat(200),
+            "should trim whitespace and omit the tail"
         );
     }
 
-    #[test]
-    fn delete_treats_missing_entry_as_deleted() {
+    #[tokio::test]
+    async fn delete_treats_missing_entry_as_deleted() {
         let clock = TestClock::new();
         let upstream = ScriptedHttpClient::new(&clock);
         let item_uri =
@@ -752,17 +753,18 @@ mod tests {
         let client = upstream.http_client();
         let management = test_management_client();
 
-        block_on(management.delete_config_item(&client, "config-store-id", "example-kid"))
+        management
+            .delete_config_item(&client, "config-store-id", "example-kid")
+            .await
             .expect("should treat a missing config item as deleted");
-        block_on(management.delete_secret(&client, "secret-store-id", "example-kid"))
+        management
+            .delete_secret(&client, "secret-store-id", "example-kid")
+            .await
             .expect("should treat a missing secret as deleted");
-        let error = block_on(management.update_config_item(
-            &client,
-            "config-store-id",
-            "example-kid",
-            "example-value",
-        ))
-        .expect_err("should fail a PUT that the management API answers 404");
+        let error = management
+            .update_config_item(&client, "config-store-id", "example-kid", "example-value")
+            .await
+            .expect_err("should fail a PUT that the management API answers 404");
 
         assert!(
             matches!(error.current_context(), PlatformError::ConfigStore),
@@ -778,8 +780,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn create_secret_uses_secret_store_error_for_transport_failures() {
+    #[tokio::test]
+    async fn create_secret_uses_secret_store_error_for_transport_failures() {
         let clock = TestClock::new();
         let upstream = ScriptedHttpClient::new(&clock);
         upstream.respond_to(
@@ -788,13 +790,15 @@ mod tests {
             ScriptedReply::error(EdgeError::bad_gateway("example connection failure")),
         );
 
-        let err = block_on(test_management_client().create_secret(
-            &upstream.http_client(),
-            "store-id",
-            "secret-name",
-            "secret-value",
-        ))
-        .expect_err("should fail when the management API is unreachable");
+        let err = test_management_client()
+            .create_secret(
+                &upstream.http_client(),
+                "store-id",
+                "secret-name",
+                "secret-value",
+            )
+            .await
+            .expect_err("should fail when the management API is unreachable");
 
         assert!(
             matches!(err.current_context(), &PlatformError::SecretStore),

@@ -17,6 +17,7 @@ mod tests {
         OutboundCollectedSlot, OutboundRequest, ResponseDecoding,
     };
     use edgezero_core::time::Deadline;
+    // Drive the real Fastly batch hostcalls without Tokio, as in the request callback.
     use futures::executor::block_on;
     use trusted_server_core::outbound::{
         BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, buffered, outbound_request,
