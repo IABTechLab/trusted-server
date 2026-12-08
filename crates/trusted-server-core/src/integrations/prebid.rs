@@ -5143,73 +5143,51 @@ external_bundle_sri = "sha384-AAAA"
     }
 
     #[test]
-    fn external_bundle_request_cache_mode_validates_version_query() {
+    fn external_bundle_cache_mode_requires_a_matching_configured_version() {
         let sha256 = "a".repeat(64);
-        let mut config = base_config();
-        config.external_bundle_url =
-            Some("https://assets.example/prebid/trusted-prebid.js".to_string());
-        config.external_bundle_sha256 = Some(sha256.clone());
-        let integration = PrebidIntegration::new(config);
-
-        let versioned_req = test_request(format!(
-            "https://pub.example{PREBID_BUNDLE_ROUTE}?v={sha256}"
-        ));
-        let missing_version_req = test_request(format!("https://pub.example{PREBID_BUNDLE_ROUTE}"));
-        let mismatched_req = test_request(format!(
-            "https://pub.example{PREBID_BUNDLE_ROUTE}?v={}",
-            "b".repeat(64)
-        ));
-
-        assert_eq!(
-            integration
-                .external_bundle_request_cache_mode(&versioned_req)
-                .expect("should parse versioned request"),
-            Some(ExternalBundleCacheMode::Immutable),
-            "matching v query should use immutable cache mode"
-        );
-        assert_eq!(
-            integration
-                .external_bundle_request_cache_mode(&missing_version_req)
-                .expect("should parse unversioned request"),
-            Some(ExternalBundleCacheMode::Revalidate),
-            "missing v query should use revalidation cache mode"
-        );
-        assert_eq!(
-            integration
-                .external_bundle_request_cache_mode(&mismatched_req)
-                .expect("should parse mismatched request"),
-            None,
-            "mismatched v query should 404"
-        );
-    }
-
-    #[test]
-    fn external_bundle_request_cache_mode_rejects_version_when_hash_is_absent() {
-        let mut config = base_config();
-        config.external_bundle_url =
-            Some("https://assets.example/prebid/trusted-prebid.js".to_string());
-        let integration = PrebidIntegration::new(config);
-
-        let versioned_req = test_request(format!(
-            "https://pub.example{PREBID_BUNDLE_ROUTE}?v={}",
-            "a".repeat(64)
-        ));
-        let unversioned_req = test_request(format!("https://pub.example{PREBID_BUNDLE_ROUTE}"));
-
-        assert_eq!(
-            integration
-                .external_bundle_request_cache_mode(&versioned_req)
-                .expect("should parse versioned request"),
-            None,
-            "v query should 404 when SHA-256 is omitted"
-        );
-        assert_eq!(
-            integration
-                .external_bundle_request_cache_mode(&unversioned_req)
-                .expect("should parse unversioned request"),
-            Some(ExternalBundleCacheMode::Revalidate),
-            "unversioned request should be served with revalidation cache mode"
-        );
+        let wrong = "b".repeat(64);
+        let plan = crate::auction::compile_auction_plan(&make_settings())
+            .expect("should compile auction plan");
+        for (case, declared, requested, expected) in [
+            (
+                "matching version",
+                Some(&sha256),
+                Some(&sha256),
+                Some(ExternalBundleCacheMode::Immutable),
+            ),
+            (
+                "version missing",
+                Some(&sha256),
+                None,
+                Some(ExternalBundleCacheMode::Revalidate),
+            ),
+            ("version mismatch", Some(&sha256), Some(&wrong), None),
+            ("no hash with version", None, Some(&sha256), None),
+            (
+                "no hash and no version",
+                None,
+                None,
+                Some(ExternalBundleCacheMode::Revalidate),
+            ),
+        ] {
+            let config = PrebidIntegrationConfig {
+                external_bundle_url: Some(
+                    "https://assets.example/prebid/trusted-prebid.js".to_string(),
+                ),
+                external_bundle_sha256: declared.cloned(),
+                ..PrebidIntegrationConfig::default()
+            };
+            let integration = PrebidIntegration::for_browser_plan(&config, &plan);
+            let query = requested.map_or_else(String::new, |version| format!("?v={version}"));
+            let request = test_request(format!("https://pub.example{PREBID_BUNDLE_ROUTE}{query}"));
+            let cache = integration
+                .external_bundle_request_cache_mode(&request)
+                .unwrap_or_else(|error| panic!("{case}: should parse version query: {error:?}"));
+            assert_eq!(
+                cache, expected,
+                "{case}: should permit a version only if it matches the configured hash"
+            );
+        }
     }
 
     #[test]
@@ -5651,25 +5629,7 @@ external_bundle_sri = "sha384-AAAA"
     }
 
     #[test]
-    fn planned_registration_injects_managed_user_ids() {
-        let mut settings = make_settings();
-        settings
-            .integrations
-            .insert_config(
-                "prebid",
-                &json!({
-                    "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
-                    "managed_user_ids": [{
-                        "name": "exampleId",
-                        "params": {"nested": {"value": "</script>"}},
-                        "storage": {"name": "example_env", "refresh_in_seconds": 3600}
-                    }, {"name": "anotherId"}]
-                }),
-            )
-            .expect("should configure prebid");
-        let plan =
-            crate::auction::compile_auction_plan(&settings).expect("should compile auction plan");
+    fn planned_registration_injects_only_configured_managed_user_id_fields() {
         let document_state = IntegrationDocumentState::default();
         let ctx = IntegrationHtmlContext {
             request_host: "pub.example",
@@ -5677,111 +5637,70 @@ external_bundle_sri = "sha384-AAAA"
             origin_host: "origin.example",
             document_state: &document_state,
         };
-        for enabled in [true, false] {
-            let registration = register_for_plan(&settings, &plan.clone().with_enabled(enabled))
-                .expect("should register prebid")
-                .expect("should enable prebid");
-            let inserts = registration.head_injectors[0].head_inserts(&ctx);
-            let script = &inserts[0];
-            assert!(
-                script.contains(r#""managedUserIds":[{"name":"exampleId""#),
-                "should inject managed IDs: {script}"
-            );
-            assert!(
-                script.contains(r#""refreshInSeconds":3600"#),
-                "should use browser storage keys: {script}"
-            );
-            assert!(
-                script.contains(r#"{"name":"anotherId"}"#),
-                "should omit unset fields: {script}"
-            );
-            assert!(
-                !script.contains("</script>\""),
-                "should escape script breakout: {script}"
-            );
-        }
-    }
-
-    #[test]
-    fn head_injector_includes_managed_user_ids() {
-        let mut config = base_config();
-        config.managed_user_ids = vec![PrebidManagedUserIdConfig {
-            name: "exampleId".to_string(),
-            params: serde_json::Map::from_iter([
-                ("pid".to_string(), json!("999")),
-                ("notUse3P".to_string(), json!(true)),
-            ]),
-            storage: Some(PrebidManagedUserIdStorage {
-                storage_type: PrebidUserIdStorageType::Html5,
-                name: "example_env".to_string(),
-                expires: Some(30),
-                refresh_in_seconds: Some(3600),
-            }),
-        }];
-        let integration = PrebidIntegration::new(config);
-        let document_state = IntegrationDocumentState::default();
-        let ctx = IntegrationHtmlContext {
-            request_host: "pub.example",
-            request_scheme: "https",
-            origin_host: "origin.example",
-            document_state: &document_state,
-        };
-
-        let inserts = integration.head_inserts(&ctx);
-        let script = &inserts[0];
-
-        assert!(
-            script.contains(
-                r#""managedUserIds":[{"name":"exampleId","params":{"notUse3P":true,"pid":"999"},"storage":{"type":"html5","name":"example_env","expires":30,"refreshInSeconds":3600}}]"#
+        for (case, configured, expected) in [
+            (
+                "nested params with script text",
+                Some(
+                    json!([{"name":"exampleId", "params":{"nested":{"value":"</script>"}}, "storage":{"name":"example_env","refresh_in_seconds":3600}}, {"name":"anotherId"}]),
+                ),
+                Some(
+                    json!([{"name":"exampleId", "params":{"nested":{"value":"</script>"}}, "storage":{"type":"cookie","name":"example_env","refreshInSeconds":3600}}, {"name":"anotherId"}]),
+                ),
             ),
-            "should inject the managed User ID entry verbatim: {script}"
-        );
-    }
-
-    #[test]
-    fn head_injector_omits_optional_managed_user_id_fields_when_unset() {
-        let mut config = base_config();
-        config.managed_user_ids = vec![PrebidManagedUserIdConfig {
-            name: "exampleId".to_string(),
-            params: serde_json::Map::new(),
-            storage: None,
-        }];
-        let integration = PrebidIntegration::new(config);
-        let document_state = IntegrationDocumentState::default();
-        let ctx = IntegrationHtmlContext {
-            request_host: "pub.example",
-            request_scheme: "https",
-            origin_host: "origin.example",
-            document_state: &document_state,
-        };
-
-        let inserts = integration.head_inserts(&ctx);
-        let script = &inserts[0];
-
-        assert!(
-            script.contains(r#""managedUserIds":[{"name":"exampleId"}]"#),
-            "should omit empty parameters and absent storage: {script}"
-        );
-    }
-
-    #[test]
-    fn head_injector_omits_managed_user_ids_when_none_configured() {
-        let integration = PrebidIntegration::new(base_config());
-        let document_state = IntegrationDocumentState::default();
-        let ctx = IntegrationHtmlContext {
-            request_host: "pub.example",
-            request_scheme: "https",
-            origin_host: "origin.example",
-            document_state: &document_state,
-        };
-
-        let inserts = integration.head_inserts(&ctx);
-        let script = &inserts[0];
-
-        assert!(
-            !script.contains("managedUserIds"),
-            "should omit managed User IDs when none are configured: {script}"
-        );
+            (
+                "full storage config",
+                Some(
+                    json!([{"name":"exampleId", "params":{"notUse3P":true,"pid":"999"}, "storage":{"type":"html5","name":"example_env","expires":30,"refresh_in_seconds":3600}}]),
+                ),
+                Some(
+                    json!([{"name":"exampleId", "params":{"notUse3P":true,"pid":"999"}, "storage":{"type":"html5","name":"example_env","expires":30,"refreshInSeconds":3600}}]),
+                ),
+            ),
+            (
+                "module without params or storage",
+                Some(json!([{"name":"exampleId"}])),
+                Some(json!([{"name":"exampleId"}])),
+            ),
+            ("unconfigured", None, None),
+        ] {
+            let mut settings = make_settings();
+            let mut config = json!({"enabled": true, "external_bundle_url":"https://assets.example/prebid/trusted-prebid.js"});
+            if let Some(entries) = configured {
+                config["managed_user_ids"] = entries;
+            }
+            settings
+                .integrations
+                .insert_config("prebid", &config)
+                .expect("should configure Prebid");
+            let plan = crate::auction::compile_auction_plan(&settings)
+                .expect("should compile auction plan");
+            for enabled in [true, false] {
+                let label = format!("{case}, auction enabled={enabled}");
+                let registration =
+                    register_for_plan(&settings, &plan.clone().with_enabled(enabled))
+                        .expect("should register Prebid")
+                        .expect("should enable Prebid");
+                let inserts = registration.head_injectors[0].head_inserts(&ctx);
+                let script = &inserts[0];
+                assert_eq!(
+                    script.matches("</script>").count(),
+                    1,
+                    "{label}: should escape all embedded script termination text"
+                );
+                let payload = script
+                    .split_once("window.__tsjs_prebid=")
+                    .and_then(|(_, payload)| payload.strip_suffix(";</script>"))
+                    .unwrap_or_else(|| panic!("{label}: should inject JSON config"));
+                let json: Json = serde_json::from_str(payload).unwrap_or_else(|error| {
+                    panic!("{label}: should parse injected JSON config: {error}")
+                });
+                assert_eq!(
+                    json.get("managedUserIds"),
+                    expected.as_ref(),
+                    "{label}: should preserve exact managed IDs, storage and params and omit unset fields"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7483,137 +7402,102 @@ external_bundle_sri = "sha384-AAAA"
     }
 
     #[test]
-    fn prebid_body_preview_truncates_to_character_limit() {
-        let body = "x".repeat(PREBID_ERROR_BODY_PREVIEW_CHARS + 100);
-
-        let preview = prebid_body_preview(body.as_bytes()).expect("should build body preview");
-
-        assert_eq!(
-            preview.text.chars().count(),
-            PREBID_ERROR_BODY_PREVIEW_CHARS,
-            "should cap the upstream body preview"
-        );
-        assert!(preview.truncated, "should report body preview truncation");
-    }
-
-    #[test]
-    fn prebid_body_preview_handles_non_utf8_lossily() {
-        let preview =
-            prebid_body_preview(&[b'o', b'k', 0xff, b'!']).expect("should build body preview");
-
-        assert_eq!(
-            preview.text, "ok\u{fffd}!",
-            "should replace invalid UTF-8 bytes without panicking"
-        );
-        assert!(!preview.truncated, "should retain the complete preview");
-    }
-
-    #[test]
-    fn prebid_body_preview_ignores_bytes_after_bounded_slice() {
-        let mut body = vec![b'x'; PREBID_ERROR_BODY_PREVIEW_BYTES];
-        body.extend_from_slice(&[0xff, b't', b'a', b'i', b'l']);
-
-        let preview = prebid_body_preview(&body).expect("should build body preview");
-
-        assert_eq!(
-            preview.text.chars().count(),
-            PREBID_ERROR_BODY_PREVIEW_CHARS,
-            "should keep the log preview capped"
-        );
-        assert!(
-            !preview.text.contains('\u{fffd}') && !preview.text.contains("tail"),
-            "should not process bytes beyond the bounded preview slice"
-        );
-        assert!(preview.truncated, "should report bounded-slice truncation");
-    }
-
-    #[test]
-    fn prebid_body_preview_bounds_partial_utf8_at_byte_boundary() {
-        let mut body = vec![b'a'; PREBID_ERROR_BODY_PREVIEW_BYTES - 1];
-        body.extend_from_slice("\u{2603}".as_bytes());
-        body.extend_from_slice(b"tail");
-
-        let preview = prebid_body_preview(&body).expect("should build body preview");
-
-        assert_eq!(
-            preview.text.chars().count(),
-            PREBID_ERROR_BODY_PREVIEW_CHARS,
-            "should keep the log preview capped"
-        );
-        assert!(
-            !preview.text.contains("tail"),
-            "should not include bytes beyond the bounded preview slice"
-        );
-        assert!(preview.truncated, "should report partial-body truncation");
-    }
-
-    #[test]
-    fn extract_prebid_error_message_reads_nested_json_message() {
-        let body = br#"{
-            "errors": {
-                "exampleBidder": [{"code": 1, "message": " invalid\nrequest "}]
-            }
-        }"#;
-
-        let message = extract_prebid_error_message(body, Some("application/json"))
-            .expect("should extract nested JSON error message");
-
-        assert_eq!(message.text, "invalid request");
-        assert!(!message.truncated, "should retain the complete message");
-    }
-
-    #[test]
-    fn extract_prebid_error_message_reads_plain_text() {
-        let message = extract_prebid_error_message(
-            b" request rejected\r\nby Prebid Server ",
-            Some("Text/Plain; charset=utf-8"),
-        )
-        .expect("should extract plain-text error message");
-
-        assert_eq!(message.text, "request rejected by Prebid Server");
-        assert!(!message.truncated, "should retain the complete message");
-    }
-
-    #[test]
-    fn extract_prebid_error_message_rejects_html_and_unknown_json_fields() {
-        assert!(
-            extract_prebid_error_message(
-                b"<html><body>internal proxy error</body></html>",
-                Some("text/plain"),
-            )
-            .is_none(),
-            "should not expose HTML error pages"
-        );
-
-        for body in [
-            br#"{"resolvedrequest":{"account":"internal"}}"#.as_slice(),
-            br#"{"errors":{"resolvedrequest":{"account":"internal"}}}"#.as_slice(),
-            br#""internal""#.as_slice(),
-            br#"["internal"]"#.as_slice(),
-        ] {
-            assert!(
-                extract_prebid_error_message(body, Some("application/json")).is_none(),
-                "should only expose strings associated with allowlisted JSON error fields"
+    fn prebid_body_preview_bounds_bytes_and_characters_and_decodes_lossily() {
+        let long = vec![b'x'; PREBID_ERROR_BODY_PREVIEW_CHARS + 100];
+        let mut after_cap = vec![b'x'; PREBID_ERROR_BODY_PREVIEW_BYTES];
+        after_cap.extend_from_slice(&[0xff, b't', b'a', b'i', b'l']);
+        let mut split_scalar = vec![b'a'; PREBID_ERROR_BODY_PREVIEW_BYTES - 1];
+        split_scalar.extend_from_slice("☃tail".as_bytes());
+        let capped_x = "x".repeat(PREBID_ERROR_BODY_PREVIEW_CHARS);
+        let capped_a = "a".repeat(PREBID_ERROR_BODY_PREVIEW_CHARS);
+        let cases: [(_, &[u8], &str, _); 4] = [
+            ("character cap", &long, &capped_x, true),
+            ("invalid UTF-8", &[b'o', b'k', 0xff, b'!'], "ok�!", false),
+            ("invalid suffix past byte cap", &after_cap, &capped_x, true),
+            ("scalar split at byte cap", &split_scalar, &capped_a, true),
+        ];
+        for (case, body, text, truncated) in cases {
+            let actual =
+                prebid_body_preview(body).unwrap_or_else(|| panic!("{case}: should build preview"));
+            assert_eq!(
+                actual.text, text,
+                "{case}: should preserve only the bounded decoded prefix"
+            );
+            assert_eq!(
+                actual.truncated, truncated,
+                "{case}: should report whether bytes were omitted"
             );
         }
     }
 
     #[test]
-    fn extract_prebid_error_message_truncates_public_message() {
-        let body = serde_json::to_vec(&json!({
-            "message": "x".repeat(PREBID_PUBLIC_ERROR_MESSAGE_CHARS + 100),
-        }))
-        .expect("should serialize test error response");
-
-        let message = extract_prebid_error_message(&body, Some("application/json"))
-            .expect("should extract JSON error message");
-
-        assert_eq!(
-            message.text.chars().count(),
-            PREBID_PUBLIC_ERROR_MESSAGE_CHARS,
-            "should cap the browser-visible upstream message"
-        );
-        assert!(message.truncated, "should report public message truncation");
+    fn extracts_only_safe_bounded_public_prebid_messages() {
+        let long = serde_json::to_vec(
+            &json!({"message": "x".repeat(PREBID_PUBLIC_ERROR_MESSAGE_CHARS + 100)}),
+        )
+        .expect("should serialize long message");
+        let capped = "x".repeat(PREBID_PUBLIC_ERROR_MESSAGE_CHARS);
+        type ExpectedMessage<'a> = Option<(&'a str, bool)>;
+        let cases: [(_, &[u8], _, ExpectedMessage<'_>); 8] = [
+            (
+                "nested JSON error",
+                br#"{"errors":{"exampleBidder":[{"code":1,"message":" invalid\nrequest "}]}}"#,
+                "application/json",
+                Some(("invalid request", false)),
+            ),
+            (
+                "plain-text error",
+                b" request rejected\r\nby Prebid Server ",
+                "Text/Plain; charset=utf-8",
+                Some(("request rejected by Prebid Server", false)),
+            ),
+            (
+                "HTML with text/plain type",
+                b"<html><body>internal proxy error</body></html>",
+                "text/plain",
+                None,
+            ),
+            (
+                "request details",
+                br#"{"resolvedrequest":{"account":"internal"}}"#,
+                "application/json",
+                None,
+            ),
+            (
+                "request details nested under errors",
+                br#"{"errors":{"resolvedrequest":{"account":"internal"}}}"#,
+                "application/json",
+                None,
+            ),
+            (
+                "top-level JSON string",
+                br#""internal""#,
+                "application/json",
+                None,
+            ),
+            (
+                "top-level JSON array",
+                br#"["internal"]"#,
+                "application/json",
+                None,
+            ),
+            (
+                "message over public cap",
+                &long,
+                "application/json",
+                Some((&capped, true)),
+            ),
+        ];
+        for (case, body, content_type, expected) in cases {
+            let actual = extract_prebid_error_message(body, Some(content_type));
+            assert_eq!(
+                actual
+                    .as_ref()
+                    .map(|msg| (msg.text.as_str(), msg.truncated)),
+                expected,
+                "{case}: should emit only allowlisted public text and flag truncation"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1262,127 +1262,71 @@ mod tests {
     }
 
     #[test]
-    fn body_stream_decoder_rejects_truncated_deflate_stream() {
-        let compressed = {
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder
-                .write_all(b"deflate payload that spans more than one deflate block boundary")
-                .expect("should write deflate test input");
-            encoder.finish().expect("should finish deflate encoding")
-        };
-        let truncated = &compressed[..compressed.len() / 2];
-        let mut decoder = BodyStreamDecoder::new(Compression::Deflate, usize::MAX);
-        decoder
-            .decode_chunk(bytes::Bytes::copy_from_slice(truncated))
-            .expect("partial deflate input should decode incrementally");
-
-        let err = decoder
-            .finish()
-            .expect_err("truncated deflate stream must fail at finalization");
-
-        assert!(
-            format!("{err:?}").contains("truncated stream"),
-            "should report the missing deflate end marker: {err:?}"
-        );
-    }
-
-    #[test]
-    fn body_stream_decoder_ignores_deflate_trailing_bytes() {
-        let compressed = {
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder
-                .write_all(b"deflate payload")
-                .expect("should write deflate test input");
-            encoder.finish().expect("should finish deflate encoding")
-        };
-        let mut with_trailing = compressed;
-        with_trailing.extend_from_slice(b"junk");
-        let mut decoder = BodyStreamDecoder::new(Compression::Deflate, usize::MAX);
-
-        let decoded = decoder
-            .decode_chunk(bytes::Bytes::from(with_trailing))
-            .expect("complete deflate stream should decode");
-        decoder
-            .finish()
-            .expect("trailing bytes after the end marker should be ignored");
-
-        assert_eq!(
-            decoded.as_ref(),
-            b"deflate payload",
-            "should decode the payload and drop trailing junk"
-        );
-    }
-
-    #[test]
-    fn body_stream_decoder_decodes_deflate_filling_output_buffer_exactly() {
-        // A decoded length one byte past the decoder's internal output buffer
-        // (`STREAM_CHUNK_SIZE`) hits the boundary where flate2 consumes all
-        // input while exactly filling the output buffer and returns
-        // `Status::Ok` with the stream-end marker still pending. The decoder
-        // must drive the inflater to completion instead of reporting a
-        // truncated stream.
-        let payload = vec![b'a'; STREAM_CHUNK_SIZE + 1];
-        let compressed = {
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder
-                .write_all(&payload)
-                .expect("should write deflate test input");
-            encoder.finish().expect("should finish deflate encoding")
-        };
-        let mut decoder = BodyStreamDecoder::new(Compression::Deflate, usize::MAX);
-
-        let mut decoded = decoder
-            .decode_chunk(bytes::Bytes::from(compressed))
-            .expect("complete deflate stream should decode")
-            .to_vec();
-        decoded.extend(
-            decoder
-                .finish()
-                .expect("a complete deflate stream must not report truncation"),
-        );
-
-        assert_eq!(
-            decoded, payload,
-            "should decode the full payload across the output-buffer boundary"
-        );
-    }
-
-    #[test]
-    fn body_stream_decoder_decodes_deflate_split_across_many_chunks() {
-        let payload = vec![b'x'; STREAM_CHUNK_SIZE * 3 + 7];
-        let compressed = {
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder
-                .write_all(&payload)
-                .expect("should write deflate test input");
-            encoder.finish().expect("should finish deflate encoding")
-        };
-        let mut decoder = BodyStreamDecoder::new(Compression::Deflate, usize::MAX);
-
-        let mut decoded = Vec::new();
-        // Feed the compressed stream a few bytes at a time to exercise many
-        // input split points, including splits inside the end-of-stream marker.
-        for piece in compressed.chunks(3) {
-            decoded.extend(
-                decoder
-                    .decode_chunk(bytes::Bytes::copy_from_slice(piece))
-                    .expect("partial deflate input should decode incrementally"),
-            );
+    fn deflate_decoder_respects_end_markers_and_chunk_boundaries() {
+        let truncated = b"deflate payload that spans more than one deflate block boundary";
+        let large = vec![b'x'; STREAM_CHUNK_SIZE * 3 + 7];
+        // One byte over the internal output buffer puts the stream-end marker beyond
+        // a full output scratch, even when the current input is exhausted.
+        let one_over_scratch = vec![b'a'; STREAM_CHUNK_SIZE + 1];
+        for (case, payload, chunk_size, include_trailing, truncate) in [
+            ("truncated", truncated.as_slice(), usize::MAX, false, true),
+            (
+                "trailing junk",
+                b"deflate payload".as_slice(),
+                usize::MAX,
+                true,
+                false,
+            ),
+            (
+                "exact output scratch boundary",
+                &one_over_scratch,
+                usize::MAX,
+                false,
+                false,
+            ),
+            ("many small reads", &large, 3, false, false),
+        ] {
+            let mut compressed = zlib_compress(payload);
+            if include_trailing {
+                compressed.extend_from_slice(b"junk");
+            }
+            if truncate {
+                compressed.truncate(compressed.len() / 2);
+            }
+            let mut decoder = BodyStreamDecoder::new(Compression::Deflate, usize::MAX);
+            let mut decoded = Vec::new();
+            for piece in compressed.chunks(chunk_size) {
+                decoded.extend(
+                    decoder
+                        .decode_chunk(bytes::Bytes::copy_from_slice(piece))
+                        .unwrap_or_else(|error| {
+                            panic!("{case}: should decode chunks incrementally: {error:?}")
+                        }),
+                );
+            }
+            let result = decoder.finish();
+            if truncate {
+                let error = result.expect_err("truncated: should fail at finalization");
+                assert!(
+                    format!("{error:?}").contains("truncated stream"),
+                    "{case}: should report the missing stream end marker: {error:?}"
+                );
+            } else {
+                if include_trailing {
+                    assert_eq!(
+                        decoded, payload,
+                        "{case}: should release complete payload before finish"
+                    );
+                }
+                decoded.extend(result.unwrap_or_else(|error| {
+                    panic!("{case}: should finalize complete stream: {error:?}")
+                }));
+                assert_eq!(
+                    decoded, payload,
+                    "{case}: should decode the entire payload without trailing bytes"
+                );
+            }
         }
-        decoded.extend(
-            decoder
-                .finish()
-                .expect("a complete deflate stream must finalize"),
-        );
-
-        assert_eq!(
-            decoded, payload,
-            "should decode the full payload regardless of input split points"
-        );
     }
 
     fn zlib_compress(data: &[u8]) -> Vec<u8> {
@@ -1394,49 +1338,43 @@ mod tests {
     }
 
     #[test]
-    fn deflate_decode_caps_buffer_capacity_at_decoded_limit() {
-        // Regression for the ~2× allocation: `decompress_vec` doubled the output
-        // `Vec` and let the inflater fill the doubled capacity before the cap
-        // check ran, so a 16 MiB limit peaked at 32 MiB. The fixed-scratch
-        // decoder must decode a body sitting exactly at the cap without letting
-        // its accumulator balloon toward twice the ceiling.
+    fn deflate_decoder_never_expands_past_the_cumulative_cap() {
         let cap = STREAM_CHUNK_SIZE * 16;
-        let payload = vec![b'a'; cap];
-        let compressed = zlib_compress(&payload);
-        let mut decoder = DeflateStreamDecoder::new(Rc::new(Cell::new(0)), cap);
-
-        let decoded = decoder
-            .decode(&compressed)
-            .expect("a body exactly at the cap must decode");
-
-        assert_eq!(decoded.len(), cap, "should decode the whole payload");
-        assert!(
-            decoded.capacity() <= cap + STREAM_CHUNK_SIZE,
-            "decode buffer must not balloon toward ~2× the cap: cap={cap} capacity={}",
-            decoded.capacity()
-        );
-    }
-
-    #[test]
-    fn deflate_decode_rejects_bomb_before_expanding_past_limit() {
-        // A tiny compressed input that expands to far more than twice the cap
-        // must be rejected by the cumulative charge, not decoded in full first.
-        let cap = STREAM_CHUNK_SIZE * 16;
-        let bomb = zlib_compress(&vec![0_u8; cap * 64]);
-        assert!(
-            bomb.len() < cap,
-            "test precondition: the bomb's compressed form must stay well under the cap"
-        );
-        let mut decoder = DeflateStreamDecoder::new(Rc::new(Cell::new(0)), cap);
-
-        let err = decoder
-            .decode(&bomb)
-            .expect_err("a bomb expanding past the cap must error");
-
-        assert!(
-            format!("{err:?}").contains("decoded size exceeded"),
-            "should report the cumulative decoded cap: {err:?}"
-        );
+        for (case, payload_len, accepted) in [
+            ("exact cap", cap, true),
+            ("expansion far past cap", cap * 64, false),
+        ] {
+            let payload = vec![0_u8; payload_len];
+            let compressed = zlib_compress(&payload);
+            assert!(
+                compressed.len() < cap,
+                "{case}: should have compressed input below the decoded cap"
+            );
+            let mut decoder = DeflateStreamDecoder::new(Rc::new(Cell::new(0)), cap);
+            let actual = decoder.decode(&compressed);
+            assert_eq!(
+                actual.is_ok(),
+                accepted,
+                "{case}: should accept only a decoded payload within the limit"
+            );
+            match actual {
+                Ok(decoded) => {
+                    assert_eq!(
+                        decoded.len(),
+                        cap,
+                        "{case}: should decode the whole payload"
+                    );
+                    assert!(
+                        decoded.capacity() <= cap + STREAM_CHUNK_SIZE,
+                        "{case}: should bound accumulator capacity at cap plus one scratch"
+                    );
+                }
+                Err(error) => assert!(
+                    format!("{error:?}").contains("decoded size exceeded"),
+                    "{case}: should report the cumulative decoded cap: {error:?}"
+                ),
+            }
+        }
     }
 
     fn gzip_member(data: &[u8]) -> Vec<u8> {
@@ -1445,36 +1383,6 @@ mod tests {
             .write_all(data)
             .expect("should write gzip test input");
         encoder.finish().expect("should finish gzip encoding")
-    }
-
-    #[test]
-    fn body_stream_decoder_emits_small_gzip_member_before_finish() {
-        // `flate2::write::GzDecoder` holds decoded output in a 32 KiB internal
-        // buffer that drains only on the next write or on a flush, so a page
-        // whose whole expansion fits there surfaced zero bytes from
-        // `decode_chunk`. The streaming caller then polled the origin again
-        // instead of emitting content, and the document reached the client only
-        // at `finish` — after origin EOF, and on the publisher hold path after
-        // auction collection.
-        let document = b"<html><head></head><body>small page</body></html>";
-        let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
-
-        let decoded = decoder
-            .decode_chunk(bytes::Bytes::from(gzip_member(document)))
-            .expect("a complete small gzip member must decode");
-
-        assert_eq!(
-            decoded.as_ref(),
-            document,
-            "the first chunk must release the decoded document instead of withholding it until finish"
-        );
-        assert!(
-            decoder
-                .finish()
-                .expect("a complete gzip member must finalize")
-                .is_empty(),
-            "finish must have nothing left to emit once the chunk released it"
-        );
     }
 
     #[test]
@@ -1610,162 +1518,169 @@ mod tests {
     }
 
     #[test]
-    fn body_stream_decoder_decodes_multi_member_gzip_single_chunk() {
-        let mut compressed = gzip_member(b"first member ");
-        compressed.extend(gzip_member(b"second member"));
-        let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
-
-        let mut decoded = decoder
-            .decode_chunk(bytes::Bytes::from(compressed))
-            .expect("a multi-member gzip body must decode all members")
-            .to_vec();
-        decoded.extend(
-            decoder
-                .finish()
-                .expect("a multi-member gzip body must finalize"),
-        );
-
-        assert_eq!(
-            decoded, b"first member second member",
-            "should concatenate the decoded output of every gzip member"
-        );
-    }
-
-    #[test]
-    fn body_stream_decoder_decodes_multi_member_gzip_split_across_chunks() {
-        let mut compressed = gzip_member(b"alpha");
-        compressed.extend(gzip_member(b"omega"));
-        let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
-
-        let mut decoded = Vec::new();
-        for piece in compressed.chunks(4) {
-            decoded.extend(
-                decoder
-                    .decode_chunk(bytes::Bytes::copy_from_slice(piece))
-                    .expect("multi-member gzip should decode across chunk boundaries"),
+    fn gzip_decoder_streams_small_and_concatenated_members() {
+        let document = b"<html><head></head><body>small page</body></html>";
+        let cases: [(_, &[&[u8]], _, _, &[u8]); 3] = [
+            (
+                "small single member before EOF",
+                &[document],
+                usize::MAX,
+                true,
+                document,
+            ),
+            (
+                "multiple members in one read",
+                &[b"first member ", b"second member"],
+                usize::MAX,
+                false,
+                b"first member second member",
+            ),
+            (
+                "members spanning small reads",
+                &[b"alpha", b"omega"],
+                4,
+                false,
+                b"alphaomega",
+            ),
+        ];
+        for (case, members, chunk_size, immediate, expected) in cases {
+            let compressed = members
+                .iter()
+                .flat_map(|member| gzip_member(member))
+                .collect::<Vec<_>>();
+            let mut decoded = Vec::new();
+            let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
+            for piece in compressed.chunks(chunk_size) {
+                decoded.extend(
+                    decoder
+                        .decode_chunk(bytes::Bytes::copy_from_slice(piece))
+                        .unwrap_or_else(|error| {
+                            panic!("{case}: should decode gzip chunks: {error:?}")
+                        }),
+                );
+            }
+            // Small pages must reach the client before the origin reaches EOF.
+            if immediate {
+                assert_eq!(
+                    decoded, expected,
+                    "{case}: should release a complete small member before finish"
+                );
+            }
+            let tail = decoder.finish().unwrap_or_else(|error| {
+                panic!("{case}: should finalize all gzip members: {error:?}")
+            });
+            if immediate {
+                assert!(
+                    tail.is_empty(),
+                    "{case}: should have nothing to release at EOF"
+                );
+            }
+            decoded.extend(tail);
+            assert_eq!(
+                decoded, expected,
+                "{case}: should return the concatenated decoded bytes"
             );
         }
-        decoded.extend(
-            decoder
-                .finish()
-                .expect("a multi-member gzip body must finalize"),
-        );
-
-        assert_eq!(
-            decoded, b"alphaomega",
-            "should decode both gzip members split across chunk boundaries"
-        );
     }
 
     #[test]
-    fn body_stream_decoder_ignores_gzip_trailing_bytes() {
-        let mut with_trailing = gzip_member(b"gzip payload");
-        with_trailing.extend_from_slice(b"junk");
-        let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
-
-        let mut decoded = decoder
-            .decode_chunk(bytes::Bytes::from(with_trailing))
-            .expect("complete gzip member should decode")
-            .to_vec();
-        decoded.extend(
-            decoder
-                .finish()
-                .expect("trailing bytes after the final member should be ignored"),
-        );
-
-        assert_eq!(
-            decoded, b"gzip payload",
-            "should decode the payload and drop trailing junk"
-        );
-    }
-
-    #[test]
-    fn body_stream_decoder_ignores_gzip_trailing_bytes_split_across_chunks() {
-        let mut with_trailing = gzip_member(b"first member ");
-        with_trailing.extend(gzip_member(b"second member"));
-        with_trailing.extend_from_slice(b"trailing garbage");
-        let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
-
-        let mut decoded = Vec::new();
-        // Small pieces exercise every split point, including inside the
-        // member boundary sniff and inside the garbage itself.
-        for piece in with_trailing.chunks(3) {
-            decoded.extend(
+    fn gzip_decoder_ignores_trailing_junk_but_not_a_broken_member() {
+        struct Case {
+            name: &'static str,
+            members: &'static [&'static [u8]],
+            tail: &'static [u8],
+            chunk_size: usize,
+            truncate: bool,
+            expected: Result<&'static [u8], &'static str>,
+        }
+        let cases = [
+            Case {
+                name: "trailing junk",
+                members: &[b"gzip payload"],
+                tail: b"junk",
+                chunk_size: usize::MAX,
+                truncate: false,
+                expected: Ok(b"gzip payload"),
+            },
+            Case {
+                name: "trailing junk across reads",
+                members: &[b"first member ", b"second member"],
+                tail: b"trailing garbage",
+                chunk_size: 3,
+                truncate: false,
+                expected: Ok(b"first member second member"),
+            },
+            Case {
+                name: "trailing magic prefix byte",
+                members: &[b"gzip payload"],
+                tail: &[0x1f],
+                chunk_size: usize::MAX,
+                truncate: false,
+                expected: Ok(b"gzip payload"),
+            },
+            Case {
+                name: "corrupt pseudo-member",
+                members: &[b"gzip payload"],
+                tail: &[0x1f, 0x8b, b'j', b'u', b'n', b'k'],
+                chunk_size: usize::MAX,
+                truncate: false,
+                expected: Err("gzip"),
+            },
+            Case {
+                name: "truncated member",
+                members: &[b"gzip payload that spans more than one deflate block"],
+                tail: &[],
+                chunk_size: usize::MAX,
+                truncate: true,
+                expected: Err("finalize gzip"),
+            },
+        ];
+        for case in cases {
+            let name = case.name;
+            let mut compressed = case
+                .members
+                .iter()
+                .flat_map(|member| gzip_member(member))
+                .collect::<Vec<_>>();
+            compressed.extend_from_slice(case.tail);
+            if case.truncate {
+                compressed.truncate(compressed.len() / 2);
+            }
+            let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
+            let mut decoded = Vec::new();
+            let feed = compressed.chunks(case.chunk_size).try_for_each(|piece| {
                 decoder
                     .decode_chunk(bytes::Bytes::copy_from_slice(piece))
-                    .expect("gzip members followed by garbage should decode"),
-            );
+                    .map(|output| decoded.extend(output))
+            });
+            if case.truncate {
+                assert!(
+                    feed.is_ok(),
+                    "{name}: should decode partial input without failing until finalization"
+                );
+            }
+            if case.tail == [0x1f] {
+                assert_eq!(
+                    decoded, b"gzip payload",
+                    "{name}: should emit the payload while holding the possible magic prefix"
+                );
+            }
+            let result = feed.and_then(|()| decoder.finish()).map(|tail| {
+                decoded.extend(tail);
+                decoded
+            });
+            match (result, case.expected) {
+                (Ok(output), Ok(expected)) => assert_eq!(
+                    output, expected,
+                    "{name}: should release every intact member and discard trailing junk"
+                ),
+                (Err(error), Err(expected)) => assert!(
+                    format!("{error:?}").contains(expected),
+                    "{name}: should report {expected}: {error:?}"
+                ),
+                (result, expected) => panic!("{name}: expected {expected:?}, got {result:?}"),
+            }
         }
-        decoded.extend(
-            decoder
-                .finish()
-                .expect("trailing bytes after the final member should be ignored"),
-        );
-
-        assert_eq!(
-            decoded, b"first member second member",
-            "should decode every member and drop the trailing garbage"
-        );
-    }
-
-    #[test]
-    fn body_stream_decoder_ignores_gzip_lone_trailing_magic_prefix_byte() {
-        // A single 0x1f after the final member could be the start of another
-        // member; at end of input it must be treated as garbage, not an error.
-        let mut with_trailing = gzip_member(b"gzip payload");
-        with_trailing.push(0x1f);
-        let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
-
-        let decoded = decoder
-            .decode_chunk(bytes::Bytes::from(with_trailing))
-            .expect("complete gzip member should decode");
-        decoder
-            .finish()
-            .expect("a lone trailing magic prefix byte should be ignored");
-
-        assert_eq!(
-            decoded.as_ref(),
-            b"gzip payload",
-            "should decode the payload and drop the lone trailing byte"
-        );
-    }
-
-    #[test]
-    fn body_stream_decoder_rejects_trailing_bytes_resembling_gzip_member() {
-        // Trailing bytes that start with the gzip magic number are decoded as
-        // a member, so a corrupt pseudo-member still fails: tolerance is
-        // best-effort and never accepts data that claims to be a member.
-        let mut with_trailing = gzip_member(b"gzip payload");
-        with_trailing.extend_from_slice(&[0x1f, 0x8b, b'j', b'u', b'n', b'k']);
-        let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
-
-        let result = decoder
-            .decode_chunk(bytes::Bytes::from(with_trailing))
-            .and_then(|_| decoder.finish().map(|_| ()));
-
-        let err = result.expect_err("garbage that resembles a gzip member must fail");
-        assert!(
-            format!("{err:?}").contains("gzip"),
-            "should report a gzip decode failure: {err:?}"
-        );
-    }
-
-    #[test]
-    fn body_stream_decoder_rejects_truncated_gzip_stream() {
-        let compressed = gzip_member(b"gzip payload that spans more than one deflate block");
-        let truncated = &compressed[..compressed.len() / 2];
-        let mut decoder = BodyStreamDecoder::new(Compression::Gzip, usize::MAX);
-        decoder
-            .decode_chunk(bytes::Bytes::copy_from_slice(truncated))
-            .expect("partial gzip input should decode incrementally");
-
-        let err = decoder
-            .finish()
-            .expect_err("a truncated gzip member must fail at finalization");
-        assert!(
-            format!("{err:?}").contains("finalize gzip"),
-            "should report the gzip finalization failure: {err:?}"
-        );
     }
 
     /// Verify that `lol_html` fragments text nodes when input chunks split
