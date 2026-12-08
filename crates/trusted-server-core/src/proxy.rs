@@ -3080,55 +3080,216 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_missing_param_returns_400() {
+    async fn proxy_missing_signing_parameters_return_bad_gateway_without_dispatch() {
         let settings = create_test_settings();
-        let req = build_http_request(Method::GET, "https://example.com/first-party/proxy");
-        let err: Report<TrustedServerError> =
-            handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
+        for (case, query, missing) in [
+            ("missing target", "", "tsurl"),
+            (
+                "missing token",
+                "?tsurl=https%3A%2F%2Fcdn.example%2Fa.png",
+                "tstoken",
+            ),
+        ] {
+            let client = ScriptedHttpClient::forbidding();
+            let services = build_services_with_outbound_client(&client, &TestClock::new());
+            let req = build_http_request(
+                Method::GET,
+                format!("https://example.com/first-party/proxy{query}"),
+            );
+            let err = handle_first_party_proxy(&settings, &services, &EcContext::default(), req)
                 .await
-                .expect_err("expected error");
-        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
+                .expect_err("should reject a missing signing parameter");
+            assert_eq!(
+                err.current_context().status_code(),
+                StatusCode::BAD_GATEWAY,
+                "{case}: should return 502"
+            );
+            assert!(
+                matches!(err.current_context(), TrustedServerError::Proxy { message } if message == &format!("missing {missing} parameter")),
+                "{case}: should identify the missing parameter: {err:?}"
+            );
+            assert!(
+                client.requests().is_empty(),
+                "{case}: should not dispatch upstream"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn proxy_missing_or_invalid_token_returns_400() {
-        let settings = create_test_settings();
-        // missing tstoken should 400
-        let req = build_http_request(
-            Method::GET,
-            "https://example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example%2Fa.png",
-        );
-        let err: Report<TrustedServerError> =
-            handle_first_party_proxy(&settings, &noop_services(), &EcContext::default(), req)
+    async fn proxy_sign_binds_the_checked_target_and_uses_the_configured_public_origin() {
+        #[derive(Clone, Copy)]
+        enum Ingress {
+            Unchecked,
+            Checked(Option<&'static str>),
+            AuthenticatedForwarder,
+        }
+        struct Case {
+            name: &'static str,
+            wire_scheme: &'static str,
+            ingress: Ingress,
+            input: &'static str,
+            target: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "ordered query and configured public port",
+                wire_scheme: "https",
+                ingress: Ingress::Unchecked,
+                input: "https://cdn.example/asset.js?c=3&b=2",
+                target: "https://cdn.example/asset.js?c=3&b=2",
+            },
+            Case {
+                name: "checked HTTP overrides absolute HTTPS",
+                wire_scheme: "https",
+                ingress: Ingress::Checked(Some("http")),
+                input: "//cdn.example/asset.js",
+                target: "http://cdn.example/asset.js",
+            },
+            Case {
+                name: "checked HTTPS overrides absolute HTTP",
+                wire_scheme: "http",
+                ingress: Ingress::Checked(Some("https")),
+                input: "//cdn.example/asset.js",
+                target: "https://cdn.example/asset.js",
+            },
+            Case {
+                name: "checked absent ignores absolute HTTPS",
+                wire_scheme: "https",
+                ingress: Ingress::Checked(None),
+                input: "//cdn.example/asset.js",
+                target: "http://cdn.example/asset.js",
+            },
+            Case {
+                name: "authenticated public HTTPS overrides HTTP",
+                wire_scheme: "http",
+                ingress: Ingress::AuthenticatedForwarder,
+                input: "//cdn.example.com/asset.js",
+                target: "https://cdn.example.com/asset.js",
+            },
+            Case {
+                name: "upstream custom port",
+                wire_scheme: "https",
+                ingress: Ingress::Unchecked,
+                input: "https://cdn.example.com:9443/img/300x250.svg",
+                target: "https://cdn.example.com:9443/img/300x250.svg",
+            },
+        ];
+        for case in cases {
+            let label = case.name;
+            let mut settings = create_test_settings();
+            settings.publisher.public_origin =
+                Some("https://ads.publisher.example:8443".to_string());
+            let body = serde_json::json!({"url": case.input});
+            let mut request = build_http_post_json_request(
+                format!("{}://edge.example/first-party/sign", case.wire_scheme),
+                &body,
+            );
+            match case.ingress {
+                Ingress::Unchecked => {}
+                Ingress::Checked(scheme) => {
+                    let origin = scheme.map(|scheme| {
+                        InboundOrigin::parse(scheme, "edge.example", OriginSource::TransportBinding)
+                            .expect("should validate adapter origin")
+                    });
+                    request.extensions_mut().insert(RequestIngress::new(
+                        CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+                        origin,
+                        HeaderFidelity::default(),
+                    ));
+                }
+                Ingress::AuthenticatedForwarder => {
+                    settings.publisher.domain = "publisher.example.com".to_string();
+                    const SECRET: &str = "fictional-forwarder-secret-0123456789";
+                    settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+                        auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+                        shared_secret: crate::redacted::Redacted::new(SECRET.to_owned()),
+                    });
+                    request.headers_mut().insert(
+                        crate::forwarder::FORWARDER_AUTH_HEADER,
+                        HeaderValue::from_static(SECRET),
+                    );
+                    request.headers_mut().insert(
+                        "x-forwarded-host",
+                        HeaderValue::from_static("publisher.example.com:8443"),
+                    );
+                    request
+                        .headers_mut()
+                        .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+                    crate::test_support::tests::with_request_parts(&mut request, |parts| {
+                        crate::forwarder::prepare_trusted_forwarder(parts, &settings);
+                    });
+                }
+            }
+            let now = || {
+                web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
+                    .expect("should read Unix time")
+                    .as_secs()
+            };
+            let before = now();
+            let response = handle_first_party_proxy_sign(&settings, &noop_services(), request)
                 .await
-                .expect_err("expected error");
-        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
-    }
-
-    #[tokio::test]
-    async fn proxy_sign_returns_signed_url() {
-        let mut settings = create_test_settings();
-        settings.publisher.public_origin = Some("https://ads.publisher.example:8443".to_string());
-        let body = serde_json::json!({
-            "url": "https://cdn.example/asset.js?c=3&b=2",
-        });
-        let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
-        let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-            .await
-            .expect("sign ok");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let json = response_body_string(resp);
-        assert!(
-            json.contains("https://ads.publisher.example:8443/first-party/proxy?tsurl="),
-            "{}",
-            json
-        );
-        assert!(json.contains("tsexp"), "{}", json);
-        assert!(
-            json.contains("\"base\":\"https://cdn.example/asset.js\""),
-            "{}",
-            json
-        );
+                .unwrap_or_else(|error| panic!("{label}: should sign allowed target: {error:?}"));
+            let after = now();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{label}: should return 200"
+            );
+            let body: serde_json::Value = serde_json::from_str(&response_body_string(response))
+                .expect("should parse JSON response");
+            let expected_base = case
+                .target
+                .split('?')
+                .next()
+                .expect("should have target base");
+            assert_eq!(
+                body["base"].as_str(),
+                Some(expected_base),
+                "{label}: should sign the expected base URL"
+            );
+            let href = body["href"].as_str().expect("should include signed href");
+            let signed = url::Url::parse(href).expect("should parse signed href");
+            assert_eq!(
+                signed.origin().ascii_serialization(),
+                "https://ads.publisher.example:8443",
+                "{label}: should keep the configured public origin and port"
+            );
+            assert_eq!(
+                signed.path(),
+                "/first-party/proxy",
+                "{label}: should sign for the proxy route"
+            );
+            let query = signed.query_pairs().collect::<Vec<_>>();
+            for parameter in ["tsurl", "tstoken", "tsexp"] {
+                assert_eq!(
+                    query.iter().filter(|(name, _)| name == parameter).count(),
+                    1,
+                    "{label}: should include exactly one {parameter}"
+                );
+            }
+            let expiry = query
+                .iter()
+                .find(|(name, _)| name == "tsexp")
+                .expect("should include expiry")
+                .1
+                .parse::<u64>()
+                .expect("should encode Unix expiry");
+            assert!(
+                (before + 30..=after + 30).contains(&expiry),
+                "{label}: should encode a 30-second replay window"
+            );
+            let validated =
+                reconstruct_and_validate_signed_target(&settings, href).unwrap_or_else(|error| {
+                    panic!("{label}: should verify the emitted signature: {error:?}")
+                });
+            let delimiter = if case.target.contains('?') { '&' } else { '?' };
+            assert_eq!(
+                validated.target_url,
+                format!("{}{delimiter}tsexp={expiry}", case.target),
+                "{label}: should sign the exact upstream URL and expiry"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3540,98 +3701,6 @@ mod tests {
                 );
             }
         };
-    }
-
-    #[tokio::test]
-    async fn checked_ingress_proxy_sign_overrides_absolute_request_target_scheme() {
-        let settings = create_test_settings();
-        for (wire_scheme, transport_scheme, checked_scheme) in [
-            ("https", Some("http"), "http"),
-            ("http", Some("https"), "https"),
-            ("https", None, "http"),
-        ] {
-            let body = serde_json::json!({ "url": "//cdn.example/asset.js" });
-            let mut req = build_http_post_json_request(
-                format!("{wire_scheme}://edge.example/first-party/sign"),
-                &body,
-            );
-            let origin = transport_scheme.map(|scheme| {
-                InboundOrigin::parse(scheme, "edge.example", OriginSource::TransportBinding)
-                    .expect("should validate the adapter-owned origin")
-            });
-            req.extensions_mut().insert(RequestIngress::new(
-                CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
-                origin,
-                HeaderFidelity::default(),
-            ));
-            let response = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-                .await
-                .expect("should sign using checked ingress metadata");
-            let json = response_body_string(response);
-            assert!(
-                json.contains(&format!(
-                    "\"base\":\"{checked_scheme}://cdn.example/asset.js\""
-                )),
-                "should not let an absolute request target override checked transport: {json}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn public_origin_proxy_sign_overrides_explicit_transport_scheme() {
-        let mut settings = create_test_settings();
-        settings.publisher.domain = "publisher.example.com".to_owned();
-        settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
-            auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
-            shared_secret: crate::redacted::Redacted::new(
-                "fictional-forwarder-secret-0123456789".to_owned(),
-            ),
-        });
-        let body = serde_json::json!({ "url": "//cdn.example.com/asset.js" });
-        let mut req =
-            build_http_post_json_request("http://internal.example.com/first-party/sign", &body);
-        req.headers_mut().insert(
-            crate::forwarder::FORWARDER_AUTH_HEADER,
-            HeaderValue::from_static("fictional-forwarder-secret-0123456789"),
-        );
-        req.headers_mut().insert(
-            "x-forwarded-host",
-            HeaderValue::from_static("publisher.example.com:8443"),
-        );
-        req.headers_mut()
-            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        crate::test_support::tests::with_request_parts(&mut req, |parts| {
-            crate::forwarder::prepare_trusted_forwarder(parts, &settings);
-        });
-
-        let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-            .await
-            .expect("should sign protocol-relative URL");
-        let json = response_body_string(resp);
-        assert!(
-            json.contains("\"base\":\"https://cdn.example.com/asset.js\""),
-            "should inherit authenticated public HTTPS: {json}"
-        );
-    }
-
-    #[tokio::test]
-    async fn proxy_sign_preserves_non_standard_port() {
-        let settings = create_test_settings();
-        let body = serde_json::json!({
-            "url": "https://cdn.example.com:9443/img/300x250.svg",
-        });
-        let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
-        let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-            .await
-            .expect("should sign URL with non-standard port");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let json = response_body_string(resp);
-        // Port 9443 should be preserved (URL-encoded as %3A9443)
-        assert!(
-            json.contains("%3A9443"),
-            "Port should be preserved in signed URL: {}",
-            json
-        );
     }
 
     #[test]
@@ -5213,32 +5282,26 @@ mod tests {
     }
 
     #[test]
-    fn image_accept_sets_fallback_content_type_when_missing() {
+    fn image_accept_sets_the_fallback_content_type_in_both_response_modes() {
         let settings = create_test_settings();
-        let beresp = build_http_response(StatusCode::OK, EdgeBody::from("PNG"));
         let mut req = build_http_request(Method::GET, "https://edge.example/first-party/proxy");
         req.headers_mut()
             .insert(HEADER_ACCEPT, HeaderValue::from_static("image/*"));
-        let out = finalize(&settings, &req, "https://cdn.example/pixel.gif", beresp)
-            .expect("finalize should succeed");
-        // Since CT was missing and Accept indicates image, it should set a valid fallback.
-        let ct = response_header(&out, header::CONTENT_TYPE)
-            .expect("should include Content-Type header");
-        assert_eq!(ct, IMAGE_FALLBACK_CONTENT_TYPE);
-    }
-
-    #[test]
-    fn streaming_image_accept_sets_fallback_content_type_when_missing() {
-        let beresp = build_http_response(StatusCode::OK, EdgeBody::from("GIF"));
-        let mut req = build_http_request(Method::GET, "https://edge.example/first-party/proxy");
-        req.headers_mut()
-            .insert(HEADER_ACCEPT, HeaderValue::from_static("image/*"));
-
-        let out = finalize_streaming(&req, "https://cdn.example/pixel.gif", beresp);
-        let ct = response_header(&out, header::CONTENT_TYPE)
-            .expect("should include Content-Type header");
-
-        assert_eq!(ct, IMAGE_FALLBACK_CONTENT_TYPE);
+        let target = "https://cdn.example/pixel.gif";
+        for (case, streaming, body) in [("buffered", false, "PNG"), ("streaming", true, "GIF")] {
+            let response = build_http_response(StatusCode::OK, EdgeBody::from(body));
+            let out = if streaming {
+                finalize_streaming(&req, target, response)
+            } else {
+                finalize(&settings, &req, target, response)
+                    .expect("should finalize buffered response")
+            };
+            assert_eq!(
+                response_header(&out, header::CONTENT_TYPE),
+                Some(IMAGE_FALLBACK_CONTENT_TYPE),
+                "{case}: should choose the image fallback for missing Content-Type"
+            );
+        }
     }
 
     #[test]
@@ -5770,145 +5833,124 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_request_post_redirect_drops_body_for_301_302_303() {
-        for status in [301, 302, 303] {
+    async fn proxy_redirects_apply_method_and_body_rules_per_status() {
+        enum FollowUp {
+            Stop,
+            BodylessGet,
+            Replay,
+            Head,
+        }
+        let cases = [
+            (Method::POST, 301, FollowUp::BodylessGet),
+            (Method::POST, 302, FollowUp::BodylessGet),
+            (Method::POST, 303, FollowUp::BodylessGet),
+            (Method::PUT, 301, FollowUp::Stop),
+            (Method::PUT, 302, FollowUp::Stop),
+            (Method::PATCH, 301, FollowUp::Stop),
+            (Method::PATCH, 302, FollowUp::Stop),
+            (Method::DELETE, 301, FollowUp::Stop),
+            (Method::DELETE, 302, FollowUp::Stop),
+            (Method::PUT, 303, FollowUp::BodylessGet),
+            (Method::POST, 307, FollowUp::Replay),
+            (Method::POST, 308, FollowUp::Replay),
+            (Method::HEAD, 301, FollowUp::Head),
+            (Method::HEAD, 302, FollowUp::Head),
+            (Method::HEAD, 303, FollowUp::Head),
+        ];
+        for (method, status, follow_up) in cases {
+            let case = format!("{method} {status}");
             let capture = LogCapture::start();
-            let (client, _response) = proxy_through_redirect(&Method::POST, status).await;
-
+            let (client, response) = proxy_through_redirect(&method, status).await;
             let records = capture.take_all();
             drop(capture);
-            let dropped: Vec<_> = records
-                .iter()
-                .filter(|record| record.message.starts_with("dropping"))
-                .collect();
-            assert!(
-                matches!(
-                    dropped.as_slice(),
-                    [record] if record.level == log::Level::Warn
-                        && record.message
-                            == format!(
-                                "dropping the POST request body on a {status} redirect to `redirect.example.com`"
-                            )
+
+            let (expected_status, second_method, second_body) = match follow_up {
+                FollowUp::Stop => (status, None, None),
+                FollowUp::BodylessGet => (200, Some(Method::GET), Some(Bytes::new())),
+                FollowUp::Replay => (
+                    200,
+                    Some(method.clone()),
+                    Some(Bytes::from_static(REDIRECT_TEST_BODY)),
                 ),
-                "should warn once, naming only the host, that the {status} redirect drops the body"
+                FollowUp::Head => (200, Some(Method::HEAD), Some(Bytes::new())),
+            };
+            let first_body = if method == Method::HEAD {
+                Bytes::new()
+            } else {
+                Bytes::from_static(REDIRECT_TEST_BODY)
+            };
+            assert_eq!(
+                response.status().as_u16(),
+                expected_status,
+                "{case}: should return the terminal response"
             );
-            assert!(
-                records
-                    .iter()
-                    .all(|record| !record.message.contains("/final")),
-                "should keep the redirect path out of the logs for {status}"
-            );
-
             assert_eq!(
                 sent_methods(&client),
-                vec![Method::POST, Method::GET],
-                "should follow a {status} POST redirect with GET"
-            );
-            assert_eq!(
-                sent_uris(&client)[1],
-                "https://redirect.example.com/final",
-                "should send the {status} follow-up to the Location target"
+                std::iter::once(method.clone())
+                    .chain(second_method)
+                    .collect::<Vec<_>>(),
+                "{case}: should use the expected methods"
             );
             assert_eq!(
                 sent_bodies(&client),
-                vec![Bytes::from_static(REDIRECT_TEST_BODY), Bytes::new()],
-                "should send the body only on the first hop for {status}"
+                std::iter::once(first_body)
+                    .chain(second_body)
+                    .collect::<Vec<_>>(),
+                "{case}: should send the expected body per hop"
             );
-            let first_hop_headers = sent_header_names(&client, 0);
-            let follow_up_headers = sent_header_names(&client, 1);
-            for body_header in ["content-type", "content-language"] {
-                assert!(
-                    first_hop_headers.iter().any(|name| name == body_header),
-                    "should send {body_header} on the first {status} hop"
-                );
-                assert!(
-                    !follow_up_headers.iter().any(|name| name == body_header),
-                    "should not forward {body_header} on a bodyless {status} follow-up"
-                );
+
+            match follow_up {
+                FollowUp::BodylessGet => {
+                    assert_eq!(
+                        sent_uris(&client)[1],
+                        "https://redirect.example.com/final",
+                        "{case}: should follow the Location target"
+                    );
+                    let first_headers = sent_header_names(&client, 0);
+                    let follow_up_headers = sent_header_names(&client, 1);
+                    for body_header in ["content-type", "content-language"] {
+                        assert!(
+                            first_headers.iter().any(|name| name == body_header),
+                            "{case}: should send {body_header} on the first hop"
+                        );
+                        assert!(
+                            !follow_up_headers.iter().any(|name| name == body_header),
+                            "{case}: should strip {body_header} on bodyless follow-up"
+                        );
+                    }
+                    if method == Method::POST {
+                        let dropped = records
+                            .iter()
+                            .filter(|record| record.message.starts_with("dropping"))
+                            .collect::<Vec<_>>();
+                        assert!(
+                            matches!(dropped.as_slice(), [record] if record.level == log::Level::Warn && record.message == format!("dropping the POST request body on a {status} redirect to \x60redirect.example.com\x60")),
+                            "{case}: should warn once, naming only the host"
+                        );
+                        assert!(
+                            records
+                                .iter()
+                                .all(|record| !record.message.contains("/final")),
+                            "{case}: should keep the redirect path out of logs"
+                        );
+                    }
+                }
+                FollowUp::Replay => {
+                    assert!(
+                        records
+                            .iter()
+                            .all(|record| !record.message.starts_with("dropping")),
+                        "{case}: should not warn about a retained body"
+                    );
+                    assert!(
+                        sent_header_names(&client, 1)
+                            .iter()
+                            .any(|name| name == "content-type"),
+                        "{case}: should keep Content-Type when replaying the body"
+                    );
+                }
+                FollowUp::Stop | FollowUp::Head => {}
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn proxy_request_returns_301_302_unfollowed_for_non_post_body_methods() {
-        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
-            for status in [301, 302] {
-                let (client, response) = proxy_through_redirect(&method, status).await;
-
-                assert_eq!(
-                    response.status().as_u16(),
-                    status,
-                    "should return the {status} redirect for {method} to the caller"
-                );
-                assert_eq!(
-                    sent_methods(&client),
-                    vec![method.clone()],
-                    "should not follow a {status} redirect for {method}"
-                );
-                assert_eq!(
-                    sent_bodies(&client),
-                    vec![Bytes::from_static(REDIRECT_TEST_BODY)],
-                    "should send the {method} body only to the addressed target on {status}"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn proxy_request_put_redirect_becomes_bodyless_get_for_303() {
-        let (client, response) = proxy_through_redirect(&Method::PUT, 303).await;
-
-        assert_eq!(
-            response.status().as_u16(),
-            200,
-            "should return the 303 target's response"
-        );
-        assert_eq!(
-            sent_methods(&client),
-            vec![Method::PUT, Method::GET],
-            "should follow a 303 PUT redirect with GET"
-        );
-        assert_eq!(
-            sent_bodies(&client),
-            vec![Bytes::from_static(REDIRECT_TEST_BODY), Bytes::new()],
-            "should send the PUT body only on the first hop"
-        );
-    }
-
-    #[tokio::test]
-    async fn proxy_request_post_redirect_retains_method_and_body_for_307_308() {
-        for status in [307, 308] {
-            let capture = LogCapture::start();
-            let (client, _response) = proxy_through_redirect(&Method::POST, status).await;
-
-            assert!(
-                capture
-                    .take_all()
-                    .iter()
-                    .all(|record| !record.message.starts_with("dropping")),
-                "should not warn about a body that the {status} redirect replays"
-            );
-            drop(capture);
-
-            assert_eq!(
-                sent_methods(&client),
-                vec![Method::POST, Method::POST],
-                "should keep POST across a {status} redirect"
-            );
-            assert_eq!(
-                sent_bodies(&client),
-                vec![
-                    Bytes::from_static(REDIRECT_TEST_BODY),
-                    Bytes::from_static(REDIRECT_TEST_BODY)
-                ],
-                "should replay the exact body across a {status} redirect"
-            );
-            assert!(
-                sent_header_names(&client, 1)
-                    .iter()
-                    .any(|name| name == "content-type"),
-                "should keep Content-Type across a {status} redirect"
-            );
         }
     }
 
@@ -6003,91 +6045,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_request_redirect_limit_response_strips_cors_policy() {
-        let (_clock, client, services) = scripted_services();
-        script_redirect_limit(&client, || {
-            redirect_reply(302, "https://redirect.example.com/next")
-                .header("access-control-allow-origin", "*")
-        });
-        let settings = create_test_settings();
-        let req = build_http_request(Method::GET, "https://edge.example.com/");
-
-        let response = proxy_request(
-            &settings,
-            req,
-            ProxyRequestConfig::new(&source_url("/start")).without_forward_headers(),
-            &services,
-        )
-        .await
-        .expect("should return the redirect once the limit is reached");
-
-        assert_eq!(
-            client.requests().len(),
-            5,
-            "should stop following after the redirect limit"
-        );
-        assert_eq!(
-            response.status(),
-            StatusCode::FOUND,
-            "should return the last redirect response"
-        );
-        assert!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none(),
-            "should strip CORS headers from the redirect-limit response"
-        );
-    }
-
-    #[tokio::test]
-    async fn proxy_request_redirect_limit_response_honors_stream_passthrough() {
-        let (_clock, client, services) = scripted_services();
-        script_redirect_limit(&client, || {
-            redirect_reply(302, "https://redirect.example.com/next")
-                .header("content-type", "text/html")
-                .body("<p>moved</p>")
-        });
-        let settings = create_test_settings();
-        let req = build_http_request(Method::GET, "https://edge.example.com/");
-
-        let response = proxy_request(
-            &settings,
-            req,
-            ProxyRequestConfig::new(&source_url("/start"))
-                .without_forward_headers()
-                .with_streaming(),
-            &services,
-        )
-        .await
-        .expect("should return the redirect once the limit is reached");
-
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE),
-            Some(&HeaderValue::from_static("text/html")),
-            "should pass the redirect-limit response through without the HTML rewrite"
-        );
-        assert_eq!(
-            response_body_string(response),
-            "<p>moved</p>",
-            "should keep the redirect body unchanged"
-        );
-    }
-
-    #[tokio::test]
-    async fn proxy_request_head_redirect_stays_head_for_301_302_303() {
-        for status in [301, 302, 303] {
-            let (client, _response) = proxy_through_redirect(&Method::HEAD, status).await;
-
+    async fn redirect_limit_preserves_the_terminal_status_and_strips_cors() {
+        for (case, streaming) in [("buffered", false), ("stream passthrough", true)] {
+            let (_clock, client, services) = scripted_services();
+            script_redirect_limit(&client, || {
+                redirect_reply(302, "https://redirect.example.com/next")
+                    .header("access-control-allow-origin", "*")
+                    .header("content-type", "text/html")
+                    .body("<p>moved</p>")
+            });
+            let settings = create_test_settings();
+            let req = build_http_request(Method::GET, "https://edge.example.com/");
+            let source = source_url("/start");
+            let config = ProxyRequestConfig::new(&source).without_forward_headers();
+            let config = if streaming {
+                config.with_streaming()
+            } else {
+                config
+            };
+            let response = proxy_request(&settings, req, config, &services)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{case}: should return the terminal redirect: {error:?}")
+                });
             assert_eq!(
-                sent_methods(&client),
-                vec![Method::HEAD, Method::HEAD],
-                "should keep HEAD across a {status} redirect"
+                client.requests().len(),
+                5,
+                "{case}: should stop following after the redirect limit"
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::FOUND,
+                "{case}: should return the last redirect response"
             );
             assert!(
-                sent_bodies(&client).iter().all(Bytes::is_empty),
-                "should send no body on either {status} HEAD hop"
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                "{case}: should strip CORS headers from the terminal redirect"
             );
+            if streaming {
+                assert_eq!(
+                    response_header(&response, header::CONTENT_TYPE),
+                    Some("text/html"),
+                    "{case}: should pass through content type"
+                );
+                assert_eq!(
+                    response_body_string(response),
+                    "<p>moved</p>",
+                    "{case}: should keep the redirect body unchanged"
+                );
+            }
         }
     }
 
@@ -6525,107 +6533,110 @@ mod tests {
     }
 
     #[test]
-    fn build_asset_proxy_target_url_preserves_path_and_query() {
-        let route = ProxyAssetRoute::new("/.images/", "https://assets.example.com");
-        let target_url =
-            build_asset_proxy_target_url(&route, "/.images/foo.jpg", "auto=webp&width=800")
-                .expect("should build asset target URL");
-
-        assert_eq!(
-            target_url.as_str(),
-            "https://assets.example.com/.images/foo.jpg?auto=webp&width=800",
-            "should preserve the incoming path and query exactly"
-        );
-    }
-
-    #[test]
-    fn build_asset_proxy_target_url_applies_cdn_style_rewrite() {
-        let mut route = ProxyAssetRoute::new("/.image/", "https://assets-cdn.example.com");
-        route.path_pattern = Some(r"^/\.image/(.*)/[^/]+\.([^/.]+)$".to_string());
-        route.target_path = Some("/image/upload/$1.$2".to_string());
-        let target_url = build_asset_proxy_target_url(
-            &route,
-            "/.image/c_fit,w_1440/MjA/example.jpg",
-            "auto=webp",
-        )
-        .expect("should build rewritten asset target URL");
-
-        assert_eq!(
-            target_url.as_str(),
-            "https://assets-cdn.example.com/image/upload/c_fit,w_1440/MjA.jpg?auto=webp",
-            "should rewrite the path generically while preserving query parameters"
-        );
-    }
-
-    #[test]
-    fn build_asset_proxy_target_url_applies_static_prefix_rewrite() {
-        let mut route = ProxyAssetRoute::new("/_next/static/", "https://static-assets.example.com");
-        route.path_pattern = Some(r"^(.*)$".to_string());
-        route.target_path = Some("/_network$1".to_string());
-        let target_url = build_asset_proxy_target_url(&route, "/_next/static/chunks/app.js", "")
-            .expect("should build rewritten static asset target URL");
-
-        assert_eq!(
-            target_url.as_str(),
-            "https://static-assets.example.com/_network/_next/static/chunks/app.js",
-            "should prepend the configured upstream path prefix"
-        );
-    }
-
-    #[test]
-    fn build_asset_proxy_target_url_errors_when_rewrite_pattern_misses() {
-        let mut route = ProxyAssetRoute::new("/.image/", "https://assets.example.com");
-        route.path_pattern = Some(r"^/\.image/(.*)\.jpg$".to_string());
-        route.target_path = Some("/image/upload/$1.jpg".to_string());
-        let err = build_asset_proxy_target_url(&route, "/.image/foo.png", "")
-            .expect_err("should reject paths that do not match the configured rewrite");
-
-        assert!(
-            format!("{err:?}").contains("did not match path_pattern"),
-            "should explain the rewrite miss: {err:?}"
-        );
-    }
-
-    #[test]
-    fn build_asset_proxy_target_url_errors_when_rewrite_omits_leading_slash() {
-        let mut route = ProxyAssetRoute::new("/assets/", "https://assets.example.com");
-        route.path_pattern = Some(r"^/assets/(.*)$".to_string());
-        route.target_path = Some("$1".to_string());
-        let err = build_asset_proxy_target_url(&route, "/assets/app.js", "")
-            .expect_err("should reject rewritten paths without a leading slash");
-
-        assert!(
-            format!("{err:?}").contains("must start with '/'"),
-            "should explain the invalid rewritten path: {err:?}"
-        );
-    }
-
-    #[test]
-    fn asset_path_skips_image_optimizer_for_svg_extensions() {
-        for url in [
-            "https://assets.example.com/.images/logo.svg",
-            "https://assets.example.com/.images/LOGO.SVG",
-            "https://assets.example.com/.images/icon.svgz",
-        ] {
-            let target_url = url::Url::parse(url).expect("should parse target URL");
-            assert!(
-                asset_path_skips_image_optimizer(target_url.path()),
-                "should skip Image Optimizer for {url}"
-            );
+    fn asset_target_preserves_or_rewrites_the_path_without_touching_query() {
+        struct Case {
+            name: &'static str,
+            prefix: &'static str,
+            origin: &'static str,
+            pattern: Option<(&'static str, &'static str)>,
+            path: &'static str,
+            query: &'static str,
+            expected: Result<&'static str, &'static str>,
+        }
+        let cases = [
+            Case {
+                name: "path and query passthrough",
+                prefix: "/.images/",
+                origin: "https://assets.example.com",
+                pattern: None,
+                path: "/.images/foo.jpg",
+                query: "auto=webp&width=800",
+                expected: Ok("https://assets.example.com/.images/foo.jpg?auto=webp&width=800"),
+            },
+            Case {
+                name: "CDN path rewrite",
+                prefix: "/.image/",
+                origin: "https://assets-cdn.example.com",
+                pattern: Some((r"^/\.image/(.*)/[^/]+\.([^/.]+)$", "/image/upload/$1.$2")),
+                path: "/.image/c_fit,w_1440/MjA/example.jpg",
+                query: "auto=webp",
+                expected: Ok(
+                    "https://assets-cdn.example.com/image/upload/c_fit,w_1440/MjA.jpg?auto=webp",
+                ),
+            },
+            Case {
+                name: "upstream path prefix",
+                prefix: "/_next/static/",
+                origin: "https://static-assets.example.com",
+                pattern: Some((r"^(.*)$", "/_network$1")),
+                path: "/_next/static/chunks/app.js",
+                query: "",
+                expected: Ok(
+                    "https://static-assets.example.com/_network/_next/static/chunks/app.js",
+                ),
+            },
+            Case {
+                name: "rewrite misses pattern",
+                prefix: "/.image/",
+                origin: "https://assets.example.com",
+                pattern: Some((r"^/\.image/(.*)\.jpg$", "/image/upload/$1.jpg")),
+                path: "/.image/foo.png",
+                query: "",
+                expected: Err("did not match path_pattern"),
+            },
+            Case {
+                name: "rewrite drops leading slash",
+                prefix: "/assets/",
+                origin: "https://assets.example.com",
+                pattern: Some((r"^/assets/(.*)$", "$1")),
+                path: "/assets/app.js",
+                query: "",
+                expected: Err("must start with '/'"),
+            },
+        ];
+        for case in cases {
+            let name = case.name;
+            let mut route = ProxyAssetRoute::new(case.prefix, case.origin);
+            if let Some((pattern, target)) = case.pattern {
+                route.path_pattern = Some(pattern.to_string());
+                route.target_path = Some(target.to_string());
+            }
+            match (
+                build_asset_proxy_target_url(&route, case.path, case.query),
+                case.expected,
+            ) {
+                (Ok(url), Ok(expected)) => assert_eq!(
+                    url.as_str(),
+                    expected,
+                    "{name}: should produce the exact asset target"
+                ),
+                (Err(err), Err(expected)) => assert!(
+                    format!("{err:?}").contains(expected),
+                    "{name}: should explain {expected}: {err:?}"
+                ),
+                (actual, expected) => panic!("{name}: expected {expected:?}, got {actual:?}"),
+            }
         }
     }
 
     #[test]
-    fn asset_path_uses_image_optimizer_for_raster_extensions() {
-        for url in [
-            "https://assets.example.com/.images/photo.jpg",
-            "https://assets.example.com/.images/photo.png",
-            "https://assets.example.com/.images/photo.webp",
+    fn asset_image_optimizer_skips_svg_but_keeps_raster_extensions() {
+        for (case, extension, skip) in [
+            ("SVG", "svg", true),
+            ("uppercase SVG", "SVG", true),
+            ("compressed SVG", "svgz", true),
+            ("JPEG", "jpg", false),
+            ("PNG", "png", false),
+            ("WebP", "webp", false),
         ] {
-            let target_url = url::Url::parse(url).expect("should parse target URL");
-            assert!(
-                !asset_path_skips_image_optimizer(target_url.path()),
-                "should allow Image Optimizer for {url}"
+            let target = url::Url::parse(&format!(
+                "https://assets.example.com/.images/picture.{extension}"
+            ))
+            .expect("should parse target URL");
+            assert_eq!(
+                asset_path_skips_image_optimizer(target.path()),
+                skip,
+                "{case}: should skip Image Optimizer only for SVG"
             );
         }
     }
@@ -7690,119 +7701,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_asset_proxy_request_skips_image_optimizer_for_svg_assets() {
-        let sent = single_asset_request(
-            &image_optimizer_settings(rejecting_profile_set()),
-            &image_optimizer_route(),
-            "https://www.example.com/.images/logo.SVG?profile=unknown&ar=1-1",
-            "https://assets.example.com/.images/logo.SVG",
-        )
-        .await;
-
-        assert_eq!(
-            sent.uri.to_string(),
-            "https://assets.example.com/.images/logo.SVG",
-            "should still strip profile-table query from SVG origin requests"
-        );
-        sent.assert_transport(asset_get_transport());
-    }
-
-    #[tokio::test]
-    async fn handle_asset_proxy_request_skips_image_optimizer_for_incoming_svg() {
-        let mut route = ProxyAssetRoute::new("/.image/", "https://assets.example.com");
-        route.path_pattern = Some(r"^/\.image/([^/]+)/[^/]+\.([^/.]+)$".to_string());
-        route.target_path = Some("/image/upload/$1".to_string());
-        route.image_optimizer = image_optimizer_route().image_optimizer;
-
-        let sent = single_asset_request(
-            &image_optimizer_settings(rejecting_profile_set()),
-            &route,
-            "https://www.example.com/.image/object-id/logo.svg?profile=unknown&ar=1-1",
-            "https://assets.example.com/image/upload/object-id",
-        )
-        .await;
-
-        assert_eq!(
-            sent.uri.to_string(),
-            "https://assets.example.com/image/upload/object-id",
-            "should strip profile-table query even when SVG target path omits extension"
-        );
-        sent.assert_transport(asset_get_transport());
-    }
-
-    #[tokio::test]
-    async fn handle_asset_proxy_request_skips_image_optimizer_for_rewritten_svg_assets() {
-        let mut route = ProxyAssetRoute::new("/.image/", "https://assets.example.com");
-        route.path_pattern = Some(r"^/\.image/(.*)/[^/]+\.([^/.]+)$".to_string());
-        route.target_path = Some("/image/upload/$1.$2".to_string());
-        route.image_optimizer = image_optimizer_route().image_optimizer;
-
-        let sent = single_asset_request(
-            &image_optimizer_settings(test_profile_set()),
-            &route,
-            "https://www.example.com/.image/options/id/logo.svg?profile=medium",
-            "https://assets.example.com/image/upload/options/id.svg",
-        )
-        .await;
-
-        assert_eq!(
-            sent.uri.to_string(),
-            "https://assets.example.com/image/upload/options/id.svg",
-            "should detect SVG after route path rewriting"
-        );
-        sent.assert_transport(asset_get_transport());
-    }
-
-    #[tokio::test]
-    async fn handle_asset_proxy_request_skips_s3_preflight_for_svg_image_optimizer_routes() {
-        let sent = single_asset_request(
-            &create_test_settings(),
-            &test_s3_image_optimizer_route(),
-            "https://www.example.com/.images/logo.svg?profile=medium",
-            "https://examplebucket.s3.example.com/.images/logo.svg",
-        )
-        .await;
-
-        assert_eq!(
-            (sent.method.clone(), sent.uri.to_string()),
+    async fn asset_proxy_keeps_bypassed_optimizer_requests_raw() {
+        let rewrite = |pattern: &str, target: &str| {
+            let mut route = ProxyAssetRoute::new("/.image/", "https://assets.example.com");
+            route.path_pattern = Some(pattern.to_string());
+            route.target_path = Some(target.to_string());
+            route.image_optimizer = image_optimizer_route().image_optimizer;
+            route
+        };
+        for (case, settings, route, incoming, expected) in [
             (
-                Method::GET,
-                "https://examplebucket.s3.example.com/.images/logo.svg".to_owned()
+                "uppercase SVG",
+                image_optimizer_settings(rejecting_profile_set()),
+                image_optimizer_route(),
+                "https://www.example.com/.images/logo.SVG?profile=unknown&ar=1-1",
+                "https://assets.example.com/.images/logo.SVG",
             ),
-            "SVG IO bypass should send one GET without an S3 preflight or the transform query"
-        );
-        sent.assert_transport(asset_get_transport());
-    }
-
-    #[tokio::test]
-    async fn handle_asset_proxy_request_does_not_preflight_when_io_disabled() {
-        let sent = single_asset_request(
-            &image_optimizer_settings(test_profile_set()),
-            &test_s3_image_optimizer_route(),
-            "https://www.example.com/.images/foo.jpg?profile=medium&_io_debug=1",
-            S3_OBJECT,
-        )
-        .await;
-
-        assert_eq!(
-            sent.method,
-            Method::GET,
-            "disabled IO should not add S3 preflight"
-        );
-        sent.assert_transport(asset_get_transport());
-    }
-
-    #[tokio::test]
-    async fn handle_asset_proxy_request_debug_param_disables_image_optimizer() {
-        let sent = single_asset_request(
-            &image_optimizer_settings(test_profile_set()),
-            &image_optimizer_route(),
-            "https://www.example.com/.images/foo.jpg?profile=medium&_io_debug=1",
-            "https://assets.example.com/.images/foo.jpg",
-        )
-        .await;
-
-        sent.assert_transport(asset_get_transport());
+            (
+                "incoming SVG without upstream extension",
+                image_optimizer_settings(rejecting_profile_set()),
+                rewrite(r"^/\.image/([^/]+)/[^/]+\.([^/.]+)$", "/image/upload/$1"),
+                "https://www.example.com/.image/object-id/logo.svg?profile=unknown&ar=1-1",
+                "https://assets.example.com/image/upload/object-id",
+            ),
+            (
+                "rewritten path ending in SVG",
+                image_optimizer_settings(test_profile_set()),
+                rewrite(r"^/\.image/(.*)/[^/]+\.([^/.]+)$", "/image/upload/$1.$2"),
+                "https://www.example.com/.image/options/id/logo.svg?profile=medium",
+                "https://assets.example.com/image/upload/options/id.svg",
+            ),
+            (
+                "S3 SVG",
+                create_test_settings(),
+                test_s3_image_optimizer_route(),
+                "https://www.example.com/.images/logo.svg?profile=medium",
+                "https://examplebucket.s3.example.com/.images/logo.svg",
+            ),
+            (
+                "S3 debug bypass",
+                image_optimizer_settings(test_profile_set()),
+                test_s3_image_optimizer_route(),
+                "https://www.example.com/.images/foo.jpg?profile=medium&_io_debug=1",
+                S3_OBJECT,
+            ),
+            (
+                "ordinary debug bypass",
+                image_optimizer_settings(test_profile_set()),
+                image_optimizer_route(),
+                "https://www.example.com/.images/foo.jpg?profile=medium&_io_debug=1",
+                "https://assets.example.com/.images/foo.jpg",
+            ),
+        ] {
+            let sent = single_asset_request(&settings, &route, incoming, expected).await;
+            assert_eq!(
+                sent.method,
+                Method::GET,
+                "{case}: should send a single GET without preflight"
+            );
+            assert_eq!(
+                sent.uri.to_string(),
+                expected,
+                "{case}: should send the exact target without optimization query"
+            );
+            sent.assert_transport(asset_get_transport());
+        }
     }
 
     #[tokio::test]
@@ -8019,26 +7982,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_rejects_oversized_body() {
-        let settings = create_test_settings();
-        let oversized = vec![b'x'; 65537];
-        let req = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("https://edge.example/first-party/sign")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(EdgeBody::from(oversized))
-            .expect("should build request");
-        let err = handle_first_party_proxy_sign(&settings, &noop_services(), req)
-            .await
-            .expect_err("should reject oversized body");
-        assert_eq!(
-            err.current_context().status_code(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "should return 413 for oversized sign body"
-        );
-    }
-
-    #[tokio::test]
     async fn sign_reads_a_streamed_body() {
         let settings = create_test_settings();
         let req = build_http_post_streaming_request(
@@ -8057,56 +8000,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_body_read_failures_map_to_statuses() {
+    async fn signing_routes_map_body_read_failures_without_sending_upstream() {
         let settings = create_test_settings();
-        for case in body_read_failure_cases(SIGN_MAX_BODY_BYTES) {
-            let (req, expectation) = case.into_request(
+        for (label, uri, cap, sign) in [
+            (
+                "first-party sign",
+                "https://edge.example/first-party/sign",
+                SIGN_MAX_BODY_BYTES,
+                true,
+            ),
+            (
+                "first-party rebuild",
+                "https://edge.example/first-party/proxy-rebuild",
+                REBUILD_MAX_BODY_BYTES,
+                false,
+            ),
+        ] {
+            let client = ScriptedHttpClient::forbidding();
+            let services = build_services_with_outbound_client(&client, &TestClock::new());
+            let builder = || {
                 HttpRequest::builder()
                     .method(Method::POST)
-                    .uri("https://edge.example/first-party/sign")
-                    .header(header::CONTENT_TYPE, "application/json"),
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+            };
+            for case in body_read_failure_cases(cap) {
+                let (req, expectation) = case.into_request(builder());
+                let outcome = if sign {
+                    handle_first_party_proxy_sign(&settings, &services, req).await
+                } else {
+                    handle_first_party_proxy_rebuild(&settings, &services, req).await
+                };
+                expectation.assert_outcome(label, &outcome);
+                assert!(
+                    client.requests().is_empty(),
+                    "{label} {}: should not send upstream",
+                    expectation.name()
+                );
+            }
+            let oversized = vec![b'x'; cap + 1];
+            let req = builder()
+                .body(EdgeBody::from(oversized))
+                .expect("should build oversized request");
+            let outcome = if sign {
+                handle_first_party_proxy_sign(&settings, &services, req).await
+            } else {
+                handle_first_party_proxy_rebuild(&settings, &services, req).await
+            };
+            let error = outcome.expect_err("should reject one-shot body over cap");
+            assert_eq!(
+                error.current_context().status_code(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{label}: should return 413 for an oversized body with no length header"
             );
-
-            let outcome = handle_first_party_proxy_sign(&settings, &noop_services(), req).await;
-
-            expectation.assert_outcome("first-party sign", &outcome);
-        }
-    }
-
-    #[tokio::test]
-    async fn rebuild_body_read_failures_map_to_statuses() {
-        let settings = create_test_settings();
-        for case in body_read_failure_cases(REBUILD_MAX_BODY_BYTES) {
-            let (req, expectation) = case.into_request(
-                HttpRequest::builder()
-                    .method(Method::POST)
-                    .uri("https://edge.example/first-party/proxy-rebuild")
-                    .header(header::CONTENT_TYPE, "application/json"),
+            assert!(
+                client.requests().is_empty(),
+                "{label}: should not send oversized body upstream"
             );
-
-            let outcome = handle_first_party_proxy_rebuild(&settings, &noop_services(), req).await;
-
-            expectation.assert_outcome("first-party rebuild", &outcome);
         }
-    }
-
-    #[tokio::test]
-    async fn rebuild_rejects_oversized_body() {
-        let settings = create_test_settings();
-        let oversized = vec![b'x'; 65537];
-        let req = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("https://edge.example/first-party/proxy-rebuild")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(EdgeBody::from(oversized))
-            .expect("should build request");
-        let err = handle_first_party_proxy_rebuild(&settings, &noop_services(), req)
-            .await
-            .expect_err("should reject oversized body");
-        assert_eq!(
-            err.current_context().status_code(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "should return 413 for oversized rebuild body"
-        );
     }
 }

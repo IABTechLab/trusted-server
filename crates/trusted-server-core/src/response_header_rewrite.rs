@@ -597,52 +597,8 @@ mod tests {
     }
 
     #[test]
-    fn location_rewrites_absolute_origin_urls() {
-        assert_eq!(
-            single(&header::LOCATION, "http://origin.example.com/landing.html"),
-            "https://www.example.com/landing.html",
-            "should map an http origin redirect to the serving host"
-        );
-        assert_eq!(
-            single(&header::LOCATION, "HTTPS://Origin.Example.com?next=1#top"),
-            "https://www.example.com?next=1#top",
-            "should match scheme and host case-insensitively"
-        );
-        assert_eq!(
-            single(&header::LOCATION, "https://origin.example.com"),
-            "https://www.example.com",
-            "should rewrite a bare origin URL"
-        );
-        assert_eq!(
-            single(&header::CONTENT_LOCATION, "//origin.example.com/canonical"),
-            "//www.example.com/canonical",
-            "should keep protocol-relative URLs protocol-relative"
-        );
-    }
-
-    #[test]
-    fn location_leaves_other_targets_unchanged() {
-        for value in [
-            "/relative/path",
-            "landing.html",
-            "https://other.example.com/landing.html",
-            "https://cdn.origin.example.com/landing.html",
-            "https://origin.example.com.example.net/landing.html",
-            "https://origin.example.com:8443/landing.html",
-            "https://other.example.com/?return=https://origin.example.com/",
-            "ftp://origin.example.com/file",
-        ] {
-            assert_eq!(
-                single(&header::LOCATION, value),
-                value,
-                "should not rewrite `{value}`"
-            );
-        }
-    }
-
-    #[test]
-    fn origin_with_port_requires_matching_port() {
-        let rewrite = OriginHeaderRewrite {
+    fn location_rewrites_only_the_exact_origin_authority() {
+        let loopback = OriginHeaderRewrite {
             origin_host: "127.0.0.1:8301",
             origin_host_header: "127.0.0.1:8301",
             request_host: "127.0.0.1:3031",
@@ -651,84 +607,186 @@ mod tests {
             request_path_and_query: "/",
             request_is_get_or_head: false,
         };
-        assert_eq!(
-            rewrite.rewrite_url("http://127.0.0.1:8301/landing.html"),
-            Some("http://127.0.0.1:3031/landing.html".to_string()),
-            "should map the origin authority including its port"
-        );
-        assert_eq!(
-            rewrite.rewrite_url("http://127.0.0.1:83010/landing.html"),
-            None,
-            "should not match a longer port"
-        );
-        assert_eq!(
-            rewrite.rewrite_url("http://127.0.0.1/landing.html"),
-            None,
-            "should not match the host without the origin port"
-        );
-    }
-
-    #[test]
-    fn navigation_headers_keep_scheme_change_to_current_request() {
-        for value in [
-            "https://origin.example.com/current?page=1",
-            "HTTPS://origin.example.com/current?page=1#top",
+        for (case, input, expected) in [
+            (
+                "matching port",
+                "http://127.0.0.1:8301/landing.html",
+                Some("http://127.0.0.1:3031/landing.html"),
+            ),
+            ("longer port", "http://127.0.0.1:83010/landing.html", None),
+            ("absent port", "http://127.0.0.1/landing.html", None),
         ] {
             assert_eq!(
-                single(&header::LOCATION, value),
-                value,
-                "should keep scheme-change redirect `{value}` to avoid a loop"
+                loopback.rewrite_url(input).as_deref(),
+                expected,
+                "{case}: should match the complete port"
             );
         }
-        assert_eq!(
-            single(
-                &header::REFRESH,
-                "0; url=https://origin.example.com/current?page=1"
+        for (case, name, input, expected) in [
+            (
+                "HTTP origin redirect",
+                &header::LOCATION,
+                "http://origin.example.com/landing.html",
+                "https://www.example.com/landing.html",
             ),
-            "0; url=https://origin.example.com/current?page=1",
-            "should keep a scheme-change refresh to the same URL"
-        );
+            (
+                "mixed case",
+                &header::LOCATION,
+                "HTTPS://Origin.Example.com?next=1#top",
+                "https://www.example.com?next=1#top",
+            ),
+            (
+                "bare origin",
+                &header::LOCATION,
+                "https://origin.example.com",
+                "https://www.example.com",
+            ),
+            (
+                "protocol-relative Content-Location",
+                &header::CONTENT_LOCATION,
+                "//origin.example.com/canonical",
+                "//www.example.com/canonical",
+            ),
+        ] {
+            assert_eq!(
+                single(name, input),
+                expected,
+                "{case}: should rewrite origin authority while preserving the rest"
+            );
+        }
+        for (case, input) in [
+            ("root relative", "/relative/path"),
+            ("path relative", "landing.html"),
+            ("other host", "https://other.example.com/landing.html"),
+            ("subdomain", "https://cdn.origin.example.com/landing.html"),
+            (
+                "longer domain",
+                "https://origin.example.com.example.net/landing.html",
+            ),
+            ("other port", "https://origin.example.com:8443/landing.html"),
+            (
+                "origin text in foreign query",
+                "https://other.example.com/?return=https://origin.example.com/",
+            ),
+            ("unsupported scheme", "ftp://origin.example.com/file"),
+        ] {
+            assert_eq!(
+                single(&header::LOCATION, input),
+                input,
+                "{case}: should leave unrelated targets unchanged"
+            );
+        }
     }
 
     #[test]
-    fn navigation_headers_rewrite_same_scheme_targets_to_current_request() {
-        assert_eq!(
-            single(
+    fn navigation_headers_rewrite_only_when_the_result_does_not_loop() {
+        for (case, name, input, expected) in [
+            (
+                "scheme change to current path",
                 &header::LOCATION,
-                "http://origin.example.com/current?page=1"
+                "https://origin.example.com/current?page=1",
+                None,
             ),
-            "https://www.example.com/current?page=1",
-            "should rewrite a POST-redirect-GET to the same URL"
-        );
-        assert_eq!(
-            single(&header::LOCATION, "//origin.example.com/current?page=1"),
-            "//www.example.com/current?page=1",
-            "should rewrite a protocol-relative self target"
-        );
-        assert_eq!(
-            single(
+            (
+                "uppercase scheme change to current path",
+                &header::LOCATION,
+                "HTTPS://origin.example.com/current?page=1#top",
+                None,
+            ),
+            (
+                "refresh changing scheme at current path",
                 &header::REFRESH,
-                "60; url=http://origin.example.com/current?page=1"
+                "0; url=https://origin.example.com/current?page=1",
+                None,
             ),
-            "60; url=https://www.example.com/current?page=1",
-            "should keep a periodic reload on the serving host"
-        );
-        assert_eq!(
-            single(
+            (
+                "same-scheme POST redirect",
                 &header::LOCATION,
-                "https://origin.example.com/current?page=2"
+                "http://origin.example.com/current?page=1",
+                Some("https://www.example.com/current?page=1"),
             ),
-            "https://www.example.com/current?page=2",
-            "should still rewrite a redirect to a different query"
-        );
-        assert_eq!(
-            single(
+            (
+                "scheme-relative self-target",
+                &header::LOCATION,
+                "//origin.example.com/current?page=1",
+                Some("//www.example.com/current?page=1"),
+            ),
+            (
+                "periodic reload",
+                &header::REFRESH,
+                "60; url=http://origin.example.com/current?page=1",
+                Some("60; url=https://www.example.com/current?page=1"),
+            ),
+            (
+                "different query",
+                &header::LOCATION,
+                "https://origin.example.com/current?page=2",
+                Some("https://www.example.com/current?page=2"),
+            ),
+            (
+                "non-navigation self-reference",
                 &header::CONTENT_LOCATION,
-                "https://origin.example.com/current?page=1"
+                "https://origin.example.com/current?page=1",
+                Some("https://www.example.com/current?page=1"),
             ),
-            "https://www.example.com/current?page=1",
-            "should rewrite non-navigation self references"
-        );
+            (
+                "parent dot segment before self-target",
+                &header::LOCATION,
+                "https://origin.example.com/a/../current?page=1",
+                None,
+            ),
+            (
+                "current dot segment before self-target",
+                &header::LOCATION,
+                "https://origin.example.com/./current?page=1#top",
+                None,
+            ),
+            (
+                "dot segments in self-refresh",
+                &header::REFRESH,
+                "0; url=https://origin.example.com/a/../current?page=1",
+                None,
+            ),
+            (
+                "dot segments in different target",
+                &header::LOCATION,
+                "https://origin.example.com/a/../other?page=1",
+                Some("https://www.example.com/a/../other?page=1"),
+            ),
+        ] {
+            assert_eq!(
+                single(name, input),
+                expected.unwrap_or(input),
+                "{case}: should retain loop risks and rewrite eligible targets exactly"
+            );
+        }
+        for (case, request_path_and_query, target) in [
+            (
+                "empty path before query",
+                "/?x=1",
+                "https://origin.example.com?x=1",
+            ),
+            (
+                "empty path at origin root",
+                "/",
+                "https://origin.example.com",
+            ),
+        ] {
+            let rewrite = OriginHeaderRewrite {
+                request_path_and_query,
+                ..REWRITE
+            };
+            assert_eq!(
+                rewrite.rewrite_navigation_url(target),
+                None,
+                "{case}: should compare empty path as slash"
+            );
+            assert_eq!(
+                rewrite_refresh(&format!("0; url={target}"), &rewrite),
+                None,
+                "{case}: should preserve same-target refresh"
+            );
+        }
     }
 
     #[test]
@@ -815,247 +873,171 @@ mod tests {
     }
 
     #[test]
-    fn navigation_headers_normalize_scheme_change_targets_before_comparing() {
-        let rewrite = OriginHeaderRewrite {
-            request_path_and_query: "/?x=1",
-            ..REWRITE
-        };
-        assert_eq!(
-            rewrite.rewrite_navigation_url("https://origin.example.com?x=1"),
-            None,
-            "should treat an empty path before a query as `/`"
-        );
-        assert_eq!(
-            rewrite_refresh("0; url=https://origin.example.com?x=1", &rewrite),
-            None,
-            "should keep a scheme-change refresh with an empty path"
-        );
-        for value in [
-            "https://origin.example.com/a/../current?page=1",
-            "https://origin.example.com/./current?page=1#top",
-        ] {
-            assert_eq!(
-                single(&header::LOCATION, value),
-                value,
-                "should resolve dot segments in `{value}` before comparing"
-            );
-        }
-        assert_eq!(
-            single(
-                &header::REFRESH,
-                "0; url=https://origin.example.com/a/../current?page=1"
-            ),
-            "0; url=https://origin.example.com/a/../current?page=1",
-            "should resolve dot segments in a refresh target before comparing"
-        );
-        assert_eq!(
-            single(
-                &header::LOCATION,
-                "https://origin.example.com/a/../other?page=1"
-            ),
-            "https://www.example.com/a/../other?page=1",
-            "should still rewrite a normalized target that differs"
-        );
-    }
-
-    #[test]
-    fn navigation_to_origin_root_is_compared_as_slash() {
-        let rewrite = OriginHeaderRewrite {
-            request_path_and_query: "/",
-            ..REWRITE
-        };
-        assert_eq!(
-            rewrite.rewrite_navigation_url("https://origin.example.com"),
-            None,
-            "should treat an empty path as `/`"
-        );
-    }
-
-    #[test]
-    fn refresh_rewrites_url_part() {
-        assert_eq!(
-            single(
-                &header::REFRESH,
-                "0; url=https://origin.example.com/refreshed.html"
-            ),
-            "0; url=https://www.example.com/refreshed.html",
-            "should rewrite the url= target"
-        );
-        assert_eq!(
-            single(
-                &header::REFRESH,
-                "5,URL = 'http://origin.example.com/next' "
-            ),
-            "5,URL = 'https://www.example.com/next' ",
-            "should handle comma separator, spacing, case, and quotes"
-        );
-        assert_eq!(
-            single(&header::REFRESH, "1.5; \"//origin.example.com/next\""),
-            "1.5; \"//www.example.com/next\"",
-            "should handle a quoted URL without url="
-        );
-        assert_eq!(
-            single(&header::REFRESH, "0 url=https://origin.example.com/next"),
-            "0 url=https://www.example.com/next",
-            "should accept whitespace as the separator"
-        );
-        assert_eq!(
-            single(&header::REFRESH, "3; https://origin.example.com/next"),
-            "3; https://www.example.com/next",
-            "should handle a bare URL without url="
-        );
-    }
-
-    #[test]
-    fn refresh_leaves_other_values_unchanged() {
-        for value in [
-            "30",
-            "0; url=/relative",
-            "0; url=https://other.example.com/next",
-            "0x; url=https://origin.example.com/next",
-            "; url=https://origin.example.com/next",
-        ] {
-            assert_eq!(
-                single(&header::REFRESH, value),
-                value,
-                "should not rewrite `{value}`"
-            );
-        }
-    }
-
-    #[test]
-    fn link_rewrites_each_origin_target() {
-        for (case, value, expected) in [
+    fn refresh_rewrites_only_the_url_part_in_supported_syntax() {
+        for (case, input, expected) in [
             (
-                "link rewrites each origin target",
-                "<http://origin.example.com/preload.css>; rel=preload; as=style, \
-                 </local.js>; rel=preload; as=script, \
-                 <https://cdn.example.net/font.woff2>; rel=preload; as=font, \
-                 <//origin.example.com/next>; rel=prefetch",
-                "<https://www.example.com/preload.css>; rel=preload; as=style, \
-             </local.js>; rel=preload; as=script, \
-             <https://cdn.example.net/font.woff2>; rel=preload; as=font, \
-             <//www.example.com/next>; rel=prefetch",
+                "URL field",
+                "0; url=https://origin.example.com/refreshed.html",
+                Some("0; url=https://www.example.com/refreshed.html"),
             ),
             (
-                "link rewrites imagesrcset candidates",
-                "<https://origin.example.com/a.jpg>; rel=preload; as=image; \
-                 imagesrcset=\"https://origin.example.com/a.jpg 1x, /b.jpg 2x, \
-                 https://cdn.example.net/c.jpg 3x\"; imagesizes=\"100vw\"",
-                "<https://www.example.com/a.jpg>; rel=preload; as=image; \
-             imagesrcset=\"https://www.example.com/a.jpg 1x, /b.jpg 2x, \
-             https://cdn.example.net/c.jpg 3x\"; imagesizes=\"100vw\"",
+                "comma, spaces, mixed case, and quotes",
+                "5,URL = 'http://origin.example.com/next' ",
+                Some("5,URL = 'https://www.example.com/next' "),
+            ),
+            (
+                "quoted URL without field name",
+                r#"1.5; "//origin.example.com/next""#,
+                Some(r#"1.5; "//www.example.com/next""#),
+            ),
+            (
+                "whitespace separator",
+                "0 url=https://origin.example.com/next",
+                Some("0 url=https://www.example.com/next"),
+            ),
+            (
+                "bare URL without field name",
+                "3; https://origin.example.com/next",
+                Some("3; https://www.example.com/next"),
+            ),
+            ("only delay", "30", None),
+            ("relative", "0; url=/relative", None),
+            ("other host", "0; url=https://other.example.com/next", None),
+            (
+                "invalid delay",
+                "0x; url=https://origin.example.com/next",
+                None,
+            ),
+            (
+                "missing delay",
+                "; url=https://origin.example.com/next",
+                None,
             ),
         ] {
             assert_eq!(
-                single(&header::LINK, value),
-                expected,
-                "{case}: should match expected result"
+                single(&header::REFRESH, input),
+                expected.unwrap_or(input),
+                "{case}: should preserve formatting and rewrite only the URL target"
             );
         }
     }
 
     #[test]
-    fn link_ignores_angle_brackets_in_quoted_params() {
-        let value = "</a.css>; rel=preload; title=\"x <https://origin.example.com/b> \\\" y\"";
-        assert_eq!(
-            single(&header::LINK, value),
-            value,
-            "should not treat quoted text as a link target"
-        );
-    }
-
-    #[test]
-    fn link_rewrites_every_value_and_keeps_order() {
-        assert_eq!(
-            rewritten(
-                &header::LINK,
+    fn link_rewrites_targets_and_imagesrcsets_without_touching_quoted_text() {
+        let quoted = "</a.css>; rel=preload; title=\"x <https://origin.example.com/b> \\\" y\"";
+        let cases: [(_, &[&str], &[&str]); 4] = [
+            (
+                "comma-separated link targets",
+                &[
+                    "<http://origin.example.com/preload.css>; rel=preload; as=style, </local.js>; rel=preload; as=script, <https://cdn.example.net/font.woff2>; rel=preload; as=font, <//origin.example.com/next>; rel=prefetch",
+                ],
+                &[
+                    "<https://www.example.com/preload.css>; rel=preload; as=style, </local.js>; rel=preload; as=script, <https://cdn.example.net/font.woff2>; rel=preload; as=font, <//www.example.com/next>; rel=prefetch",
+                ],
+            ),
+            (
+                "imagesrcset",
+                &[
+                    r#"<https://origin.example.com/a.jpg>; rel=preload; as=image; imagesrcset="https://origin.example.com/a.jpg 1x, /b.jpg 2x, https://cdn.example.net/c.jpg 3x"; imagesizes="100vw""#,
+                ],
+                &[
+                    r#"<https://www.example.com/a.jpg>; rel=preload; as=image; imagesrcset="https://www.example.com/a.jpg 1x, /b.jpg 2x, https://cdn.example.net/c.jpg 3x"; imagesizes="100vw""#,
+                ],
+            ),
+            ("angle brackets in title", &[quoted], &[quoted]),
+            (
+                "multiple values",
                 &[
                     "</one.js>; rel=preload; as=script",
                     "<https://origin.example.com/two.css>; rel=preload; as=style",
                 ],
+                &[
+                    "</one.js>; rel=preload; as=script",
+                    "<https://www.example.com/two.css>; rel=preload; as=style",
+                ],
             ),
-            vec![
-                "</one.js>; rel=preload; as=script".to_string(),
-                "<https://www.example.com/two.css>; rel=preload; as=style".to_string(),
-            ],
-            "should rewrite per value and preserve ordering"
-        );
-    }
-
-    #[test]
-    fn csp_adds_serving_host_beside_origin_sources() {
-        for (case, value, expected) in [
-            (
-                "csp adds serving host beside origin sources",
-                "default-src http://origin.example.com 'unsafe-inline'; \
-                 img-src origin.example.com/images/ data:; script-src 'self'",
-                "default-src http://origin.example.com https://www.example.com 'unsafe-inline'; \
-             img-src origin.example.com/images/ www.example.com/images/ data:; script-src 'self'",
-            ),
-            (
-                "csp adds one serving host source for equivalent origin sources",
-                "img-src http://origin.example.com https://origin.example.com",
-                "img-src http://origin.example.com https://www.example.com https://origin.example.com",
-            ),
-        ] {
+        ];
+        for (case, input, expected) in cases {
             assert_eq!(
-                single(&header::CONTENT_SECURITY_POLICY, value),
+                rewritten(&header::LINK, input),
                 expected,
-                "{case}: should match expected result"
+                "{case}: should rewrite each value and preserve ordering"
             );
         }
     }
 
     #[test]
-    fn csp_keeps_path_case_when_deduplicating() {
-        assert_eq!(
-            single(
+    fn csp_adds_missing_serving_host_sources_and_preserves_other_policy_text() {
+        for (case, name, input, expected) in [
+            (
+                "multiple directives",
                 &header::CONTENT_SECURITY_POLICY,
-                "script-src https://origin.example.com/A.js https://origin.example.com/a.js"
+                "default-src http://origin.example.com 'unsafe-inline'; img-src origin.example.com/images/ data:; script-src 'self'",
+                Some(
+                    "default-src http://origin.example.com https://www.example.com 'unsafe-inline'; img-src origin.example.com/images/ www.example.com/images/ data:; script-src 'self'",
+                ),
             ),
-            "script-src https://origin.example.com/A.js https://www.example.com/A.js \
-             https://origin.example.com/a.js https://www.example.com/a.js",
-            "should add a serving-host source for each path that differs only by case"
-        );
-        assert_eq!(
-            single(
+            (
+                "equivalent origin sources",
                 &header::CONTENT_SECURITY_POLICY,
-                "script-src https://origin.example.com/A.js https://WWW.Example.com/a.js \
-                 https://origin.example.com/a.js"
+                "img-src http://origin.example.com https://origin.example.com",
+                Some(
+                    "img-src http://origin.example.com https://www.example.com https://origin.example.com",
+                ),
             ),
-            "script-src https://origin.example.com/A.js https://www.example.com/A.js \
-             https://WWW.Example.com/a.js https://origin.example.com/a.js",
-            "should match an existing serving-host source by host case-insensitively \
-             and by path case-sensitively"
-        );
-    }
-
-    #[test]
-    fn csp_handles_policy_lists_and_report_only() {
-        assert_eq!(
-            single(
+            (
+                "source paths are case sensitive",
+                &header::CONTENT_SECURITY_POLICY,
+                "script-src https://origin.example.com/A.js https://origin.example.com/a.js",
+                Some(
+                    "script-src https://origin.example.com/A.js https://www.example.com/A.js https://origin.example.com/a.js https://www.example.com/a.js",
+                ),
+            ),
+            (
+                "existing serving host is case insensitive",
+                &header::CONTENT_SECURITY_POLICY,
+                "script-src https://origin.example.com/A.js https://WWW.Example.com/a.js https://origin.example.com/a.js",
+                Some(
+                    "script-src https://origin.example.com/A.js https://www.example.com/A.js https://WWW.Example.com/a.js https://origin.example.com/a.js",
+                ),
+            ),
+            (
+                "comma-separated report-only policy",
                 &header::CONTENT_SECURITY_POLICY_REPORT_ONLY,
-                "img-src https://origin.example.com, connect-src https://origin.example.com/api"
+                "img-src https://origin.example.com, connect-src https://origin.example.com/api",
+                Some(
+                    "img-src https://origin.example.com https://www.example.com, connect-src https://origin.example.com/api https://www.example.com/api",
+                ),
             ),
-            "img-src https://origin.example.com https://www.example.com, \
-             connect-src https://origin.example.com/api https://www.example.com/api",
-            "should rewrite each policy in a comma-separated list"
-        );
-    }
-
-    #[test]
-    fn csp_does_not_duplicate_or_touch_unrelated_sources() {
-        for value in [
-            "default-src https://origin.example.com https://www.example.com",
-            "default-src 'self' https://cdn.example.net *.origin.example.com",
-            "default-src 'self'; report-uri https://origin.example.com/csp-report",
-            "img-src https://origin.example.com:8443",
+            (
+                "existing serving host",
+                &header::CONTENT_SECURITY_POLICY,
+                "default-src https://origin.example.com https://www.example.com",
+                None,
+            ),
+            (
+                "unrelated sources",
+                &header::CONTENT_SECURITY_POLICY,
+                "default-src 'self' https://cdn.example.net *.origin.example.com",
+                None,
+            ),
+            (
+                "report URI is not a source",
+                &header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; report-uri https://origin.example.com/csp-report",
+                None,
+            ),
+            (
+                "wrong origin port",
+                &header::CONTENT_SECURITY_POLICY,
+                "img-src https://origin.example.com:8443",
+                None,
+            ),
         ] {
             assert_eq!(
-                single(&header::CONTENT_SECURITY_POLICY, value),
-                value,
-                "should leave `{value}` unchanged"
+                single(name, input),
+                expected.unwrap_or(input),
+                "{case}: should add only absent equivalent serving-host sources"
             );
         }
     }
