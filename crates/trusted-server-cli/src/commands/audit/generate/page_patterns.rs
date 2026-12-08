@@ -61,90 +61,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_section_article_yields_both_halves_of_the_pair() {
-        // `/news/*` alone would not match the bare `/news` landing page, because
-        // `*` crosses `/` but does not match the empty remainder.
-        let patterns = patterns_for_paths(["/news/story-abc"], 0);
-
-        assert_eq!(patterns, ["/news", "/news/*"]);
-    }
-
-    #[test]
-    fn the_root_path_contributes_the_root_pattern_first() {
-        let patterns = patterns_for_paths(["/deals/x", "/", "/news/y"], 0);
-
-        assert_eq!(
-            patterns,
-            ["/", "/deals", "/deals/*", "/news", "/news/*"],
-            "root first, then sections alphabetically"
-        );
-    }
-
-    #[test]
-    fn a_landing_page_and_its_article_collapse_to_one_pair() {
-        let patterns = patterns_for_paths(["/news", "/news/story-abc"], 0);
-
-        assert_eq!(patterns, ["/news", "/news/*"], "no duplicate entries");
-    }
-
-    #[test]
-    fn a_locale_prefixed_site_keeps_the_locale_in_the_prefix() {
-        // section_segment = 1 means the section is the second segment, so the
-        // shared prefix every page of that section carries includes the locale.
-        let patterns = patterns_for_paths(["/en/news/story", "/en/deals/x", "/en"], 1);
-
-        assert_eq!(
-            patterns,
-            ["/en", "/en/deals", "/en/deals/*", "/en/news", "/en/news/*"]
-        );
-    }
-
-    #[test]
-    fn literal_glob_metacharacters_are_escaped_and_match_the_source() {
-        let source = "/news[local]/story";
-        let patterns = patterns_for_paths([source], 0);
-
-        assert_eq!(patterns, ["/news[[]local[]]", "/news[[]local[]]/*"]);
-        assert!(patterns.iter().any(|pattern| {
-            glob::Pattern::new(pattern)
-                .expect("should compile emitted glob")
-                .matches(source)
-        }));
-    }
-
-    #[test]
-    fn unwitnessed_sections_are_never_invented() {
-        let patterns = patterns_for_paths(["/news/story"], 0);
-
-        assert_eq!(
-            patterns,
-            ["/news", "/news/*"],
-            "only the crawled section may appear"
-        );
-    }
-
-    #[test]
-    fn output_is_stable_regardless_of_input_order() {
-        let one = patterns_for_paths(["/news/a", "/deals/b", "/"], 0);
-        let two = patterns_for_paths(["/", "/deals/b", "/news/a"], 0);
-
-        assert_eq!(one, two, "re-running should not reorder the written file");
-    }
-
-    #[test]
-    fn every_emitted_pattern_compiles_as_a_runtime_glob() {
-        let patterns = patterns_for_paths(["/", "/news/story", "/site-news/x"], 0);
-
-        for pattern in &patterns {
-            trusted_server_core::creative_opportunities::validate_page_pattern(pattern)
-                .unwrap_or_else(|error| {
-                    panic!("emitted pattern `{pattern}` must compile: {error}")
-                });
+    fn generated_page_patterns_match_witnessed_sections_and_compile() {
+        struct Case {
+            label: &'static str,
+            paths: &'static [&'static str],
+            segment: usize,
+            expected: &'static [&'static str],
         }
-    }
-
-    #[test]
-    fn no_paths_yield_no_patterns() {
-        assert!(patterns_for_paths([], 0).is_empty());
+        const ROOT_AND_SECTIONS: &[&str] = &["/", "/deals", "/deals/*", "/news", "/news/*"];
+        for case in [
+            Case {
+                label: "article only",
+                paths: &["/news/story-abc"],
+                segment: 0,
+                expected: &["/news", "/news/*"],
+            },
+            Case {
+                label: "root before sorted sections",
+                paths: &["/deals/x", "/", "/news/y"],
+                segment: 0,
+                expected: ROOT_AND_SECTIONS,
+            },
+            Case {
+                label: "landing and article deduplicated",
+                paths: &["/news", "/news/story-abc"],
+                segment: 0,
+                expected: &["/news", "/news/*"],
+            },
+            Case {
+                label: "locale prefix",
+                paths: &["/en/news/story", "/en/deals/x", "/en"],
+                segment: 1,
+                expected: &["/en", "/en/deals", "/en/deals/*", "/en/news", "/en/news/*"],
+            },
+            Case {
+                label: "literal glob metacharacters",
+                paths: &["/news[local]/story"],
+                segment: 0,
+                expected: &["/news[[]local[]]", "/news[[]local[]]/*"],
+            },
+            Case {
+                label: "original crawl order",
+                paths: &["/news/a", "/deals/b", "/"],
+                segment: 0,
+                expected: ROOT_AND_SECTIONS,
+            },
+            Case {
+                label: "reversed crawl order",
+                paths: &["/", "/deals/b", "/news/a"],
+                segment: 0,
+                expected: ROOT_AND_SECTIONS,
+            },
+            Case {
+                label: "hyphenated section",
+                paths: &["/", "/news/story", "/site-news/x"],
+                segment: 0,
+                expected: &["/", "/news", "/news/*", "/site-news", "/site-news/*"],
+            },
+            Case {
+                label: "no paths",
+                paths: &[],
+                segment: 0,
+                expected: &[],
+            },
+        ] {
+            let patterns = patterns_for_paths(case.paths.iter().copied(), case.segment);
+            assert_eq!(
+                patterns, case.expected,
+                "{}: should generate the exact pattern set",
+                case.label
+            );
+            for pattern in &patterns {
+                trusted_server_core::creative_opportunities::validate_page_pattern(pattern)
+                    .unwrap_or_else(|error| {
+                        panic!("{}: should compile {pattern}: {error}", case.label)
+                    });
+            }
+            if case.label == "literal glob metacharacters" {
+                assert!(
+                    patterns.iter().any(|pattern| glob::Pattern::new(pattern)
+                        .expect("should compile escaped glob")
+                        .matches(case.paths[0])),
+                    "{}: should match the original path",
+                    case.label
+                );
+            }
+        }
     }
 }
