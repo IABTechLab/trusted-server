@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vites
 import envelope from '../../fixtures/aps-renderer-v1.json';
 import { GPT_BOOTSTRAP_PATH } from '../../fixtures/paths';
 import {
+  firstImpressionClaim,
   registerPublisherFirstImpressionAuctions,
   resolveFirstImpressionElement,
 } from '../../../src/core/first_impression';
@@ -405,34 +406,48 @@ describe('installTsAdInit', () => {
     expect(ts.prevSlotTargetingKeys).toEqual({});
   });
 
-  it('falls back once when a publisher auction abandons its first-impression claim', async () => {
-    vi.useFakeTimers();
-    try {
-      const recordTrustedServerOpportunity = vi.fn();
-      const { mockPubads, mockSlot } = configureOpportunityDiagnostics(
-        { hb_pb: '1.10', hb_adid: 'example-fallback-ad', adm: '<div>Fallback</div>' },
-        recordTrustedServerOpportunity
-      );
-      const ts = (window as TestWindow).tsjs as TsjsApi;
-      registerPublisherFirstImpressionAuctions(ts, ['div-atf-sidebar']);
-      const { installTsAdInit } = await import('../../../src/integrations/gpt/index');
-      installTsAdInit();
-      ts.adInit!();
+  it.each(['slot survives', 'slot is detached'] as const)(
+    'handles the publisher first-impression lease expiring when %s',
+    async (scenario) => {
+      vi.useFakeTimers();
+      try {
+        const recordTrustedServerOpportunity = vi.fn();
+        const { mockPubads, mockSlot } = configureOpportunityDiagnostics(
+          { hb_pb: '1.10', hb_adid: 'example-fallback-ad', adm: '<div>Fallback</div>' },
+          recordTrustedServerOpportunity
+        );
+        const ts = (window as TestWindow).tsjs as TsjsApi;
+        const element = document.getElementById('div-atf-sidebar')!;
+        registerPublisherFirstImpressionAuctions(ts, [element.id]);
+        const { installTsAdInit } = await import('../../../src/integrations/gpt/index');
+        installTsAdInit();
+        ts.adInit!();
 
-      expect(mockPubads.refresh).not.toHaveBeenCalled();
-      vi.advanceTimersByTime(5001);
+        expect(mockPubads.refresh, scenario).not.toHaveBeenCalled();
+        expect(ts.firstImpression?.fallbackSlots[element.id], scenario).toBe(element);
+        if (scenario === 'slot is detached') element.remove();
+        vi.advanceTimersByTime(5001);
 
-      expect(mockSlot.setTargeting).toHaveBeenCalledWith('ts_initial', '1');
-      expect(mockPubads.refresh).toHaveBeenCalledOnce();
-      expect(mockPubads.refresh).toHaveBeenCalledWith([mockSlot]);
-      expect(recordTrustedServerOpportunity).toHaveBeenCalledOnce();
+        if (scenario === 'slot is detached') {
+          expect(mockSlot.setTargeting, scenario).not.toHaveBeenCalled();
+          expect(mockPubads.refresh, scenario).not.toHaveBeenCalled();
+          expect(recordTrustedServerOpportunity, scenario).not.toHaveBeenCalled();
+          expect(firstImpressionClaim(ts, element), scenario).toBeUndefined();
+          expect(ts.firstImpression?.fallbackSlots[element.id], scenario).toBeUndefined();
+        } else {
+          expect(mockSlot.setTargeting, scenario).toHaveBeenCalledWith('ts_initial', '1');
+          expect(mockPubads.refresh, scenario).toHaveBeenCalledOnce();
+          expect(mockPubads.refresh, scenario).toHaveBeenCalledWith([mockSlot]);
+          expect(recordTrustedServerOpportunity, scenario).toHaveBeenCalledOnce();
 
-      vi.advanceTimersByTime(10_000);
-      expect(mockPubads.refresh).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
+          vi.advanceTimersByTime(10_000);
+          expect(mockPubads.refresh, scenario).toHaveBeenCalledOnce();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
     }
-  });
+  );
 
   it('does not clear targeting or request again after TS claims an existing slot', async () => {
     const recordTrustedServerOpportunity = vi.fn();
