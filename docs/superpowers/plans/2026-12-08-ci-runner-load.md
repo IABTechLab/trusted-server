@@ -1,0 +1,149 @@
+# Reduce pull-request CI runner load: implementation plan
+
+**Goal:** Remove repeated work, unnecessary runner slots and superseded runs
+from PR CI without changing which tests run. Design:
+[2026-12-08-ci-runner-load-design.md](../specs/2026-12-08-ci-runner-load-design.md).
+
+**Architecture:** Workflow concurrency cancels superseded PR runs. Repeated
+work inside jobs is removed, small script jobs share one runner, and
+end-to-end workflows skip documentation-only changes. No ruleset change;
+required check names are unchanged. End-to-end gating by base branch is a
+documented follow-up, not part of this plan.
+
+**Files:** `.github/workflows/{test,format,integration-tests,health-startup-contract,worker-auction-deadlines,stock-celld-records,codeql,native-aws-workload,native-container,pbs-example}.yml`,
+`scripts/tests/ci-doc-paths.test.mjs` (new), `CLAUDE.md` (CI Gates section).
+
+## Shared definition
+
+Concurrency block for every workflow that runs on `pull_request`. Non-PR runs
+get their own group, because GitHub replaces a waiting run in a shared group
+even without `cancel-in-progress`:
+
+```yaml
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+```
+
+## Tasks
+
+### Task 0: Baseline
+
+- [ ] Using the private measurement script (kept outside the repository),
+      record 14 days of PR pushes before merge: jobs, runner minutes and
+      queue minutes per push. Record the result for the PR description.
+- [ ] Record the test-name inventory of a recent full `main` PR run: every
+      `test <name> ... ok` line and every harness step outcome, per job.
+
+### Task 1: Concurrency
+
+- [ ] Add the concurrency block to `test.yml`, `format.yml`,
+      `integration-tests.yml`, `health-startup-contract.yml`,
+      `worker-auction-deadlines.yml`, `stock-celld-records.yml`, `codeql.yml`,
+      `native-aws-workload.yml`, `native-container.yml` and
+      `pbs-example.yml`. Skip `deploy-docs.yml`, `docs-proposal.yml` and
+      `release.yml`, which already define their own.
+
+### Task 2: Move the Linux browser-fixture run into the Linux CLI job
+
+- [ ] In `test-cli`, add a Linux step `cargo test (browser fixtures)` that
+      runs `./scripts/test-cli.sh`. That covers the plain CLI tests plus the
+      four ignored browser filters with their zero-match guard. Remove the
+      existing Linux plain `cargo test` step, which the script repeats.
+- [ ] Remove `Run host-target CLI tests` from `test-axum`.
+- [ ] Confirm Chrome is available to the Linux job as it is today in
+      `test-axum`, which installs nothing. If the run shows otherwise, add
+      `browser-actions/setup-chrome@v1` for Linux too.
+
+### Task 3: Run the benchmark smoke test in the test profile
+
+- [ ] Locally: `cargo test -p trusted-server-core --bench html_processor_bench`
+      on the host target. Confirm Criterion reports each benchmark as tested,
+      and that the set matches
+      `cargo bench -p trusted-server-core --bench html_processor_bench -- --test`.
+- [ ] Replace the `cargo bench ... -- --test` step in `test-axum` with the
+      `cargo test --bench` form only if the sets match.
+
+### Task 4: Combine the Axum feature runs, only if verified
+
+- [ ] Locally, for each of the four features, save
+      `cargo test --locked -p trusted-server-adapter-axum --features <f> -- --list`.
+      Then save the same list with all four features enabled together.
+- [ ] Adopt the combined run only if every test in the four lists is in the
+      combined list and passes in the combined run. Otherwise keep the four
+      steps and record which test needs its feature on its own.
+- [ ] If adopted, replace the four steps with one step named
+      `Run Axum feature-gated tests (geo-cloudfront, geo-kv, aws-dynamodb-ec, celld-ec)`.
+
+### Task 5: Merge the small `format.yml` jobs
+
+- [ ] Create job `repository-scripts`, named `repository scripts`, that runs
+      the steps of `check-claude-md-symlink`, `check-ci-node-pin`,
+      `fastly-response-diff`, `native-providers-script`,
+      `docs-proposal-scripts`, `release-scripts` and `native-aws-wrapper`
+      in sequence. Set up Node and shellcheck once.
+- [ ] Keep each original check as its own step with its original name, and
+      give each `if: ${{ !cancelled() }}` so a failure in one does not hide
+      the others.
+- [ ] Do not touch `format-rust` (`cargo fmt`), `format-typescript` or
+      `format-docs`.
+- [ ] Check the CI Node pin guard after the merge: it requires every job that
+      compiles Rust to set up the `.tool-versions` Node first. Run
+      `node scripts/check-ci-node-pin.mjs` locally.
+
+### Task 6: Documentation-only path filters and their guard
+
+- [ ] Add to the `pull_request` trigger of `integration-tests.yml`,
+      `health-startup-contract.yml`, `worker-auction-deadlines.yml` and
+      `stock-celld-records.yml`:
+
+      ```yaml
+      paths:
+        - "**"
+        - "!docs/**"
+        - "!*.md"
+        - "docs/guide/integration-guide.md"
+      ```
+
+      `*.md` matches only repository-root files, because `*` does not match
+      `/`, so Markdown inside `crates/` still triggers the workflow. Later
+      patterns override earlier ones, so the guide is included again. `push`
+      and `workflow_dispatch` stay unfiltered.
+
+- [ ] Write `scripts/tests/ci-doc-paths.test.mjs` (`node:test`, run by the
+      existing `node --test scripts/tests/*.test.mjs` step). It should: - scan `crates/**/*.rs` for `include_str!`/`include_bytes!` literals - resolve each path against its file's directory - for every resolved path that the filter would skip (under `docs/` or
+      a root-level `.md`), assert it appears as a re-include in each of the
+      four workflows' `paths`
+- [ ] Run it as a negative control: delete the guide re-include from one
+      workflow, confirm the test fails and names that workflow and the
+      guide, then restore it.
+
+### Task 7: Project documentation
+
+- [ ] Update the `CLAUDE.md` CI Gates section: superseded PR runs are
+      cancelled; the end-to-end workflows skip documentation-only PRs; and
+      the moved steps (Linux browser fixtures, benchmark smoke, Axum feature
+      runs, repository script checks).
+- [ ] Run the Markdown format gate.
+
+## Verification
+
+- [ ] `actionlint` on every changed workflow, and `shellcheck` on any changed
+      inline shell.
+- [ ] Local: Tasks 3 and 4 comparisons, `node --test scripts/tests/*.test.mjs`,
+      `node scripts/check-ci-node-pin.mjs`, docs and Markdown format checks.
+- [ ] Draft PR into `main`: - the same required check names appear and pass - the test-name inventory equals the Task 0 baseline, apart from
+      reported moves between jobs - record job count and runner minutes
+- [ ] Two quick pushes to the draft: the first run of each workflow is
+      cancelled.
+- [ ] Documentation-only push on a scratch PR: end-to-end workflows do not
+      start, and required checks run. Then a push touching only
+      `docs/guide/integration-guide.md`: the integration workflow starts.
+- [ ] After merge: 7-day comparison with the Task 0 baseline.
+
+## Risks to watch
+
+- Open branches keep running the old workflow files until they merge `main`,
+  so the effect ramps up after merge.
+- The combined Axum feature run may hide a test that only runs with one
+  feature on its own. Task 4 adopts it only after a list comparison.
