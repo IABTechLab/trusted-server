@@ -119,71 +119,62 @@ mod tests {
         settings.tester_cookie.enabled = true;
         settings.publisher.cookie_domain = ".tester.example".to_string();
 
-        let response = handle_set_tester(&settings).expect("should build tester response");
+        for (label, max_age, expected_age) in [
+            ("default duration", None, 2_592_000),
+            ("operator duration", Some(3_600), 3_600),
+        ] {
+            if let Some(max_age) = max_age {
+                settings.tester_cookie.max_age_seconds = max_age;
+            }
+            let response = handle_set_tester(&settings).expect("should build tester response");
 
-        assert_eq!(
-            response.status(),
-            StatusCode::NO_CONTENT,
-            "enabled tester route should return no content"
-        );
-        assert_eq!(
-            response
+            assert_eq!(
+                response.status(),
+                StatusCode::NO_CONTENT,
+                "{label}: should return no content"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store, private"),
+                "{label}: should not be cacheable"
+            );
+            let set_cookie = response
                 .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("no-store, private"),
-            "tester route should not be cacheable"
-        );
-        let set_cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("should set tester cookie")
-            .to_str()
-            .expect("should render set-cookie as utf-8");
-        assert_eq!(
-            set_cookie,
-            "ts-tester=true; Domain=.tester.example; Path=/; Secure; SameSite=Lax; Max-Age=2592000",
-            "tester cookie should use publisher.cookie_domain and persist across browser restarts"
-        );
+                .get(header::SET_COOKIE)
+                .expect("should set tester cookie")
+                .to_str()
+                .expect("should render set-cookie as utf-8");
+            assert_eq!(
+                set_cookie,
+                format!(
+                    "ts-tester=true; Domain=.tester.example; Path=/; Secure; SameSite=Lax; Max-Age={expected_age}"
+                ),
+                "{label}: should use exact domain, duration and cookie flags"
+            );
+        }
     }
 
     #[test]
-    fn tester_cookie_uses_configured_max_age() {
-        let mut settings = create_test_settings();
-        settings.tester_cookie.enabled = true;
-        settings.tester_cookie.max_age_seconds = 3_600;
-        settings.publisher.cookie_domain = ".tester.example".to_string();
-
-        let response = handle_set_tester(&settings).expect("should build tester response");
-
-        let set_cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("should set tester cookie")
-            .to_str()
-            .expect("should render set-cookie as utf-8");
-        assert_eq!(
-            set_cookie,
-            "ts-tester=true; Domain=.tester.example; Path=/; Secure; SameSite=Lax; Max-Age=3600",
-            "tester cookie should use the configured max_age_seconds"
-        );
-    }
-
-    #[test]
-    fn tester_cookie_route_is_disabled_by_default() {
+    fn set_and_clear_tester_cookie_routes_are_disabled_by_default() {
         let settings = create_test_settings();
-
-        let response = handle_set_tester(&settings).expect("should build disabled tester response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "disabled tester route should return not found"
-        );
-        assert!(
-            response.headers().get(header::SET_COOKIE).is_none(),
-            "disabled tester route should not set a cookie"
-        );
+        for (label, response) in [
+            ("set", handle_set_tester(&settings)),
+            ("clear", handle_clear_tester(&settings)),
+        ] {
+            let response = response.expect("should build disabled tester route response");
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{label}: should hide the disabled route"
+            );
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "{label}: should not mutate the cookie"
+            );
+        }
     }
 
     #[test]
@@ -217,24 +208,6 @@ mod tests {
             set_cookie,
             "ts-tester=; Domain=.tester.example; Path=/; Secure; SameSite=Lax; Max-Age=0",
             "tester cookie clear should use publisher.cookie_domain"
-        );
-    }
-
-    #[test]
-    fn clear_tester_cookie_route_is_disabled_by_default() {
-        let settings = create_test_settings();
-
-        let response =
-            handle_clear_tester(&settings).expect("should build disabled clear tester response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "disabled clear tester route should return not found"
-        );
-        assert!(
-            response.headers().get(header::SET_COOKIE).is_none(),
-            "disabled clear tester route should not set a cookie"
         );
     }
 }

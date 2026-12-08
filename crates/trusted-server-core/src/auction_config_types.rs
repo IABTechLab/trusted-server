@@ -292,64 +292,64 @@ mod tests {
             !config.sanitize_creatives,
             "creative sanitization is opt-in: it strips executable markup with its content"
         );
-    }
 
-    #[test]
-    fn default_rewrite_creatives_is_not_serialized() {
+        let defaults = AuctionConfig::default();
+        assert_eq!(
+            defaults.rewrite_clicks, None,
+            "should leave click policy unset by default"
+        );
         let serialized =
-            serde_json::to_value(AuctionConfig::default()).expect("should serialize defaults");
-
-        assert!(
-            serialized.get("rewrite_creatives").is_none(),
-            "should omit the default rewrite setting"
-        );
+            serde_json::to_value(defaults).expect("should serialize creative defaults");
+        for field in ["rewrite_creatives", "rewrite_clicks", "sanitize_creatives"] {
+            assert!(
+                serialized.get(field).is_none(),
+                "{field}: should omit the default"
+            );
+        }
     }
 
     #[test]
-    fn disabled_rewrite_creatives_is_serialized() {
-        let config = AuctionConfig {
-            rewrite_creatives: false,
-            ..AuctionConfig::default()
-        };
-        let serialized = serde_json::to_value(config).expect("should serialize disabled rewriting");
-
-        assert_eq!(
-            serialized.get("rewrite_creatives"),
-            Some(&serde_json::Value::Bool(false)),
-            "should preserve an explicit rewrite opt-out"
-        );
-    }
-
-    #[test]
-    fn default_rewrite_clicks_is_unset_and_not_serialized() {
-        let config = AuctionConfig::default();
-
-        assert_eq!(
-            config.rewrite_clicks, None,
-            "should leave click rewriting unset by default"
-        );
-        let serialized = serde_json::to_value(&config).expect("should serialize defaults");
-        assert!(
-            serialized.get("rewrite_clicks").is_none(),
-            "should omit the unset click setting from serialized config"
-        );
-    }
-
-    #[test]
-    fn explicit_rewrite_clicks_is_serialized() {
-        for value in [true, false] {
-            let config = AuctionConfig {
-                rewrite_clicks: Some(value),
-                ..AuctionConfig::default()
-            };
-
+    fn nondefault_creative_processing_options_are_serialized() {
+        for (field, value, config) in [
+            (
+                "rewrite_creatives",
+                false,
+                AuctionConfig {
+                    rewrite_creatives: false,
+                    ..AuctionConfig::default()
+                },
+            ),
+            (
+                "rewrite_clicks",
+                true,
+                AuctionConfig {
+                    rewrite_clicks: Some(true),
+                    ..AuctionConfig::default()
+                },
+            ),
+            (
+                "rewrite_clicks",
+                false,
+                AuctionConfig {
+                    rewrite_clicks: Some(false),
+                    ..AuctionConfig::default()
+                },
+            ),
+            (
+                "sanitize_creatives",
+                true,
+                AuctionConfig {
+                    sanitize_creatives: true,
+                    ..AuctionConfig::default()
+                },
+            ),
+        ] {
             let serialized =
-                serde_json::to_value(config).expect("should serialize explicit click setting");
-
+                serde_json::to_value(config).expect("should serialize explicit setting");
             assert_eq!(
-                serialized.get("rewrite_clicks"),
+                serialized.get(field),
                 Some(&serde_json::Value::Bool(value)),
-                "should serialize explicit rewrite_clicks = {value}"
+                "{field} = {value}: should preserve the explicit value"
             );
         }
     }
@@ -384,33 +384,6 @@ mod tests {
                 "proxied clicks for rewrite_creatives={rewrite_creatives} rewrite_clicks={rewrite_clicks:?}"
             );
         }
-    }
-
-    #[test]
-    fn default_sanitize_creatives_is_not_serialized() {
-        let serialized =
-            serde_json::to_value(AuctionConfig::default()).expect("should serialize defaults");
-
-        assert!(
-            serialized.get("sanitize_creatives").is_none(),
-            "should omit the default sanitize setting"
-        );
-    }
-
-    #[test]
-    fn enabled_sanitize_creatives_is_serialized() {
-        let config = AuctionConfig {
-            sanitize_creatives: true,
-            ..AuctionConfig::default()
-        };
-        let serialized =
-            serde_json::to_value(config).expect("should serialize enabled sanitization");
-
-        assert_eq!(
-            serialized.get("sanitize_creatives"),
-            Some(&serde_json::Value::Bool(true)),
-            "should preserve an explicit sanitize opt-in"
-        );
     }
 
     #[test]
