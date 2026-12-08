@@ -1389,6 +1389,81 @@ mod tests {
         );
     }
 
+    fn permutive_bidder_ortb2_config() -> JsonValue {
+        json!({
+            "permutive_segments": ["10000001", "10000002"],
+            "permutive_bidder_ortb2": {
+                "exampleBidder": {
+                    "user": {
+                        "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
+                        "keywords": "p_standard=20000001",
+                        "id": "dropped-user-id"
+                    },
+                    "site": {"ext": {"permutive": {"p_standard": ["20000001"]}}},
+                    "device": {"ip": "192.0.2.1"}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_parses_allowed_bidder_ortb2() {
+        let mut settings = make_settings();
+        settings.auction.allowed_context_keys = BTreeSet::from([
+            "permutive_segments".to_string(),
+            "permutive_bidder_ortb2".to_string(),
+        ]);
+        let body = make_banner_body(Some(permutive_bidder_ortb2_config()));
+
+        let auction_request = convert_body_to_auction_request(&body, &settings);
+
+        let Some(ContextValue::BidderOrtb2(fragments)) =
+            auction_request.context.get("permutive_bidder_ortb2")
+        else {
+            panic!("should parse the allowed per-bidder value");
+        };
+        assert_eq!(
+            serde_json::to_value(fragments.get("exampleBidder"))
+                .expect("should serialize fragment"),
+            json!({
+                "user": {
+                    "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
+                    "keywords": "p_standard=20000001"
+                },
+                "site": {"ext": {"permutive": {"p_standard": ["20000001"]}}}
+            }),
+            "should keep admitted paths and drop the rest"
+        );
+        assert_eq!(
+            auction_request.context.get("permutive_segments"),
+            Some(&ContextValue::StringList(vec![
+                "10000001".to_string(),
+                "10000002".to_string()
+            ])),
+            "should keep existing string-list values unchanged"
+        );
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_drops_bidder_ortb2_unless_allowed() {
+        let mut settings = make_settings();
+        settings.auction.allowed_context_keys = BTreeSet::from(["permutive_segments".to_string()]);
+        let body = make_banner_body(Some(permutive_bidder_ortb2_config()));
+
+        let auction_request = convert_body_to_auction_request(&body, &settings);
+
+        assert!(
+            !auction_request
+                .context
+                .contains_key("permutive_bidder_ortb2"),
+            "should drop per-bidder data when its key is not allowed"
+        );
+        assert!(
+            auction_request.context.contains_key("permutive_segments"),
+            "should keep the allowed key"
+        );
+    }
+
     #[test]
     fn convert_tsjs_to_auction_request_allows_empty_banner_sizes() {
         let settings = make_settings();
