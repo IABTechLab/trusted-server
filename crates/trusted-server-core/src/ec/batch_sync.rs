@@ -406,13 +406,6 @@ mod tests {
     // EC ID validation tests are in generation.rs (is_valid_ec_id).
     // Verify the import works here with a basic smoke test.
     #[test]
-    fn is_valid_ec_id_smoke_test() {
-        let valid = format!("{}.ABC123", "a".repeat(64));
-        assert!(is_valid_ec_id(&valid));
-        assert!(!is_valid_ec_id(&"a".repeat(64)));
-    }
-
-    #[test]
     fn batch_sync_not_supported_returns_501() {
         let response = batch_sync_not_supported();
 
@@ -643,8 +636,8 @@ mod tests {
             .header("authorization", "Bearer test-token-32-bytes-minimum-value")
     }
 
-    #[test]
-    fn batch_sync_body_read_failures_map_to_statuses() {
+    #[tokio::test]
+    async fn batch_sync_body_read_failures_map_to_statuses() {
         let registry = test_registry();
         let limiter = MockRateLimiter {
             should_exceed: false,
@@ -655,9 +648,7 @@ mod tests {
             let (req, expectation) = case.into_request(authorized_batch_builder());
 
             let capture = LogCapture::start();
-            let outcome = futures::executor::block_on(handle_batch_sync_with_writer(
-                &writer, &registry, &limiter, req,
-            ));
+            let outcome = handle_batch_sync_with_writer(&writer, &registry, &limiter, req).await;
 
             expectation.assert_outcome("batch sync", &outcome);
             assert!(
@@ -688,8 +679,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn batch_sync_stream_past_declared_length_and_cap_returns_413() {
+    #[tokio::test]
+    async fn batch_sync_stream_past_declared_length_and_cap_returns_413() {
         let writer = MockWriter::new(vec![]);
         let registry = test_registry();
         let limiter = MockRateLimiter {
@@ -702,10 +693,9 @@ mod tests {
             .body(streamed_over(MAX_BODY_SIZE))
             .expect("should build test request");
 
-        let response = futures::executor::block_on(handle_batch_sync_with_writer(
-            &writer, &registry, &limiter, req,
-        ))
-        .expect("should return oversized response");
+        let response = handle_batch_sync_with_writer(&writer, &registry, &limiter, req)
+            .await
+            .expect("should return oversized response");
 
         assert_eq!(
             response.status(),
@@ -840,25 +830,35 @@ mod tests {
     }
 
     #[test]
-    fn batch_sync_request_deserializes_correctly() {
-        let json = r#"{"mappings": [{"ec_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123", "partner_uid": "u1", "timestamp": 100}]}"#;
+    fn batch_sync_wire_format_requires_a_timestamp() {
+        let complete = serde_json::json!({"mappings": [{
+            "ec_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123",
+            "partner_uid": "u1", "timestamp": 100,
+        }]});
         let parsed: BatchSyncRequest =
-            serde_json::from_str(json).expect("should deserialize batch sync request");
-        assert_eq!(parsed.mappings.len(), 1);
+            serde_json::from_value(complete).expect("should deserialize batch sync request");
+
+        assert_eq!(parsed.mappings.len(), 1, "should decode one mapping");
         assert_eq!(
             parsed.mappings[0].ec_id,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123",
+            "should preserve EC ID"
         );
-        assert_eq!(parsed.mappings[0].partner_uid, "u1");
-        assert_eq!(parsed.mappings[0].timestamp, 100);
-    }
+        assert_eq!(
+            parsed.mappings[0].partner_uid, "u1",
+            "should preserve partner UID"
+        );
+        assert_eq!(
+            parsed.mappings[0].timestamp, 100,
+            "should preserve timestamp"
+        );
 
-    #[test]
-    fn batch_sync_request_rejects_missing_timestamp() {
-        let json = r#"{"mappings": [{"ec_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ABC123", "partner_uid": "u2"}]}"#;
-        let result = serde_json::from_str::<BatchSyncRequest>(json);
+        let missing = serde_json::json!({"mappings": [{
+            "ec_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ABC123",
+            "partner_uid": "u2",
+        }]});
         assert!(
-            result.is_err(),
+            serde_json::from_value::<BatchSyncRequest>(missing).is_err(),
             "should reject mapping without required timestamp"
         );
     }

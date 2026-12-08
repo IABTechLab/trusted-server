@@ -446,59 +446,66 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lazy_store_opens_on_first_use_and_caches_a_failed_open() {
-        let opens = Arc::new(AtomicUsize::new(0));
-        let store = LazyRecordEcKvStore::new(
-            "example_ec_store".to_owned(),
-            counting_opener(&opens, || Err(KvError::Unavailable)),
-        );
-        assert!(
-            !store.is_opened() && opens.load(Ordering::SeqCst) == 0,
-            "should not open the store until the first EC operation"
-        );
-
-        let first = futures::executor::block_on(store.lookup(ROOT_KEY))
-            .expect_err("should fail the EC operation for an unlinked store");
-        let second = futures::executor::block_on(store.key_exists(ROOT_KEY))
-            .expect_err("should keep failing EC operations for an unlinked store");
-
-        for error in [first, second] {
+    #[tokio::test]
+    async fn lazy_store_caches_unlinked_and_unsupported_bindings() {
+        for (case, opener, missing_contract) in [
+            (
+                "unlinked",
+                (|| Err(KvError::Unavailable)) as fn() -> Result<KvHandle, KvError>,
+                false,
+            ),
+            (
+                "ordinary-only",
+                ordinary_only_handle as fn() -> Result<KvHandle, KvError>,
+                true,
+            ),
+        ] {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let store = LazyRecordEcKvStore::new(
+                "example_ec_store".to_owned(),
+                counting_opener(&opens, opener),
+            );
             assert!(
-                matches!(
-                    error.current_context(),
-                    TrustedServerError::KvStore { store_name, .. } if store_name == "example_ec_store"
-                ),
-                "should report a KV store error naming the store, got {error:?}"
+                !store.is_opened() && opens.load(Ordering::SeqCst) == 0,
+                "{case}: should not open the store until first use"
+            );
+
+            let first = if missing_contract {
+                store
+                    .delete(ROOT_KEY)
+                    .await
+                    .expect_err("should reject ordinary-only binding")
+            } else {
+                store
+                    .lookup(ROOT_KEY)
+                    .await
+                    .expect_err("should reject unlinked binding")
+            };
+            let repeated = store
+                .key_exists(ROOT_KEY)
+                .await
+                .expect_err("should reuse failed open");
+
+            for error in [first, repeated] {
+                assert!(
+                    matches!(
+                        error.current_context(),
+                        TrustedServerError::KvStore { store_name, message }
+                            if store_name == "example_ec_store" && (!missing_contract || message.contains("record contract"))
+                    ),
+                    "{case}: should identify the failing store and the unmet contract, got {error:?}"
+                );
+            }
+            assert!(
+                store.is_opened(),
+                "{case}: should cache the rejected binding"
+            );
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                1,
+                "{case}: should open only once"
             );
         }
-        assert_eq!(
-            opens.load(Ordering::SeqCst),
-            1,
-            "should cache the failed open instead of reopening per operation"
-        );
-    }
-
-    #[test]
-    fn lazy_store_reports_an_ordinary_only_binding_on_first_use() {
-        let opens = Arc::new(AtomicUsize::new(0));
-        let store = LazyRecordEcKvStore::new(
-            "example_ec_store".to_owned(),
-            counting_opener(&opens, ordinary_only_handle),
-        );
-
-        let error = futures::executor::block_on(store.delete(ROOT_KEY))
-            .expect_err("should fail EC work on a binding without the record contract");
-
-        assert!(
-            matches!(
-                error.current_context(),
-                TrustedServerError::KvStore { message, .. } if message.contains("record contract")
-            ),
-            "should explain the unmet record contract, got {error:?}"
-        );
-        assert!(store.is_opened(), "should cache the rejected binding");
-        assert_eq!(opens.load(Ordering::SeqCst), 1, "should open exactly once");
     }
 
     #[test]

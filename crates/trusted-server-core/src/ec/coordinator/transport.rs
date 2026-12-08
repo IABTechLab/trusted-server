@@ -480,21 +480,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn gather_with_no_requests_returns_nothing() {
+    #[tokio::test]
+    async fn gather_with_no_requests_returns_nothing() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let transport = OutboundLookupTransport::new(&client.http_client());
 
         let pending = transport.start(Vec::new(), BUDGET);
-        let results = futures::executor::block_on(transport.gather(pending));
+        let results = transport.gather(pending).await;
 
         assert!(results.is_empty(), "should return nothing");
         client.assert_no_requests();
     }
 
-    #[test]
-    fn a_request_that_cannot_be_built_reports_a_send_failure() {
+    #[tokio::test]
+    async fn a_request_that_cannot_be_built_reports_a_send_failure() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let transport = OutboundLookupTransport::new(&client.http_client());
@@ -509,7 +509,7 @@ mod tests {
             }],
             BUDGET,
         );
-        let results = futures::executor::block_on(transport.gather(pending));
+        let results = transport.gather(pending).await;
 
         let error = results[0]
             .value
