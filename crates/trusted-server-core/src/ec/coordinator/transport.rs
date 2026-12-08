@@ -444,48 +444,48 @@ mod tests {
     }
 
     #[test]
-    fn gather_reports_timeout_for_requests_past_the_deadline() {
-        let clock = TestClock::new();
-        let client = ScriptedHttpClient::new(&clock);
-        client.respond_to(
-            http::Method::GET,
-            "https://ids.example.com/a",
-            ScriptedReply::status(http::StatusCode::OK).after(Duration::from_millis(50)),
-        );
+    fn gather_classifies_deadline_and_body_limit_failures() {
+        for (case, reply, budget, expected) in [
+            (
+                "past deadline",
+                ScriptedReply::status(http::StatusCode::OK).after(Duration::from_millis(50)),
+                Duration::from_millis(1),
+                TransportError::Timeout,
+            ),
+            (
+                "oversized body",
+                ScriptedReply::status(http::StatusCode::OK).body(vec![
+                    b'x';
+                    MAX_PROVIDER_RESPONSE_BYTES
+                        + 1
+                ]),
+                BUDGET,
+                TransportError::BodyTooLarge,
+            ),
+        ] {
+            let clock = TestClock::new();
+            let client = ScriptedHttpClient::new(&clock);
+            client.respond_to(http::Method::GET, "https://ids.example.com/a", reply);
 
-        let results = gather_one(&client, &clock, Duration::from_millis(1));
+            let results = gather_one(&client, &clock, budget);
 
-        let error = results[0].value.as_ref().expect_err("should time out");
-        assert!(
-            matches!(error.current_context(), TransportError::Timeout),
-            "should report timeout"
-        );
+            assert_eq!(results.len(), 1, "{case}: should have one result");
+            let error = results[0]
+                .value
+                .as_ref()
+                .expect_err("should fail transport");
+            assert!(
+                matches!(
+                    (error.current_context(), expected),
+                    (TransportError::Timeout, TransportError::Timeout)
+                        | (TransportError::BodyTooLarge, TransportError::BodyTooLarge)
+                ),
+                "{case}: should report the typed transport failure, got {error:?}"
+            );
+        }
     }
 
-    #[test]
-    fn gather_rejects_oversized_bodies() {
-        let clock = TestClock::new();
-        let client = ScriptedHttpClient::new(&clock);
-        client.respond_to(
-            http::Method::GET,
-            "https://ids.example.com/a",
-            ScriptedReply::status(http::StatusCode::OK)
-                .body(vec![b'x'; MAX_PROVIDER_RESPONSE_BYTES + 1]),
-        );
-
-        let results = gather_one(&client, &clock, BUDGET);
-
-        let error = results[0]
-            .value
-            .as_ref()
-            .expect_err("should reject the body");
-        assert!(
-            matches!(error.current_context(), TransportError::BodyTooLarge),
-            "should report an oversized body"
-        );
-    }
-
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn gather_with_no_requests_returns_nothing() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
@@ -498,7 +498,7 @@ mod tests {
         client.assert_no_requests();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn a_request_that_cannot_be_built_reports_a_send_failure() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);

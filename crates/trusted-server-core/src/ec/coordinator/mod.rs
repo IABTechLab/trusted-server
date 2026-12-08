@@ -5021,54 +5021,40 @@ mod tests {
         .expect("should build provider record")
     }
 
-    #[tokio::test]
-    async fn an_older_cookie_does_not_roll_back_a_refreshed_uid() {
-        // Arrange: the cookie's UID expires at 5000; a refresh stored one
-        // living until 6000.
+    #[tokio::test(flavor = "current_thread")]
+    async fn refreshing_cookie_replaces_only_a_shorter_lived_stored_uid() {
         let coordinator = coordinator_with(RegisteredProvider::new(
             provider_config(""),
             RefreshingCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
         ));
-        let transport = CannedTransport::new(ok_reply);
+        // The incoming UID expires at 5000.
+        for (case, stored_expiry, replace) in [
+            ("stored UID lives longer", 6000, false),
+            ("cookie UID lives longer", 4000, true),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let snapshot = snapshot_holding(record_until("p-2", stored_expiry)).await;
 
-        // Act
-        let results = run(
-            &coordinator,
-            &transport,
-            &snapshot_holding(record_until("p-2", 6000)).await,
-            &granting(),
-        )
-        .await;
+            let results = run(&coordinator, &transport, &snapshot, &granting()).await;
 
-        // Assert
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should keep the refreshed UID over the older cookie"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[tokio::test]
-    async fn a_newer_cookie_replaces_an_older_stored_uid() {
-        let coordinator = coordinator_with(RegisteredProvider::new(
-            provider_config(""),
-            RefreshingCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
-        ));
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &snapshot_holding(record_until("p-2", 4000)).await,
-            &granting(),
-        )
-        .await;
-
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { kept: 1, .. }),
-            "should take the cookie UID that outlives the stored one"
-        );
+            let status = only_status(&results);
+            if replace {
+                assert!(
+                    matches!(status, LookupStatus::Found { kept: 1, .. }),
+                    "{case}: should accept the cookie UID, got {status:?}"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    LookupStatus::Skipped(SkipReason::NotDue),
+                    "{case}: should keep refreshed UID"
+                );
+            }
+            assert!(
+                transport.sent.borrow().is_empty(),
+                "{case}: should resolve locally"
+            );
+        }
     }
 
     /// A cookie provider whose live stored UID wins over any cookie UID.
