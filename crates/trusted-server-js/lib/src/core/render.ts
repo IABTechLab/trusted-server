@@ -111,7 +111,9 @@ export function findSlot(id: string): HTMLElement | null {
   if (byId) return byId;
   // Fallback for odd IDs (special chars) or if provided with quotes/etc.
   try {
-    const selector = `[id="${nid.replace(/"/g, '\\"')}"]`;
+    // Escape backslashes first, so the quote escapes stay intact.
+    const escaped = nid.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const selector = `[id="${escaped}"]`;
     const byAttr = document.querySelector(selector) as HTMLElement | null;
     if (byAttr) return byAttr;
   } catch {
