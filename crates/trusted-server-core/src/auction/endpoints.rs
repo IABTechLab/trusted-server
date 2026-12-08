@@ -2372,6 +2372,164 @@ mod tests {
         }
     }
 
+    const FLOOR_PBS_ENDPOINT: &str = "https://pbs.example.com/openrtb2/auction";
+    const FLOOR_APS_ENDPOINT: &str = "https://aps.example.com/e/pb/bid";
+
+    /// Runs `/auction` for one ad unit with `bidfloor` against Prebid Server and
+    /// APS providers. Prebid Server answers with a 0.50 bid and APS with no bid.
+    ///
+    /// Returns the `/auction` response body and each provider's request body,
+    /// keyed by endpoint.
+    async fn run_floored_auction(bidfloor: Option<f64>) -> (JsonValue, HashMap<String, JsonValue>) {
+        let settings_toml = format!(
+            "{}\n[auction]\nenabled = true\n\n\
+             [auction.providers.pbs-main]\nprotocol = \"openrtb-2.6\"\nprofile = \"prebid-server\"\nendpoint = \"{FLOOR_PBS_ENDPOINT}\"\nrouting = \"explicit\"\n\n\
+             [auction.providers.aps-main]\nprotocol = \"openrtb-2.6\"\nprofile = \"aps\"\nendpoint = \"{FLOOR_APS_ENDPOINT}\"\nrouting = \"all_eligible\"\n\n\
+             [auction.providers.aps-main.profile_config]\naccount_id = \"example-aps-account-id\"\n\n\
+             [auction.bidders.example-bidder]\nprovider = \"pbs-main\"\n",
+            crate_test_settings_str()
+        );
+        let settings =
+            Settings::from_toml(&settings_toml).expect("should parse floor provider settings");
+        let plan = Arc::new(
+            crate::auction::compile_auction_plan(&settings)
+                .expect("should compile floor provider plan"),
+        );
+        let orchestrator = AuctionOrchestrator::from_plan(plan, None);
+        let clock = TestClock::new();
+        let http = ScriptedHttpClient::new(&clock);
+        http.respond_to(
+            http::Method::POST,
+            FLOOR_PBS_ENDPOINT,
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::to_vec(&json!({
+                        "id": "example-response",
+                        "cur": "USD",
+                        "seatbid": [{"seat": "example-bidder", "bid": [{
+                            "id": "example-bid", "impid": "div-gpt-floor", "price": 0.5,
+                            "adm": "<div>Example creative</div>", "w": 300, "h": 250,
+                            "crid": "example-creative"
+                        }]}]
+                    }))
+                    .expect("should serialize PBS response"),
+                ),
+        );
+        http.respond_to(
+            http::Method::POST,
+            FLOOR_APS_ENDPOINT,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        );
+        let services = build_services_with_outbound_client(&http, &clock);
+        let mut unit = json!({
+            "code": "div-gpt-floor",
+            "mediaTypes": {"banner": {"sizes": [[300, 250]]}},
+            "bids": [{
+                "bidder": "trustedServer",
+                "params": {"bidderParams": {"example-bidder": {"placementId": 1}}}
+            }]
+        });
+        if let Some(bidfloor) = bidfloor {
+            unit["bidfloor"] = json!(bidfloor);
+            unit["bidfloorcur"] = json!("USD");
+        }
+        let request = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example.com/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&json!({"adUnits": [unit]})).expect("should encode body"),
+            ))
+            .expect("should build auction request");
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+
+        let response = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            request,
+        )
+        .await
+        .expect("should run the floored auction");
+
+        let response_body: JsonValue = serde_json::from_slice(
+            &response
+                .into_body()
+                .into_bytes()
+                .expect("should collect auction response"),
+        )
+        .expect("should decode auction response");
+        let provider_bodies = http
+            .requests()
+            .into_iter()
+            .map(|sent| {
+                (
+                    sent.uri.to_string(),
+                    serde_json::from_slice(&sent.body).expect("should send JSON bid requests"),
+                )
+            })
+            .collect();
+        (response_body, provider_bodies)
+    }
+
+    fn delivered_prices(response: &JsonValue) -> Vec<f64> {
+        response["seatbid"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|seatbid| seatbid["bid"].as_array().into_iter().flatten())
+            .filter_map(|bid| bid["price"].as_f64())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn auction_body_floor_reaches_pbs_and_aps_and_drops_a_lower_winner() {
+        let (response, provider_bodies) = run_floored_auction(Some(1.0)).await;
+
+        for endpoint in [FLOOR_PBS_ENDPOINT, FLOOR_APS_ENDPOINT] {
+            let imp = &provider_bodies
+                .get(endpoint)
+                .unwrap_or_else(|| panic!("should send a bid request to {endpoint}"))["imp"][0];
+            assert_eq!(
+                imp["bidfloor"],
+                json!(1.0),
+                "should send imp.bidfloor to {endpoint}"
+            );
+            assert_eq!(
+                imp["bidfloorcur"],
+                json!("USD"),
+                "should send imp.bidfloorcur to {endpoint}"
+            );
+        }
+        assert_eq!(
+            delivered_prices(&response),
+            Vec::<f64>::new(),
+            "should drop the 0.50 winning bid below the 1.00 floor: {response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auction_body_without_floor_sends_no_bidfloor_and_keeps_the_winner() {
+        let (response, provider_bodies) = run_floored_auction(None).await;
+
+        for endpoint in [FLOOR_PBS_ENDPOINT, FLOOR_APS_ENDPOINT] {
+            let imp = &provider_bodies
+                .get(endpoint)
+                .unwrap_or_else(|| panic!("should send a bid request to {endpoint}"))["imp"][0];
+            assert!(
+                imp.get("bidfloor").is_none() && imp.get("bidfloorcur").is_none(),
+                "should send no floor to {endpoint}: {imp}"
+            );
+        }
+        assert_eq!(
+            delivered_prices(&response),
+            vec![0.5],
+            "should deliver the 0.50 winner without a floor: {response}"
+        );
+    }
+
     #[tokio::test]
     async fn trace_slot_conversion_api_echoes_only_unique_accepted_refs_when_frozen_active() {
         const FIRST: &str = "ts-slot-00000000-0000-4000-8000-000000000001";
