@@ -312,86 +312,60 @@ mod tests {
     const BOT_UA: &str = "Googlebot/2.1 (+http://www.google.com/bot.html)";
 
     #[test]
-    fn is_mobile_desktop_browsers() {
-        assert_eq!(parse_is_mobile(CHROME_MAC_UA), 0, "Chrome/Mac = desktop");
-        assert_eq!(parse_is_mobile(SAFARI_MAC_UA), 0, "Safari/Mac = desktop");
-        assert_eq!(parse_is_mobile(FIREFOX_MAC_UA), 0, "Firefox/Mac = desktop");
-        assert_eq!(
-            parse_is_mobile(CHROME_WINDOWS_UA),
-            0,
-            "Chrome/Windows = desktop"
-        );
+    fn classifies_mobile_and_platform_from_user_agent() {
+        let linux = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
+        let ipad = "Mozilla/5.0 (iPad; CPU OS 26_0 like Mac OS X) \
+            AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/604.1";
+        for (case, ua, mobile, platform) in [
+            ("Chrome/Mac", CHROME_MAC_UA, Some(0), Some("mac")),
+            ("Safari/Mac", SAFARI_MAC_UA, Some(0), Some("mac")),
+            ("Firefox/Mac", FIREFOX_MAC_UA, Some(0), Some("mac")),
+            (
+                "Chrome/Windows",
+                CHROME_WINDOWS_UA,
+                Some(0),
+                Some("windows"),
+            ),
+            ("Safari/iOS", SAFARI_IOS_UA, Some(1), Some("ios")),
+            (
+                "Chrome/Android precedes Linux",
+                CHROME_ANDROID_UA,
+                Some(1),
+                Some("android"),
+            ),
+            ("Linux", linux, None, Some("linux")),
+            ("iPad", ipad, Some(1), Some("ios")),
+            ("bot", BOT_UA, Some(2), None),
+            ("empty", "", Some(2), None),
+        ] {
+            if let Some(mobile) = mobile {
+                assert_eq!(
+                    parse_is_mobile(ua),
+                    mobile,
+                    "{case}: should classify mobile"
+                );
+            }
+            assert_eq!(
+                parse_platform_class(ua).as_deref(),
+                platform,
+                "{case}: should classify platform"
+            );
+        }
     }
 
     #[test]
-    fn is_mobile_mobile_browsers() {
-        assert_eq!(parse_is_mobile(SAFARI_IOS_UA), 1, "Safari/iOS = mobile");
-        assert_eq!(
-            parse_is_mobile(CHROME_ANDROID_UA),
-            1,
-            "Chrome/Android = mobile"
-        );
-    }
-
-    #[test]
-    fn is_mobile_unknown() {
-        assert_eq!(parse_is_mobile(BOT_UA), 2, "Googlebot = unknown");
-        assert_eq!(parse_is_mobile(""), 2, "empty UA = unknown");
-    }
-
-    #[test]
-    fn platform_class_desktop() {
-        assert_eq!(parse_platform_class(CHROME_MAC_UA).as_deref(), Some("mac"));
-        assert_eq!(
-            parse_platform_class(CHROME_WINDOWS_UA).as_deref(),
-            Some("windows")
-        );
-        assert_eq!(parse_platform_class(FIREFOX_MAC_UA).as_deref(), Some("mac"));
-    }
-
-    #[test]
-    fn platform_class_mobile() {
-        assert_eq!(parse_platform_class(SAFARI_IOS_UA).as_deref(), Some("ios"));
-        assert_eq!(
-            parse_platform_class(CHROME_ANDROID_UA).as_deref(),
-            Some("android")
-        );
-    }
-
-    #[test]
-    fn platform_class_linux() {
-        let linux_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
-        assert_eq!(parse_platform_class(linux_ua).as_deref(), Some("linux"));
-    }
-
-    #[test]
-    fn platform_class_unknown() {
-        assert_eq!(parse_platform_class(BOT_UA), None);
-        assert_eq!(parse_platform_class(""), None);
-    }
-
-    #[test]
-    fn ja4_section1_extraction() {
-        assert_eq!(
-            extract_ja4_section1("t13d1516h2_8daaf6152771_e5627efa2ab1").as_deref(),
-            Some("t13d1516h2"),
-            "should extract section 1 from full JA4"
-        );
-    }
-
-    #[test]
-    fn ja4_section1_no_underscore() {
-        // Some implementations may return just section 1
-        assert_eq!(
-            extract_ja4_section1("t13d1516h2").as_deref(),
-            Some("t13d1516h2"),
-            "should handle JA4 with no underscore"
-        );
-    }
-
-    #[test]
-    fn ja4_section1_empty() {
-        assert_eq!(extract_ja4_section1(""), None);
+    fn extracts_ja4_class_from_full_or_section_one_input() {
+        for (input, expected) in [
+            ("t13d1516h2_8daaf6152771_e5627efa2ab1", Some("t13d1516h2")),
+            ("t13d1516h2", Some("t13d1516h2")),
+            ("", None),
+        ] {
+            assert_eq!(
+                extract_ja4_section1(input).as_deref(),
+                expected,
+                "{input:?}: should extract section one"
+            );
+        }
     }
 
     #[test]
@@ -400,131 +374,112 @@ mod tests {
         let hash2 = compute_h2_fp_hash("1:65536;2:0;4:6291456;6:262144");
         assert_eq!(hash1, hash2, "should be deterministic");
         assert_eq!(hash1.len(), 12, "should be 12 hex chars");
-    }
-
-    #[test]
-    fn h2_fp_hash_different_inputs() {
-        let chrome = compute_h2_fp_hash("1:65536;2:0;4:6291456;6:262144");
         let safari = compute_h2_fp_hash("2:0;3:100;4:2097152");
         assert_ne!(
-            chrome, safari,
-            "different inputs should produce different hashes"
+            hash1, safari,
+            "should produce different hashes for different inputs"
         );
     }
 
     #[test]
-    fn known_browser_chrome_match() {
-        let ja4 = "t13d1516h2";
-        let h2_hash = compute_h2_fp_hash("1:65536;2:0;4:6291456;6:262144");
-        assert_eq!(
-            evaluate_known_browser(Some(ja4), Some(&h2_hash)),
-            Some(true),
-            "Chrome signals should be recognized"
-        );
+    fn known_browsers_match_allowlisted_ja4_and_http2_pairs() {
+        let h2_safari = compute_h2_fp_hash("2:0;3:100;4:2097152");
+        let h2_chrome = compute_h2_fp_hash("1:65536;2:0;4:6291456;6:262144");
+        let h2_firefox = compute_h2_fp_hash("1:65536;2:0;4:131072;5:16384");
+        let h2_unknown = compute_h2_fp_hash("1:1;2:2;3:3");
+        for (case, ja4, h2, expected) in [
+            (
+                "Chrome",
+                Some("t13d1516h2"),
+                Some(h2_chrome.as_str()),
+                Some(true),
+            ),
+            (
+                "Safari",
+                Some("t13d2013h2"),
+                Some(h2_safari.as_str()),
+                Some(true),
+            ),
+            (
+                "Firefox",
+                Some("t13d1717h2"),
+                Some(h2_firefox.as_str()),
+                Some(true),
+            ),
+            (
+                "unknown pair",
+                Some("t13d9999h2"),
+                Some(h2_unknown.as_str()),
+                None,
+            ),
+            (
+                "Chrome JA4 and Safari H2",
+                Some("t13d1516h2"),
+                Some(h2_safari.as_str()),
+                None,
+            ),
+            ("missing JA4", None, Some("abcdef123456"), None),
+            ("missing H2", Some("t13d1516h2"), None, None),
+            ("both absent", None, None, None),
+        ] {
+            assert_eq!(
+                evaluate_known_browser(ja4, h2),
+                expected,
+                "{case}: should match only allowlisted pairs"
+            );
+        }
     }
 
     #[test]
-    fn known_browser_safari_match() {
-        let ja4 = "t13d2013h2";
-        let h2_hash = compute_h2_fp_hash("2:0;3:100;4:2097152");
-        assert_eq!(
-            evaluate_known_browser(Some(ja4), Some(&h2_hash)),
-            Some(true),
-            "Safari signals should be recognized"
-        );
-    }
-
-    #[test]
-    fn known_browser_firefox_match() {
-        let ja4 = "t13d1717h2";
-        let h2_hash = compute_h2_fp_hash("1:65536;2:0;4:131072;5:16384");
-        assert_eq!(
-            evaluate_known_browser(Some(ja4), Some(&h2_hash)),
-            Some(true),
-            "Firefox signals should be recognized"
-        );
-    }
-
-    #[test]
-    fn known_browser_unknown_combination() {
-        let ja4 = "t13d9999h2";
-        let h2_hash = compute_h2_fp_hash("1:1;2:2;3:3");
-        assert_eq!(
-            evaluate_known_browser(Some(ja4), Some(&h2_hash)),
-            None,
-            "unknown combination should return None"
-        );
-    }
-
-    #[test]
-    fn known_browser_mismatched_ja4_h2() {
-        // Chrome JA4 but Safari H2
-        let ja4 = "t13d1516h2";
-        let h2_hash = compute_h2_fp_hash("2:0;3:100;4:2097152");
-        assert_eq!(
-            evaluate_known_browser(Some(ja4), Some(&h2_hash)),
-            None,
-            "mismatched JA4/H2 should return None"
-        );
-    }
-
-    #[test]
-    fn known_browser_missing_signals() {
-        assert_eq!(
-            evaluate_known_browser(None, Some("abcdef123456")),
-            None,
-            "missing JA4 should return None"
-        );
-        assert_eq!(
-            evaluate_known_browser(Some("t13d1516h2"), None),
-            None,
-            "missing H2 hash should return None"
-        );
-        assert_eq!(
-            evaluate_known_browser(None, None),
-            None,
-            "both missing should return None"
-        );
-    }
-
-    #[test]
-    fn derive_chrome_mac() {
-        let signals = DeviceSignals::derive(
-            CHROME_MAC_UA,
-            Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        );
-
-        assert_eq!(signals.is_mobile, 0);
-        assert_eq!(signals.ja4_class.as_deref(), Some("t13d1516h2"));
-        assert_eq!(signals.platform_class.as_deref(), Some("mac"));
-        assert!(signals.h2_fp_hash.is_some());
-        assert_eq!(signals.known_browser, Some(true));
-    }
-
-    #[test]
-    fn derive_safari_ios() {
-        let signals = DeviceSignals::derive(
-            SAFARI_IOS_UA,
-            Some("t13d2013h2_abcdef123456_fedcba654321"),
-            Some("2:0;3:100;4:2097152"),
-        );
-
-        assert_eq!(signals.is_mobile, 1);
-        assert_eq!(signals.ja4_class.as_deref(), Some("t13d2013h2"));
-        assert_eq!(signals.platform_class.as_deref(), Some("ios"));
-        assert_eq!(signals.known_browser, Some(true));
-    }
-
-    #[test]
-    fn derive_bot() {
-        let signals = DeviceSignals::derive(BOT_UA, None, None);
-
-        assert_eq!(signals.is_mobile, 2);
-        assert!(signals.ja4_class.is_none());
-        assert!(signals.platform_class.is_none());
-        assert!(signals.h2_fp_hash.is_none());
-        assert_eq!(signals.known_browser, None);
+    fn derives_device_signals_for_browser_and_bot_inputs() {
+        for (case, ua, ja4, h2, mobile, ja4_class, platform, known) in [
+            (
+                "Chrome/Mac",
+                CHROME_MAC_UA,
+                Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
+                Some("1:65536;2:0;4:6291456;6:262144"),
+                0,
+                Some("t13d1516h2"),
+                Some("mac"),
+                Some(true),
+            ),
+            (
+                "Safari/iOS",
+                SAFARI_IOS_UA,
+                Some("t13d2013h2_abcdef123456_fedcba654321"),
+                Some("2:0;3:100;4:2097152"),
+                1,
+                Some("t13d2013h2"),
+                Some("ios"),
+                Some(true),
+            ),
+            ("bot", BOT_UA, None, None, 2, None, None, None),
+        ] {
+            let signals = DeviceSignals::derive(ua, ja4, h2);
+            assert_eq!(
+                signals.is_mobile, mobile,
+                "{case}: should derive mobile class"
+            );
+            assert_eq!(
+                signals.ja4_class.as_deref(),
+                ja4_class,
+                "{case}: should derive JA4 class"
+            );
+            assert_eq!(
+                signals.platform_class.as_deref(),
+                platform,
+                "{case}: should derive platform"
+            );
+            assert_eq!(
+                signals.h2_fp_hash.is_some(),
+                h2.is_some(),
+                "{case}: should hash present H2 settings"
+            );
+            assert_eq!(
+                signals.known_browser, known,
+                "{case}: should derive known browser classification"
+            );
+        }
     }
 
     #[test]
@@ -544,156 +499,229 @@ mod tests {
     }
 
     #[test]
-    fn android_is_linux_but_platform_class_android() {
-        // Android UA contains "Linux" — platform_class should be "android"
-        // not "linux" because we check Android before Linux.
-        assert_eq!(
-            parse_platform_class(CHROME_ANDROID_UA).as_deref(),
-            Some("android"),
-            "Android should take precedence over Linux"
-        );
-        // But is_mobile should be 1 since it contains "Android".
-        assert_eq!(parse_is_mobile(CHROME_ANDROID_UA), 1);
-    }
-
-    #[test]
-    fn ipad_is_mobile() {
-        let ipad_ua = "Mozilla/5.0 (iPad; CPU OS 26_0 like Mac OS X) \
-            AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/604.1";
-        assert_eq!(parse_is_mobile(ipad_ua), 1, "iPad should be mobile");
-        assert_eq!(
-            parse_platform_class(ipad_ua).as_deref(),
-            Some("ios"),
-            "iPad should be ios"
-        );
-    }
-
-    #[test]
-    fn looks_like_browser_with_both_signals() {
-        let signals = DeviceSignals::derive(
-            CHROME_MAC_UA,
-            Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        );
-        assert!(
-            signals.looks_like_browser(),
-            "Chrome/Mac should look like a browser"
-        );
-    }
-
-    #[test]
-    fn looks_like_browser_unknown_fingerprint_still_passes() {
-        // Chrome/Windows with unknown JA4/H2 — still has ja4_class and platform_class
-        let signals = DeviceSignals::derive(
-            CHROME_WINDOWS_UA,
-            Some("t13d9999h2_unknown_unknown"),
-            Some("99:99;88:88"),
-        );
-        assert!(
-            signals.looks_like_browser(),
-            "unknown signal combination with valid JA4 + platform should pass"
-        );
-        assert_eq!(signals.known_browser, None, "should not match allowlist");
-    }
-
-    #[test]
-    fn looks_like_browser_rejects_bot() {
-        let signals = DeviceSignals::derive(BOT_UA, None, None);
-        assert!(
-            !signals.looks_like_browser(),
-            "bot with no JA4 and no platform should be rejected"
-        );
-    }
-
-    #[test]
-    fn looks_like_browser_rejects_missing_ja4() {
-        // Real UA but no JA4 value (e.g. HTTP/1.1 or missing SDK support)
-        let signals = DeviceSignals::derive(CHROME_MAC_UA, None, Some("1:65536"));
-        assert!(
-            !signals.looks_like_browser(),
-            "missing JA4 should be rejected even with valid UA"
-        );
-    }
-
-    #[test]
-    fn looks_like_browser_rejects_missing_platform() {
-        // Has JA4 but unrecognizable UA
-        let signals = DeviceSignals::derive(BOT_UA, Some("t13d1516h2_abc_def"), None);
-        assert!(
-            !signals.looks_like_browser(),
-            "unrecognizable UA should be rejected even with JA4"
-        );
-    }
-
-    #[test]
-    fn lenient_gate_allows_creation_without_ja4() {
-        let signals = DeviceSignals::derive(CHROME_MAC_UA, None, None);
-
-        assert!(
-            signals.allows_creation(BrowserGate::Lenient),
-            "should not block a client only because JA4 is missing"
-        );
-    }
-
-    #[test]
-    fn strict_gate_requires_ja4_and_platform() {
-        for (ua, ja4, allowed) in [
+    fn looks_like_browser_requires_a_platform_and_ja4() {
+        for (case, ua, ja4, h2, looks, known) in [
             (
+                "recognized browser",
                 CHROME_MAC_UA,
                 Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
+                Some("1:65536;2:0;4:6291456;6:262144"),
+                true,
+                Some(true),
+            ),
+            (
+                "unknown pair with usable platform and JA4",
+                CHROME_WINDOWS_UA,
+                Some("t13d9999h2_unknown_unknown"),
+                Some("99:99;88:88"),
+                true,
+                None,
+            ),
+            ("bot without JA4", BOT_UA, None, None, false, None),
+            (
+                "browser missing JA4",
+                CHROME_MAC_UA,
+                None,
+                Some("1:65536"),
+                false,
+                None,
+            ),
+            (
+                "JA4 without a known platform",
+                BOT_UA,
+                Some("t13d1516h2_abc_def"),
+                None,
+                false,
+                None,
+            ),
+        ] {
+            let signals = DeviceSignals::derive(ua, ja4, h2);
+            assert_eq!(
+                signals.looks_like_browser(),
+                looks,
+                "{case}: should require platform and JA4"
+            );
+            assert_eq!(
+                signals.known_browser, known,
+                "{case}: should keep the allowlist result"
+            );
+        }
+    }
+
+    #[test]
+    fn creation_gates_distinguish_missing_signals_from_contradictions() {
+        for (case, ua, ja4, h2, known_non_browser, contradicts, lenient, strict) in [
+            (
+                "complete Chrome signal",
+                CHROME_MAC_UA,
+                Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
+                None,
+                false,
+                false,
+                true,
                 true,
             ),
-            (CHROME_MAC_UA, None, false),
-            (BOT_UA, Some("t13d1516h2_8daaf6152771_e5627efa2ab1"), false),
+            (
+                "browser without JA4",
+                CHROME_MAC_UA,
+                None,
+                None,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "unrecognized platform",
+                BOT_UA,
+                Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
+                None,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "known non-browser",
+                CHROME_MAC_UA,
+                Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
+                None,
+                true,
+                false,
+                false,
+                false,
+            ),
+            (
+                "browser UA with non-browser TLS",
+                CHROME_MAC_UA,
+                Some(PYTHON_JA4),
+                Some("1:65536;2:0;4:6291456;6:262144"),
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "Firefox UA with Chromium JA4",
+                FIREFOX_MAC_UA,
+                Some(CHROMIUM_JA4),
+                None,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "Safari UA with Chromium JA4",
+                SAFARI_MAC_UA,
+                Some(CHROMIUM_JA4),
+                None,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "Chrome UA with Firefox JA4",
+                CHROME_WINDOWS_UA,
+                Some(FIREFOX_JA4),
+                None,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "matching Firefox",
+                FIREFOX_MAC_UA,
+                Some(FIREFOX_JA4),
+                None,
+                false,
+                false,
+                true,
+                true,
+            ),
+            (
+                "matching desktop Safari",
+                SAFARI_MAC_UA,
+                Some(SAFARI_JA4),
+                None,
+                false,
+                false,
+                true,
+                true,
+            ),
+            (
+                "matching mobile Safari",
+                SAFARI_IOS_UA,
+                Some(SAFARI_JA4),
+                None,
+                false,
+                false,
+                true,
+                true,
+            ),
+            (
+                "newer matching Chromium",
+                CHROME_MAC_UA,
+                Some(NEWER_CHROMIUM_JA4),
+                None,
+                false,
+                false,
+                true,
+                true,
+            ),
+            (
+                "unlisted JA4",
+                CHROME_MAC_UA,
+                Some(UNLISTED_JA4),
+                None,
+                false,
+                false,
+                true,
+                true,
+            ),
         ] {
-            let signals = DeviceSignals::derive(ua, ja4, None);
-
+            let mut signals = DeviceSignals::derive(ua, ja4, h2);
+            if known_non_browser {
+                signals.known_browser = Some(false);
+            } else {
+                assert_eq!(
+                    signals.known_browser, None,
+                    "{case}: should not substitute a contradiction for an allowlist verdict"
+                );
+            }
+            assert_eq!(
+                signals.ja4_contradiction, contradicts,
+                "{case}: should mark contradictions independently"
+            );
+            assert_eq!(
+                signals.allows_creation(BrowserGate::Lenient),
+                lenient,
+                "{case}: should apply lenient gate"
+            );
             assert_eq!(
                 signals.allows_creation(BrowserGate::Strict),
-                allowed,
-                "should require both JA4 and platform for {ua:?} with JA4 {ja4:?}"
+                strict,
+                "{case}: should apply strict gate"
             );
         }
-    }
-
-    #[test]
-    fn both_gates_block_a_known_non_browser() {
-        let mut signals = DeviceSignals::derive(
-            CHROME_MAC_UA,
-            Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
-            None,
-        );
-        signals.known_browser = Some(false);
-
-        for gate in [BrowserGate::Lenient, BrowserGate::Strict] {
-            assert!(
-                !signals.allows_creation(gate),
-                "should block a known non-browser fingerprint under {gate:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn both_gates_refuse_a_browser_user_agent_with_a_non_browser_ja4() {
-        let signals = DeviceSignals::derive(
-            CHROME_MAC_UA,
-            Some(PYTHON_JA4),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        );
-
-        assert!(
-            signals.ja4_contradiction,
-            "should flag a JA4 that contradicts the User-Agent"
-        );
-        assert_eq!(
-            signals.known_browser, None,
-            "should leave the allowlist classification to the allowlist"
-        );
-        for gate in [BrowserGate::Lenient, BrowserGate::Strict] {
-            assert!(
-                !signals.allows_creation(gate),
-                "should refuse creation under {gate:?}"
-            );
+        for (exempt, non_browser_refused, engine_mismatch_refused) in [
+            (Ja4ContradictionExempt::Off, true, true),
+            (Ja4ContradictionExempt::NonBrowser, false, true),
+            (Ja4ContradictionExempt::All, false, false),
+        ] {
+            for (ja4, refused) in [
+                (PYTHON_JA4, non_browser_refused),
+                (FIREFOX_JA4, engine_mismatch_refused),
+            ] {
+                let signals =
+                    DeviceSignals::derive_with_tls_rule(CHROME_MAC_UA, Some(ja4), None, exempt);
+                assert_eq!(
+                    signals.ja4_contradiction, refused,
+                    "should flag a Chrome User-Agent with {ja4:?} only when {exempt:?} leaves it"
+                );
+            }
         }
     }
 
@@ -724,68 +752,6 @@ mod tests {
                 !signals.allows_creation(gate),
                 "should refuse creation under {gate:?}"
             );
-        }
-    }
-
-    #[test]
-    fn exemptions_clear_only_the_contradictions_they_cover() {
-        for (exempt, non_browser_refused, engine_mismatch_refused) in [
-            (Ja4ContradictionExempt::Off, true, true),
-            (Ja4ContradictionExempt::NonBrowser, false, true),
-            (Ja4ContradictionExempt::All, false, false),
-        ] {
-            for (ja4, refused) in [
-                (PYTHON_JA4, non_browser_refused),
-                (FIREFOX_JA4, engine_mismatch_refused),
-            ] {
-                let signals =
-                    DeviceSignals::derive_with_tls_rule(CHROME_MAC_UA, Some(ja4), None, exempt);
-                assert_eq!(
-                    signals.ja4_contradiction, refused,
-                    "should flag a Chrome User-Agent with {ja4:?} only when {exempt:?} leaves it"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn both_gates_refuse_a_browser_family_mismatch() {
-        for (ua, ja4) in [
-            (FIREFOX_MAC_UA, CHROMIUM_JA4),
-            (SAFARI_MAC_UA, CHROMIUM_JA4),
-            (CHROME_WINDOWS_UA, FIREFOX_JA4),
-        ] {
-            let signals = DeviceSignals::derive(ua, Some(ja4), None);
-            for gate in [BrowserGate::Lenient, BrowserGate::Strict] {
-                assert!(
-                    !signals.allows_creation(gate),
-                    "should refuse {ua:?} with another family's JA4 under {gate:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn current_browser_ja4s_still_create() {
-        for (ua, ja4) in [
-            (CHROME_MAC_UA, CHROMIUM_JA4),
-            (FIREFOX_MAC_UA, FIREFOX_JA4),
-            (SAFARI_MAC_UA, SAFARI_JA4),
-            (SAFARI_IOS_UA, SAFARI_JA4),
-            (CHROME_MAC_UA, NEWER_CHROMIUM_JA4),
-            (CHROME_MAC_UA, UNLISTED_JA4),
-        ] {
-            let signals = DeviceSignals::derive(ua, Some(ja4), None);
-            assert!(
-                !signals.ja4_contradiction,
-                "should not flag {ua:?} with JA4 {ja4:?}"
-            );
-            for gate in [BrowserGate::Lenient, BrowserGate::Strict] {
-                assert!(
-                    signals.allows_creation(gate),
-                    "should allow {ua:?} with JA4 {ja4:?} under {gate:?}"
-                );
-            }
         }
     }
 }
