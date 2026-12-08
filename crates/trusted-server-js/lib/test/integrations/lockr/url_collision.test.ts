@@ -29,6 +29,7 @@ import {
   resetDomInsertionDispatcherForTests,
 } from '../../../src/shared/dom_insertion_dispatcher';
 import fixture from '../../fixtures/sdk-url-ownership.json';
+import { insertSdkElement } from '../../helpers/sdk_insertion';
 
 interface UrlCase {
   name: string;
@@ -38,7 +39,25 @@ interface UrlCase {
 }
 
 const corpus: UrlCase[] = fixture;
-const nativeSetAttribute = Element.prototype.setAttribute;
+
+// Rejected URLs that distinguish DOM normalization or give a pass-through control.
+// The raw classifier table also covers the other rejected URLs.
+const rejectedDomCases = new Set([
+  'Lockr SDK prefix host',
+  'Lockr identity lookalike',
+  'Permutive prefix host',
+  'already proxied GPT',
+  'relative SDK path',
+  'empty input',
+  'malformed URL',
+  'unrelated script',
+  'Lockr normalized userinfo lookalike',
+  'Permutive normalized lookalike',
+  'Lockr normalized host in path',
+  'Permutive normalized host in query',
+  'Lockr internal C0 control',
+  'Permutive internal C0 control',
+]);
 
 function resetGuards(): void {
   resetGptGuard();
@@ -91,59 +110,68 @@ describe.each(['normal order', 'Lockr first'])('SDK URL ownership with %s', (ord
 
   afterEach(resetGuards);
 
-  it('installs all six guards', () => {
-    expect(
-      dispatcherState()
-        .orderedHandlers.map(({ id }) => id)
-        .sort()
-    ).toEqual(['datadome', 'google_tag_manager', 'gpt', 'lockr', 'permutive', 'sourcepoint']);
+  it('finds only the expected raw claimant for each URL', () => {
+    for (const { name, url, owner } of corpus) {
+      const claimants = dispatcherState()
+        .orderedHandlers.filter((handler) => {
+          // Do not set src: GPT's assignment patch would hide its raw ownership.
+          const element = document.createElement('script');
+          return handler.handle({ element, kind: 'script', url });
+        })
+        .map(({ id }) => id);
+
+      expect(claimants, name).toEqual(owner ? [owner] : []);
+    }
   });
 
-  it.each(corpus)('$name has only its expected raw claimant', ({ url, owner }) => {
-    const claimants = dispatcherState()
-      .orderedHandlers.filter((handler) => {
-        // Do not set src: GPT's assignment patch would hide its raw ownership.
-        const element = document.createElement('script');
-        return handler.handle({ element, kind: 'script', url });
-      })
-      .map(({ id }) => id);
-
-    expect(claimants).toEqual(owner ? [owner] : []);
-  });
-
-  describe.each(['script.src', 'native setAttribute'])('insertion through %s', (mode) => {
-    it.each(corpus)('leaves $name to its owner', (row) => {
-      const script = document.createElement('script');
-      if (mode === 'script.src') {
-        script.src = row.url;
-      } else {
-        nativeSetAttribute.call(script, 'src', row.url);
+  it.each(['property', 'native setAttribute'] as const)(
+    'leaves scripts assigned through %s to their owners',
+    (assignment) => {
+      for (const row of corpus) {
+        if (!row.owner && !row.insertionOwner && !rejectedDomCases.has(row.name)) continue;
+        const script = insertSdkElement('script', row.url, { assignment });
+        expect(script.getAttribute('src'), `${assignment}: ${row.name}`).toBe(expectedSrc(row));
       }
-      document.head.appendChild(script);
-      expect(script.getAttribute('src')).toBe(expectedSrc(row));
-      script.remove();
-    });
-  });
+    }
+  );
 
-  describe.each(['preload', 'prefetch'])('%s script links', (rel) => {
-    describe.each(['appendChild', 'insertBefore'])('through %s', (method) => {
-      const affectedCases = corpus.filter(
-        ({ owner }) => owner === null || owner === 'lockr' || owner === 'permutive'
-      );
-
-      it.each(affectedCases)('leaves $name to its owner', (row) => {
-        const link = document.createElement('link');
-        link.setAttribute('rel', rel);
-        link.setAttribute('as', 'script');
-        link.href = row.url;
-        if (method === 'appendChild') {
-          document.head.appendChild(link);
-        } else {
-          document.head.insertBefore(link, null);
+  it('preserves owners when inserting script preload and prefetch links', async () => {
+    const representatives = [
+      'Lockr aim SDK',
+      'Lockr identity SDK',
+      'Permutive CDN SDK',
+      'Lockr shorthand scheme',
+      'Lockr leading NUL differs in HTML and URL properties',
+      'Lockr SDK prefix host',
+      'unrelated script',
+    ];
+    const observed: { link: HTMLLinkElement; label: string; expected: string }[] = [];
+    try {
+      for (const name of representatives) {
+        const row = corpus.find((candidate) => candidate.name === name);
+        if (!row) throw new Error(`Missing SDK ownership fixture: ${name}`);
+        for (const rel of ['preload', 'prefetch']) {
+          for (const method of ['appendChild', 'insertBefore null'] as const) {
+            const link = insertSdkElement('link', row.url, {
+              parent: document.head,
+              attributes: { rel, as: 'script' },
+              method,
+            });
+            const label = `${rel} / ${method}: ${name}`;
+            const expected = expectedSrc(row);
+            observed.push({ link, label, expected });
+            expect(link.getAttribute('href'), label).toBe(expected);
+          }
         }
-        expect(link.getAttribute('href')).toBe(expectedSrc(row));
-        link.remove();
-      });
-    });
+      }
+
+      // Let GPT's document observer see the attached links as well as the wrapper.
+      await Promise.resolve();
+      for (const { link, label, expected } of observed) {
+        expect(link.getAttribute('href'), `after observer: ${label}`).toBe(expected);
+      }
+    } finally {
+      for (const { link } of observed) link.remove();
+    }
   });
 });

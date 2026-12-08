@@ -81,7 +81,6 @@ export const installDataDomeGuard = guard.install;
 /**
  * Check if the guard is currently installed.
  */
-export const isGuardInstalled = guard.isInstalled;
 
 /**
  * Reset the guard installation state (primarily for testing).

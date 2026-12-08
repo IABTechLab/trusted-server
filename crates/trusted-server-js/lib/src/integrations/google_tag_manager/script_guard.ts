@@ -1,4 +1,3 @@
-import { log } from '../../core/log';
 import { createBeaconGuard } from '../../shared/beacon_guard';
 import { createScriptGuard } from '../../shared/script_guard';
 
@@ -72,30 +71,15 @@ function isGtmUrl(url: string): boolean {
  *       "https://www.google-analytics.com/g/collect?v=2" -> "/g/collect?v=2"
  */
 function extractGtmPath(url: string): string {
-  try {
-    const normalizedUrl = url.startsWith('//')
-      ? `https:${url}`
-      : url.startsWith('http')
-        ? url
-        : `https://${url}`;
+  // Both guards call this only after isGtmUrl accepted the same URL.
+  const normalizedUrl = url.startsWith('//')
+    ? `https:${url}`
+    : url.startsWith('http')
+      ? url
+      : `https://${url}`;
 
-    const parsed = new URL(normalizedUrl);
-    return parsed.pathname + parsed.search;
-  } catch (error) {
-    // Fallback: extract path after the domain using regex
-    log.warn('[GTM Guard] URL parsing failed; falling back to regex extraction', {
-      error,
-      url,
-    });
-    const match = url.match(
-      /(?:www\.(?:googletagmanager|google-analytics)\.com|analytics\.google\.com)(\/[^'"\s]*)/i
-    );
-    if (!match || !match[1]) {
-      log.warn('[GTM Guard] Fallback regex failed; using default path /gtm.js', { url });
-      return '/gtm.js';
-    }
-    return match[1];
-  }
+  const parsed = new URL(normalizedUrl);
+  return parsed.pathname + parsed.search;
 }
 
 /**
@@ -119,12 +103,10 @@ const beaconGuard = createBeaconGuard({
 });
 
 export const installGtmGuard = guard.install;
-export const isGuardInstalled = guard.isInstalled;
 export const resetGuardState = guard.reset;
 
 export const installGtmBeaconGuard = beaconGuard.install;
-export const isBeaconGuardInstalled = beaconGuard.isInstalled;
 export const resetBeaconGuardState = beaconGuard.reset;
 
 // Export for testing
-export { isGtmUrl, extractGtmPath, rewriteGtmUrl };
+export { isGtmUrl, rewriteGtmUrl };

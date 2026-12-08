@@ -62,13 +62,19 @@ describe('DOM insertion dispatcher', () => {
     expect(sharedAppendChild).not.toBe(originalAppendChild);
     expect(sharedInsertBefore).not.toBe(originalInsertBefore);
 
-    installPermutiveGuard();
-    installDataDomeGuard();
-    installGtmGuard();
-    installGptGuard();
-
-    expect(Element.prototype.appendChild).toBe(sharedAppendChild);
-    expect(Element.prototype.insertBefore).toBe(sharedInsertBefore);
+    const guards = [
+      { name: 'Lockr', install: installLockrGuard },
+      { name: 'Permutive', install: installPermutiveGuard },
+      { name: 'DataDome', install: installDataDomeGuard },
+      { name: 'GTM', install: installGtmGuard },
+      { name: 'GPT', install: installGptGuard },
+    ];
+    for (const { name, install } of guards) {
+      install();
+      install();
+      expect(Element.prototype.appendChild, name).toBe(sharedAppendChild);
+      expect(Element.prototype.insertBefore, name).toBe(sharedInsertBefore);
+    }
 
     const container = document.createElement('div');
 
