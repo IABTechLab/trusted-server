@@ -74,21 +74,14 @@ mod tests {
 
     #[test]
     fn unavailable_assembler_refuses_the_document() {
-        let error = UnavailableTemplateAssembler
+        let assembler: Box<dyn PlatformTemplateAssembler> = Box::new(UnavailableTemplateAssembler);
+        let error = assembler
             .assemble(b"<html><!--ts-ad-seam--></html>", b"<script></script>")
             .expect_err("should refuse when platform assembly is unavailable");
-
-        assert!(matches!(error, TemplateAssemblyError::Unsupported));
-    }
-
-    #[test]
-    fn assembler_contract_is_object_safe() {
-        let assembler: Box<dyn PlatformTemplateAssembler> = Box::new(UnavailableTemplateAssembler);
-
-        assert!(matches!(
-            assembler.assemble(b"template", b"fragment"),
-            Err(TemplateAssemblyError::Unsupported)
-        ));
+        assert!(
+            matches!(error, TemplateAssemblyError::Unsupported),
+            "should report unsupported assembly through the platform trait"
+        );
     }
 
     #[test]
