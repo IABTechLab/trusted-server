@@ -1092,50 +1092,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_asset_paths() {
-        let config = config_with_assets(vec![
-            asset(
-                "/assets/vendor.js",
-                "https://cdn.example.com/vendor-a.js",
-                JsAssetProxyMode::Enabled,
+    fn rejects_invalid_asset_configurations() {
+        let enabled = |path, origin| asset(path, origin, JsAssetProxyMode::Enabled);
+        let cases = [
+            (
+                "duplicate asset paths",
+                vec![
+                    enabled("/assets/vendor.js", "https://cdn.example.com/vendor-a.js"),
+                    enabled("/assets/vendor.js", "https://cdn.example.com/vendor-b.js"),
+                ],
             ),
-            asset(
-                "/assets/vendor.js",
-                "https://cdn.example.com/vendor-b.js",
-                JsAssetProxyMode::Enabled,
+            (
+                "duplicate origin URLs",
+                vec![
+                    enabled("/assets/vendor-a.js", "https://cdn.example.com/vendor.js"),
+                    enabled("/assets/vendor-b.js", "https://cdn.example.com/vendor.js"),
+                ],
             ),
-        ]);
-
-        assert!(
-            config.validate().is_err(),
-            "duplicate asset paths should be rejected"
-        );
-    }
-
-    #[test]
-    fn rejects_duplicate_origin_urls() {
-        let config = config_with_assets(vec![
-            asset(
-                "/assets/vendor-a.js",
-                "https://cdn.example.com/vendor.js",
-                JsAssetProxyMode::Enabled,
+            (
+                "non-HTTPS origin",
+                vec![enabled(
+                    "/assets/vendor.js",
+                    "http://cdn.example.com/vendor.js",
+                )],
             ),
-            asset(
-                "/assets/vendor-b.js",
-                "https://cdn.example.com/vendor.js",
-                JsAssetProxyMode::Enabled,
-            ),
-        ]);
-
-        assert!(
-            config.validate().is_err(),
-            "duplicate origin URLs should be rejected"
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_paths() {
-        for invalid_path in [
+        ];
+        let invalid_paths = [
             "assets/vendor.js",
             "//cdn.example.com/vendor.js",
             "/assets/*.js",
@@ -1146,32 +1128,21 @@ mod tests {
             "/",
             "/assets/vendor js",
             "/assets/vendor\n.js",
-        ] {
-            let config = config_with_assets(vec![asset(
-                invalid_path,
-                "https://cdn.example.com/vendor.js",
-                JsAssetProxyMode::Enabled,
-            )]);
+        ];
+        let path_cases = invalid_paths.into_iter().map(|path| {
+            (
+                path,
+                vec![enabled(path, "https://cdn.example.com/vendor.js")],
+            )
+        });
 
+        for (label, assets) in cases.into_iter().chain(path_cases) {
+            let config = config_with_assets(assets);
             assert!(
                 config.validate().is_err(),
-                "path {invalid_path} should be rejected"
+                "{label:?}: should reject the asset configuration"
             );
         }
-    }
-
-    #[test]
-    fn rejects_non_https_origins() {
-        let config = config_with_assets(vec![asset(
-            "/assets/vendor.js",
-            "http://cdn.example.com/vendor.js",
-            JsAssetProxyMode::Enabled,
-        )]);
-
-        assert!(
-            config.validate().is_err(),
-            "non-HTTPS origin should be rejected"
-        );
     }
 
     #[test]
