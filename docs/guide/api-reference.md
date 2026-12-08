@@ -298,8 +298,10 @@ integrations such as Permutive register. The Prebid adapter leaves it out when
 no integration returns data. The server keeps only the keys listed in
 [`[auction].allowed_context_keys`](/guide/configuration#auction-configuration),
 which defaults to none, and silently drops the rest and any value of an
-unsupported type. Bidders don't receive the context; only the `adserver_mock`
-mediator reads it.
+unsupported type. Only the `adserver_mock` mediator reads the context, except
+`permutive_bidder_ortb2`, which Prebid Server providers send to the bidders
+they route as `ext.prebid.bidderconfig`. See
+[Permutive data reaching bidders](/guide/integrations/prebid#permutive-data-reaching-bidders).
 
 **Example:**
 
