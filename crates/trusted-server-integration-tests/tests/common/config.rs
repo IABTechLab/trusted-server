@@ -440,11 +440,17 @@ mod tests {
     use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
 
     #[test]
-    fn fastly_ec_fixture_selects_the_declared_logical_store() {
-        for config in [
-            APP_CONFIG,
-            include_str!("../../fixtures/configs/trusted-server.trace.toml"),
-            include_str!("../../fixtures/configs/trusted-server.trace-auth.toml"),
+    fn fastly_ec_fixtures_use_the_seeded_logical_store() {
+        for (case, config) in [
+            ("default", APP_CONFIG),
+            (
+                "trace",
+                include_str!("../../fixtures/configs/trusted-server.trace.toml"),
+            ),
+            (
+                "authenticated trace",
+                include_str!("../../fixtures/configs/trusted-server.trace-auth.toml"),
+            ),
         ] {
             let settings = toml::from_str::<TrustedServerAppConfig>(config)
                 .expect("should parse the integration configuration")
@@ -461,13 +467,10 @@ mod tests {
                             | EcStorageSelection::Records("trusted_server_kv")
                     )
                 ),
-                "should select the logical record store declared by the Fastly application"
+                "{case}: should select the logical record store declared by the Fastly application"
             );
         }
-    }
 
-    #[test]
-    fn fastly_ec_fixture_exposes_seeded_rows_under_the_logical_store() {
         let template: toml::Value = toml::from_str(VICEROY_TEMPLATE)
             .expect("should parse the integration Viceroy template");
         let entries = template["local_server"]["kv_stores"]["trusted_server_kv"]
@@ -763,28 +766,23 @@ mod tests {
                     .is_none(),
                 "{name} should not define the legacy runtime selector store"
             );
-        }
-    }
-
-    #[test]
-    fn local_fastly_config_defines_starter_secret_references() {
-        let parsed: toml::Value =
-            toml::from_str(FASTLY_CONFIG).expect("should parse root fastly.toml");
-        let entries = parsed["local_server"]["secret_stores"][LOGICAL_SECRET_STORE_ID]
-            .as_array()
-            .expect("fastly.toml should define trusted_server_secrets");
-
-        for key in [
-            "publisher_proxy_secret",
-            "ec_passphrase",
-            "handler_password",
-        ] {
-            assert!(
-                entries
-                    .iter()
-                    .any(|entry| entry["key"].as_str() == Some(key)),
-                "fastly.toml should define local value for starter secret `{key}`"
-            );
+            if name == "fastly.toml" {
+                let entries = local_server["secret_stores"][LOGICAL_SECRET_STORE_ID]
+                    .as_array()
+                    .expect("should find root Fastly secret values");
+                for key in [
+                    "publisher_proxy_secret",
+                    "ec_passphrase",
+                    "handler_password",
+                ] {
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|entry| entry["key"].as_str() == Some(key)),
+                        "fastly.toml should define local value for starter secret `{key}`"
+                    );
+                }
+            }
         }
     }
 }

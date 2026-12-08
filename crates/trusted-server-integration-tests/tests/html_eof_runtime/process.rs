@@ -312,16 +312,13 @@ mod tests {
     }
 
     #[test]
-    fn sigterm_cleans_owned_descendants() {
-        signal_cleanup(libc::SIGTERM);
+    fn termination_signals_clean_owned_descendants() {
+        for (case, signal) in [("SIGTERM", libc::SIGTERM), ("SIGINT", libc::SIGINT)] {
+            signal_cleanup(case, signal);
+        }
     }
 
-    #[test]
-    fn sigint_cleans_owned_descendants() {
-        signal_cleanup(libc::SIGINT);
-    }
-
-    fn signal_cleanup(signal: i32) {
+    fn signal_cleanup(case: &str, signal: i32) {
         let directory = tempfile::tempdir().expect("should create probe workspace");
         let cancellation = Cancellation::default();
         let executable = std::env::current_exe().expect("should locate Rust probe executable");
@@ -345,9 +342,12 @@ mod tests {
                     .status()
                     .expect("should inspect the owner probe")
                     .is_none(),
-                "should keep the probe alive until ready"
+                "{case}: should keep the probe alive until ready"
             );
-            assert!(Instant::now() < until, "should start the cleanup probe");
+            assert!(
+                Instant::now() < until,
+                "{case}: should start the cleanup probe"
+            );
             thread::sleep(Duration::from_millis(20));
         }
         let leaf: libc::pid_t = fs::read_to_string(&ready)
@@ -362,7 +362,7 @@ mod tests {
                 )
             },
             0,
-            "should signal the owner"
+            "{case}: should signal the owner"
         );
         let until = Instant::now() + Duration::from_secs(15);
         let status = loop {
@@ -371,19 +371,22 @@ mod tests {
             }
             assert!(
                 Instant::now() < until,
-                "should finish cancellation cleanup within its deadline"
+                "{case}: should finish cancellation cleanup within its deadline"
             );
             thread::sleep(Duration::from_millis(20));
         };
-        assert!(status.success(), "should complete cancellation cleanup");
+        assert!(
+            status.success(),
+            "{case}: should complete cancellation cleanup"
+        );
         assert!(
             directory.path().join("cleaned").exists(),
-            "should unwind owned-process guards"
+            "{case}: should unwind owned-process guards"
         );
         assert_eq!(
             unsafe { libc::kill(leaf, 0) },
             -1,
-            "should reap the stubborn descendant"
+            "{case}: should reap the stubborn descendant"
         );
     }
 

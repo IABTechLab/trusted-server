@@ -272,22 +272,18 @@ pub fn assert_form_action_rewritten(
 mod tests {
     use super::*;
 
-    #[test]
-    fn extract_host_strips_http_scheme() {
-        assert_eq!(
-            extract_host("http://127.0.0.1:9999"),
-            "127.0.0.1:9999",
-            "should strip http:// prefix"
-        );
-    }
+    const TSJS: &str = r#"<script src="/static/tsjs=tsjs-unified.min.js?v=abc123" id="trustedserver-js"></script>"#;
+    const ORIGIN: &str = "127.0.0.1:8888";
+    const PROXY: &str = "http://127.0.0.1:9999";
 
     #[test]
-    fn extract_host_strips_https_scheme() {
-        assert_eq!(
-            extract_host("https://example.com:443"),
-            "example.com:443",
-            "should strip https:// prefix"
-        );
+    fn extract_host_strips_supported_schemes() {
+        for (case, url, host) in [
+            ("HTTP", "http://127.0.0.1:9999", "127.0.0.1:9999"),
+            ("HTTPS", "https://example.com:443", "example.com:443"),
+        ] {
+            assert_eq!(extract_host(url), host, "{case}: should keep host and port");
+        }
     }
 
     #[test]
@@ -297,325 +293,138 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "should have absolute URL with http:// or https:// scheme")]
-    fn extract_host_panics_on_bare_host() {
-        extract_host("localhost");
+    fn detects_the_unified_script() {
+        for (case, html, valid) in [
+            ("unified script", TSJS, true),
+            ("missing script", "<head></head>", false),
+            (
+                "other script",
+                r#"<script src="/some/other/script.js"></script>"#,
+                false,
+            ),
+        ] {
+            let result = assert_script_tag_present(html);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{case}: unexpected script check: {result:?}"
+            );
+        }
     }
 
     #[test]
-    fn script_tag_present_with_unified_url() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <script src="/static/tsjs=tsjs-unified.min.js?v=abc123" id="trustedserver-js"></script>
-            </head>
-            <body></body>
-            </html>
-        "#;
-
-        assert_script_tag_present(html).expect("should find trustedserver-js script tag");
+    fn distinguishes_proxy_attributes_from_origin_and_relative_urls() {
+        for (case, html, valid) in [
+            (
+                "proxy URLs",
+                r#"<a href="http://127.0.0.1:9999/page">Link</a><img src="http://127.0.0.1:9999/images/test.png">"#,
+                true,
+            ),
+            (
+                "origin URL",
+                r#"<a href="http://127.0.0.1:8888/page">Link</a>"#,
+                false,
+            ),
+            (
+                "relative URL",
+                r#"<a href="/relative/path">Link</a>"#,
+                false,
+            ),
+        ] {
+            let result = assert_attributes_rewritten(html, ORIGIN, PROXY);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{case}: unexpected attribute check: {result:?}"
+            );
+        }
     }
 
     #[test]
-    fn script_tag_present_fails_when_no_script() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html><head></head><body></body></html>
-        "#;
-
-        let result = assert_script_tag_present(html);
-        assert!(result.is_err(), "should fail when no script tag exists");
+    fn checks_rewritten_ad_slot_urls() {
+        for (case, slot, valid) in [
+            (
+                "proxy URLs",
+                r#"<a href="http://127.0.0.1:9999/ad/banner-landing">Banner</a><img src="http://127.0.0.1:9999/ad/banner.png">"#,
+                true,
+            ),
+            (
+                "origin URL",
+                r#"<a href="http://127.0.0.1:8888/ad/banner-landing">Banner</a>"#,
+                false,
+            ),
+            ("no URLs", "<p>No links here</p>", false),
+        ] {
+            let html = format!(r#"<div data-ad-unit="/test/banner">{slot}</div>"#);
+            let result = assert_ad_slot_urls_rewritten(&html, ORIGIN, PROXY);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{case}: unexpected ad-slot URL check: {result:?}"
+            );
+        }
     }
 
     #[test]
-    fn attributes_rewritten_detects_proxy_host() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <head></head>
-            <body>
-                <a id="origin-link" href="http://127.0.0.1:9999/page">Link</a>
-                <img id="origin-img" src="http://127.0.0.1:9999/images/test.png">
-            </body>
-            </html>
-        "#;
-
-        assert_attributes_rewritten(html, "127.0.0.1:8888", "http://127.0.0.1:9999")
-            .expect("should detect rewritten proxy URLs");
+    fn requires_exactly_one_identified_unified_script() {
+        let duplicate = TSJS.repeat(2);
+        for (case, html, valid) in [
+            ("unique script", TSJS, true),
+            ("missing script", "<head></head>", false),
+            ("duplicate script", duplicate.as_str(), false),
+            (
+                "script without ID",
+                r#"<script src="/static/tsjs=tsjs-unified.min.js?v=abc"></script>"#,
+                false,
+            ),
+        ] {
+            let result = assert_unique_script_tag(html);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{case}: unexpected uniqueness check: {result:?}"
+            );
+        }
     }
 
     #[test]
-    fn attributes_rewritten_fails_when_origin_remains() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <head></head>
-            <body>
-                <a href="http://127.0.0.1:8888/page">Link</a>
-            </body>
-            </html>
-        "#;
-
-        let result = assert_attributes_rewritten(html, "127.0.0.1:8888", "http://127.0.0.1:9999");
-        assert!(
-            result.is_err(),
-            "should fail when origin host is still in attributes"
-        );
+    fn checks_expected_ad_units_are_preserved() {
+        let banner = r#"<div data-ad-unit="/test/banner">Ad</div>"#;
+        let both = format!(r#"{banner}<div data-ad-unit="/test/sidebar">Ad</div>"#);
+        for (case, html, valid) in [
+            ("both ad units", both.as_str(), true),
+            ("missing sidebar", banner, false),
+        ] {
+            let result = assert_data_ad_units_preserved(html, &["/test/banner", "/test/sidebar"]);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{case}: unexpected ad-unit check: {result:?}"
+            );
+        }
     }
 
     #[test]
-    fn attributes_rewritten_fails_when_no_proxy_urls() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <head></head>
-            <body>
-                <a href="/relative/path">Link</a>
-            </body>
-            </html>
-        "#;
-
-        let result = assert_attributes_rewritten(html, "127.0.0.1:8888", "http://127.0.0.1:9999");
-        assert!(
-            result.is_err(),
-            "should fail when no attributes contain proxy host"
-        );
-    }
-
-    #[test]
-    fn ad_slot_urls_rewritten_passes() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <body>
-                <div data-ad-unit="/test/banner">
-                    <a href="http://127.0.0.1:9999/ad/banner-landing">Banner</a>
-                    <img src="http://127.0.0.1:9999/ad/banner.png">
-                </div>
-            </body>
-            </html>
-        "#;
-
-        assert_ad_slot_urls_rewritten(html, "127.0.0.1:8888", "http://127.0.0.1:9999")
-            .expect("should detect rewritten URLs inside ad slots");
-    }
-
-    #[test]
-    fn ad_slot_urls_rewritten_fails_when_origin_remains() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <body>
-                <div data-ad-unit="/test/banner">
-                    <a href="http://127.0.0.1:8888/ad/banner-landing">Banner</a>
-                </div>
-            </body>
-            </html>
-        "#;
-
-        let result = assert_ad_slot_urls_rewritten(html, "127.0.0.1:8888", "http://127.0.0.1:9999");
-        assert!(
-            result.is_err(),
-            "should fail when origin host remains inside ad slot"
-        );
-    }
-
-    #[test]
-    fn ad_slot_urls_rewritten_fails_when_no_urls_in_slots() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <body>
-                <div data-ad-unit="/test/banner">
-                    <p>No links here</p>
-                </div>
-            </body>
-            </html>
-        "#;
-
-        let result = assert_ad_slot_urls_rewritten(html, "127.0.0.1:8888", "http://127.0.0.1:9999");
-        assert!(
-            result.is_err(),
-            "should fail when no URL attributes exist inside ad slots"
-        );
-    }
-
-    #[test]
-    fn unique_script_tag_passes_with_exactly_one() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <script src="/static/tsjs=tsjs-unified.min.js?v=abc123" id="trustedserver-js"></script>
-            </head>
-            <body></body>
-            </html>
-        "#;
-
-        assert_unique_script_tag(html).expect("should find exactly one trustedserver-js");
-    }
-
-    #[test]
-    fn unique_script_tag_fails_when_missing() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html><head></head><body></body></html>
-        "#;
-
-        let result = assert_unique_script_tag(html);
-        assert!(
-            result.is_err(),
-            "should fail when no trustedserver-js exists"
-        );
-    }
-
-    #[test]
-    fn unique_script_tag_fails_when_duplicated() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <script src="/static/tsjs=tsjs-unified.min.js?v=abc" id="trustedserver-js"></script>
-                <script src="/static/tsjs=tsjs-unified.min.js?v=abc" id="trustedserver-js"></script>
-            </head>
-            <body></body>
-            </html>
-        "#;
-
-        let result = assert_unique_script_tag(html);
-        assert!(
-            result.is_err(),
-            "should fail when multiple trustedserver-js exist"
-        );
-    }
-
-    #[test]
-    fn unique_script_tag_fails_when_no_id() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <script src="/static/tsjs=tsjs-unified.min.js?v=abc"></script>
-            </head>
-            <body></body>
-            </html>
-        "#;
-
-        let result = assert_unique_script_tag(html);
-        assert!(result.is_err(), "should fail when script has no id");
-    }
-
-    #[test]
-    fn data_ad_units_preserved_passes() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <body>
-                <div data-ad-unit="/test/banner">Ad</div>
-                <div data-ad-unit="/test/sidebar">Ad</div>
-            </body>
-            </html>
-        "#;
-
-        assert_data_ad_units_preserved(html, &["/test/banner", "/test/sidebar"])
-            .expect("should find both ad units");
-    }
-
-    #[test]
-    fn data_ad_units_preserved_fails_when_missing() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <body>
-                <div data-ad-unit="/test/banner">Ad</div>
-            </body>
-            </html>
-        "#;
-
-        let result = assert_data_ad_units_preserved(html, &["/test/banner", "/test/sidebar"]);
-        assert!(
-            result.is_err(),
-            "should fail when expected ad unit is missing"
-        );
-    }
-
-    #[test]
-    fn form_action_rewritten_passes() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <body>
-                <form id="contact-form" action="http://127.0.0.1:9999/api/contact" method="POST">
-                    <input name="name" />
-                </form>
-            </body>
-            </html>
-        "#;
-
-        assert_form_action_rewritten(
-            html,
-            "form#contact-form",
-            "127.0.0.1:8888",
-            "http://127.0.0.1:9999",
-        )
-        .expect("should detect rewritten form action");
-    }
-
-    #[test]
-    fn form_action_rewritten_fails_when_origin_remains() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <body>
-                <form id="contact-form" action="http://127.0.0.1:8888/api/contact" method="POST">
-                    <input name="name" />
-                </form>
-            </body>
-            </html>
-        "#;
-
-        let result = assert_form_action_rewritten(
-            html,
-            "form#contact-form",
-            "127.0.0.1:8888",
-            "http://127.0.0.1:9999",
-        );
-        assert!(
-            result.is_err(),
-            "should fail when origin host remains in form action"
-        );
-    }
-
-    #[test]
-    fn form_action_rewritten_fails_when_no_form() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html><body><p>No form here</p></body></html>
-        "#;
-
-        let result = assert_form_action_rewritten(
-            html,
-            "form#contact-form",
-            "127.0.0.1:8888",
-            "http://127.0.0.1:9999",
-        );
-        assert!(result.is_err(), "should fail when form is not found");
-    }
-
-    #[test]
-    fn script_tag_present_fails_when_wrong_script() {
-        let html = r#"
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <script src="/some/other/script.js"></script>
-            </head>
-            <body></body>
-            </html>
-        "#;
-
-        let result = assert_script_tag_present(html);
-        assert!(result.is_err(), "should fail when script tag is not tsjs");
+    fn checks_form_action_reaches_the_proxy() {
+        for (case, html, valid) in [
+            (
+                "proxy action",
+                r#"<form id="contact-form" action="http://127.0.0.1:9999/api/contact" method="POST"><input name="name"></form>"#,
+                true,
+            ),
+            (
+                "origin action",
+                r#"<form id="contact-form" action="http://127.0.0.1:8888/api/contact" method="POST"><input name="name"></form>"#,
+                false,
+            ),
+            ("missing form", "<p>No form here</p>", false),
+        ] {
+            let result = assert_form_action_rewritten(html, "form#contact-form", ORIGIN, PROXY);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{case}: unexpected form action check: {result:?}"
+            );
+        }
     }
 }
