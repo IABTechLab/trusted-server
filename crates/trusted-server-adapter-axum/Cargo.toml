@@ -52,7 +52,11 @@ serde_json = { workspace = true }
 trusted-server-core = { workspace = true, features = ["test-utils"] }
 edgezero-adapter-axum = { workspace = true, features = ["axum", "test-utils"] }
 base64 = { workspace = true }
+# The in-process HTTPS provider fixture: a one-run CA and a loopback TLS server.
+rcgen = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
+rustls = { workspace = true, features = ["ring"] }
 edgezero-store-aws = { workspace = true, features = ["dynamodb-records"] }
 temp-env = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tokio-rustls = { workspace = true }

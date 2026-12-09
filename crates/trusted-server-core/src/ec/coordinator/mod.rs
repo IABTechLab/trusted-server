@@ -39,6 +39,7 @@ use crate::ec::provider::{
 };
 use crate::ec::rate_limiter::RateLimiter;
 use crate::ec::registry::{PULL_SYNC_KIND, PartnerRegistry};
+use crate::ec::sharedid::PREBID_USER_ID_OPTOUT_COOKIE;
 use crate::ec::write_plan::{member_len, prune_for_write, serialized_len};
 
 use crate::settings::{
@@ -481,12 +482,27 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             .iter()
             .filter(|registered| {
                 matches!(
-                    registered.provider.read_request_cookies(cookies),
+                    Self::read_provider_cookies(registered, cookies),
                     CookieRead::OptedOut
                 )
             })
             .flat_map(|registered| registered.policy.sources.iter().cloned())
             .collect()
+    }
+
+    /// Reads `registered`'s first-party cookies.
+    ///
+    /// Prebid's user-ID opt-out cookie, with any value, opts the reader out of
+    /// every user-ID module, so it reports an opt-out for every provider
+    /// before the provider reads its own cookies.
+    fn read_provider_cookies<'cookie>(
+        registered: &Registered<P>,
+        cookies: RequestCookies<'cookie>,
+    ) -> CookieRead<'cookie> {
+        if cookies.contains(PREBID_USER_ID_OPTOUT_COOKIE) {
+            return CookieRead::OptedOut;
+        }
+        registered.provider.read_request_cookies(cookies)
     }
 
     /// Whether `source` holds a UID of this provider whose refresh is due.
@@ -936,6 +952,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 pending.early.push(skip(SkipReason::SnapshotUnavailable));
                 continue;
             }
+            // TODO(#1684): Populate this policy with legacy pull-sync partners' TCF vendor IDs.
             let vendor_denied = registered
                 .policy
                 .tcf_vendor_id
@@ -976,7 +993,8 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             // The vendor's own first-party cookies are read on every
             // navigation, so an opt-out or a changed ID is noticed while the
             // sources still hold live UIDs. Their IDs stand in for a lookup.
-            match registered.provider.read_request_cookies(
+            match Self::read_provider_cookies(
+                registered,
                 lookup
                     .cookies
                     .at(lookup.now)
@@ -1021,9 +1039,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                     // source the row already holds a live UID for.
                     if registered.provider.keeps_stored_uids() {
                         found.entries.retain(|(source, _)| {
-                            !entry
-                                .and_then(|entry| entry.ids.get(source.as_str()))
-                                .is_some_and(|record| record.has_live_uid(lookup.now))
+                            !Self::holds_live_uid(entry, source.as_str(), lookup.now)
                         });
                         recount_found(&mut found);
                     }
@@ -3904,6 +3920,43 @@ mod tests {
     }
 
     #[test]
+    fn prebid_user_id_optout_opts_out_every_provider() {
+        let ids = [SourceDomain::try_from("ids.example.com").expect("should parse")];
+        for cookie in [Some("vendor_id"), None] {
+            let coordinator = coordinator_with(RegisteredProvider::new(
+                provider_config(""),
+                cookie_provider(SourceInput::Anonymous, cookie),
+            ));
+            let transport = CannedTransport::new(ok_reply);
+            for value in ["1", ""] {
+                let cookies = format!("vendor_id=c-1; _pbjs_id_optout={value}");
+
+                assert_eq!(
+                    coordinator.cookie_opted_out_sources(RequestCookies::new(&cookies)),
+                    ids,
+                    "should withhold every provider's sources: {cookie:?} {value:?}"
+                );
+                let results = run_with_cookies(
+                    &coordinator,
+                    &transport,
+                    &held_snapshot("p-1"),
+                    &granting(),
+                    &Limiter(false),
+                    &cookies,
+                );
+                let lookup = results.iter().next().expect("should report the provider");
+                assert_eq!(
+                    lookup.status,
+                    LookupStatus::OptedOut,
+                    "should skip the lookup and the vendor cookie: {cookie:?} {value:?}"
+                );
+                assert_eq!(lookup.cleared, ids, "should clear the provider's sources");
+            }
+            assert!(transport.sent.borrow().is_empty(), "should send no lookup");
+        }
+    }
+
+    #[test]
     fn any_due_counts_a_configured_provider_whose_sources_are_held() {
         let coordinator = cookie_coordinator();
         let now = UnixSeconds::new(1000);
@@ -5209,6 +5262,49 @@ mod tests {
         fn keeps_stored_uids(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn legacy_single_yields_to_a_provider_cookie_without_generation() {
+        // This provider has no generator, as SharedID with generate=false.
+        let coordinator = coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            StoredWinsCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
+        ));
+        let legacy = "11111111-1111-4111-8111-111111111111";
+        let incoming = "22222222-2222-4222-8222-222222222222";
+        let snapshot = snapshot_holding(KvPartnerId::single(legacy));
+        let transport = CannedTransport::new(timeout_reply);
+
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &snapshot,
+            &granting(),
+            &Limiter(false),
+            &format!("vendor_id={incoming}"),
+        );
+
+        let ids: Vec<_> = results
+            .iter()
+            .flat_map(|lookup| &lookup.entries)
+            .flat_map(|(_, eids)| eids)
+            .flat_map(KvEid::uids)
+            .map(|uid| uid.id().as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [incoming],
+            "should replace the expired legacy single from the provider cookie"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should use the cookie without an outbound lookup"
+        );
+        assert!(
+            planned_change(&snapshot, &results).is_some(),
+            "should plan the provider-written replacement"
+        );
     }
 
     #[test]
