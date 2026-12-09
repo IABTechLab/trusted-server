@@ -109,7 +109,7 @@ module, near `proxy_policy_named_route_preserves_withdrawal_and_terminal_privacy
       `compat::capture_fastly_forwarder` on a native `fastly::Request`,
       followed by `compat::sanitize_fastly_forwarded_headers`. It follows
       `fastly_forwarder_survives_native_sanitation_without_credentials`.
-- [x] Add the five cases from the spec table. Each one seeds its own live
+- [x] Add every case in the spec's router table. Each one seeds its own live
       row, routes with `router.oneshot`, and runs `crate::finalize_response`.
   - `204` cases assert expiry (`ts-ec=` with `Max-Age=0`) and persistence
     (`graph.get` returns `consent.ok == false`) as separate assertions with
@@ -154,8 +154,8 @@ Steps:
       its own row.
 - [x] Read persistence back through `/_ts/admin/ec/{id}` as
       `entry.consent.ok`, using the integration config's admin credentials.
-- [x] Add `EcScenario::ConsentUpdateOrigin` to `EcScenario::all()`, with the
-      five cases from the spec's Viceroy table. `127.0.0.1:<port>` is the
+- [x] Add `EcScenario::ConsentUpdateOrigin` to `EcScenario::all()`, with
+      every case in the spec's Viceroy table. `127.0.0.1:<port>` is the
       transport origin and `http://localhost:<port>` the page origin.
 - [x] Run the EC lifecycle test without the Docker framework images it does
       not use:
@@ -180,10 +180,10 @@ Steps:
       client IP section. Include:
   - why `Host` differs under service chaining;
   - the `[trusted_forwarder]` config;
-  - a VCL sketch with synthetic hostnames, a write-only dictionary key
-    `trusted_forwarder_secret`, the `fastly.ff.visits_this_service == 0`
-    guard, unset before set, and `if(req.is_ssl, "https", "http")`;
-  - capturing the public `Host` before any override;
+  - VCL snippets that follow the spec's front-door contract, with synthetic
+    hostnames and a write-only dictionary key `trusted_forwarder_secret`.
+    The guide's "Stamp the public origin at the front door" section is the
+    shipped recipe;
   - one value per field;
   - the header-name collision rule;
   - a note that the diagnostic line shows `source=forwarder` once the setup
@@ -278,7 +278,7 @@ Steps:
 Recorded 2026-12-09 on Linux with Rust 1.98.1 and Viceroy 0.22.0.
 
 - Core: `consent_update` 17 passed (baseline 13). `http_util` 50 and
-  `forwarder` 24 passed. `ec::` 851 passed.
+  `forwarder` 25 passed. `ec::` 851 passed.
 - Fastly adapter router tests: four `consent_update` tests passed, including
   the two new ones with six origin cases. Removing the forwarder decision from
   the fronted `204` case made it fail on the status assertion.

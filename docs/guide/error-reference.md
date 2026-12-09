@@ -356,12 +356,13 @@ cookie_domain = ".example.com"  # Leading dot for subdomains
 **Log Message:**
 
 ```
-same-origin check rejected path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false
+same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false
 ```
 
-**Cause:** `POST /_ts/consent` or `POST /_ts/api/v1/ec` received an `Origin`
-that differs from the request origin Trusted Server resolved. The response is
-an empty `403` with no `Set-Cookie`. The line logs at `info` with target
+**Cause:** `POST /_ts/consent` or `POST /_ts/api/v1/ec` failed the
+same-origin check. The `Origin` header was missing, unparseable or more than
+an origin, Trusted Server could not resolve the request origin, or the two
+differed. The response is an empty `403` with no `Set-Cookie`. The line logs at `info` with target
 `trusted_server::same_origin`.
 
 | Field             | Meaning                                                                                                                      |
@@ -370,7 +371,7 @@ an empty `403` with no `Set-Cookie`. The line logs at `info` with target
 | `source`          | Where the request origin came from: `forwarder`, `ingress`, `runtime` or `host`                                              |
 | `expected`        | The resolved request origin                                                                                                  |
 | `scheme_match`    | Whether the `Origin` scheme matched, for a mismatch                                                                          |
-| `authority_match` | Whether the `Origin` host and port matched, for a mismatch                                                                   |
+| `authority_match` | Whether the `Origin` host and written port matched, for a mismatch. A scheme's default port counts as no port.               |
 
 The line never includes the received `Origin`, cookies, the body or
 credentials.

@@ -185,7 +185,7 @@ pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -
         Err(rejection) => {
             log::info!(
                 target: "trusted_server::same_origin",
-                "same-origin check rejected path={} {rejection}",
+                "same-origin check rejects request path={} {rejection}",
                 req.uri().path()
             );
             false
@@ -502,7 +502,11 @@ mod tests {
     fn rejection_log(records: &[crate::test_support::logging::CapturedRecord]) -> &str {
         let lines: Vec<&str> = records
             .iter()
-            .filter(|record| record.message.starts_with("same-origin check rejected"))
+            .filter(|record| {
+                record
+                    .message
+                    .starts_with("same-origin check rejects request")
+            })
             .map(|record| record.message.as_str())
             .collect();
         assert_eq!(
@@ -512,7 +516,9 @@ mod tests {
         );
         assert!(
             records.iter().any(|record| record.level == log::Level::Info
-                && record.message.starts_with("same-origin check rejected")),
+                && record
+                    .message
+                    .starts_with("same-origin check rejects request")),
             "should log the rejection at info"
         );
         lines[0]
@@ -523,27 +529,27 @@ mod tests {
         for (origin, expected_line) in [
             (
                 None,
-                "same-origin check rejected path=/_ts/consent reason=missing_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+                "same-origin check rejects request path=/_ts/consent reason=missing_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
             ),
             (
                 Some("null"),
-                "same-origin check rejected path=/_ts/consent reason=invalid_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+                "same-origin check rejects request path=/_ts/consent reason=invalid_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
             ),
             (
                 Some("https://publisher.example/path"),
-                "same-origin check rejected path=/_ts/consent reason=non_origin_url source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+                "same-origin check rejects request path=/_ts/consent reason=non_origin_url source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
             ),
             (
                 Some("http://publisher.example"),
-                "same-origin check rejected path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=true",
+                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=true",
             ),
             (
                 Some("https://edge.publisher.example"),
-                "same-origin check rejected path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false",
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false",
             ),
             (
                 Some("http://edge.publisher.example"),
-                "same-origin check rejected path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=false",
+                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=false",
             ),
         ] {
             let capture = crate::test_support::logging::RecordCapture::start();
@@ -585,7 +591,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "should keep 403");
         assert_eq!(
             rejection_log(&records),
-            "same-origin check rejected path=/_ts/consent reason=unresolved_request_origin source=- expected=- scheme_match=- authority_match=-",
+            "same-origin check rejects request path=/_ts/consent reason=unresolved_request_origin source=- expected=- scheme_match=- authority_match=-",
             "should report that no request origin was resolved"
         );
     }
@@ -603,11 +609,11 @@ mod tests {
         for (forwarded, expected_line) in [
             (
                 false,
-                "same-origin check rejected path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false",
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false",
             ),
             (
                 true,
-                "same-origin check rejected path=/_ts/consent reason=authority_mismatch source=forwarder expected=https://www.publisher.example scheme_match=true authority_match=false",
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=forwarder expected=https://www.publisher.example scheme_match=true authority_match=false",
             ),
         ] {
             let mut req = Request::builder()

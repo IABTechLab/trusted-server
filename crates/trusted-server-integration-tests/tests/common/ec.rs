@@ -129,20 +129,14 @@ impl EcTestClient {
 
     /// `POST {base_url}{path}` with JSON body.
     pub fn post_json(&self, path: &str, body: &Value) -> TestResult<Response> {
-        let builder = self
-            .client
-            .post(format!("{}{path}", self.base_url))
-            .json(body);
-        let resp = self
-            .attach_cookies(builder)
-            .send()
-            .change_context(TestError::HttpRequest)
-            .attach(format!("POST {path}"))?;
-        self.track_response_cookies(&resp);
-        Ok(resp)
+        self.post_json_with_headers(path, body, &[])
     }
 
     /// `POST {base_url}{path}` with JSON body and extra headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestError::HttpRequest`] when the request cannot be sent.
     pub fn post_json_with_headers(
         &self,
         path: &str,
@@ -166,6 +160,10 @@ impl EcTestClient {
     }
 
     /// `GET {base_url}{path}` with basic auth and no tracked cookies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestError::HttpRequest`] when the request cannot be sent.
     pub fn get_with_basic_auth(
         &self,
         path: &str,

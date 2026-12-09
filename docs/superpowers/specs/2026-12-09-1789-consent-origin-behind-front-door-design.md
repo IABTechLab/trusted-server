@@ -213,11 +213,13 @@ needed for the correction itself.
 
 The fronting service must do the following:
 
-1. On the first visit (`fastly.ff.visits_this_service == 0`), remove
+1. On the first visit (`fastly.ff.visits_this_service == 0` and
+   `req.restarts == 0`), remove
    client-supplied copies of its private carrier headers and the forwarder
    credential. Then remember the reader's `Host` and scheme
    (`fastly_info.edge.is_tls`). A shield sees the edge as its client, so only
-   the first visit describes the reader.
+   the first visit describes the reader. A restart re-enters `vcl_recv` with
+   any `Host` rewrite other VCL made, so it keeps the remembered values.
 2. In `vcl_miss` and `vcl_pass`, only when `req.backend.is_shield` is false
    and the backend is the Trusted Server Compute backend, set
    `bereq.http.X-Forwarded-Host`, `bereq.http.X-Forwarded-Proto` and the
@@ -282,7 +284,7 @@ selects an origin stays in one place.
 line:
 
 ```text
-same-origin check rejected path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false
+same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false
 ```
 
 - `target`: `trusted_server::same_origin`; level `info`, which the Fastly
@@ -441,3 +443,21 @@ binary keeps the diagnostic, which is inert until a rejection.
   Fastly's documentation does not say how `req.backend.is_origin` treats a
   chained Fastly service. The example now uses `!req.backend.is_shield`,
   which states the intended shield exclusion directly. No live VCL was run.
+- Round 3, four independent read-only reviewers (correctness, architecture,
+  code smells, style) on the draft pull request. Accepted and fixed:
+  - Correctness: a restart re-enters `vcl_recv` with any `Host` rewrite, so
+    the capture could record a rewritten host. The capture now also requires
+    `req.restarts == 0`; the backend check still runs on every pass.
+  - Architecture: the guide now asks operators to confirm that pages load
+    and their Trusted Server paths still reach Trusted Server, because
+    rewritten URLs switch to the page host.
+  - Style: the log line uses a present-tense verb
+    (`same-origin check rejects request`). The error reference describes
+    every rejection reason and the default-port rule. New fallible helpers
+    document their errors. The plan links to the shipped recipe.
+  - Code smells: the integration fixtures share one envelope rebuild and one
+    Viceroy blob rewrite. `post_json` delegates to `post_json_with_headers`.
+    The `RequestInfo` precedence test asserts the source, and the second
+    test keeps only the Host and URI fallback.
+  - Declined: reusing the new fixture helpers in an existing, unrelated
+    Fastly test. That refactor is outside this change.

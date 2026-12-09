@@ -321,7 +321,7 @@ Add a `recv` snippet. Keep the credential in a write-only edge dictionary:
 
 ```vcl
 # recv snippet
-if (fastly.ff.visits_this_service == 0) {
+if (fastly.ff.visits_this_service == 0 && req.restarts == 0) {
   # Client-supplied copies never survive, on any route.
   unset req.http.X-TS-Public-Host;
   unset req.http.X-TS-Public-Proto;
@@ -359,6 +359,12 @@ under the key `trusted_forwarder_secret`.
   is `0` only at the edge. A shield sees the edge as its client, so its
   `req.http.host` and `fastly_info.edge.is_tls` no longer describe the reader.
   The remembered values travel with the request to the shield.
+- **A restart keeps them too.** Unlike the client-IP block, this capture
+  has a `req.restarts == 0` guard. A restart re-enters `vcl_recv` with any
+  changes other VCL made to `req.http.host`, so capturing again could record
+  a rewritten host. The capture does not depend on the route, and the
+  backend check in `vcl_miss` and `vcl_pass` runs again after a restart.
+  Prefer the backend's override host to rewriting `req.http.host`.
 - **The final hop decides.** `req.backend.is_shield` is `true` on the hop
   from the edge to a shield, so the fields are written once, where the
   request leaves for Compute. The credential goes only to the Trusted Server
@@ -391,11 +397,17 @@ gets `400`. Treat a response without `X-TS-Version` as inconclusive. Another
 service may have answered, the fronting service may remove the header, or the
 build may not know its version.
 
+The handoff also changes the host Trusted Server writes into pages. URLs it
+rewrites in HTML now use the page host instead of the Compute domain, so
+those requests come back through the front door. Load an ordinary
+page before and after, and confirm that its Trusted Server paths, such as
+`/_ts/` and integration routes, still reach the Trusted Server backend.
+
 Each rejection also logs one `info` line with target
 `trusted_server::same_origin`:
 
 ```text
-same-origin check rejected path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false
+same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false
 ```
 
 `source=ingress` with the Compute domain as `expected` means the handoff is

@@ -65,9 +65,10 @@ impl FastlyViceroy {
     ///
     /// # Errors
     ///
-    /// Returns the transform's error, [`TestError::RuntimeSpawn`] if the
-    /// process cannot be started, and [`TestError::RuntimeNotReady`] if the
-    /// health check times out.
+    /// Returns the transform's error, [`TestError::ConfigGeneration`] if the
+    /// config cannot be read, retargeted or written, [`TestError::RuntimeSpawn`]
+    /// if the config is missing or the process cannot be started, and
+    /// [`TestError::RuntimeNotReady`] if the health check times out.
     pub(crate) fn spawn_with_config(
         &self,
         wasm_path: &Path,
