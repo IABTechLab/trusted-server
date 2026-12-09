@@ -1,58 +1,41 @@
 //! Work the Fastly entry point runs after a response is delivered.
 //!
 //! [`run_post_delivery`] sends the request's queued auction telemetry, then
-//! runs EC pull sync, then the navigation's after-response identity lookups.
-//! Telemetry goes first because its requests are short, while a pull-sync
-//! group can take its whole cutoff. All of them run only after a committed
-//! application body (see [`crate::delivery`]).
+//! runs the navigation's after-response identity lookups, pull sync among
+//! them. Telemetry goes first because its requests are short. Both run only
+//! after a committed application body (see [`crate::delivery`]).
 //!
-//! They use a fresh `EdgeZero` client and clock, because the request's client
-//! went away with the request. They run under
-//! [`futures::executor::block_on`] inside the serving callback, after
-//! `send_request_with_registries_and_hooks` returned. That is the only safe
-//! place: dispatch itself runs under `block_on`, and nesting there panics.
-//! `EdgeZero` releases callback-owned batch drivers when the callback returns,
-//! so both finish before it does. The client already has its response; each
-//! extends only the sandbox's lifetime.
+//! They use a fresh `EdgeZero` client, because the request's client went away
+//! with the request. They run under [`futures::executor::block_on`] inside
+//! the serving callback, after `send_request_with_registries_and_hooks`
+//! returned. That is the only safe place: dispatch itself runs under
+//! `block_on`, and nesting there panics. `EdgeZero` releases callback-owned
+//! batch drivers when the callback returns, so both finish before it does.
+//! The client already has its response; each extends only the sandbox's
+//! lifetime.
 
 use std::fmt;
 use std::sync::Arc;
 
 use edgezero_adapter_fastly::outbound::FastlyOutboundClient;
 use edgezero_core::outbound::HttpClient;
-use edgezero_core::time::MonotonicClock;
-use error_stack::Report;
-use trusted_server_core::ec::after_response::{
-    after_response_lookups_allowed, commit_after_response_lookups,
-};
-use trusted_server_core::ec::coordinator::transport::OutboundLookupTransport;
-use trusted_server_core::ec::coordinator::{IdentityCoordinator as _, LookupContext};
-use trusted_server_core::ec::current_timestamp;
-use trusted_server_core::ec::eid_types::UnixSeconds;
-use trusted_server_core::ec::kv::KvIdentityGraph;
-use trusted_server_core::ec::provider::ClientSignals;
-use trusted_server_core::ec::pull_sync::{
-    PullSyncContext, build_pull_sync_context, dispatch_pull_sync,
-};
-use trusted_server_core::ec::registry::PartnerRegistry;
-use trusted_server_core::error::TrustedServerError;
+use trusted_server_core::ec::app::IdentityApp;
 use trusted_server_core::settings::Settings;
 
 use crate::app::{AfterResponseLookups, EcFinalizeState};
-use crate::rate_limiter::{FastlyRateLimiter, RATE_COUNTER_NAME};
 use crate::tinybird::{TelemetryQueue, send_queued_batches};
-use crate::{maybe_identity_graph, require_identity_graph};
 
 /// Inputs a routed response's finalize step hands to post-delivery work.
 pub(crate) struct FinalizeState {
-    pub(crate) partner_registry: Arc<PartnerRegistry>,
+    /// The identity app built once with the retained application state.
+    pub(crate) identity: Arc<IdentityApp>,
     pub(crate) ec_state: EcFinalizeState,
     /// The navigation's after-response identity lookups, if any.
     pub(crate) after_response: Option<AfterResponseLookups>,
 }
 
-/// Sends the queued telemetry, then runs pull sync and after-response lookups
-/// for `state`, on a fresh client and clock.
+/// Sends the queued telemetry, then runs after-response lookups for `state`,
+/// on a fresh client.
 ///
 /// `log_context` ends each failure log, so it matches the delivered response.
 pub(crate) fn run_post_delivery(
@@ -62,94 +45,41 @@ pub(crate) fn run_post_delivery(
     log_context: &dyn fmt::Display,
 ) {
     let client = post_delivery_client();
-    let clock = MonotonicClock::default();
     futures::executor::block_on(post_delivery_work(
         state,
         queue,
         settings,
         &client,
-        &clock,
         log_context,
     ));
 }
 
 /// A fresh Fastly client for post-delivery work, with the proxy marker off.
 ///
-/// Tinybird and the pull-sync partners never receive `x-edgezero-proxy`.
+/// Tinybird and the after-response providers, pull-sync partners included,
+/// never receive `x-edgezero-proxy`.
 fn post_delivery_client() -> HttpClient {
     HttpClient::with_client(FastlyOutboundClient::new()).with_proxy_marker(false)
 }
 
-/// The post-delivery work itself, on `client` and `clock`: telemetry, pull
-/// sync, then after-response lookups.
+/// The post-delivery work itself, on `client`: telemetry, then
+/// after-response lookups.
 async fn post_delivery_work(
     state: Option<FinalizeState>,
     queue: &TelemetryQueue,
     settings: &Settings,
     client: &HttpClient,
-    clock: &MonotonicClock,
     log_context: &dyn fmt::Display,
 ) {
     send_queued_batches(client, &settings.tinybird, queue, log_context).await;
     if let Some(state) = state {
         let FinalizeState {
-            partner_registry,
+            identity,
             mut ec_state,
             after_response,
         } = state;
-        pull_sync(
-            &partner_registry,
-            &ec_state,
-            settings,
-            client,
-            clock,
-            log_context,
-        )
-        .await;
-        run_after_response_lookups(
-            &mut ec_state,
-            after_response,
-            &partner_registry,
-            settings,
-            client,
-        )
-        .await;
+        run_after_response_lookups(&mut ec_state, after_response, &identity, client).await;
     }
-}
-
-/// Runs pull sync for a real browser whose EC state still has partners to fill.
-async fn pull_sync(
-    partner_registry: &PartnerRegistry,
-    ec_state: &EcFinalizeState,
-    settings: &Settings,
-    client: &HttpClient,
-    clock: &MonotonicClock,
-    log_context: &dyn fmt::Display,
-) {
-    if !ec_state.is_real_browser {
-        return;
-    }
-
-    let prepared_context = build_pull_sync_context(&ec_state.ec_context, partner_registry);
-    let Some((context, kv)) = prepare_pull_sync_after_send(
-        prepared_context,
-        || require_identity_graph(settings),
-        log_context,
-    ) else {
-        return;
-    };
-
-    let limiter = FastlyRateLimiter::new(RATE_COUNTER_NAME);
-    dispatch_pull_sync(
-        settings,
-        &kv,
-        partner_registry,
-        &limiter,
-        &context,
-        client,
-        clock,
-    )
-    .await;
 }
 
 /// Runs after-response identity lookups and applies their follow-up write.
@@ -161,97 +91,35 @@ async fn pull_sync(
 pub(crate) async fn run_after_response_lookups(
     ec_state: &mut EcFinalizeState,
     lookups: Option<AfterResponseLookups>,
-    partner_registry: &PartnerRegistry,
-    settings: &Settings,
+    identity: &IdentityApp,
     client: &HttpClient,
 ) {
-    let Some(lookups) = lookups else {
-        return;
-    };
-    let Some(permit) = ec_state.ec_context.take_after_response_permit() else {
-        log::debug!(
-            "After-response lookups skipped: no permit (consent, redirect or failed page-load write)"
-        );
-        return;
-    };
-    if ec_state.ec_context.ec_value() != Some(lookups.ec_id.as_str()) {
-        log::debug!("After-response lookups skipped: EC changed during the request");
-        return;
-    }
-    let Some(graph) = maybe_identity_graph(settings) else {
-        return;
-    };
-    let snapshot = graph.load_snapshot(&lookups.ec_id).await;
-    if !after_response_lookups_allowed(
-        &snapshot,
-        &lookups.ec_id,
-        ec_state.ec_context.ec_generated(),
-    ) {
-        log::debug!("After-response lookups skipped: new EC or no live row");
-        return;
-    }
-    let transport = OutboundLookupTransport::new(client);
-    let limiter = FastlyRateLimiter::new(RATE_COUNTER_NAME);
-    let pending = lookups
-        .coordinator
-        .dispatch(
-            &transport,
-            &LookupContext {
-                ec_id: &lookups.ec_id,
-                snapshot: &snapshot,
-                minted_entry: None,
-                consent: ec_state.ec_context.consent(),
-                client: ClientSignals {
-                    ip: lookups.client_ip,
-                    user_agent: lookups.user_agent.as_deref(),
-                },
-                publisher_domain: &settings.publisher.domain,
-                rate_limiter: &limiter,
-                now: UnixSeconds::new(current_timestamp()),
-            },
-        )
+    identity
+        .run_after_response_lookups(&mut ec_state.ec_context, lookups, client)
         .await;
-    if pending.is_empty() {
-        return;
-    }
-    let results = lookups.coordinator.collect(&transport, pending).await;
-    let outcome =
-        commit_after_response_lookups(&graph, permit, partner_registry, &lookups.ec_id, &results)
-            .await;
-    log::info!("After-response lookups: write outcome={outcome}");
-}
-
-/// Opens the identity graph only when there is a pull-sync context to run.
-fn prepare_pull_sync_after_send<F>(
-    context: Option<PullSyncContext>,
-    graph_factory: F,
-    log_context: &dyn fmt::Display,
-) -> Option<(PullSyncContext, KvIdentityGraph)>
-where
-    F: FnOnce() -> Result<KvIdentityGraph, Report<TrustedServerError>>,
-{
-    let context = context?;
-    let kv = match graph_factory() {
-        Ok(kv) => kv,
-        Err(err) => {
-            log::debug!("Pull sync: identity graph unavailable, skipping: {err:?}{log_context}");
-            return None;
-        }
-    };
-    Some((context, kv))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use edgezero_adapter_fastly::delivery::DeliveryError;
     use edgezero_core::http::{Method, StatusCode};
+    use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
+    use serde_json::json;
     use trusted_server_core::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink as _};
     use trusted_server_core::ec::EcContext;
+    use trusted_server_core::ec::coordinator::transport::MAX_PROVIDER_RESPONSE_BYTES;
+    use trusted_server_core::ec::current_timestamp;
+    use trusted_server_core::ec::eid_types::UnixSeconds;
+    use trusted_server_core::ec::finalize::{FinalizeRequest, ec_finalize_response};
+    use trusted_server_core::ec::kv_types::KvEntry;
+    use trusted_server_core::ec::page_load::NavigationPermit;
     use trusted_server_core::geo::GeoInfo;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::EcPartner;
     use trusted_server_core::test_support::scripted_client::{
-        ScriptedHttpClient, ScriptedReply, TestClock,
+        ExpectedTransport, RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
     };
 
     use super::*;
@@ -260,6 +128,7 @@ mod tests {
         routed_delivery, unknown_commit,
     };
     use crate::delivery::{DeliveryAction, delivery_action, handle_delivery};
+    use crate::require_identity_graph;
     use crate::tinybird::QueueingTelemetrySink;
     use crate::tinybird::tests::{
         EVENTS_URI, assert_events_request, enabled_config, test_row, test_services,
@@ -307,7 +176,6 @@ mod tests {
                 &queue,
                 &settings,
                 &client.http_client(),
-                &clock.monotonic_clock(),
                 &"",
             ));
         });
@@ -323,7 +191,7 @@ mod tests {
     fn post_delivery_client_turns_the_proxy_marker_off() {
         assert!(
             !post_delivery_client().proxy_marker_enabled(),
-            "should send telemetry and pull-sync requests without the proxy marker"
+            "should send telemetry and after-response lookups without the proxy marker"
         );
     }
 
@@ -339,7 +207,6 @@ mod tests {
                 &queue,
                 &settings,
                 &client.http_client(),
-                &clock.monotonic_clock(),
                 &"",
             ));
         };
@@ -372,7 +239,6 @@ mod tests {
             &queue,
             &settings_with_tinybird(),
             &client.http_client(),
-            &clock.monotonic_clock(),
             &"",
         ));
 
@@ -385,27 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn pull_sync_noop_states_skip_post_send_graph_factory() {
-        let calls = std::cell::Cell::new(0);
-        let result = prepare_pull_sync_after_send(
-            None,
-            || {
-                calls.set(calls.get() + 1);
-                Err(Report::new(TrustedServerError::KvStore {
-                    store_name: "unexpected".to_owned(),
-                    message: "graph factory should not run".to_owned(),
-                }))
-            },
-            &"",
-        );
-        assert!(
-            result.is_none(),
-            "a skipped pull-sync plan should return none"
-        );
-        assert_eq!(calls.get(), 0, "should not invoke the graph factory");
-    }
-
-    #[test]
     fn post_delivery_with_nothing_queued_makes_no_request() {
         let client = ScriptedHttpClient::forbidding();
         let clock = TestClock::new();
@@ -415,7 +260,6 @@ mod tests {
             &TelemetryQueue::default(),
             &settings_with_tinybird(),
             &client.http_client(),
-            &clock.monotonic_clock(),
             &"",
         ));
 
@@ -426,20 +270,20 @@ mod tests {
     // Pull sync after delivery, against the local identity store
     // -----------------------------------------------------------------------
 
-    /// EC ID `fastly.toml` seeds, consented, in the local `ec_identity_store`.
+    /// EC ID `fastly.toml` seeds, consented, in logical `trusted_server_kv`.
     fn seeded_ec_id() -> String {
         format!("{}.test01", "a".repeat(64))
     }
 
-    /// Pull-sync URL the example partner receives for [`seeded_ec_id`].
-    fn partner_pull_url() -> String {
-        format!("https://sync.example.com/pull?ec_id={}", seeded_ec_id())
+    /// Pull-sync URL the example partner receives for `ec_id`.
+    fn partner_pull_url(ec_id: &str) -> String {
+        format!("https://sync.example.com/pull?ec_id={ec_id}")
     }
 
     /// Settings with Tinybird, the local identity store, and one pull-sync partner.
     fn pull_sync_settings() -> Settings {
         let mut settings = settings_with_tinybird();
-        settings.ec.ec_store = Some("ec_identity_store".to_owned());
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
         settings.ec.partners = vec![EcPartner {
             name: "Example partner".to_owned(),
             source_domain: "partner.example.com".to_owned(),
@@ -455,24 +299,33 @@ mod tests {
             pull_sync_ttl_sec: 3600,
             pull_sync_rate_limit: 100,
             ts_pull_token: Some(Redacted::new("example-pull-token".to_owned())),
+            mirror_enabled: false,
+            uid_lifetime_days: None,
         }];
         settings
     }
 
-    /// Finalize state for a returning browser whose EC row the local store holds.
-    fn returning_reader_state(settings: &Settings) -> FinalizeState {
+    /// Finalize state for a returning browser whose EC row, `ec_id`, the local
+    /// store holds.
+    fn returning_reader_state(
+        settings: &Settings,
+        ec_id: &str,
+        identity: Arc<IdentityApp>,
+    ) -> FinalizeState {
         let request = edgezero_core::http::request_builder()
             .uri("https://test-publisher.example.com/article")
-            .header("cookie", format!("ts-ec={}", seeded_ec_id()))
+            .header("cookie", format!("ts-ec={ec_id}"))
             .body(edgezero_core::body::Body::empty())
             .expect("should build the reader request");
         let geo = GeoInfo {
-            city: "Tokyo".to_owned(),
+            city: Some("Tokyo".to_owned()),
             country: "JP".to_owned(),
-            continent: "Asia".to_owned(),
-            latitude: 35.6762,
-            longitude: 139.6503,
-            metro_code: 0,
+            continent: Some("Asia".to_owned()),
+            coordinates: Some(trusted_server_core::platform::GeoCoordinates {
+                latitude: 35.6762,
+                longitude: 139.6503,
+            }),
+            metro_code: Some(0),
             region: None,
             asn: None,
         };
@@ -483,24 +336,72 @@ mod tests {
             Some(&geo),
         )
         .expect("should read the reader's EC context");
-        let kv = require_identity_graph(settings).expect("should open the local identity store");
-        ec_context.set_kv_snapshot(futures::executor::block_on(
-            kv.load_snapshot(&seeded_ec_id()),
-        ));
+        let kv = require_identity_graph(&identity).expect("should open the local identity store");
+        ec_context.set_kv_snapshot(futures::executor::block_on(kv.load_snapshot(ec_id)));
         FinalizeState {
-            partner_registry: Arc::new(
-                PartnerRegistry::from_config(&settings.ec.partners)
-                    .expect("should build the partner registry"),
-            ),
+            identity,
             ec_state: EcFinalizeState {
                 ec_context,
                 use_finalize_kv: false,
                 eids_cookie: None,
-                sharedid_cookie: None,
-                is_real_browser: true,
+                sharedid: trusted_server_core::ec::sharedid::SharedIdRequest::default(),
+                after_response: None,
             },
             after_response: None,
         }
+    }
+
+    /// [`returning_reader_state`] after finalize confirmed the reader's
+    /// navigation, with the after-response pull-sync lookups the entry point
+    /// captured for it.
+    fn returning_reader_after_response_state(
+        settings: &Settings,
+        ec_id: &str,
+        identity: Arc<IdentityApp>,
+    ) -> FinalizeState {
+        let mut state = returning_reader_state(settings, ec_id, identity);
+        let navigation = edgezero_core::http::request_builder()
+            .uri("https://test-publisher.example.com/article")
+            .header("sec-fetch-dest", "document")
+            .header("sec-fetch-mode", "navigate")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build the navigation");
+        state.ec_state.ec_context.set_navigation_permit(
+            NavigationPermit::classify(&navigation).expect("should permit a navigation"),
+        );
+        let kv =
+            require_identity_graph(&state.identity).expect("should open the local identity store");
+        let mut response = edgezero_core::http::response_builder()
+            .status(StatusCode::OK)
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build the page response");
+        futures::executor::block_on(ec_finalize_response(
+            settings,
+            &mut state.ec_state.ec_context,
+            Some(&kv),
+            state.identity.partners(),
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &trusted_server_core::ec::sharedid::SharedIdRequest::default(),
+                now: Some(UnixSeconds::new(current_timestamp())),
+            },
+            &mut response,
+        ));
+        state.after_response = Some(AfterResponseLookups {
+            coordinator: Arc::clone(
+                state
+                    .identity
+                    .after_response_identity()
+                    .expect("should run pull sync after the response"),
+            ),
+            ec_id: ec_id.to_owned(),
+            client_ip: None,
+            user_agent: None,
+            referer: None,
+            accept_language: None,
+            cookie_header: String::new(),
+        });
+        state
     }
 
     #[test]
@@ -515,12 +416,15 @@ mod tests {
             )
             .respond_to(
                 Method::GET,
-                &partner_pull_url(),
-                ScriptedReply::status(StatusCode::OK).body(r#"{"uid":"example-partner-uid"}"#),
+                &partner_pull_url(&seeded_ec_id()),
+                ScriptedReply::status(StatusCode::OK)
+                    .body(json!({"uid": "example-partner-uid"}).to_string()),
             );
         let settings = pull_sync_settings();
         let (queue, _body) = queue_with_one_auction(&client);
-        let state = returning_reader_state(&settings);
+        let identity = crate::app::build_identity_app(Arc::new(settings.clone()))
+            .expect("should build identity app");
+        let state = returning_reader_after_response_state(&settings, &seeded_ec_id(), identity);
 
         // The origin aborted after the page head was committed.
         handle_delivery(
@@ -532,7 +436,6 @@ mod tests {
                     &queue,
                     &settings,
                     &client.http_client(),
-                    &clock.monotonic_clock(),
                     &"",
                 ));
             },
@@ -547,10 +450,115 @@ mod tests {
             requested,
             vec![
                 (Method::POST, EVENTS_URI.to_owned()),
-                (Method::GET, partner_pull_url()),
+                (Method::GET, partner_pull_url(&seeded_ec_id())),
             ],
             "should send the telemetry first, then reach the pull-sync partner"
         );
+    }
+
+    /// EC ID only [`pull_once`] writes, so its pulls never touch the row
+    /// `fastly.toml` seeds for the other pull-sync tests.
+    fn certificate_check_ec_id() -> String {
+        format!("{}.cert01", "c".repeat(64))
+    }
+
+    /// Runs after-response pull sync for a returning reader of a fresh live row
+    /// and returns the request it sent and the row it left.
+    ///
+    /// The row is removed again, so each run starts with pull sync due.
+    fn pull_once(settings: &Settings) -> (RecordedRequest, KvEntry) {
+        let ec_id = certificate_check_ec_id();
+        let identity = crate::app::build_identity_app(Arc::new(settings.clone()))
+            .expect("should build identity app");
+        let kv = require_identity_graph(&identity).expect("should open the local identity store");
+        let mut live = KvEntry::tombstone(trusted_server_core::ec::current_timestamp());
+        live.consent.ok = true;
+        futures::executor::block_on(kv.create(&ec_id, &live)).expect("should seed a live row");
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            Method::GET,
+            &partner_pull_url(&ec_id),
+            ScriptedReply::status(StatusCode::OK).body(json!({"uid": "synced-uid"}).to_string()),
+        );
+        let state = returning_reader_after_response_state(settings, &ec_id, Arc::clone(&identity));
+        assert!(
+            Arc::ptr_eq(&state.identity, &identity),
+            "should retain the seeded identity app through finalization and post-delivery"
+        );
+
+        clock.drive(post_delivery_work(
+            Some(state),
+            &TelemetryQueue::default(),
+            settings,
+            &client.http_client().with_proxy_marker(false),
+            &"",
+        ));
+
+        let requests = client.requests();
+        let [request] = requests.as_slice() else {
+            panic!("should send one pull request, got {requests:?}");
+        };
+        let (entry, _) = futures::executor::block_on(kv.get(&ec_id))
+            .expect("should read the local identity store")
+            .expect("should keep the row");
+        futures::executor::block_on(kv.delete(&ec_id)).expect("should remove the test row");
+        (request.clone(), entry)
+    }
+
+    #[test]
+    fn after_response_pull_sync_ignores_relaxed_certificate_check() {
+        let strict = pull_sync_settings();
+        assert!(
+            strict.proxy.certificate_check,
+            "should default certificate_check to true"
+        );
+        // A live config that still sets `false` loads with a warning and keeps the
+        // value, so post-delivery work and the app state built from it receive it.
+        let mut relaxed = pull_sync_settings();
+        relaxed.proxy.certificate_check = false;
+
+        let (strict_request, strict_entry) = pull_once(&strict);
+        let (relaxed_request, relaxed_entry) = pull_once(&relaxed);
+
+        assert_eq!(
+            relaxed_request.method, strict_request.method,
+            "should pull with the same method"
+        );
+        assert_eq!(
+            relaxed_request.uri, strict_request.uri,
+            "should pull the same HTTPS URL"
+        );
+        // Compare without printing header values, which carry the bearer token.
+        assert!(
+            relaxed_request.headers == strict_request.headers,
+            "should send the same headers"
+        );
+        assert_eq!(
+            relaxed_request.body, strict_request.body,
+            "should send the same body"
+        );
+        for request in [&strict_request, &relaxed_request] {
+            request.assert_transport(ExpectedTransport {
+                timeout: Duration::from_millis(strict.ec.identity_after_response_budget_ms),
+                response_mode: ResponseMode::Buffered {
+                    max_bytes: u64::try_from(MAX_PROVIDER_RESPONSE_BYTES)
+                        .expect("should fit the lookup body cap in u64"),
+                },
+                response_decoding: ResponseDecoding::Decode,
+                cache_policy: OutboundCachePolicy::Bypass,
+            });
+        }
+        for entry in [&strict_entry, &relaxed_entry] {
+            assert_eq!(
+                entry
+                    .ids
+                    .get("partner.example.com")
+                    .map(|id| id.uid.as_str()),
+                Some("synced-uid"),
+                "should persist the partner UID with either setting"
+            );
+        }
     }
 
     #[test]
@@ -558,7 +566,9 @@ mod tests {
         let client = ScriptedHttpClient::forbidding();
         let clock = TestClock::new();
         let settings = pull_sync_settings();
-        let state = returning_reader_state(&settings);
+        let identity = crate::app::build_identity_app(Arc::new(settings.clone()))
+            .expect("should build identity app");
+        let state = returning_reader_state(&settings, &seeded_ec_id(), identity);
         let mut state = Some(state);
 
         handle_delivery(
@@ -570,7 +580,6 @@ mod tests {
                     &TelemetryQueue::default(),
                     &settings,
                     &client.http_client(),
-                    &clock.monotonic_clock(),
                     &"",
                 ));
             },

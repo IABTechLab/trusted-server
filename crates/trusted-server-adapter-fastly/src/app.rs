@@ -24,15 +24,15 @@
 //! | POST | `/verify-signature` | [`handle_verify_signature`] |
 //! | POST | `/_ts/admin/keys/rotate` | [`handle_rotate_key`] |
 //! | POST | `/_ts/admin/keys/deactivate` | [`handle_deactivate_key`] |
-//! | GET | `/_ts/admin/ec` | [`handle_admin_ec_lookup`] |
-//! | GET | `/_ts/admin/ec/{id}` | [`handle_admin_ec_lookup`] |
-//! | GET | `/_ts/admin/eids` | [`handle_admin_eids_lookup`] |
-//! | POST | `/_ts/api/v1/batch-sync` | [`handle_batch_sync`] |
-//! | GET | `/_ts/api/v1/identify` | [`handle_identify`] |
+//! | GET | `/_ts/admin/ec`, `/_ts/admin/ec/{id}`, `/_ts/admin/eids` | [`IdentityApp::mount`] |
+//! | POST | `/_ts/api/v1/batch-sync` | [`IdentityApp::batch_sync`] |
+//! | GET | `/_ts/api/v1/identify` | [`IdentityApp::identify`] |
 //! | GET | `/_ts/set-tester` | [`handle_set_tester`] |
 //! | GET | `/_ts/clear-tester` | [`handle_clear_tester`] |
-//! | OPTIONS | `/_ts/api/v1/identify` | [`answer_identify_locally`] (CORS preflight) |
+//! | OPTIONS | `/_ts/api/v1/identify` | [`IdentityApp::identify`] (CORS preflight) |
 //! | other | `/_ts/api/v1/identify`, `/_ts/api/v1/batch-sync` | `405` with `Allow` |
+//! | GET, POST | `/_ts/api/v1/ec` | [`IdentityApp::ec_route`] |
+//! | HEAD, OPTIONS, PUT, PATCH, DELETE, TRACE, CONNECT | `/_ts/api/v1/ec` | [`IdentityApp::ec_route`] (`405` with `Allow`) |
 //! | POST | `/auction` | [`handle_auction`] |
 //! | GET | `/first-party/proxy` | [`handle_first_party_proxy`] |
 //! | GET | `/first-party/click` | [`handle_first_party_click`] |
@@ -44,32 +44,30 @@
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | `/` and `/{*rest}` | integration proxy or publisher fallback |
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | named paths above | publisher fallback (legacy parity for non-primary methods; a `/_ts/` path is answered locally) |
 //!
-//! > **Note:** Methods not in the list above (e.g. `TRACE`, `CONNECT`, WebDAV verbs) return a
-//! > router-level 405. Legacy routing proxied *every* method through to the publisher origin.
+//! > **Note:** Methods a path does not claim (for example `TRACE` and `CONNECT` outside the
+//! > paths that list them, or WebDAV verbs) return a router-level 405. Legacy routing proxied
+//! > *every* method through to the publisher origin.
 //! > This is a known intentional restriction of the EdgeZero router; the entry point's
 //! > `finalize` step still adds TS headers to those 405 responses.
 //!
 //! # EC identity lifecycle
 //!
-//! The `EdgeZero` path mirrors the EC identity lifecycle of the legacy
-//! `route_request` (tracked in issue #495):
+//! [`IdentityApp`] owns request preparation, record creation, partner dispatch,
+//! provider decisions and finalization. This adapter supplies platform services
+//! and retains only Fastly's response-delivery bridge:
 //!
-//! - [`build_ec_request_state`] runs before every dispatched route (except
-//!   batch-sync, which uses Bearer auth, and the read-only admin diagnostics)
-//!   and reproduces the legacy
-//!   pre-routing prelude: device signals, bot gate, `ts-eids`/`sharedid`
-//!   cookie capture, geo lookup, [`EcContext`] creation, and KV-graph gating.
-//! - `handle_auction` and integration proxy dispatch receive the same
-//!   [`EcContext`], [`KvIdentityGraph`], and [`PartnerRegistry`] inputs as
-//!   legacy; the publisher fallback generates EC IDs for browser navigations.
-//! - Handlers attach an [`EcFinalizeState`] to the response via extensions;
-//!   the entry point's `finalize` step pops it and runs `ec_finalize_response`,
-//!   and post-delivery work runs pull sync once the response is delivered.
+//! - [`build_ec_request_state`] delegates consent, device metadata and cookie
+//!   capture to the core app. Missing JA4 does not block identity creation.
+//! - Auction and publisher handlers share the request-local [`EcContext`] and
+//!   the app's one record service. Core classifies eligible GET navigations.
+//! - Routed responses carry [`EcFinalizeState`] to the entry point, which calls
+//!   [`IdentityApp::finalize`] before delivery. Post-delivery work delegates
+//!   provider and pull-sync decisions to the same app.
 //!
 //! ## Intentional deviations from legacy
 //!
 //! - **401 auth challenges**: [`AuthMiddleware`] short-circuits before the
-//!   handler runs, so no EC state is built and `ec_finalize_response` does not
+//!   handler runs, so no EC state is built and shared identity finalization does not
 //!   run on these responses. Legacy ran EC finalization on its own auth
 //!   challenges. Like the 401 geo-skip, this is privacy-conservative: no EC
 //!   cookies are issued to unauthenticated callers.
@@ -84,15 +82,18 @@
 //!
 //! [`assemble_app`] and [`Hooks::routes`] return a settings or state failure
 //! as the [`EdgeError`] from [`startup_error`], and [`App::from_router`]
-//! returns a `configure` failure. The entry point answers either with
-//! `EdgeZero`'s assembly-error response, which carries no TS headers, and
-//! retains nothing, so the next request retries.
+//! returns a `configure` failure. The entry point retains nothing, so the next
+//! request retries. Whatever the error's status, it answers `GET` and `HEAD`
+//! `/ready` and every publisher fallback method with the fixed unavailable
+//! response from [`trusted_server_core::health`]; other methods get
+//! `EdgeZero`'s assembly-error response. Neither carries runtime or geo
+//! headers, and only the fixed response carries the compiled TS version.
+//! Liveness answers before assembly, so it stays `200`.
 
-use std::cell::RefCell;
 use std::fmt;
-use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::ec_record_store::open_ec_records;
 use crate::rate_limiter::{FastlyRateLimiter, RATE_COUNTER_NAME};
 use edgezero_adapter_fastly::FASTLY_PLATFORM;
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
@@ -103,36 +104,33 @@ use edgezero_core::http::{
 };
 use edgezero_core::manifest::ResolvedLoggingConfig;
 use edgezero_core::outbound::ResponseDecoding;
-use edgezero_core::router::RouterService;
-use error_stack::{Report, ResultExt as _};
-use trusted_server_core::auction::endpoints::handle_auction;
+use edgezero_core::router::{RouterBuilder, RouterService};
+use error_stack::Report;
+use trusted_server_core::auction::endpoints::{AuctionIdentity, handle_auction};
 use trusted_server_core::auction::plan::validate_fastly_backend_bound;
 use trusted_server_core::auction::{
     AuctionOrchestrator, build_orchestrator_with_plan, compile_auction_plan,
 };
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::DEFAULT_SECRET_STORE_ID;
-use trusted_server_core::constants::{COOKIE_SHAREDID, COOKIE_TS_EIDS, ENV_FASTLY_SERVICE_VERSION};
-use trusted_server_core::ec::admin::{
-    deny_admin_diagnostic_fallback, handle_admin_ec_lookup, handle_admin_eids_lookup,
+use trusted_server_core::constants::ENV_FASTLY_SERVICE_VERSION;
+use trusted_server_core::ec::EcContext;
+use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
+pub(crate) use trusted_server_core::ec::app::AfterResponseLookups;
+#[cfg(test)]
+use trusted_server_core::ec::app::joined_cookie_header;
+use trusted_server_core::ec::app::{
+    IdentityApp, IdentityPlatform, IdentityProviders, PageIdentityDispatch,
 };
-use trusted_server_core::ec::batch_sync::{answer_batch_sync_locally, handle_batch_sync};
-use trusted_server_core::ec::consent::ec_consent_withdrawn;
-use trusted_server_core::ec::coordinator::transport::{InFlightLookups, OutboundLookupTransport};
-use trusted_server_core::ec::coordinator::{
-    IdentityCoordinator as _, LookupContext, PendingLookups, ProviderCoordinator,
-};
-use trusted_server_core::ec::device::DeviceSignals;
-use trusted_server_core::ec::eid_types::UnixSeconds;
-use trusted_server_core::ec::identify::{answer_identify_locally, handle_identify};
 use trusted_server_core::ec::kv::KvIdentityGraph;
+use trusted_server_core::ec::kv_backend::EcKvStore;
 use trusted_server_core::ec::page_load::NavigationPermit;
-use trusted_server_core::ec::provider::ClientSignals;
-use trusted_server_core::ec::registry::PartnerRegistry;
-use trusted_server_core::ec::{EcContext, EcKvSnapshot, EidSyncSource};
+use trusted_server_core::ec::record_backend::{EcRecordLayout, LazyRecordEcKvStore};
+use trusted_server_core::ec::sharedid::SharedIdRequest;
+use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
 use trusted_server_core::edge_app::install_edge_policies;
 use trusted_server_core::error::{TrustedServerError, http_error, startup_error};
-use trusted_server_core::http_util::is_navigation_request;
+use trusted_server_core::health::{ProbePreDispatchHook, StartupState};
 use trusted_server_core::integrations::{
     IntegrationRegistry, ProxyDispatchInput, RequestFilterEffects, RequestFilterRegistryInput,
     RequestFilterRegistryOutcome,
@@ -149,6 +147,7 @@ use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
     handle_page_bids, handle_publisher_request, handle_tsjs_dynamic, page_bids_preflight_denied,
     publisher_owner_error, publisher_response_into_streaming_response,
+    reaches_trusted_server_namespace,
 };
 use trusted_server_core::request_signing::{
     handle_deactivate_key, handle_rotate_key, handle_trusted_server_discovery,
@@ -158,9 +157,6 @@ use trusted_server_core::settings::{ProxyAssetRoute, Settings};
 use trusted_server_core::settings_data::{DEFAULT_CONFIG_STORE_ID, get_settings_from_config_store};
 use trusted_server_core::tester_cookie::{handle_clear_tester, handle_set_tester};
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
-use trusted_server_identity_providers::{
-    build_after_response_coordinator, build_coordinator_with, partner_registry,
-};
 
 use crate::middleware::{
     AuthMiddleware, FinalizeResponseMiddleware, version_synthesized_headers,
@@ -212,19 +208,10 @@ pub(crate) struct AppState {
     pub(crate) orchestrator: Arc<AuctionOrchestrator>,
     pub(crate) registry: Arc<IntegrationRegistry>,
     pub(crate) default_kv_store: Arc<dyn PlatformKvStore>,
-    /// Partner registry, built with the state.
-    pub(crate) partner_registry: Arc<PartnerRegistry>,
-    /// Coordinator for providers collected before the response, if any.
-    pub(crate) page_identity: Option<Arc<ProviderCoordinator>>,
-    /// Coordinator for providers collected after the response, if any.
-    pub(crate) after_response_identity: Option<Arc<ProviderCoordinator>>,
-}
-
-impl AppState {
-    /// Returns the partner registry.
-    pub(crate) fn partner_registry(&self) -> Arc<PartnerRegistry> {
-        Arc::clone(&self.partner_registry)
-    }
+    /// Identity state (partner registry, identity-provider coordinators, EC
+    /// record store, rate limiter) built once and shared by every identity
+    /// route and EC finalization.
+    pub(crate) identity: Arc<IdentityApp>,
 }
 
 pub(crate) fn load_settings_from_config_store(
@@ -240,8 +227,9 @@ pub(crate) fn load_settings_from_config_store(
 }
 
 pub(crate) fn build_state_from_settings(
-    settings: Settings,
+    mut settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
+    settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     validate_fastly_backend_bound(&plan)?;
     // Each request's synthesized set leaves these entries out at debug, so
@@ -251,31 +239,81 @@ pub(crate) fn build_state_from_settings(
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
     let default_kv_store = Arc::new(UnavailableKvStore) as Arc<dyn PlatformKvStore>;
-
-    // A provider that cannot run must stop startup: skipping it would quietly
-    // hand its sources back to browser ingest.
-    let partner_registry = Arc::new(partner_registry(&settings.ec)?);
-    let page_identity = build_coordinator_with(&settings, Arc::clone(&partner_registry))
-        .change_context(TrustedServerError::Configuration {
-            message: "identity provider configuration is invalid".to_owned(),
-        })?
-        .map(Arc::new);
-    let after_response_identity =
-        build_after_response_coordinator(&settings, Arc::clone(&partner_registry))
-            .change_context(TrustedServerError::Configuration {
-                message: "identity provider configuration is invalid".to_owned(),
-            })?
-            .map(Arc::new);
+    let settings = Arc::new(settings);
+    let identity = build_identity_app(Arc::clone(&settings))?;
+    let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
-        settings: Arc::new(settings),
+        settings,
         orchestrator: Arc::new(orchestrator),
         registry: Arc::new(registry),
         default_kv_store,
-        partner_registry,
-        page_identity,
-        after_response_identity,
+        identity,
     }))
+}
+
+/// Builds the core identity app with Fastly's EC record store, Edge Rate
+/// Limiting counter and identity providers.
+///
+/// # Errors
+///
+/// Returns [`TrustedServerError::Configuration`] when the partner
+/// configuration cannot build a partner registry, or when an identity
+/// provider cannot run.
+pub(crate) fn build_identity_app(
+    settings: Arc<Settings>,
+) -> Result<Arc<IdentityApp>, Report<TrustedServerError>> {
+    let providers = trusted_server_identity_providers::identity_providers(&settings)?;
+    identity_app_with_providers(settings, providers)
+}
+
+/// Builds the core identity app with Fastly's EC record store and Edge Rate
+/// Limiting counter around already built identity `providers`.
+///
+/// # Errors
+///
+/// Returns the errors of [`IdentityApp::build`].
+fn identity_app_with_providers(
+    settings: Arc<Settings>,
+    providers: IdentityProviders,
+) -> Result<Arc<IdentityApp>, Report<TrustedServerError>> {
+    let record_store = open_identity_record_store(&settings)?;
+    IdentityApp::build(
+        settings,
+        IdentityPlatform {
+            record_store,
+            rate_limiter: Some(Arc::new(FastlyRateLimiter::new(RATE_COUNTER_NAME))),
+            providers: Some(providers),
+        },
+    )
+}
+
+/// Selects the EC record store `ec.storage` (or the legacy `ec.ec_store`)
+/// names, held once per sandbox.
+///
+/// The Fastly binding is opened on the first EC operation, not here, so a
+/// missing or failing store fails only EC work rather than every route.
+///
+/// # Errors
+///
+/// Returns a configuration error for an invalid selection.
+pub(crate) fn open_identity_record_store(
+    settings: &Settings,
+) -> Result<Option<Arc<dyn EcKvStore + Send + Sync>>, Report<TrustedServerError>> {
+    let store_id = match settings.ec.resolve_storage(EcRuntime::Fastly)? {
+        None => return Ok(None),
+        Some(EcStorageSelection::Fastly(id) | EcStorageSelection::Records(id)) => id,
+    };
+    // Conformance substitutes one inspectable store for every identity path.
+    #[cfg(test)]
+    if let Some(store) = crate::identity_conformance::fixture_store(store_id) {
+        return Ok(Some(store));
+    }
+    let name = store_id.to_owned();
+    Ok(Some(Arc::new(LazyRecordEcKvStore::new(
+        store_id.to_owned(),
+        Box::new(move |layout| open_ec_records(&name, layout)),
+    ))))
 }
 
 // ---------------------------------------------------------------------------
@@ -360,7 +398,8 @@ fn build_per_request_services(
         .build())
 }
 
-fn publisher_fallback_methods() -> [Method; 7] {
+/// Returns the methods supported by publisher fallback and startup responses.
+pub(super) fn publisher_fallback_methods() -> [Method; 7] {
     [
         Method::GET,
         Method::POST,
@@ -384,161 +423,56 @@ fn uses_dynamic_tsjs_fallback(method: &Method, path: &str) -> bool {
 /// response extensions.
 ///
 /// The entry point's `finalize` step pops this from the routed response and
-/// runs [`trusted_server_core::ec::finalize::ec_finalize_response`], and
+/// runs [`IdentityApp::finalize`], and
 /// post-delivery work runs pull sync from it, the same EC response lifecycle
 /// the legacy path drives through `RouteResult`.
 #[derive(Clone)]
 pub(crate) struct EcFinalizeState {
     pub(crate) ec_context: EcContext,
-    /// Whether EC finalization may write to the KV identity graph.
-    /// `KvIdentityGraph` wraps a non-`Sync` `dyn EcKvStore` and cannot ride
-    /// in response extensions, so the entry point rebuilds the graph from
-    /// settings when this is set.
+    /// Whether EC finalization may write to the KV identity graph, which the
+    /// entry point takes from the identity app built once per sandbox.
     pub(crate) use_finalize_kv: bool,
     pub(crate) eids_cookie: Option<String>,
-    pub(crate) sharedid_cookie: Option<String>,
-    pub(crate) is_real_browser: bool,
-}
-
-/// Identity lookups dispatched for this navigation, collected before finalize.
-pub(crate) struct IdentityLookups {
-    pub(crate) coordinator: Arc<ProviderCoordinator>,
-    pub(crate) transport: OutboundLookupTransport,
-    pub(crate) pending: PendingLookups<InFlightLookups>,
-}
-
-/// What a navigation's after-response identity lookups need once the response
-/// has been sent.
-///
-/// The router owns the request, so the request signals the providers read are
-/// copied here. The lookups are dispatched only after the response, so they
-/// never delay the page.
-pub(crate) struct AfterResponseLookups {
-    pub(crate) coordinator: Arc<ProviderCoordinator>,
-    pub(crate) ec_id: String,
-    pub(crate) client_ip: Option<IpAddr>,
-    pub(crate) user_agent: Option<String>,
-}
-
-/// Identity work a navigation hands to the entry point.
-///
-/// An in-flight `EdgeZero` batch is not `Send`, so it cannot ride in response
-/// extensions with [`EcFinalizeState`], and `EdgeZero` offers no other
-/// request-scoped slot that both the handler and `finalize` reach. The work
-/// travels through one request-local slot instead: the entry point clears it
-/// before sending the request and `finalize` takes it. The batch stays bound to
-/// the serving callback's outbound scope, which outlives `finalize`.
-#[derive(Default)]
-pub(crate) struct NavigationLookups {
-    /// Page-phase lookups, collected before EC finalization.
-    pub(crate) page: Option<IdentityLookups>,
-    /// After-response lookups, dispatched once the response has been sent.
+    pub(crate) sharedid: SharedIdRequest,
+    /// After-response identity work this navigation hands to post-delivery.
     pub(crate) after_response: Option<AfterResponseLookups>,
 }
 
-thread_local! {
-    static NAVIGATION_LOOKUPS: RefCell<NavigationLookups> = RefCell::new(NavigationLookups::default());
-}
+/// EC-route state already finalized by core, retained only for committed delivery.
+#[derive(Clone)]
+pub(crate) struct FinalizedEcRoute(pub(crate) EcFinalizeState);
 
-/// Takes the identity work stored for the current request.
-///
-/// The entry point calls this before routing (discarding anything a prior
-/// request left behind) and after the router returns.
-pub(crate) fn take_navigation_lookups() -> NavigationLookups {
-    NAVIGATION_LOOKUPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
-}
-
-/// Request signals lent to identity providers.
-struct ProviderRequestSignals<'a> {
-    client_ip: Option<IpAddr>,
-    user_agent: Option<&'a str>,
-}
-
-impl<'a> ProviderRequestSignals<'a> {
-    fn read(req: &'a Request, services: &RuntimeServices) -> Self {
-        Self {
-            // The trusted raw address: `EcContext::client_ip` is the
-            // normalized EC-hash input, which drops IPv6 separators.
-            client_ip: services.client_info().client_ip,
-            user_agent: req
-                .headers()
-                .get(header::USER_AGENT)
-                .and_then(|value| value.to_str().ok()),
-        }
-    }
-}
-
-/// Captures the request signals for after-response identity lookups on a
-/// permitted publisher navigation.
-///
-/// Returns `None` when no after-response provider is enabled, the request has
-/// no EC, or the identity graph is unavailable.
 fn prepare_after_response_lookups(
     state: &AppState,
     services: &RuntimeServices,
     req: &Request,
     ec: &EcRequestState,
 ) -> Option<AfterResponseLookups> {
-    let coordinator = Arc::clone(state.after_response_identity.as_ref()?);
-    ec.kv_graph.as_ref()?;
-    let ec_id = ec.ec_context.ec_value()?.to_owned();
-    let signals = ProviderRequestSignals::read(req, services);
-    Some(AfterResponseLookups {
-        coordinator,
-        ec_id,
-        client_ip: signals.client_ip,
-        user_agent: signals.user_agent.map(str::to_owned),
-    })
+    state.identity.prepare_after_response_lookups(
+        services,
+        req,
+        &ec.ec_context,
+        ec.kv_graph.as_ref(),
+        ec.is_real_browser,
+    )
 }
 
-/// Starts identity-provider lookups for a permitted publisher navigation.
-///
-/// Returns `None` when no provider is enabled, the request has no EC, or the
-/// identity graph is unavailable. For an EC minted on this request only
-/// providers that do not send the EC ID are dispatched, against the row this
-/// navigation will create.
-async fn dispatch_identity_lookups(
+async fn prepare_identity_lookups(
     state: &AppState,
     services: &RuntimeServices,
     req: &Request,
     ec: &mut EcRequestState,
-) -> Option<IdentityLookups> {
-    let coordinator = Arc::clone(state.page_identity.as_ref()?);
-    let graph = ec.kv_graph.as_ref()?;
-    let ec_id = ec.ec_context.ec_value()?.to_owned();
-    if matches!(ec.ec_context.kv_snapshot(), EcKvSnapshot::NotRead) {
-        let snapshot = graph.load_snapshot(&ec_id).await;
-        ec.ec_context.set_kv_snapshot(snapshot);
-    }
-    // The request's own client: the batch it starts is bound to the serving
-    // callback, so it stays in flight until `finalize` collects it.
-    let transport = OutboundLookupTransport::for_services(services);
-    let limiter = FastlyRateLimiter::new(RATE_COUNTER_NAME);
-    let signals = ProviderRequestSignals::read(req, services);
-    let now = trusted_server_core::ec::current_timestamp();
-    let pending = coordinator
-        .dispatch(
-            &transport,
-            &LookupContext {
-                ec_id: &ec_id,
-                snapshot: ec.ec_context.kv_snapshot(),
-                minted_entry: ec.ec_context.pending_entry(),
-                consent: ec.ec_context.consent(),
-                client: ClientSignals {
-                    ip: signals.client_ip,
-                    user_agent: signals.user_agent,
-                },
-                publisher_domain: &state.settings.publisher.domain,
-                rate_limiter: &limiter,
-                now: UnixSeconds::new(now),
-            },
-        )
-        .await;
-    Some(IdentityLookups {
-        coordinator,
-        transport,
-        pending,
-    })
+) -> Option<PageIdentityDispatch> {
+    state
+        .identity
+        .prepare_identity_lookups(services, req, &mut ec.ec_context, ec.kv_graph.as_ref())
+        .await
+}
+
+fn apply_cookie_opt_outs(state: &AppState, req: &Request, ec: &mut EcRequestState) {
+    state
+        .identity
+        .apply_cookie_opt_outs(req, &mut ec.ec_context);
 }
 
 /// Per-request EC identity state built before dispatch, mirroring the
@@ -548,9 +482,11 @@ async fn dispatch_identity_lookups(
 struct EcRequestState {
     ec_context: EcContext,
     kv_graph: Option<KvIdentityGraph>,
-    finalize_kv_graph: Option<KvIdentityGraph>,
+    use_finalize_kv: bool,
     eids_cookie: Option<String>,
-    sharedid_cookie: Option<String>,
+    sharedid: SharedIdRequest,
+    /// After-response identity work captured on a publisher navigation.
+    after_response: Option<AfterResponseLookups>,
     is_real_browser: bool,
     /// Geo lookup result reused by the pre-route request-filter step so it does
     /// not repeat the lookup the legacy path also shares between EC setup and
@@ -567,113 +503,48 @@ impl EcRequestState {
     fn into_finalize_state(self) -> EcFinalizeState {
         EcFinalizeState {
             ec_context: self.ec_context,
-            use_finalize_kv: self.finalize_kv_graph.is_some(),
+            use_finalize_kv: self.use_finalize_kv,
             eids_cookie: self.eids_cookie,
-            sharedid_cookie: self.sharedid_cookie,
-            is_real_browser: self.is_real_browser,
+            sharedid: self.sharedid,
+            after_response: self.after_response,
         }
     }
-}
-
-/// Derives device signals from the request's `User-Agent` header.
-///
-/// Used as the fallback when no entry-point-captured [`DeviceSignals`] are
-/// present in the request extensions (see [`device_signals_for`]). TLS and H2
-/// fingerprints cannot be reconstructed from the `EdgeZero` request, so this
-/// fallback is UA-only — matching the signals the legacy path effectively had
-/// after request conversion.
-fn derive_request_device_signals(req: &Request) -> DeviceSignals {
-    let user_agent = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    DeviceSignals::derive(user_agent, None, None)
-}
-
-/// Returns the device signals for an `EdgeZero` request.
-///
-/// The entry point derives [`DeviceSignals`] from the original `FastlyRequest`
-/// — the only place Fastly's TLS JA4 and HTTP/2 fingerprint accessors return
-/// real values — and stores them in the request extensions. Reading them back
-/// here preserves the bot gate's browser classification, which the `EdgeZero`
-/// request cannot expose on its own. Falls back to UA-only
-/// [`derive_request_device_signals`] when the extension is absent (e.g. in
-/// tests that dispatch without the entry point).
-fn device_signals_for(req: &Request) -> DeviceSignals {
-    req.extensions()
-        .get::<DeviceSignals>()
-        .cloned()
-        .unwrap_or_else(|| derive_request_device_signals(req))
 }
 
 /// Builds the per-request EC state, mirroring the pre-routing prelude of the
 /// legacy `route_request` step by step.
 fn build_ec_request_state(
-    settings: &Settings,
+    identity: &IdentityApp,
     services: &RuntimeServices,
     req: &Request,
 ) -> EcRequestState {
-    let device_signals = device_signals_for(req);
-    let is_real_browser = device_signals.looks_like_browser();
-    if !is_real_browser {
-        log::info!(
-            "Bot gate: blocking EC operations (ja4={:?}, platform={:?}, is_mobile={})",
-            device_signals.ja4_class,
-            device_signals.platform_class,
-            device_signals.is_mobile,
-        );
-    }
-
-    let eids_cookie = crate::extract_cookie_value(req, COOKIE_TS_EIDS);
-    let sharedid_cookie = crate::extract_cookie_value(req, COOKIE_SHAREDID);
-
-    let geo_info = services
-        .geo()
-        .lookup(services.client_info().client_ip)
-        .unwrap_or_else(|e| {
-            log::warn!("geo lookup failed during EC setup: {e}");
-            None
-        });
-
-    let (ec_context, setup_error) =
-        match EcContext::read_from_request_with_geo(settings, req, services, geo_info.as_ref()) {
-            Ok(mut context) => {
-                context.set_device_signals(device_signals);
-                // Orphan-recovery eligibility is intentionally left false here.
-                // Authorizing it during generic pre-routing would let named
-                // routes and request-filter short circuits (e.g. a DataDome
-                // challenge) reach EC finalization and rotate an identity off a
-                // non-publisher response. It is granted only inside the
-                // publisher fallback, after filters pass and the origin start
-                // succeeds — see `dispatch_fallback`.
-                (context, None)
+    match identity.read_request(services, req) {
+        Ok(request) => {
+            let geo_info = request.context.geo_info().cloned();
+            let use_finalize_kv = request.store_writes_allowed();
+            EcRequestState {
+                ec_context: request.context,
+                kv_graph: request.graph,
+                use_finalize_kv,
+                eids_cookie: request.eids_cookie,
+                sharedid: request.sharedid,
+                after_response: None,
+                is_real_browser: request.creation_allowed,
+                geo_info,
+                setup_error: None,
             }
-            Err(report) => (EcContext::default(), Some(report)),
-        };
-
-    // Bot gate: suppress KV-backed EC writes for unrecognized clients, except
-    // consent withdrawals. Revocations keep the write path so tombstones stay
-    // authoritative even for privacy-extension-heavy clients.
-    let kv_graph = crate::maybe_identity_graph(settings);
-    let finalize_kv_graph = if setup_error.is_none()
-        && (is_real_browser || ec_consent_withdrawn(ec_context.consent()))
-    {
-        kv_graph.clone()
-    } else {
-        None
-    };
-    let kv_graph = if is_real_browser { kv_graph } else { None };
-
-    EcRequestState {
-        ec_context,
-        kv_graph,
-        finalize_kv_graph,
-        eids_cookie,
-        sharedid_cookie,
-        is_real_browser,
-        geo_info,
-        setup_error,
+        }
+        Err(error) => EcRequestState {
+            ec_context: EcContext::default(),
+            kv_graph: None,
+            use_finalize_kv: false,
+            eids_cookie: None,
+            sharedid: SharedIdRequest::default(),
+            after_response: None,
+            is_real_browser: false,
+            geo_info: None,
+            setup_error: Some(error),
+        },
     }
 }
 
@@ -698,7 +569,7 @@ enum PreRoute {
 /// Mirrors the legacy `route_request` ordering: filters run after auth
 /// (`AuthMiddleware` on this path) and before route matching. Request header
 /// mutations are applied to `req` so the routed handler observes them; response
-/// effects are returned for the entry point to apply after EC finalization. A
+/// effects are returned for the entry point to apply before EC finalization. A
 /// filter that responds (e.g. a `DataDome` challenge) short-circuits routing.
 async fn run_pre_route_filters(
     state: &AppState,
@@ -728,19 +599,42 @@ async fn run_pre_route_filters(
     }
 }
 
+/// Attaches non-empty request-filter response effects for the entry point to
+/// settle.
+fn attach_filter_effects(response: &mut Response, effects: RequestFilterEffects) {
+    if !effects.response_headers.is_empty() {
+        response.extensions_mut().insert(effects);
+    }
+}
+
+/// Runs the integration request filters for the EC route, which creates
+/// identities outside the named-route dispatch.
+async fn run_ec_route_filters(
+    state: &AppState,
+    services: &RuntimeServices,
+    req: &mut Request,
+) -> PreRoute {
+    let geo_info = services
+        .geo()
+        .lookup(services.client_info().client_ip)
+        .unwrap_or_else(|error| {
+            log::warn!("EC route geo lookup fails: {error}");
+            None
+        });
+    run_pre_route_filters(state, services, req, geo_info.as_ref()).await
+}
+
 /// Attaches the EC finalize state and any non-empty request-filter response
 /// effects to a dispatched response via extensions, so the entry point's
-/// `finalize` step can run EC finalization and apply the filter effects after it
-/// (legacy ordering).
+/// `finalize` step can settle filter effects before EC eligibility and retain
+/// their provenance through core finalization.
 fn attach_dispatch_extensions(
     mut response: Response,
     ec: EcRequestState,
     effects: RequestFilterEffects,
 ) -> Response {
     response.extensions_mut().insert(ec.into_finalize_state());
-    if !effects.response_headers.is_empty() {
-        response.extensions_mut().insert(effects);
-    }
+    attach_filter_effects(&mut response, effects);
     response
 }
 
@@ -751,6 +645,12 @@ async fn execute_named(
 ) -> Result<Response, EdgeError> {
     let services = build_per_request_services(&state, &ctx)?;
     let mut req = ctx.into_request()?;
+    if matches!(handler, NamedRouteHandler::ConsentUpdate) {
+        req = match IdentityApp::prepare_consent_update(&services, req).await {
+            Ok(req) => req,
+            Err(response) => return Ok(*response),
+        };
+    }
 
     // S2S batch sync uses Bearer auth (not EC cookies), so it skips EC
     // context creation entirely — mirroring the dedicated early arm in the
@@ -774,29 +674,6 @@ async fn execute_named(
         return Ok(response);
     }
 
-    // These diagnostics are read-only. Running the normal EC lifecycle would
-    // attach finalization state and could ingest request cookies into KV after
-    // the handler returns, violating that contract.
-    if matches!(
-        handler,
-        NamedRouteHandler::AdminEcLookup | NamedRouteHandler::AdminEidsLookup
-    ) {
-        let registry = state.partner_registry();
-        let response = match handler {
-            NamedRouteHandler::AdminEcLookup => {
-                // Deliberately do not use an EC request-state graph: that
-                // copy is bot-gated, while operators use curl for this
-                // authenticated diagnostic.
-                let kv = crate::maybe_identity_graph(&state.settings);
-                handle_admin_ec_lookup(kv.as_ref(), &registry, &req).await
-            }
-            NamedRouteHandler::AdminEidsLookup => handle_admin_eids_lookup(&registry, &req),
-            _ => unreachable!("admin diagnostics should use early dispatch"),
-        }
-        .unwrap_or_else(|error| http_error(&error));
-        return Ok(response);
-    }
-
     if let Err(report) = trusted_server_core::integrations::gpt_diagnostics::prepare_request(
         &state.settings,
         &mut req,
@@ -804,7 +681,8 @@ async fn execute_named(
         return Ok(http_error(&report));
     }
 
-    let mut ec = build_ec_request_state(&state.settings, &services, &req);
+    let mut ec = build_ec_request_state(&state.identity, &services, &req);
+    apply_cookie_opt_outs(&state, &req, &mut ec);
     // EcContext creation errors short-circuit before filters, mirroring legacy:
     // the legacy path returns its error response before running filter_request.
     if let Some(report) = ec.setup_error.take() {
@@ -848,9 +726,6 @@ async fn run_named_route(
         NamedRouteHandler::DeactivateKey => {
             handle_deactivate_key(&state.settings, services, req).await
         }
-        NamedRouteHandler::AdminEcLookup | NamedRouteHandler::AdminEidsLookup => {
-            unreachable!("admin diagnostics should be handled before EC setup")
-        }
         NamedRouteHandler::AdminCachePurge => {
             unreachable!("cache purge should be handled before EC setup")
         }
@@ -859,37 +734,31 @@ async fn run_named_route(
             // Dispatched by execute_named before EC state is built.
             unreachable!("batch-sync should be handled by run_batch_sync")
         }
-        NamedRouteHandler::Identify => {
-            let identity_graph = crate::maybe_identity_graph(&state.settings)
-                .filter(|_| req.method() == Method::GET);
-            let Some(kv) = identity_graph else {
-                return answer_identify_locally(&state.settings, &req);
-            };
-            let partner_registry = state.partner_registry();
-            handle_identify(
-                &state.settings,
-                &kv,
-                &partner_registry,
-                &req,
-                &ec.ec_context,
-            )
-            .await
-        }
+        NamedRouteHandler::Identify => state.identity.identify_context(&req, &ec.ec_context).await,
+        NamedRouteHandler::ConsentUpdate => Ok(state.identity.consent_update(&req)),
         NamedRouteHandler::SetTester => handle_set_tester(&state.settings),
         NamedRouteHandler::ClearTester => handle_clear_tester(&state.settings),
         NamedRouteHandler::Auction => {
-            ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
-            let partner_registry = state.partner_registry();
-            let registry_ref = if partner_registry.is_empty() {
-                None
+            // A turned-off `/auction` serves no auction: `handle_auction` answers
+            // it with the turned-off `404`, so it needs no partner registry.
+            // Body EIDs are saved by the endpoint itself; finalization ingests
+            // no EID cookies for `/auction`.
+            let registry_ref = if state.orchestrator.is_enabled() {
+                Some(state.identity.partners().as_ref())
             } else {
-                Some(&*partner_registry)
-            };
+                None
+            }
+            .filter(|registry| !registry.is_empty());
+            // A refused client keeps the record service, so bidders still
+            // receive only an EC with a consented row, but never writes.
             handle_auction(
                 &state.settings,
                 &state.orchestrator,
-                ec.kv_graph.as_ref(),
-                registry_ref,
+                AuctionIdentity {
+                    graph: ec.kv_graph.as_ref(),
+                    registry: registry_ref,
+                    persist_body: ec.is_real_browser,
+                },
                 &mut ec.ec_context,
                 services,
                 req,
@@ -903,11 +772,11 @@ async fn run_named_route(
             if req.method() == Method::OPTIONS {
                 return Ok(page_bids_preflight_denied());
             }
-            let partner_registry = state.partner_registry();
+            let partner_registry = state.identity.partners().as_ref();
             let registry_ref = if partner_registry.is_empty() {
                 None
             } else {
-                Some(&*partner_registry)
+                Some(partner_registry)
             };
             let auction = AuctionDispatch {
                 integration_registry: &state.registry,
@@ -926,10 +795,10 @@ async fn run_named_route(
             .await
         }
         NamedRouteHandler::FirstPartyProxy => {
-            handle_first_party_proxy(&state.settings, services, req).await
+            handle_first_party_proxy(&state.settings, services, &ec.ec_context, req).await
         }
         NamedRouteHandler::FirstPartyClick => {
-            handle_first_party_click(&state.settings, services, req).await
+            handle_first_party_click(&state.settings, services, &ec.ec_context, req).await
         }
         NamedRouteHandler::FirstPartySign => {
             handle_first_party_proxy_sign(&state.settings, services, req).await
@@ -944,33 +813,7 @@ async fn run_named_route(
 /// graph + partner registry + rate limiter, with a default EC context for
 /// response finalization.
 async fn run_batch_sync(state: &AppState, req: Request) -> Response {
-    let device_signals = device_signals_for(&req);
-    let is_real_browser = device_signals.looks_like_browser();
-    let eids_cookie = crate::extract_cookie_value(&req, COOKIE_TS_EIDS);
-    let sharedid_cookie = crate::extract_cookie_value(&req, COOKIE_SHAREDID);
-
-    let identity_graph =
-        crate::maybe_identity_graph(&state.settings).filter(|_| req.method() == Method::POST);
-    let mut response = match identity_graph {
-        None => answer_batch_sync_locally(&req),
-        Some(kv) => {
-            let partner_registry = state.partner_registry();
-            let limiter = FastlyRateLimiter::new(RATE_COUNTER_NAME);
-            handle_batch_sync(&kv, &partner_registry, &limiter, req)
-                .await
-                .unwrap_or_else(|e| http_error(&e))
-        }
-    };
-    // Legacy parity: batch-sync responses still pass through
-    // ec_finalize_response with a default EC context and no finalize KV graph.
-    response.extensions_mut().insert(EcFinalizeState {
-        ec_context: EcContext::default(),
-        use_finalize_kv: false,
-        eids_cookie,
-        sharedid_cookie,
-        is_real_browser,
-    });
-    response
+    state.identity.batch_sync(req).await
 }
 
 async fn execute_fallback(
@@ -1001,7 +844,8 @@ async fn dispatch_fallback(
         return http_error(&report);
     }
 
-    let mut ec = build_ec_request_state(&state.settings, services, &req);
+    let mut ec = build_ec_request_state(&state.identity, services, &req);
+    apply_cookie_opt_outs(state, &req, &mut ec);
     if let Some(report) = ec.setup_error.take() {
         let response = http_error(&report);
         return attach_dispatch_extensions(response, ec, RequestFilterEffects::default());
@@ -1017,6 +861,9 @@ async fn dispatch_fallback(
         PreRoute::Continue { effects } => effects,
     };
 
+    // Page-phase identity lookups a publisher navigation dispatches, collected
+    // below once the response status is known.
+    let mut page_lookups = None;
     let result = if uses_dynamic_tsjs_fallback(&method, &path) {
         handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SurrogateControl)
     } else if state.registry.has_route(&method, &path) {
@@ -1051,48 +898,29 @@ async fn dispatch_fallback(
             return dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
         }
 
-        // Generate an EC ID if needed — mirrors the legacy catch-all arm.
-        // Only for document navigations by recognised browsers; subresource
-        // requests may lack consent signals such as Sec-GPC.
-        let is_navigation = is_navigation_request(&req);
-        let mut has_permit = false;
-        if is_navigation {
-            ec.ec_context.set_eid_sync_source(EidSyncSource::Navigation);
-            // The page-load write permit uses the stricter Fetch Metadata test
-            // (spec §3.1); requests without it never write KV.
-            if let Some(permit) = NavigationPermit::classify(&req) {
-                ec.ec_context.set_navigation_permit(permit);
-                has_permit = true;
-            }
+        // An unrouted path in the Trusted Server namespace is answered locally
+        // below and is no page load, so it gets no identity work.
+        if !reaches_trusted_server_namespace(&path) {
+            state
+                .identity
+                .prepare_navigation(&mut ec.ec_context, &req, ec.is_real_browser)
+                .await;
         }
-        let is_publisher_navigation = ec.is_real_browser && is_navigation;
-        // A new EC is minted only when this request may also write its row,
-        // so a client without Fetch Metadata never receives a throwaway EC.
-        if is_publisher_navigation
-            && has_permit
-            && let Err(err) = ec
-                .ec_context
-                .generate_if_needed(&state.settings, ec.kv_graph.as_ref())
-                .await
-        {
-            log::warn!("EC generation failed for publisher proxy: {err:?}");
-        }
+        let is_publisher_navigation = ec.is_real_browser && ec.ec_context.has_navigation_permit();
 
-        // Identity lookups start before the origin fetch so they overlap it;
-        // the entry point collects them before EC finalization.
-        if is_publisher_navigation
-            && has_permit
-            && let Some(lookups) = dispatch_identity_lookups(state, services, &req, &mut ec).await
-        {
-            NAVIGATION_LOOKUPS.with(|slot| slot.borrow_mut().page = Some(lookups));
-        }
+        // Identity lookups run beside the origin fetch, joined with it below;
+        // they are collected once the response status is known, before EC
+        // finalization. A hashed-email status call (spec §8.7) precedes them
+        // inside that join, so it never delays the origin fetch.
+        let page_identity = if is_publisher_navigation {
+            prepare_identity_lookups(state, services, &req, &mut ec).await
+        } else {
+            None
+        };
         // After-response providers only capture request signals here; they
         // are built and dispatched once the response has been sent.
-        if is_publisher_navigation
-            && has_permit
-            && let Some(lookups) = prepare_after_response_lookups(state, services, &req, &ec)
-        {
-            NAVIGATION_LOOKUPS.with(|slot| slot.borrow_mut().after_response = Some(lookups));
+        if is_publisher_navigation {
+            ec.after_response = prepare_after_response_lookups(state, services, &req, &ec);
         }
 
         // Run the server-side auction with the configured creative-
@@ -1102,54 +930,74 @@ async fn dispatch_fallback(
         // EC identity-graph KV (`ec.kv_graph`) enrich the bid request with
         // server-side EIDs, same as the legacy auction.
         let slots = state.settings.creative_opportunity_slots();
-        let partner_registry = state.partner_registry();
         let auction = AuctionDispatch {
             integration_registry: &state.registry,
             orchestrator: &state.orchestrator,
             slots,
-            registry: Some(&*partner_registry),
+            registry: Some(state.identity.partners().as_ref()),
         };
-        match handle_publisher_request(
-            &state.settings,
-            services,
-            ec.kv_graph.as_ref(),
-            &mut ec.ec_context,
-            auction,
-            req,
-            PublisherOriginOptions {
-                edge_header: EdgeCacheHeader::SurrogateControl,
-                input_cap: None,
-                response_decoding: ResponseDecoding::Original,
-            },
-        )
-        .await
-        {
-            Ok((pub_response, owner)) => {
-                // Origin start succeeded on the sole publisher-page
-                // path. Authorize orphan recovery only for real-browser
-                // document navigations so named routes, integration
-                // proxies, and filter short circuits cannot rotate an
-                // identity.
-                ec.ec_context.set_recovery_eligible(is_publisher_navigation);
-                // The owner keeps the auction batch and the origin body
-                // alive until the client body ends: `EdgeZero`'s
-                // delivery takes it from the body and holds it to the end.
-                publisher_response_into_streaming_response(
-                    pub_response,
-                    &method,
-                    Arc::clone(&state.settings),
-                    state.registry.as_ref(),
-                    Arc::clone(&state.orchestrator),
-                    services.clone(),
-                )
-                .await
-                .and_then(|response| owner.attach(response).map_err(publisher_owner_error))
+        let origin = async {
+            let origin = handle_publisher_request(
+                &state.settings,
+                services,
+                ec.kv_graph.as_ref(),
+                &mut ec.ec_context,
+                auction,
+                req,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SurrogateControl,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
+            )
+            .await;
+            match origin {
+                Ok((pub_response, owner)) => {
+                    // Origin start succeeded on the sole publisher-page
+                    // path. Authorize orphan recovery only for real-browser
+                    // document navigations so named routes, integration
+                    // proxies, and filter short circuits cannot rotate an
+                    // identity.
+                    ec.ec_context.set_recovery_eligible(is_publisher_navigation);
+                    // The owner keeps the auction batch and the origin body
+                    // alive until the client body ends: `EdgeZero`'s
+                    // delivery takes it from the body and holds it to the end.
+                    publisher_response_into_streaming_response(
+                        pub_response,
+                        &method,
+                        Arc::clone(&state.settings),
+                        state.registry.as_ref(),
+                        Arc::clone(&state.orchestrator),
+                        services.clone(),
+                    )
+                    .await
+                    .and_then(|response| owner.attach(response).map_err(publisher_owner_error))
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
+        };
+        match state
+            .identity
+            .dispatch_with_response(services, page_identity, origin)
+            .await
+        {
+            Ok((response, lookups)) => {
+                page_lookups = lookups;
+                Ok(response)
+            }
+            Err(error) => Err(error),
         }
     };
 
     let response = result.unwrap_or_else(|e| http_error(&e));
+    if let Some(lookups) = page_lookups
+        && !NavigationPermit::is_redirect(response.status())
+    {
+        state
+            .identity
+            .collect_identity_lookups(lookups, &mut ec.ec_context)
+            .await;
+    }
     attach_dispatch_extensions(response, ec, effects)
 }
 
@@ -1236,14 +1084,13 @@ enum NamedRouteHandler {
     VerifySignature,
     RotateKey,
     DeactivateKey,
-    AdminEcLookup,
-    AdminEidsLookup,
     AdminCachePurge,
     /// Legacy `/admin/keys/*` aliases — denied locally with 404 so they never
     /// reach the publisher fallback (which would leak admin credentials).
     LegacyAdminDenied,
     BatchSync,
     Identify,
+    ConsentUpdate,
     SetTester,
     ClearTester,
     Auction,
@@ -1277,6 +1124,24 @@ const LEGACY_ADMIN_DENY_METHODS: &[Method] = &[
 
 const NAMED_ROUTES: &[NamedRoute] = &[
     NamedRoute {
+        path: trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH,
+        // Claim every method so non-POST requests reach `prepare_consent_update`
+        // and get a local 405 with `Allow: POST` instead of falling through to
+        // the publisher proxy.
+        primary_methods: &[
+            Method::GET,
+            Method::POST,
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::TRACE,
+            Method::CONNECT,
+        ],
+        handler: NamedRouteHandler::ConsentUpdate,
+    },
+    NamedRoute {
         path: "/.well-known/trusted-server.json",
         primary_methods: &[Method::GET],
         handler: NamedRouteHandler::TrustedServerDiscovery,
@@ -1304,25 +1169,6 @@ const NAMED_ROUTES: &[NamedRoute] = &[
         path: "/_ts/admin/cache/purge",
         primary_methods: LEGACY_ADMIN_DENY_METHODS,
         handler: NamedRouteHandler::AdminCachePurge,
-    },
-    // Admin EC lookup: the bare route reads the EC ID from the caller's
-    // `ts-ec` cookie; the parameterized route takes an explicit EC ID.
-    NamedRoute {
-        path: "/_ts/admin/ec",
-        primary_methods: &[Method::GET],
-        handler: NamedRouteHandler::AdminEcLookup,
-    },
-    NamedRoute {
-        path: "/_ts/admin/ec/{id}",
-        primary_methods: &[Method::GET],
-        handler: NamedRouteHandler::AdminEcLookup,
-    },
-    // Admin EIDs echo: decodes the request's ts-eids/sharedId cookies with
-    // an ingestion preview. Pure request inspection — no KV access.
-    NamedRoute {
-        path: "/_ts/admin/eids",
-        primary_methods: &[Method::GET],
-        handler: NamedRouteHandler::AdminEidsLookup,
     },
     // The legacy non-`/_ts` aliases (`/admin/keys/*`) are denied locally with a
     // 404 instead of executing key operations: the production basic-auth handler
@@ -1457,6 +1303,32 @@ pub(crate) fn assemble_app(
     let app = App::from_router::<TrustedServerApp>(
         TrustedServerApp::routes_for_state(&state),
         FASTLY_PLATFORM,
+    )
+    .inspect_err(|error| {
+        log::error!(target: edgezero_core::BOOT_LOG_TARGET, "application assembly failed: {error:?}{log_context}");
+    })?;
+    Ok(RetainedApp { app, state })
+}
+
+/// Assembles the application as [`assemble_app`] does, with `middleware`
+/// running after the application's own middleware.
+///
+/// The identity conformance runner uses it to supply what Viceroy cannot.
+///
+/// # Errors
+///
+/// Returns the same errors as [`assemble_app`].
+#[cfg(test)]
+pub(crate) fn assemble_app_with_middleware(
+    settings: Settings,
+    middleware: impl edgezero_core::middleware::Middleware,
+) -> Result<RetainedApp, EdgeError> {
+    let state = startup_state(Ok(settings), &"")?;
+    let app = App::from_router::<TrustedServerApp>(
+        TrustedServerApp::router_for_state(&state)
+            .middleware(middleware)
+            .build(),
+        FASTLY_PLATFORM,
     )?;
     Ok(RetainedApp { app, state })
 }
@@ -1474,22 +1346,81 @@ fn startup_state(
     settings
         .and_then(build_state_from_settings)
         .map_err(|report| {
-            log::error!("failed to build application state: {report:?}{log_context}");
+            log::error!(target: edgezero_core::BOOT_LOG_TARGET, "failed to build application state: {report:?}{log_context}");
             startup_error(&report)
         })
 }
 
 impl TrustedServerApp {
+    // Native dispatch intercepts shipping probes first. Keep the same router policy
+    // for direct-router consumers and parity tests that bypass that entry point.
     fn routes_for_state(state: &Arc<AppState>) -> RouterService {
+        Self::router_for_state(state).build()
+    }
+
+    fn router_for_state(state: &Arc<AppState>) -> RouterBuilder {
         let mut router = RouterService::builder()
-            .pre_dispatch_hook_arc(Arc::new(TracePreDispatchHook::new(
-                Arc::clone(&state.settings),
-                Arc::new(trace_metadata),
-            )))
+            .pre_dispatch_hook(ProbePreDispatchHook::new(
+                StartupState::Ready,
+                Some(Arc::new(TracePreDispatchHook::new(
+                    Arc::clone(&state.settings),
+                    Arc::new(trace_metadata),
+                ))),
+            ))
             .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
             .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
 
         let fallback_handler = fallback_route_handler(Arc::clone(state));
+
+        // The core identity app registers `GET` on the admin EC and EIDs
+        // lookups. Their other methods reach the catch-all fallback, which
+        // denies admin diagnostics locally.
+        router = state.identity.mount(router);
+        for method in trusted_server_core::ec::app::EC_ROUTE_METHODS {
+            let ec_state = Arc::clone(state);
+            router = router.route(
+                trusted_server_core::ec::app::EC_PATH,
+                method,
+                move |context: RequestContext| {
+                    let state = Arc::clone(&ec_state);
+                    async move {
+                        let services = build_per_request_services(&state, &context)?;
+                        let mut request = context.into_request()?;
+                        let effects =
+                            match run_ec_route_filters(&state, &services, &mut request).await {
+                                PreRoute::ShortCircuit {
+                                    mut response,
+                                    effects,
+                                } => {
+                                    attach_filter_effects(&mut response, effects);
+                                    return Ok::<_, EdgeError>(response);
+                                }
+                                PreRoute::Continue { effects } => effects,
+                            };
+                        let mut response = state
+                            .identity
+                            .ec_route_with_after_response(
+                                &services,
+                                request,
+                                |ec_context, after_response, response| {
+                                    response.extensions_mut().insert(FinalizedEcRoute(
+                                        EcFinalizeState {
+                                            ec_context,
+                                            use_finalize_kv: false,
+                                            eids_cookie: None,
+                                            sharedid: SharedIdRequest::default(),
+                                            after_response,
+                                        },
+                                    ));
+                                },
+                            )
+                            .await;
+                        attach_filter_effects(&mut response, effects);
+                        Ok::<_, EdgeError>(response)
+                    }
+                },
+            );
+        }
 
         // matchit prefers exact path+method over a wildcard catch-all. Each
         // named route is registered from this single table, then every
@@ -1518,7 +1449,7 @@ impl TrustedServerApp {
             router = router.route("/{*rest}", method, fallback_handler.clone());
         }
 
-        router.build()
+        router
     }
 }
 
@@ -1544,9 +1475,15 @@ impl Hooks for TrustedServerApp {
     /// set for each request with the finalize headers that do not depend on
     /// the response.
     fn configure(app: &mut App) -> Result<(), EdgeError> {
+        app.require_record_store("trusted_server_kv", EcRecordLayout)
+            .map_err(|_| EdgeError::validation("invalid Fastly EC record declaration"))?;
         install_edge_policies(
             app,
-            version_synthesized_headers(std::env::var(ENV_FASTLY_SERVICE_VERSION).ok().as_deref()),
+            version_synthesized_headers(
+                trusted_server_core::runtime_env!(ENV_FASTLY_SERVICE_VERSION)
+                    .ok()
+                    .as_deref(),
+            ),
         )
     }
 
@@ -1559,6 +1496,16 @@ impl Hooks for TrustedServerApp {
     /// stays the single source of the Fastly logging settings.
     fn logging_for(adapter: &str) -> ResolvedLoggingConfig {
         edgezero_core::logging_config!("../../edgezero.toml", adapter)
+    }
+
+    /// Returns the repository's `edgezero.toml`, baked at build time.
+    ///
+    /// [`App::from_router`] builds the outbound client-identity policy from this hook, so
+    /// auction providers with `mtls = true` can present the `auction-providers` identity. The
+    /// trait default reports no manifest, which would leave that policy empty. On Fastly the
+    /// policy is the only runtime reader of the hook.
+    fn manifest() -> edgezero_core::manifest::BakedManifest {
+        trusted_server_core::edgezero_manifest::baked_edgezero_manifest()
     }
 
     fn name() -> &'static str {
@@ -1599,8 +1546,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, EidSyncSource, FASTLY_PLATFORM,
-        HandlerFuture, NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
+        App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, FASTLY_PLATFORM, HandlerFuture,
+        NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
         PublisherOriginOptions, RuntimeStoreConfig, TrustedServerApp, assemble_app,
         build_orchestrator_with_plan, build_per_request_services, build_state_from_settings,
         compile_auction_plan, handle_publisher_request, load_settings_from_config_store,
@@ -1615,6 +1562,8 @@ mod tests {
     use edgezero_core::http::{
         HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
     };
+    use edgezero_core::ingress::RequestIngress;
+    use edgezero_core::ja4::Ja4Source;
     use edgezero_core::key_value_store::NoopKvStore;
     use edgezero_core::outbound::ResponseDecoding;
     use edgezero_core::params::PathParams;
@@ -1628,13 +1577,17 @@ mod tests {
     use std::num::NonZeroUsize;
     use trusted_server_core::auction::AuctionEventBatch;
     use trusted_server_core::constants::{ENV_FASTLY_SERVICE_VERSION, HEADER_X_GEO_INFO_AVAILABLE};
+    use trusted_server_core::ec::EidSyncSource;
+    use trusted_server_core::ec::app::IdentityProviders;
     use trusted_server_core::ec::coordinator::{ProviderCoordinator, RegisteredProvider};
+    #[cfg(test)]
     use trusted_server_core::ec::device::DeviceSignals;
     use trusted_server_core::ec::eid_types::SourceDomain;
+    use trusted_server_core::ec::kv_types::KvEntry;
     use trusted_server_core::ec::provider::{
-        EidLevelFields, EidShape, IdentityProvider, LookupInput, LookupOutcome,
+        CookieRead, EidLevelFields, EidShape, IdentityProvider, LookupInput, LookupOutcome,
         ProviderCapabilities, ProviderEid, ProviderError, ProviderExpiry, ProviderRequest,
-        ProviderResponse, ProviderUid, SourceCapability, SourceInput,
+        ProviderResponse, ProviderUid, RequestCookies, SourceCapability, SourceInput,
     };
     use trusted_server_core::ec::registry::PartnerRegistry;
     use trusted_server_core::error::TrustedServerError;
@@ -1648,7 +1601,13 @@ mod tests {
         TemplateCacheLookup, TemplateCacheMiss, TemplateCacheReservation, TemplateEntry,
         TemplateMetadata,
     };
+    use trusted_server_core::response_privacy::TerminalPrivateResponse;
     use trusted_server_core::settings::{EcPartner, IdentityProviderConfig, Settings};
+    use trusted_server_core::test_support::identity_conformance::RecordingStore;
+    use trusted_server_core::test_support::ja4::{
+        CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4, captured_ja4, insert_browser_signals,
+        insert_ja4,
+    };
     use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::test_support::scripted_client::{
         RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
@@ -1728,6 +1687,21 @@ mod tests {
         assert_eq!(stores.config_store_name.as_ref(), "trusted_server_config");
         assert_eq!(stores.config_key, "trusted_server_config");
         assert_eq!(stores.secret_store_name.as_ref(), "trusted_server_secrets");
+    }
+
+    #[test]
+    fn startup_accepts_any_fastly_ec_store_link_name() {
+        // The EC store opens by its Fastly resource-link name on the first EC
+        // operation, so startup accepts a deployment's existing link name as
+        // well as the logical `trusted_server_kv` link.
+        for name in ["ec_id_store", "trusted_server_kv"] {
+            let mut settings = test_settings();
+            settings.ec.ec_store = Some(name.to_owned());
+            assert!(
+                build_state_from_settings(settings).is_ok(),
+                "should build app state for EC store link `{name}` without opening it"
+            );
+        }
     }
 
     fn app_state_for_settings(settings: Settings) -> Arc<AppState> {
@@ -1878,6 +1852,80 @@ mod tests {
         );
     }
 
+    /// `EdgeZero` registers the KV store [`TrustedServerApp::stores`] declares
+    /// in every production request. That store is reserved for identity
+    /// records, so generic runtime KV must stay unavailable instead of falling
+    /// through to the registry default.
+    #[test]
+    fn per_request_services_never_reach_the_declared_kv_store() {
+        let state = build_state_from_settings(test_settings()).expect("should build test state");
+        let declared = TrustedServerApp::stores()
+            .kv
+            .expect("should declare the `trusted_server_kv` store");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = edgezero_core::store_registry::KvRegistry::new(
+            std::collections::BTreeMap::from([(
+                declared.default.to_owned(),
+                edgezero_core::key_value_store::KvHandle::new(Arc::new(TraceCountingKv(
+                    Arc::clone(&calls),
+                ))),
+            )]),
+            declared.default.to_owned(),
+        );
+        let mut request = empty_request(Method::GET, "/article");
+        request.extensions_mut().insert(registry);
+        let context = context_with_client(
+            request,
+            HttpClient::with_client(ScriptedHttpClient::forbidding()),
+        );
+
+        let services = build_per_request_services(&state, &context)
+            .expect("should build per-request services");
+        let read = block_on(services.kv_store().get_bytes("example-key"));
+        let write = block_on(
+            services
+                .kv_store()
+                .put_bytes("example-key", Bytes::from_static(b"example-value")),
+        );
+
+        assert!(
+            matches!(
+                (&read, &write),
+                (
+                    Err(trusted_server_core::platform::KvError::Unavailable),
+                    Err(trusted_server_core::platform::KvError::Unavailable)
+                )
+            ),
+            "should answer generic KV operations as unavailable, got {read:?} and {write:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "should never reach the store the request registry declares as its default"
+        );
+    }
+
+    #[test]
+    fn per_request_services_without_a_kv_registry_report_kv_unavailable() {
+        let state = build_state_from_settings(test_settings()).expect("should build test state");
+        let context = context_with_client(
+            empty_request(Method::GET, "/article"),
+            HttpClient::with_client(ScriptedHttpClient::forbidding()),
+        );
+
+        let services = build_per_request_services(&state, &context)
+            .expect("should build per-request services");
+        let result = block_on(services.kv_store().get_bytes("example-key"));
+
+        assert!(
+            matches!(
+                result,
+                Err(trusted_server_core::platform::KvError::Unavailable)
+            ),
+            "should fall back to the unavailable KV store, got {result:?}"
+        );
+    }
+
     #[test]
     fn per_request_services_reject_a_request_without_an_outbound_client() {
         let state = build_state_from_settings(test_settings()).expect("should build test state");
@@ -1945,12 +1993,14 @@ mod tests {
         let state = build_state_from_settings(test_settings()).expect("should build test state");
         let reader_ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7));
         let held = GeoInfo {
-            city: "Springfield".to_owned(),
+            city: Some("Springfield".to_owned()),
             country: "US".to_owned(),
-            continent: "NorthAmerica".to_owned(),
-            latitude: 39.78,
-            longitude: -89.65,
-            metro_code: 648,
+            continent: Some("NorthAmerica".to_owned()),
+            coordinates: Some(trusted_server_core::platform::GeoCoordinates {
+                latitude: 39.78,
+                longitude: -89.65,
+            }),
+            metro_code: Some(648),
             region: Some("IL".to_owned()),
             asn: None,
         };
@@ -1973,7 +2023,7 @@ mod tests {
                 .geo()
                 .lookup(services.client_info().client_ip)
                 .expect("should answer geo")
-                .map(|geo| geo.city),
+                .and_then(|geo| geo.city),
             Some("Springfield".to_owned()),
             "should answer the client IP from the entry point's lookup"
         );
@@ -2085,7 +2135,15 @@ mod tests {
     fn router_with_request_filters(
         filters: Vec<Arc<dyn IntegrationRequestFilter>>,
     ) -> RouterService {
-        let settings = test_settings();
+        router_with_settings_and_request_filters(test_settings(), filters)
+    }
+
+    /// Builds the same router as [`router_with_request_filters`] from the
+    /// given settings, so a test can turn endpoints off.
+    fn router_with_settings_and_request_filters(
+        settings: Settings,
+        filters: Vec<Arc<dyn IntegrationRequestFilter>>,
+    ) -> RouterService {
         let plan = Arc::new(
             trusted_server_core::auction::compile_auction_plan(&settings)
                 .expect("should compile auction plan"),
@@ -2096,14 +2154,15 @@ mod tests {
         let registry = IntegrationRegistry::from_request_filters(filters);
         let default_kv_store =
             Arc::new(crate::platform::UnavailableKvStore) as Arc<dyn super::PlatformKvStore>;
+        let settings = Arc::new(settings);
+        let identity =
+            super::build_identity_app(Arc::clone(&settings)).expect("should build identity app");
         let state = Arc::new(super::AppState {
-            settings: Arc::new(settings),
+            settings,
             orchestrator: Arc::new(orchestrator),
             registry: Arc::new(registry),
             default_kv_store,
-            partner_registry: Arc::new(PartnerRegistry::empty()),
-            page_identity: None,
-            after_response_identity: None,
+            identity,
         });
         TrustedServerApp::routes_for_state(&state)
     }
@@ -2306,6 +2365,7 @@ mod tests {
                         .expect("should parse provider ID"),
                     trusted_server_core::auction::ProviderConfig {
                         allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "standard".to_string(),
                         endpoint: format!("https://bid.example:{}/openrtb", 9000 + index),
@@ -2364,6 +2424,7 @@ mod tests {
             "aps-main".parse().expect("should parse APS provider ID"),
             trusted_server_core::auction::ProviderConfig {
                 allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: "aps".to_string(),
                 endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -2413,27 +2474,55 @@ mod tests {
     }
 
     #[test]
-    fn missing_config_blob_gets_500_then_recovers_in_same_sandbox() {
+    fn missing_config_blob_fails_startup_then_recovers_in_same_sandbox() {
         let mut sandbox = crate::sandbox::Sandbox::default();
+        let assemble = || {
+            assemble_app(
+                load_settings_from_config_store(&RuntimeStoreConfig::logical()),
+                &"",
+            )
+        };
 
-        // Request 1: the linked store has no app config blob.
-        let error = sandbox
-            .initialize(|| {
-                assemble_app(
-                    load_settings_from_config_store(&RuntimeStoreConfig::logical()),
-                    &"",
-                )
-            })
-            .expect_err("should fail assembly without an app config blob");
+        // Request 1: the linked store has no app config blob, and a publisher
+        // fallback method gets the fixed unavailable response.
+        let crate::ApplicationDispatch::Operational(response) =
+            crate::initialize_dispatch(&mut sandbox, &Method::GET, "/", assemble)
+        else {
+            panic!("should answer the failed startup locally");
+        };
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "should answer the fixed startup-failure status"
+        );
+        let body = block_on(response.into_body().into_bytes_bounded(4096))
+            .expect("should read the startup failure body");
+        assert_eq!(
+            body.as_ref(),
+            b"Service Unavailable\n",
+            "should disclose nothing about the failure"
+        );
         assert!(
             sandbox.state().is_none(),
             "should retain nothing after a failed assembly"
         );
-        let first = crate::sandbox::SandboxCounters::capture(&sandbox, 1, "request-1");
+
+        // Request 2: still no blob. A method outside the publisher fallback
+        // set keeps `EdgeZero`'s assembly-error response.
+        let crate::ApplicationDispatch::Ordinary(Err(error)) =
+            crate::initialize_dispatch(&mut sandbox, &Method::TRACE, "/", assemble)
+        else {
+            panic!("should fail assembly without an app config blob");
+        };
+        assert!(
+            sandbox.state().is_none(),
+            "should retain nothing after a failed assembly"
+        );
+        let first = crate::sandbox::SandboxCounters::capture(&sandbox, 2, "request-2");
         let clock = edgezero_core::time::MonotonicClock::default();
         let response = delivered_response(App::assembly_error_egress(
             error,
-            Method::GET,
+            Method::TRACE,
             clock.now(),
             clock,
         ));
@@ -2458,11 +2547,11 @@ mod tests {
             "should render EdgeZero's error body: {json}"
         );
 
-        // Request 2: the blob is restored.
+        // Request 3: the blob is restored.
         sandbox
             .initialize(|| assemble_app(Ok(test_settings()), &""))
             .expect("should assemble once the blob is restored");
-        let second = crate::sandbox::SandboxCounters::capture(&sandbox, 2, "request-2");
+        let second = crate::sandbox::SandboxCounters::capture(&sandbox, 3, "request-3");
 
         assert!(
             sandbox.state().is_some(),
@@ -2567,6 +2656,30 @@ mod tests {
             2,
             "should retry assembly on the next request"
         );
+    }
+
+    #[test]
+    fn assembled_app_accepts_mtls_and_declares_both_auction_client_identity_slots() {
+        let mut settings = test_settings();
+        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        settings.auction.providers.insert(id, provider);
+
+        let retained = assemble_app(Ok(settings), &"")
+            .unwrap_or_else(|_| panic!("should assemble the Fastly app with an mtls provider"));
+
+        for slot in trusted_server_core::auction::plan::MtlsSlot::ALL {
+            let name = edgezero_core::outbound::ClientIdentityName::new(slot.identity_name())
+                .expect("should accept the identity name");
+            assert!(
+                retained
+                    .app
+                    .client_identity_policy()
+                    .identity(&name)
+                    .is_some(),
+                "should attach the manifest's {} identity to the assembled app",
+                slot.identity_name()
+            );
+        }
     }
 
     #[test]
@@ -2736,40 +2849,22 @@ mod tests {
 
     #[test]
     fn admin_ec_lookup_routes_are_registered() {
-        // Both lookup shapes must be explicitly routed to the admin EC
-        // handler: the bare cookie-based route and the parameterized route.
-        // Leaving either unrouted would fall through to the publisher
-        // fallback, forwarding the caller's `Authorization` header to the
-        // origin.
-        for path in ["/_ts/admin/ec", "/_ts/admin/ec/{id}"] {
-            let route = NAMED_ROUTES
-                .iter()
-                .find(|route| route.path == path)
-                .unwrap_or_else(|| panic!("{path} must be a named route"));
+        let router = test_router();
+
+        let routes = router.routes();
+
+        for path in ["/_ts/admin/ec", "/_ts/admin/ec/{id}", "/_ts/admin/eids"] {
             assert!(
-                matches!(route.handler, NamedRouteHandler::AdminEcLookup),
-                "{path} must map to the admin EC lookup handler"
+                routes
+                    .iter()
+                    .any(|route| route.path() == path && *route.method() == Method::GET),
+                "should register GET {path} through the core identity app"
             );
-            assert_eq!(
-                route.primary_methods,
-                &[Method::GET],
-                "{path} must have GET as its only primary method"
+            assert!(
+                !NAMED_ROUTES.iter().any(|route| route.path == path),
+                "{path} should be mounted by the core identity app, not the adapter table"
             );
         }
-
-        let eids_route = NAMED_ROUTES
-            .iter()
-            .find(|route| route.path == "/_ts/admin/eids")
-            .expect("should register /_ts/admin/eids as a named route");
-        assert!(
-            matches!(eids_route.handler, NamedRouteHandler::AdminEidsLookup),
-            "/_ts/admin/eids must map to the admin EIDs lookup handler"
-        );
-        assert_eq!(
-            eids_route.primary_methods,
-            &[Method::GET],
-            "/_ts/admin/eids must have GET as its only primary method"
-        );
     }
 
     #[test]
@@ -3102,6 +3197,49 @@ mod tests {
     }
 
     #[test]
+    fn ec_route_claims_every_unsupported_standard_method_locally() {
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        let settings = test_settings();
+        let origin_uri = format!("{}/_ts/api/v1/ec", settings.publisher.origin_url);
+        let router = TrustedServerApp::routes_for_state(&app_state_for_settings(settings));
+        for method in [
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::TRACE,
+            Method::CONNECT,
+        ] {
+            origin.respond_to(
+                method.clone(),
+                &origin_uri,
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "application/octet-stream")
+                    .body("forgiving-publisher"),
+            );
+            let response = route_through(
+                &router,
+                empty_request(method.clone(), "/_ts/api/v1/ec"),
+                &origin,
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "should reject {method} through the local EC contract; publisher requests={}",
+                origin.requests().len()
+            );
+            assert_eq!(
+                response.headers()[header::ALLOW],
+                "GET, POST",
+                "should preserve the EC method contract for {method}"
+            );
+        }
+        origin.assert_no_requests();
+    }
+
+    #[test]
     fn identify_and_batch_sync_answer_other_methods_405_locally() {
         let cases = [
             (Method::HEAD, "/_ts/api/v1/identify"),
@@ -3116,7 +3254,7 @@ mod tests {
             (Method::PATCH, "/_ts/api/v1/batch-sync"),
             (Method::DELETE, "/_ts/api/v1/batch-sync"),
         ];
-        for ec_store in [None, Some("ec_identity_store".to_owned())] {
+        for ec_store in [None, Some("trusted_server_kv".to_owned())] {
             let origin = ScriptedHttpClient::forbidding();
             let mut settings = test_settings();
             settings.ec.ec_store = ec_store.clone();
@@ -3182,7 +3320,7 @@ mod tests {
     fn identify_and_batch_sync_run_locally_with_record_store() {
         let origin = ScriptedHttpClient::forbidding();
         let mut settings = test_settings();
-        settings.ec.ec_store = Some("ec_identity_store".to_owned());
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
         let router = TrustedServerApp::routes_for_state(&app_state_for_settings(settings));
 
         let statuses = partner_api_statuses(&router, &origin);
@@ -3304,12 +3442,7 @@ mod tests {
             HeaderValue::from_bytes(fetch_destination.as_bytes())
                 .expect("should parse fetch destination"),
         );
-        request.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut request);
         request
     }
 
@@ -3335,11 +3468,21 @@ mod tests {
             Some(EidSyncSource::Navigation)
         );
 
+        let posted = route(
+            &router,
+            browser_request(Method::POST, "/article", "document"),
+        );
+        assert_eq!(
+            eid_sync_source_of(&posted),
+            Some(EidSyncSource::Navigation),
+            "should classify POST documents for page identity work"
+        );
+
         let mut navigation_without_browser_signals =
             browser_request(Method::GET, "/another-article", "document");
         navigation_without_browser_signals
             .extensions_mut()
-            .remove::<DeviceSignals>();
+            .remove::<RequestIngress>();
         let navigation_without_browser_signals = route(&router, navigation_without_browser_signals);
         assert_eq!(
             eid_sync_source_of(&navigation_without_browser_signals),
@@ -3348,7 +3491,11 @@ mod tests {
         );
 
         let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
-        assert_eq!(eid_sync_source_of(&auction), Some(EidSyncSource::Auction));
+        assert_eq!(
+            eid_sync_source_of(&auction),
+            None,
+            "should mark no browser EID ingestion for /auction, whose endpoint saves body EIDs"
+        );
 
         let mut page_bids_request = browser_request(Method::GET, "/_ts/page-bids", "empty");
         page_bids_request
@@ -3392,6 +3539,29 @@ mod tests {
             .headers_mut()
             .insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
         request
+    }
+
+    #[test]
+    fn provider_cookies_join_every_cookie_header() {
+        // Arrange: HTTP/2 clients may split cookies across headers.
+        let mut request = navigation_request("/article");
+        let headers = request.headers_mut();
+        headers.append(header::COOKIE, HeaderValue::from_static("a=1; b=2"));
+        headers.append(header::COOKIE, HeaderValue::from_static("vendor_id=c-1"));
+
+        // Act
+        let joined = super::joined_cookie_header(&request);
+
+        // Assert
+        assert_eq!(
+            joined, "a=1; b=2; vendor_id=c-1",
+            "should join every Cookie header"
+        );
+        assert_eq!(
+            RequestCookies::new(&joined).get("vendor_id"),
+            Some("c-1"),
+            "should let providers read a cookie from a later header"
+        );
     }
 
     fn take_finalize_state(response: &mut Response) -> super::EcFinalizeState {
@@ -3456,30 +3626,29 @@ mod tests {
     }
 
     #[test]
-    fn navigation_without_fetch_metadata_mints_no_ec() {
+    fn navigation_without_fetch_metadata_gets_a_permit_via_the_accept_fallback() {
         let router = test_router();
         let mut request = consented_navigation(empty_request(Method::GET, "/article"));
         request
             .headers_mut()
             .insert(header::ACCEPT, HeaderValue::from_static("text/html"));
-        request.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut request);
 
         let mut response = route_with_host_geo(&router, request, &ScriptedHttpClient::forbidding());
 
-        let state = take_finalize_state(&mut response);
+        let mut state = take_finalize_state(&mut response);
+        assert!(
+            state.ec_context.take_navigation_permit_for_test().is_some(),
+            "should classify the HTML Accept navigation"
+        );
         assert!(
             state.ec_context.ec_value().is_none(),
-            "should not mint an EC that no row can back"
+            "should not prepare an unbacked EC without a record store"
         );
     }
 
     #[test]
-    fn navigation_with_fetch_metadata_mints_an_ec() {
+    fn navigation_with_fetch_metadata_gets_a_permit() {
         let router = test_router();
 
         let mut response = route_with_host_geo(
@@ -3488,10 +3657,14 @@ mod tests {
             &ScriptedHttpClient::forbidding(),
         );
 
-        let state = take_finalize_state(&mut response);
+        let mut state = take_finalize_state(&mut response);
         assert!(
-            state.ec_context.ec_value().is_some(),
-            "should mint an EC on a page-load navigation"
+            state.ec_context.take_navigation_permit_for_test().is_some(),
+            "should classify the document navigation"
+        );
+        assert!(
+            state.ec_context.ec_value().is_none(),
+            "should not prepare an unbacked EC without a record store"
         );
     }
 
@@ -3501,9 +3674,9 @@ mod tests {
 
         let mut response = route(&router, navigation_request("/article"));
 
-        let _state = take_finalize_state(&mut response);
+        let state = take_finalize_state(&mut response);
         assert!(
-            super::take_navigation_lookups().page.is_none(),
+            !state.ec_context.has_lookup_results_for_test(),
             "should dispatch no identity lookups without enabled providers"
         );
     }
@@ -3555,6 +3728,53 @@ mod tests {
                 }],
             }]))
         }
+
+        fn read_request_cookies<'cookie>(
+            &self,
+            cookies: RequestCookies<'cookie>,
+        ) -> CookieRead<'cookie> {
+            if cookies.get("vendor_id") == Some("optout") {
+                CookieRead::OptedOut
+            } else {
+                CookieRead::Absent
+            }
+        }
+    }
+
+    #[test]
+    fn provider_cookie_opt_outs_reach_the_ec_context_of_every_route() {
+        for after_response in [false, true] {
+            for (cookie, opted_out) in [("vendor_id=optout", true), ("vendor_id=c-1", false)] {
+                // Arrange
+                let fixture = identity_fixture(after_response);
+                let mut request = browser_request(Method::POST, "/auction", "empty");
+                request
+                    .headers_mut()
+                    .append(header::COOKIE, HeaderValue::from_static(cookie));
+                let mut ec = super::EcRequestState {
+                    ec_context: EcContext::default(),
+                    kv_graph: None,
+                    use_finalize_kv: false,
+                    eids_cookie: None,
+                    sharedid: super::SharedIdRequest::default(),
+                    after_response: None,
+                    is_real_browser: true,
+                    geo_info: None,
+                    setup_error: None,
+                };
+
+                // Act
+                super::apply_cookie_opt_outs(&fixture.state, &request, &mut ec);
+
+                // Assert
+                assert_eq!(
+                    ec.ec_context.source_opted_out_in_cookies("ids.example.com"),
+                    opted_out,
+                    "should withhold the source only when the provider's cookies opt out \
+                     (after_response={after_response}, cookie={cookie})"
+                );
+            }
+        }
     }
 
     /// The echo provider's lookup endpoint.
@@ -3592,16 +3812,49 @@ mod tests {
     }
 
     fn identity_fixture_with(after_response: bool, sends_ec_id: bool) -> AfterResponseFixture {
+        build_identity_fixture(after_response, sends_ec_id, false, Duration::ZERO)
+    }
+
+    /// An app state that runs the echo provider in the page phase for a
+    /// mirrored partner, answering each lookup after `reply_delay`.
+    fn mirrored_page_identity_fixture(reply_delay: Duration) -> AfterResponseFixture {
+        build_identity_fixture(false, true, true, reply_delay)
+    }
+
+    fn build_identity_fixture(
+        after_response: bool,
+        sends_ec_id: bool,
+        mirror_enabled: bool,
+        reply_delay: Duration,
+    ) -> AfterResponseFixture {
+        build_identity_fixture_with_settings(
+            test_settings(),
+            after_response,
+            sends_ec_id,
+            mirror_enabled,
+            reply_delay,
+        )
+    }
+
+    fn build_identity_fixture_with_settings(
+        mut settings: Settings,
+        after_response: bool,
+        sends_ec_id: bool,
+        mirror_enabled: bool,
+        reply_delay: Duration,
+    ) -> AfterResponseFixture {
         let provider_config: IdentityProviderConfig = toml::from_str(
             "id = \"example-provider\"\nkind = \"echo\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]",
         )
         .expect("should parse provider config");
         let partner: EcPartner = serde_json::from_value(serde_json::json!({
-            "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true
+            "name": "ids",
+            "source_domain": "ids.example.com",
+            "bidstream_enabled": true,
+            "mirror_enabled": mirror_enabled
         }))
         .expect("should build partner");
-        let mut settings = test_settings();
-        settings.ec.ec_store = Some("ec_identity_store".to_owned());
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
         settings.ec.partners = vec![partner];
         // This build registers no kind, so the app state is built without the
         // provider and the test supplies its registry and coordinator.
@@ -3630,30 +3883,53 @@ mod tests {
         let coordinator = ProviderCoordinator::new(
             vec![RegisteredProvider::new(provider_config, provider)],
             Arc::clone(&partners),
-            Duration::from_millis(200),
+            PAGE_LOOKUP_BUDGET,
         )
         .expect("should build coordinator");
-        let graph = crate::require_identity_graph(&settings).expect("should open identity graph");
         let coordinator = Some(Arc::new(coordinator));
         let (page_identity, after_response_identity) = if after_response {
             (None, coordinator)
         } else {
             (coordinator, None)
         };
+        let app_state =
+            Arc::into_inner(app_state_for_settings(settings)).expect("should own the app state");
+        let identity = super::identity_app_with_providers(
+            Arc::clone(&app_state.settings),
+            IdentityProviders {
+                partners,
+                page: page_identity,
+                after_response: after_response_identity,
+            },
+        )
+        .expect("should build the identity app");
+        let graph = crate::require_identity_graph(&identity).expect("should open identity graph");
         let state = Arc::new(AppState {
-            partner_registry: partners,
-            page_identity,
-            after_response_identity,
-            ..Arc::into_inner(app_state_for_settings(settings)).expect("should own the app state")
+            identity,
+            ..app_state
         });
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
+        // Identity writes and follow-up permits require an eligible document,
+        // so this fixture must serve a real publisher response.
+        client.respond_to(
+            Method::GET,
+            &format!("{}/article", state.settings.publisher.origin_url),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><head></head><body>Example article</body></html>"),
+        );
         // One answer for each phase that may look up.
         for _ in 0..2 {
+            let reply = ScriptedReply::status(StatusCode::OK).body("p-1");
             client.respond_to(
                 Method::GET,
                 LOOKUP_URL,
-                ScriptedReply::status(StatusCode::OK).body("p-1"),
+                if reply_delay.is_zero() {
+                    reply
+                } else {
+                    reply.after(reply_delay)
+                },
             );
         }
         AfterResponseFixture {
@@ -3672,6 +3948,243 @@ mod tests {
         block_on(graph.create(ec_id, &entry)).expect("should seed the row");
     }
 
+    #[test]
+    fn auction_body_ingest_rejects_known_non_browsers() {
+        let mut settings = test_settings();
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
+        settings.ec.partners = serde_json::from_value(serde_json::json!([{
+            "name": "Example body partner",
+            "source_domain": "body.example.com",
+            "bidstream_enabled": true
+        }]))
+        .expect("should configure an unowned body source");
+        let store = RecordingStore::new(false);
+        let mut state = app_state_for_settings(settings);
+        let mutable = Arc::get_mut(&mut state).expect("should own the app state");
+        Arc::get_mut(&mut mutable.identity)
+            .expect("should own the identity app")
+            .bind_record_store(Arc::new(store.clone()));
+        let graph = crate::require_identity_graph(&state.identity)
+            .expect("should open the recording identity graph");
+        let clock = TestClock::new();
+        let fixture = AfterResponseFixture {
+            state,
+            client: ScriptedHttpClient::new(&clock),
+            clock,
+            graph,
+        };
+
+        // (EC suffix, known browser, seeded row, whether bidders get the EC)
+        let cases = [
+            ("bot001", false, Some(true), true),
+            ("bot002", false, None, false),
+            ("bot003", false, Some(false), false),
+            ("web001", true, Some(true), true),
+        ];
+        for (suffix, known_browser, row, forwarded) in cases {
+            let ec_id = format!("{}.{suffix}", "b".repeat(64));
+            match row {
+                Some(true) => seed_live_row(&fixture.graph, &ec_id),
+                Some(false) => block_on(fixture.graph.create(
+                    &ec_id,
+                    &trusted_server_core::ec::kv_types::KvEntry::tombstone(
+                        trusted_server_core::ec::current_timestamp(),
+                    ),
+                ))
+                .expect("should seed a withdrawn row"),
+                None => {}
+            }
+            let before = block_on(fixture.graph.get(&ec_id)).expect("should read the seeded row");
+            let writes_before = store.events().len();
+            let mut request =
+                consented_request(empty_request(Method::POST, "/auction"), Some(&ec_id));
+            *request.body_mut() = Body::from(serde_json::json!({
+                "adUnits": [{"code": "example-slot", "mediaTypes": {"banner": {"sizes": [[300, 250]]}}}],
+                "eids": [{"source": "body.example.com", "uids": [{"id": "body-uid", "atype": 1}]}]
+            }).to_string());
+            // A trusted Python JA4 behind a Chrome User-Agent is a known
+            // non-browser (ID-7); a Chromium JA4 is the browser control.
+            request.headers_mut().insert(
+                header::USER_AGENT,
+                HeaderValue::from_static(CHROME_USER_AGENT),
+            );
+            insert_ja4(
+                request.extensions_mut(),
+                captured_ja4(
+                    if known_browser {
+                        CHROMIUM_JA4
+                    } else {
+                        PYTHON_JA4
+                    },
+                    Ja4Source::RuntimeTls,
+                ),
+            );
+
+            let router = TrustedServerApp::routes_for_state(&fixture.state);
+            let mut response = route_on_clock(&router, request, &fixture);
+            let mut identity = take_finalize_state(&mut response);
+            assert_eq!(
+                identity.ec_context.ec_value(),
+                Some(ec_id.as_str()),
+                "should reach the handler with a valid EC cookie"
+            );
+            fixture.clock.drive(crate::apply_edgezero_ec_finalize(
+                &fixture.state,
+                &mut identity,
+                &mut response,
+            ));
+
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should return the auction response"
+            );
+            // The auction decides `user.id` from the row snapshot it read, so a
+            // refused client must still have its row read and validated.
+            let snapshot = identity.ec_context.kv_snapshot();
+            assert!(
+                !matches!(snapshot, trusted_server_core::ec::EcKvSnapshot::NotRead),
+                "should validate {suffix}'s EC against its row"
+            );
+            assert_eq!(
+                snapshot
+                    .entry_for(&ec_id)
+                    .is_some_and(|entry| entry.consent.ok),
+                forwarded,
+                "should allow {suffix}'s EC as user.id only with a consented row"
+            );
+            assert_eq!(
+                store.events().len() - writes_before,
+                usize::from(known_browser),
+                "should persist body EIDs only for an allowed browser"
+            );
+            let after = block_on(fixture.graph.get(&ec_id)).expect("should inspect the row");
+            if known_browser {
+                assert_eq!(
+                    after.expect("should retain the existing row").0.ids["body.example.com"].uid,
+                    "body-uid",
+                    "should prove the body reaches ingestion for an allowed browser"
+                );
+            } else {
+                assert_eq!(
+                    after, before,
+                    "should leave {suffix}'s record and generation unchanged"
+                );
+            }
+        }
+    }
+
+    struct CountingEcScheduler(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl edgezero_core::after_response::AfterResponseScheduler for CountingEcScheduler {
+        fn schedule(
+            &self,
+            _budget: Duration,
+            _task: futures::future::LocalBoxFuture<'static, ()>,
+        ) -> Result<(), edgezero_core::error::EdgeError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ec_post_hands_finalized_followup_to_committed_delivery() {
+        for committed in [false, true] {
+            let mut settings = test_settings();
+            settings.response_headers.insert(
+                "x-datadome-headers".to_owned(),
+                "operator-policy".to_owned(),
+            );
+            let fixture =
+                build_identity_fixture_with_settings(settings, true, true, false, Duration::ZERO);
+            let ec_id = format!("{}.ecpst{}", "a".repeat(64), usize::from(committed));
+            seed_live_row(&fixture.graph, &ec_id);
+            let router = TrustedServerApp::routes_for_state(&fixture.state);
+            let mut request = consented_request(
+                browser_request(Method::POST, "/_ts/api/v1/ec", "empty"),
+                Some(&ec_id),
+            );
+            request.headers_mut().insert(
+                header::ORIGIN,
+                HeaderValue::from_static("https://test-publisher.example.com"),
+            );
+            request.extensions_mut().insert(
+                trusted_server_core::http_util::RuntimeRequestOrigin::new(
+                    edgezero_core::ingress::InboundOrigin::parse(
+                        "https",
+                        "test-publisher.example.com",
+                        edgezero_core::ingress::OriginSource::RuntimeUri,
+                    )
+                    .expect("should provide trusted EC-route origin"),
+                ),
+            );
+            *request.body_mut() = Body::from("{}");
+            let scheduled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            request.extensions_mut().insert(
+                edgezero_core::after_response::AfterResponseHandle::new(CountingEcScheduler(
+                    Arc::clone(&scheduled),
+                )),
+            );
+            let mut response = route_on_clock(&router, request, &fixture);
+            assert_eq!(
+                scheduled.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "should never register EC followup in the generic after-response queue on Fastly"
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should finalize actual EC POST"
+            );
+            assert!(
+                fixture.client.requests().is_empty(),
+                "should start no followup during EC routing"
+            );
+            response.extensions_mut().insert(RequestFilterEffects {
+                request_headers: Vec::new(),
+                response_headers: vec![HeaderMutation::set("x-datadome-headers", "filter-policy")],
+            });
+            let counters = crate::delivery::tests::counters();
+            let mut finalized = crate::finalize_response(
+                &mut response,
+                &crate::FinalizeInputs {
+                    state: &fixture.state,
+                    geo: None,
+                    counters: &counters,
+                },
+            )
+            .expect("should hand EC-route state to delivery without finalizing twice");
+            assert_eq!(
+                response.headers()["x-datadome-headers"],
+                "filter-policy",
+                "should retain filter precedence after the actual EC-route handoff"
+            );
+            assert!(
+                finalized.after_response.is_some(),
+                "should carry due positive followup work"
+            );
+            let delivery = crate::delivery::tests::routed_delivery(|envelope| {
+                if committed {
+                    crate::delivery::tests::committed(envelope)
+                } else {
+                    crate::delivery::tests::not_committed(envelope)
+                }
+            });
+            if matches!(
+                crate::delivery::delivery_action(delivery, &counters),
+                crate::delivery::DeliveryAction::RunPostDelivery(_)
+            ) {
+                let lookups = finalized.after_response.take();
+                run_after_response(&fixture, &mut finalized.ec_state, lookups);
+            }
+            assert_eq!(
+                fixture.client.requests().len(),
+                usize::from(committed),
+                "should run due EC followup only after committed application delivery"
+            );
+        }
+    }
+
     /// Runs the after-response phase on the fixture's post-delivery client.
     fn run_after_response(
         fixture: &AfterResponseFixture,
@@ -3683,8 +4196,7 @@ mod tests {
             .drive(crate::post_delivery::run_after_response_lookups(
                 ec_state,
                 lookups,
-                &fixture.state.partner_registry,
-                &fixture.state.settings,
+                &fixture.state.identity,
                 &fixture.client.http_client(),
             ));
     }
@@ -3700,7 +4212,7 @@ mod tests {
     }
 
     /// Like [`finalized_navigation`], and also reports whether page-phase
-    /// lookups were dispatched.
+    /// lookups were dispatched and collected.
     fn finalized_navigation_with_page(
         fixture: &AfterResponseFixture,
         ec_id: Option<&str>,
@@ -3710,8 +4222,22 @@ mod tests {
         bool,
         Option<super::AfterResponseLookups>,
     ) {
+        finalized_navigation_to(fixture, "/article", ec_id, client_ip)
+    }
+
+    /// Like [`finalized_navigation_with_page`], for a navigation to `path`.
+    fn finalized_navigation_to(
+        fixture: &AfterResponseFixture,
+        path: &str,
+        ec_id: Option<&str>,
+        client_ip: IpAddr,
+    ) -> (
+        super::EcFinalizeState,
+        bool,
+        Option<super::AfterResponseLookups>,
+    ) {
         let router = TrustedServerApp::routes_for_state(&fixture.state);
-        let mut request = navigation_request("/article");
+        let mut request = navigation_request(path);
         request.extensions_mut().insert(ClientInfo {
             client_ip: Some(client_ip),
             ..ClientInfo::default()
@@ -3726,21 +4252,42 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_str(&cookie).expect("should build cookie header"),
         );
-        super::take_navigation_lookups();
-        // Page-phase lookups leave on the request's client while it routes.
-        let mut response = route_with_host_geo(&router, request, &fixture.client);
-        let navigation = super::take_navigation_lookups();
-        let lookups = navigation.after_response;
-        let page = navigation.page;
-        let page_dispatched = page.is_some();
+        // Page-phase lookups leave on the request's client while it routes,
+        // and the handler collects them on the fixture's clock.
+        let mut response = route_on_clock(&router, request, fixture);
         let mut ec_state = take_finalize_state(&mut response);
+        let page_dispatched = ec_state.ec_context.has_lookup_results_for_test();
+        let lookups = ec_state.after_response.take();
         fixture.clock.drive(crate::apply_edgezero_ec_finalize(
             &fixture.state,
             &mut ec_state,
-            page,
             &mut response,
         ));
         (ec_state, page_dispatched, lookups)
+    }
+
+    #[test]
+    fn unrouted_namespace_navigation_runs_no_identity_lookups() {
+        // Arrange
+        let fixture = identity_fixture(false);
+        let ec_id = format!("{}.ns0001", "d".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (_, dispatched, after_response) = finalized_navigation_to(
+            &fixture,
+            "/_ts/unknown",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+
+        // Assert
+        assert!(!dispatched, "should dispatch no page-phase lookup");
+        assert!(
+            after_response.is_none(),
+            "should capture no after-response lookups"
+        );
+        assert_eq!(fixture.sends(), 0, "should call no identity provider");
     }
 
     #[test]
@@ -3805,6 +4352,497 @@ mod tests {
             owned_uid(&fixture, &ec_id).as_deref(),
             Some("p-1"),
             "should write the provider UID in the write that creates the row"
+        );
+    }
+
+    /// The page-phase lookup budget of [`build_identity_fixture`]'s coordinator.
+    const PAGE_LOOKUP_BUDGET: Duration = Duration::from_millis(200);
+
+    /// A consented request from loopback carrying `ec_id`, if any.
+    fn consented_request(mut request: Request, ec_id: Option<&str>) -> Request {
+        request.extensions_mut().insert(ClientInfo {
+            client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ..ClientInfo::default()
+        });
+        // Viceroy geolocates loopback to a US privacy state; a US Privacy
+        // string without a sale opt-out grants consent.
+        let cookie = ec_id.map_or_else(
+            || "us_privacy=1YNN".to_owned(),
+            |ec_id| format!("us_privacy=1YNN; ts-ec={ec_id}"),
+        );
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&cookie).expect("should build cookie header"),
+        );
+        request
+    }
+
+    /// Routes `request` with the fixture's client, driving the handler on the
+    /// fixture's clock so its page-phase lookup collection can reach the
+    /// lookup deadline.
+    fn route_on_clock(
+        router: &RouterService,
+        mut request: Request,
+        fixture: &AfterResponseFixture,
+    ) -> Response {
+        insert_outbound_client(
+            &mut request,
+            HttpClient::with_client(fixture.client.clone()),
+        );
+        let client_ip = request
+            .extensions_mut()
+            .get_or_insert_default::<ClientInfo>()
+            .client_ip;
+        request
+            .extensions_mut()
+            .insert(RequestGeo::lookup_once(client_ip));
+        fixture
+            .clock
+            .drive(router.oneshot(request))
+            .expect("should route request")
+    }
+
+    /// Routes a request whose response carries EC state and finalizes it as
+    /// the entry point does, returning the response, whether page-phase
+    /// lookups were dispatched and collected, and how long routing and
+    /// finalization held the response on the fixture's clock.
+    fn finalized_response(
+        fixture: &AfterResponseFixture,
+        request: Request,
+    ) -> (Response, bool, Duration) {
+        let router = TrustedServerApp::routes_for_state(&fixture.state);
+        let clock = fixture.clock.monotonic_clock();
+        let started = clock.now();
+        let mut response = route_on_clock(&router, request, fixture);
+        let mut ec_state = take_finalize_state(&mut response);
+        let dispatched = ec_state.ec_context.has_lookup_results_for_test();
+        fixture.clock.drive(crate::apply_edgezero_ec_finalize(
+            &fixture.state,
+            &mut ec_state,
+            &mut response,
+        ));
+        let held = clock.now().duration_since(started);
+        (response, dispatched, held)
+    }
+
+    /// Routes and finalizes one navigation for a returning `ec_id`, returning
+    /// the finalized response and how long collection held it.
+    fn finalized_returning_navigation(
+        fixture: &AfterResponseFixture,
+        ec_id: &str,
+    ) -> (Response, Duration) {
+        let (response, dispatched, held) = finalized_response(
+            fixture,
+            consented_request(navigation_request("/article"), Some(ec_id)),
+        );
+        assert!(dispatched, "should dispatch page-phase lookups");
+        (response, held)
+    }
+
+    fn set_cookies(response: &Response) -> Vec<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn mirror_set_cookie(response: &Response) -> Option<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|cookie| {
+                cookie.starts_with(&format!(
+                    "{}=",
+                    trusted_server_core::constants::COOKIE_TS_EIDS_MIRROR
+                ))
+            })
+            .map(str::to_owned)
+    }
+
+    /// The JSON of the mirror cookie `response` sets, if any.
+    fn decoded_mirror(response: &Response) -> Option<String> {
+        let cookie = mirror_set_cookie(response)?;
+        let value = cookie
+            .split(';')
+            .next()
+            .and_then(|pair| pair.split_once('='))
+            .map(|(_, value)| value)
+            .expect("should carry a mirror value");
+        let decoded =
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, value)
+                .expect("should encode the mirror as unpadded base64url");
+        Some(String::from_utf8(decoded).expect("should encode the mirror as UTF-8 JSON"))
+    }
+
+    #[test]
+    fn redirect_cancels_page_lookups_without_waiting() {
+        let mut fixture = mirrored_page_identity_fixture(PAGE_LOOKUP_BUDGET * 5);
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        fixture.client.respond_to(
+            Method::GET,
+            &format!("{}/article", fixture.state.settings.publisher.origin_url),
+            ScriptedReply::status(StatusCode::FOUND).header("content-type", "text/html"),
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK)
+                .body("late-provider-uid")
+                .after(PAGE_LOOKUP_BUDGET * 5),
+        );
+        let ec_id = format!("{}.redir1", "c".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+        let before = block_on(fixture.graph.get(&ec_id)).expect("should read the seeded row");
+
+        let (response, collected, held) = finalized_response(
+            &fixture,
+            consented_request(navigation_request("/article"), Some(&ec_id)),
+        );
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FOUND,
+            "should preserve the redirect"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should dispatch a provider lookup before the redirect"
+        );
+        assert!(
+            held < PAGE_LOOKUP_BUDGET,
+            "should cancel redirect lookups without waiting for their deadline, held {held:?}"
+        );
+        assert!(!collected, "should not collect a canceled lookup");
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should issue no identity cookies on redirect"
+        );
+        assert_eq!(
+            block_on(fixture.graph.get(&ec_id)).expect("should read the finalized row"),
+            before,
+            "should leave the identity record unchanged on redirect"
+        );
+    }
+
+    #[test]
+    fn page_lookup_within_the_deadline_reaches_the_record_and_the_mirror_cookie() {
+        // Arrange: ID-4. The origin and the lookup each take a quarter of the
+        // budget, so overlapped work holds the response a quarter and serial
+        // work a half.
+        let mut fixture = mirrored_page_identity_fixture(PAGE_LOOKUP_BUDGET / 4);
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        fixture.client.respond_to(
+            Method::GET,
+            &format!("{}/article", fixture.state.settings.publisher.origin_url),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><head></head><body>Example article</body></html>")
+                .after(PAGE_LOOKUP_BUDGET / 4),
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK)
+                .body("p-1")
+                .after(PAGE_LOOKUP_BUDGET / 4),
+        );
+        let ec_id = format!("{}.pg0002", "d".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (response, held) = finalized_returning_navigation(&fixture, &ec_id);
+
+        // Assert
+        assert_eq!(
+            owned_uid(&fixture, &ec_id).as_deref(),
+            Some("p-1"),
+            "should write the provider UID in the navigation's page-load write"
+        );
+        let decoded = decoded_mirror(&response)
+            .expect("should set the mirror cookie on the navigation's response");
+        assert!(
+            decoded.contains("\"p-1\"") && decoded.contains("ids.example.com"),
+            "should mirror the provider UID found on this navigation, got {decoded}"
+        );
+        assert!(
+            held < PAGE_LOOKUP_BUDGET / 2,
+            "should start the lookup while the origin fetch is pending, not after it, held {held:?}"
+        );
+    }
+
+    #[test]
+    fn page_lookup_past_the_deadline_is_skipped_without_delaying_the_response() {
+        // Arrange
+        let fixture = mirrored_page_identity_fixture(PAGE_LOOKUP_BUDGET * 5);
+        let ec_id = format!("{}.pg0003", "e".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (response, held) = finalized_returning_navigation(&fixture, &ec_id);
+
+        // Assert
+        assert_eq!(
+            owned_uid(&fixture, &ec_id),
+            None,
+            "should skip a provider that misses the deadline"
+        );
+        assert_eq!(
+            mirror_set_cookie(&response),
+            None,
+            "should set no mirror cookie from a skipped lookup"
+        );
+        assert!(
+            held <= PAGE_LOOKUP_BUDGET,
+            "should release the response at the deadline, held {held:?}"
+        );
+    }
+
+    /// WB-1: identity cookies are set only on navigation and EC route
+    /// responses. Expiring one (a withdrawal, a mirror revocation) is allowed
+    /// on any response, so an expiry `Set-Cookie` does not count as setting.
+    #[test]
+    fn identity_cookies_are_set_only_on_navigations_and_may_expire_anywhere() {
+        // Arrange
+        let fixture = mirrored_page_identity_fixture(Duration::ZERO);
+        // This case visits twice, then requests two subresources. Each must
+        // receive an actual origin response under the shared eligibility gate.
+        for _ in 0..3 {
+            fixture.client.respond_to(
+                Method::GET,
+                &format!("{}/article", fixture.state.settings.publisher.origin_url),
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "text/html")
+                    .body("<html><head></head><body>Example article</body></html>"),
+            );
+        }
+        let ec_id = format!("{}.wb0001", "f".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+        let sets_identity_cookie = |cookie: &str| {
+            let expiry = cookie
+                .split(';')
+                .any(|attribute| attribute.trim().eq_ignore_ascii_case("max-age=0"));
+            !expiry
+                && [
+                    trusted_server_core::constants::COOKIE_TS_EC,
+                    trusted_server_core::constants::COOKIE_TS_EIDS,
+                    trusted_server_core::constants::COOKIE_TS_EIDS_MIRROR,
+                ]
+                .iter()
+                .any(|name| cookie.starts_with(&format!("{name}=")))
+        };
+
+        // Act
+        let (new_visit, _, _) = finalized_response(
+            &fixture,
+            consented_request(navigation_request("/article"), None),
+        );
+        let (returning_visit, _, _) = finalized_response(
+            &fixture,
+            consented_request(navigation_request("/article"), Some(&ec_id)),
+        );
+        let others: Vec<(&str, Response)> = [
+            (
+                "subresource",
+                browser_request(Method::GET, "/article", "image"),
+                None,
+            ),
+            (
+                "subresource of a returning reader",
+                browser_request(Method::GET, "/article", "image"),
+                Some(ec_id.as_str()),
+            ),
+            (
+                "auction API",
+                browser_request(Method::POST, "/auction", "empty"),
+                Some(ec_id.as_str()),
+            ),
+            (
+                "page-bids API",
+                browser_request(Method::GET, "/_ts/page-bids", "empty"),
+                Some(ec_id.as_str()),
+            ),
+        ]
+        .into_iter()
+        .map(|(label, request, ec)| {
+            let (response, _, _) = finalized_response(&fixture, consented_request(request, ec));
+            (label, response)
+        })
+        .collect();
+
+        let mut revocation =
+            consented_request(empty_request(Method::POST, "/auction"), Some(&ec_id));
+        revocation
+            .headers_mut()
+            .insert("sec-gpc", HeaderValue::from_static("1"));
+        revocation.headers_mut().insert(
+            header::COOKIE,
+            format!("us_privacy=1YNN; ts-ec={ec_id}; __Host-ts-eids-mirror=stale")
+                .parse()
+                .expect("should carry a mirror to revoke"),
+        );
+        *revocation.body_mut() = Body::from(serde_json::json!({
+            "adUnits": [{"code": "example-slot", "mediaTypes": {"banner": {"sizes": [[300, 250]]}}}]
+        }).to_string());
+        let (revoked, _, _) = finalized_response(&fixture, revocation);
+
+        // Assert
+        assert_eq!(
+            new_visit.status(),
+            StatusCode::OK,
+            "should serve the new visitor's document"
+        );
+        assert_eq!(
+            returning_visit.status(),
+            StatusCode::OK,
+            "should serve the returning visitor's document"
+        );
+        assert!(
+            set_cookies(&new_visit)
+                .iter()
+                .any(|cookie| cookie.starts_with("ts-ec=") && !cookie.starts_with("ts-ec=;")),
+            "should set ts-ec on the navigation that mints it, got {:?}",
+            set_cookies(&new_visit)
+        );
+        assert!(
+            mirror_set_cookie(&returning_visit).is_some(),
+            "should set the mirror on a returning reader's navigation, got {:?}",
+            set_cookies(&returning_visit)
+        );
+        for (label, response) in &others {
+            if label.starts_with("subresource") {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "should serve a real {label} response"
+                );
+            }
+            let cookies = set_cookies(response);
+            assert!(
+                !cookies.iter().any(|cookie| sets_identity_cookie(cookie)),
+                "should set no identity cookie on the {label} response, got {cookies:?}"
+            );
+        }
+        let expiry = mirror_set_cookie(&revoked)
+            .expect("should emit the mirror revocation expiry on the API response");
+        assert!(
+            expiry.contains("Max-Age=0"),
+            "should expire the carried mirror"
+        );
+        assert!(
+            !set_cookies(&revoked)
+                .iter()
+                .any(|cookie| sets_identity_cookie(cookie)),
+            "should emit no positive identity cookie during API revocation"
+        );
+        assert_eq!(
+            revoked.headers()[header::CACHE_CONTROL],
+            "no-store, private",
+            "should preserve terminal privacy for expiry cookies"
+        );
+    }
+
+    /// The ID5 fetch URL for partner 1234 at the example endpoint.
+    const ID5_LOOKUP_URL: &str = "https://id5.example.com/gs/v2/1234.json";
+
+    /// An app state built from settings that enable the registered ID5
+    /// provider in the page phase for a mirrored partner.
+    fn id5_fixture() -> AfterResponseFixture {
+        let provider_config: IdentityProviderConfig = serde_json::from_value(serde_json::json!({
+            "id": "id5",
+            "kind": "id5",
+            "endpoint": "https://id5.example.com/gs/v2",
+            "allowed_domains": ["id5.example.com"],
+            "sources": ["id5.example.com"],
+            "settings": { "partner_id": 1234 },
+        }))
+        .expect("should parse the ID5 provider config");
+        let partner: EcPartner = serde_json::from_value(serde_json::json!({
+            "name": "id5",
+            "source_domain": "id5.example.com",
+            "bidstream_enabled": true,
+            "mirror_enabled": true
+        }))
+        .expect("should build the ID5 partner");
+        let mut settings = test_settings();
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
+        settings.ec.partners = vec![partner];
+        settings.ec.identity_providers = vec![provider_config];
+        let state = app_state_for_settings(settings);
+        let graph =
+            crate::require_identity_graph(&state.identity).expect("should open identity graph");
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            Method::GET,
+            &format!("{}/article", state.settings.publisher.origin_url),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><head></head><body>Example article</body></html>"),
+        );
+        client.respond_to(
+            Method::POST,
+            ID5_LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK).body(
+                serde_json::json!({
+                    "universal_uid": "id5-example-uid",
+                    "signature": "",
+                    "cache_control": { "max_age_sec": 3600 },
+                })
+                .to_string(),
+            ),
+        );
+        AfterResponseFixture {
+            state,
+            clock,
+            client,
+            graph,
+        }
+    }
+
+    #[test]
+    fn id5_lookup_reaches_the_minted_record_and_the_mirror_of_the_same_navigation() {
+        // Arrange
+        let fixture = id5_fixture();
+
+        // Act
+        let (response, dispatched, _) = finalized_response(
+            &fixture,
+            consented_request(navigation_request("/article"), None),
+        );
+
+        // Assert
+        assert!(dispatched, "should dispatch the ID5 lookup at navigation");
+        let ec_id = set_cookies(&response)
+            .iter()
+            .find_map(|cookie| {
+                cookie
+                    .strip_prefix("ts-ec=")
+                    .and_then(|rest| rest.split(';').next())
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+            .expect("should set ts-ec on the navigation that mints it");
+        let snapshot = block_on(fixture.graph.load_snapshot(&ec_id));
+        let stored = snapshot
+            .entry_for(&ec_id)
+            .and_then(|entry| entry.ids.get("id5.example.com"))
+            .map(|record| record.uid.clone());
+        assert_eq!(
+            stored.as_deref(),
+            Some("id5-example-uid"),
+            "should write the ID5 UID in the write that creates the record"
+        );
+        let decoded = decoded_mirror(&response)
+            .expect("should set the mirror cookie on the same navigation response");
+        assert!(
+            decoded.contains("id5-example-uid"),
+            "should mirror the ID5 UID found on this navigation, got {decoded}"
         );
     }
 
@@ -3952,7 +4990,7 @@ mod tests {
     }
 
     #[test]
-    fn publisher_request_without_fetch_metadata_navigation_gets_no_permit() {
+    fn publisher_document_request_without_sec_fetch_mode_gets_a_permit() {
         let router = test_router();
         let mut prefetch = navigation_request("/article");
         prefetch
@@ -3967,10 +5005,23 @@ mod tests {
 
             let mut state = take_finalize_state(&mut response);
             assert!(
-                state.ec_context.take_navigation_permit_for_test().is_none(),
-                "should not issue a permit without a top-level navigation"
+                state.ec_context.take_navigation_permit_for_test().is_some(),
+                "should issue a permit to any Sec-Fetch-Dest document navigation"
             );
         }
+    }
+
+    #[test]
+    fn publisher_subresource_request_gets_no_permit() {
+        let router = test_router();
+
+        let mut response = route(&router, browser_request(Method::GET, "/article", "image"));
+
+        let mut state = take_finalize_state(&mut response);
+        assert!(
+            state.ec_context.take_navigation_permit_for_test().is_none(),
+            "should not issue a permit to a subresource request"
+        );
     }
 
     #[test]
@@ -3994,21 +5045,14 @@ mod tests {
     }
 
     #[test]
-    fn browser_device_signals_from_extension_reach_ec_finalize_state() {
-        // Regression guard for the EdgeZero JA4/H2 signal loss: the entry point
-        // derives DeviceSignals from the original FastlyRequest (the only place
-        // get_tls_ja4/get_client_h2_fingerprint return real values) and stores
-        // them in the request extensions. A browser-shaped signal must survive
-        // dispatch so the EC bot gate classifies the request as a real browser
-        // and keeps the KV-backed generation/finalize path active.
+    fn ingress_browser_signals_reach_ec_finalize_state() {
+        // A browser User-Agent with the runtime TLS JA4 EdgeZero's ingress
+        // captured must reach the EC bot gate through dispatch, so it
+        // classifies the request as a real browser and keeps the KV-backed
+        // generation/finalize path active.
         let router = test_router();
         let mut req = empty_request(Method::GET, "/some-page");
-        req.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut req);
 
         let response = route(&router, req);
 
@@ -4017,17 +5061,155 @@ mod tests {
             .get::<super::EcFinalizeState>()
             .expect("fallback response should carry EcFinalizeState");
         assert!(
-            finalize.is_real_browser,
-            "browser-shaped JA4/H2 signals from the request extension must mark the request as a real browser"
+            finalize
+                .ec_context
+                .device_signals()
+                .is_some_and(DeviceSignals::looks_like_browser),
+            "browser-shaped User-Agent and ingress JA4 must mark the request as a real browser"
+        );
+        assert!(
+            finalize.use_finalize_kv,
+            "a browser must keep the KV-backed finalize path"
         );
     }
 
     #[test]
-    fn missing_device_signals_extension_classifies_as_non_browser() {
-        // Without the entry-point-captured signals, the reconstructed request
-        // cannot expose JA4/H2, so the bot gate falls back to non-browser. This
-        // documents the regression the extension threading fixes: the same
-        // request that looks like a browser above is treated as a bot here.
+    fn ec_request_state_reads_the_configured_sharedid_cookie() {
+        let mut settings = test_settings();
+        settings
+            .integrations
+            .insert_config(
+                "prebid",
+                &serde_json::json!({
+                    "enabled": true,
+                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                    "bundle": { "modules": { "bidder": ["exampleBidderBidAdapter"] } },
+                    "managed_user_ids": [
+                        { "name": "sharedId", "storage": { "type": "cookie", "name": "_pubcid" } }
+                    ],
+                }),
+            )
+            .expect("should configure Prebid");
+        let state = build_state_from_settings(settings).expect("should build app state");
+        let req = request_builder()
+            .method(Method::GET)
+            .uri("https://www.example.com/article")
+            .header(header::COOKIE, "sharedId=legacy-id; _pubcid=configured-id")
+            .body(Body::empty())
+            .expect("should build request");
+        let context = context_with_client(
+            empty_request(Method::GET, "/article"),
+            ScriptedHttpClient::forbidding().http_client(),
+        );
+        let services =
+            build_per_request_services(&state, &context).expect("should build request services");
+
+        let ec = super::build_ec_request_state(&state.identity, &services, &req);
+
+        assert_eq!(
+            ec.sharedid.readable_value(),
+            Some("configured-id"),
+            "should read the cookie named by Prebid's storage.name, not `sharedId`"
+        );
+    }
+
+    #[test]
+    fn after_response_lookups_run_only_for_real_browsers() {
+        let mut settings = test_settings();
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
+        settings.ec.partners = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "Pull partner",
+                "source_domain": "partner.example.com",
+                "pull_sync_enabled": true,
+                "pull_sync_url": "https://sync.example.com/pull",
+                "pull_sync_allowed_domains": ["sync.example.com"],
+                "ts_pull_token": "example-pull-token-32-bytes-minimum",
+            }))
+            .expect("should build pull-sync partner"),
+        ];
+        let state = build_state_from_settings(settings).expect("should build app state");
+        let browser_request = || {
+            let mut req = request_builder()
+                .method(Method::GET)
+                .uri("https://www.example.com/article")
+                .header(header::COOKIE, format!("ts-ec={}.test01", "a".repeat(64)))
+                .header(header::REFERER, "https://www.example.com/")
+                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .body(Body::empty())
+                .expect("should build request");
+            insert_browser_signals(&mut req);
+            req
+        };
+        let context = context_with_client(
+            browser_request(),
+            ScriptedHttpClient::forbidding().http_client(),
+        );
+        let services =
+            build_per_request_services(&state, &context).expect("should build request services");
+        let req = browser_request();
+        let mut ec = super::build_ec_request_state(&state.identity, &services, &req);
+        assert!(
+            ec.is_real_browser,
+            "should classify the request as a browser"
+        );
+
+        let browser = super::prepare_after_response_lookups(&state, &services, &req, &ec);
+        ec.is_real_browser = false;
+        let bot = super::prepare_after_response_lookups(&state, &services, &req, &ec);
+
+        assert!(
+            bot.is_none(),
+            "should never prepare pull sync for a client that fails the browser check"
+        );
+        let browser = browser.expect("should prepare pull sync for a real browser");
+        assert_eq!(
+            browser.referer.as_deref(),
+            Some("https://www.example.com/"),
+            "should capture the Referer for after-response providers"
+        );
+        assert_eq!(
+            browser.accept_language.as_deref(),
+            Some("en-US,en;q=0.9"),
+            "should capture the Accept-Language for after-response providers"
+        );
+    }
+
+    #[test]
+    fn ec_request_state_refuses_a_ja4_that_contradicts_the_user_agent() {
+        let state = build_state_from_settings(test_settings()).expect("should build app state");
+        let context = context_with_client(
+            empty_request(Method::GET, "/article"),
+            ScriptedHttpClient::forbidding().http_client(),
+        );
+        let services =
+            build_per_request_services(&state, &context).expect("should build request services");
+        for (ja4, allowed) in [(CHROMIUM_JA4, true), (PYTHON_JA4, false)] {
+            let mut req = request_builder()
+                .method(Method::GET)
+                .uri("https://www.example.com/article")
+                .header(header::USER_AGENT, CHROME_USER_AGENT)
+                .body(Body::empty())
+                .expect("should build request");
+            // As EdgeZero's Fastly ingress records the runtime TLS JA4.
+            insert_ja4(
+                req.extensions_mut(),
+                captured_ja4(ja4, Ja4Source::RuntimeTls),
+            );
+
+            let ec = super::build_ec_request_state(&state.identity, &services, &req);
+
+            assert_eq!(
+                ec.is_real_browser, allowed,
+                "should allow creation only when the JA4 {ja4:?} matches the Chrome User-Agent"
+            );
+        }
+    }
+
+    #[test]
+    fn request_without_browser_signals_does_not_look_like_a_browser() {
+        // Without a User-Agent or an ingress JA4, the derived signals have no
+        // JA4 class or platform, so the request does not look like a browser.
         let router = test_router();
         let response = route(&router, empty_request(Method::GET, "/some-page"));
 
@@ -4036,9 +5218,49 @@ mod tests {
             .get::<super::EcFinalizeState>()
             .expect("fallback response should carry EcFinalizeState");
         assert!(
-            !finalize.is_real_browser,
-            "a request without captured device signals should not be classified as a real browser"
+            !finalize
+                .ec_context
+                .device_signals()
+                .is_some_and(DeviceSignals::looks_like_browser),
+            "a request without a User-Agent or ingress JA4 should not look like a real browser"
         );
+    }
+
+    #[test]
+    fn identity_writes_are_refused_only_for_known_non_browsers() {
+        // Missing signals must never refuse identity writes; only trusted
+        // signals classifying a known non-browser do. A trusted Python JA4
+        // behind a Chrome User-Agent is one (ID-7).
+        let router = test_router();
+        let mut known_non_browser = empty_request(Method::GET, "/some-page");
+        known_non_browser.headers_mut().insert(
+            header::USER_AGENT,
+            HeaderValue::from_static(CHROME_USER_AGENT),
+        );
+        insert_ja4(
+            known_non_browser.extensions_mut(),
+            captured_ja4(PYTHON_JA4, Ja4Source::RuntimeTls),
+        );
+
+        for (label, request, writes) in [
+            (
+                "missing signals",
+                empty_request(Method::GET, "/some-page"),
+                true,
+            ),
+            ("a known non-browser", known_non_browser, false),
+        ] {
+            let response = route(&router, request);
+
+            let finalize = response
+                .extensions()
+                .get::<super::EcFinalizeState>()
+                .expect("fallback response should carry EcFinalizeState");
+            assert_eq!(
+                finalize.use_finalize_kv, writes,
+                "should decide finalize writes for {label}"
+            );
+        }
     }
 
     #[test]
@@ -4119,6 +5341,290 @@ mod tests {
     }
 
     #[test]
+    fn proxy_policy_named_route_delivers_eligible_cookie_identity() {
+        let mut settings = test_settings();
+        settings.proxy.identity_endpoints =
+            vec![trusted_server_core::proxy_policy::ProxyIdentityEndpoint {
+                id: "impression".to_owned(),
+                origin: "https://measurement.example.com".to_owned(),
+                path_exact: Some("/events/impression.gif".to_owned()),
+                path_prefix: None,
+            }];
+        settings
+            .response_headers
+            .insert("cache-control".to_owned(), "public, max-age=600".to_owned());
+        settings
+            .response_headers
+            .insert("etag".to_owned(), "operator-validator".to_owned());
+        let identity = format!("{}.Pd1234", "9".repeat(64));
+        let target = "https://measurement.example.com/events/impression.gif";
+        let token =
+            trusted_server_core::http_util::compute_encrypted_sha256_token(&settings, target);
+        let path = format!(
+            "/first-party/proxy?tsurl={}&tstoken={token}",
+            urlencoding::encode(target)
+        );
+        let expected = format!("{target}?ts-ec={identity}");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            &expected,
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "image/gif")
+                .header("cache-control", "public, max-age=600")
+                .header("surrogate-control", "max-age=600")
+                .header("etag", "origin-validator")
+                .body("pixel"),
+        );
+        let state = app_state_for_settings(settings);
+        let router = TrustedServerApp::routes_for_state(&state);
+        let mut request = empty_request(Method::GET, &path);
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("ts-ec={identity}; us_privacy=1YNN"))
+                .expect("should attach eligible cookies"),
+        );
+        insert_outbound_client(&mut request, HttpClient::with_client(origin.clone()));
+        request.extensions_mut().insert(RequestGeo::new(
+            None,
+            Some(GeoInfo {
+                country: "US".to_owned(),
+                region: Some("CA".to_owned()),
+                city: Some("Example City".to_owned()),
+                continent: Some("NA".to_owned()),
+                coordinates: Some(trusted_server_core::platform::GeoCoordinates {
+                    latitude: 0.0,
+                    longitude: 0.0,
+                }),
+                metro_code: Some(0),
+                asn: None,
+            }),
+        ));
+        request.extensions_mut().insert(ClientInfo::default());
+        // Admission must use the scripted client's clock: its deliberate
+        // process-clock offset rejects deadlines from unadmitted oneshot calls.
+        let mut app = edgezero_core::app::App::new(router.clone());
+        app.set_monotonic_clock(clock.monotonic_clock());
+        let resolved = router.resolve(request.method(), request.uri().path());
+        let head = edgezero_core::IngressHead::from_request(
+            &request,
+            app.monotonic_now(),
+            resolved.resolution().clone(),
+            edgezero_core::IngressHeadAccounting::HostManaged,
+            edgezero_core::IngressFraming::HostManaged,
+        );
+        let edgezero_core::IngressAdmissionOutcome::Admitted {
+            completion: _completion,
+            ingress,
+        } = app
+            .admit_ingress(&head)
+            .expect("should admit the signed creative request")
+        else {
+            panic!("should admit the signed creative request");
+        };
+        let mut response = block_on(router.dispatch_resolved(resolved, request, ingress))
+            .expect("should route signed creative request on the scripted clock");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should reach the eligible HTTPS endpoint"
+        );
+        let finalize = response
+            .extensions()
+            .get::<super::EcFinalizeState>()
+            .expect("should retain actual route context");
+        assert_eq!(
+            finalize.ec_context.existing_cookie_ec_id(),
+            Some(identity.as_str()),
+            "should disclose the canonical incoming cookie"
+        );
+        assert!(
+            !finalize.ec_context.ec_generated(),
+            "should not generate identity for an asset"
+        );
+        let counters = crate::sandbox::SandboxCounters {
+            ordinal: 1,
+            builds: 1,
+            request_id: "request-example".to_owned(),
+        };
+        crate::finalize_response(
+            &mut response,
+            &crate::FinalizeInputs {
+                state: &state,
+                geo: None,
+                counters: &counters,
+            },
+        );
+        let sent = origin.requests();
+        assert_eq!(sent.len(), 1, "should send exactly one eligible event");
+        assert_eq!(
+            sent[0].uri.to_string(),
+            expected,
+            "should pass the route's reader context to the proxy"
+        );
+        assert_eq!(
+            sent[0].cache_policy,
+            edgezero_core::outbound::OutboundCachePolicy::Bypass,
+            "should bypass upstream caches for identity endpoints"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store, private",
+            "should retain terminal privacy after operator headers"
+        );
+        for name in ["etag", "surrogate-control"] {
+            assert!(
+                !response.headers().contains_key(name),
+                "should remove shared-cache directives and validators"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_policy_named_route_preserves_withdrawal_and_terminal_privacy() {
+        let mut settings = test_settings();
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
+        settings
+            .response_headers
+            .insert("cache-control".to_owned(), "public, max-age=600".to_owned());
+        settings
+            .response_headers
+            .insert("etag".to_owned(), "late-validator".to_owned());
+        let state = app_state_for_settings(settings.clone());
+        let graph =
+            crate::require_identity_graph(&state.identity).expect("should open identity graph");
+        let identity = format!("{}.Pd1234", "9".repeat(64));
+        let mut entry = KvEntry::tombstone(1_700_000_000);
+        entry.consent.ok = true;
+        block_on(graph.create(&identity, &entry)).expect("should seed a live test identity");
+        let router = TrustedServerApp::routes_for_state(&state);
+        let mut request = empty_request(
+            Method::GET,
+            "/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fpixel.gif&tstoken=invalid",
+        );
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("ts-ec={identity}; us_privacy=1YYN"))
+                .expect("should attach withdrawal cookies"),
+        );
+        request
+            .headers_mut()
+            .insert("sec-gpc", HeaderValue::from_static("1"));
+        // The geo the entry point's lookup would hold for a US privacy state.
+        let geo = GeoInfo {
+            country: "US".to_owned(),
+            region: Some("CA".to_owned()),
+            city: Some("Example City".to_owned()),
+            continent: Some("NA".to_owned()),
+            coordinates: Some(trusted_server_core::platform::GeoCoordinates {
+                latitude: 0.0,
+                longitude: 0.0,
+            }),
+            metro_code: Some(0),
+            asn: None,
+        };
+        let origin = ScriptedHttpClient::forbidding();
+        insert_outbound_client(&mut request, HttpClient::with_client(origin.clone()));
+        request
+            .extensions_mut()
+            .insert(RequestGeo::new(None, Some(geo)));
+        request.extensions_mut().insert(ClientInfo::default());
+        let mut response = block_on(router.oneshot(request)).expect("should route request");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should preserve the existing invalid-signature status"
+        );
+        {
+            let finalize = response
+                .extensions()
+                .get::<super::EcFinalizeState>()
+                .expect("should retain normal named-route finalization state");
+            assert!(
+                finalize.use_finalize_kv,
+                "should keep authoritative withdrawal writes even without browser signals"
+            );
+            assert!(
+                !finalize.ec_context.ec_generated(),
+                "should not mint identity on an asset request"
+            );
+        }
+        response.extensions_mut().insert(RequestFilterEffects {
+            request_headers: Vec::new(),
+            response_headers: vec![
+                HeaderMutation::set("cache-control", "public, max-age=600"),
+                HeaderMutation::set("etag", "late-filter-validator"),
+                HeaderMutation::append("set-cookie", "ts-ec=external; Path=/"),
+                HeaderMutation::append("set-cookie", "ordinary=keep; Path=/"),
+            ],
+        });
+        let counters = crate::sandbox::SandboxCounters {
+            ordinal: 1,
+            builds: 1,
+            request_id: "request-example".to_owned(),
+        };
+        // The actual entry-point finalizer settles external filter effects before
+        // EC provenance filtering, then reasserts terminal privacy.
+        crate::finalize_response(
+            &mut response,
+            &crate::FinalizeInputs {
+                state: &state,
+                geo: None,
+                counters: &counters,
+            },
+        );
+        origin.assert_no_requests();
+        assert!(
+            !response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| value.as_bytes().starts_with(b"ts-ec=external")),
+            "should filter external managed-cookie writes before core provenance ends"
+        );
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| value.as_bytes().starts_with(b"ordinary=keep")),
+            "should preserve ordinary integration cookies"
+        );
+
+        let record = block_on(graph.get(&identity))
+            .expect("should read withdrawn record")
+            .expect("should retain a tombstone")
+            .0;
+        assert!(
+            !record.consent.ok,
+            "should tombstone the identity through normal route finalization"
+        );
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| value
+                    .to_str()
+                    .is_ok_and(|value| value.starts_with("ts-ec=") && value.contains("Max-Age=0"))),
+            "should expire the withdrawn EC cookie"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .expect("should set privacy"),
+            "no-store, private",
+            "should retain terminal privacy after late filters"
+        );
+        assert!(
+            !response.headers().contains_key(header::ETAG),
+            "should remove late identity validators"
+        );
+    }
+
+    #[test]
     fn dispatch_named_route_attaches_ec_finalize_state() {
         // Named routes must also thread EC finalize state, mirroring how the
         // legacy path finalizes every response with the pre-routing EcContext.
@@ -4135,6 +5641,116 @@ mod tests {
                 .is_some(),
             "named-route responses should carry EcFinalizeState for entry-point EC finalization"
         );
+    }
+
+    fn consent_update_request(origin: &str) -> edgezero_core::http::Request {
+        let mut request = request_builder()
+            .method(Method::POST)
+            .uri("https://publisher.example.com/_ts/consent")
+            .header(header::HOST, "publisher.example.com")
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"gppString":null,"applicableSections":[]}"#))
+            .expect("should build consent update request");
+        // The entry point records runtime TLS metadata, which makes the
+        // serving origin HTTPS for the same-origin check.
+        request.extensions_mut().insert(ClientInfo {
+            tls_protocol: Some("TLSv1.3".to_owned()),
+            ..ClientInfo::default()
+        });
+        request
+    }
+
+    #[test]
+    fn consent_update_rejects_other_methods_and_foreign_origins_locally() {
+        let origin = ScriptedHttpClient::forbidding();
+        let router = test_router();
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::TRACE,
+        ] {
+            let response = route_through(
+                &router,
+                empty_request(method.clone(), "/_ts/consent"),
+                &origin,
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "should reject {method} locally"
+            );
+            assert_eq!(
+                response.headers()[header::ALLOW],
+                "POST",
+                "should advertise POST for {method}"
+            );
+            assert!(
+                response.headers().get(header::SET_COOKIE).is_none(),
+                "should not set cookies when rejecting {method}"
+            );
+        }
+
+        let response = route_through(
+            &router,
+            consent_update_request("https://foreign.example.com"),
+            &origin,
+        );
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should reject a foreign origin"
+        );
+        assert!(
+            response.headers().get(header::SET_COOKIE).is_none(),
+            "should not set cookies for a foreign origin"
+        );
+        origin.assert_no_requests();
+    }
+
+    #[test]
+    fn consent_update_acknowledges_by_store_availability_not_the_bot_gate() {
+        // The fixture request carries no browser signals, so it fails the bot
+        // gate. A grant writes nothing here, so only store absence reports 503.
+        for (ec_store, expected) in [
+            (None, StatusCode::SERVICE_UNAVAILABLE),
+            (Some("ec_identity_store".to_owned()), StatusCode::NO_CONTENT),
+        ] {
+            let origin = ScriptedHttpClient::forbidding();
+            let mut settings = test_settings();
+            settings.ec.ec_store = ec_store.clone();
+            let state = app_state_for_settings(settings);
+            assert_eq!(
+                state.registry.identity_graph_available(),
+                ec_store.is_some(),
+                "should advertise consent sync only with a record store (ec_store {ec_store:?})"
+            );
+            let router = TrustedServerApp::routes_for_state(&state);
+
+            let response = route_through(
+                &router,
+                consent_update_request("https://publisher.example.com"),
+                &origin,
+            );
+
+            assert_eq!(
+                response.status(),
+                expected,
+                "should acknowledge by store availability (ec_store {ec_store:?})"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<super::EcFinalizeState>()
+                    .is_some(),
+                "should carry EcFinalizeState so entry-point finalization reconciles the snapshot"
+            );
+            origin.assert_no_requests();
+        }
     }
 
     #[test]
@@ -4156,12 +5772,7 @@ mod tests {
             )
             .body(Body::empty())
             .expect("should build authenticated EIDs diagnostic request");
-        request.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut request);
 
         let response = route(&router, request);
 
@@ -4194,12 +5805,7 @@ mod tests {
             )
             .body(Body::empty())
             .expect("should build authenticated EC diagnostic request");
-        request.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut request);
 
         let response = route(&router, request);
 
@@ -4252,6 +5858,148 @@ mod tests {
             response.status(),
             StatusCode::METHOD_NOT_ALLOWED,
             "HEAD on a named GET path should reach the publisher fallback, not return 405"
+        );
+    }
+
+    const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+        ("GET", "/first-party/proxy"),
+        ("GET", "/first-party/sign"),
+        ("POST", "/first-party/sign"),
+        ("GET", "/first-party/click"),
+        ("GET", "/first-party/proxy-rebuild"),
+        ("POST", "/first-party/proxy-rebuild"),
+        ("POST", "/auction"),
+    ];
+
+    #[test]
+    fn turned_off_endpoints_answer_404_locally() {
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        settings.auction.rewrite_creatives = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the endpoints turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!("{method} {path}");
+            let request_method =
+                Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+            let response = route(&router, empty_request(request_method, path));
+
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{label}: should answer 404 while turned off"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store, private"),
+                "{label}: should keep the turned-off answer out of every cache"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{label}: should answer the turned-off body as plain text"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<TerminalPrivateResponse>()
+                    .is_some(),
+                "{label}: should leave the router marked terminal-private"
+            );
+            let body = response
+                .into_body()
+                .into_bytes()
+                .unwrap_or_else(|| panic!("{label}: should buffer the turned-off body"));
+            assert_eq!(
+                body.as_ref(),
+                trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+                "{label}: should answer the turned-off body"
+            );
+        }
+    }
+
+    #[test]
+    fn each_switch_turns_off_only_its_own_endpoints() {
+        // The first case is the default auction config: the auction off and
+        // the creative switches at their defaults. The last two set click
+        // wrapping apart from `rewrite_creatives`.
+        for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+            (false, true, None),
+            (true, false, None),
+            (true, false, Some(true)),
+            (true, true, Some(false)),
+        ] {
+            let mut settings = test_settings();
+            settings.auction.enabled = auction_enabled;
+            settings.auction.rewrite_creatives = rewrite_creatives;
+            settings.auction.rewrite_clicks = rewrite_clicks;
+            let state =
+                build_state_from_settings(settings).expect("should build state for the switches");
+            let router = TrustedServerApp::routes_for_state(&state);
+
+            for (method, path) in TURNED_OFF_REQUESTS {
+                let label = format!(
+                    "{method} {path} with auction.enabled = {auction_enabled}, \
+                     rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+                );
+                let expected_off = match *path {
+                    "/auction" => !auction_enabled,
+                    "/first-party/click" | "/first-party/proxy-rebuild" => {
+                        !rewrite_clicks.unwrap_or(rewrite_creatives)
+                    }
+                    _ => !rewrite_creatives,
+                };
+                let request_method =
+                    Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+                let response = route(&router, empty_request(request_method, path));
+
+                let turned_off = response.status() == StatusCode::NOT_FOUND
+                    && response.into_body().into_bytes().is_some_and(|body| {
+                        body.as_ref()
+                            == trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes()
+                    });
+                assert_eq!(
+                    turned_off, expected_off,
+                    "{label}: should follow only its own switch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turned_off_auction_answers_the_local_404() {
+        // A turned-off `/auction` serves no auction.
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the auction turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
+
+        assert_eq!(
+            auction.status(),
+            StatusCode::NOT_FOUND,
+            "a turned-off auction should answer 404"
+        );
+        let body = auction
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "a turned-off auction should answer the turned-off body"
         );
     }
 
@@ -4824,11 +6572,51 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_fallback_reads_returning_ec_beside_a_non_ascii_cookie() {
+        // Arrange
+        let state = build_state_from_settings(test_settings()).expect("should build state");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            &format!("{}/article", state.settings.publisher.origin_url),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><body>example</body></html>"),
+        );
+        let services = runtime_services_with_upstream(&origin, &clock);
+        let ec_id = format!("{}.utf801", "e".repeat(64));
+        let mut req = navigation_request("/article");
+        // Browsers send UTF-8 cookie values as raw bytes, which are not
+        // visible ASCII but are valid header bytes.
+        req.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_bytes(format!("ts-ec={ec_id}; city=M\u{fc}nchen").as_bytes())
+                .expect("should build a cookie header with UTF-8 bytes"),
+        );
+
+        // Act
+        let mut response = block_on(super::dispatch_fallback(&state, &services, req));
+
+        // Assert
+        let ec_state = take_finalize_state(&mut response);
+        assert_eq!(
+            ec_state.ec_context.ec_value(),
+            Some(ec_id.as_str()),
+            "should read the returning EC when another cookie in the field is non-ASCII"
+        );
+        assert!(
+            !ec_state.ec_context.ec_generated(),
+            "should not mint a new EC for a returning browser"
+        );
+    }
+
+    #[test]
     fn dispatch_runs_request_filter_and_threads_response_effects() {
         // Regression guard for the EdgeZero request-filter bypass: the publisher
         // fallback must run the integration request-filter pipeline (DataDome
         // protection registers here) and thread the filter's response effects out
-        // via extensions so the entry point applies them after EC finalization.
+        // via extensions so the entry point applies them before EC finalization.
         // Without a live backend the publisher proxy errors, but the response must
         // still carry the RequestFilterEffects the filter emitted — proving the
         // filter ran on the dispatch path.
@@ -4845,6 +6633,34 @@ mod tests {
                 .iter()
                 .any(|m| m.name == "x-filter-effect"),
             "the filter's response-header effect must be threaded out for the entry point to apply"
+        );
+    }
+
+    #[test]
+    fn ec_route_runs_request_filters() {
+        let router = router_with_request_filters(vec![Arc::new(ChallengeRequestFilter)]);
+        let response = route(&router, empty_request(Method::POST, "/_ts/api/v1/ec"));
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should let a request filter answer the EC route"
+        );
+        let effects = response
+            .extensions()
+            .get::<RequestFilterEffects>()
+            .expect("should carry the filter's response effects");
+        assert!(
+            effects
+                .response_headers
+                .iter()
+                .any(|mutation| mutation.name == "x-challenge"),
+            "should thread the filter's response-header effect out of the EC route"
+        );
+        assert_eq!(
+            response.into_body().into_bytes().as_deref(),
+            Some(&b"blocked"[..]),
+            "should return the filter's own response body"
         );
     }
 
@@ -4882,6 +6698,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_filter_answer_wins_over_a_turned_off_auction() {
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let challenged = router_with_settings_and_request_filters(
+            settings.clone(),
+            vec![Arc::new(ChallengeRequestFilter)],
+        );
+        let allowed = router_with_settings_and_request_filters(
+            settings,
+            vec![Arc::new(RecordingRequestFilter)],
+        );
+
+        let challenge = route(&challenged, empty_request(Method::POST, "/auction"));
+        let turned_off = route(&allowed, empty_request(Method::POST, "/auction"));
+
+        assert_eq!(
+            challenge.status(),
+            StatusCode::FORBIDDEN,
+            "should keep the request filter's answer while the auction is off"
+        );
+        let challenge_body = challenge
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the challenge body");
+        assert_eq!(
+            challenge_body.as_ref(),
+            b"blocked",
+            "should answer the request filter's body, not the turned-off body"
+        );
+        assert_eq!(
+            turned_off.status(),
+            StatusCode::NOT_FOUND,
+            "should answer the turned-off 404 when the request filter continues"
+        );
+        let turned_off_body = turned_off
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            turned_off_body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "should answer the turned-off body when the request filter continues"
+        );
+    }
+
     fn recovery_eligible_of(response: &Response) -> bool {
         response
             .extensions()
@@ -4899,13 +6761,122 @@ mod tests {
             .header("sec-fetch-dest", "document")
             .body(Body::empty())
             .expect("should build request");
-        req.extensions_mut().insert(DeviceSignals::derive(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            Some("t13d1516h2_8daaf6152771_b186095e22b6"),
-            Some("1:65536;2:0;4:6291456;6:262144"),
-        ));
+        insert_browser_signals(&mut req);
         req
+    }
+
+    #[test]
+    fn sliding_ec_renews_held_publisher_identity_before_terminal_privacy() {
+        let identity = format!("{}.test01", "a".repeat(64));
+        for sliding in [false, true] {
+            let mut settings = test_settings();
+            settings.auction.enabled = false;
+            settings.auction.providers.clear();
+            settings.creative_opportunities = None;
+            let mut configured =
+                serde_json::to_value(settings).expect("should serialize Fastly route settings");
+            configured["ec"]["sliding_refresh"] = serde_json::json!(sliding);
+            configured["ec"]["max_age_days"] = serde_json::json!(30);
+            configured["ec"]["ec_store"] = serde_json::Value::Null;
+            configured["ec"]["storage"] = serde_json::Value::Null;
+            let settings: Settings = serde_json::from_value(configured)
+                .expect("should configure sliding EC without storage");
+            let state = app_state_for_settings(settings);
+            let router = TrustedServerApp::routes_for_state(&state);
+            let clock = TestClock::new();
+            let origin = ScriptedHttpClient::new(&clock);
+            for (path, mime) in [("/article", "text/html"), ("/asset.css", "text/css")] {
+                origin.respond_to(
+                    Method::GET,
+                    &format!("{}{path}", state.settings.publisher.origin_url),
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("content-type", mime)
+                        .header("cache-control", "public, max-age=600")
+                        .header("surrogate-control", "max-age=600")
+                        .body("<html><head></head><body>Example article</body></html>"),
+                );
+            }
+            for (method, path, document) in [
+                (Method::GET, "/article", true),
+                (Method::GET, "/asset.css", false),
+                (Method::GET, "/_ts/api/v1/ec", true),
+                (Method::POST, "/_ts/api/v1/ec", true),
+                (Method::GET, "/health", false),
+                (Method::POST, "/_ts/api/v1/identify", false),
+            ] {
+                let mut request =
+                    browser_request(method, path, if document { "document" } else { "empty" });
+                request.extensions_mut().insert(ClientInfo {
+                    client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    ..ClientInfo::default()
+                });
+                request.headers_mut().insert(
+                    header::COOKIE,
+                    HeaderValue::from_str(&format!("us_privacy=1YNN; ts-ec={identity}"))
+                        .expect("should encode held identity"),
+                );
+                let mut response = route_with_host_geo(&router, request, &origin);
+                if let Some(mut ec_state) =
+                    response.extensions_mut().remove::<super::EcFinalizeState>()
+                {
+                    clock.drive(crate::apply_edgezero_ec_finalize(
+                        &state,
+                        &mut ec_state,
+                        &mut response,
+                    ));
+                } else {
+                    // The liveness probe is an operational response, which
+                    // never carries EC state to finalization.
+                    assert!(
+                        matches!(path, "/_ts/api/v1/ec" | "/health"),
+                        "should skip finalization only for the unsupported EC route and the liveness probe: {path}"
+                    );
+                }
+                // The entry point runs this after identity finalization and late filter effects.
+                crate::apply_terminal_response_effects(&mut response);
+                if path == "/_ts/api/v1/ec" {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::NOT_IMPLEMENTED,
+                        "should preserve unsupported EC route"
+                    );
+                }
+                let cookies: Vec<_> = response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .collect();
+                if path == "/article" && sliding {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "should serve actual publisher HTML"
+                    );
+                    assert_eq!(cookies.len(), 1, "should issue exactly one renewal");
+                    assert_eq!(
+                        cookies[0].to_str().expect("should encode EC renewal"),
+                        format!(
+                            "ts-ec={identity}; Domain=.test-publisher.com; Path=/; Secure; SameSite=Lax; Max-Age=2592000; HttpOnly"
+                        ),
+                        "should preserve identity and attributes with full configured age"
+                    );
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "private, max-age=0",
+                        "should enforce privacy after the late cookie is added"
+                    );
+                    assert!(
+                        !response.headers().contains_key("surrogate-control"),
+                        "should remove the origin shared cache policy"
+                    );
+                } else {
+                    assert!(
+                        cookies.is_empty(),
+                        "should not renew this response: {path}, enabled={sliding}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4954,11 +6925,6 @@ mod tests {
             auction.status(),
             StatusCode::FORBIDDEN,
             "the challenge filter should short-circuit auction routing"
-        );
-        assert_eq!(
-            eid_sync_source_of(&auction),
-            None,
-            "a challenged auction must not authorize EID persistence"
         );
     }
 
@@ -5040,6 +7006,7 @@ mod trace_dispatch_tests {
                 .expect("should build trace request");
             let response =
                 block_on(router.oneshot(request)).expect("should return local trace policy");
+
             assert_eq!(response.status(), status, "should bypass ordinary dispatch");
             assert!(
                 response
@@ -5085,5 +7052,102 @@ mod trace_dispatch_tests {
                 .is_some(),
             "should harden disabled feature"
         );
+    }
+}
+
+#[cfg(test)]
+mod country_only_us_tests {
+    use super::*;
+    use crate::platform::{FastlyPlatformConfigStore, FastlyPlatformSecretStore};
+    use edgezero_core::http::request_builder;
+    use futures::executor::block_on;
+    use std::net::IpAddr;
+    use trusted_server_core::consent::jurisdiction::Jurisdiction;
+    use trusted_server_core::platform::{PlatformError, PlatformGeo, UnavailableKvStore};
+    use trusted_server_core::test_support::scripted_client::{ScriptedHttpClient, TestClock};
+
+    struct CountryOnlyUsGeo;
+
+    impl PlatformGeo for CountryOnlyUsGeo {
+        fn lookup(
+            &self,
+            _client_ip: Option<IpAddr>,
+        ) -> Result<Option<GeoInfo>, Report<PlatformError>> {
+            Ok(Some(GeoInfo::country_region("US", None)))
+        }
+    }
+
+    #[test]
+    fn country_only_us_ec_requires_consent() {
+        let settings = Settings::from_toml(
+            r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "example-user"
+                password = "fictional-password"
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.example.com"
+                proxy_secret = "fictional-proxy-secret"
+                [ec]
+                passphrase = "fictional-passphrase-at-least-32-bytes"
+            "#,
+        )
+        .expect("should parse country-only US settings");
+        let app = build_state_from_settings(settings.clone()).expect("should build Fastly state");
+        for (cookie, allowed) in [("", false), ("__gpp=DBABLA~BVQqAAAAAgA.QA", true)] {
+            let req = request_builder()
+                .uri("https://publisher.example.com/article")
+                .header("cookie", cookie)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build country-only US request");
+            let clock = TestClock::new();
+            let client = ScriptedHttpClient::forbidding();
+            let services = RuntimeServices::builder()
+                .config_store(Arc::new(FastlyPlatformConfigStore::with_outbound_client(
+                    client.http_client(),
+                )))
+                .secret_store(Arc::new(FastlyPlatformSecretStore::with_outbound_client(
+                    client.http_client(),
+                )))
+                .kv_store(Arc::new(UnavailableKvStore))
+                .outbound_client(client.http_client())
+                .clock(clock.monotonic_clock())
+                .geo(Arc::new(CountryOnlyUsGeo))
+                .client_info(ClientInfo {
+                    client_ip: Some("203.0.113.7".parse().expect("should parse fixture IP")),
+                    ..ClientInfo::default()
+                })
+                .build();
+            let state = build_ec_request_state(&app.identity, &services, &req);
+            assert!(
+                state.setup_error.is_none(),
+                "should build Fastly EC request state"
+            );
+            let mut ec = state.ec_context;
+            assert_eq!(
+                ec.consent().jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply US policy without a state"
+            );
+            assert_eq!(
+                ec.ec_allowed(),
+                allowed,
+                "should require a US consent signal for cookie {cookie:?}"
+            );
+            block_on(ec.generate_if_needed(&settings, None))
+                .expect("should evaluate EC generation");
+            assert_eq!(
+                ec.ec_value().is_some(),
+                allowed,
+                "should mint EC only with the US GPP grant"
+            );
+            assert_eq!(
+                ec.ec_generated(),
+                allowed,
+                "should report the generation outcome"
+            );
+        }
     }
 }

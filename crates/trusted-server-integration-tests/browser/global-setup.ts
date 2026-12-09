@@ -44,7 +44,10 @@ async function globalSetup(): Promise<void> {
     writeState({ containerId, framework })
 
     console.log(`[global-setup] Starting Viceroy (WASM: ${WASM_PATH})...`)
-    const viceroy = await startViceroy(WASM_PATH, VICEROY_CONFIG)
+    // Creative-sandbox tests sign clicks that land on this loopback runtime.
+    const viceroy = await startViceroy(WASM_PATH, VICEROY_CONFIG, {
+      proxyAllowedDomains: ['127.0.0.1'],
+    })
     viceroyPid = viceroy.process.pid
 
     console.log(`[global-setup] Viceroy ready at ${viceroy.baseUrl}`)
