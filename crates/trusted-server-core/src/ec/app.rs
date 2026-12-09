@@ -7,8 +7,23 @@
 //! [`IdentityPlatform`], so no identity route rebuilds that state per request.
 //!
 //! [`IdentityApp::mount`] registers the identity routes the core app owns on
-//! the adapter's router. Today these are the admin lookups; identify and
-//! batch sync stay in the adapters until the EC lifecycle moves into core.
+//! the adapter's router. The shared app owns identity request preparation,
+//! partner dispatch, record persistence and response finalization; adapters
+//! supply platform services and response-delivery scheduling.
+
+mod lookups;
+
+pub use lookups::{
+    AfterResponseLookups, IdentityLookups, PageIdentityDispatch, joined_cookie_header,
+};
+mod lifecycle;
+mod route;
+#[cfg(test)]
+mod route_tests;
+#[cfg(test)]
+mod sliding_tests;
+pub use lifecycle::IdentityRequest;
+pub use route::{EC_PATH, EC_ROUTE_METHODS};
 
 use std::sync::Arc;
 
@@ -20,6 +35,7 @@ use error_stack::Report;
 
 use crate::error::{TrustedServerError, http_error};
 use crate::integrations::gpt_diagnostics::prepare_request;
+use crate::integrations::prebid::{PrebidConsentHashFormat, PrebidIntegrationConfig};
 use crate::settings::Settings;
 
 use super::admin::{
@@ -36,8 +52,11 @@ use super::sharedid::SharedIdStorage;
 ///
 /// An adapter without an EC record store leaves `record_store` and
 /// `rate_limiter` `None`, and the app answers locally. An adapter that
-/// supplies a record store must also supply a rate limiter, so store-backed
-/// sync endpoints are never unlimited by omission.
+/// supplies a record store here must also supply a rate limiter, so
+/// [`IdentityApp::build`] never makes store-backed sync endpoints unlimited by
+/// omission. A store bound later with [`IdentityApp::bind_record_store`] keeps
+/// the limiter the app was built with: the no-op limiter when none was
+/// supplied, which is how Axum runs by default.
 ///
 /// The app holds the record store and the rate limiter across requests, in
 /// state every request handler shares, so both must be `Send` and `Sync`.
@@ -78,6 +97,7 @@ pub struct IdentityApp {
     record_store: Option<Arc<dyn EcKvStore + Send + Sync>>,
     rate_limiter: Arc<dyn RateLimiter + Send + Sync>,
     sharedid_storage: SharedIdStorage,
+    consent_hash_format: PrebidConsentHashFormat,
 }
 
 impl IdentityApp {
@@ -94,7 +114,8 @@ impl IdentityApp {
     ///
     /// Returns [`TrustedServerError::Configuration`] when the partner
     /// configuration cannot build a [`PartnerRegistry`], or when the platform
-    /// supplies a record store without a rate limiter.
+    /// supplies a record store without a rate limiter, or Prebid configuration
+    /// cannot be parsed or validated.
     pub fn build(
         settings: Arc<Settings>,
         platform: IdentityPlatform,
@@ -122,7 +143,17 @@ impl IdentityApp {
                 None,
             ),
         };
-        let sharedid_storage = settings.sharedid_storage();
+        let prebid = settings.integration_config::<PrebidIntegrationConfig>("prebid")?;
+        let sharedid_storage = SharedIdStorage::from_managed_user_ids(
+            prebid
+                .as_ref()
+                .map_or(&[][..], |config| config.managed_user_ids.as_slice()),
+        );
+        let consent_hash_format = prebid
+            .as_ref()
+            .map_or(PrebidConsentHashFormat::default(), |config| {
+                config.consent_hash_format
+            });
         Ok(Arc::new(Self {
             settings,
             partners,
@@ -131,6 +162,7 @@ impl IdentityApp {
             record_store: platform.record_store,
             rate_limiter,
             sharedid_storage,
+            consent_hash_format,
         }))
     }
 
@@ -415,6 +447,48 @@ mod tests {
             StatusCode::OK,
             "should answer the EIDs echo without a record store"
         );
+    }
+
+    #[test]
+    fn build_rejects_unknown_consent_hash_format() {
+        let mut settings = create_test_settings();
+        settings
+            .integrations
+            .insert_config("prebid", &json!({"consent_hash_format": "unknown"}))
+            .expect("should insert the invalid Prebid configuration");
+
+        assert!(
+            IdentityApp::build(Arc::new(settings), IdentityPlatform::default()).is_err(),
+            "should fail startup instead of falling back to legacy hashing"
+        );
+    }
+
+    #[test]
+    fn build_selects_consent_hash_format_only_for_enabled_prebid() {
+        for (enabled, expected) in [
+            (true, PrebidConsentHashFormat::WithAddtlConsent),
+            (false, PrebidConsentHashFormat::Legacy),
+        ] {
+            let mut settings = create_test_settings();
+            settings
+                .integrations
+                .insert_config(
+                    "prebid",
+                    &json!({
+                        "enabled": enabled,
+                        "consent_hash_format": "with-addtl-consent",
+                    }),
+                )
+                .expect("should configure the consent hash format");
+
+            let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
+                .expect("should build the identity app");
+
+            assert_eq!(
+                app.consent_hash_format, expected,
+                "should preserve disabled integration semantics"
+            );
+        }
     }
 
     #[test]

@@ -12,43 +12,128 @@ smoke_require_command curl
 smoke_require_command jq
 smoke_require_command node
 smoke_require_command pgrep
+smoke_require_command ps
 
 WORKSPACE=$(smoke_make_workspace axum)
 ORIGIN_PORT=${AXUM_SMOKE_ORIGIN_PORT:-18889}
 BASE_PORT=${AXUM_SMOKE_PORT:-18890}
 ORIGIN_PID=""
 APP_PID=""
+APP_PROCESS_GROUP=""
+APP_GROUP_FILE=""
+
+app_is_running() {
+    kill -0 "$APP_PID" 2>/dev/null || {
+        [ -n "$APP_PROCESS_GROUP" ] && kill -0 -- "$APP_PROCESS_GROUP" 2>/dev/null
+    }
+}
 
 stop_app() {
     [ -n "$APP_PID" ] || return 0
-    kill -TERM "$APP_PID" 2>/dev/null || true
+    local children=""
+    local owned_group=""
     local attempt=0
-    while kill -0 "$APP_PID" 2>/dev/null && [ "$attempt" -lt 30 ]; do
+    if [ -n "$APP_PROCESS_GROUP" ] && kill -0 "$APP_PID" 2>/dev/null; then
+        # Freeze our launcher before observing its children: an empty snapshot
+        # alone would let a partially launched CLI spawn after that observation.
+        kill -STOP "$APP_PID" 2>/dev/null || true
+        local state=""
+        while [ "$attempt" -lt 10 ]; do
+            state=$(ps -o stat= -p "$APP_PID" 2>/dev/null || true)
+            case "$state" in
+                *T*) break ;;
+                ""|*Z*) break ;;
+            esac
+            sleep 0.01
+            attempt=$((attempt + 1))
+        done
+        case "$state" in
+            *T*)
+                children=$(pgrep -P "$APP_PID" 2>/dev/null || true)
+                if [ -n "$children" ]; then
+                    local child
+                    for child in $children; do
+                        kill -TERM "$child" 2>/dev/null || true
+                    done
+                else
+                    # Our CLI launcher leaves TERM at its default and
+                    # unblocked. Queue it before CONT so it cannot spawn next.
+                    kill -TERM "$APP_PID" 2>/dev/null || true
+                fi
+                kill -CONT "$APP_PID" 2>/dev/null || true
+                ;;
+            ""|*Z*)
+                # An exited shell job still belongs to us; reap it below.
+                kill -CONT "$APP_PID" 2>/dev/null || true
+                ;;
+            *)
+                # Never leave our launcher stopped if confirmation fails.
+                kill -CONT "$APP_PID" 2>/dev/null || true
+                echo "smoke: could not confirm the owned Axum launcher stopped" >&2
+                return 1
+                ;;
+        esac
+    else
+        # Direct-binary negative cases have no waiting CLI parent.
+        kill -TERM "$APP_PID" 2>/dev/null || true
+    fi
+    attempt=0
+    while app_is_running && [ "$attempt" -lt 30 ]; do
+        if [ "$attempt" -eq 20 ]; then
+            # Leave the CLI alive to reap a server that ignores TERM, too.
+            local child
+            for child in $children; do
+                local parent
+                parent=$(ps -o ppid= -p "$child" 2>/dev/null | tr -d '[:space:]' || true)
+                if [ "$parent" = "$APP_PID" ]; then
+                    kill -KILL "$child" 2>/dev/null || true
+                fi
+            done
+        fi
         sleep 0.1
         attempt=$((attempt + 1))
     done
+    # The owned launcher records this only after setsid, before exec. Retain
+    # group ownership even if the CLI exits before cleanup can inspect it.
+    if [ -n "$APP_GROUP_FILE" ] && [ -f "$APP_GROUP_FILE" ]; then
+        local recorded
+        recorded=$(cat "$APP_GROUP_FILE" 2>/dev/null || true)
+        if [ "$recorded" = "$APP_PID" ] && [ "$APP_PROCESS_GROUP" = "-$APP_PID" ]; then
+            owned_group="$APP_PROCESS_GROUP"
+        fi
+    fi
+    # Only signal a group whose leader was verified as our own launcher.
+    [ -z "$owned_group" ] || kill -KILL -- "$owned_group" 2>/dev/null || true
     kill -KILL "$APP_PID" 2>/dev/null || true
     # Do not enter an unbounded wait if even SIGKILL has not completed.
     attempt=0
-    while kill -0 "$APP_PID" 2>/dev/null && [ "$attempt" -lt 20 ]; do
+    while app_is_running && [ "$attempt" -lt 20 ]; do
         sleep 0.1
         attempt=$((attempt + 1))
     done
-    if ! kill -0 "$APP_PID" 2>/dev/null; then
+    if ! app_is_running; then
         wait "$APP_PID" 2>/dev/null || true
     else
         echo "smoke: Axum did not exit within the teardown deadline" >&2
+        return 1
     fi
     APP_PID=""
+    APP_PROCESS_GROUP=""
+    APP_GROUP_FILE=""
 }
 
 cleanup() {
-    local status=$?
+    # The status the script was already exiting with when the trap fired.
+    local exit_status=$?
     trap - EXIT INT TERM
-    stop_app
+    local teardown_status=0
+    stop_app || teardown_status=$?
     smoke_stop_process "$ORIGIN_PID"
-    smoke_finish_workspace "$WORKSPACE" "$status" || status=$?
-    exit "$status"
+    # Fail an otherwise passing run with the teardown status, and let an
+    # earlier failure keep its own status instead of the teardown status.
+    [ "$exit_status" -ne 0 ] || exit_status=$teardown_status
+    smoke_finish_workspace "$WORKSPACE" "$exit_status" || exit_status=$?
+    exit "$exit_status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -60,14 +145,15 @@ if [ -z "${AXUM_BINARY_PATH:-}" ]; then
     cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p trusted-server-adapter-axum
 fi
 [ -x "$AXUM_BINARY" ] || smoke_die "Axum binary not executable: $AXUM_BINARY"
+AXUM_BINARY=$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.argv[1]))' "$AXUM_BINARY")
 
 smoke_start_origin "$WORKSPACE" "$ORIGIN_PORT"
 ORIGIN_PID=$SMOKE_ORIGIN_PID
 smoke_initialize_config "$REPO_ROOT" "$WORKSPACE" "$ORIGIN_PORT" "$((BASE_PORT + 4))" "axum"
-sed \
-    -e "s|= \"crates/|= \"$REPO_ROOT/crates/|g" \
-    -e "s|manifest = \"fastly.toml\"|manifest = \"$REPO_ROOT/fastly.toml\"|" \
-    "$REPO_ROOT/edgezero.toml" >"$WORKSPACE/edgezero.toml"
+# Rewrite only the fixture's path fields and Axum launcher. Keep its real
+# declarations, and reject syntax this bounded source editor cannot identify.
+node "$REPO_ROOT/scripts/smoke-axum-manifest.mjs" \
+    "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml" "$REPO_ROOT"
 (
     cd "$WORKSPACE"
     "$SMOKE_TS_BIN" config push \
@@ -84,6 +170,12 @@ ENVELOPE=$(jq --exit-status --raw-output \
 
 run_case() {
     local case_name="$1"
+    local launch_mode="$2"
+    shift
+    case "$launch_mode" in
+        serve|binary) ;;
+        *) smoke_die "unknown Axum launch mode: $launch_mode" ;;
+    esac
     local port="$2"
     local config_value="$3"
     local handler_value="$4"
@@ -93,14 +185,21 @@ run_case() {
     local expected_diagnostic="${8:-}"
     local log_path="$WORKSPACE/$case_name.log"
     local config_dir="$WORKSPACE/$case_name-config"
+    if [ "$launch_mode" = serve ]; then
+        # Read the publication output unchanged, without a conversion step.
+        config_dir="$WORKSPACE/.edgezero"
+    fi
+    # The declared local record provider needs a root even without ec.storage.
     local data_dir="$WORKSPACE/$case_name-data"
     mkdir -p "$config_dir" "$data_dir"
     config_dir=$(cd "$config_dir" && pwd -P)
     data_dir=$(cd "$data_dir" && pwd -P)
-    # Local config is an outer key-to-string map, not the envelope document.
-    jq --null-input --arg envelope "$config_value" \
-        'if $envelope == "" then {} else {trusted_server_config: $envelope} end' \
-        >"$config_dir/local-config-trusted_server_config.json"
+    if [ "$launch_mode" = binary ]; then
+        # Negative cases change the entry in an otherwise valid outer map.
+        jq --null-input --arg envelope "$config_value" \
+            'if $envelope == "" then {} else {trusted_server_config: $envelope} end' \
+            >"$config_dir/local-config-trusted_server_config.json"
+    fi
     local env_args=(
         env -i
         "PATH=$PATH"
@@ -117,14 +216,38 @@ run_case() {
         "$SMOKE_EC_ENV=$SMOKE_EC_VALUE"
         "TRUSTED_SERVER__PUBLISHER__ORIGIN_URL=http://poison.example.com"
     )
+    if [ "${HOME+x}" = x ]; then
+        env_args+=("HOME=$HOME")
+    fi
     [ -z "$handler_value" ] || env_args+=("EDGEZERO__SECRETS__HANDLER_PASSWORD=$handler_value")
     [ -z "$proxy_value" ] || env_args+=("EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET=$proxy_value")
     [ -z "$ec_value" ] || env_args+=("EDGEZERO__SECRETS__EC_PASSPHRASE=$ec_value")
 
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
 
-    "${env_args[@]}" "$AXUM_BINARY" >"$log_path" 2>&1 &
-    APP_PID=$!
+    APP_GROUP_FILE=""
+    if [ "$launch_mode" = serve ]; then
+        APP_GROUP_FILE="$WORKSPACE/$case_name.process-group"
+        local serve_binary
+        serve_binary=$(cd "$(dirname "$SMOKE_TS_BIN")" && pwd -P)/$(basename "$SMOKE_TS_BIN")
+        # Own the launcher and its server descendants as one process group:
+        # with job control on, this background job leads a new group.
+        set -m
+        # The launcher records its own group, then execs the CLI in place.
+        (
+            cd "$WORKSPACE"
+            # shellcheck disable=SC2016 # the inner shell expands these
+            exec "${env_args[@]}" "AXUM_SMOKE_BINARY=$AXUM_BINARY" sh -c \
+                'ps -o pgid= -p "$$" | tr -d "[:space:]" >"$1"; shift; exec "$@"' \
+                sh "$APP_GROUP_FILE" "$serve_binary" serve --adapter axum
+        ) >"$log_path" 2>&1 &
+        APP_PID=$!
+        set +m
+        APP_PROCESS_GROUP="-$APP_PID"
+    else
+        "${env_args[@]}" "$AXUM_BINARY" >"$log_path" 2>&1 &
+        APP_PID=$!
+    fi
     smoke_assert_http_case "$WORKSPACE" "$case_name" "$port" "$expected_status" "$ORIGIN_PORT"
     smoke_assert_process_alive "$APP_PID" "Axum" "$log_path"
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
@@ -157,38 +280,38 @@ run_case() {
     echo "axum startup case passed: $case_name"
 }
 
-run_case missing-config "$BASE_PORT" "" \
+run_case missing-config binary "$BASE_PORT" "" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     "Trusted Server config envelope is missing"
-run_case missing-handler "$((BASE_PORT + 1))" "$ENVELOPE" \
+run_case missing-handler binary "$((BASE_PORT + 1))" "$ENVELOPE" \
     "" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     "required app-config secret at \`handlers[0].password\` is missing"
-run_case missing-proxy "$((BASE_PORT + 2))" "$ENVELOPE" \
+run_case missing-proxy binary "$((BASE_PORT + 2))" "$ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "" "$SMOKE_EC_VALUE" 503 \
     "required app-config secret at \`publisher.proxy_secret\` is missing"
-run_case missing-ec "$((BASE_PORT + 3))" "$ENVELOPE" \
+run_case missing-ec binary "$((BASE_PORT + 3))" "$ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "" 503 \
     "required app-config secret at \`ec.passphrase\` is missing"
 INVALID_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" invalid)
 HOSTILE_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" hostile)
-run_case malformed-envelope "$((BASE_PORT + 5))" '{' \
+run_case malformed-envelope binary "$((BASE_PORT + 5))" '{' \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     'failed to parse Trusted Server app-config blob envelope'
-SMOKE_LOGGING_LEVEL=off run_case malformed-envelope-off "$((BASE_PORT + 7))" '{' \
+SMOKE_LOGGING_LEVEL=off run_case malformed-envelope-off binary "$((BASE_PORT + 7))" '{' \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     'failed to parse Trusted Server app-config blob envelope'
-run_case invalid-settings "$((BASE_PORT + 6))" "$INVALID_ENVELOPE" \
+run_case invalid-settings binary "$((BASE_PORT + 6))" "$INVALID_ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 503 \
     'invalid_publisher_domain'
-run_case hostile "$((BASE_PORT + 4))" "$HOSTILE_ENVELOPE" \
+run_case hostile binary "$((BASE_PORT + 4))" "$HOSTILE_ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
-run_case positive "$((BASE_PORT + 4))" "$ENVELOPE" \
+run_case positive serve "$((BASE_PORT + 4))" "$ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
 
 LEGACY_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" legacy-tls)
-run_case logging-info "$((BASE_PORT + 4))" "$LEGACY_ENVELOPE" \
+run_case logging-info binary "$((BASE_PORT + 4))" "$LEGACY_ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
-SMOKE_LOGGING_LEVEL=off run_case logging-off "$((BASE_PORT + 4))" "$LEGACY_ENVELOPE" \
+SMOKE_LOGGING_LEVEL=off run_case logging-off binary "$((BASE_PORT + 4))" "$LEGACY_ENVELOPE" \
     "$SMOKE_HANDLER_VALUE" "$SMOKE_PROXY_VALUE" "$SMOKE_EC_VALUE" 200
 
 echo "Axum first-success smoke passed"

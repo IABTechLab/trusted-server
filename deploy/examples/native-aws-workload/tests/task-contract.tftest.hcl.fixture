@@ -169,12 +169,12 @@ run "prepared_record_binding" {
 
   assert {
     condition = (
-      local.application_environment.TRUSTED_SERVER__EC_RECORDS_ENABLED == "true" &&
+      !contains(keys(local.application_environment), "TRUSTED_SERVER__EC_RECORDS_ENABLED") &&
       !contains(keys(local.application_environment), "TRUSTED_SERVER__EC_DYNAMODB_ENABLED") &&
       strcontains(local.native_bindings, "[kv.trusted_server_kv]\nprovider = \"aws-dynamodb-records\"\nregion = \"eu-west-2\"\ntable = \"example-retained-ec\"\nnamespace = \"example-staging\"") &&
       local.envelope_valid
     )
-    error_message = "Declare the EC layout before preparation, with connector settings only in the native record binding."
+    error_message = "Leave the EC layout to the application, with connector settings only in the native record binding and no obsolete EC switches."
   }
 }
 
