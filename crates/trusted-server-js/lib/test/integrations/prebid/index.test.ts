@@ -170,6 +170,7 @@ interface InjectedPrebidTestConfig {
   accountId?: string;
   timeout?: number;
   debug?: boolean;
+  auctionEnabled?: boolean;
   serverSideBidders?: string[];
   clientSideBidders?: string[];
   excludedGamAdUnitPathSuffixes?: unknown;
@@ -2434,6 +2435,38 @@ describe('prebid/installPrebidNpm', () => {
       expect(payload.eids).toBeUndefined();
     });
 
+    function bidRequestsFor(bidder: string): Array<Record<string, unknown>> {
+      return [
+        {
+          adUnitCode: 'div-gpt-1',
+          bidder,
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          params: {},
+        },
+      ];
+    }
+
+    it('buildRequests builds no request while the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const spec = getAdapterSpec();
+
+      // A publisher alias of trustedServer runs this same spec under its own code.
+      expect(spec.buildRequests(bidRequestsFor('trustedServer'))).toEqual([]);
+      expect(spec.buildRequests(bidRequestsFor('exampleAlias'))).toEqual([]);
+      expect(mockGetUserIdsAsEids).not.toHaveBeenCalled();
+    });
+
+    it('buildRequests still posts to /auction when auctionEnabled is absent', () => {
+      testWindow.__tsjs_prebid = { serverSideBidders: [] };
+      const spec = getAdapterSpec();
+
+      const result = spec.buildRequests(bidRequestsFor('exampleAlias'));
+
+      expect(Array.isArray(result)).toBe(false);
+      expect(result.method).toBe('POST');
+      expect(result.url).toMatch(/\/auction$/);
+    });
+
     it('buildRequests includes current Prebid EIDs in the /auction payload', () => {
       const spec = getAdapterSpec();
       mockGetUserIdsAsEids.mockReturnValue([
@@ -2641,6 +2674,50 @@ describe('prebid/installPrebidNpm', () => {
       expect(JSON.parse(result.data).eids).toEqual([
         { source: 'id5-sync.com', uids: [{ id: 'ID5_abc', atype: 1 }] },
       ]);
+    });
+
+    it.each(['cookie', 'localStorage'])(
+      'honors an empty Prebid opt-out in %s throughout the auction',
+      (storage) => {
+        configureOrtb2Eids([{ source: 'partner.example.com', uids: [{ id: 'configured' }] }]);
+        mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+          opts?.bidsBackHandler?.();
+        });
+        const pbjs = installPrebidNpm();
+        const spec = mockRegisterBidAdapter.mock.calls[0][2] as TestAdapterSpec;
+        delete (mockPbjs as { getUserIdsAsEids?: unknown }).getUserIdsAsEids;
+        try {
+          if (storage === 'cookie') document.cookie = '_pbjs_id_optout=; Path=/';
+          else localStorage.setItem('_pbjs_id_optout', '');
+          document.cookie = 'ts-eids=stale; Path=/';
+          expect(JSON.parse(spec.buildRequests([]).data).eids).toBeUndefined();
+          expect(document.cookie).not.toMatch(/(?:^|; )ts-eids=/);
+          pbjs.requestBids({
+            adUnits: [{ bids: [{ bidder: 'example', params: {} }] }],
+          } as unknown as RequestBidsArg);
+          expect(document.cookie).not.toMatch(/(?:^|; )ts-eids=/);
+        } finally {
+          document.cookie = '_pbjs_id_optout=; Path=/; Max-Age=0';
+          localStorage.removeItem('_pbjs_id_optout');
+          mockPbjs.getUserIdsAsEids = mockGetUserIdsAsEids;
+        }
+      }
+    );
+
+    it('builds an ID-free auction when cookie expiry is blocked', () => {
+      const spec = getAdapterSpec();
+      configureOrtb2Eids([{ source: 'partner.example.com', uids: [{ id: 'configured' }] }]);
+      localStorage.setItem('_pbjs_id_optout', '');
+      const setter = vi.spyOn(document, 'cookie', 'set').mockImplementation(() => {
+        throw new DOMException('Cookie access denied', 'SecurityError');
+      });
+      try {
+        expect(JSON.parse(spec.buildRequests([]).data).eids).toBeUndefined();
+        expect(setter).toHaveBeenCalled();
+      } finally {
+        setter.mockRestore();
+        localStorage.removeItem('_pbjs_id_optout');
+      }
     });
 
     it('buildRequests includes ortb2 EIDs when the User ID Module is not installed', () => {
@@ -2950,6 +3027,158 @@ describe('prebid/installPrebidNpm', () => {
 
       selected.remove();
       unselected.remove();
+    });
+
+    it('limits a global request to a single adUnitCodes string, as Prebid does', () => {
+      const selectedUnit: TestAdUnit = {
+        code: 'div-selected',
+        bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+      };
+      const otherUnit: TestAdUnit = {
+        code: 'div-other',
+        bids: [{ bidder: 'rubicon', params: { accountId: 2 } }],
+      };
+      mockPbjs.adUnits = [selectedUnit, otherUnit];
+      const pbjs = installPrebidNpm();
+
+      pbjs.requestBids({ adUnitCodes: 'div-selected' } as unknown as RequestBidsArg);
+
+      expect(selectedUnit.bids?.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+      expect(otherUnit.bids).toEqual([{ bidder: 'rubicon', params: { accountId: 2 } }]);
+    });
+
+    it('limits explicit adUnits to opts.adUnitCodes, as Prebid does', () => {
+      const selectedUnit: TestAdUnit = {
+        code: 'div-selected',
+        bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+      };
+      const otherUnit: TestAdUnit = {
+        code: 'div-other',
+        bids: [{ bidder: 'rubicon', params: { accountId: 2 } }],
+      };
+      const pbjs = installPrebidNpm();
+
+      pbjs.requestBids({
+        adUnits: [selectedUnit, otherUnit],
+        adUnitCodes: ['div-selected'],
+      } as unknown as RequestBidsArg);
+
+      expect(selectedUnit.bids?.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+      expect(otherUnit.bids).toEqual([{ bidder: 'rubicon', params: { accountId: 2 } }]);
+    });
+
+    it('adds no trustedServer bid when the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const pbjs = installPrebidNpm();
+      const unit = {
+        code: 'div-auction-off',
+        bids: [{ bidder: 'exampleBidder', params: { placementId: 1 } }],
+      };
+
+      pbjs.requestBids({ adUnits: [unit] } as unknown as RequestBidsArg);
+
+      expect(unit.bids).toEqual([{ bidder: 'exampleBidder', params: { placementId: 1 } }]);
+      expect(mockRequestBids).toHaveBeenCalled();
+    });
+
+    it('drops a publisher-configured trustedServer bid when the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const pbjs = installPrebidNpm();
+      const unit = {
+        code: 'div-auction-off',
+        bids: [
+          { bidder: 'trustedServer', params: {} },
+          { bidder: 'exampleBidder', params: {} },
+        ],
+      };
+
+      pbjs.requestBids({ adUnits: [unit] } as unknown as RequestBidsArg);
+
+      expect(unit.bids).toEqual([{ bidder: 'exampleBidder', params: {} }]);
+    });
+
+    it('leaves an empty bid list when the only bid was trustedServer and the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const pbjs = installPrebidNpm();
+      const unit = {
+        code: 'div-auction-off',
+        bids: [{ bidder: 'trustedServer', params: {} }],
+      };
+
+      expect(() =>
+        pbjs.requestBids({ adUnits: [unit] } as unknown as RequestBidsArg)
+      ).not.toThrow();
+
+      expect(unit.bids).toEqual([]);
+      expect(mockRequestBids).toHaveBeenCalled();
+    });
+
+    it.each([
+      { serverSideBidders: ['appnexus'] },
+      { auctionEnabled: true, serverSideBidders: ['appnexus'] },
+    ])('keeps adding the trustedServer bid when auctionEnabled is absent or true: %j', (config) => {
+      testWindow.__tsjs_prebid = config;
+      const pbjs = installPrebidNpm();
+      const unit = {
+        code: 'div-auction-on',
+        bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+      };
+
+      pbjs.requestBids({ adUnits: [unit] } as unknown as RequestBidsArg);
+
+      expect(unit.bids.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+    });
+
+    describe('treats an empty adUnitCodes list as every global ad unit', () => {
+      it('with the auction on', () => {
+        testWindow.__tsjs_prebid = { serverSideBidders: ['appnexus'] };
+        const globalUnit: TestAdUnit = {
+          code: 'div-global',
+          bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+        };
+        mockPbjs.adUnits = [globalUnit];
+        const pbjs = installPrebidNpm();
+
+        pbjs.requestBids({ adUnitCodes: [] } as unknown as RequestBidsArg);
+
+        expect(globalUnit.bids?.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+      });
+
+      it('with the auction off', () => {
+        testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+        const globalUnit: TestAdUnit = {
+          code: 'div-global',
+          bids: [
+            { bidder: 'trustedServer', params: {} },
+            { bidder: 'exampleBidder', params: {} },
+          ],
+        };
+        mockPbjs.adUnits = [globalUnit];
+        const pbjs = installPrebidNpm();
+
+        pbjs.requestBids({ adUnitCodes: [] } as unknown as RequestBidsArg);
+
+        expect(globalUnit.bids).toEqual([{ bidder: 'exampleBidder', params: {} }]);
+      });
+    });
+
+    it('drops the trustedServer bid from adUnitCodes-selected global units when the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const selectedUnit: TestAdUnit = {
+        code: 'div-selected',
+        bids: [{ bidder: 'trustedServer', params: {} }],
+      };
+      const otherUnit: TestAdUnit = {
+        code: 'div-other',
+        bids: [{ bidder: 'trustedServer', params: {} }],
+      };
+      mockPbjs.adUnits = [selectedUnit, otherUnit];
+      const pbjs = installPrebidNpm();
+
+      pbjs.requestBids({ adUnitCodes: ['div-selected'] } as unknown as RequestBidsArg);
+
+      expect(selectedUnit.bids).toEqual([]);
+      expect(otherUnit.bids).toEqual([{ bidder: 'trustedServer', params: {} }]);
     });
 
     it('preserves publisher ts adserverTargeting while adding trustedServer settings', () => {
@@ -3333,6 +3562,26 @@ describe('prebid/installPrebidNpm', () => {
         (b: TestBid) => b.bidder === 'trustedServer'
       );
       expect(hasTsBidder).toBe(true);
+    });
+
+    it('keeps auction capture callback-driven and refreshes an unchanged cookie', () => {
+      const timer = vi.spyOn(globalThis, 'setInterval');
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'native.example', uids: [{ id: 'auction-native', atype: 1 }] },
+      ]);
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      const pbjs = installPrebidNpm();
+      expect(timer).not.toHaveBeenCalled();
+      const request = () => pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      request();
+      const value = document.cookie;
+      const write = vi.spyOn(document, 'cookie', 'set');
+      request();
+      expect(document.cookie).toBe(value);
+      expect(write).toHaveBeenCalledWith(expect.stringContaining('ts-eids='));
+      expect(write).toHaveBeenCalledWith(expect.stringContaining('Max-Age=86400'));
     });
 
     it('syncs a structured ts-eids cookie after bidsBackHandler', () => {
@@ -3883,6 +4132,89 @@ describe('prebid/installRefreshHandler', () => {
     );
 
     delete testWindow.__tsjs_prebid;
+    mockPbjs.adUnits = [];
+  });
+
+  /**
+   * Runs one GPT refresh with the auction off and returns the ad units that
+   * reached Prebid. The shim is installed so refresh units pass through it.
+   */
+  function refreshWithAuctionOff(originalBids: TestBid[]): TestAdUnit[] {
+    testWindow.__tsjs_prebid = {
+      auctionEnabled: false,
+      serverSideBidders: [],
+      clientSideBidders: ['rubicon'],
+    };
+    mockPbjs.adUnits = [{ code: 'div-ad-homepage-header', bids: originalBids }];
+    const gptSlot = {
+      getSlotElementId: vi.fn(() => 'div-ad-homepage-header'),
+      getTargeting: vi.fn(() => []),
+    };
+    const pubads = {
+      refresh: vi.fn(),
+      getSlots: vi.fn(() => [gptSlot]),
+    };
+    testWindow.googletag = {
+      cmd: { push: (fn: () => void) => fn() },
+      pubads: () => pubads,
+    };
+    testWindow.tsjs = {
+      adSlots: [
+        {
+          id: 'homepage_header_ad',
+          gam_unit_path: '/123/homepage',
+          div_id: 'div-ad-homepage-header',
+          formats: [[728, 90]],
+          targeting: { zone: 'homepage' },
+        },
+      ],
+    };
+
+    installPrebidNpm();
+    installRefreshHandler(750);
+    pubads.refresh();
+
+    expect(mockRequestBids).toHaveBeenCalledTimes(1);
+    return (mockRequestBids.mock.calls[0][0] as { adUnits: TestAdUnit[] }).adUnits;
+  }
+
+  it('refresh auctions with the auction off request no trustedServer bid', () => {
+    const refreshAdUnits = refreshWithAuctionOff([
+      { bidder: 'trustedServer', params: {} },
+      { bidder: 'rubicon', params: { accountId: 1, siteId: 2, zoneId: 3 } },
+    ]);
+
+    expect(refreshAdUnits).toEqual([
+      expect.objectContaining({
+        code: 'div-ad-homepage-header',
+        bids: [{ bidder: 'rubicon', params: { accountId: 1, siteId: 2, zoneId: 3 } }],
+      }),
+    ]);
+
+    mockPbjs.adUnits = [];
+  });
+
+  it('refresh auctions with the auction off keep an alias bid as browser demand but build no request for it', () => {
+    const refreshAdUnits = refreshWithAuctionOff([
+      { bidder: 'trustedServer', params: {} },
+      { bidder: 'rubicon', params: { accountId: 1, siteId: 2, zoneId: 3 } },
+      { bidder: 'exampleAlias', params: {} },
+    ]);
+
+    expect(refreshAdUnits).toEqual([
+      expect.objectContaining({
+        code: 'div-ad-homepage-header',
+        bids: [
+          { bidder: 'rubicon', params: { accountId: 1, siteId: 2, zoneId: 3 } },
+          { bidder: 'exampleAlias', params: {} },
+        ],
+      }),
+    ]);
+
+    const spec = mockRegisterBidAdapter.mock.calls[0][2] as TestAdapterSpec;
+    const aliasBid = refreshAdUnits[0].bids?.find((bid) => bid.bidder === 'exampleAlias');
+    expect(spec.buildRequests([{ adUnitCode: 'div-ad-homepage-header', ...aliasBid }])).toEqual([]);
+
     mockPbjs.adUnits = [];
   });
 

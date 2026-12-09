@@ -15,6 +15,7 @@ use frameworks::{FRAMEWORKS, FrontendFramework};
 use reqwest::header::CONTENT_TYPE;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::catch_unwind;
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -105,11 +106,10 @@ fn test_combination(
     // Wait for container to be ready
     wait_for_http_ready(
         &origin_url,
-        framework.health_check_path(),
+        environments::ReadyTarget::Origin(framework.health_check_path()),
         ReadyCheckOptions {
             max_attempts: 60,
             interval: Duration::from_millis(500),
-            fallback_to_root: false,
             timeout_error: TestError::ContainerTimeout,
             timeout_message: format!("Container at {origin_url} not ready after 30s"),
         },
@@ -305,9 +305,8 @@ fn test_nextjs_axum() {
 ///
 /// Unlike framework tests, these use a minimal TCP origin server instead
 /// of a Docker container. The scenarios use a pre-seeded EC row plus
-/// explicit consent cookies because Viceroy's local HTTP runtime does not
-/// satisfy the production browser bot-gate fingerprint requirements for
-/// minting new ECs end-to-end.
+/// explicit consent cookies, so each one starts from a known row rather than
+/// from an EC that a navigation mints.
 #[test]
 #[ignore = "requires Viceroy and pre-built WASM binary"]
 fn test_ec_lifecycle_fastly() {
@@ -443,6 +442,15 @@ enum IngressRuntime {
 }
 
 impl IngressRuntime {
+    /// The [`OriginRuntime`] that serves an isolated app config on this runtime.
+    fn origin_runtime(self) -> OriginRuntime {
+        match self {
+            Self::Axum => OriginRuntime::Axum,
+            Self::Cloudflare => OriginRuntime::Cloudflare,
+            Self::Fastly => OriginRuntime::Fastly,
+        }
+    }
+
     /// Starts the runtime with the shared integration app config.
     ///
     /// # Panics
@@ -821,34 +829,35 @@ fn post_auction_with_json_body_reaches_handler(runtime: IngressRuntime) {
     init_logger();
     let _port = lock_origin_port();
     let _origin = RecordingOrigin::start(origin_port(), 200);
-    let process = runtime.spawn();
-    let request_body = serde_json::json!({
-        "adUnits": [{
-            "code": "ingress-slot",
-            "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-        }]
+    runtime.origin_runtime().serve_with_auction(|base_url| {
+        let request_body = serde_json::json!({
+            "adUnits": [{
+                "code": "ingress-slot",
+                "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+            }]
+        });
+
+        let response = reqwest::blocking::Client::new()
+            .post(format!("{base_url}/auction"))
+            .json(&request_body)
+            .send()
+            .expect("should send the auction request");
+
+        let status = response.status().as_u16();
+        let body = response.text().expect("should read the auction response");
+        assert_eq!(
+            status, 200,
+            "{runtime:?} should hand the JSON body to the auction handler: {body}"
+        );
+        let auction_response: serde_json::Value =
+            serde_json::from_str(&body).expect("should return an OpenRTB JSON response");
+        assert!(
+            auction_response["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "{runtime:?} auction response should carry the auction id: {body}"
+        );
     });
-
-    let response = reqwest::blocking::Client::new()
-        .post(format!("{}/auction", process.base_url))
-        .json(&request_body)
-        .send()
-        .expect("should send the auction request");
-
-    let status = response.status().as_u16();
-    let body = response.text().expect("should read the auction response");
-    assert_eq!(
-        status, 200,
-        "{runtime:?} should hand the JSON body to the auction handler: {body}"
-    );
-    let auction_response: serde_json::Value =
-        serde_json::from_str(&body).expect("should return an OpenRTB JSON response");
-    assert!(
-        auction_response["id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty()),
-        "{runtime:?} auction response should carry the auction id: {body}"
-    );
 }
 
 /// A publisher `POST` body reaches the origin unchanged, every byte value
@@ -914,40 +923,40 @@ fn chunked_post_auction_over_cap_returns_413(runtime: IngressRuntime) {
     init_logger();
     let _port = lock_origin_port();
     let _origin = RecordingOrigin::start(origin_port(), 200);
-    let process = runtime.spawn();
+    runtime.origin_runtime().serve_with_auction(|base_url| {
+        // A reader body has no known length, so reqwest frames it as chunked and
+        // sends no `Content-Length`. The declared-length check cannot reject it;
+        // only reading the body can.
+        let response = reqwest::blocking::Client::new()
+            .post(format!("{base_url}/auction"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(reqwest::blocking::Body::new(std::io::Cursor::new(
+                over_cap_auction_body(),
+            )))
+            .send()
+            .expect("should send the chunked auction request");
 
-    // A reader body has no known length, so reqwest frames it as chunked and
-    // sends no `Content-Length`. The declared-length check cannot reject it;
-    // only reading the body can.
-    let response = reqwest::blocking::Client::new()
-        .post(format!("{}/auction", process.base_url))
-        .header(CONTENT_TYPE, "application/json")
-        .body(reqwest::blocking::Body::new(std::io::Cursor::new(
-            over_cap_auction_body(),
-        )))
-        .send()
-        .expect("should send the chunked auction request");
-
-    let status = response.status().as_u16();
-    let content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let body = response.text().expect("should read the rejection body");
-    assert_eq!(
-        status, 413,
-        "{runtime:?} should reject a chunked auction body over the cap: {body}"
-    );
-    assert!(
-        content_type.starts_with("text/plain"),
-        "{runtime:?} should answer the over-cap body with text/plain, got `{content_type}`"
-    );
-    assert!(
-        !body.is_empty(),
-        "{runtime:?} should explain the over-cap rejection in the body"
-    );
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let body = response.text().expect("should read the rejection body");
+        assert_eq!(
+            status, 413,
+            "{runtime:?} should reject a chunked auction body over the cap: {body}"
+        );
+        assert!(
+            content_type.starts_with("text/plain"),
+            "{runtime:?} should answer the over-cap body with text/plain, got `{content_type}`"
+        );
+        assert!(
+            !body.is_empty(),
+            "{runtime:?} should explain the over-cap rejection in the body"
+        );
+    });
 }
 
 #[test]
@@ -1571,6 +1580,8 @@ fn loopback_bidder_fixtures(
                 endpoint: format!("http://127.0.0.1:{}/bid", bidder.port),
                 timeout_ms: u32::try_from(timeout.as_millis())
                     .expect("should fit the provider timeout in u32"),
+                prebid_server_bidder: None,
+                mtls: false,
             },
         )
         .collect()
@@ -1787,6 +1798,499 @@ fn wait_for_outbound_observations(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Auction provider mTLS against a client-certificate origin
+// ---------------------------------------------------------------------------
+//
+// A `prebid-server` provider with `mtls = true` presents the active slot's
+// `auction-providers-<slot>` client identity from the local config and secret stores. The mock PBS is a
+// loopback rustls origin that requires a certificate from its own client CA, and
+// Viceroy trusts its server CA through `SSL_CERT_FILE`. Viceroy reports a
+// rejected handshake only as an internal error, so the origin's own records
+// prove what happened on the wire.
+
+/// Bidder code the mock PBS bids for, routed to the PBS provider.
+const MTLS_PBS_BIDDER: &str = "examplePbsBidder";
+
+/// How one connection to [`MtlsPbsOrigin`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MtlsConnection {
+    /// The TLS handshake failed, such as for a client without an accepted certificate.
+    HandshakeFailed,
+    /// The client presented a certificate from the client CA and sent this request.
+    Request {
+        method: String,
+        target: String,
+        body: Vec<u8>,
+    },
+}
+
+/// A loopback mock PBS that requires a client certificate from its own client CA.
+///
+/// It answers each `POST` with one bid for [`MTLS_PBS_BIDDER`].
+struct MtlsPbsOrigin {
+    port: u16,
+    server_ca_file: tempfile::NamedTempFile,
+    client_certificate_pem: String,
+    client_key_pem: String,
+    connections: Arc<Mutex<Vec<MtlsConnection>>>,
+    shutdown_tx: mpsc::Sender<()>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MtlsPbsOrigin {
+    /// Starts the origin on an ephemeral loopback port, with fresh server and client CAs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the test certificates or the listener cannot be set up.
+    fn start() -> Self {
+        let new_ca = |common_name: &str| {
+            let key = rcgen::KeyPair::generate().expect("should generate a test CA key");
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
+                .expect("should create test CA parameters");
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+            let certificate = params
+                .self_signed(&key)
+                .expect("should self-sign a test CA");
+            (certificate, key)
+        };
+        let (server_ca, server_ca_key) = new_ca("Example PBS server CA");
+        let (client_ca, client_ca_key) = new_ca("Example PBS client CA");
+
+        let server_key = rcgen::KeyPair::generate().expect("should generate the server key");
+        let server_cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .expect("should create the server certificate parameters")
+            .signed_by(&server_key, &server_ca, &server_ca_key)
+            .expect("should sign the server certificate");
+        let client_key = rcgen::KeyPair::generate().expect("should generate the client key");
+        let mut client_params = rcgen::CertificateParams::new(Vec::<String>::new())
+            .expect("should create the client certificate parameters");
+        client_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Example Trusted Server client");
+        client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_cert = client_params
+            .signed_by(&client_key, &client_ca, &client_ca_key)
+            .expect("should sign the client certificate");
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots
+            .add(client_ca.der().clone())
+            .expect("should trust the client CA");
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .expect("should build the client certificate verifier");
+        let tls_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("should select TLS versions")
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![server_cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::try_from(server_key.serialize_der())
+                        .expect("should encode the server key"),
+                )
+                .expect("should build the mock PBS TLS configuration"),
+        );
+        let mut server_ca_file =
+            tempfile::NamedTempFile::new().expect("should create the server CA file");
+        server_ca_file
+            .write_all(server_ca.pem().as_bytes())
+            .expect("should write the server CA certificate");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("should bind the mock PBS");
+        let port = listener
+            .local_addr()
+            .expect("should read the mock PBS address")
+            .port();
+        listener
+            .set_nonblocking(true)
+            .expect("should set listener nonblocking");
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&connections);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            while matches!(shutdown_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        let recorded = Arc::clone(&recorded);
+                        let tls_config = Arc::clone(&tls_config);
+                        thread::spawn(move || {
+                            serve_mtls_pbs_connection(stream, tls_config, &recorded);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            server_ca_file,
+            client_certificate_pem: client_cert.pem(),
+            client_key_pem: client_key.serialize_pem(),
+            connections,
+            shutdown_tx,
+            handle: Some(handle),
+        }
+    }
+
+    /// The provider endpoint on this origin.
+    fn endpoint(&self) -> String {
+        format!("https://127.0.0.1:{}/openrtb2/auction", self.port)
+    }
+
+    /// Every connection that ended so far, in the order they ended.
+    fn connections(&self) -> Vec<MtlsConnection> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for MtlsPbsOrigin {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Completes the mutual TLS handshake, reads one request, and answers it with one bid.
+fn serve_mtls_pbs_connection(
+    mut stream: TcpStream,
+    tls_config: Arc<rustls::ServerConfig>,
+    recorded: &Mutex<Vec<MtlsConnection>>,
+) {
+    let record = |connection: MtlsConnection| {
+        recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(connection);
+    };
+    if stream.set_nonblocking(false).is_err()
+        || stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .is_err()
+    {
+        return;
+    }
+    let Ok(mut connection) = rustls::ServerConnection::new(tls_config) else {
+        return;
+    };
+    while connection.is_handshaking() {
+        if connection.complete_io(&mut stream).is_err() {
+            record(MtlsConnection::HandshakeFailed);
+            return;
+        }
+    }
+    let mut tls = rustls::StreamOwned::new(connection, stream);
+    let mut received = Vec::new();
+    let head_end = loop {
+        if let Some(position) = find_subslice(&received, b"\r\n\r\n") {
+            break position;
+        }
+        let mut chunk = [0_u8; 4096];
+        match tls.read(&mut chunk) {
+            Ok(read) if read > 0 => received.extend_from_slice(&chunk[..read]),
+            _ => return,
+        }
+    };
+    let Ok(head) = std::str::from_utf8(&received[..head_end]) else {
+        return;
+    };
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next().unwrap_or_default().split(' ');
+    let (Some(method), Some(target)) = (request_line.next(), request_line.next()) else {
+        return;
+    };
+    let (method, target) = (method.to_owned(), target.to_owned());
+    let content_length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = received[head_end + 4..].to_vec();
+    while body.len() < content_length {
+        let mut chunk = [0_u8; 4096];
+        match tls.read(&mut chunk) {
+            Ok(read) if read > 0 => body.extend_from_slice(&chunk[..read]),
+            _ => break,
+        }
+    }
+    record(MtlsConnection::Request {
+        method,
+        target,
+        body,
+    });
+
+    let response = serde_json::to_vec(&serde_json::json!({
+        "seatbid": [{"seat": MTLS_PBS_BIDDER, "bid": [{
+            "id": "mtls-pbs-bid",
+            "impid": AUCTION_SLOT,
+            "price": 3.5,
+            "adm": "<div>mtls pbs bid</div>",
+            "w": 300,
+            "h": 250
+        }]}]
+    }))
+    .expect("should serialize the mock PBS bid");
+    let response_head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response.len()
+    );
+    let _ = tls.write_all(response_head.as_bytes());
+    let _ = tls.write_all(&response);
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+}
+
+/// Sends one `/auction` request for [`AUCTION_SLOT`] with demand for [`MTLS_PBS_BIDDER`].
+fn post_auction_with_pbs_demand(base_url: &str) -> serde_json::Value {
+    let response = reqwest::blocking::Client::new()
+        .post(format!("{base_url}/auction"))
+        .header("cookie", tcf_purpose_one_cookie())
+        .header("cf-ipcountry", "US")
+        .json(&serde_json::json!({
+            "adUnits": [{
+                "code": AUCTION_SLOT,
+                "mediaTypes": { "banner": { "sizes": [[300, 250]] } },
+                "bids": [{ "bidder": MTLS_PBS_BIDDER, "params": { "placementId": 1 } }]
+            }]
+        }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .expect("should send the auction request");
+    let status = response.status().as_u16();
+    let body = response.text().expect("should read the auction response");
+    assert_eq!(status, 200, "should complete the auction: {body}");
+    serde_json::from_str(&body).expect("should return an OpenRTB JSON response")
+}
+
+/// Which local identity material a Viceroy mTLS case provisions.
+#[derive(Clone, Copy, Debug)]
+enum IdentityMaterial {
+    /// Certificate, hosts list and private key.
+    Complete,
+    /// Certificate and hosts list, without the private key.
+    MissingKey,
+}
+
+/// Runs one auction on Viceroy with the mock PBS provider beside a plain loopback bidder,
+/// and returns the auction response and what the mock PBS recorded.
+fn run_mtls_auction(
+    mtls: bool,
+    material: IdentityMaterial,
+) -> (serde_json::Value, Vec<MtlsConnection>, Vec<String>) {
+    run_mtls_auction_in_slot(mtls, material, "blue")
+}
+
+/// Runs [`run_mtls_auction`] with `auction.mtls_slot = slot`, provisioning only that slot's
+/// identity entries.
+fn run_mtls_auction_in_slot(
+    mtls: bool,
+    material: IdentityMaterial,
+    slot: &str,
+) -> (serde_json::Value, Vec<MtlsConnection>, Vec<String>) {
+    init_logger();
+    let pbs = MtlsPbsOrigin::start();
+    let plain = start_loopback_bidder("plain-seat", 1.25, Duration::ZERO);
+    let mut fixtures = loopback_bidder_fixtures(&[("plain", &plain, Duration::from_millis(1500))]);
+    fixtures.push(common::config::AuctionBidderFixture {
+        id: "pbs".to_owned(),
+        endpoint: pbs.endpoint(),
+        timeout_ms: 1500,
+        prebid_server_bidder: Some(MTLS_PBS_BIDDER.to_owned()),
+        mtls,
+    });
+    let envelope = if slot == "blue" {
+        common::config::auction_app_config_envelope(origin_port(), &fixtures, 2000)
+    } else {
+        common::config::auction_app_config_envelope_with_mtls_slot(
+            origin_port(),
+            &fixtures,
+            2000,
+            slot,
+        )
+    }
+    .expect("should build the mTLS auction config");
+    let hosts = format!("https://127.0.0.1:{}", pbs.port);
+    let identity = format!("auction-providers-{slot}");
+    let (certificate_key, hosts_key, private_key_key) = (
+        format!("{identity}.certificate"),
+        format!("{identity}.hosts"),
+        format!("{identity}.private-key"),
+    );
+    let mut extras = common::trace_boundary::FastlyRuntimeExtras {
+        config_entries: vec![
+            (
+                certificate_key.as_str(),
+                pbs.client_certificate_pem.as_str(),
+            ),
+            (hosts_key.as_str(), hosts.as_str()),
+        ],
+        ssl_cert_file: Some(pbs.server_ca_file.path()),
+        ..common::trace_boundary::FastlyRuntimeExtras::default()
+    };
+    if matches!(material, IdentityMaterial::Complete) {
+        extras.secret_entries = vec![(private_key_key.as_str(), pbs.client_key_pem.as_str())];
+    }
+
+    let mut response = serde_json::Value::Null;
+    let mut guest_log = Vec::new();
+    common::trace_boundary::with_fastly_runtime_extras(&envelope, &extras, |base_url, stdout| {
+        response = post_auction_with_pbs_demand(base_url);
+        // The guest logs a provider failure before it answers, but Viceroy can print the
+        // line after the response arrives.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(material, IdentityMaterial::MissingKey)
+            && Instant::now() < deadline
+            && !stdout
+                .lines()
+                .iter()
+                .any(|line| line.contains("Planned provider 'pbs' request failed"))
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        guest_log = stdout.lines();
+    });
+    assert_bidders_received("Fastly", &[&plain], 1);
+    (response, pbs.connections(), guest_log)
+}
+
+/// Asserts the plain bidder's bid arrived, attributed to its own provider.
+fn assert_plain_bid(response: &serde_json::Value) {
+    let plain = provider_detail(response, "plain");
+    assert_eq!(
+        (&plain["bid_count"], &plain["bidders"]),
+        (&serde_json::json!(1), &serde_json::json!(["plain-seat"])),
+        "should keep the plain bidder's bid: {response}"
+    );
+}
+
+/// Asserts the PBS provider failed as a transport failure without bids.
+fn assert_pbs_transport_failure(response: &serde_json::Value) {
+    let pbs = provider_detail(response, "pbs");
+    assert_eq!(
+        (&pbs["bid_count"], &pbs["metadata"]["error_type"]),
+        (&serde_json::json!(0), &serde_json::json!("transport")),
+        "should fail the PBS provider as a transport failure: {response}"
+    );
+}
+
+#[test]
+#[ignore = "requires Viceroy and the release Fastly WASM"]
+fn mtls_provider_presents_its_client_certificate_fastly() {
+    let (response, connections, _guest_log) = run_mtls_auction(true, IdentityMaterial::Complete);
+
+    let pbs = provider_detail(&response, "pbs");
+    assert_eq!(
+        (&pbs["bid_count"], &pbs["bidders"]),
+        (&serde_json::json!(1), &serde_json::json!([MTLS_PBS_BIDDER])),
+        "should attribute the mock PBS bid to the PBS provider: {response}"
+    );
+    assert_plain_bid(&response);
+    let [
+        MtlsConnection::Request {
+            method,
+            target,
+            body,
+        },
+    ] = connections.as_slice()
+    else {
+        panic!("should accept exactly one client-authenticated request, got {connections:?}");
+    };
+    assert_eq!(
+        (method.as_str(), target.as_str()),
+        ("POST", "/openrtb2/auction"),
+        "should POST the bid request to the PBS endpoint"
+    );
+    let bid_request: serde_json::Value =
+        serde_json::from_slice(body).expect("should deliver a JSON bid request");
+    assert!(
+        bid_request["imp"][0]["ext"]["prebid"]["bidder"][MTLS_PBS_BIDDER].is_object(),
+        "should route the PBS bidder's params to the PBS provider: {bid_request}"
+    );
+}
+
+#[test]
+#[ignore = "requires Viceroy and the release Fastly WASM"]
+fn green_mtls_slot_presents_the_green_identity_fastly() {
+    // Only the green slot holds material, so a bid proves the switch selected it.
+    let (response, connections, _guest_log) =
+        run_mtls_auction_in_slot(true, IdentityMaterial::Complete, "green");
+
+    let pbs = provider_detail(&response, "pbs");
+    assert_eq!(
+        (&pbs["bid_count"], &pbs["bidders"]),
+        (&serde_json::json!(1), &serde_json::json!([MTLS_PBS_BIDDER])),
+        "should bid through the green identity: {response}"
+    );
+    assert_plain_bid(&response);
+    assert!(
+        matches!(connections.as_slice(), [MtlsConnection::Request { .. }]),
+        "should accept exactly one client-authenticated request, got {connections:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires Viceroy and the release Fastly WASM"]
+fn provider_without_mtls_is_rejected_by_the_client_certificate_origin_fastly() {
+    let (response, connections, _guest_log) = run_mtls_auction(false, IdentityMaterial::Complete);
+
+    assert_pbs_transport_failure(&response);
+    assert_plain_bid(&response);
+    assert!(
+        connections.contains(&MtlsConnection::HandshakeFailed)
+            && !connections
+                .iter()
+                .any(|connection| matches!(connection, MtlsConnection::Request { .. })),
+        "should fail the handshake and accept no request, got {connections:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires Viceroy and the release Fastly WASM"]
+fn missing_client_key_fails_before_connecting_fastly() {
+    let (response, connections, guest_log) = run_mtls_auction(true, IdentityMaterial::MissingKey);
+
+    assert_pbs_transport_failure(&response);
+    // Viceroy prints each line for the `tslog` endpoint and again as stdout, so count the
+    // endpoint copy.
+    assert_eq!(
+        guest_log
+            .iter()
+            .filter(|line| line.starts_with("tslog :: ")
+                && line.contains("Planned provider 'pbs' request failed")
+                && line.contains(
+                    "outbound client identity auction-providers-blue: private key is missing"
+                ))
+            .count(),
+        1,
+        "should log the identity name and reason once: {guest_log:#?}"
+    );
+    assert_plain_bid(&response);
+    assert_eq!(
+        connections,
+        Vec::new(),
+        "should not connect, or fall back to a request without the certificate"
+    );
+}
+
 #[test]
 #[ignore = "requires the `wrangler` CLI in $PATH and a prebuilt Cloudflare Workers bundle (run build.sh first); the test starts wrangler dev automatically"]
 fn multi_provider_auction_runs_cloudflare() {
@@ -1866,6 +2370,21 @@ enum OriginRuntime {
 }
 
 impl OriginRuntime {
+    /// Serves the integration app config with the auction on and no providers.
+    ///
+    /// A turned-off `/auction` answers `404` before it reads the body, so the
+    /// `/auction` body cases need the auction on. Without providers, an admitted
+    /// auction answers a no-bid without outbound calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the config cannot be built, or as [`Self::serve`] does.
+    fn serve_with_auction(self, check: impl FnOnce(&str)) {
+        let envelope = common::config::auction_app_config_envelope(origin_port(), &[], 2000)
+            .expect("should build the auction-enabled app config");
+        self.serve(&envelope, check);
+    }
+
     /// Serves `envelope` on this runtime and runs `check` against its base URL.
     ///
     /// Spin may reach any loopback port, so loopback origins and bidders work there.
@@ -2055,10 +2574,179 @@ fn with_spin_ingress(status: u16, check: impl FnOnce(&str, &RecordingOrigin)) {
     OriginRuntime::Spin.serve(&envelope, |base_url| check(base_url, &origin));
 }
 
+/// Spin serves request-time config, including request-signing metadata, from
+/// the `default` label startup reads. Before that wiring, discovery answered
+/// 500 because every request-time config read failed.
+#[test]
+#[ignore = "requires Spin and the current production Spin WASM artifact"]
+fn spin_runtime_discovery_reads_signing_metadata_from_default() {
+    init_logger();
+    let _port = lock_origin_port();
+    let _origin = RecordingOrigin::start(origin_port(), 200);
+    let envelope = common::config::integration_app_config_envelope(origin_port())
+        .expect("should build the integration app config");
+    let jwk = serde_json::json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "kid": "example-kid-a",
+        "use": "sig",
+        "x": "UVTi04QLrIuB7jXpVfHjUTVN5aIdcbPNr50umTtN8pw",
+    })
+    .to_string();
+    let default_entries = [
+        ("current-kid", "example-kid-a"),
+        ("active-kids", "example-kid-a"),
+        ("example-kid-a", jwk.as_str()),
+    ];
+
+    common::trace_boundary::with_spin_runtime(
+        &envelope,
+        Some("http://127.0.0.1:*"),
+        &default_entries,
+        &[],
+        |base_url| {
+            let response =
+                reqwest::blocking::get(format!("{base_url}/.well-known/trusted-server.json"))
+                    .expect("should request the discovery document");
+            assert_eq!(
+                response.status().as_u16(),
+                200,
+                "Spin discovery should read signing metadata from `default`"
+            );
+            let document: serde_json::Value = response
+                .json()
+                .expect("should return a JSON discovery document");
+            assert_eq!(
+                document["jwks"]["keys"][0]["kid"],
+                serde_json::json!("example-kid-a"),
+                "discovery should publish the active key seeded in `default`: {document}"
+            );
+        },
+    );
+}
+
+/// Spin signs an outbound auction request at request time: the signing
+/// metadata comes from the `default` label and the private key from its
+/// encoded component variable. The key pair is the public development fixture
+/// that `fastly.toml` also uses.
+#[test]
+#[ignore = "requires Spin and the current production Spin WASM artifact"]
+fn spin_runtime_signs_auction_requests_with_an_encoded_private_key() {
+    init_logger();
+    let _port = lock_origin_port();
+    let _origin = RecordingOrigin::start(origin_port(), 200);
+    let bidder = start_loopback_bidder("signed-seat", 1.0, Duration::ZERO);
+    let envelope = common::config::auction_app_config_envelope(
+        origin_port(),
+        &loopback_bidder_fixtures(&[("signed-bidder", &bidder, Duration::from_millis(800))]),
+        1000,
+    )
+    .expect("should build the auction config");
+    let envelope = common::config::envelope_with_request_signing(&envelope)
+        .expect("should enable request signing");
+    let jwk = serde_json::json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "kid": "ts-2025-10-A",
+        "use": "sig",
+        "x": "UVTi04QLrIuB7jXpVfHjUTVN5aIdcbPNr50umTtN8pw",
+    })
+    .to_string();
+    let default_entries = [
+        ("current-kid", "ts-2025-10-A"),
+        ("active-kids", "ts-2025-10-A"),
+        ("ts-2025-10-A", jwk.as_str()),
+    ];
+    // Store `signing_keys` and key `ts-2025-10-A`, encoded as Spin requires.
+    let private_key = [(
+        "v_signing_x5fkeys_v_ts_x2d2025_x2d10_x2d_x41",
+        "NVnTYrw5xoyTJDOwoUWoPJO3A6UCCXOJJUzgGTxxx7k=",
+    )];
+
+    common::trace_boundary::with_spin_runtime(
+        &envelope,
+        Some("http://127.0.0.1:*"),
+        &default_entries,
+        &private_key,
+        |base_url| {
+            let response = post_auction(base_url);
+            let requests = bidder.requests();
+            assert_eq!(
+                requests.len(),
+                1,
+                "the bidder should receive one auction request: {response}"
+            );
+            let request = requests.first().expect("should record the bidder request");
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).expect("should send an OpenRTB JSON request");
+            let trusted_server = &body["ext"]["trusted_server"];
+            assert_eq!(
+                trusted_server["kid"],
+                serde_json::json!("ts-2025-10-A"),
+                "Spin should sign with the current kid from `default`: {body}"
+            );
+            assert!(
+                trusted_server["signature"]
+                    .as_str()
+                    .is_some_and(|signature| !signature.is_empty()),
+                "Spin should sign with the private key variable: {body}"
+            );
+            let params = trusted_server_core::request_signing::SigningParams {
+                request_id: body["id"]
+                    .as_str()
+                    .expect("should send request id")
+                    .to_owned(),
+                request_host: trusted_server["request_host"]
+                    .as_str()
+                    .expect("should bind request host")
+                    .to_owned(),
+                request_scheme: trusted_server["request_scheme"]
+                    .as_str()
+                    .expect("should bind request scheme")
+                    .to_owned(),
+                timestamp: trusted_server["ts"]
+                    .as_u64()
+                    .expect("should bind timestamp"),
+            };
+            let payload = params
+                .build_payload("ts-2025-10-A")
+                .expect("should reconstruct the signed payload");
+            let client = reqwest::blocking::Client::new();
+            for (payload, expected) in [(payload.as_str(), true), ("tampered-payload", false)] {
+                let response = client
+                    .post(format!("{base_url}/verify-signature"))
+                    .json(&serde_json::json!({
+                        "kid": "ts-2025-10-A",
+                        "payload": payload,
+                        "signature": trusted_server["signature"],
+                    }))
+                    .send()
+                    .expect("should verify the captured auction signature");
+                assert_eq!(
+                    response.status().as_u16(),
+                    200,
+                    "should answer verification"
+                );
+                let verified: serde_json::Value = response
+                    .json()
+                    .expect("should decode signature verification");
+                assert_eq!(
+                    verified["verified"],
+                    serde_json::json!(expected),
+                    "should verify only the authentic payload against the JWK in default"
+                );
+            }
+        },
+    );
+}
+
 #[test]
 #[ignore = "requires Spin and the current production Spin WASM artifact"]
 fn spin_runtime_post_auction_with_json_body() {
-    with_spin_ingress(200, |base_url, _origin| {
+    init_logger();
+    let _port = lock_origin_port();
+    let _origin = RecordingOrigin::start(origin_port(), 200);
+    OriginRuntime::Spin.serve_with_auction(|base_url| {
         let response = reqwest::blocking::Client::new()
             .post(format!("{base_url}/auction"))
             .json(&serde_json::json!({
@@ -2411,9 +3099,10 @@ const NAVIGATION_AUCTION_TIMEOUT_MS: u32 = 500;
 
 /// Pre-seeded EC row of the Viceroy template.
 ///
-/// The Fastly navigation still takes the plain path, not the overlapped one.
-/// Viceroy supplies no JA4 fingerprint, so the bot gate gives the request no
-/// KV graph and no EC snapshot preload runs.
+/// Missing JA4 does not withhold the identity graph under the default lenient
+/// browser gate. The Fastly navigation preloads this row's EC snapshot, and so
+/// takes the overlapped path, only when the fixture's app config binds an EC
+/// store; without one it takes the plain path.
 const NAVIGATION_EC_ID: &str =
     "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.test05";
 
@@ -2651,9 +3340,9 @@ fn millis_from(start: Instant, instant: Instant) -> i128 {
 /// 600 ms bid, which comes after the cutoff though the body still streams, is
 /// dropped.
 ///
-/// Viceroy supplies no JA4 fingerprint, so this navigation takes the plain
-/// path ([`NAVIGATION_EC_ID`]). The overlapped path's order, origin request
-/// before bid construction, is tested in core with the scripted client.
+/// Which navigation path this takes depends on whether the fixture binds an EC
+/// store (see [`NAVIGATION_EC_ID`]). The overlapped path's order, origin
+/// request before bid construction, is tested in core with the scripted client.
 #[test]
 #[ignore = "requires Viceroy and the release Fastly WASM"]
 fn navigation_bid_answered_while_origin_body_streams_is_injected_fastly() {
@@ -3300,12 +3989,39 @@ const SLOW_PAGE_STREAM: Duration = Duration::from_secs(35);
 /// Marker the slow publisher page ends with.
 const SLOW_PAGE_END: &str = "<p>example slow page end</p>";
 
+/// Owns the slow origin's listener and worker through successful or failed tests.
+struct SlowStreamingOrigin {
+    listener: TcpListener,
+    shutdown_tx: mpsc::Sender<()>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for SlowStreamingOrigin {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(());
+        // Keep the listener alive until the wakeup has released a blocked accept.
+        if let Ok(address) = self.listener.local_addr() {
+            let _ = TcpStream::connect(address);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Serves one chunked HTML page on `listener` whose body takes [`SLOW_PAGE_STREAM`] to arrive.
-fn serve_slow_streaming_page(listener: TcpListener) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let Ok((mut stream, _addr)) = listener.accept() else {
+fn serve_slow_streaming_page(listener: TcpListener) -> SlowStreamingOrigin {
+    let worker_listener = listener
+        .try_clone()
+        .expect("should share the owned listener");
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let Ok((mut stream, _addr)) = worker_listener.accept() else {
             return;
         };
+        if !matches!(shutdown_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let Some(_request) = read_origin_request(&mut stream) else {
             return;
@@ -3324,7 +4040,12 @@ fn serve_slow_streaming_page(listener: TcpListener) -> JoinHandle<()> {
         }
         let started = std::time::Instant::now();
         while started.elapsed() < SLOW_PAGE_STREAM {
-            thread::sleep(Duration::from_secs(1));
+            if !matches!(
+                shutdown_rx.recv_timeout(Duration::from_secs(1)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                return;
+            }
             if write_chunk(&mut stream, "<p>example slow chunk</p>").is_err() {
                 return;
             }
@@ -3332,7 +4053,30 @@ fn serve_slow_streaming_page(listener: TcpListener) -> JoinHandle<()> {
         let _ = write_chunk(&mut stream, &format!("{SLOW_PAGE_END}</body></html>"))
             .and_then(|()| stream.write_all(b"0\r\n\r\n"))
             .and_then(|()| stream.flush());
-    })
+    });
+    SlowStreamingOrigin {
+        listener,
+        shutdown_tx,
+        handle: Some(handle),
+    }
+}
+
+#[test]
+fn slow_streaming_origin_releases_port_when_test_unwinds_before_request() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("should bind an isolated origin");
+    let address = listener
+        .local_addr()
+        .expect("should read the origin address");
+    let result = catch_unwind(|| {
+        let _origin = serve_slow_streaming_page(listener);
+        panic!("simulate a failed response assertion before origin receives a request");
+    });
+    assert!(
+        result.is_err(),
+        "should exercise the failed-test unwind path"
+    );
+    let _listener = TcpListener::bind(address)
+        .expect("should release the origin listener before the next test starts");
 }
 
 #[test]
@@ -3369,5 +4113,5 @@ fn publisher_page_streaming_35_seconds_completes() {
         "should deliver the page past EdgeZero's 30 s default write deadline"
     );
     drop(process);
-    let _ = origin.join();
+    drop(origin);
 }

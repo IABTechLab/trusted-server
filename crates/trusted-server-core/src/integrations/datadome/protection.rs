@@ -1052,6 +1052,52 @@ mod tests {
     }
 
     #[test]
+    fn managed_datadome_payload_omits_host_and_protocol_when_request_info_fails() {
+        let integration = protection_integration();
+        let settings = Settings::default();
+        let services = crate::platform::test_support::noop_services();
+        for host in [
+            HeaderValue::from_bytes(b"listener-\xff.example.com")
+                .expect("should build a non-text host header"),
+            HeaderValue::from_static("not a host"),
+        ] {
+            let mut request = Request::builder()
+                .uri("https://target.example.com/page")
+                .body(EdgeBody::empty())
+                .expect("should construct an absolute request target");
+            request.headers_mut().insert(header::HOST, host);
+            request.extensions_mut().insert(RequestIngress::new(
+                CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+                None,
+                HeaderFidelity::default(),
+            ));
+            let payload = integration.build_protection_payload(
+                &RequestFilterInput {
+                    settings: &settings,
+                    services: &services,
+                    request: &mut request,
+                    geo_info: None,
+                    is_integration_route: false,
+                },
+                &Redacted::new("fictional-server-side-key".to_owned()),
+            );
+            let fields: HashMap<_, _> = payload.fields.into_iter().collect();
+            assert!(
+                !fields.contains_key("Host"),
+                "should not report an unchecked host when request info fails: {fields:?}"
+            );
+            assert!(
+                !fields.contains_key("Protocol"),
+                "should not report an unchecked scheme when request info fails: {fields:?}"
+            );
+            assert!(
+                !fields.contains_key("ServerHostname"),
+                "should not report an unchecked server hostname when request info fails: {fields:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unresolvable_managed_ingress_omits_host_and_protocol_instead_of_raw_target() {
         let integration = protection_integration();
         let settings = Settings::default();
