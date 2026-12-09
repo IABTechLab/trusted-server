@@ -17,8 +17,8 @@ pub(super) struct SdkUrlCase {
     pub(super) owner: Option<String>,
     /// Owner once `lol_html` has read the attribute, when that differs from `owner`.
     pub(super) server_html_owner: Option<String>,
-    /// First-party path and query both GPT rewriters produce for a bootstrap URL.
-    pub(super) bootstrap_path: Option<String>,
+    /// First-party route and query both GPT rewriters produce for a bootstrap URL.
+    pub(super) bootstrap_route: Option<String>,
 }
 
 impl SdkUrlCase {
@@ -47,6 +47,33 @@ pub(super) fn sdk_url_cases() -> Vec<SdkUrlCase> {
         "../../../trusted-server-js/lib/test/fixtures/sdk-url-ownership.json"
     ))
     .expect("should parse shared SDK URL ownership corpus")
+}
+
+/// Assert that an SDK integration rewrites exactly the corpus URLs it owns to `sdk_path`.
+///
+/// Checks the raw URL against [`SdkUrlCase::owned_by`] and the markup rewrite
+/// against [`SdkUrlCase::server_html_owned_by`].
+///
+/// # Panics
+///
+/// Panics if either rewrite disagrees with the case's owner.
+pub(super) fn assert_sdk_owner_rewrites(
+    integration: &dyn IntegrationAttributeRewriter,
+    case: &SdkUrlCase,
+    sdk_path: &str,
+) {
+    let integration_id = integration.integration_id();
+    assert_sdk_url_rewrite(
+        integration,
+        case,
+        case.owned_by(integration_id).then_some(sdk_path),
+    );
+    assert_sdk_html_attribute_rewrite(
+        integration,
+        case,
+        case.server_html_owned_by(integration_id)
+            .then_some(sdk_path),
+    );
 }
 
 /// Assert SDK rewriting for both script and link attribute contexts.
@@ -107,31 +134,7 @@ pub(super) fn assert_sdk_html_attribute_rewrite(
             "<{tag} {attribute}=\"{}\"></{tag}>",
             case.url.replace('"', "&quot;")
         );
-        let context = IntegrationAttributeContext {
-            attribute_name: attribute,
-            element_name: tag,
-            request_host: "edge.example.com",
-            request_scheme: "https",
-            origin_host: "origin.example.com",
-        };
-        let output = rewrite_str(
-            &html,
-            RewriteStrSettings {
-                element_content_handlers: vec![element!(tag, |element| {
-                    let value = element
-                        .get_attribute(attribute)
-                        .expect("should read the SDK URL attribute");
-                    if let AttributeRewriteAction::Replace(next) =
-                        integration.rewrite(attribute, &value, &context)
-                    {
-                        element.set_attribute(attribute, &next)?;
-                    }
-                    Ok(())
-                })],
-                ..RewriteStrSettings::default()
-            },
-        )
-        .expect("should process SDK URL markup");
+        let output = rewrite_markup_attribute(integration, &html, tag, attribute);
         let expected_html = expected.map_or(html, |path| {
             format!("<{tag} {attribute}=\"{path}\"></{tag}>")
         });
@@ -141,4 +144,46 @@ pub(super) fn assert_sdk_html_attribute_rewrite(
             case.name
         );
     }
+}
+
+/// Run `integration` over the `attribute` of each `tag` element in `html`, as
+/// the HTML processor does, and return the rewritten markup.
+///
+/// `lol_html` passes the attribute value with its character references intact
+/// and writes the replacement back without escaping anything but quotes.
+///
+/// # Panics
+///
+/// Panics if HTML processing fails or a matched element lacks `attribute`.
+pub(super) fn rewrite_markup_attribute(
+    integration: &dyn IntegrationAttributeRewriter,
+    html: &str,
+    tag: &str,
+    attribute: &str,
+) -> String {
+    let context = IntegrationAttributeContext {
+        attribute_name: attribute,
+        element_name: tag,
+        request_host: "edge.example.com",
+        request_scheme: "https",
+        origin_host: "origin.example.com",
+    };
+    rewrite_str(
+        html,
+        RewriteStrSettings {
+            element_content_handlers: vec![element!(tag, |element| {
+                let value = element
+                    .get_attribute(attribute)
+                    .expect("should read the rewritten attribute");
+                if let AttributeRewriteAction::Replace(next) =
+                    integration.rewrite(attribute, &value, &context)
+                {
+                    element.set_attribute(attribute, &next)?;
+                }
+                Ok(())
+            })],
+            ..RewriteStrSettings::default()
+        },
+    )
+    .expect("should process markup")
 }

@@ -138,17 +138,25 @@ guard's other layers and the server.
 that to `?a=1&b=2`, the same URL the TSJS guard produces for a script assigned
 `gpt.js?a=1&b=2`. A Rust test pins this round trip.
 
+Numeric references need one step more. A `#` in `&#038;`, the way some CMSs
+write `&`, would start a URL fragment and cut the query short. Before
+matching, the rewriter replaces each numeric reference with its character and
+writes a referenced `&` back as `&amp;`. `gpt.js?network-code=123&#038;ver=6.4`
+therefore yields `/integrations/gpt/script?network-code=123&amp;ver=6.4`, which
+the browser decodes to the URL the guard produces for a runtime insert. Named
+references contain no `#` and stay as they are.
+
 ## Shared corpus
 
 `crates/trusted-server-js/lib/test/fixtures/sdk-url-ownership.json` gains an
-optional `bootstrapPath` field. When present, it is the exact first-party path
+optional `bootstrapRoute` field. When present, it is the exact first-party path
 and query that both rewriters must produce for that row. A row with
-`bootstrapPath` must have owner `gpt`. GPT-owned rows without it are cascade
+`bootstrapRoute` must have owner `gpt`. GPT-owned rows without it are cascade
 URLs, which the server leaves alone and the guard maps path-preserving.
 
 Rows to add or update:
 
-| Row                            | URL                                                            | `bootstrapPath`                                         |
+| Row                            | URL                                                            | `bootstrapRoute`                                        |
 | ------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------- |
 | GPT canonical (existing)       | `https://securepubads.g.doubleclick.net/tag/js/gpt.js`         | `/integrations/gpt/script`                              |
 | GPT query mentions Lockr (ex.) | `…/tag/js/gpt.js?ref=aim.loc.kr`                               | `/integrations/gpt/script?ref=aim.loc.kr`               |
@@ -182,12 +190,13 @@ Rust `bootstrap_route` test and a TSJS `script.src` test cover it instead.
 In `gpt.rs`:
 
 - A corpus test. For every row, `rewrite` on both `src` and `href` returns
-  `Replace(bootstrapPath)` when the row has one and `Keep` otherwise. The same
+  `Replace(bootstrapRoute)` when the row has one and `Keep` otherwise. The same
   holds when `lol_html` reads the URL from markup.
 - The existing matcher and attribute rewriter tests, updated to the new
   `bootstrap_route` matcher and to query preservation, with the empty query
   and the base-dependent shorthand covered directly.
-- The `&amp;` round trip described above, through `lol_html`.
+- The `&amp;` round trip and the numeric references described above, through
+  `lol_html`.
 - `build_script_url` with no query, an empty query, a query added to a bare
   `script_url`, and a query added to a `script_url` that has its own query.
 - A handler test: `/integrations/gpt/script?network-code=123` fetches
@@ -195,7 +204,7 @@ In `gpt.rs`:
 
 `sdk_url_test_support.rs` helpers take a per-case expected replacement
 (`Option<&str>`) instead of one fixed SDK path, so GPT can supply each row's
-`bootstrapPath`. Lockr and Permutive pass their SDK path when they own the row,
+`bootstrapRoute`. Lockr and Permutive pass their SDK path when they own the row,
 which keeps their current assertions.
 
 The `js_asset_proxy.rs` precedence tests keep passing unchanged.
@@ -203,11 +212,11 @@ The `js_asset_proxy.rs` precedence tests keep passing unchanged.
 ### TSJS
 
 - `url_collision.test.ts`: `expectedSrc` returns the origin plus
-  `bootstrapPath` when the row has one. All other GPT rows keep the
+  `bootstrapRoute` when the row has one. All other GPT rows keep the
   path-preserving expectation.
-- `script_guard.test.ts`, for every row with `bootstrapPath`: `script.src`,
+- `script_guard.test.ts`, for every row with `bootstrapRoute`: `script.src`,
   `setAttribute('src')`, a dynamically inserted script preload link and
-  `document.write` all produce the origin plus `bootstrapPath`. A separate
+  `document.write` all produce the origin plus `bootstrapRoute`. A separate
   test covers the empty query through `script.src`.
 - A seam test: a preload link holding the server output
   `/integrations/gpt/script?network-code=123` and a runtime-inserted script

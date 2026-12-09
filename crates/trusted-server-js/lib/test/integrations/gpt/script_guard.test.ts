@@ -5,17 +5,10 @@ import {
   isGuardInstalled,
   resetGuardState,
 } from '../../../src/integrations/gpt/script_guard';
-import fixture from '../../fixtures/sdk-url-ownership.json';
+import { sdkUrlCases, type UrlCase } from '../../fixtures/sdk_url_cases';
 
-interface UrlCase {
-  name: string;
-  url: string;
-  owner: string | null;
-  bootstrapPath?: string;
-}
-
-const bootstrapCases = (fixture as UrlCase[]).filter(
-  (row): row is UrlCase & { bootstrapPath: string } => row.bootstrapPath !== undefined
+const bootstrapCases = sdkUrlCases.filter(
+  (row): row is UrlCase & { bootstrapRoute: string } => row.bootstrapRoute !== undefined
 );
 
 describe('GPT script guard', () => {
@@ -371,29 +364,29 @@ describe('GPT script guard', () => {
       expect(bootstrapCases.length).toBeGreaterThan(0);
     });
 
-    it.each(bootstrapCases)('maps $name through script.src', ({ url, bootstrapPath }) => {
+    it.each(bootstrapCases)('maps $name through script.src', ({ url, bootstrapRoute }) => {
       installGptGuard();
 
       const script = document.createElement('script');
       script.src = url;
       document.head.appendChild(script);
 
-      expect(script.getAttribute('src')).toBe(`${window.location.origin}${bootstrapPath}`);
+      expect(script.getAttribute('src')).toBe(`${window.location.origin}${bootstrapRoute}`);
     });
 
-    it.each(bootstrapCases)("maps $name through setAttribute('src')", ({ url, bootstrapPath }) => {
+    it.each(bootstrapCases)("maps $name through setAttribute('src')", ({ url, bootstrapRoute }) => {
       installGptGuard();
 
       const script = document.createElement('script');
       script.setAttribute('src', url);
       document.head.appendChild(script);
 
-      expect(script.getAttribute('src')).toBe(`${window.location.origin}${bootstrapPath}`);
+      expect(script.getAttribute('src')).toBe(`${window.location.origin}${bootstrapRoute}`);
     });
 
     it.each(bootstrapCases)(
       'maps $name through a dynamic preload link',
-      ({ url, bootstrapPath }) => {
+      ({ url, bootstrapRoute }) => {
         installGptGuard();
 
         const link = document.createElement('link');
@@ -402,11 +395,11 @@ describe('GPT script guard', () => {
         link.href = url;
         document.head.appendChild(link);
 
-        expect(link.getAttribute('href')).toBe(`${window.location.origin}${bootstrapPath}`);
+        expect(link.getAttribute('href')).toBe(`${window.location.origin}${bootstrapRoute}`);
       }
     );
 
-    it.each(bootstrapCases)('maps $name through document.write', ({ url, bootstrapPath }) => {
+    it.each(bootstrapCases)('maps $name through document.write', ({ url, bootstrapRoute }) => {
       const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
       document.write = nativeWriteSpy as unknown as typeof document.write;
 
@@ -418,7 +411,7 @@ describe('GPT script guard', () => {
       const written = new DOMParser()
         .parseFromString(writtenHtml ?? '', 'text/html')
         .querySelector('script');
-      expect(written?.getAttribute('src')).toBe(`${window.location.origin}${bootstrapPath}`);
+      expect(written?.getAttribute('src')).toBe(`${window.location.origin}${bootstrapRoute}`);
     });
 
     // Not a corpus row: jsdom 28 throws when an element's URL getter reads a
@@ -448,6 +441,28 @@ describe('GPT script guard', () => {
       document.head.appendChild(script);
 
       expect(script.src).toBe(link.href);
+    });
+
+    it('matches a server-rewritten preload whose query had a numeric character reference', () => {
+      installGptGuard();
+
+      // The server decodes `&#038;` in the original markup and writes `&` back as `&amp;`.
+      const link = new DOMParser()
+        .parseFromString(
+          '<link rel="preload" as="script" href="/integrations/gpt/script?network-code=123&amp;ver=6.4">',
+          'text/html'
+        )
+        .querySelector('link');
+      const script = document.createElement('script');
+      script.src = new DOMParser()
+        .parseFromString(
+          '<script src="https://securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123&#038;ver=6.4"></script>',
+          'text/html'
+        )
+        .querySelector('script')!
+        .getAttribute('src')!;
+
+      expect(script.src).toBe(new URL(link!.getAttribute('href')!, window.location.href).href);
     });
   });
 });

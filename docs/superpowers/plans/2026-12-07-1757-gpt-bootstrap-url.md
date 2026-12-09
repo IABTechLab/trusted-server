@@ -56,13 +56,13 @@ Steps:
 
 Steps:
 
-- [x] Add `bootstrapPath` to the existing GPT bootstrap rows and add the rows listed in the spec's Shared corpus table. Keep the existing order: GPT rows next to the other GPT rows, proxied rows next to "already proxied GPT".
-- [x] In `sdk_url_test_support.rs`, add `bootstrap_path: Option<String>` to `SdkUrlCase`. Change `assert_sdk_url_rewrite` and `assert_sdk_html_attribute_rewrite` to take `expected: Option<&str>` in place of `sdk_path`. Add `SdkUrlCase::owned_by(id)` and `SdkUrlCase::server_html_owned_by(id)` so callers keep the current owner logic. Update the Lockr and Permutive corpus tests to pass `case.owned_by(ID).then_some(SDK_PATH)` and the HTML variant. Run `cargo test -p trusted-server-core -- integrations::lockr::tests integrations::permutive::tests`; they must still pass.
-- [x] In `gpt.rs`, add `gpt_bootstrap_rewrite_matches_shared_corpus`. Assert that every row with `bootstrap_path` has owner `gpt`. Then call both helpers with `case.bootstrap_path.as_deref()`.
+- [x] Add `bootstrapRoute` to the existing GPT bootstrap rows and add the rows listed in the spec's Shared corpus table. Keep the existing order: GPT rows next to the other GPT rows, proxied rows next to "already proxied GPT".
+- [x] In `sdk_url_test_support.rs`, add `bootstrap_route: Option<String>` to `SdkUrlCase`. Change `assert_sdk_url_rewrite` and `assert_sdk_html_attribute_rewrite` to take `expected: Option<&str>` in place of `sdk_path`. Add `SdkUrlCase::owned_by(id)` and `SdkUrlCase::server_html_owned_by(id)` so callers keep the current owner logic. Update the Lockr and Permutive corpus tests to pass `case.owned_by(ID).then_some(SDK_PATH)` and the HTML variant. Run `cargo test -p trusted-server-core -- integrations::lockr::tests integrations::permutive::tests`; they must still pass.
+- [x] In `gpt.rs`, add `gpt_bootstrap_rewrite_matches_shared_corpus`. Assert that every row with `bootstrap_route` has owner `gpt`. Then call both helpers with `case.bootstrap_route.as_deref()`.
 - [x] Add a Rust test that rewrites `<script src="https://securepubads.g.doubleclick.net/tag/js/gpt.js?a=1&amp;b=2"></script>` with the GPT rewriter through `lol_html::rewrite_str`, as `assert_sdk_html_attribute_rewrite` does, and expects `src="/integrations/gpt/script?a=1&amp;b=2"`.
 - [x] Run `cargo test -p trusted-server-core -- integrations::gpt`. Record the failures: the corpus and `&amp;` tests fail on the dropped query and the new spellings.
-- [x] In `url_collision.test.ts`, add `bootstrapPath?: string` to `UrlCase`. In `expectedSrc`, return `${origin}${bootstrapPath}` when the effective owner is `gpt` and the row has one.
-- [x] In `script_guard.test.ts`, for every corpus row with `bootstrapPath`, assert that `script.src`, `setAttribute('src')`, a dynamically appended `<link rel="preload" as="script">` and `document.write('<script src="…">')` all produce the origin plus `bootstrapPath`. Add the seam test from the spec.
+- [x] In `url_collision.test.ts`, add `bootstrapRoute?: string` to `UrlCase`. In `expectedSrc`, return `${origin}${bootstrapRoute}` when the effective owner is `gpt` and the row has one.
+- [x] In `script_guard.test.ts`, for every corpus row with `bootstrapRoute`, assert that `script.src`, `setAttribute('src')`, a dynamically appended `<link rel="preload" as="script">` and `document.write('<script src="…">')` all produce the origin plus `bootstrapRoute`. Add the seam test from the spec.
 - [x] Run `cd crates/trusted-server-js/lib && npx vitest run test/integrations/gpt test/integrations/lockr/url_collision.test.ts`. Record the failures: the new GPT expectations fail, everything else passes.
 
 ## Task 3. TSJS guard maps the bootstrap to the script route
@@ -114,8 +114,9 @@ Steps:
 
 - The empty-query case (`gpt.js?`) is not a shared corpus row. jsdom 28 throws when an element's `src` or `href` getter reads any URL ending in a bare `?`, and the collision and preload tests read those getters. A Rust `bootstrap_route` test and a TSJS `script.src` test cover it instead.
 - The `document.write` layer of the guard skipped HTML that did not contain the lowercase GPT host, so the "GPT uppercase" row failed through `document.write`. Its fast path now compares case-insensitively.
-- `build_script_url` returns a `Result`, so an invalid `script_url` becomes a GPT integration error rather than a panic.
+- `build_script_url` returned a `Result`, so an invalid `script_url` became a GPT integration error rather than a panic. After the second review, `GptIntegration::new` parses `script_url` once and returns that error from `build()`, and `build_script_url` takes the parsed URL and cannot fail.
 - After independent review: a handler-level test now checks that `/integrations/gpt/script?network-code=123` fetches `script_url` with the query appended; the browser spec always removes its temporary directory and also traps plain-HTTP GPT-host requests; the Next.js route looks variants up in a `Map`; and documentation examples use `publisher.example.com`.
+- After a second review: the server rewriter decodes numeric character references such as `&#038;` before matching, so their `#` no longer cuts the bootstrap query short; the corpus field is named `bootstrapRoute` to match `BOOTSTRAP_ROUTE`; Lockr and Permutive share one corpus assertion; the TSJS tests share one `UrlCase` type from `test/fixtures/sdk_url_cases.ts`; and the GPT markup tests reuse the `lol_html` harness from `sdk_url_test_support.rs`.
 
 ### Results
 

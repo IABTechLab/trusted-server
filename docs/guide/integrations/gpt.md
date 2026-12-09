@@ -40,7 +40,7 @@ All of these are served from `securepubads.g.doubleclick.net`.
 
 There are three layers:
 
-1. **HTML attribute rewriting** (server-side) -- Rewrites `src`/`href` attributes for the `gpt.js` bootstrap, including `<link rel="preload">`, to the first-party endpoint `/integrations/gpt/script`, keeping the original query and dropping any fragment. The script guard maps a `gpt.js` that the page inserts at runtime to the same URL, so an HTML preload and a runtime insert share one download.
+1. **HTML attribute rewriting** (server-side) -- Rewrites `src`/`href` attributes for the `gpt.js` bootstrap, including `<link rel="preload">`, to the first-party endpoint `/integrations/gpt/script`, keeping the original query (with numeric character references such as `&#038;` decoded) and dropping any fragment. The script guard maps a `gpt.js` that the page inserts at runtime to the same URL, so an HTML preload and a runtime insert share one download.
 
 2. **Script proxy** (server-side) -- Fetches scripts from Google and serves them through the publisher's domain. Script bodies are served **verbatim** with no modification.
 
