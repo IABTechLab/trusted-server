@@ -57,6 +57,11 @@ async function run(
       cli,
       inspectBundle
         ? `
+# Like the real command, init writes the template's Fastly storage block.
+if [ "$1 $2 $3" = 'config init --app-config' ]; then
+  printf '[ec.storage]\\nstore = "trusted_server_kv"\\n' > "$4"
+  exit 0
+fi
 if [ "$1 $2" = 'config push' ]; then
   case "$(readlink "$PWD/cloudflare/build")" in /*) ;; *) exit 43 ;; esac
   grep -q synthetic-bundle-marker "$PWD/cloudflare/build/index.js" || exit 44

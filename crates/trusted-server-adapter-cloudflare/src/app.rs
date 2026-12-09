@@ -11,7 +11,7 @@ use edgezero_core::http::{
 use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::router::{RouterBuilder, RouterService};
 use error_stack::Report;
-use trusted_server_core::auction::endpoints::handle_auction;
+use trusted_server_core::auction::endpoints::{AuctionIdentity, handle_auction};
 use trusted_server_core::auction::{
     AuctionOrchestrator, build_orchestrator_with_plan, compile_auction_plan,
 };
@@ -23,8 +23,6 @@ use trusted_server_core::config_payload::{DEFAULT_SECRET_STORE_ID, settings_from
 use trusted_server_core::ec::EcContext;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
 use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
-use trusted_server_core::ec::batch_sync::answer_batch_sync_locally;
-use trusted_server_core::ec::identify::answer_identify_locally;
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
 use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
@@ -207,16 +205,26 @@ fn build_state_with_settings(
 }
 
 fn build_state_with_services(
-    settings: Settings,
+    mut settings: Settings,
     services: Option<RuntimeServices>,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
+    settings
+        .ec
+        .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Cloudflare)?;
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Cloudflare")?;
+    settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
+    trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Cloudflare")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
     let settings = Arc::new(settings);
     let identity = IdentityApp::build(Arc::clone(&settings), IdentityPlatform::default())?;
+    // Follows the identity app. The `/_ts/consent` arm in `router_builder`
+    // still answers without a graph or EC finalization, so wiring a record
+    // store here must also route consent updates through finalization, or
+    // the browser will be told to sync and every POST will return 503.
+    let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
         settings,
@@ -494,6 +502,16 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         ) -> Result<Response, EdgeError> {
             let services = state.services_for_request(&ctx)?;
             let mut req = ctx.into_request()?;
+            if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
+                // Reserve this path without an identity graph; never forward
+                // consent snapshots or acknowledge an unpersisted revocation.
+                return Ok(
+                    match IdentityApp::prepare_consent_update(&services, req).await {
+                        Ok(req) => state.identity.consent_update(&req),
+                        Err(response) => *response,
+                    },
+                );
+            }
             if let Some(response) = deny_admin_diagnostic_fallback(&req) {
                 return Ok(response);
             }
@@ -604,6 +622,10 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         // The core identity app registers `GET` on the admin EC and EIDs
         // lookups; without a record store, admin EC lookup answers 501.
         router = state.identity.mount(router);
+        let ec_state = Arc::clone(&state);
+        router = state.identity.mount_ec_route(router, move |context| {
+            ec_state.services_for_request(context)
+        });
         router = router
             .get(
                 "/.well-known/trusted-server.json",
@@ -643,8 +665,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
                     handle_auction(
                         &s.settings,
                         &s.orchestrator,
-                        None,
-                        None,
+                        AuctionIdentity::default(),
                         &mut ec_context,
                         &services,
                         req,
@@ -655,13 +676,15 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             .get(
                 "/first-party/proxy",
                 make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_first_party_proxy(&s.settings, &services, req).await
+                    let ec = build_ec_context(&s.settings, &services, &req);
+                    handle_first_party_proxy(&s.settings, &services, &ec, req).await
                 }),
             )
             .get(
                 "/first-party/click",
                 make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_first_party_click(&s.settings, &services, req).await
+                    let ec_context = build_ec_context(&s.settings, &services, &req);
+                    handle_first_party_click(&s.settings, &services, &ec_context, req).await
                 }),
             )
             .get(
@@ -738,10 +761,10 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         // adapter has no EC record store, so identify and batch sync answer 501
         // and any other method answers 405.
         let identify = make_handler(Arc::clone(&state), |s, _services, req| async move {
-            answer_identify_locally(&s.settings, &req)
+            s.identity.unavailable_identify(&req)
         });
-        let batch_sync = make_handler(Arc::clone(&state), |_s, _services, req| async move {
-            Ok(answer_batch_sync_locally(&req))
+        let batch_sync = make_handler(Arc::clone(&state), |s, _services, req| async move {
+            Ok(s.identity.batch_sync(req).await)
         });
         for method in publisher_fallback_methods() {
             router = router.route("/_ts/api/v1/identify", method.clone(), identify.clone());
@@ -806,6 +829,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_ec_storage_is_rejected_before_route_or_provider_work() {
+        for storage in [
+            serde_json::json!({"provider":"fastly","store":"exact-fixture-binding"}),
+            serde_json::json!({"provider":"records","store":"trusted_server_kv"}),
+        ] {
+            let mut settings = Settings::default();
+            settings.ec.storage =
+                Some(serde_json::from_value(storage).expect("should parse pure provider settings"));
+            let error = build_state_with_settings(settings)
+                .err()
+                .expect("should reject unsupported EC provider before route work");
+            assert!(format!("{error:?}").contains("ec.storage.provider is unsupported"));
+        }
+        let mut settings = Settings::default();
+        settings.ec.ec_store = Some("legacy-unsupported-binding".to_owned());
+        assert!(
+            build_state_with_settings(settings).is_err(),
+            "should reject unsupported legacy selection before route or provider work"
+        );
+    }
+
+    #[test]
+    fn mtls_auction_provider_fails_startup() {
+        let mut settings = aps_profile_settings();
+        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        settings.auction.providers.insert(id, provider);
+
+        let Err(error) = build_state_with_settings(settings) else {
+            panic!("should refuse to start with an mtls auction provider");
+        };
+
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("example-mtls")
+                && message.contains("Cloudflare adapter cannot present client certificates"),
+            "should name the provider and the adapter: {message}"
+        );
+    }
+
+    #[test]
     fn enabled_identity_provider_fails_startup() {
         let mut settings = aps_profile_settings();
         settings.ec.identity_providers =
@@ -845,6 +908,7 @@ mod tests {
             "aps-main".parse().expect("should parse APS provider ID"),
             trusted_server_core::auction::ProviderConfig {
                 allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: "aps".to_string(),
                 endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -912,6 +976,7 @@ mod tests {
                         id.parse().expect("should parse provider ID"),
                         trusted_server_core::auction::ProviderConfig {
                             allow_insecure_http: false,
+                            mtls: false,
                             protocol: "openrtb-2.6".to_string(),
                             profile: "standard".to_string(),
                             endpoint: format!("https://{id}.example/openrtb"),
@@ -1324,5 +1389,73 @@ mod startup_contract_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod country_only_us_tests {
+    use super::*;
+    use edgezero_core::http::request_builder;
+    use edgezero_core::params::PathParams;
+    use futures::executor::block_on;
+    use trusted_server_core::consent::jurisdiction::Jurisdiction;
+    use trusted_server_core::platform::HttpClient;
+    use trusted_server_core::test_support::scripted_client::ScriptedHttpClient;
+
+    #[test]
+    fn country_only_us_ec_requires_consent() {
+        let settings = Settings::from_toml(
+            r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "example-user"
+                password = "fictional-password"
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.example.com"
+                proxy_secret = "fictional-proxy-secret"
+                [ec]
+                passphrase = "fictional-passphrase-at-least-32-bytes"
+            "#,
+        )
+        .expect("should parse country-only US settings");
+        for (cookie, allowed) in [("", false), ("__gpp=DBABLA~BVQqAAAAAgA.QA", true)] {
+            let mut req = request_builder()
+                .uri("https://publisher.example.com/article")
+                .header("cf-ipcountry", "US")
+                .header("cf-connecting-ip", "203.0.113.7")
+                .header("cookie", cookie)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build country-only US request");
+            req.extensions_mut()
+                .insert(HttpClient::with_client(ScriptedHttpClient::forbidding()));
+            let ctx = RequestContext::new(req, PathParams::default());
+            let services = build_runtime_services(&ctx).expect("should build runtime services");
+            let req = ctx.into_request().expect("should recover the request");
+            let mut ec = build_ec_context(&settings, &services, &req);
+            assert_eq!(
+                ec.consent().jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply US policy without a state"
+            );
+            assert_eq!(
+                ec.ec_allowed(),
+                allowed,
+                "should require a US consent signal for cookie {cookie:?}"
+            );
+            block_on(ec.generate_if_needed(&settings, None))
+                .expect("should evaluate EC generation");
+            assert_eq!(
+                ec.ec_value().is_some(),
+                allowed,
+                "should mint EC only with the US GPP grant"
+            );
+            assert_eq!(
+                ec.ec_generated(),
+                allowed,
+                "should report the generation outcome"
+            );
+        }
     }
 }

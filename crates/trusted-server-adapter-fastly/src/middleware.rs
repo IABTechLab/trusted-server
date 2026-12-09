@@ -80,6 +80,11 @@ impl FinalizeResponseMiddleware {
 #[async_trait(?Send)]
 impl Middleware for FinalizeResponseMiddleware {
     async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        let creative_error_privacy =
+            trusted_server_core::response_privacy::CreativeProxyErrorPrivacy::for_request(
+                ctx.method(),
+                ctx.uri(),
+            );
         let request_geo = ctx.extensions().get::<RequestGeo>().cloned();
 
         let mut response = match next.run(ctx).await {
@@ -87,6 +92,7 @@ impl Middleware for FinalizeResponseMiddleware {
             Err(error) => handler_error_response(error)?,
         };
 
+        creative_error_privacy.apply(&mut response);
         let geo =
             resolve_geo_for_response(&response, request_geo.as_ref().and_then(RequestGeo::geo));
         apply_finalize_headers(&self.settings, geo, &mut response);
@@ -211,11 +217,13 @@ pub(crate) fn apply_finalize_headers(
     apply_git_version_header(response);
 
     apply_fastly_version_header(
-        std::env::var(ENV_FASTLY_SERVICE_VERSION).ok().as_deref(),
+        trusted_server_core::runtime_env!(ENV_FASTLY_SERVICE_VERSION)
+            .ok()
+            .as_deref(),
         response,
     );
 
-    if std::env::var(ENV_FASTLY_IS_STAGING).as_deref() == Ok("1") {
+    if trusted_server_core::runtime_env!(ENV_FASTLY_IS_STAGING).as_deref() == Ok("1") {
         response
             .headers_mut()
             .insert(HEADER_X_TS_ENV, HeaderValue::from_static("staging"));
@@ -305,7 +313,7 @@ pub(crate) fn per_request_synthesized_headers(
 
     SynthesizedResponseHeaders::new(fields).unwrap_or_else(|error| {
         log::warn!("Keeping only the version headers in the synthesized response headers: {error}");
-        let service_version = std::env::var(ENV_FASTLY_SERVICE_VERSION).ok();
+        let service_version = trusted_server_core::runtime_env!(ENV_FASTLY_SERVICE_VERSION).ok();
         SynthesizedResponseHeaders::new(version_synthesized_headers(service_version.as_deref()))
             .unwrap_or_else(|error| {
                 log::warn!("Synthesizing no response headers: {error}");

@@ -6,20 +6,27 @@
 //! `integrations.prebid.managed_user_ids[].storage.name` for the `sharedId`
 //! (or `pubCommonId`) module; without one it reads `_sharedid`, then the
 //! legacy `_pubcid`. It is sent as a device-based (agent type 1) EID under
-//! `pubcid.org` unless another source is configured. The opt-out cookie
-//! `_pubcid_optout` reports an opt-out, which removes a stored `SharedID`.
+//! `pubcid.org` unless another source is configured. Either `_pubcid_optout`
+//! or `_pbjs_id_optout` reports an opt-out, including an empty value, which
+//! removes a stored `SharedID`.
 //! No server call is made.
 //!
 //! `SharedID` is a publisher first-party ID with no vendor server. With
 //! `generate = true`, when the cookies hold none and no live `SharedID` is
 //! stored, Trusted Server generates one itself: a random UUID v4, stored in
-//! the row only. No cookie is set, so Prebid's own cookie is never touched;
-//! when Prebid later writes one, the cookie's ID replaces the generated one.
-//! An expired generated ID the row still holds is renewed with the same
-//! value, so it stays stable for as long as the row lives.
-//! Generation is off by default: Prebid may keep its opt-out in localStorage,
-//! which the server cannot see, so only a publisher who knows its opt-out
-//! lives in the `_pubcid_optout` cookie should turn it on.
+//! the row. When Prebid keeps the `SharedID` in a cookie, the navigation's
+//! response writes that cookie back from the row, and a live stored ID wins
+//! over a different cookie value. Cookie and generated IDs are both kept
+//! for 30 days. An expired generated ID the row still holds is renewed with
+//! the same value, so it stays stable for as long as the row lives.
+//!
+//! `generate` defaults to `true` when Prebid keeps the `SharedID` in a
+//! cookie, so the server creates the ID Prebid would, and is forced off when
+//! Prebid keeps it in local storage only, where Prebid never reads a
+//! server-made ID. Without Prebid `SharedID` storage it is off unless set.
+//! Set `generate = false` to stop server creation: a localStorage opt-out is
+//! invisible to the server, which honors only the `_pubcid_optout` and
+//! `_pbjs_id_optout` cookies.
 
 use std::borrow::Cow;
 
@@ -31,6 +38,7 @@ use trusted_server_core::ec::provider::{
     ProviderConfigError, ProviderEid, ProviderError, ProviderKind, ProviderRequest,
     ProviderResponse, RequestCookies,
 };
+use trusted_server_core::ec::sharedid::SHAREDID_OPTOUT_COOKIES;
 use uuid::Uuid;
 
 use crate::common::{
@@ -40,8 +48,8 @@ use crate::common::{
 /// Settings key naming the cookies that hold the `SharedID`.
 pub const COOKIE_NAMES_SETTING: &str = "cookie_names";
 
-/// Cookie Prebid sets when the user opts out of `SharedID`.
-const OPT_OUT_COOKIE: &str = "_pubcid_optout";
+/// Settings key turning on `SharedID` generation.
+pub const GENERATE_SETTING: &str = "generate";
 
 /// The Prebid `SharedID` provider kind.
 pub struct SharedId;
@@ -54,8 +62,9 @@ pub struct SharedIdSettings {
     /// configured `storage.name`, else `_sharedid` then `_pubcid`.
     #[serde(default = "SharedIdSettings::default_cookie_names")]
     pub cookie_names: Vec<String>,
-    /// Whether to generate a `SharedID` when the cookies hold none. Off by
-    /// default, because a localStorage opt-out is invisible to the server.
+    /// Whether to generate a `SharedID` when the cookies hold none. Unset,
+    /// it is on when Prebid keeps the `SharedID` in a cookie and off
+    /// otherwise; it is forced off when Prebid keeps it in local storage only.
     #[serde(default)]
     pub generate: bool,
 }
@@ -127,7 +136,10 @@ impl IdentityProvider for SharedIdProvider {
         &self,
         cookies: RequestCookies<'cookie>,
     ) -> CookieRead<'cookie> {
-        if cookies.get(OPT_OUT_COOKIE).is_some() {
+        if SHAREDID_OPTOUT_COOKIES
+            .iter()
+            .any(|name| cookies.contains(name))
+        {
             return CookieRead::OptedOut;
         }
         let Some(id) = self
@@ -136,11 +148,19 @@ impl IdentityProvider for SharedIdProvider {
         else {
             return CookieRead::Absent;
         };
+        // The record keeps a SharedID for as long as it lives, so a cookie
+        // ID gets the longest lifetime, like a generated one.
         CookieRead::Found(vec![device_eid(
             &self.source,
             Cow::Borrowed(id),
-            bounded_expiry(None),
+            bounded_expiry(Some(MAX_TTL)),
         )])
+    }
+
+    /// The stored `SharedID` wins over a different cookie value; the
+    /// navigation's response writes it back to the cookie.
+    fn keeps_stored_uids(&self) -> bool {
+        true
     }
 
     fn generate(&self, lookup: &LookupInput<'_>) -> Option<Vec<ProviderEid<'static>>> {
@@ -160,8 +180,8 @@ impl IdentityProvider for SharedIdProvider {
         Some(vec![device_eid(
             &self.source,
             Cow::Owned(id),
-            // A generated ID has no cookie to renew it, so it keeps the
-            // longest lifetime rather than changing every day.
+            // A generated ID keeps the longest lifetime rather than
+            // changing every day.
             bounded_expiry(Some(MAX_TTL)),
         )])
     }
@@ -241,6 +261,20 @@ mod tests {
     }
 
     #[test]
+    fn prebid_user_id_optout_overrides_a_provider_cookie() {
+        for value in ["1", "yes", "0", ""] {
+            let header = format!("_sharedid=example-id; _pbjs_id_optout={value}");
+            assert!(
+                matches!(
+                    provider().read_request_cookies(RequestCookies::new(&header)),
+                    CookieRead::OptedOut
+                ),
+                "should report any Prebid opt-out value: {value}"
+            );
+        }
+    }
+
+    #[test]
     fn honours_opt_out_and_ignores_blank_ids() {
         assert!(
             matches!(
@@ -254,6 +288,28 @@ mod tests {
         for header in ["_sharedid=", "_sharedid=0", "other=1"] {
             assert!(read(header).is_none(), "should ignore {header}");
         }
+    }
+
+    #[test]
+    fn a_cookie_id_keeps_the_longest_lifetime_and_the_stored_id_wins() {
+        // Arrange
+        let provider = provider();
+
+        // Act
+        let eids = provider
+            .read_request_cookies(RequestCookies::new("_sharedid=sharedid-example"))
+            .into_found()
+            .expect("should read the cookie");
+
+        // Assert
+        assert!(
+            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(ttl) if ttl == MAX_TTL),
+            "should keep a cookie ID as long as a generated one"
+        );
+        assert!(
+            provider.keeps_stored_uids(),
+            "should keep a stored SharedID over a different cookie"
+        );
     }
 
     fn generate_with(provider: &dyn IdentityProvider) -> Option<Vec<ProviderEid<'static>>> {

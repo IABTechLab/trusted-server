@@ -52,6 +52,7 @@ use trusted_server_adapter_axum::app::TrustedServerApp as AxumApp;
 use trusted_server_adapter_cloudflare::app::TrustedServerApp as CloudflareApp;
 use trusted_server_adapter_spin::app::TrustedServerApp as SpinApp;
 use trusted_server_core::constants::{HEADER_X_TS_VERSION, TS_GIT_VERSION};
+use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::nextjs_auction;
 use trusted_server_core::test_support::scripted_client::{
@@ -86,9 +87,20 @@ fn test_settings() -> Settings {
 
             [ec]
             passphrase = "test-secret-key-32-bytes-minimum"
+
+            [auction]
+            enabled = true
         "#,
     )
     .expect("should parse parity test settings")
+}
+
+/// Shared test settings with the auction and creative rewriting off.
+fn turned_off_settings() -> Settings {
+    let mut settings = test_settings();
+    settings.auction.enabled = false;
+    settings.auction.rewrite_creatives = false;
+    settings
 }
 
 /// Build the Cloudflare adapter router from the shared test settings.
@@ -162,8 +174,20 @@ async fn send(
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> (u16, HeaderMap, bytes::Bytes) {
+    send_with(adapter, test_settings(), method, uri, headers, body).await
+}
+
+/// Same as [`send`], with the app built from `settings`.
+async fn send_with(
+    adapter: Adapter,
+    settings: Settings,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, HeaderMap, bytes::Bytes) {
     let server = serve(adapter.app(
-        test_settings(),
+        settings,
         HttpClient::with_client(ScriptedHttpClient::forbidding()),
     ))
     .await;
@@ -782,6 +806,156 @@ async fn spin_auction_ignores_spoofed_forwarded_headers() {
         "spoofed forwarded headers must not change Spin /auction behaviour: \
          clean={clean_status} spoofed={spoofed_status}"
     );
+}
+
+const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+    ("GET", "/first-party/proxy"),
+    ("GET", "/first-party/sign"),
+    ("POST", "/first-party/sign"),
+    ("GET", "/first-party/click"),
+    ("GET", "/first-party/proxy-rebuild"),
+    ("POST", "/first-party/proxy-rebuild"),
+    ("POST", "/auction"),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_off_endpoints_parity() {
+    for (method, path) in TURNED_OFF_REQUESTS {
+        let label = format!("{method} {path}");
+        let (axum_status, axum_headers, axum_body) = send_with(
+            Adapter::Axum,
+            turned_off_settings(),
+            method,
+            path,
+            &[],
+            None,
+        )
+        .await;
+        let (cf_status, cf_headers, cf_body) = send_with(
+            Adapter::Cloudflare,
+            turned_off_settings(),
+            method,
+            path,
+            &[],
+            None,
+        )
+        .await;
+        let (spin_status, spin_headers, spin_body) = send_with(
+            Adapter::Spin,
+            turned_off_settings(),
+            method,
+            path,
+            &[],
+            None,
+        )
+        .await;
+
+        for (adapter, status, headers, body) in [
+            ("Axum", axum_status, &axum_headers, &axum_body),
+            ("Cloudflare", cf_status, &cf_headers, &cf_body),
+            ("Spin", spin_status, &spin_headers, &spin_body),
+        ] {
+            assert_eq!(
+                status, 404,
+                "{adapter} {label}: should answer 404 while turned off"
+            );
+            assert_eq!(
+                headers
+                    .get("cache-control")
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store, private"),
+                "{adapter} {label}: should keep the turned-off answer out of every cache"
+            );
+            assert_eq!(
+                headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{adapter} {label}: should answer the turned-off body as plain text"
+            );
+            assert_eq!(
+                body.as_ref(),
+                ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+                "{adapter} {label}: should answer the turned-off body"
+            );
+        }
+        assert_eq!(
+            axum_status, cf_status,
+            "{label}: status must match across adapters: axum={axum_status} cf={cf_status}"
+        );
+        assert_eq!(
+            cf_status, spin_status,
+            "{label}: status must match across adapters: cf={cf_status} spin={spin_status}"
+        );
+        assert_eq!(
+            axum_body, cf_body,
+            "{label}: body must match across adapters (axum vs cf)"
+        );
+        assert_eq!(
+            cf_body, spin_body,
+            "{label}: body must match across adapters (cf vs spin)"
+        );
+    }
+}
+
+/// Shared test settings with the given auction, creative-rewriting and click switches.
+fn switch_settings(
+    auction_enabled: bool,
+    rewrite_creatives: bool,
+    rewrite_clicks: Option<bool>,
+) -> Settings {
+    let mut settings = test_settings();
+    settings.auction.enabled = auction_enabled;
+    settings.auction.rewrite_creatives = rewrite_creatives;
+    settings.auction.rewrite_clicks = rewrite_clicks;
+    settings
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_switch_turns_off_only_its_own_endpoints_parity() {
+    // The first case is the default auction config: the auction off and the
+    // creative switches at their defaults. The last two set click
+    // wrapping apart from `rewrite_creatives`.
+    for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+        (false, true, None),
+        (true, false, None),
+        (true, false, Some(true)),
+        (true, true, Some(false)),
+    ] {
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!(
+                "{method} {path} with auction.enabled = {auction_enabled}, \
+                 rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+            );
+            let expected_off = match *path {
+                "/auction" => !auction_enabled,
+                "/first-party/click" | "/first-party/proxy-rebuild" => {
+                    !rewrite_clicks.unwrap_or(rewrite_creatives)
+                }
+                _ => !rewrite_creatives,
+            };
+            let settings = || switch_settings(auction_enabled, rewrite_creatives, rewrite_clicks);
+            let (axum_status, _, axum_body) =
+                send_with(Adapter::Axum, settings(), method, path, &[], None).await;
+            let (cf_status, _, cf_body) =
+                send_with(Adapter::Cloudflare, settings(), method, path, &[], None).await;
+            let (spin_status, _, spin_body) =
+                send_with(Adapter::Spin, settings(), method, path, &[], None).await;
+
+            for (adapter, status, body) in [
+                ("Axum", axum_status, &axum_body),
+                ("Cloudflare", cf_status, &cf_body),
+                ("Spin", spin_status, &spin_body),
+            ] {
+                let turned_off =
+                    status == 404 && body.as_ref() == ENDPOINT_TURNED_OFF_BODY.as_bytes();
+                assert_eq!(
+                    turned_off, expected_off,
+                    "{adapter} {label}: should follow only its own switch"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2389,6 +2563,7 @@ mod trace_parity {
             HttpClient::with_client(outbound.clone()),
         )
         .expect("should build native Axum forwarded routes");
+        let executor = AxumOutboundExecutor::new();
         for duplicate in [false, true] {
             let request = forwarded_request("/_ts/trace/enable");
             let (mut parts, _) = request.into_parts();
@@ -2403,10 +2578,6 @@ mod trace_parity {
                     http::HeaderValue::from_static(FORWARDER_SECRET),
                 );
             }
-            // The converted request carries a client bound to this executor,
-            // but the router-state script answers every outbound call, so the
-            // executor never runs.
-            let executor = AxumOutboundExecutor::new();
             let request = into_core_request(
                 AxumRequest::from_parts(parts, AxumBody::empty()),
                 executor.handle(),
@@ -2904,6 +3075,403 @@ async fn operational_probes_bypass_auth_and_response_overrides() {
                 response.status().as_u16(),
                 401,
                 "should preserve ordinary authentication on {path}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proxy_disclosure_parity {
+    use edgezero_core::outbound::OutboundCachePolicy;
+    use http::{StatusCode, header};
+    use trusted_server_core::http_util::compute_encrypted_sha256_token;
+    use trusted_server_core::proxy_policy::ProxyIdentityEndpoint;
+    use trusted_server_core::test_support::scripted_client::RecordedRequest;
+
+    use super::*;
+
+    /// The creative origin's answer for each path, as a dynamic origin would give it.
+    fn policy_reply(path: &str) -> ScriptedReply {
+        if path == "/transport-error" {
+            return ScriptedReply::error(EdgeError::bad_gateway("example transport failure"));
+        }
+        let reply = |status| {
+            ScriptedReply::status(status)
+                .header("cache-control", "public, max-age=300")
+                .header("etag", "origin-validator")
+                .header("set-cookie", "origin_state=forbidden")
+                .header("access-control-allow-origin", "*")
+        };
+        let found = |location: &str| reply(StatusCode::FOUND).header("location", location);
+        match path {
+            "/events/error-chain" => found("https://cdn.example.com/transport-error"),
+            "/events/malformed" => reply(StatusCode::OK)
+                .header("content-type", "text/html")
+                .header("content-encoding", "gzip"),
+            "/events/first" => found("https://measurement.example.com/events/second?ts-ec=old"),
+            "/ambiguous" => {
+                found("https://measurement.example.com/%2e/events/impression.gif?ts-ec=old")
+            }
+            "/start" => found("https://measurement.example.com/events/impression.gif"),
+            "/loop" => found("https://cdn.example.com/loop?ts-ec=echoed"),
+            _ => reply(StatusCode::OK),
+        }
+        .body("origin-body")
+    }
+
+    /// A scripted creative origin that answers every request by its path.
+    ///
+    /// Each request queues its own reply as the script records it, so the
+    /// record holds every hop's URI, cache policy, and headers.
+    fn policy_origin() -> (ScriptedHttpClient, TestClock) {
+        let clock = TestClock::new();
+        let script = ScriptedHttpClient::new(&clock);
+        let rearm = script.clone();
+        let origin = script.with_request_observer(move |request| {
+            rearm.respond_to(
+                request.method.clone(),
+                &request.uri.to_string(),
+                policy_reply(request.uri.path()),
+            );
+        });
+        (origin, clock)
+    }
+
+    fn last_hop(origin: &ScriptedHttpClient) -> RecordedRequest {
+        origin
+            .requests()
+            .pop()
+            .expect("should reach actual origin transport")
+    }
+
+    fn settings() -> Settings {
+        let mut settings = test_settings();
+        settings.proxy.identity_endpoints = vec![ProxyIdentityEndpoint {
+            id: "impression".to_owned(),
+            origin: "https://measurement.example.com".to_owned(),
+            path_exact: Some("/events/impression.gif".to_owned()),
+            path_prefix: None,
+        }];
+        settings
+            .proxy
+            .identity_endpoints
+            .push(ProxyIdentityEndpoint {
+                id: "event-family".to_owned(),
+                origin: "https://measurement.example.com".to_owned(),
+                path_exact: None,
+                path_prefix: Some("/events/".to_owned()),
+            });
+        settings
+            .response_headers
+            .insert("cache-control".to_owned(), "public, max-age=600".to_owned());
+        settings
+            .response_headers
+            .insert("etag".to_owned(), "late-validator".to_owned());
+        settings
+    }
+
+    fn signed(settings: &Settings, target: &str) -> String {
+        let token = compute_encrypted_sha256_token(settings, target);
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("tsurl", target)
+            .append_pair("tstoken", &token)
+            .finish();
+        format!("https://test-publisher.example.com/first-party/proxy?{query}")
+    }
+
+    fn routers(
+        settings: &Settings,
+        (origin, clock): &(ScriptedHttpClient, TestClock),
+    ) -> Vec<(&'static str, RouterService)> {
+        let services = nextjs_auction::services_with_outbound_client(origin, clock);
+        vec![
+            (
+                "Axum",
+                AxumApp::routes_with_settings_and_services(settings.clone(), services.clone())
+                    .expect("should build Axum policy routes"),
+            ),
+            (
+                "Cloudflare",
+                CloudflareApp::routes_with_settings_and_services(
+                    settings.clone(),
+                    services.clone(),
+                )
+                .expect("should build Cloudflare policy routes"),
+            ),
+            (
+                "Spin",
+                SpinApp::routes_with_settings_and_services(settings.clone(), services)
+                    .expect("should build Spin policy routes"),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_routes_deliver_authorized_identity_and_reassert_terminal_privacy() {
+        let settings = settings();
+        let origin = policy_origin();
+        let endpoint = "https://measurement.example.com/events/impression.gif";
+        for (adapter, router) in routers(&settings, &origin) {
+            for (prefix, gpc) in [("a", false), ("b", false), ("c", true)] {
+                let identity = format!("{}.Ab1234", prefix.repeat(64));
+                assert!(
+                    trusted_server_core::ec::is_valid_ec_id(&identity),
+                    "should use a canonical reader cookie"
+                );
+                let mut request = request_builder()
+                    .method("GET")
+                    .uri(signed(&settings, endpoint))
+                    .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+                    .header(header::USER_AGENT, "ExampleBrowser/1.0")
+                    .header(header::REFERER, "https://publisher.example.com/private")
+                    .header("sec-gpc", if gpc { "1" } else { "0" })
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build actual policy request");
+                request.headers_mut().insert(
+                    "x-ts-ec",
+                    http::HeaderValue::from_static("untrusted-header"),
+                );
+                let response = RouterService::oneshot(&router, request)
+                    .await
+                    .expect("should execute real named proxy route");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{adapter} should deliver event even without authorized EC"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CACHE_CONTROL)
+                        .expect("should set private cache policy"),
+                    "no-store, private",
+                    "{adapter} should retain privacy after operator headers"
+                );
+                for name in [header::ETAG, header::ACCESS_CONTROL_ALLOW_ORIGIN] {
+                    assert!(
+                        !response.headers().contains_key(&name),
+                        "{adapter} should strip {name} from the creative response"
+                    );
+                }
+                let cookies: Vec<_> = response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .map(|value| value.to_str().expect("should return an ASCII cookie"))
+                    .collect();
+                // Axum finalizes EC withdrawal on this named route.
+                // The Cloudflare and Spin proxy handlers only filter origin headers.
+                if gpc && adapter == "Axum" {
+                    assert_eq!(
+                        cookies,
+                        [
+                            "ts-ec=; Domain=.test-publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=0; HttpOnly"
+                        ],
+                        "{adapter} should only expire the reader's first-party EC on withdrawal"
+                    );
+                } else {
+                    assert!(
+                        cookies.is_empty(),
+                        "{adapter} should strip the origin cookie"
+                    );
+                }
+                let hop = last_hop(&origin.0);
+                let expected = if gpc {
+                    endpoint.to_owned()
+                } else {
+                    format!("{endpoint}?ts-ec={identity}")
+                };
+                assert_eq!(
+                    hop.uri.to_string(),
+                    expected,
+                    "{adapter} should use canonical request-specific disclosure"
+                );
+                assert_eq!(
+                    hop.cache_policy,
+                    OutboundCachePolicy::Bypass,
+                    "{adapter} should bypass cache even without EC"
+                );
+                assert!(
+                    !hop.headers.contains_key(header::REFERER),
+                    "{adapter} should withhold page context"
+                );
+                assert_eq!(
+                    hop.headers
+                        .get(header::USER_AGENT)
+                        .expect("should set fixed UA"),
+                    "TrustedServer/1.0"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_routes_apply_later_hop_policy_and_private_errors() {
+        let settings = settings();
+        let origin = policy_origin();
+        for (adapter, router) in routers(&settings, &origin) {
+            let identity = format!("{}.Ab1234", "a".repeat(64));
+            let request = request_builder()
+                .uri(signed(&settings, "https://cdn.example.com/start"))
+                .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build redirect request");
+            let response = RouterService::oneshot(&router, request)
+                .await
+                .expect("should route redirected event");
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{adapter} should follow authorized redirect"
+            );
+            {
+                let last = last_hop(&origin.0);
+                assert_eq!(
+                    last.uri.to_string(),
+                    format!(
+                        "https://measurement.example.com/events/impression.gif?ts-ec={identity}"
+                    ),
+                    "{adapter} should classify the later hop"
+                );
+            }
+            for href in [signed(&settings, "https://cdn.example.com/loop"), "https://test-publisher.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com&token=invalid".to_owned()] {
+                let request = request_builder().uri(href).body(edgezero_core::body::Body::empty()).expect("should build terminal request");
+                let response = RouterService::oneshot(&router, request).await.expect("should finalize proxy error");
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{adapter} should reject terminal redirects and bad signatures");
+                assert!(!response.headers().contains_key(header::LOCATION), "{adapter} should not expose terminal Location");
+                assert_eq!(response.headers().get(header::CACHE_CONTROL).expect("should mark error private"), "no-store, private", "{adapter} should protect error after middleware");
+                assert!(!response.headers().contains_key(header::ETAG), "{adapter} should not restore error validators");
+            }
+        }
+    }
+    fn reader_request(
+        settings: &Settings,
+        target: &str,
+    ) -> http::Request<edgezero_core::body::Body> {
+        request_builder()
+            .uri(signed(settings, target))
+            .header(
+                header::COOKIE,
+                format!("ts-ec={}.Ab1234; us_privacy=1YNN", "a".repeat(64)),
+            )
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build canonical reader request")
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_event_failures_remain_private_through_adapter_finalization() {
+        let settings = settings();
+        let origin = policy_origin();
+        for (adapter, router) in routers(&settings, &origin) {
+            for path in ["error-chain", "malformed"] {
+                let response = RouterService::oneshot(
+                    &router,
+                    reader_request(
+                        &settings,
+                        &format!("https://measurement.example.com/events/{path}"),
+                    ),
+                )
+                .await
+                .expect("should convert event failure at the real adapter boundary");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_GATEWAY,
+                    "{adapter} should preserve event failure status for {path}"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CACHE_CONTROL)
+                        .expect("should retain event error privacy"),
+                    "no-store, private"
+                );
+                assert!(
+                    !response.headers().contains_key(header::ETAG),
+                    "{adapter} should remove late error validators"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_event_redirects_and_ambiguous_paths_keep_cache_safety() {
+        let settings = settings();
+        let origin = policy_origin();
+        for (adapter, router) in routers(&settings, &origin) {
+            for target in [
+                "https://measurement.example.com/events/first",
+                "https://cdn.example.com/ambiguous",
+            ] {
+                let response = RouterService::oneshot(&router, reader_request(&settings, target))
+                    .await
+                    .expect("should dispatch redirect chain");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{adapter} should deliver the resolved event"
+                );
+                let last = last_hop(&origin.0);
+                if target.contains("ambiguous") {
+                    assert_eq!(
+                        last.uri.to_string(),
+                        "https://measurement.example.com/events/impression.gif",
+                        "{adapter} should withhold identity from ambiguous raw Location"
+                    );
+                } else {
+                    assert_eq!(
+                        last.uri.to_string(),
+                        format!(
+                            "https://measurement.example.com/events/second?ts-ec={}.Ab1234",
+                            "a".repeat(64)
+                        ),
+                        "{adapter} should replace echoed identity for the next allowed event"
+                    );
+                }
+                assert_eq!(
+                    last.cache_policy,
+                    OutboundCachePolicy::Bypass,
+                    "{adapter} should keep known event dispatch uncached even when identity is withheld"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CACHE_CONTROL)
+                        .expect("should retain event privacy"),
+                    "no-store, private"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_policy_old_signed_url_obeys_removed_identity_rule() {
+        let mut settings = settings();
+        settings
+            .proxy
+            .prepare_runtime()
+            .expect("should compile the original live grant");
+        let target = "https://measurement.example.com/events/impression.gif";
+        let href = signed(&settings, target);
+        let mut revoked = settings.clone();
+        revoked.proxy.identity_endpoints.clear();
+        let origin = policy_origin();
+        for (adapter, router) in routers(&revoked, &origin) {
+            let request = request_builder()
+                .uri(&href)
+                .header(
+                    header::COOKIE,
+                    format!("ts-ec={}.Ab1234; us_privacy=1YNN", "a".repeat(64)),
+                )
+                .body(edgezero_core::body::Body::empty())
+                .expect("should reuse the already signed URL");
+            let response = RouterService::oneshot(&router, request)
+                .await
+                .expect("should evaluate current policy for an old token");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                last_hop(&origin.0).uri.to_string(),
+                target,
+                "{adapter} should not retain a stale compiled grant"
             );
         }
     }

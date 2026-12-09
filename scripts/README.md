@@ -66,6 +66,65 @@ and cannot prevent workspace removal or replace an existing failure status;
 retention failure after an otherwise successful smoke still fails the run.
 The health/startup CI workflow uploads these captures on failure.
 
+## Request-store runtime checks
+
+The retained examples compile the production adapter modules and build request
+services through the real EdgeZero dispatch path. Build them from the repository
+root, then use the pinned runtimes:
+
+```bash
+cargo build --locked -p trusted-server-adapter-spin --example store-runtime --target wasm32-wasip1 --features spin
+node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"
+cargo build --locked -p trusted-server-adapter-cloudflare --example store-runtime --target wasm32-unknown-unknown --features cloudflare
+node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)"
+node --test scripts/test-runtime-stores.test.mjs
+```
+
+Cloudflare also requires the Cargo.lock `wasm-bindgen` executable. Pass
+`--wasm-bindgen <executable>` or `--target-dir <directory>` when these are outside
+the default paths. The worker-runtime CI matrix builds, lints and runs both
+examples; the production startup smokes remain separate artifact checks.
+
+The runner checks configuration reads, encoded secrets and their absence,
+unavailable generic KV, real publisher and readiness routes, discovery, and
+signature verification. Spin additionally
+requires a 100 ms suspended host read to complete through its synchronous
+config bridge, and independently verifies a real outbound auction signature.
+Missing metadata and private-key controls preserve their distinct failures.
+Cloudflare keeps its unsupported request-signing behavior. All credentials and
+keys are synthetic, and only local runtime state is created.
+
+The runner stops its owned process group and removes its temporary workspace.
+The launcher-double test checks cleanup of a descendant that ignores SIGTERM
+after its parent exits; it does not qualify store behavior. `--only-bridge` and
+`--artifact <path>` support an explicit old-executor control and are not the
+complete runtime check.
+
+## Creative proxy policy runtime checks
+
+The origin fixture runs with Node 24.20.0, the Rust WASM target, and
+the Viceroy version pinned in `.tool-versions`:
+
+```bash
+node crates/trusted-server-adapter-fastly/tests/proxy-policy-origin.mjs "$(command -v viceroy)"
+```
+
+This fixture observes actual HTTP origin URLs through the signed core handler
+and real Fastly transport. It checks that two canonical readers share the same
+static upstream URL, redirects strip carried EC, and exhausted redirects fail
+closed. These HTTP destinations cannot match HTTPS identity rules. Positive
+identity delivery and terminal adapter privacy are covered by separate route
+fixtures; HTTPS delivery and cache hits need staging qualification. Historical
+Viceroy 0.21.0 observations did not provide HTTP readthrough caching; this fixture
+does not measure cache hits on the current runtime pin. A successful local fixture
+run proves neither production cache reuse nor all adapter finalization behavior.
+
+Real Fastly cache-hit qualification requires separately authorized staging with
+a controlled cacheable origin, two valid reader cookies, an origin counter, and
+recorded binary/config revisions. Do not infer cache hits from identical URLs or
+local compilation. Endpoint configuration and CLI diagnostics are documented in
+[First-Party Proxy](../docs/guide/first-party-proxy.md#inspect-policy-and-migrate).
+
 ## HTML EOF runtime checks
 
 Requires Rust, pinned Node and the selected runtime CLI. Run from the
