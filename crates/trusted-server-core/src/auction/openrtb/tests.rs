@@ -341,6 +341,23 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
     let cases = [
         ("empty", ConsentContext::default()),
         (
+            "us-country-only-empty",
+            ConsentContext {
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
+            "us-country-only-signals",
+            ConsentContext {
+                raw_us_privacy: Some("1YNN".to_owned()),
+                raw_gpp_string: Some("DBABLA~BVQqAAAAAgA.QA".to_owned()),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
             "gdpr",
             ConsentContext {
                 gdpr_applies: true,
@@ -375,6 +392,40 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 ..Default::default()
             },
         ),
+        (
+            "gpp-not-applicable",
+            ConsentContext {
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::NonRegulated,
+                ..Default::default()
+            },
+        ),
+        (
+            "gdpr-gpp-excludes-tcf",
+            ConsentContext {
+                gdpr_applies: true,
+                raw_tc_string: Some("tc-string".to_string()),
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::Gdpr,
+                ..Default::default()
+            },
+        ),
+        (
+            "us-tcf-gpp",
+            ConsentContext {
+                gdpr_applies: true,
+                raw_tc_string: Some("tc-string".to_string()),
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![7]),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("CA".to_string()),
+                ..Default::default()
+            },
+        ),
     ];
     for (name, consent) in cases {
         for profile in ["standard", "prebid-server", "aps"] {
@@ -395,7 +446,7 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                     json!(u8::from(consent.gdpr_applies)),
                     "{name}"
                 );
-            } else if name == "empty" {
+            } else if name == "empty" || name == "us-country-only-empty" {
                 assert!(regs.is_none(), "{profile} should omit empty regs");
             } else {
                 let regs = regs.expect("should emit actionable regs");
@@ -415,6 +466,26 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 !serialized.contains("1YYY"),
                 "must never synthesize USP from GPC"
             );
+            if name == "us-country-only-signals" {
+                let regs = regs.expect("should forward country-only US signals");
+                assert_eq!(
+                    regs["gdpr"],
+                    json!(0),
+                    "should not serialize the US pseudo-state as GDPR"
+                );
+                for fields in [regs, &regs["ext"]] {
+                    assert_eq!(fields["us_privacy"], "1YNN", "should preserve US Privacy");
+                    assert_eq!(
+                        fields["gpp"], "DBABLA~BVQqAAAAAgA.QA",
+                        "should preserve GPP"
+                    );
+                    assert_eq!(
+                        fields["gpp_sid"],
+                        json!([7]),
+                        "should preserve real GPP section IDs"
+                    );
+                }
+            }
             if name == "usp-gpp" {
                 let regs = regs.expect("should have explicit fields");
                 assert_eq!(regs["us_privacy"], "1YNN");
@@ -423,6 +494,33 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 assert_eq!(regs["ext"]["us_privacy"], "1YNN");
                 assert_eq!(regs["ext"]["gpp"], "gpp-string");
                 assert_eq!(regs["ext"]["gpp_sid"], json!([7, 8]));
+            }
+            if name == "gpp-not-applicable" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string");
+                assert_eq!(regs["gpp_sid"], json!([-1]));
+                assert_eq!(regs["ext"]["gpp"], "gpp-string");
+                assert_eq!(regs["ext"]["gpp_sid"], json!([-1]));
+            }
+            if name == "gdpr-gpp-excludes-tcf" {
+                let regs = regs.expect("should have explicit fields");
+                if profile == "aps" {
+                    assert_eq!(regs["gpp_sid"], json!([-1]), "APS forwards GPP verbatim");
+                } else {
+                    assert!(
+                        regs.get("gpp").is_none() && regs.get("gpp_sid").is_none(),
+                        "{profile} should omit GPP fields that would override regs.gdpr in PBS"
+                    );
+                    assert!(
+                        regs["ext"].get("gpp").is_none() && regs["ext"].get("gpp_sid").is_none(),
+                        "{profile} should omit regs.ext GPP fields"
+                    );
+                }
+            }
+            if name == "us-tcf-gpp" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string", "{profile}");
+                assert_eq!(regs["gpp_sid"], json!([7]), "{profile}");
             }
         }
     }
