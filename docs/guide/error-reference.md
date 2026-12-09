@@ -110,6 +110,42 @@ endpoint = "https://prebid.example.com/openrtb2/auction"
 
 ---
 
+### mTLS provider endpoint is not HTTPS
+
+**Error Message:**
+
+```
+provider `pbs-main` sets mtls but its endpoint is not https
+```
+
+**Cause:** A provider with `mtls = true` has a plain HTTP endpoint, through the
+loopback exception or `allow_insecure_http`. A client certificate can only be
+presented over TLS.
+
+**Solution:** Use the provider's `https` endpoint, or remove `mtls`. See
+[Provider mTLS](./auction-orchestration.md#provider-mtls).
+
+---
+
+### Adapter cannot present client certificates
+
+**Error Message:**
+
+```
+auction providers `pbs-main` set mtls, but the Axum adapter cannot present client certificates
+```
+
+**Cause:** A provider sets `mtls = true` and the target adapter is Axum,
+Cloudflare or Spin. Only the Fastly adapter presents client certificates. The
+adapter refuses to start with such a config, even with the auction disabled,
+and `ts config push` and `ts config diff` report it as `target` for those
+adapters.
+
+**Solution:** Remove `mtls` from those providers for this adapter, or deploy on
+Fastly.
+
+---
+
 ### Environment variable override failed
 
 **Error Message:**
@@ -188,13 +224,22 @@ failure records `launch_failed` for the provider, and other failures record
 such as `outbound failure: 502 Bad Gateway (response_too_large)`, never the
 error's message, and, when EdgeZero reports one, the provider
 failure detail (`outbound provider failure detail: ...`), which holds closed
-failure codes and no URL.
+failure codes and no URL. For a provider with `mtls = true`, a client identity
+that EdgeZero refuses before sending, because an entry is missing or invalid or
+the origin is not in its hosts list, records `transport` and adds
+`outbound client identity auction-providers-<slot>: <reason>`, such as
+`private key is missing`; the reason names a store entry or the provider's
+origin, never certificate or key contents. A key that does not match the
+certificate fails later, as `launch_failed` if Fastly rejects the backend
+registration or `transport` if the handshake fails.
 
 **Solution:**
 
 - Verify the provider endpoint is HTTPS, reachable from the edge, and serves a
   valid certificate under the selected adapter and platform's TLS policy;
   `proxy.certificate_check` does not change that policy
+- For an `outbound client identity` reason, fix the entry it names; see
+  [Provider mTLS](./auction-orchestration.md#provider-mtls)
 - Read the outbound status and kind in the warning's report, and its
   `outbound provider failure detail` line when it has one
 - On Fastly, check the service's dynamic backend use. Fastly allows 200
@@ -728,6 +773,9 @@ fastly log-tail
 
 ### Test Endpoints Locally
 
+The auction call below needs `[auction].enabled = true`. Otherwise
+`POST /auction` is turned off and answers `404`.
+
 ```bash
 # Start local server
 fastly compute serve
@@ -786,18 +834,18 @@ If you encounter an error not listed here:
 
 ## Common HTTP Status Codes
 
-| Code    | Meaning                         | Common Causes                                                   | Quick Fix                          |
-| ------- | ------------------------------- | --------------------------------------------------------------- | ---------------------------------- |
-| **400** | Bad Request                     | Missing parameters, invalid JSON                                | Check request format               |
-| **401** | Unauthorized                    | Missing/invalid auth                                            | Check credentials                  |
-| **403** | Forbidden                       | Invalid token, disabled feature                                 | Verify token/config                |
-| **404** | Not Found                       | Unknown endpoint                                                | Check URL path                     |
-| **408** | Request Timeout                 | Request body still unread 30 s after the request arrived        | Check the client's upload          |
-| **413** | Payload Too Large               | Body over the endpoint's cap, or a publisher upload over 16 MiB | Reduce the body size               |
-| **414** | URI Too Long                    | Request target over 8192 bytes                                  | Shorten the URL or query           |
-| **431** | Request Header Fields Too Large | More than 100 header fields or 64 KiB of headers                | Trim headers and cookies           |
-| **500** | Internal Error                  | Configuration error, bug                                        | Check logs                         |
-| **502** | Bad Gateway                     | Backend unavailable or timed out; Trusted Server has no 504     | Verify the backend and its latency |
+| Code    | Meaning                         | Common Causes                                                                          | Quick Fix                                                                       |
+| ------- | ------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| **400** | Bad Request                     | Missing parameters, invalid JSON                                                       | Check request format                                                            |
+| **401** | Unauthorized                    | Missing/invalid auth                                                                   | Check credentials                                                               |
+| **403** | Forbidden                       | Invalid token, disabled feature                                                        | Verify token/config                                                             |
+| **404** | Not Found                       | Unknown endpoint, or the endpoint's switch is off (body `This endpoint is turned off`) | Check URL path; see [Route availability](./api-reference.md#route-availability) |
+| **408** | Request Timeout                 | Request body still unread 30 s after the request arrived                               | Check the client's upload                                                       |
+| **413** | Payload Too Large               | Body over the endpoint's cap, or a publisher upload over 16 MiB                        | Reduce the body size                                                            |
+| **414** | URI Too Long                    | Request target over 8192 bytes                                                         | Shorten the URL or query                                                        |
+| **431** | Request Header Fields Too Large | More than 100 header fields or 64 KiB of headers                                       | Trim headers and cookies                                                        |
+| **500** | Internal Error                  | Configuration error, bug                                                               | Check logs                                                                      |
+| **502** | Bad Gateway                     | Backend unavailable or timed out; Trusted Server has no 504                            | Verify the backend and its latency                                              |
 
 ---
 

@@ -90,7 +90,7 @@ jobs:
 
       # Unit tests only; the provider acceptance run needs a built binary and Docker.
       - name: Test the provider acceptance helpers
-        run: node --test scripts/tests/test-native-providers.test.mjs
+        run: node --test scripts/tests/*.test.mjs
 
   format-rust:
     name: cargo fmt

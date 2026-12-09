@@ -5,22 +5,24 @@
 //! navigation's single page-load write ([`KvIdentityGraph::commit_page_load`]),
 //! so a request without a navigation permit never writes. The exceptions are a
 //! consent withdrawal, whose tombstone is written on any request, the
-//! navigation's after-response follow-up write, and the EIDs an `/auction`
+//! navigation's after-response follow-up write, the EIDs an `/auction`
 //! request body carries, which fill a live row in one conditional write of
-//! their own in the shared auction endpoint.
+//! their own in the shared auction endpoint, and partner identify's lazy
+//! cluster evaluation, which saves `cluster_size` to a live row in one
+//! best-effort conditional write that also renews the row's TTL.
 
 use std::collections::BTreeSet;
 
 use edgezero_core::body::Body as EdgeBody;
-use http::Response;
+use http::{Response, header};
 
 use super::consent::{ec_consent_granted, ec_consent_withdrawn};
 use crate::consent::{ConsentContext, allows_eid_persistence};
-use crate::constants::{COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
+use crate::constants::{COOKIE_TS_EC, COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
 use crate::settings::Settings;
 
 use super::EcContext;
-use super::cookies::{COOKIE_MAX_AGE, append_cookie, expire_ec_cookie, set_ec_cookie};
+use super::cookies::{append_cookie, expire_ec_cookie, set_ec_cookie};
 use super::eid_types::UnixSeconds;
 use super::generation::{generate_ec_id, is_valid_ec_id};
 use super::kv::{KvIdentityGraph, PartnerIdUpdate};
@@ -37,6 +39,9 @@ use super::sharedid::{
 };
 use super::write_plan::{WritePlanInput, plan_write};
 use super::{EcKvSnapshot, checked_current_timestamp, log_id};
+
+// The EID mirror keeps its independent one-year lifetime.
+const MIRROR_COOKIE_MAX_AGE: i32 = 365 * 24 * 60 * 60;
 
 /// TS-managed response headers tied to EC identity output.
 const EC_RESPONSE_HEADERS: &[&str] = &[
@@ -74,8 +79,26 @@ pub async fn ec_finalize_response(
     request: &FinalizeRequest<'_>,
     response: &mut Response<EdgeBody>,
 ) -> Option<MirrorCookie> {
-    let navigation =
-        finalize_response_inner(settings, ec_context, kv, registry, request, response).await;
+    ec_finalize_response_with_document(settings, ec_context, kv, registry, request, response, false)
+        .await
+}
+
+/// Finalizes identity with response-local publisher-document authorization.
+///
+/// Returns the mirror decision, as [`ec_finalize_response`] does.
+pub(crate) async fn ec_finalize_response_with_document(
+    settings: &Settings,
+    ec_context: &mut EcContext,
+    kv: Option<&KvIdentityGraph>,
+    registry: &PartnerRegistry,
+    request: &FinalizeRequest<'_>,
+    response: &mut Response<EdgeBody>,
+    document: bool,
+) -> Option<MirrorCookie> {
+    let navigation = finalize_response_inner(
+        settings, ec_context, kv, registry, request, response, document,
+    )
+    .await;
     let mirror = apply_mirror(ec_context, registry, navigation, request.now, response);
     expire_retired_pull_marker(ec_context, response);
     mirror
@@ -113,11 +136,12 @@ pub struct FinalizeRequest<'a> {
 /// its value differs from the one the request carried, so responses that
 /// leave the mirror as it was stay free of `Set-Cookie` and keep their
 /// cacheability. Every UID's `exp` is capped at the start of the current UTC
-/// day plus 30 days, so a rebuilt mirror's `exp` moves daily; a carried
-/// mirror that differs only by such an earlier `exp`, at least 7 days away,
-/// is kept instead ([`current_carried_mirror`]). An unchanged returning
-/// reader therefore gets a mirror `Set-Cookie` only when a UID nears its
-/// `exp`, about once every 23 days for UIDs at the cap.
+/// day plus 30 days, or plus its source's UID lifetime, so a rebuilt
+/// mirror's `exp` moves daily; a carried mirror that differs only by such an
+/// earlier `exp`, at least 7 days away, is kept instead
+/// ([`current_carried_mirror`]). An unchanged returning reader therefore
+/// gets a mirror `Set-Cookie` only when a UID nears its `exp`, about once
+/// every 23 days for UIDs at the 30-day cap.
 ///
 /// A navigation whose clock read failed (`now` is `None`) cannot build a
 /// mirror from a live row, since UID liveness and `exp` depend on the time,
@@ -147,7 +171,7 @@ fn apply_mirror(
     now: Option<UnixSeconds>,
     response: &mut Response<EdgeBody>,
 ) -> Option<MirrorCookie> {
-    let decision = if !mirror_consent(ec_context.consent()) {
+    let decision = if ec_context.partner_ids_opted_out() || !mirror_consent(ec_context.consent()) {
         MirrorCookie::Expire
     } else if navigation
         && let Some(row) = mirror_row(ec_context)
@@ -179,19 +203,23 @@ fn apply_mirror(
         MirrorCookie::Set(value) => append_cookie(
             response,
             &format!(
-                "{COOKIE_TS_EIDS_MIRROR}={}; Path=/; Secure; SameSite=Lax; Max-Age={COOKIE_MAX_AGE}",
+                "{COOKIE_TS_EIDS_MIRROR}={}; Path=/; Secure; SameSite=Lax; Max-Age={MIRROR_COOKIE_MAX_AGE}",
                 value.as_str()
             ),
         ),
-        MirrorCookie::Expire if ec_context.mirror_cookie_present() => {
-            append_cookie(
-                response,
-                &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
-            );
-        }
-        MirrorCookie::Expire => {}
+        MirrorCookie::Expire => expire_mirror_cookie(ec_context, response),
     }
     Some(decision)
+}
+
+/// Expires a carried mirror without reading a record or creating identity.
+pub(crate) fn expire_mirror_cookie(ec_context: &EcContext, response: &mut Response<EdgeBody>) {
+    if ec_context.mirror_cookie_present() {
+        append_cookie(
+            response,
+            &format!("{COOKIE_TS_EIDS_MIRROR}=; Path=/; Secure; SameSite=Lax; Max-Age=0"),
+        );
+    }
 }
 
 /// Rebuilds the mirror from `row` on a navigation.
@@ -334,6 +362,7 @@ async fn finalize_response_inner(
     registry: &PartnerRegistry,
     request: &FinalizeRequest<'_>,
     response: &mut Response<EdgeBody>,
+    document: bool,
 ) -> bool {
     let FinalizeRequest {
         eids_cookie,
@@ -364,8 +393,11 @@ async fn finalize_response_inner(
         return navigation;
     }
 
+    let mut page_write_allows_renewal = true;
     if let (Some(graph), Some(ec_id)) = (kv, ec_context.ec_value().map(str::to_owned)) {
-        let collected = if ec_context.eid_sync_source().is_some() || ec_context.ec_generated() {
+        let collected = if !ec_context.partner_ids_opted_out()
+            && (ec_context.eid_sync_source().is_some() || ec_context.ec_generated())
+        {
             drop_opted_out_sharedid_updates(
                 collect_eid_updates(
                     eids_cookie,
@@ -412,6 +444,7 @@ async fn finalize_response_inner(
             }
             false
         };
+        page_write_allows_renewal = page_write_ok;
         // The follow-up write is allowed only once consent allows the EC and
         // the page-load write succeeded or had nothing to change. An EC minted
         // on this navigation gets none: after-response lookups never run for
@@ -440,7 +473,56 @@ async fn finalize_response_inner(
         // mint a browser cookie with no backing identity-graph row.
         log::info!("Skipping generated EC response write because KV graph is unavailable");
     }
+    if settings.ec.sliding_refresh
+        && document
+        && navigation
+        && !consent_withdrawn
+        && page_write_allows_renewal
+    {
+        renew_returning_cookie(settings, ec_context, response);
+    }
     navigation
+}
+
+/// Reissues a held cookie without record I/O after the existing document/write gates.
+fn renew_returning_cookie(
+    settings: &Settings,
+    context: &EcContext,
+    response: &mut Response<EdgeBody>,
+) {
+    if context.ec_generated() {
+        return;
+    }
+    // Preserve origin deletions and replacements rather than undoing them.
+    if response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|value| {
+            let name = value
+                .as_bytes()
+                .split(|byte| *byte == b'=')
+                .next()
+                .unwrap_or_default();
+            name.trim_ascii() == COOKIE_TS_EC.as_bytes()
+        })
+    {
+        return;
+    }
+    let Some(ec_id) = context
+        .existing_cookie_ec_id()
+        .filter(|id| Some(*id) == context.ec_value() && is_valid_ec_id(id))
+    else {
+        return;
+    };
+    let snapshot = context.kv_snapshot();
+    let state_allows_renewal = matches!(snapshot, EcKvSnapshot::NotRead)
+        || snapshot
+            .entry_for(ec_id)
+            .is_some_and(|entry| entry.consent.ok);
+    if state_allows_renewal {
+        set_ec_cookie(settings, response, ec_id);
+    }
 }
 
 /// Shared inputs for the navigation's single write.
@@ -1013,6 +1095,7 @@ mod tests {
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: true,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(format!(
                 "token-{source_domain}-32-bytes-minimum-value"
             ))),
@@ -1171,6 +1254,64 @@ mod tests {
         assert!(
             ec_context.take_after_response_permit().is_none(),
             "should not allow after-response lookups after a withdrawal"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn non_regulated_tc_refusal_expires_and_tombstones_existing_ec() {
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("deny01");
+        assert!(is_valid_ec_id(&ec_id), "should seed a valid held EC");
+        let consent = ConsentContext {
+            jurisdiction: Jurisdiction::NonRegulated,
+            tcf: Some(
+                crate::consent::tcf::decode_tc_string(
+                    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                )
+                .expect("should decode synthetic Purpose 1 refusal"),
+            ),
+            ..Default::default()
+        };
+        let mut context =
+            make_context_with_consent(Some(&ec_id), Some(&ec_id), true, false, consent);
+        let kv = KvIdentityGraph::in_memory("test-store");
+        kv.create(
+            &ec_id,
+            &crate::ec::kv_types::KvEntry::minimal("publisher.example.com", "uid", 1),
+        )
+        .await
+        .expect("should seed held EC");
+        let registry = PartnerRegistry::from_config(&[]).expect("should build registry");
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut context,
+            Some(&kv),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        assert!(
+            get_header_str(&response, "set-cookie")
+                .expect("should expire held EC")
+                .contains("Max-Age=0"),
+            "should delete browser EC"
+        );
+        let (entry, _) = kv
+            .get(&ec_id)
+            .await
+            .expect("should read identity")
+            .expect("should retain tombstone");
+        assert!(
+            !entry.consent.ok && entry.ids.is_empty(),
+            "should tombstone held identity after refusal"
         );
     }
 
@@ -2106,7 +2247,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_record_present_and_cookie_absent_sets_both_cookies() {
+    async fn sharedid_record_present_and_cookie_absent_sets_id_before_cmp_reports() {
         let settings = create_test_settings();
         let domain = settings.publisher.ec_cookie_domain();
 
@@ -2114,8 +2255,8 @@ mod tests {
 
         assert_eq!(
             cookies.len(),
-            2,
-            "should set the cookie and its companion: {cookies:?}"
+            1,
+            "should defer the companion until the CMP reports: {cookies:?}"
         );
         assert_eq!(
             cookies[0],
@@ -2124,27 +2265,13 @@ mod tests {
             ),
             "should set the stored SharedID, readable by Prebid, for a year"
         );
-        assert!(
-            cookies[1].starts_with("_pubcid_cst=")
-                && cookies[1].ends_with("; Path=/; Secure; SameSite=Lax; Max-Age=31536000"),
-            "should set the consent-hash companion: {}",
-            cookies[1]
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn sharedid_unchanged_returning_reader_gets_no_set_cookie() {
-        let (first, _) = run_write_back(navigation_case(Some(STORED_SHAREDID), "other=1")).await;
-        let consent_hash = first[1]
-            .split(';')
-            .next()
-            .and_then(|pair| pair.split_once('='))
-            .map(|(_, value)| value.to_owned())
-            .expect("should set a consent hash");
-
         let (cookies, _) = run_write_back(navigation_case(
             Some(STORED_SHAREDID),
-            &format!("_pubcid={STORED_SHAREDID}; _pubcid_cst={consent_hash}"),
+            &format!("_pubcid={STORED_SHAREDID}; _pubcid_cst=znv0HA%3D%3D"),
         ))
         .await;
 
@@ -2155,17 +2282,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_equal_cookie_without_a_companion_sets_only_the_companion() {
+    async fn sharedid_equal_cookie_without_a_companion_waits_for_the_cmp() {
         let (cookies, _) = run_write_back(navigation_case(
             Some(STORED_SHAREDID),
             &format!("_pubcid={STORED_SHAREDID}"),
         ))
         .await;
 
-        assert_eq!(cookies.len(), 1, "should set one cookie: {cookies:?}");
         assert!(
-            cookies[0].starts_with("_pubcid_cst="),
-            "should re-set only the companion: {cookies:?}"
+            cookies.is_empty(),
+            "should defer the ambiguous first write: {cookies:?}"
         );
     }
 
