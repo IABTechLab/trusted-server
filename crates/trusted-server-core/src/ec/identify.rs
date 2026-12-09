@@ -11,7 +11,6 @@ use url::Url;
 
 use super::auth::authenticate_bearer;
 use super::consent::ec_consent_granted;
-use crate::consent::allows_eid_persistence;
 use crate::error::TrustedServerError;
 use crate::openrtb::Eid;
 use crate::settings::Settings;
@@ -58,19 +57,12 @@ pub async fn handle_identify(
         );
     };
 
-    // TODO(#1684): Also enforce TCF vendor consent for the authenticated
-    // partner's own vendor ID. Only its owning provider's vendor is checked.
-    if !ec_consent_granted(ec_context.consent()) || !allows_eid_persistence(ec_context.consent()) {
-        return consent_denied(allowed_origin.as_deref());
-    }
-    // The coordinator never contacts a provider whose TCF vendor the reader
-    // refused, or whose own cookie on this request records an opt-out,
-    // because a lookup discloses the EC. Identify must not disclose it to
-    // that provider's partner either.
-    if partner.owner_vendor_consent_denied(ec_context.consent())
-        || ec_context.source_opted_out_in_cookies(&partner.source_domain)
-    {
-        return consent_denied(allowed_origin.as_deref());
+    if !ec_consent_granted(ec_context.consent()) {
+        return json_response_with_origin(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({ "consent": "denied" }),
+            allowed_origin.as_deref(),
+        );
     }
 
     let Some(ec_id) = ec_context.ec_value() else {
@@ -86,63 +78,68 @@ pub async fn handle_identify(
         ));
     };
 
-    let (entry, generation) = match kv.get(ec_id).await {
-        Ok(Some(stored)) => stored,
-        Ok(None) => return consent_denied(allowed_origin.as_deref()),
+    let mut degraded = false;
+    let mut eid: Option<Eid> = None;
+    let mut cluster_size: Option<u32> = None;
+
+    match kv.get(ec_id).await {
+        Ok(Some((entry, generation))) => {
+            if !entry.consent.ok {
+                // Tombstone entries preserve the withdrawal signal for 24 hours.
+                // Do not extract IDs or evaluate cluster size because that would
+                // write back with the live-entry TTL.
+                log::trace!("Identify found tombstone for '{}'", log_id(ec_id));
+            } else {
+                // Extract only this partner's first live entry. A
+                // provider-owned source is withheld while its owner lacks TCF
+                // vendor consent or while the provider's cookies on this
+                // request record an opt-out, and a source a provider excludes
+                // where GDPR applies is withheld for a GDPR visitor, as in the
+                // bidstream.
+                let now = UnixSeconds::new(current_timestamp());
+                let vendor_denied = partner.owner_vendor_consent_denied(ec_context.consent())
+                    || partner.excluded_for(ec_context.consent())
+                    || ec_context.source_opted_out_in_cookies(&partner.source_domain);
+                eid = entry
+                    .ids
+                    .get(&partner.source_domain)
+                    .filter(|record| {
+                        !vendor_denied
+                            && stored_record_policy(
+                                &partner.source_domain,
+                                record,
+                                &entry,
+                                registry,
+                                now,
+                            ) == StoredRecordPolicy::Eligible
+                    })
+                    .and_then(|record| {
+                        source_views(&partner.source_domain, record, partner.openrtb_atype, now)
+                            .next()
+                    })
+                    .map(Eid::from);
+
+                // Evaluate cluster size lazily for identify responses. Existing
+                // stored cluster_size values are reused without a prefix-list call.
+                match kv.evaluate_cluster(ec_id, &entry, generation).await {
+                    Ok(size) => {
+                        cluster_size = size;
+                    }
+                    Err(err) => {
+                        log::warn!("Cluster evaluation failed for '{}': {err:?}", log_id(ec_id));
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
         Err(err) => {
             log::warn!(
                 "Identify KV read failed for EC ID '{}': {err:?}",
                 log_id(ec_id)
             );
-            return json_response_with_origin(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &serde_json::json!({ "error": "kv_unavailable" }),
-                allowed_origin.as_deref(),
-            );
+            degraded = true;
         }
-    };
-
-    if !entry.consent.ok {
-        // Tombstone entries preserve the withdrawal signal for 24 hours.
-        // Do not extract IDs or evaluate cluster size because that would
-        // write back with the live-entry TTL.
-        log::trace!("Identify found tombstone for '{}'", log_id(ec_id));
-        return consent_denied(allowed_origin.as_deref());
     }
-
-    // An opt-out from the partner's own provider that the row remembers
-    // refuses the EC, as the same opt-out in this request's cookies does.
-    let now = UnixSeconds::new(current_timestamp());
-    if registry.source_owner_opted_out(&partner.source_domain, &entry, now) {
-        return consent_denied(allowed_origin.as_deref());
-    }
-
-    // Extract only this partner's first live entry. A source a provider
-    // excludes where GDPR applies is withheld for a GDPR visitor, as in the
-    // bidstream, while the EC is still returned.
-    let source_excluded = partner.excluded_for(ec_context.consent());
-    let eid = entry
-        .ids
-        .get(&partner.source_domain)
-        .filter(|record| {
-            !source_excluded
-                && stored_record_policy(&partner.source_domain, record, &entry, registry, now)
-                    == StoredRecordPolicy::Eligible
-        })
-        .and_then(|record| {
-            source_views(&partner.source_domain, record, partner.openrtb_atype, now).next()
-        })
-        .map(Eid::from);
-
-    // Evaluate cluster size lazily for identify responses. Existing
-    // stored cluster_size values are reused without a prefix-list call.
-    let cluster_size = match kv.evaluate_cluster(ec_id, &entry, generation).await {
-        Ok(size) => size,
-        Err(err) => {
-            log::warn!("Cluster evaluation failed for '{}': {err:?}", log_id(ec_id));
-            None
-        }
-    };
 
     let uid = eid
         .as_ref()
@@ -152,7 +149,7 @@ pub async fn handle_identify(
     let body = IdentifyResponse {
         ec: ec_id.to_owned(),
         consent: "ok".to_owned(),
-        degraded: false,
+        degraded,
         source_domain: partner.source_domain.clone(),
         uid,
         eid,
@@ -285,7 +282,6 @@ fn identify_origin_denied() -> Response<EdgeBody> {
 struct IdentifyResponse {
     ec: String,
     consent: String,
-    /// Retained for wire compatibility; always false. KV read failures return 503.
     degraded: bool,
     source_domain: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -294,16 +290,6 @@ struct IdentifyResponse {
     eid: Option<Eid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster_size: Option<u32>,
-}
-
-fn consent_denied(
-    allowed_origin: Option<&str>,
-) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
-    json_response_with_origin(
-        StatusCode::FORBIDDEN,
-        &serde_json::json!({ "consent": "denied" }),
-        allowed_origin,
-    )
 }
 
 fn json_response_with_origin<T: serde::Serialize>(
@@ -445,14 +431,11 @@ mod tests {
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{ConsentContext, ConsentSource};
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue, UnixSeconds};
-    use crate::ec::kv_types::{KvEid, KvEntry, KvNetwork, KvPartnerId, KvUid};
+    use crate::ec::kv_types::{KvEid, KvEntry, KvPartnerId, KvUid};
     use crate::ec::registry::PartnerRegistry;
     use crate::redacted::Redacted;
     use crate::settings::EcPartner;
-    use crate::test_support::tests::{
-        VALID_SYNTHETIC_ID, consent_granting_vendors, create_test_settings,
-        purpose_one_only_consent,
-    };
+    use crate::test_support::tests::{consent_granting_vendors, create_test_settings};
     use std::num::NonZeroU16;
 
     const VALID_API_TOKEN: &str = "identify-test-token-32-bytes-min";
@@ -828,180 +811,57 @@ mod tests {
         assert_no_store(&response);
     }
 
-    fn full_consent() -> ConsentContext {
-        let mut consent = purpose_one_only_consent();
-        consent
-            .tcf
-            .as_mut()
-            .expect("should have TCF consent")
-            .purpose_consents[3] = true;
-        consent
-    }
-
-    async fn identify_with_consent(
-        kv: &KvIdentityGraph,
-        consent: ConsentContext,
-    ) -> Response<EdgeBody> {
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_identify_kv_failure_sets_degraded_true() {
         let settings = create_test_settings();
-        let registry =
-            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
-                .expect("should build registry");
+        let kv = KvIdentityGraph::failing("missing_store");
+        let partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
+        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
         let req = Request::builder()
             .method("GET")
-            .uri("https://edge.example.com/_ts/api/v1/identify")
+            .uri("https://edge.test-publisher.com/identify")
             .header("authorization", format!("Bearer {VALID_API_TOKEN}"))
             .body(EdgeBody::empty())
-            .expect("should build identify request");
-        let ec_context = EcContext::new_for_test(Some(VALID_SYNTHETIC_ID.to_owned()), consent);
-        handle_identify(&settings, kv, &registry, &req, &ec_context)
+            .expect("should build test request");
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id));
+
+        let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
             .await
-            .expect("should construct identify response")
-    }
-
-    fn live_entry() -> KvEntry {
-        let mut entry = KvEntry::tombstone(1000);
-        entry.consent.ok = true;
-        entry.network = Some(KvNetwork {
-            cluster_size: Some(3),
-        });
-        entry.ids.insert(
-            "ssp.example.com".to_owned(),
-            KvPartnerId::single("example-partner-uid"),
-        );
-        entry
-    }
-
-    fn assert_withheld(response: Response<EdgeBody>, expected_status: StatusCode) {
-        assert_eq!(
-            response.status(),
-            expected_status,
-            "should return withholding status"
-        );
-        assert_no_store(&response);
-        assert!(
-            response.headers().get("x-ts-ec").is_none(),
-            "should omit EC header"
-        );
-        let body: serde_json::Value = serde_json::from_slice(
-            &response
-                .into_body()
-                .into_bytes()
-                .expect("should read response body"),
-        )
-        .expect("should decode identify response");
-        assert!(body.get("ec").is_none(), "should omit EC key");
-        assert!(body.get("uid").is_none(), "should omit partner UID");
-        assert!(body.get("eid").is_none(), "should omit EID");
-        if expected_status == StatusCode::FORBIDDEN {
-            assert_eq!(
-                body,
-                serde_json::json!({ "consent": "denied" }),
-                "should deny consent"
-            );
-        } else {
-            assert_eq!(
-                body,
-                serde_json::json!({ "error": "kv_unavailable" }),
-                "should identify the unavailable KV store"
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_purpose_four_refusal_returns_403_without_ec() {
-        let kv = KvIdentityGraph::in_memory("identify_store");
-        kv.create(VALID_SYNTHETIC_ID, &live_entry())
-            .await
-            .expect("should seed live entry");
-        let consent = purpose_one_only_consent();
-        assert!(
-            ec_consent_granted(&consent),
-            "should grant Purpose 1 for this refusal"
-        );
-
-        let response = identify_with_consent(&kv, consent).await;
-
-        assert_withheld(response, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_tombstone_returns_403_without_ec() {
-        let kv = KvIdentityGraph::in_memory("identify_store");
-        let entry = KvEntry::tombstone(1000);
-        kv.create(VALID_SYNTHETIC_ID, &entry)
-            .await
-            .expect("should seed tombstone");
-        let before = kv
-            .get(VALID_SYNTHETIC_ID)
-            .await
-            .expect("should read tombstone");
-
-        let response = identify_with_consent(&kv, full_consent()).await;
-
-        assert_withheld(response, StatusCode::FORBIDDEN);
-        assert_eq!(
-            kv.get(VALID_SYNTHETIC_ID)
-                .await
-                .expect("should read unchanged tombstone"),
-            before,
-            "should not refresh tombstone or evaluate its cluster"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_missing_record_returns_403_without_ec() {
-        let kv = KvIdentityGraph::in_memory("identify_store");
-
-        let response = identify_with_consent(&kv, full_consent()).await;
-
-        assert_withheld(response, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_kv_failure_returns_503_without_ec() {
-        let kv = KvIdentityGraph::failing("unavailable_store");
-
-        let response = identify_with_consent(&kv, full_consent()).await;
-
-        assert_withheld(response, StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_full_consent_preserves_success_shape() {
-        let kv = KvIdentityGraph::in_memory("identify_store");
-        kv.create(VALID_SYNTHETIC_ID, &live_entry())
-            .await
-            .expect("should seed live entry");
-
-        let response = identify_with_consent(&kv, full_consent()).await;
+            .expect("should construct degraded identify response");
 
         assert_eq!(
             response.status(),
             StatusCode::OK,
-            "should return identity with full consent"
+            "should return 200 on degraded KV read"
         );
         assert_no_store(&response);
-        let body: serde_json::Value = serde_json::from_slice(
-            &response
-                .into_body()
-                .into_bytes()
-                .expect("should read response body"),
+        assert!(
+            response.headers().get("x-ts-ec").is_none(),
+            "should not emit x-ts-ec header"
+        );
+        let body = serde_json::from_slice::<serde_json::Value>(
+            &response.into_body().into_bytes().unwrap_or_default(),
         )
-        .expect("should decode identify response");
+        .expect("should decode identify response JSON");
+
+        assert_eq!(body["ec"], ec_id, "should echo EC in body");
         assert_eq!(
-            body,
-            serde_json::json!({
-                "ec": VALID_SYNTHETIC_ID,
-                "consent": "ok",
-                "degraded": false,
-                "source_domain": "ssp.example.com",
-                "uid": "example-partner-uid",
-                "eid": { "source": "ssp.example.com", "uids": [
-                    { "id": "example-partner-uid", "atype": 3 }
-                ] },
-                "cluster_size": 3
-            }),
-            "should preserve the allowed response shape"
+            body["source_domain"], "ssp.example.com",
+            "should echo source domain"
+        );
+        assert_eq!(
+            body["degraded"],
+            serde_json::Value::Bool(true),
+            "should mark response as degraded when KV read fails"
+        );
+        assert!(
+            body.get("uid").is_none(),
+            "uid should be omitted when KV read fails"
+        );
+        assert!(
+            body.get("eid").is_none(),
+            "eid should be omitted when KV read fails"
         );
     }
 
@@ -1178,32 +1038,6 @@ mod tests {
         consent: ConsentContext,
         cookie_opted_out_sources: &[&str],
     ) -> serde_json::Value {
-        let response =
-            identify_entry_response_with(entry, registry, consent, cookie_opted_out_sources).await;
-        assert_eq!(response.status(), StatusCode::OK, "should return 200");
-        serde_json::from_slice::<serde_json::Value>(
-            &response.into_body().into_bytes().unwrap_or_default(),
-        )
-        .expect("should decode identify response JSON")
-    }
-
-    async fn identify_record_response_with(
-        record: KvPartnerId,
-        registry: &PartnerRegistry,
-        consent: ConsentContext,
-        cookie_opted_out_sources: &[&str],
-    ) -> Response<EdgeBody> {
-        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1);
-        entry.ids.insert("ssp.example.com".to_owned(), record);
-        identify_entry_response_with(&entry, registry, consent, cookie_opted_out_sources).await
-    }
-
-    async fn identify_entry_response_with(
-        entry: &KvEntry,
-        registry: &PartnerRegistry,
-        consent: ConsentContext,
-        cookie_opted_out_sources: &[&str],
-    ) -> Response<EdgeBody> {
         let settings = create_test_settings();
         let kv = KvIdentityGraph::in_memory("identify_store");
         let ec_id = format!("{}.ABC123", "a".repeat(64));
@@ -1224,13 +1058,19 @@ mod tests {
                 .collect(),
         );
 
-        handle_identify(&settings, &kv, registry, &req, &ec_context)
+        let response = handle_identify(&settings, &kv, registry, &req, &ec_context)
             .await
-            .expect("should construct identify response")
+            .expect("should construct identify response");
+
+        assert_eq!(response.status(), StatusCode::OK, "should return 200");
+        serde_json::from_slice::<serde_json::Value>(
+            &response.into_body().into_bytes().unwrap_or_default(),
+        )
+        .expect("should decode identify response JSON")
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_withholds_legacy_records_and_denies_a_remembered_provider_opt_out() {
+    async fn handle_identify_withholds_owned_legacy_and_opted_out_provider_records() {
         let mut settings = create_test_settings();
         settings.ec.partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
         settings.ec.identity_providers =
@@ -1266,12 +1106,15 @@ mod tests {
         entry
             .opt_outs
             .insert(ProviderId::new("example-provider"), u64::MAX);
-        let opted_out = identify_entry_response_with(&entry, &registry, consent(), &[]).await;
-        assert_withheld(opted_out, StatusCode::FORBIDDEN);
+        let opted_out = identify_entry_body_with(&entry, &registry, consent(), &[]).await;
+        assert!(
+            opted_out.get("uid").is_none() && opted_out.get("eid").is_none(),
+            "should withhold provider records while their owner's opt-out is active"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_denies_a_partner_whose_owner_lacks_vendor_consent() {
+    async fn handle_identify_withholds_a_source_whose_owner_lacks_vendor_consent() {
         let mut registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
                 .expect("should build registry");
@@ -1285,17 +1128,15 @@ mod tests {
         );
         let record = || provider_record("live", Expiry::Never);
 
-        let denied = identify_record_response_with(
-            record(),
-            &registry,
-            consent_granting_vendors(vec![1]),
-            &[],
-        )
-        .await;
+        let denied =
+            identify_body_with(record(), &registry, consent_granting_vendors(vec![1])).await;
         let granted =
             identify_body_with(record(), &registry, consent_granting_vendors(vec![9999])).await;
 
-        assert_withheld(denied, StatusCode::FORBIDDEN);
+        assert!(
+            denied.get("uid").is_none(),
+            "should withhold the UID without the owner's vendor consent"
+        );
         assert_eq!(
             granted["uid"], "live",
             "should return the UID with the owner's vendor consent"
@@ -1332,7 +1173,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_denies_a_partner_whose_provider_cookies_opted_out() {
+    async fn handle_identify_withholds_a_source_its_provider_cookies_opted_out_of() {
         // Arrange
         let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
@@ -1345,9 +1186,13 @@ mod tests {
         };
 
         // Act
-        let opted_out =
-            identify_record_response_with(record(), &registry, consent(), &["ssp.example.com"])
-                .await;
+        let opted_out = identify_body_with_cookie_opt_outs(
+            record(),
+            &registry,
+            consent(),
+            &["ssp.example.com"],
+        )
+        .await;
         let other_opted_out = identify_body_with_cookie_opt_outs(
             record(),
             &registry,
@@ -1357,7 +1202,10 @@ mod tests {
         .await;
 
         // Assert
-        assert_withheld(opted_out, StatusCode::FORBIDDEN);
+        assert!(
+            opted_out.get("uid").is_none() && opted_out.get("eid").is_none(),
+            "should withhold the stored UID while the provider's cookies opt out"
+        );
         assert_eq!(
             other_opted_out["uid"], "held-id",
             "should return the source when another provider opted out"

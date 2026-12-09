@@ -16,7 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking (partner-visible):** `GET /_ts/api/v1/identify` answers `403` with `{"consent":"denied"}` and no `ec` when the reader's TCF consent refuses Purpose 1 or 4 (#1694). When the partner's source belongs to an identity provider, it also answers `403` without the EC when the reader refused that provider's TCF vendor or the reader opted out of that provider, as its cookie on the request or the EC record remembers. Trusted Server makes no lookup to that provider in those cases either. A source excluded where GDPR applies still answers `200` without `uid` and `eid`.
 - **Breaking:** With `[integrations.prebid]` enabled, JS asset entries with
   `proxy = "enabled"` whose `origin_url` matches Prebid `script_patterns`
   now fail deploy validation and runtime startup. Before upgrading the
