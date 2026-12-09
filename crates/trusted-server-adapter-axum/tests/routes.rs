@@ -7,8 +7,10 @@
 //! runs the compiled `trusted-server-axum` binary.
 
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::ops::Range;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use edgezero_adapter_axum::AXUM_PLATFORM;
@@ -19,6 +21,7 @@ use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::router::RouterService;
 use trusted_server_adapter_axum::app::TrustedServerApp;
 use trusted_server_core::config_payload::{CONFIG_BLOB_KEY, DEFAULT_CONFIG_STORE_ID};
+use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::nextjs_auction;
@@ -53,6 +56,9 @@ fn test_settings() -> Settings {
 
             [ec]
             passphrase = "test-secret-key-32-bytes-minimum"
+
+            [auction]
+            enabled = true
         "#,
     )
     .expect("should parse route test settings")
@@ -198,13 +204,55 @@ async fn send(request: reqwest::RequestBuilder) -> reqwest::Response {
         .expect("should respond")
 }
 
-/// Returns a loopback port that is free at the time of the call.
+/// Ports [`free_loopback_port`] hands to the startup test's child process.
+///
+/// The range sits below the ephemeral ranges of Linux (32768 to 60999) and
+/// macOS (49152 to 65535). The other tests bind port 0, and outbound
+/// connections take ephemeral ports, so neither can take a port from this
+/// range between its reservation and the child binding it.
+const CHILD_PORTS: Range<u16> = 20_000..30_000;
+
+/// Returns a loopback port from [`CHILD_PORTS`] that is free at the time of the call.
+///
+/// An ephemeral port would not stay free: on Linux, a parallel test's port-0
+/// bind can take it before the child binds it, and the startup probe then
+/// reaches that test's server instead of the child.
 fn free_loopback_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("should reserve a loopback port")
-        .local_addr()
-        .expect("should read the reserved port")
-        .port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let span = u32::from(CHILD_PORTS.end - CHILD_PORTS.start);
+    // Concurrent test processes start from different offsets.
+    let start = std::process::id();
+    (0..span)
+        .map(|_| {
+            let offset = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span;
+            CHILD_PORTS.start + u16::try_from(offset).expect("should fit the child port range")
+        })
+        .find(|port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
+        .expect("should find a free loopback port below the ephemeral range")
+}
+
+#[test]
+fn child_ports_stay_outside_the_ephemeral_range() {
+    let held: Vec<_> = (0..64)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("should bind port 0"))
+        .collect();
+
+    let port = free_loopback_port();
+
+    for listener in &held {
+        let ephemeral = listener
+            .local_addr()
+            .expect("should read the bound port")
+            .port();
+        assert!(
+            !CHILD_PORTS.contains(&ephemeral),
+            "should keep port-0 binds out of {CHILD_PORTS:?}, got {ephemeral}; move the range below this host's ephemeral range"
+        );
+    }
+    assert!(
+        CHILD_PORTS.contains(&port),
+        "should reserve the child's port from {CHILD_PORTS:?}, got {port}"
+    );
 }
 
 /// Waits up to `deadline` for `child` to accept connections on `address`.
@@ -263,6 +311,8 @@ fn axum_main_serves_the_failure_router_when_settings_fail() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_trusted-server-axum"))
         .env_clear()
         .env("EDGEZERO__ADAPTER__CONFIG_DIR", workspace.path())
+        // Prepare the declared local record store before exercising blob validation.
+        .env("EDGEZERO__ADAPTER__DATA_DIR", workspace.path())
         .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
         .env("EDGEZERO__ADAPTER__PORT", port.to_string())
         .env("EDGEZERO__LOGGING__LEVEL", "info")
@@ -330,6 +380,74 @@ fn axum_main_serves_the_failure_router_when_settings_fail() {
     );
 }
 
+#[tokio::test]
+async fn consent_route_rejects_other_methods_and_foreign_origins_locally() {
+    // CONNECT is registered defensively, but HTTP authority-form targets cannot
+    // address this path. Core's method tests cover its application rejection.
+    assert_route_registered("CONNECT", "/_ts/consent");
+    let server = TestServer::with_test_settings().await;
+    for method in ["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "TRACE"] {
+        assert_route_registered(method, "/_ts/consent");
+        let response = send(server.request(method, "/_ts/consent")).await;
+        assert_eq!(
+            response.status().as_u16(),
+            405,
+            "should reject {method} locally"
+        );
+        assert!(
+            !response.headers().contains_key("set-cookie"),
+            "should not set cookies when rejecting {method}"
+        );
+        assert_eq!(
+            response.headers()["allow"],
+            "POST",
+            "should advertise POST for {method}"
+        );
+    }
+    let response = send(
+        server
+            .request("POST", "/_ts/consent")
+            .header("origin", "https://foreign.example.com")
+            .header("content-type", "application/json")
+            .body(r#"{"gppString":null,"applicableSections":[]}"#),
+    )
+    .await;
+    assert_eq!(
+        response.status().as_u16(),
+        403,
+        "should reject a foreign origin"
+    );
+    assert!(
+        !response.headers().contains_key("set-cookie"),
+        "should not set cookies for a foreign origin"
+    );
+    server.assert_no_outbound_requests();
+}
+
+#[tokio::test]
+async fn consent_route_without_storage_is_unavailable_and_does_not_mint() {
+    let server = TestServer::with_test_settings().await;
+    let origin = format!("http://{}", server.server.address());
+    let response = send(
+        server
+            .request("POST", "/_ts/consent")
+            .header("origin", origin)
+            .header("content-type", "application/json")
+            .body(r#"{"gppString":null,"applicableSections":[]}"#),
+    )
+    .await;
+    assert_eq!(
+        response.status().as_u16(),
+        503,
+        "should not acknowledge unavailable storage"
+    );
+    assert!(
+        !response.headers().contains_key("set-cookie"),
+        "should not mint an EC cookie without storage"
+    );
+    server.assert_no_outbound_requests();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aps_profile_serves_renderer_through_adapter_fallback() {
     let mut settings = test_settings();
@@ -337,6 +455,7 @@ async fn aps_profile_serves_renderer_through_adapter_fallback() {
         "aps-main".parse().expect("should parse APS provider ID"),
         trusted_server_core::auction::ProviderConfig {
             allow_insecure_http: false,
+            mtls: false,
             protocol: "openrtb-2.6".to_string(),
             profile: "aps".to_string(),
             endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -373,6 +492,7 @@ fn all_explicit_routes_are_registered() {
         ("POST", "/admin/keys/rotate"),
         ("POST", "/admin/keys/deactivate"),
         ("POST", "/auction"),
+        ("POST", "/_ts/consent"),
         // SPA re-auction endpoint, plus its deprecated `/__ts/` alias. Both
         // paths are spelled out as literals rather than referencing
         // `PAGE_BIDS_PATH` / `PAGE_BIDS_LEGACY_PATH` so this test pins the
@@ -1143,6 +1263,104 @@ async fn first_party_proxy_rebuild_is_routed() {
         "/first-party/proxy-rebuild must be routed"
     );
     server.assert_no_outbound_requests();
+}
+
+const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+    ("GET", "/first-party/proxy"),
+    ("GET", "/first-party/sign"),
+    ("POST", "/first-party/sign"),
+    ("GET", "/first-party/click"),
+    ("GET", "/first-party/proxy-rebuild"),
+    ("POST", "/first-party/proxy-rebuild"),
+    ("POST", "/auction"),
+];
+
+/// Build the shared route test settings with the auction and creative
+/// rewriting off.
+fn turned_off_settings() -> Settings {
+    let mut settings = test_settings();
+    settings.auction.enabled = false;
+    settings.auction.rewrite_creatives = false;
+    settings
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_off_endpoints_answer_404_locally() {
+    let server = TestServer::start(turned_off_settings()).await;
+
+    for (method, path) in TURNED_OFF_REQUESTS {
+        let label = format!("{method} {path}");
+        let resp = send(server.request(method, path)).await;
+
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "{label}: should answer 404 while turned off"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, private"),
+            "{label}: should keep the turned-off answer out of every cache"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8"),
+            "{label}: should answer the turned-off body as plain text"
+        );
+        let body = resp.bytes().await.expect("should read the turned-off body");
+        assert_eq!(
+            body.as_ref(),
+            ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "{label}: should answer the turned-off body"
+        );
+    }
+    server.assert_no_outbound_requests();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_switch_turns_off_only_its_own_endpoints() {
+    // The first case is the default auction config: the auction off and the
+    // creative switches at their defaults. The last two set click
+    // wrapping apart from `rewrite_creatives`.
+    for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+        (false, true, None),
+        (true, false, None),
+        (true, false, Some(true)),
+        (true, true, Some(false)),
+    ] {
+        let mut settings = test_settings();
+        settings.auction.enabled = auction_enabled;
+        settings.auction.rewrite_creatives = rewrite_creatives;
+        settings.auction.rewrite_clicks = rewrite_clicks;
+        let server = TestServer::start(settings).await;
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!(
+                "{method} {path} with auction.enabled = {auction_enabled}, \
+                 rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+            );
+            let expected_off = match *path {
+                "/auction" => !auction_enabled,
+                "/first-party/click" | "/first-party/proxy-rebuild" => {
+                    !rewrite_clicks.unwrap_or(rewrite_creatives)
+                }
+                _ => !rewrite_creatives,
+            };
+            let resp = send(server.request(method, path)).await;
+
+            let status = resp.status().as_u16();
+            let body = resp.bytes().await.expect("should read the response body");
+            let turned_off = status == 404 && body.as_ref() == ENDPOINT_TURNED_OFF_BODY.as_bytes();
+            assert_eq!(
+                turned_off, expected_off,
+                "{label}: should follow only its own switch"
+            );
+        }
+    }
 }
 
 /// Regression test: a Next.js navigation with a pending auction must buffer to
