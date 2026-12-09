@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
+use edgezero_core::outbound::ClientIdentityName;
 use error_stack::Report;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +23,44 @@ const RESERVED_BROWSER_ENVELOPE_BIDDER_ID: &str = "trustedServer";
 const FASTLY_DYNAMIC_BACKEND_LIMIT: usize = 200;
 /// Fastly dynamic backends kept for the sites outside the auction.
 const FASTLY_NON_AUCTION_BACKEND_RESERVE: usize = 40;
+
+/// Client identity slot that every provider with `mtls = true` presents.
+///
+/// `edgezero.toml` declares one client identity per slot under
+/// `[capabilities.outbound.client-identities]`, bound to the default config and secret stores.
+/// Each slot has its own certificate, hosts and private-key entries, so an operator rotates by
+/// filling the idle slot and then switching `auction.mtls_slot`. Requests read either slot's
+/// complete material while the switch propagates, so no auction pairs a new key with an old
+/// certificate.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MtlsSlot {
+    /// The `auction-providers-blue` identity. The default.
+    #[default]
+    Blue,
+    /// The `auction-providers-green` identity.
+    Green,
+}
+
+impl MtlsSlot {
+    /// Every slot, in declaration order.
+    pub const ALL: [Self; 2] = [Self::Blue, Self::Green];
+
+    /// Name of the client identity this slot presents.
+    #[must_use]
+    pub const fn identity_name(self) -> &'static str {
+        match self {
+            Self::Blue => "auction-providers-blue",
+            Self::Green => "auction-providers-green",
+        }
+    }
+
+    /// Whether this is the default slot, which serialized configs omit.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// Validated operator-defined provider identifier.
 #[derive(Debug, Clone, Eq, Hash, Ord, PartialEq, PartialOrd, derive_more::Display)]
@@ -138,6 +177,24 @@ pub struct ProviderConfig {
     pub profile: String,
     /// Fixed provider endpoint.
     pub endpoint: String,
+    /// Permit non-loopback unencrypted `http` for this provider only.
+    ///
+    /// Defaults to false. Use only for explicitly approved demo/test endpoints.
+    /// The literal `127.0.0.1` and `[::1]` exception applies without this flag.
+    /// Requests to an opted-in provider carry client IP, geo, consent signals
+    /// and identifiers in cleartext, and its responses can be altered in transit.
+    ///
+    /// Skipped from serialization while false: [`ProviderConfig`] denies
+    /// unknown fields, so a default blob stays readable by a binary built
+    /// before this field existed. A blob with it enabled requires restoring a
+    /// compatible blob before rolling back.
+    #[serde(default, skip_serializing_if = "crate::settings::is_false")]
+    pub allow_insecure_http: bool,
+    /// Present the active [`MtlsSlot`] client certificate on this provider's
+    /// requests. Defaults to false. Requires an `https` endpoint, and only the Fastly adapter
+    /// supports it; the other adapters refuse to start with it.
+    #[serde(default, skip_serializing_if = "crate::settings::is_false")]
+    pub mtls: bool,
     /// Optional profile-default timeout override.
     #[serde(default)]
     pub timeout_ms: Option<u32>,
@@ -201,6 +258,9 @@ pub struct AuctionPlanConfig {
     /// Existing global Trusted Server signing configuration.
     #[serde(default)]
     pub request_signing: Option<RequestSigning>,
+    /// Client identity slot that `mtls` providers present.
+    #[serde(default, skip_serializing_if = "MtlsSlot::is_default")]
+    pub mtls_slot: MtlsSlot,
 }
 
 /// Canonical absolute provider endpoint.
@@ -252,6 +312,8 @@ pub struct ProviderPlan {
     pub protocol: ProtocolPlan,
     /// Compiled typed profile behavior.
     pub profile: CompiledOpenRtbProfile,
+    /// Client identity the provider's requests present, set when the provider enables `mtls`.
+    pub client_identity: Option<ClientIdentityName>,
 }
 
 /// Immutable target-independent auction plan.
@@ -291,6 +353,7 @@ impl AuctionPlan {
         }
         validate_mediator(config.mediator.as_deref())?;
         let signing_enabled = compile_signing_enabled(config.request_signing.as_ref())?;
+        let mtls_slot = config.mtls_slot;
         let mut providers = Vec::with_capacity(config.providers.len());
         let mut provider_indices = BTreeMap::new();
         for (id, raw) in config.providers {
@@ -316,7 +379,18 @@ impl AuctionPlan {
                     "provider `{id}` profile_config must be an object"
                 )));
             }
-            let endpoint = canonicalize_endpoint(&id, registration.id, &raw.endpoint)?;
+            let endpoint = canonicalize_endpoint(
+                &id,
+                registration.id,
+                &raw.endpoint,
+                raw.allow_insecure_http,
+            )?;
+            if admitted_by_insecure_http_opt_in(endpoint.url(), raw.allow_insecure_http) {
+                // This logs a configured provider identifier, not request data or secrets.
+                log::warn!(
+                    "INSECURE: provider `{id}` uses unencrypted HTTP; its requests carry client IP, geo, consent signals and identifiers in cleartext, and its responses can be altered in transit"
+                );
+            }
             let timeout_ms = raw
                 .timeout_ms
                 .unwrap_or(match registration.default_timeout {
@@ -328,6 +402,7 @@ impl AuctionPlan {
                     "provider `{id}` timeout_ms must be greater than zero"
                 )));
             }
+            let client_identity = compile_client_identity(&id, raw.mtls, &endpoint, mtls_slot)?;
             let notifications = compile_notifications(&id, raw.notifications)?;
             let profile = registration.compile(&raw.profile_config)?;
             let index = providers.len();
@@ -340,6 +415,7 @@ impl AuctionPlan {
                 notifications,
                 protocol: ProtocolPlan::OpenRtb26,
                 profile,
+                client_identity,
             });
         }
         let mut bidder_routes = BTreeMap::new();
@@ -426,9 +502,12 @@ impl AuctionPlan {
 
 /// Rejects an enabled plan whose providers need more Fastly backends than the auction may use.
 ///
-/// Each distinct tuple of provider scheme, host, port, and configured timeout is at most one
-/// `EdgeZero` backend configuration on Fastly, because bidders set no host override and every
-/// request carries the same connect timeout. The count can only overstate: `EdgeZero` keys
+/// Each distinct tuple of provider scheme, host, port, configured timeout, and whether the
+/// provider presents the client identity is at most one `EdgeZero` backend configuration on
+/// Fastly, because bidders set no host override, every request carries the same connect timeout,
+/// and `EdgeZero` names a backend that presents a client certificate apart from one that does not.
+/// A certificate rotation adds backends under new names in a running sandbox; this static count
+/// does not cover those. The count can only overstate: `EdgeZero` keys
 /// identity on the rounded timer, so two timeouts that round alike share a configuration but
 /// count twice here. The auction may use 160 of Fastly's 200 dynamic backends, which keeps 40 for
 /// the other outbound sites. A disabled auction registers no provider backend and passes.
@@ -467,6 +546,7 @@ pub fn validate_fastly_backend_bound(plan: &AuctionPlan) -> Result<(), Report<Tr
                 endpoint.host_str(),
                 endpoint.port_or_known_default(),
                 provider.timeout_ms,
+                provider.client_identity.is_some(),
             )
         })
         .collect::<BTreeSet<_>>();
@@ -537,20 +617,23 @@ fn canonicalize_endpoint(
     provider_id: &ProviderId,
     profile_id: &str,
     value: &str,
+    allow_insecure_http: bool,
 ) -> Result<CanonicalProviderEndpoint, Report<TrustedServerError>> {
     let mut endpoint = Url::parse(value).map_err(|error| {
         configuration_error(format!(
-            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1]: {error}"
+            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set: {error}"
         ))
     })?;
-    if !(endpoint.scheme() == "https" || is_loopback_http_endpoint(&endpoint))
+    if !(endpoint.scheme() == "https"
+        || is_loopback_http_endpoint(&endpoint)
+        || (allow_insecure_http && endpoint.scheme() == "http"))
         || endpoint.host_str().is_none()
         || !endpoint.username().is_empty()
         || endpoint.password().is_some()
         || endpoint.fragment().is_some()
     {
         return Err(configuration_error(format!(
-            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], with a host and no credentials or fragment"
+            "provider `{provider_id}` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment"
         )));
     }
     if profile_id == "aps"
@@ -567,6 +650,68 @@ fn canonicalize_endpoint(
         normalize_prebid_server_endpoint(&mut endpoint);
     }
     Ok(CanonicalProviderEndpoint(endpoint))
+}
+
+/// Reports whether only the provider's `allow_insecure_http` opt-in admits `url`.
+///
+/// Loopback test endpoints are admitted without the opt-in, so they do not count.
+fn admitted_by_insecure_http_opt_in(url: &Url, allow_insecure_http: bool) -> bool {
+    allow_insecure_http && url.scheme() == "http" && !is_loopback_http_endpoint(url)
+}
+
+/// Selects the active slot's client identity for a provider that enables `mtls`.
+///
+/// A client certificate can only be presented over TLS, so an `mtls` provider whose endpoint is
+/// plain HTTP, through the loopback exception or `allow_insecure_http`, is a configuration error.
+fn compile_client_identity(
+    provider_id: &ProviderId,
+    mtls: bool,
+    endpoint: &CanonicalProviderEndpoint,
+    slot: MtlsSlot,
+) -> Result<Option<ClientIdentityName>, Report<TrustedServerError>> {
+    if !mtls {
+        return Ok(None);
+    }
+    if endpoint.url().scheme() != "https" {
+        return Err(configuration_error(format!(
+            "provider `{provider_id}` sets mtls but its endpoint is not https"
+        )));
+    }
+    let name = slot.identity_name();
+    ClientIdentityName::new(name).map(Some).map_err(|error| {
+        configuration_error(format!(
+            "auction client identity `{name}` is invalid: {error}"
+        ))
+    })
+}
+
+/// Rejects a plan in which any provider enables `mtls`, for an adapter that cannot present a
+/// client certificate.
+///
+/// Every compiled provider is checked, whether or not the auction is enabled, so enabling the
+/// auction later cannot turn an accepted config into a startup failure.
+///
+/// # Errors
+///
+/// Returns [`TrustedServerError::Configuration`] naming each provider that enables `mtls`, in
+/// plan order, and `adapter`.
+pub fn reject_auction_mtls(
+    plan: &AuctionPlan,
+    adapter: &str,
+) -> Result<(), Report<TrustedServerError>> {
+    let providers = plan
+        .providers
+        .iter()
+        .filter(|provider| provider.client_identity.is_some())
+        .map(|provider| format!("`{}`", provider.id))
+        .collect::<Vec<_>>();
+    if providers.is_empty() {
+        return Ok(());
+    }
+    Err(configuration_error(format!(
+        "auction providers {} set mtls, but the {adapter} adapter cannot present client certificates",
+        providers.join(", ")
+    )))
 }
 
 fn normalize_prebid_server_endpoint(endpoint: &mut Url) {
@@ -615,6 +760,8 @@ mod tests {
 
     fn provider(profile: &str) -> ProviderConfig {
         ProviderConfig {
+            allow_insecure_http: false,
+            mtls: false,
             protocol: "openrtb-2.6".to_string(),
             profile: profile.to_string(),
             endpoint: "https://bid.example/openrtb2/auction".to_string(),
@@ -1020,6 +1167,349 @@ mod tests {
                 .contains("must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1]"),
             "should state the loopback-aware endpoint rule: {error}"
         );
+    }
+
+    #[test]
+    fn insecure_http_requires_an_explicit_per_provider_opt_in() {
+        let mut demo = provider("prebid-server");
+        demo.endpoint = "http://pbs.example.com:8000".to_string();
+        assert!(
+            AuctionPlan::compile(config(BTreeMap::from([(id("demo"), demo.clone())]))).is_err(),
+            "should reject HTTP without the provider's explicit opt-in"
+        );
+        demo.allow_insecure_http = true;
+        let plan = AuctionPlan::compile(config(BTreeMap::from([(id("demo"), demo.clone())])))
+            .expect("should compile an explicitly opted-in HTTP provider");
+        assert_eq!(
+            plan.providers()[0].endpoint.as_str(),
+            "http://pbs.example.com:8000/openrtb2/auction",
+            "should normalize the opted-in Prebid Server endpoint"
+        );
+        let url = plan.providers()[0].endpoint.url();
+        assert_eq!(
+            (url.scheme(), url.port_or_known_default()),
+            ("http", Some(8000)),
+            "should dial the opted-in provider without TLS on its configured port"
+        );
+        let mut secure = demo.clone();
+        secure.endpoint = "https://pbs.example.com".to_string();
+        let secure_plan = AuctionPlan::compile(config(BTreeMap::from([(id("demo"), secure)])))
+            .expect("should compile an opted-in HTTPS provider");
+        assert_eq!(
+            secure_plan.providers()[0].endpoint.as_str(),
+            "https://pbs.example.com/openrtb2/auction",
+            "should not downgrade HTTPS when the provider opts in to HTTP"
+        );
+        let mut other = provider("standard");
+        other.endpoint = "http://other.example.com/bid".to_string();
+        let error = AuctionPlan::compile(config(BTreeMap::from([
+            (id("demo"), demo),
+            (id("other"), other),
+        ])))
+        .expect_err("should not inherit another provider's HTTP opt-in");
+        assert!(
+            error.to_string().contains("provider `other`"),
+            "should attribute the rejection to the provider without the opt-in: {error:?}"
+        );
+    }
+
+    #[test]
+    fn insecure_http_warning_applies_only_to_opted_in_non_loopback_http() {
+        for (endpoint, allow_insecure_http, expected) in [
+            ("http://pbs.example.com/bid", true, true),
+            ("http://pbs.example.com/bid", false, false),
+            ("https://pbs.example.com/bid", true, false),
+            ("http://127.0.0.1:8080/bid", true, false),
+            ("http://[::1]:8080/bid", true, false),
+        ] {
+            let url = Url::parse(endpoint).expect("should parse test endpoint");
+            assert_eq!(
+                admitted_by_insecure_http_opt_in(&url, allow_insecure_http),
+                expected,
+                "should warn only when the opt-in admits {endpoint} (opt-in {allow_insecure_http})"
+            );
+        }
+    }
+
+    #[test]
+    fn insecure_http_opt_in_warns_only_for_non_loopback_plain_http() {
+        let capture = crate::test_support::logging::LogCapture::start();
+        let mut demo = provider("prebid-server");
+        demo.allow_insecure_http = true;
+        demo.endpoint = "http://pbs.example.com:8000".to_string();
+        AuctionPlan::compile(config(BTreeMap::from([(id("demo"), demo)])))
+            .expect("should compile an opted-in HTTP provider");
+        let warnings = capture.take_warnings();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "should warn once for the plaintext provider"
+        );
+        assert!(
+            warnings[0]
+                .message
+                .starts_with("INSECURE: provider `demo` uses unencrypted HTTP"),
+            "should name the plaintext provider: {}",
+            warnings[0].message
+        );
+
+        for endpoint in ["https://pbs.example.com", "http://127.0.0.1:8000"] {
+            let mut quiet = provider("prebid-server");
+            quiet.allow_insecure_http = true;
+            quiet.endpoint = endpoint.to_string();
+            AuctionPlan::compile(config(BTreeMap::from([(id("quiet"), quiet)])))
+                .unwrap_or_else(|error| panic!("should compile {endpoint}: {error:?}"));
+            assert!(
+                capture.take_warnings().is_empty(),
+                "should not warn for {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn insecure_http_opt_in_does_not_allow_credentials_fragments_or_other_schemes() {
+        for endpoint in [
+            "http://user:pass@pbs.example.com/bid",
+            "http://pbs.example.com/bid#fragment",
+            "ftp://pbs.example.com/bid",
+            "/relative",
+        ] {
+            let mut raw = provider("prebid-server");
+            raw.allow_insecure_http = true;
+            raw.endpoint = endpoint.to_string();
+            assert!(
+                AuctionPlan::compile(config(BTreeMap::from([(id("demo"), raw)]))).is_err(),
+                "should reject {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn insecure_http_default_preserves_existing_provider_wire_shape() {
+        let legacy = serde_json::to_value(provider("prebid-server"))
+            .expect("should serialize the default provider");
+        assert!(
+            legacy.get("allow_insecure_http").is_none(),
+            "should omit the default HTTP opt-in field"
+        );
+        assert!(
+            !serde_json::from_value::<ProviderConfig>(legacy)
+                .expect("should deserialize the default provider")
+                .allow_insecure_http,
+            "should keep HTTP disabled when the field is absent"
+        );
+        let mut opted_in = provider("prebid-server");
+        opted_in.allow_insecure_http = true;
+        let encoded =
+            serde_json::to_value(opted_in).expect("should serialize the opted-in provider");
+        assert_eq!(
+            encoded["allow_insecure_http"], true,
+            "should publish the explicit HTTP opt-in"
+        );
+        assert!(
+            serde_json::from_value::<ProviderConfig>(encoded)
+                .expect("should deserialize the opted-in provider")
+                .allow_insecure_http,
+            "should retain the explicit HTTP opt-in across serialization"
+        );
+    }
+
+    fn mtls_provider(endpoint: &str) -> ProviderConfig {
+        let mut raw_provider = provider("standard");
+        raw_provider.endpoint = endpoint.to_string();
+        raw_provider.mtls = true;
+        raw_provider
+    }
+
+    #[test]
+    fn mtls_defaults_off_and_round_trips_only_when_set() {
+        let legacy = serde_json::to_value(provider("prebid-server"))
+            .expect("should serialize the default provider");
+        assert!(
+            legacy.get("mtls").is_none(),
+            "should omit mtls while it is false"
+        );
+        assert!(
+            !serde_json::from_value::<ProviderConfig>(legacy)
+                .expect("should deserialize the default provider")
+                .mtls,
+            "should keep mtls off when the field is absent"
+        );
+
+        let encoded = serde_json::to_value(mtls_provider("https://bid.example/openrtb2/auction"))
+            .expect("should serialize the mtls provider");
+        assert_eq!(encoded["mtls"], true, "should publish mtls = true");
+        assert!(
+            serde_json::from_value::<ProviderConfig>(encoded)
+                .expect("should deserialize the mtls provider")
+                .mtls,
+            "should keep mtls across serialization"
+        );
+
+        let parsed: ProviderConfig = toml::from_str(
+            "protocol = \"openrtb-2.6\"\nendpoint = \"https://bid.example/bid\"\nmtls = true\n",
+        )
+        .expect("should parse mtls from TOML");
+        assert!(parsed.mtls, "should read mtls = true from TOML");
+    }
+
+    #[test]
+    fn plan_selects_the_active_slot_identity_only_for_mtls_providers() {
+        for (slot, expected) in [
+            (None, "auction-providers-blue"),
+            (Some(MtlsSlot::Blue), "auction-providers-blue"),
+            (Some(MtlsSlot::Green), "auction-providers-green"),
+        ] {
+            let mut raw = config(BTreeMap::from([
+                (
+                    id("secured"),
+                    mtls_provider("https://bid.example/openrtb2/auction"),
+                ),
+                (id("plain"), provider("standard")),
+            ]));
+            if let Some(slot) = slot {
+                raw.mtls_slot = slot;
+            }
+            let plan = AuctionPlan::compile(raw)
+                .expect("should compile an mtls provider beside a plain one");
+
+            let identities = plan
+                .providers()
+                .iter()
+                .map(|provider| {
+                    (
+                        provider.id.as_str(),
+                        provider
+                            .client_identity
+                            .as_ref()
+                            .map(ClientIdentityName::as_str),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                identities,
+                vec![("plain", None), ("secured", Some(expected))],
+                "should select the {slot:?} slot's identity only where mtls is set"
+            );
+        }
+    }
+
+    #[test]
+    fn mtls_slot_defaults_to_blue_and_serializes_only_when_green() {
+        let default: AuctionPlanConfig =
+            serde_json::from_value(serde_json::json!({ "timeout_ms": 1000 }))
+                .expect("should parse a config without mtls_slot");
+        assert_eq!(default.mtls_slot, MtlsSlot::Blue, "should default to blue");
+        assert!(
+            serde_json::to_value(&default)
+                .expect("should serialize")
+                .get("mtls_slot")
+                .is_none(),
+            "should omit the default slot so older binaries keep reading the blob"
+        );
+
+        let green: AuctionPlanConfig = serde_json::from_value(serde_json::json!({
+            "timeout_ms": 1000,
+            "mtls_slot": "green",
+        }))
+        .expect("should parse mtls_slot = green");
+        assert_eq!(green.mtls_slot, MtlsSlot::Green);
+        assert_eq!(
+            serde_json::to_value(&green).expect("should serialize")["mtls_slot"],
+            "green",
+            "should publish a non-default slot"
+        );
+        assert!(
+            serde_json::from_value::<AuctionPlanConfig>(serde_json::json!({
+                "timeout_ms": 1000,
+                "mtls_slot": "purple",
+            }))
+            .is_err(),
+            "should reject an unknown slot"
+        );
+    }
+
+    #[test]
+    fn mtls_requires_an_https_endpoint() {
+        for (endpoint, allow_insecure_http) in [
+            ("http://bids.example.com:8000/bid", true),
+            ("http://127.0.0.1:8080/bid", false),
+        ] {
+            let mut raw_provider = mtls_provider(endpoint);
+            raw_provider.allow_insecure_http = allow_insecure_http;
+            let error =
+                AuctionPlan::compile(config(BTreeMap::from([(id("secured"), raw_provider)])))
+                    .expect_err("should reject mtls over plain HTTP");
+            assert!(
+                error
+                    .to_string()
+                    .contains("provider `secured` sets mtls but its endpoint is not https"),
+                "should name the provider and the HTTPS rule for {endpoint}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn fastly_backend_bound_counts_mtls_as_its_own_backend() {
+        // Port 9000 is left to the mtls provider and its plain twin.
+        let mut providers = plan_with_providers(distinct_tuples(160).skip(1))
+            .providers()
+            .iter()
+            .map(|compiled| {
+                let mut raw_provider = provider("standard");
+                raw_provider.endpoint = compiled.endpoint.as_str().to_string();
+                raw_provider.timeout_ms = Some(compiled.timeout_ms);
+                (compiled.id.clone(), raw_provider)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let shared = "https://bid.example:9000/openrtb";
+        let mut secured = mtls_provider(shared);
+        secured.timeout_ms = Some(1000);
+        providers.insert(id("secured"), secured);
+        let plan =
+            AuctionPlan::compile(config(providers.clone())).expect("should compile 160 providers");
+        validate_fastly_backend_bound(&plan)
+            .expect("should fit 159 plain tuples and one mtls tuple");
+
+        let mut plain_twin = provider("standard");
+        plain_twin.endpoint = "https://bid.example:9000/other-path".to_string();
+        plain_twin.timeout_ms = Some(1000);
+        providers.insert(id("twin"), plain_twin);
+        let error = validate_fastly_backend_bound(
+            &AuctionPlan::compile(config(providers)).expect("should compile 161 providers"),
+        )
+        .expect_err("should count mtls and plain providers on one origin as two backends");
+        assert!(
+            error.to_string().contains("161"),
+            "should count the mtls tuple apart from the plain one: {error}"
+        );
+    }
+
+    #[test]
+    fn reject_auction_mtls_names_every_mtls_provider_even_when_disabled() {
+        let plain = AuctionPlan::compile(config(BTreeMap::from([(
+            id("plain"),
+            provider("standard"),
+        )])))
+        .expect("should compile a plain provider");
+        reject_auction_mtls(&plain, "Example").expect("should accept a plan without mtls");
+
+        let secured = AuctionPlan::compile(config(BTreeMap::from([
+            (id("alpha"), mtls_provider("https://alpha.example/bid")),
+            (id("bravo"), mtls_provider("https://bravo.example/bid")),
+            (id("plain"), provider("standard")),
+        ])))
+        .expect("should compile mtls providers");
+        for plan in [secured.clone(), secured.with_enabled(false)] {
+            let error = reject_auction_mtls(&plan, "Example")
+                .expect_err("should reject mtls providers whether or not the auction is enabled");
+            assert!(
+                error.to_string().contains(
+                    "auction providers `alpha`, `bravo` set mtls, but the Example adapter cannot present client certificates"
+                ),
+                "should name every mtls provider and the adapter: {error}"
+            );
+        }
     }
 
     #[test]

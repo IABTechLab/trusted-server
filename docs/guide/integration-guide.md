@@ -209,11 +209,12 @@ available before template lookup, so requested EOF work cannot be skipped by a
 processed cache hit. The factory and session share request-local
 `IntegrationDocumentState` with the existing parser hooks.
 
-A non-retaining session can make a KV lookup at EOF and append a fixed footer.
+A non-retaining session can make a config-store lookup at EOF and append a
+fixed footer.
 
-::: warning Do not copy the KV lookup to Fastly
-The generic KV interface has no hard timeout, and Fastly installs no cooperative
-timer, so an unbounded KV call can hold the response indefinitely. The example
+::: warning Do not copy the lookup to Fastly
+The config-store interface has no hard timeout, and Fastly installs no cooperative
+timer, so an unbounded lookup can hold the response indefinitely. The example
 skips the lookup when `input.deadline.has_cooperative_timer()` is false. On
 Fastly, use an HTTP lookup instead. Give it a constant `timeout` and a request
 deadline at
@@ -229,12 +230,13 @@ use std::io;
 use trusted_server_core::integrations::{
     IntegrationHtmlStreamContext, IntegrationHtmlStreamProcessorFactory,
 };
+use trusted_server_core::platform::StoreName;
 use trusted_server_core::streaming_processor::StreamProcessor;
 use trusted_server_core::streaming_processor::finish::{
     StreamFinish, StreamFinishError, StreamFinishInput,
 };
 
-/// Append a fixed footer when an example KV key is present.
+/// Append a fixed footer when an example config value turns it on.
 pub struct ExampleFooterProcessor;
 
 /// Create a request-local footer processor with matching EOF capability.
@@ -271,13 +273,12 @@ impl StreamProcessor for ExampleFooterProcessor {
             if !input.deadline.has_cooperative_timer() {
                 return Ok(StreamFinish::Unchanged);
             }
+            // A missing store or key leaves the page unchanged.
             let enabled = input
                 .services
-                .kv_store()
-                .get_bytes("example:footer")
-                .await
-                .map_err(|_| Report::new(StreamFinishError::Unavailable))?
-                .is_some();
+                .config_store()
+                .get(&StoreName::from("example_footer"), "enabled")
+                .is_ok_and(|value| value == "true");
             if !enabled {
                 return Ok(StreamFinish::Unchanged);
             }
@@ -294,11 +295,12 @@ impl StreamProcessor for ExampleFooterProcessor {
 The factory and session both return `true` from `requires_async_finish()` for
 their entire lifetimes. Their capabilities must match; a mismatch fails the request.
 Leave `buffer_output_until_eof()` at its default `false` for this append
-operation. KV must be available on the runtime; unavailable lookup falls back to
-the synchronous tail. Fastly consumers must use host operations with independently
-bounded latency. An HTTP lookup keeps a constant `timeout` and adds a request deadline
-at the remaining budget; this generic KV interface does not provide a hard timeout.
-Checking the remaining budget alone cannot interrupt a blocking KV call.
+operation. The example reads a config store, which every adapter provides; there
+is no generic runtime KV store, so `services.kv_store()` answers
+`KvError::Unavailable` everywhere. Fastly consumers must use host operations with
+independently bounded latency. An HTTP lookup keeps a constant `timeout` and adds a
+request deadline at the remaining budget; a config-store read has no hard timeout of
+its own. Checking the remaining budget alone cannot interrupt a blocking read.
 
 Operators must explicitly accept the possible delivery cost:
 

@@ -33,6 +33,8 @@ jobs:
       - name: Check Cloudflare smoke tool selection
         if: matrix.adapter == 'cloudflare'
         run: node --test scripts/smoke-cloudflare.test.mjs
+      - name: Check runtime-store harness cleanup
+        run: node --test scripts/test-runtime-stores.test.mjs
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
@@ -57,6 +59,22 @@ jobs:
             cargo clippy --locked -p trusted-server-adapter-cloudflare --example deadline-runtime --target wasm32-unknown-unknown --features cloudflare -- -D warnings
           else
             cargo clippy --locked -p trusted-server-adapter-spin --example deadline-runtime --target wasm32-wasip1 --features spin -- -D warnings
+          fi
+      - name: Build actual request-store fixture
+        shell: bash
+        run: |
+          if [ "${{ matrix.adapter }}" = cloudflare ]; then
+            cargo build --locked -p trusted-server-adapter-cloudflare --example store-runtime --target wasm32-unknown-unknown --features cloudflare
+          else
+            cargo build --locked -p trusted-server-adapter-spin --example store-runtime --target wasm32-wasip1 --features spin
+          fi
+      - name: Lint request-store fixture
+        shell: bash
+        run: |
+          if [ "${{ matrix.adapter }}" = cloudflare ]; then
+            cargo clippy --locked -p trusted-server-adapter-cloudflare --example store-runtime --target wasm32-unknown-unknown --features cloudflare -- -D warnings
+          else
+            cargo clippy --locked -p trusted-server-adapter-spin --example store-runtime --target wasm32-wasip1 --features spin -- -D warnings
           fi
       - name: Install local Cloudflare tools
         if: matrix.adapter == 'cloudflare'
@@ -93,4 +111,14 @@ jobs:
             node scripts/test-worker-auction-deadlines.mjs cloudflare --runtime "$(command -v wrangler)"
           else
             node scripts/test-worker-auction-deadlines.mjs spin --runtime "$(command -v spin)"
+          fi
+      - name: Exercise actual request stores
+        shell: bash
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          if [ "${{ matrix.adapter }}" = cloudflare ]; then
+            node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)"
+          else
+            node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"
           fi

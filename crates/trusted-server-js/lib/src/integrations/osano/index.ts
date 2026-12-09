@@ -1,4 +1,5 @@
 import { log } from '../../core/log';
+import { isApplicableGppSection } from '../../shared/gpp_capture';
 
 const MARKER_COOKIE_NAME = '_ts_consent_src';
 const MARKER_COOKIE_VALUE = 'osano';
@@ -164,7 +165,7 @@ function shouldWriteGppSid(
   return (
     Array.isArray(applicableSections) &&
     applicableSections.length > 0 &&
-    !applicableSections.includes(-1)
+    applicableSections.every(isApplicableGppSection)
   );
 }
 
