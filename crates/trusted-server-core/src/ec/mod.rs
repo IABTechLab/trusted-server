@@ -8,7 +8,8 @@
 //!
 //! 2. **Generate** — [`EcContext::generate_if_needed`] creates a new EC ID
 //!    when none exists and consent allows it. This is called only for
-//!    publisher navigations — never in integration proxies or read-only
+//!    publisher navigations or admitted EC POSTs — never in integration
+//!    proxies or read-only
 //!    endpoints like `/_ts/api/v1/identify`. The new row is written by the
 //!    navigation's single page-load write in finalize ([`page_load`]).
 //!
@@ -43,6 +44,7 @@ pub mod after_response;
 pub mod app;
 pub mod batch_sync;
 pub mod consent;
+pub mod consent_update;
 pub mod cookies;
 pub mod coordinator;
 pub mod device;
@@ -51,6 +53,7 @@ pub mod eids;
 pub mod finalize;
 pub mod generation;
 pub mod identify;
+mod ja4_family;
 pub mod kv;
 pub mod kv_backend;
 pub mod kv_types;
@@ -59,9 +62,12 @@ pub mod page_load;
 pub mod partner;
 pub mod prebid_eids;
 pub mod provider;
+pub mod provider_defaults;
 pub mod rate_limiter;
+pub mod record_backend;
 pub mod registry;
 pub mod sharedid;
+pub mod storage;
 pub mod write_plan;
 
 /// Characters of an identifier kept when redacting it for a log.
@@ -108,7 +114,8 @@ use self::page_load::{AfterResponseWrite, NavigationPermit};
 /// pre-route filters allow dispatch. The shared page-bids handler classifies an
 /// admitted SPA navigation. Only a publisher navigation holding a
 /// [`NavigationPermit`] persists the cookies; `Auction` and `PageBids` read them
-/// for bidders only. Challenged or blocked requests remain unclassified.
+/// for bidders only. `Auction` also saves the EIDs its request body carried to
+/// a live row, filling missing partner UIDs. Challenged or blocked requests remain unclassified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum EidSyncSource {
     /// Publisher top-level document navigation.
@@ -209,7 +216,7 @@ fn find_cookie_in_any_field(req: &Request<EdgeBody>, name: &str) -> Option<Strin
     req.headers()
         .get_all(http::header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .filter_map(crate::cookies::cookie_field_text)
         .flat_map(cookie::Cookie::split_parse)
         .filter_map(Result::ok)
         .find(|cookie| cookie.name() == name)
@@ -315,7 +322,8 @@ pub struct EcContext {
     client_ip: Option<String>,
     /// Geo information captured pre-routing for downstream KV writes.
     geo_info: Option<GeoInfo>,
-    /// Device signals derived from TLS/H2/UA in the adapter layer.
+    /// Device signals the shared identity app derives from the User-Agent,
+    /// `EdgeZero`'s ingress JA4 and the HTTP/2 fingerprint.
     /// Set via [`EcContext::set_device_signals`] before
     /// [`EcContext::generate_if_needed`] is called.
     device_signals: Option<DeviceSignals>,
@@ -323,11 +331,9 @@ pub struct EcContext {
     kv_snapshot: EcKvSnapshot,
     /// Whether this request may rotate an orphaned EC identity.
     recovery_eligible: bool,
-    /// EIDs the route resolved from the current request: the `/auction` JSON
-    /// body, or the `ts-eids` cookie when the body carried none. Carried to
-    /// response finalization so KV ingestion can use the full set the client
-    /// sent instead of being limited to whatever fits in the size-capped
-    /// `ts-eids` cookie.
+    /// Request-local EIDs finalization would ingest beside the `ts-eids`
+    /// cookie. No production route sets them: `/auction` saves its body EIDs
+    /// in the shared endpoint, so only tests supply them.
     client_eids: Option<Vec<Eid>>,
     /// Whether the request carried the retired pull-sync marker cookie.
     pull_marker_present: bool,
@@ -347,6 +353,11 @@ pub struct EcContext {
     /// Sources of identity providers whose first-party cookies on this
     /// request record an opt-out; their IDs never leave the server for it.
     cookie_opted_out_sources: Vec<String>,
+    /// The `SharedID` this response leaves the reader with, when SID-2 and
+    /// SID-6 allow it, as decided by the `SharedID` write-back.
+    kept_sharedid: Option<String>,
+    /// Whether Prebid opts this request out of all partner identity delivery.
+    partner_ids_opted_out: bool,
 }
 
 impl EcContext {
@@ -435,6 +446,8 @@ impl EcContext {
             lookup_results: LookupResults::default(),
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
+            kept_sharedid: None,
+            partner_ids_opted_out: sharedid::prebid_user_ids_opted_out(req),
         })
     }
 
@@ -445,7 +458,9 @@ impl EcContext {
     ///
     /// Never writes KV. When `kv` is available, the new row is held as the
     /// pending entry and created by the navigation's single page-load write
-    /// in finalize; the EC is issued only if that write succeeds.
+    /// in finalize, which retries an ID collision with a fresh ID (see
+    /// [`KvIdentityGraph::commit_page_load_create`]); the EC is issued only if
+    /// that write succeeds.
     ///
     /// If an EC ID already exists (from the request), this is a no-op.
     /// If consent does not permit EC creation, this is a no-op.
@@ -493,7 +508,7 @@ impl EcContext {
 
         if kv.is_some() {
             // The row is created by the navigation's single page-load write in
-            // finalize; a collision there leaves this EC unissued.
+            // finalize, which retries an ID collision with a fresh ID.
             self.pending_entry = Some(Box::new(entry));
             self.kv_snapshot = EcKvSnapshot::Missing {
                 ec_id: ec_id.clone(),
@@ -544,11 +559,14 @@ impl EcContext {
         &mut self.consent
     }
 
-    /// Sets the device signals derived from the adapter layer.
+    /// Sets the request's device signals.
     ///
     /// Must be called before [`generate_if_needed`] so that new entries
-    /// include the [`KvDevice`] record. The adapter derives these from
-    /// `req.get_tls_ja4()`, `req.get_client_h2_fingerprint()`, and UA.
+    /// include the [`KvDevice`] record. [`IdentityApp::read_request`] derives
+    /// them from the User-Agent, the JA4 `EdgeZero`'s request ingress
+    /// captured (`ctx.ja4()`) and the platform's HTTP/2 fingerprint.
+    ///
+    /// [`IdentityApp::read_request`]: app::IdentityApp::read_request
     ///
     /// [`KvDevice`]: super::kv_types::KvDevice
     /// [`generate_if_needed`]: Self::generate_if_needed
@@ -607,8 +625,8 @@ impl EcContext {
         self.recovery_eligible
     }
 
-    /// Records the current request's own EIDs (e.g. an `/auction` body) for
-    /// use by response finalization's KV ingestion.
+    /// Test helper: records request-local EIDs for finalization to ingest.
+    #[cfg(test)]
     pub(crate) fn set_client_eids(&mut self, eids: Vec<Eid>) {
         self.client_eids = Some(eids);
     }
@@ -622,13 +640,21 @@ impl EcContext {
         self.cookie_opted_out_sources = sources;
     }
 
-    /// Whether a provider's cookies on this request record an opt-out for
-    /// `source`.
+    /// Whether request cookies opt out of `source`, including Prebid's global
+    /// user-ID marker independently of configured providers.
     #[must_use]
     pub fn source_opted_out_in_cookies(&self, source: &str) -> bool {
-        self.cookie_opted_out_sources
-            .iter()
-            .any(|opted_out| opted_out.eq_ignore_ascii_case(source))
+        self.partner_ids_opted_out
+            || self
+                .cookie_opted_out_sources
+                .iter()
+                .any(|opted_out| opted_out.eq_ignore_ascii_case(source))
+    }
+
+    /// Whether Prebid opts this request out of every partner ID.
+    #[must_use]
+    pub(crate) fn partner_ids_opted_out(&self) -> bool {
+        self.partner_ids_opted_out
     }
 
     /// Returns the current request's own EIDs, if the route captured any.
@@ -655,6 +681,17 @@ impl EcContext {
         self.mirror_cookie.as_deref()
     }
 
+    /// The `SharedID` this response leaves the reader with, when the
+    /// `SharedID` write-back ran and SID-2 and SID-6 allow it.
+    #[must_use]
+    pub(crate) fn kept_sharedid(&self) -> Option<&str> {
+        self.kept_sharedid.as_deref()
+    }
+
+    pub(crate) fn set_kept_sharedid(&mut self, sharedid: Option<String>) {
+        self.kept_sharedid = sharedid;
+    }
+
     /// Sets the mirror cookie the request carried, for tests.
     #[cfg(test)]
     pub(crate) fn set_mirror_cookie_for_test(&mut self, value: Option<&str>) {
@@ -673,6 +710,9 @@ impl EcContext {
     }
 
     /// Whether this request still holds its page-load write permit.
+    ///
+    /// Adapters use this shared decision to dispatch page providers and permit
+    /// orphan recovery before response finalization consumes the permit.
     #[must_use]
     pub fn has_navigation_permit(&self) -> bool {
         self.navigation_permit.0.is_some()
@@ -686,6 +726,14 @@ impl EcContext {
     /// Stores the after-response permit confirmed with the navigation permit.
     pub(crate) fn set_after_response_permit(&mut self, permit: AfterResponseWrite) {
         self.after_response_permit = AfterResponsePermitSlot(Some(permit));
+    }
+
+    /// Whether finalize left a follow-up write permit for after-response work.
+    ///
+    /// A check only: the permit stays in place for the runner that takes it.
+    #[must_use]
+    pub fn has_after_response_permit(&self) -> bool {
+        self.after_response_permit.0.is_some()
     }
 
     /// Takes the after-response permit; returns `None` when finalize did not
@@ -708,6 +756,13 @@ impl EcContext {
     /// Provider lookup results collected for this navigation.
     pub(crate) fn lookup_results(&self) -> &LookupResults {
         &self.lookup_results
+    }
+
+    /// Whether provider lookup results were collected, for adapter tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn has_lookup_results_for_test(&self) -> bool {
+        !self.lookup_results.is_empty()
     }
 
     /// Takes the row built by [`Self::generate_if_needed`].
@@ -785,6 +840,8 @@ impl EcContext {
             lookup_results: LookupResults::default(),
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
+            kept_sharedid: None,
+            partner_ids_opted_out: false,
         }
     }
 
@@ -816,6 +873,8 @@ impl EcContext {
             lookup_results: LookupResults::default(),
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
+            kept_sharedid: None,
+            partner_ids_opted_out: false,
         }
     }
 
@@ -850,6 +909,8 @@ impl EcContext {
             lookup_results: LookupResults::default(),
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
+            kept_sharedid: None,
+            partner_ids_opted_out: false,
         }
     }
 }
@@ -1147,6 +1208,29 @@ mod tests {
             ec.pull_marker_present(),
             "should detect the retired pull marker in a later Cookie field"
         );
+    }
+
+    #[test]
+    fn prebid_user_id_optout_withholds_every_source_without_a_provider() {
+        let settings = create_test_settings();
+        let mut req = Request::builder()
+            .header(http::header::COOKIE, "unrelated=present")
+            .body(EdgeBody::empty())
+            .expect("should build request");
+        req.headers_mut().append(
+            http::header::COOKIE,
+            "_pbjs_id_optout="
+                .parse()
+                .expect("should add empty marker in later field"),
+        );
+        let context = EcContext::read_from_request(&settings, &req, &noop_services())
+            .expect("should read request identity");
+        for source in ["pubcid.org", "sharedid.org", "other.example.com"] {
+            assert!(
+                context.source_opted_out_in_cookies(source),
+                "should withhold {source} under global opt-out"
+            );
+        }
     }
 
     #[test]

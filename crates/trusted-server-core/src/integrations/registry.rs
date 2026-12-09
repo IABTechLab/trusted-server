@@ -600,6 +600,37 @@ pub trait IntegrationHeadInjector: Send + Sync {
     /// Return HTML snippets to insert at the start of `<head>`.
     fn head_inserts(&self, ctx: &IntegrationHtmlContext<'_>) -> Vec<String>;
 
+    /// Returns head snippets with the page's EC consent-reporting eligibility.
+    ///
+    /// Reporting needs a mounted record-backed route and no other enabled
+    /// consent writer. Integrations that do not report consent retain their
+    /// ordinary snippets.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let inserts = injector.head_inserts_with_ec_route(&context, true);
+    /// ```
+    fn head_inserts_with_ec_route(
+        &self,
+        ctx: &IntegrationHtmlContext<'_>,
+        _ec_route_available: bool,
+    ) -> Vec<String> {
+        self.head_inserts(ctx)
+    }
+
+    /// Returns page snippets for a record-backed EC route and the selected consent writer.
+    ///
+    /// A read-only cookie refresh can run even when another integration owns consent POSTs.
+    fn head_inserts_with_identity_routes(
+        &self,
+        ctx: &IntegrationHtmlContext<'_>,
+        _can_read: bool,
+        can_report: bool,
+    ) -> Vec<String> {
+        self.head_inserts_with_ec_route(ctx, can_report)
+    }
+
     /// Return attributes to add to the publisher TSJS bundle tag.
     fn tsjs_script_tag_attributes(&self) -> Vec<(&'static str, &'static str)> {
         Vec::new()
@@ -798,9 +829,32 @@ pub struct ProxyDispatchInput<'a> {
 pub struct IntegrationRegistry {
     inner: Arc<IntegrationRegistryInner>,
     plan: Option<Arc<AuctionPlan>>,
+    /// Whether this deployment has an EC identity graph (record store).
+    ///
+    /// A deployment capability, not a per-request signal, so documents stored
+    /// as shared templates carry the same answer for every reader. It enables
+    /// both browser consent writers: Sourcepoint sync and the Prebid EC route.
+    identity_graph_available: bool,
 }
 
 impl IntegrationRegistry {
+    /// Records whether the adapter supplied an EC identity graph.
+    ///
+    /// Integrations that depend on server-side identity persistence read this
+    /// instead of an operator setting. Adapters set it from their identity
+    /// app, so it follows the record store wherever one is wired.
+    #[must_use]
+    pub fn with_identity_graph_available(mut self, available: bool) -> Self {
+        self.identity_graph_available = available;
+        self
+    }
+
+    /// Returns whether this deployment has an EC identity graph.
+    #[must_use]
+    pub fn identity_graph_available(&self) -> bool {
+        self.identity_graph_available
+    }
+
     /// Build a registry and auction plan from the provided settings for tests.
     ///
     /// Runtime adapters should compile one plan and pass it to [`Self::with_plan`].
@@ -928,6 +982,7 @@ impl IntegrationRegistry {
         let registry = Self {
             inner: Arc::new(inner),
             plan: Some(plan),
+            identity_graph_available: false,
         };
         registry.ensure_async_html_finish_allowed(settings)?;
         Ok(registry)
@@ -1158,6 +1213,7 @@ impl IntegrationRegistry {
                 ..Default::default()
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1165,8 +1221,16 @@ impl IntegrationRegistry {
     #[must_use]
     pub fn head_inserts(&self, ctx: &IntegrationHtmlContext<'_>) -> Vec<String> {
         let mut inserts = Vec::new();
+        // Sourcepoint owns consent synchronization even when SDK rewriting is off.
+        // Keep one server-selected writer rather than racing independent queues.
+        let ec_reporting_available =
+            self.identity_graph_available && !self.integration_enabled("sourcepoint");
         for injector in &self.inner.head_injectors {
-            let mut next = injector.head_inserts(ctx);
+            let mut next = injector.head_inserts_with_identity_routes(
+                ctx,
+                self.identity_graph_available,
+                ec_reporting_available,
+            );
             if !next.is_empty() {
                 inserts.append(&mut next);
             }
@@ -1319,6 +1383,7 @@ impl IntegrationRegistry {
         Self {
             inner: Arc::new(IntegrationRegistryInner::default()),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1348,6 +1413,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1378,6 +1444,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1404,6 +1471,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 
@@ -1470,6 +1538,7 @@ impl IntegrationRegistry {
                 disabled_js_ids: Vec::new(),
             }),
             plan: None,
+            identity_graph_available: false,
         }
     }
 }
