@@ -393,7 +393,11 @@ mod tests {
         .expect("should build registry");
         for source in owned {
             assert!(
-                registry.mark_provider_owned(source, None),
+                registry.mark_provider_owned(
+                    source,
+                    crate::ec::eid_types::ProviderId::new("example-provider"),
+                    None
+                ),
                 "should mark {source}"
             );
         }

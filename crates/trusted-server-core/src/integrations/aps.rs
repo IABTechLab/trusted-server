@@ -1025,11 +1025,7 @@ impl ApsAuctionProvider {
             gdpr: Some(consent.gdpr_applies),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext
-                .gpp_sid
-                .as_ref()
-                .map(|ids| ids.iter().map(|id| i32::from(*id)).collect())
-                .unwrap_or_default(),
+            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
             ext: ext.to_ext(),
         })
     }
@@ -1930,6 +1926,7 @@ pub fn register(
                 "aps".parse().expect("should parse APS provider ID"),
                 ProviderConfig {
                     allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "aps".to_string(),
                     endpoint: default_endpoint(),
@@ -3127,6 +3124,7 @@ mod tests {
                 "aps".parse().expect("should parse APS provider ID"),
                 ProviderConfig {
                     allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "aps".to_string(),
                     endpoint: default_endpoint(),

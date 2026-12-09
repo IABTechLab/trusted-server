@@ -1,10 +1,15 @@
-//! Thread-local capture of warn and error records behind the single process-wide test logger.
+//! Thread-local log capture behind the single process-wide test logger.
+//!
+//! [`LogCapture`] records warn and error records. [`RecordCapture`] records every
+//! record from `debug` to `error`, so a test can assert both what a code path logs
+//! and that it logs nothing at a given level.
 
 use std::cell::RefCell;
 use std::sync::Once;
 
 thread_local! {
-    static RECORDS: RefCell<Option<Vec<CapturedLog>>> = const { RefCell::new(None) };
+    static WARN_AND_ERROR: RefCell<Option<Vec<CapturedLog>>> = const { RefCell::new(None) };
+    static RECORDS: RefCell<Option<Vec<CapturedRecord>>> = const { RefCell::new(None) };
 }
 
 /// One warn or error record a [`LogCapture`] recorded.
@@ -17,16 +22,28 @@ pub struct CapturedLog {
     pub message: String,
 }
 
+/// One record a [`RecordCapture`] recorded, at any level from `debug` to `error`.
+#[derive(Debug)]
+pub struct CapturedRecord {
+    /// Level of the record.
+    pub level: log::Level,
+    /// Rendered log message.
+    pub message: String,
+}
+
 struct TestLogger;
 
 impl log::Log for TestLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Warn
+        metadata.level() <= log::Level::Debug
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            RECORDS.with(|records| {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        if record.level() <= log::Level::Warn {
+            WARN_AND_ERROR.with(|records| {
                 if let Some(records) = records.borrow_mut().as_mut() {
                     records.push(CapturedLog {
                         level: record.level(),
@@ -36,9 +53,26 @@ impl log::Log for TestLogger {
                 }
             });
         }
+        RECORDS.with(|records| {
+            if let Some(records) = records.borrow_mut().as_mut() {
+                records.push(CapturedRecord {
+                    level: record.level(),
+                    message: record.args().to_string(),
+                });
+            }
+        });
     }
 
     fn flush(&self) {}
+}
+
+fn install_test_logger() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        log::set_logger(&TestLogger).expect("should install the shared test logger");
+        // Leave the level enabled: restoring it races captures on other threads.
+        log::set_max_level(log::LevelFilter::Debug);
+    });
 }
 
 /// Records the warn and error records logged on the current thread until it is dropped.
@@ -48,9 +82,9 @@ impl log::Log for TestLogger {
 /// such as that nothing was logged or that no record carries a secret, reads
 /// [`LogCapture::take_all`] and checks each record's level itself.
 ///
-/// The first capture installs one process-wide logger that keeps only warn and error
-/// records, so a test binary that installs another logger cannot use it. Captures do not
-/// nest.
+/// The first capture installs one process-wide logger, so a test binary that installs
+/// another logger cannot use it. A [`LogCapture`] keeps only warn and error records.
+/// Captures of the same kind do not nest.
 pub struct LogCapture;
 
 impl LogCapture {
@@ -62,13 +96,8 @@ impl LogCapture {
     /// thread.
     #[must_use]
     pub fn start() -> Self {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            log::set_logger(&TestLogger).expect("should install the shared test logger");
-            // Leave the level enabled: restoring it races captures on other threads.
-            log::set_max_level(log::LevelFilter::Warn);
-        });
-        RECORDS.with(|records| {
+        install_test_logger();
+        WARN_AND_ERROR.with(|records| {
             assert!(records.borrow().is_none(), "should not nest log captures");
             *records.borrow_mut() = Some(Vec::new());
         });
@@ -96,7 +125,7 @@ impl LogCapture {
     /// Panics if the capture is no longer active on this thread.
     #[must_use]
     pub fn take_all(&self) -> Vec<CapturedLog> {
-        RECORDS.with(|records| {
+        WARN_AND_ERROR.with(|records| {
             std::mem::take(
                 records
                     .borrow_mut()
@@ -108,6 +137,53 @@ impl LogCapture {
 }
 
 impl Drop for LogCapture {
+    fn drop(&mut self) {
+        WARN_AND_ERROR.with(|records| *records.borrow_mut() = None);
+    }
+}
+
+/// Captures every `debug` to `error` record logged on this thread while it lives.
+pub struct RecordCapture;
+
+impl RecordCapture {
+    /// Starts capturing every `debug` to `error` record logged on this thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another logger is already installed or a record capture is already
+    /// active on this thread.
+    #[must_use]
+    pub fn start() -> Self {
+        install_test_logger();
+        RECORDS.with(|records| {
+            assert!(
+                records.borrow().is_none(),
+                "should not nest record captures"
+            );
+            *records.borrow_mut() = Some(Vec::new());
+        });
+        Self
+    }
+
+    /// Returns the records captured since the start or the last take.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the capture is no longer active on this thread.
+    #[must_use]
+    pub fn take(&self) -> Vec<CapturedRecord> {
+        RECORDS.with(|records| {
+            std::mem::take(
+                records
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("should have an active record capture"),
+            )
+        })
+    }
+}
+
+impl Drop for RecordCapture {
     fn drop(&mut self) {
         RECORDS.with(|records| *records.borrow_mut() = None);
     }
@@ -152,6 +228,19 @@ mod tests {
         assert!(
             capture.take_all().is_empty(),
             "should drain the records on each take"
+        );
+    }
+
+    #[test]
+    fn log_capture_ignores_debug_records() {
+        let capture = LogCapture::start();
+
+        log::debug!("example debug");
+        log::info!("example info");
+
+        assert!(
+            capture.take_all().is_empty(),
+            "should keep only warn and error records"
         );
     }
 }
