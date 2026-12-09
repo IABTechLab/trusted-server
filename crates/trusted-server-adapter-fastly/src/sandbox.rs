@@ -501,6 +501,7 @@ mod tests {
 
             [ec]
             passphrase = "test-secret-key-32-bytes-minimum"
+            ec_store = "trusted_server_kv"
             "#,
         )
         .expect("should parse sandbox test settings")
@@ -724,6 +725,72 @@ mod tests {
     }
 
     #[test]
+    fn probes_preserve_lazy_initialization_retry_and_reuse() {
+        let mut sandbox = Sandbox::default();
+        let request = fastly::Request::get("https://example.com/health");
+        assert!(
+            crate::health_response(&request).is_some(),
+            "should answer liveness before initialization"
+        );
+        assert_eq!(
+            sandbox.initialization_attempts(),
+            0,
+            "should leave liveness independent of initialization"
+        );
+
+        let result = crate::initialize_dispatch(
+            &mut sandbox,
+            &edgezero_core::http::Method::GET,
+            "/ready",
+            || {
+                Err(edgezero_core::error::EdgeError::service_unavailable(
+                    "fictional startup failure",
+                ))
+            },
+        );
+        let crate::ApplicationDispatch::Operational(response) = result else {
+            panic!("should return failed readiness");
+        };
+        assert_eq!(
+            response.status().as_u16(),
+            503,
+            "should reflect initialization failure"
+        );
+        assert!(
+            sandbox.state().is_none(),
+            "should discard failed construction"
+        );
+
+        for attempt in 0..2 {
+            let result = crate::initialize_dispatch(
+                &mut sandbox,
+                &edgezero_core::http::Method::GET,
+                "/ready",
+                || {
+                    assert_eq!(
+                        attempt, 0,
+                        "should reuse successful application on later readiness"
+                    );
+                    Ok(test_retained())
+                },
+            );
+            let crate::ApplicationDispatch::Operational(response) = result else {
+                panic!("should return readiness");
+            };
+            assert_eq!(
+                response.status().as_u16(),
+                200,
+                "should report recovered readiness"
+            );
+        }
+        assert_eq!(
+            sandbox.initialization_attempts(),
+            2,
+            "should attempt one failure and one success, then reuse"
+        );
+    }
+
+    #[test]
     fn a_sandbox_starts_with_no_retained_application() {
         let sandbox = Sandbox::default();
 
@@ -769,6 +836,39 @@ mod tests {
             sandbox.initialization_attempts(),
             1,
             "the framework counter should agree"
+        );
+    }
+
+    #[test]
+    fn a_retained_application_shares_its_identity_state_across_requests() {
+        let mut sandbox = Sandbox::default();
+        sandbox
+            .initialize(|| Ok::<_, &str>(test_retained()))
+            .expect("should build the first request");
+        let first = Arc::clone(
+            &sandbox
+                .state()
+                .expect("should retain the first build")
+                .state
+                .identity,
+        );
+
+        sandbox
+            .initialize(|| -> Result<RetainedApp, &str> {
+                panic!("the second request must not rebuild a retained application")
+            })
+            .expect("should reuse the retained application");
+        let second = Arc::clone(
+            &sandbox
+                .state()
+                .expect("should keep the retained build")
+                .state
+                .identity,
+        );
+
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "should share one identity app, and so one partner registry and record store, across requests"
         );
     }
 
