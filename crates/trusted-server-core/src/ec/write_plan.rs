@@ -19,6 +19,7 @@ use super::kv::PartnerIdUpdate;
 use super::kv_types::{KvEntry, KvPartnerId, MAX_ENTRY_BYTES};
 use super::page_load::{Generation, RowChange};
 use super::registry::PartnerRegistry;
+use super::sharedid::refile_legacy_sharedid;
 
 /// Inputs to [`plan_write`].
 #[derive(Debug, Clone, Copy)]
@@ -29,7 +30,7 @@ pub struct WritePlanInput<'a> {
     pub snapshot: &'a EcKvSnapshot,
     /// The new row when this navigation creates one (new EC or recovery).
     pub new_entry: Option<&'a KvEntry>,
-    /// Browser updates from `ts-eids` and `sharedId`, already reduced by the
+    /// Browser updates from `ts-eids` and the `SharedID` cookie, already reduced by the
     /// ingest rules and consent-gated.
     pub browser_ingest: &'a [PartnerIdUpdate],
     /// Validated provider results.
@@ -67,16 +68,10 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     // Prune first so an expired record frees its slot for browser ingest.
     // Pruning alone never triggers a write; it rides along with a real change.
     let mut entry = base;
-    entry.normalize_provider_expiries();
     entry.prune_unconfigured_owners(&input.registry.providers);
-    for record in entry.ids.values_mut() {
-        record.prune_expired(input.now);
-    }
-    entry.prune_opt_outs(input.now);
-    entry
-        .retry_after
-        .retain(|_, until| *until > input.now.get());
-    entry.ids.retain(|_, record| !record.uid.is_empty());
+    prune_for_write(&mut entry, input.now);
+    // Re-filing a legacy `SharedID` rides along with a real change too.
+    refile_legacy_sharedid(&mut entry, input.registry);
     let pruned = entry.clone();
 
     let lookups_apply = input.lookups.is_for(input.ec_id);
@@ -92,7 +87,6 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
         }
         Vec::new()
     };
-    entry.normalize_provider_expiries();
     let had_change = entry != pruned;
     enforce_size_cap(&mut entry, &pruned, &written, &ingested);
     // The cap may trim the only real change away; trimming alone never writes.
@@ -105,7 +99,20 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     }
 }
 
-/// Fills missing sources from the browser, skipping provider-owned ones.
+/// Prunes `entry` as the planner does before applying a navigation's
+/// changes: drops expired UIDs and opt-outs, then records left empty.
+pub(crate) fn prune_for_write(entry: &mut KvEntry, now: UnixSeconds) {
+    for record in entry.ids.values_mut() {
+        record.prune_expired(now);
+    }
+    entry.prune_opt_outs(now);
+    entry.retry_after.retain(|_, until| *until > now.get());
+    entry.ids.retain(|_, record| !record.uid.is_empty());
+}
+
+/// Fills missing sources from the browser, skipping sources an enabled
+/// configured provider owns. A source owned only by its partner's pull sync
+/// is still filled, as it was before pull sync became a provider.
 ///
 /// Returns the sources it inserted, in insertion order.
 fn apply_browser_ingest(
@@ -217,13 +224,14 @@ fn apply_lookups(
     written
 }
 
-fn serialized_len(entry: &KvEntry) -> usize {
+/// Serialized bytes of `entry`, or `usize::MAX` when it cannot serialize.
+pub(crate) fn serialized_len(entry: &KvEntry) -> usize {
     serde_json::to_vec(entry).map_or(usize::MAX, |bytes| bytes.len())
 }
 
 /// Serialized bytes one `ids` member adds to the row: its record, its
 /// escaped key, the colon and a separating comma.
-fn member_len(source: &str, record: &KvPartnerId) -> usize {
+pub(crate) fn member_len(source: &str, record: &KvPartnerId) -> usize {
     let key = serde_json::to_vec(source).map_or(usize::MAX, |bytes| bytes.len());
     let value = serde_json::to_vec(record).map_or(usize::MAX, |bytes| bytes.len());
     key.saturating_add(value).saturating_add(2)
@@ -397,7 +405,11 @@ mod tests {
         .expect("should build registry");
         for source in owned {
             assert!(
-                registry.mark_provider_owned(source, None),
+                registry.mark_provider_owned(
+                    source,
+                    crate::ec::eid_types::ProviderId::new("example-provider"),
+                    None
+                ),
                 "should mark {source}"
             );
         }
@@ -548,6 +560,84 @@ mod tests {
         assert!(
             plan_write(&input(&snapshot, None, &ingest, &lookups, &registry)).is_none(),
             "should not overwrite an existing browser uid"
+        );
+    }
+
+    fn sharedid_registry() -> PartnerRegistry {
+        PartnerRegistry::from_config(&[
+            partner("browser.example.com"),
+            partner("pubcid.org"),
+            partner("sharedid.org"),
+        ])
+        .expect("should build registry")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_sharedid_is_refiled_under_pubcid_on_the_next_write() {
+        let registry = sharedid_registry();
+        let mut entry = live_entry();
+        entry
+            .ids
+            .insert("sharedid.org".to_owned(), KvPartnerId::single("shared-1"));
+        let snapshot = present(&entry).await;
+        let ingest = [PartnerIdUpdate::new("browser.example.com", "b-1")];
+        let lookups = LookupResults::default();
+
+        let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
+            .expect("should plan an update for the new browser uid");
+
+        let RowChange::Update { entry, .. } = change else {
+            panic!("should update the returning row")
+        };
+        assert!(
+            !entry.ids.contains_key("sharedid.org"),
+            "should drop the legacy SharedID source"
+        );
+        assert_eq!(
+            entry.ids["pubcid.org"].uid, "shared-1",
+            "should re-file the SharedID under pubcid.org"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refiling_alone_plans_no_write() {
+        let registry = sharedid_registry();
+        let mut entry = live_entry();
+        entry
+            .ids
+            .insert("sharedid.org".to_owned(), KvPartnerId::single("shared-1"));
+        let snapshot = present(&entry).await;
+        let lookups = LookupResults::default();
+
+        assert!(
+            plan_write(&input(&snapshot, None, &[], &lookups, &registry)).is_none(),
+            "should wait for a real change before re-filing"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refiled_sharedid_keeps_the_stored_value_over_the_cookie() {
+        let registry = sharedid_registry();
+        let mut entry = live_entry();
+        entry
+            .ids
+            .insert("sharedid.org".to_owned(), KvPartnerId::single("stored"));
+        let snapshot = present(&entry).await;
+        let ingest = [
+            PartnerIdUpdate::new("pubcid.org", "cookie"),
+            PartnerIdUpdate::new("browser.example.com", "b-1"),
+        ];
+        let lookups = LookupResults::default();
+
+        let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
+            .expect("should plan an update");
+
+        let RowChange::Update { entry, .. } = change else {
+            panic!("should update the returning row")
+        };
+        assert_eq!(
+            entry.ids["pubcid.org"].uid, "stored",
+            "should keep the stored SharedID over a different cookie value"
         );
     }
 
@@ -1242,6 +1332,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn browser_ingest_fills_a_source_owned_only_by_pull_sync() {
+        // Arrange: pull sync runs for the source, but no configured provider owns it.
+        let registry = registry(&[]);
+        let snapshot = present(&live_entry()).await;
+        let ingest = ingest_owned();
+        let lookups = failed_lookup(LookupStatus::Skipped(SkipReason::NotDue));
+
+        // Act
+        let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry))
+            .expect("should plan an update");
+
+        // Assert
+        let RowChange::Update { entry, .. } = change else {
+            panic!("should update the existing row")
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "browser-id",
+            "should store the browser UID for a pull-sync source"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

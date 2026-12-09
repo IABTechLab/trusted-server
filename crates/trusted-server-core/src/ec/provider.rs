@@ -120,6 +120,17 @@ pub trait IdentityProvider: Send + Sync {
         false
     }
 
+    /// Whether a live stored UID is kept over any UID a cookie carries.
+    ///
+    /// For a publisher first-party ID such as `SharedID`, the stored value
+    /// wins over a different browser value and the response writes it back.
+    /// When this returns `true`, a cookie UID for a source the row holds a
+    /// live UID for is ignored; a cookie opt-out still wins. The default
+    /// always takes the cookie.
+    fn keeps_stored_uids(&self) -> bool {
+        false
+    }
+
     /// Whether this provider's request carries the EC ID.
     ///
     /// A provider that does not send it may run on the navigation that mints
@@ -181,6 +192,10 @@ impl<P: IdentityProvider + ?Sized> IdentityProvider for Box<P> {
 
     fn keeps_fresher_stored_uids(&self) -> bool {
         (**self).keeps_fresher_stored_uids()
+    }
+
+    fn keeps_stored_uids(&self) -> bool {
+        (**self).keeps_stored_uids()
     }
 
     fn hashed_email_path(&self) -> Option<&HashedEmailPath> {
@@ -299,6 +314,25 @@ impl<'a> RequestCookies<'a> {
     #[must_use]
     pub fn now(&self) -> UnixSeconds {
         self.now
+    }
+
+    /// Returns whether cookie `name` is present, including an empty value.
+    ///
+    /// Presence-only opt-out markers must not use [`Self::get`], which skips
+    /// empty values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::ec::provider::RequestCookies;
+    /// assert!(RequestCookies::new("optout=").contains("optout"));
+    /// ```
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.header
+            .split(';')
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(key, _)| key.trim() == name)
     }
 
     /// Returns the first non-empty value of cookie `name`, undecoded and
@@ -897,11 +931,12 @@ pub(crate) fn parse_sources(
 }
 
 /// Whether `url` is `https` and its host is one of `allowed_domains`,
-/// compared ASCII case-insensitively.
+/// compared ASCII case-insensitively, ignoring a trailing dot on the host.
 #[must_use]
 pub(crate) fn destination_allowed<S: AsRef<str>>(url: &Url, allowed_domains: &[S]) -> bool {
     url.scheme() == "https"
         && url.host_str().is_some_and(|host| {
+            let host = host.strip_suffix('.').unwrap_or(host);
             allowed_domains
                 .iter()
                 .any(|allowed| allowed.as_ref().eq_ignore_ascii_case(host))
@@ -1230,6 +1265,22 @@ mod tests {
             Some(&json!(3)),
             "should keep provider settings"
         );
+    }
+
+    #[test]
+    fn cookie_presence_includes_empty_optout_markers() {
+        for header in ["marker=", "other=1; marker=", "marker=\"\"", "marker=yes"] {
+            assert!(
+                RequestCookies::new(header).contains("marker"),
+                "should detect {header}"
+            );
+        }
+        for header in ["", "other=1", "not_marker=1", "marker"] {
+            assert!(
+                !RequestCookies::new(header).contains("marker"),
+                "should require exact cookie presence: {header}"
+            );
+        }
     }
 
     #[test]

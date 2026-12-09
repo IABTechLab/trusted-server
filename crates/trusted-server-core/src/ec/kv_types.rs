@@ -1,6 +1,6 @@
 //! KV identity graph schema types.
 //!
-//! These types define the JSON schema stored in the Fastly KV Store for the
+//! These types define the JSON schema stored in the EC record store for the
 //! EC identity graph. Each EC ID (`{64hex}.{6alnum}`) maps to a [`KvEntry`]
 //! containing consent state, geo location, and accumulated partner IDs.
 //!
@@ -14,8 +14,8 @@ use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
 use super::eid_types::{
-    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, MatchMethod, ProviderId,
-    RawJson, UidValue, UnixSeconds, optional_exp,
+    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
+    UnixSeconds, optional_exp,
 };
 use super::registry::ConfiguredProviders;
 use crate::consent::ConsentContext;
@@ -231,17 +231,12 @@ impl KvPartnerId {
             .any(|uid| uid.owner() == Some(owner) && uid.refresh_due(now))
     }
 
-    /// Whether this owner has a live UID, respecting the framework cap.
-    pub(crate) fn has_live_uid_for(
-        &self,
-        owner: &ProviderId,
-        created: u64,
-        now: UnixSeconds,
-    ) -> bool {
+    /// Whether this owner has a live UID.
+    pub(crate) fn has_live_uid_for(&self, owner: &ProviderId, now: UnixSeconds) -> bool {
         self.eids
             .iter()
             .flat_map(KvEid::uids)
-            .any(|uid| uid.owner() == Some(owner) && uid.bounded_expiry(created).is_live(now))
+            .any(|uid| uid.owner() == Some(owner) && uid.is_live(now))
     }
 
     /// Filters full-fidelity UIDs without falling back to their stale alias.
@@ -439,10 +434,6 @@ pub struct KvUid {
     ext: Option<RawJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<ProviderId>,
-    /// Acquisition time for the framework lifetime cap. Older rows fall back
-    /// to the row's creation time rather than extending the cap on each read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    acquired_at: Option<UnixSeconds>,
     #[serde(
         default,
         rename = "exp",
@@ -490,31 +481,9 @@ impl KvUid {
             atype,
             ext,
             owner,
-            acquired_at: None,
             expiry,
             refresh: None,
         }
-    }
-
-    /// Records when this provider result was acquired.
-    pub(crate) fn with_acquired_at(mut self, now: UnixSeconds) -> Self {
-        self.acquired_at = Some(now);
-        self
-    }
-
-    /// The effective finite expiry of an owned UID, including legacy rows.
-    pub(crate) fn bounded_expiry(&self, row_created: u64) -> Expiry {
-        if self.owner.is_none() {
-            return self.expiry;
-        }
-        let maximum = self
-            .acquired_at
-            .unwrap_or(UnixSeconds::new(row_created))
-            .saturating_add_secs(MAX_EXPIRY_SECS);
-        Expiry::At(match self.expiry {
-            Expiry::Never => maximum,
-            Expiry::At(at) => at.min(maximum),
-        })
     }
 
     /// Attaches the owning provider's private refresh state.
@@ -672,8 +641,8 @@ pub struct KvNetwork {
 
 /// Compact metadata stored alongside the KV entry body.
 ///
-/// Fastly KV metadata is limited to 2048 bytes and can be read without
-/// streaming the full body. Used by batch sync for fast consent checks.
+/// Kept small so it fits stores that bound metadata, such as Fastly KV at
+/// 2048 bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KvMetadata {
     /// Mirrors [`KvConsent::ok`] — `false` means tombstone.
@@ -739,17 +708,6 @@ pub(crate) fn validated_stored_domain(domain: &str) -> Option<String> {
 }
 
 impl KvEntry {
-    /// Applies a stable lifetime bound to provider-written UIDs on read.
-    pub(crate) fn normalize_provider_expiries(&mut self) {
-        for record in self.ids.values_mut() {
-            for eid in &mut record.eids {
-                for uid in &mut eid.uids {
-                    uid.expiry = uid.bounded_expiry(self.created);
-                }
-            }
-        }
-    }
-
     /// Removes UIDs whose recorded owner no longer claims their source.
     pub(crate) fn prune_unconfigured_owners(&mut self, providers: &ConfiguredProviders) {
         for (source, record) in &mut self.ids {
@@ -1053,7 +1011,7 @@ impl KvGeo {
     pub fn from_geo_info(geo: Option<&GeoInfo>) -> Self {
         match geo {
             Some(info) => {
-                let dma = (info.metro_code > 0).then_some(info.metro_code);
+                let dma = info.metro_code.filter(|code| *code > 0);
                 Self {
                     country: info.country.clone(),
                     region: info.region.clone(),
@@ -1089,12 +1047,14 @@ mod tests {
 
     fn sample_geo_info() -> GeoInfo {
         GeoInfo {
-            city: "San Francisco".to_owned(),
+            city: Some("San Francisco".to_owned()),
             country: "US".to_owned(),
-            continent: "NorthAmerica".to_owned(),
-            latitude: 37.7749,
-            longitude: -122.4194,
-            metro_code: 807,
+            continent: Some("NorthAmerica".to_owned()),
+            coordinates: Some(crate::platform::GeoCoordinates {
+                latitude: 37.7749,
+                longitude: -122.4194,
+            }),
+            metro_code: Some(807),
             region: Some("CA".to_owned()),
             asn: Some(7922),
         }

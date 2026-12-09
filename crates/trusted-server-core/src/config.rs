@@ -15,7 +15,7 @@ use url::{Host, Url};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::ec::provider::validate_enabled_configs;
-use crate::ec::registry::PartnerRegistry;
+use crate::ec::registry::{PULL_SYNC_KIND, PULL_SYNC_PROVIDER_ID_PREFIX, PartnerRegistry};
 use crate::error::TrustedServerError;
 use crate::integrations::{
     adserver_mock::AdServerMockConfig,
@@ -365,6 +365,7 @@ pub fn validate_settings_for_deploy(settings: &Settings) -> Result<(), Report<Tr
 pub fn validate_settings_for_runtime(
     settings: &Settings,
 ) -> Result<(), Report<TrustedServerError>> {
+    crate::proxy_policy::CompiledProxyPolicy::compile(&settings.proxy.identity_endpoints)?;
     warn_ignored_certificate_check(settings);
     warn_ignored_origin_readthrough(settings);
     warn_origin_url_userinfo(settings);
@@ -385,7 +386,10 @@ pub fn validate_settings_for_runtime(
     Ok(())
 }
 
-/// Rejects `proxy.certificate_check = false`, because origin TLS is always verified.
+/// Rejects an unsupported setting that does not control certificate verification.
+///
+/// The adapter and platform determine verification for outbound requests,
+/// including partner and identity requests.
 ///
 /// # Errors
 ///
@@ -397,7 +401,7 @@ fn reject_disabled_certificate_check(
         return Ok(());
     }
     Err(Report::new(TrustedServerError::Configuration {
-        message: "proxy.certificate_check = false is not supported; origin TLS is always verified"
+        message: "proxy.certificate_check = false is not supported; the adapter and platform determine outbound certificate verification, including partner and identity requests"
             .to_owned(),
     }))
 }
@@ -545,11 +549,12 @@ fn reject_forbidden_operator_response_headers(
 
 /// Warns that a live `proxy.certificate_check = false` is ignored.
 ///
-/// A config that predates the rejection keeps serving, and origin TLS stays verified.
+/// A config that predates the rejection keeps serving. The adapter and platform
+/// determine outbound certificate verification, independently of this setting.
 fn warn_ignored_certificate_check(settings: &Settings) {
     if !settings.proxy.certificate_check {
         log::warn!(
-            "proxy.certificate_check = false is ignored; origin TLS is always verified. Remove the setting before the next config push"
+            "proxy.certificate_check = false is ignored; the adapter and platform determine outbound certificate verification, including partner and identity requests. Remove the setting before the next config push"
         );
     }
 }
@@ -626,6 +631,35 @@ fn validate_identity_providers(ec: &Ec) -> Result<(), Report<TrustedServerError>
     if ec.identity_providers.is_empty() {
         return Ok(());
     }
+    // Pull-sync providers come only from partner config, which carries the
+    // pull token and rate limit; configuring the kind directly bypasses both.
+    if let Some(config) = ec
+        .identity_providers
+        .iter()
+        .find(|config| config.kind() == PULL_SYNC_KIND)
+    {
+        return Err(Report::new(TrustedServerError::Configuration {
+            message: format!(
+                "ec.identity_providers: provider `{}` uses kind `{PULL_SYNC_KIND}`; configure pull sync on its [[ec.partners]] entry instead",
+                config.id
+            ),
+        }));
+    }
+    // Generated pull-sync provider IDs share this prefix; an enabled provider
+    // using it could collide with one and share its opt-out and rate-limit
+    // state.
+    if let Some(config) = ec
+        .identity_providers
+        .iter()
+        .find(|config| config.enabled && config.id.starts_with(PULL_SYNC_PROVIDER_ID_PREFIX))
+    {
+        return Err(Report::new(TrustedServerError::Configuration {
+            message: format!(
+                "ec.identity_providers: provider ID `{}` uses the reserved prefix `{PULL_SYNC_PROVIDER_ID_PREFIX}` of generated pull-sync providers",
+                config.id
+            ),
+        }));
+    }
     let partners = PartnerRegistry::from_ec(ec)?;
     validate_enabled_configs(&ec.identity_providers, &partners).map_err(|report| {
         let detail = report
@@ -637,7 +671,24 @@ fn validate_identity_providers(ec: &Ec) -> Result<(), Report<TrustedServerError>
         report.change_context(TrustedServerError::Configuration {
             message: format!("ec.identity_providers: {detail}"),
         })
-    })
+    })?;
+    // Pull-sync partners run as providers too; a source claimed by both would
+    // fail the coordinator build at startup.
+    for config in ec.identity_providers.iter().filter(|config| config.enabled) {
+        if let Some(source) = config.sources.iter().find(|source| {
+            partners
+                .find_by_source_domain(source)
+                .is_some_and(|partner| partner.runs_pull_sync)
+        }) {
+            return Err(Report::new(TrustedServerError::Configuration {
+                message: format!(
+                    "ec.identity_providers: source `{source}` of provider `{}` is also claimed by a pull-sync partner",
+                    config.id
+                ),
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn validate_js_asset_proxy_config(settings: &Settings) -> Result<(), Report<TrustedServerError>> {
@@ -949,6 +1000,37 @@ mod tests {
     use edgezero_core::app_config::AppConfigMeta;
     use edgezero_core::blob_envelope::BlobEnvelope;
 
+    #[test]
+    fn typed_config_checks_ec_cookie_lifetime() {
+        for days in [1, 30, 365, 400] {
+            let toml =
+                crate_test_settings_str().replace("[ec]", &format!("[ec]\nmax_age_days = {days}"));
+            let mut config: TrustedServerAppConfig =
+                toml::from_str(&toml).expect("should decode valid lifetime for config push");
+            config.settings.proxy.allowed_domains = valid_settings().proxy.allowed_domains;
+            TrustedServerAppConfig::new(config.into_settings())
+                .expect("should validate lifetime for config push");
+        }
+        let settings =
+            Settings::from_toml(&crate_test_settings_str()).expect("should parse settings");
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!(401),
+            serde_json::json!("30"),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+        ] {
+            let mut value = serde_json::to_value(&settings).expect("should serialize settings");
+            value["ec"]["max_age_days"] = invalid;
+            let error = serde_json::from_value::<TrustedServerAppConfig>(value)
+                .expect_err("should reject invalid lifetime before config push");
+            assert!(
+                error.to_string().contains("ec.max_age_days"),
+                "should identify lifetime field: {error}"
+            );
+        }
+    }
+
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
     #[allow(dead_code)]
@@ -1230,6 +1312,7 @@ formats = [{ width = 300, height = 250 }]
             "aps-main".parse().expect("should parse APS provider ID"),
             ProviderConfig {
                 allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: "aps".to_string(),
                 endpoint: "https://aps.example.com/e/pb/bid".to_string(),
@@ -1883,6 +1966,150 @@ gam_network_id = "99999"
     }
 
     #[test]
+    fn runtime_validation_rejects_source_claimed_by_provider_and_pull_sync() {
+        let mut settings = settings_with_identity_provider(serde_json::json!({}));
+        settings.ec.partners = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "ids",
+                "source_domain": "ids.example.com",
+                "pull_sync_enabled": true,
+                "pull_sync_url": "https://sync.example.com/pull",
+                "pull_sync_allowed_domains": ["sync.example.com"],
+                "ts_pull_token": "example-pull-token-32-bytes-minimum",
+            }))
+            .expect("should build partner"),
+        ];
+
+        let err = validate_settings_for_runtime(&settings)
+            .expect_err("should reject a source claimed twice");
+
+        assert!(
+            err.to_string().contains("pull-sync partner"),
+            "should explain the double claim: {err:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_validation_accepts_disabled_provider_sharing_a_pull_sync_source() {
+        let mut settings = settings_with_identity_provider(serde_json::json!({ "enabled": false }));
+        settings.ec.partners = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "ids",
+                "source_domain": "ids.example.com",
+                "pull_sync_enabled": true,
+                "pull_sync_url": "https://sync.example.com/pull",
+                "pull_sync_allowed_domains": ["sync.example.com"],
+                "ts_pull_token": "example-pull-token-32-bytes-minimum",
+            }))
+            .expect("should build partner"),
+        ];
+
+        validate_settings_for_runtime(&settings)
+            .expect("should accept a disabled provider sharing a pull-sync source");
+    }
+
+    #[test]
+    fn runtime_validation_rejects_a_pull_token_invalid_in_a_header() {
+        let mut settings = settings_with_identity_provider(serde_json::json!({ "enabled": false }));
+        settings.ec.partners = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "ids",
+                "source_domain": "ids.example.com",
+                "pull_sync_enabled": true,
+                "pull_sync_url": "https://sync.example.com/pull",
+                "pull_sync_allowed_domains": ["sync.example.com"],
+                "ts_pull_token": "example-pull-token\n32-bytes-minimum",
+            }))
+            .expect("should build partner"),
+        ];
+
+        let err = validate_settings_for_runtime(&settings)
+            .expect_err("should reject a pull token that cannot form a header");
+
+        assert!(
+            format!("{err:?}").contains("Authorization header"),
+            "should name the Authorization header problem: {err:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_validation_rejects_a_directly_configured_pull_sync_provider() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "kind": PULL_SYNC_KIND,
+        }));
+
+        let err = validate_settings_for_runtime(&settings)
+            .expect_err("should reject the pull-sync kind in identity providers");
+
+        assert!(
+            err.to_string().contains("[[ec.partners]]"),
+            "should point to partner config: {err:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_validation_rejects_a_provider_id_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+        }));
+
+        let err = validate_settings_for_runtime(&settings)
+            .expect_err("should reject a provider ID in the generated pull-sync namespace");
+
+        assert!(
+            err.to_string().contains("reserved prefix"),
+            "should name the reserved prefix: {err:?}"
+        );
+    }
+
+    #[test]
+    fn deploy_validation_rejects_a_provider_id_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+        }));
+
+        let err = validate_settings_for_deploy(&settings)
+            .expect_err("should reject a provider ID in the generated pull-sync namespace");
+
+        assert!(
+            err.to_string().contains("reserved prefix"),
+            "should name the reserved prefix: {err:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_validation_accepts_a_distinct_provider_id_beside_pull_sync() {
+        let mut settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync-lookup",
+        }));
+        settings.ec.partners.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "partner",
+                "source_domain": "partner.example.com",
+                "pull_sync_enabled": true,
+                "pull_sync_url": "https://sync.example.com/pull",
+                "pull_sync_allowed_domains": ["sync.example.com"],
+                "ts_pull_token": "example-pull-token-32-bytes-minimum",
+            }))
+            .expect("should build partner"),
+        );
+
+        validate_settings_for_runtime(&settings)
+            .expect("should accept a provider ID outside the pull-sync namespace");
+    }
+
+    #[test]
+    fn runtime_validation_accepts_a_disabled_provider_with_the_pull_sync_prefix() {
+        let settings = settings_with_identity_provider(serde_json::json!({
+            "id": "pull-sync:partner.example.com",
+            "enabled": false,
+        }));
+
+        validate_settings_for_runtime(&settings)
+            .expect("should accept a disabled provider that never runs");
+    }
+
+    #[test]
     fn runtime_validation_rejects_provider_source_without_partner() {
         let settings = settings_with_identity_provider(serde_json::json!({
             "sources": ["unknown.example.com"]
@@ -2058,15 +2285,21 @@ password = "production-admin-password-32-bytes"
 
         let error = validate_settings_for_deploy(&settings)
             .expect_err("should reject certificate_check = false at deploy");
+        let diagnostic = format!("{error:?}");
         assert!(
-            format!("{error:?}").contains("proxy.certificate_check"),
-            "should name the rejected setting: {error:?}"
+            diagnostic.contains("proxy.certificate_check")
+                && diagnostic.contains("adapter and platform")
+                && !diagnostic.contains("always verified"),
+            "should name the rejected setting and actual verification authority: {error:?}"
         );
         let error = TrustedServerAppConfig::new(settings)
             .expect_err("should reject certificate_check = false on validate and push");
+        let diagnostic = error.to_string();
         assert!(
-            error.to_string().contains("proxy.certificate_check"),
-            "should name the rejected setting on validate and push: {error:?}"
+            diagnostic.contains("proxy.certificate_check")
+                && diagnostic.contains("adapter and platform")
+                && !diagnostic.contains("always verified"),
+            "should explain verification authority on validate and push: {error:?}"
         );
     }
 
@@ -2093,8 +2326,10 @@ password = "production-admin-password-32-bytes"
             warnings.iter().any(|warning| {
                 warning.message.contains("proxy.certificate_check")
                     && warning.message.contains("ignored")
+                    && warning.message.contains("adapter and platform")
+                    && !warning.message.contains("always verified")
             }),
-            "should warn that certificate_check = false is ignored"
+            "should warn that the setting is ignored and identify verification authority"
         );
     }
 
