@@ -252,11 +252,30 @@ bare address and rejects bracketed, ported, or zone-suffixed forms.
 ### Effect on origin requests
 
 Trusted Server treats `fastly-client-ip` as client-spoofable and strips it at
-request entry whether or not `[trusted_client_ip]` is configured, so it no
-longer forwards an inbound `Fastly-Client-IP` to the publisher origin. Check
-whether the origin reads that header for geolocation, fraud checks, or logging
-before deploying. Reconstructing a trustworthy client-address header for origin
-requests is tracked separately from this mechanism.
+request entry whether or not `[trusted_client_ip]` is configured, so it does not
+forward an inbound `Fastly-Client-IP` to the publisher origin. An origin whose
+WAF rules, logging, rate limits, or geolocation read that header otherwise
+receives no reader address on requests that pass through Trusted Server.
+
+To send the resolved address to the origin, set
+[`publisher.origin_client_ip_header`](./configuration.md#origin-client-ip-header):
+
+```toml
+[publisher]
+origin_client_ip_header = "fastly-client-ip"
+```
+
+Trusted Server then writes the address it resolved into that header on every
+publisher-origin request, replacing any client-supplied copy. With
+`[trusted_client_ip]` configured and authenticated, that is the reader; without
+it, the value is the immediate peer, which behind a front door is the fronting
+POP. Behind a front door, enable `origin_client_ip_header` only after the
+verification steps above pass; otherwise the origin receives one POP address for
+every reader, which can trip origin rate limits. If the request to `origin_url`
+passes back through a Fastly VCL service that overwrites `Fastly-Client-IP` with
+`client.ip`, that service replaces the value with Trusted Server's egress
+address, so point `origin_url` at the origin directly or exempt that route from
+the overwrite.
 
 ## Create Config and Secret Stores
 
@@ -435,7 +454,7 @@ Verify stores are linked to your active service version:
 fastly resource-link list --service-id <service-id> --version <active-version>
 ```
 
-If EC sync returns `kv_unavailable` or identify responses are degraded, first check that the identity store is present and linked to the active version as `trusted_server_kv`.
+If EC sync returns `kv_unavailable` or identify returns `503` because its KV read failed, first check that the identity store is present and linked to the active version as `trusted_server_kv`.
 
 Before upgrading a deployment that used the legacy consent store, remove `[consent].consent_store` from TOML or JSON/app-config; strict configuration loading rejects the removed field. Remove its local Viceroy fixture and active Fastly resource link as well. The old records are not read or migrated into the EC record store and must not be copied there. You may retain the old store unchanged for a defined rollback window, then delete the store and its records. Withdrawals processed after the upgrade do not actively delete retained legacy records; they remain until their original TTL expires or an operator deletes them. If a rollback uses an older release that reads the legacy store, account for those stale records and keep the rollback window short.
 

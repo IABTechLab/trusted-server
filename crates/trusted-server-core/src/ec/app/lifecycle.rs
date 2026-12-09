@@ -16,10 +16,11 @@ use crate::ec::batch_sync::{answer_batch_sync_locally, handle_batch_sync};
 use crate::ec::consent::ec_consent_withdrawn;
 use crate::ec::device::DeviceSignals;
 use crate::ec::eid_types::UnixSeconds;
-use crate::ec::finalize::{FinalizeRequest, ec_finalize_response};
+use crate::ec::finalize::{FinalizeRequest, ec_finalize_response_with_document};
 use crate::ec::identify::{answer_identify_locally, cors_preflight_identify, handle_identify};
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::kv_backend::EcKvStore;
+use crate::ec::mirror::MirrorCookie;
 use crate::ec::page_load::NavigationPermit;
 use crate::ec::sharedid::SharedIdRequest;
 use crate::ec::{EcContext, EidSyncSource, checked_current_timestamp};
@@ -113,7 +114,8 @@ impl IdentityApp {
             graph: self.identity_graph(),
             creation_allowed,
             eids_cookie: cookie_value_all_fields(request, COOKIE_TS_EIDS).map(str::to_owned),
-            sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request),
+            sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request)
+                .with_consent_hash_format(self.consent_hash_format),
         })
     }
 
@@ -167,7 +169,9 @@ impl IdentityApp {
     /// are filtered first on ineligible responses; every expiry remains private.
     ///
     /// Reads the clock at most once, and only for a navigation with an
-    /// eligible, non-redirect response.
+    /// eligible, non-redirect response. Returns the mirror decision the
+    /// response carries, or `None` when the mirror cookie is left untouched or
+    /// the response is not eligible for identity cookies.
     pub async fn finalize(
         &self,
         context: &mut EcContext,
@@ -175,7 +179,7 @@ impl IdentityApp {
         sharedid: &SharedIdRequest,
         use_store: bool,
         response: &mut Response,
-    ) {
+    ) -> Option<MirrorCookie> {
         apply_identity_response_headers_with_cache_privacy(&self.settings, response);
         let ec_route = response.extensions().get::<EcRouteResponse>().is_some();
         // A document revalidation inherits the cached representation: 304
@@ -209,7 +213,7 @@ impl IdentityApp {
         .then(checked_current_timestamp)
         .flatten()
         .map(UnixSeconds::new);
-        ec_finalize_response(
+        let mirror = ec_finalize_response_with_document(
             &self.settings,
             context,
             graph.as_ref(),
@@ -220,6 +224,7 @@ impl IdentityApp {
                 now,
             },
             response,
+            document && !ec_route,
         )
         .await;
         if !eligible {
@@ -241,6 +246,7 @@ impl IdentityApp {
         {
             enforce_terminal_private_cache_privacy(response);
         }
+        mirror.filter(|_| eligible)
     }
 
     fn filter_ineligible_identity_cookies(&self, response: &mut Response, core_generated: bool) {

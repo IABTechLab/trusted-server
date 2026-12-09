@@ -60,6 +60,11 @@ jobs:
           node --test scripts/test-identity-conformance.test.mjs
           node scripts/test-identity-conformance.mjs fastly
 
+      - name: Verify geo consent with real Fastly lookup
+        run: |
+          node --test --test-timeout=60000 scripts/test-geo-consent.test.mjs
+          node scripts/test-geo-consent.mjs "$(command -v viceroy)"
+
       - name: Run Fastly absolute deadline slow-network tests
         run: node crates/trusted-server-adapter-fastly/tests/deadline-origin.mjs "$(command -v viceroy)"
 
@@ -179,8 +184,10 @@ jobs:
         run: |
           cargo test --locked -p trusted-server-adapter-axum --features geo-kv --lib native_geo::tests::
 
-      - name: Verify native identity conformance rejection controls
-        run: cargo test -p trusted-server-core --lib identity_conformance
+      - name: Verify native identity and geo conformance rejection controls
+        run: |
+          cargo test -p trusted-server-core --lib identity_conformance
+          cargo test -p trusted-server-core --lib geo_consent
 
       - name: Run protected CloudFront Geo tests
         run: cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront
