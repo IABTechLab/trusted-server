@@ -52,6 +52,7 @@ use trusted_server_adapter_axum::app::TrustedServerApp as AxumApp;
 use trusted_server_adapter_cloudflare::app::TrustedServerApp as CloudflareApp;
 use trusted_server_adapter_spin::app::TrustedServerApp as SpinApp;
 use trusted_server_core::constants::{HEADER_X_TS_VERSION, TS_GIT_VERSION};
+use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::nextjs_auction;
 use trusted_server_core::test_support::scripted_client::{
@@ -86,9 +87,20 @@ fn test_settings() -> Settings {
 
             [ec]
             passphrase = "test-secret-key-32-bytes-minimum"
+
+            [auction]
+            enabled = true
         "#,
     )
     .expect("should parse parity test settings")
+}
+
+/// Shared test settings with the auction and creative rewriting off.
+fn turned_off_settings() -> Settings {
+    let mut settings = test_settings();
+    settings.auction.enabled = false;
+    settings.auction.rewrite_creatives = false;
+    settings
 }
 
 /// Build the Cloudflare adapter router from the shared test settings.
@@ -162,8 +174,20 @@ async fn send(
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> (u16, HeaderMap, bytes::Bytes) {
+    send_with(adapter, test_settings(), method, uri, headers, body).await
+}
+
+/// Same as [`send`], with the app built from `settings`.
+async fn send_with(
+    adapter: Adapter,
+    settings: Settings,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, HeaderMap, bytes::Bytes) {
     let server = serve(adapter.app(
-        test_settings(),
+        settings,
         HttpClient::with_client(ScriptedHttpClient::forbidding()),
     ))
     .await;
@@ -782,6 +806,156 @@ async fn spin_auction_ignores_spoofed_forwarded_headers() {
         "spoofed forwarded headers must not change Spin /auction behaviour: \
          clean={clean_status} spoofed={spoofed_status}"
     );
+}
+
+const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+    ("GET", "/first-party/proxy"),
+    ("GET", "/first-party/sign"),
+    ("POST", "/first-party/sign"),
+    ("GET", "/first-party/click"),
+    ("GET", "/first-party/proxy-rebuild"),
+    ("POST", "/first-party/proxy-rebuild"),
+    ("POST", "/auction"),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_off_endpoints_parity() {
+    for (method, path) in TURNED_OFF_REQUESTS {
+        let label = format!("{method} {path}");
+        let (axum_status, axum_headers, axum_body) = send_with(
+            Adapter::Axum,
+            turned_off_settings(),
+            method,
+            path,
+            &[],
+            None,
+        )
+        .await;
+        let (cf_status, cf_headers, cf_body) = send_with(
+            Adapter::Cloudflare,
+            turned_off_settings(),
+            method,
+            path,
+            &[],
+            None,
+        )
+        .await;
+        let (spin_status, spin_headers, spin_body) = send_with(
+            Adapter::Spin,
+            turned_off_settings(),
+            method,
+            path,
+            &[],
+            None,
+        )
+        .await;
+
+        for (adapter, status, headers, body) in [
+            ("Axum", axum_status, &axum_headers, &axum_body),
+            ("Cloudflare", cf_status, &cf_headers, &cf_body),
+            ("Spin", spin_status, &spin_headers, &spin_body),
+        ] {
+            assert_eq!(
+                status, 404,
+                "{adapter} {label}: should answer 404 while turned off"
+            );
+            assert_eq!(
+                headers
+                    .get("cache-control")
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store, private"),
+                "{adapter} {label}: should keep the turned-off answer out of every cache"
+            );
+            assert_eq!(
+                headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{adapter} {label}: should answer the turned-off body as plain text"
+            );
+            assert_eq!(
+                body.as_ref(),
+                ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+                "{adapter} {label}: should answer the turned-off body"
+            );
+        }
+        assert_eq!(
+            axum_status, cf_status,
+            "{label}: status must match across adapters: axum={axum_status} cf={cf_status}"
+        );
+        assert_eq!(
+            cf_status, spin_status,
+            "{label}: status must match across adapters: cf={cf_status} spin={spin_status}"
+        );
+        assert_eq!(
+            axum_body, cf_body,
+            "{label}: body must match across adapters (axum vs cf)"
+        );
+        assert_eq!(
+            cf_body, spin_body,
+            "{label}: body must match across adapters (cf vs spin)"
+        );
+    }
+}
+
+/// Shared test settings with the given auction, creative-rewriting and click switches.
+fn switch_settings(
+    auction_enabled: bool,
+    rewrite_creatives: bool,
+    rewrite_clicks: Option<bool>,
+) -> Settings {
+    let mut settings = test_settings();
+    settings.auction.enabled = auction_enabled;
+    settings.auction.rewrite_creatives = rewrite_creatives;
+    settings.auction.rewrite_clicks = rewrite_clicks;
+    settings
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_switch_turns_off_only_its_own_endpoints_parity() {
+    // The first case is the default auction config: the auction off and the
+    // creative switches at their defaults. The last two set click
+    // wrapping apart from `rewrite_creatives`.
+    for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+        (false, true, None),
+        (true, false, None),
+        (true, false, Some(true)),
+        (true, true, Some(false)),
+    ] {
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!(
+                "{method} {path} with auction.enabled = {auction_enabled}, \
+                 rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+            );
+            let expected_off = match *path {
+                "/auction" => !auction_enabled,
+                "/first-party/click" | "/first-party/proxy-rebuild" => {
+                    !rewrite_clicks.unwrap_or(rewrite_creatives)
+                }
+                _ => !rewrite_creatives,
+            };
+            let settings = || switch_settings(auction_enabled, rewrite_creatives, rewrite_clicks);
+            let (axum_status, _, axum_body) =
+                send_with(Adapter::Axum, settings(), method, path, &[], None).await;
+            let (cf_status, _, cf_body) =
+                send_with(Adapter::Cloudflare, settings(), method, path, &[], None).await;
+            let (spin_status, _, spin_body) =
+                send_with(Adapter::Spin, settings(), method, path, &[], None).await;
+
+            for (adapter, status, body) in [
+                ("Axum", axum_status, &axum_body),
+                ("Cloudflare", cf_status, &cf_body),
+                ("Spin", spin_status, &spin_body),
+            ] {
+                let turned_off =
+                    status == 404 && body.as_ref() == ENDPOINT_TURNED_OFF_BODY.as_bytes();
+                assert_eq!(
+                    turned_off, expected_off,
+                    "{adapter} {label}: should follow only its own switch"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3073,14 +3247,32 @@ mod proxy_disclosure_parity {
                     "no-store, private",
                     "{adapter} should retain privacy after operator headers"
                 );
-                for name in [
-                    header::ETAG,
-                    header::SET_COOKIE,
-                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                ] {
+                for name in [header::ETAG, header::ACCESS_CONTROL_ALLOW_ORIGIN] {
                     assert!(
-                        !response.headers().contains_key(name),
-                        "{adapter} should strip origin authority and late validators"
+                        !response.headers().contains_key(&name),
+                        "{adapter} should strip {name} from the creative response"
+                    );
+                }
+                let cookies: Vec<_> = response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .map(|value| value.to_str().expect("should return an ASCII cookie"))
+                    .collect();
+                // Axum finalizes EC withdrawal on this named route.
+                // The Cloudflare and Spin proxy handlers only filter origin headers.
+                if gpc && adapter == "Axum" {
+                    assert_eq!(
+                        cookies,
+                        [
+                            "ts-ec=; Domain=.test-publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=0; HttpOnly"
+                        ],
+                        "{adapter} should only expire the reader's first-party EC on withdrawal"
+                    );
+                } else {
+                    assert!(
+                        cookies.is_empty(),
+                        "{adapter} should strip the origin cookie"
                     );
                 }
                 let hop = last_hop(&origin.0);

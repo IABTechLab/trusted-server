@@ -55,6 +55,8 @@ use trusted_server_core::ec::eid_types::{ProviderId, UnixSeconds};
 use trusted_server_core::ec::kv_types::{KvEntry, KvMetadata, KvPartnerId, opt_out_uid_hash};
 #[cfg(feature = "geo-cloudfront")]
 use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
+#[cfg(feature = "geo-cloudfront")]
+use trusted_server_core::test_support::ja4::{CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4};
 
 const ADMIN_PASSWORD: &str = "native-admin-password-32-bytes-example";
 const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
@@ -236,6 +238,9 @@ struct Prepared {
     workspace: TempDir,
     data: Value,
     secrets: BTreeMap<String, String>,
+    /// Header a loopback proxy writes JA4 to, trusted through `EdgeZero`'s
+    /// `EDGEZERO__ADAPTER__JA4_*` settings when set.
+    ja4_proxy_header: Option<&'static str>,
 }
 
 impl Prepared {
@@ -274,6 +279,7 @@ impl Prepared {
                 ("native_ec".to_owned(), EC_PASSPHRASE.to_owned()),
                 ("native_forwarder".to_owned(), FORWARDER_SECRET.to_owned()),
             ]),
+            ja4_proxy_header: None,
         };
         let verified = VerifiedConfigBlob::parse(&fixture.envelope())
             .expect("should verify production envelope");
@@ -497,6 +503,11 @@ impl Prepared {
         }
         if let Some(profile) = geo_profile {
             command.env("TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE", profile);
+        }
+        if let Some(header) = self.ja4_proxy_header {
+            command
+                .env("EDGEZERO__ADAPTER__JA4_HEADER", header)
+                .env("EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS", "127.0.0.1/32");
         }
         if cloudfront {
             command
@@ -1045,7 +1056,10 @@ fn absolute_request_target_cannot_override_checked_public_scheme() {
 #[test]
 fn managed_post_bodies_reach_buffered_api_handlers_and_keep_their_limits() {
     let origin = origin::Origin::start("buffered-api");
-    let fixture = Prepared::new(&origin.base_url);
+    let mut fixture = Prepared::new(&origin.base_url);
+    // A turned-off `/auction` answers before it reads the body.
+    fixture.data["auction"]["enabled"] = json!(true);
+    fixture.publish();
     let mut app = fixture.spawn(false);
     app.ready();
     let client = client();
@@ -1724,6 +1738,60 @@ fn prepared_provider_opt_out_filters_cookie_and_body_on_repeated_visits() {
 }
 
 #[cfg(feature = "geo-cloudfront")]
+#[test]
+fn native_ja4_contradiction_refuses_creation() {
+    // Arrange: the real binary trusts JA4 from a loopback proxy header through
+    // EdgeZero's ingress settings, with protected Geo and a record store.
+    const JA4_HEADER: &str = "x-ja4-fixture";
+    let origin = origin::Origin::start("ja4-contradiction");
+    let mut prepared = Prepared::new(&origin.base_url);
+    prepared.data["ec"]["storage"] = json!({"provider":"records","store":"trusted_server_kv"});
+    prepared.ja4_proxy_header = Some(JA4_HEADER);
+    prepared.publish();
+    let mut running = prepared.spawn_with_geo_options(true, None, true);
+    running.ready();
+    let client = client();
+    let navigate = |ja4: &str| {
+        client
+            .get(format!("{}/article", running.base_url()))
+            .header("host", "publisher.example.com")
+            .header(
+                "forwarded",
+                "for=198.51.100.24;proto=https;host=publisher.example.com",
+            )
+            .header("cloudfront-viewer-country", "AU")
+            .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
+            .header("user-agent", CHROME_USER_AGENT)
+            .header(JA4_HEADER, ja4)
+            .header("accept", "text/html")
+            .header("sec-fetch-dest", "document")
+            .send()
+            .expect("should navigate through managed native ingress")
+    };
+
+    // Act: a Chrome User-Agent over Python's TLS stack, then over Chromium's.
+    let contradicted = navigate(PYTHON_JA4);
+    let consistent = navigate(CHROMIUM_JA4);
+
+    // Assert
+    assert_eq!(
+        contradicted.status().as_u16(),
+        200,
+        "should still serve the publisher page"
+    );
+    assert_eq!(
+        ec_response_cookie(&contradicted),
+        None,
+        "should create no EC when the trusted JA4 contradicts the User-Agent"
+    );
+    assert!(
+        ec_response_cookie(&consistent).is_some_and(|ec| !ec.is_empty()),
+        "should create an EC when the trusted JA4 matches the User-Agent"
+    );
+    running.stop_and_assert_no_secret_logs();
+}
+
+#[cfg(feature = "geo-cloudfront")]
 fn prepared_managed_sharedid(origin: &str) -> Prepared {
     let mut prepared = Prepared::new(origin);
     prepared.data["ec"]["storage"] = json!({"provider":"records","store":"trusted_server_kv"});
@@ -1742,6 +1810,310 @@ fn prepared_managed_sharedid(origin: &str) -> Prepared {
     });
     prepared.publish();
     prepared
+}
+
+#[cfg(feature = "geo-cloudfront")]
+#[test]
+fn prepared_prebid_optout_withholds_all_partner_identity() {
+    let origin = origin::Origin::start("prebid-optout");
+    let mut prepared = prepared_managed_sharedid(&origin.base_url);
+    prepared.data["ec"]["partners"] = json!([
+        {"name":"SharedID fixture","source_domain":"pubcid.org","bidstream_enabled":true,"mirror_enabled":true},
+        {"name":"Other fixture","source_domain":"other.example.com","bidstream_enabled":true}
+    ]);
+    prepared.data["ec"]["identity_providers"][0]["settings"]["generate"] = json!(true);
+    prepared.data["auction"] = json!({"enabled":true,"providers":{"fixture":{
+        "protocol":"openrtb-2.6","profile":"standard",
+        "endpoint":format!("{}/bid", origin.base_url),"routing":"all_eligible"
+    }}});
+    prepared.publish();
+    let mut running = prepared.spawn_with_geo_options(true, None, true);
+    running.ready();
+    let client = client();
+    let consent = trusted_server_core::test_support::identity_conformance::tcf_consent_cookie(true);
+    let tc_string = consent
+        .strip_prefix("euconsent-v2=")
+        .expect("should extract TCF signal");
+    let ingress = |request: reqwest::blocking::RequestBuilder, cookies: &str| {
+        request
+            .header("host", "publisher.example.com")
+            .header(FORWARDER_AUTH_HEADER, FORWARDER_SECRET)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "publisher.example.com")
+            .header(
+                "forwarded",
+                "for=198.51.100.24;proto=https;host=publisher.example.com",
+            )
+            .header("cloudfront-viewer-country", "DE")
+            .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+            )
+            .header("cookie", format!("{consent}; {cookies}"))
+    };
+    let navigate = |cookies: &str| {
+        let response = ingress(
+            client.get(format!("{}/article", running.base_url())),
+            cookies,
+        )
+        .header("accept", "text/html")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .expect("should navigate through actual Axum app");
+        assert_eq!(response.status().as_u16(), 200, "should reach publisher");
+        response
+    };
+    let cookie_headers = |response: &Response| -> Vec<String> {
+        response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .expect("should read cookie header")
+                    .to_owned()
+            })
+            .collect()
+    };
+    let issued = navigate("");
+    let ec = ec_response_cookie(&issued).expect("should issue a persisted EC");
+    let issued_headers = cookie_headers(&issued);
+    let sharedid = issued_headers
+        .iter()
+        .find(|value| value.starts_with("_pubcid="))
+        .expect("should generate SharedID without opt-out")
+        .split(';')
+        .next()
+        .expect("should retain SharedID pair")
+        .to_owned();
+    // The navigation defers the consent companion until the page reports its
+    // settled TCF state to the EC route.
+    let reported = ingress(
+        client.get(format!("{}/_ts/api/v1/ec", running.base_url())),
+        &format!("ts-ec={ec}; {sharedid}"),
+    )
+    .header("x-ts-prebid-tcf", format!("1:{tc_string}"))
+    .send()
+    .expect("should report TCF through actual EC route");
+    assert_eq!(
+        reported.status().as_u16(),
+        204,
+        "should accept the settled TCF observation"
+    );
+    let companion = cookie_headers(&reported)
+        .iter()
+        .find(|value| value.starts_with("_pubcid_cst="))
+        .expect("should set consent companion after the TCF report")
+        .split(';')
+        .next()
+        .expect("should retain companion pair")
+        .to_owned();
+    let mirror = issued_headers
+        .iter()
+        .find(|value| value.starts_with("__Host-ts-eids-mirror="))
+        .expect("should set provider mirror")
+        .split(';')
+        .next()
+        .expect("should retain mirror pair")
+        .to_owned();
+    let cookies = format!("ts-ec={ec}; {sharedid}; {companion}; {mirror}");
+    let ec_post = |cookies: &str| {
+        let response = ingress(
+            client.post(format!("{}/_ts/api/v1/ec", running.base_url())),
+            cookies,
+        )
+        .header("origin", "https://publisher.example.com")
+        .json(&json!({"tcString":tc_string}))
+        .send()
+        .expect("should post consent through actual EC route");
+        assert_eq!(
+            response.status().as_u16(),
+            200,
+            "should accept same-origin EC POST"
+        );
+        let headers = cookie_headers(&response);
+        (
+            headers,
+            response.json::<Value>().expect("should decode EC JSON"),
+        )
+    };
+    let auction = |cookies: &str, from_cookie: bool| {
+        let eids = json!([
+            {"source":"pubcid.org","uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1}]},
+            {"source":"other.example.com","uids":[{"id":"example-partner-id","atype":1}]},
+            {"source":"unregistered.example.com","uids":[{"id":"example-client-id","atype":1}]}
+        ]);
+        let before = origin
+            .received
+            .lock()
+            .expect("should lock captures")
+            .iter()
+            .filter(|received| received.path == "/bid")
+            .count();
+        let mut body = json!({"adUnits":[{"code":"fixture-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]});
+        let cookies = if from_cookie {
+            format!(
+                "{cookies}; ts-eids={}",
+                base64::engine::general_purpose::STANDARD.encode(eids.to_string())
+            )
+        } else {
+            body["eids"] = eids;
+            cookies.to_owned()
+        };
+        let response = ingress(
+            client.post(format!("{}/auction", running.base_url())),
+            &cookies,
+        )
+        .header("referer", "https://publisher.example.com/article")
+        .header("sec-fetch-site", "same-origin")
+        .json(&body)
+        .send()
+        .expect("should dispatch actual auction");
+        assert_eq!(response.status().as_u16(), 200, "should answer auction");
+        let received = origin.received.lock().expect("should lock bidder captures");
+        let bids: Vec<_> = received
+            .iter()
+            .filter(|received| received.path == "/bid")
+            .collect();
+        assert_eq!(
+            bids.len(),
+            before + 1,
+            "should reach actual bidder despite opt-out"
+        );
+        serde_json::from_slice::<Value>(&bids.last().expect("should capture bid").body)
+            .expect("should decode actual bidder body")
+    };
+    let get_control = ingress(
+        client.get(format!("{}/_ts/api/v1/ec", running.base_url())),
+        &cookies,
+    )
+    .send()
+    .expect("should get EC without opt-out");
+    assert_eq!(
+        get_control.status().as_u16(),
+        204,
+        "should preserve ordinary EC GET"
+    );
+    assert!(
+        cookie_headers(&get_control).is_empty(),
+        "should leave unchanged cookies alone on EC GET"
+    );
+    let (_, positive_ec) = ec_post(&cookies);
+    assert!(
+        !positive_ec["eids"]
+            .as_array()
+            .expect("should return mirror EIDs")
+            .is_empty(),
+        "should prove positive EC mirror delivery"
+    );
+    let positive_bid = auction(&cookies, false);
+    for source in [
+        "pubcid.org",
+        "other.example.com",
+        "unregistered.example.com",
+    ] {
+        assert!(
+            positive_bid["user"]["eids"]
+                .as_array()
+                .expect("should deliver EIDs")
+                .iter()
+                .any(|eid| eid["source"] == source),
+            "should deliver {source} without opt-out"
+        );
+    }
+    let mut evidence = vec![
+        json!({"marker":null,"set_cookie":issued_headers,"ec":positive_ec,"bidder_request":positive_bid}),
+    ];
+    for value in ["1", "yes", "0", ""] {
+        let opted_out = format!("{cookies}; _pbjs_id_optout={value}");
+        for get_cookies in [
+            &opted_out,
+            &format!("{sharedid}; {companion}; {mirror}; _pbjs_id_optout={value}"),
+        ] {
+            let response = ingress(
+                client.get(format!("{}/_ts/api/v1/ec", running.base_url())),
+                get_cookies,
+            )
+            .send()
+            .expect("should get EC through actual app");
+            assert_eq!(
+                response.status().as_u16(),
+                204,
+                "should answer read-only EC GET"
+            );
+            let headers = cookie_headers(&response);
+            for name in ["_pubcid", "_pubcid_cst", "__Host-ts-eids-mirror"] {
+                assert!(
+                    headers
+                        .iter()
+                        .any(|cookie| cookie.starts_with(&format!("{name}=;"))
+                            && cookie.contains("Max-Age=0")),
+                    "should expire {name} on EC GET even without EC: {headers:?}"
+                );
+            }
+        }
+        let headers = cookie_headers(&navigate(&opted_out));
+        for name in ["_pubcid", "_pubcid_cst", "__Host-ts-eids-mirror"] {
+            assert!(
+                headers
+                    .iter()
+                    .any(|cookie| cookie.starts_with(&format!("{name}=;"))
+                        && cookie.contains("Max-Age=0")),
+                "should expire {name} for marker value {value}: {headers:?}"
+            );
+            assert!(
+                !headers
+                    .iter()
+                    .any(|cookie| cookie.starts_with(&format!("{name}="))
+                        && !cookie.contains("Max-Age=0")),
+                "should not issue {name} while opted out"
+            );
+        }
+        let (ec_headers, answer) = ec_post(&opted_out);
+        assert_eq!(
+            answer["eids"],
+            json!([]),
+            "should withhold the entire mirror"
+        );
+        // This base does not yet emit sharedId; positive response-field
+        // qualification belongs to the higher EC-route branch.
+        assert!(
+            answer.get("sharedId").is_none(),
+            "should omit SharedID response field"
+        );
+        for from_cookie in [false, true] {
+            let bid = auction(&opted_out, from_cookie);
+            assert!(
+                bid["user"].get("eids").is_none(),
+                "should omit all partner and client EIDs: {bid}"
+            );
+            evidence.push(
+                json!({"marker":value,"from_cookie":from_cookie,"set_cookie":headers,
+                "ec_set_cookie":ec_headers,"ec":answer,"bidder_request":bid}),
+            );
+        }
+        let fresh = cookie_headers(&navigate(&format!("_pbjs_id_optout={value}")));
+        assert!(
+            !fresh.iter().any(
+                |cookie| ["_pubcid=", "_pubcid_cst=", "__Host-ts-eids-mirror="]
+                    .iter()
+                    .any(|name| cookie.starts_with(name))
+                    && !cookie.contains("Max-Age=0")
+            ),
+            "should create no partner cookie for a fresh opted-out reader: {fresh:?}"
+        );
+    }
+    // Optional local receipts contain only this fixture's fictional inputs.
+    if let Some(path) = std::env::var_os("TS_OPTOUT_EVIDENCE") {
+        fs::write(
+            path,
+            serde_json::to_vec_pretty(&evidence).expect("should serialize evidence"),
+        )
+        .expect("should retain requested local evidence");
+    }
+    running.stop_and_assert_no_secret_logs();
 }
 
 #[cfg(feature = "geo-cloudfront")]

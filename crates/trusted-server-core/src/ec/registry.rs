@@ -6,15 +6,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
+use std::time::Duration;
 
 use error_stack::{Report, ResultExt as _};
 use http::HeaderValue;
 
 use crate::consent::jurisdiction::Jurisdiction;
 use crate::consent::{ConsentContext, tcf_vendor_consent_denied};
+use crate::ec::provider_defaults::KIND_DEFAULTS;
 use crate::error::TrustedServerError;
 use crate::redacted::Redacted;
-use crate::settings::{Ec, EcPartner};
+use crate::settings::{Ec, EcPartner, UidLifetimeDays};
 
 use super::eid_types::{ProviderId, UnixSeconds};
 use super::kv_types::KvEntry;
@@ -85,9 +87,31 @@ pub struct PartnerConfig {
     /// source where GDPR applies. Its UIDs then never leave the server for a
     /// visitor whose jurisdiction is GDPR.
     pub excluded_where_gdpr_applies: bool,
+    /// Configured `uid_lifetime_days`, when the partner sets one.
+    pub uid_lifetime_days: Option<UidLifetimeDays>,
+    /// Whether an enabled provider that writes stable UIDs claims this
+    /// source ([`PartnerRegistry::mark_stable_uids`]).
+    pub stable_uids: bool,
 }
 
 impl PartnerConfig {
+    /// How long a UID a provider writes for this source is kept, when the
+    /// source has a lifetime of its own.
+    ///
+    /// The configured `uid_lifetime_days` wins. Without one, a stable source
+    /// keeps its UIDs for [`UidLifetimeDays::STABLE`]: a source marked with
+    /// [`PartnerRegistry::mark_stable_uids`], or a pull-sync partner's source
+    /// that no enabled provider owns. A pull-sync UID carries no expiry,
+    /// since pull sync fills a missing UID and never refreshes one. `None`
+    /// means the provider's stated expiry applies, up to the 30-day default.
+    #[must_use]
+    pub fn uid_lifetime(&self) -> Option<Duration> {
+        let stable = self.stable_uids || (self.runs_pull_sync && self.owner_provider_id.is_none());
+        self.uid_lifetime_days
+            .or(stable.then_some(UidLifetimeDays::STABLE))
+            .map(UidLifetimeDays::as_duration)
+    }
+
     /// Whether any enabled owner has an active opt-out in this row.
     #[must_use]
     pub(crate) fn owner_opted_out(&self, entry: &KvEntry, now: UnixSeconds) -> bool {
@@ -335,7 +359,21 @@ impl PartnerRegistry {
     ///
     /// Returns the same errors as [`Self::from_config`].
     pub fn from_ec(ec: &Ec) -> Result<Self, Report<TrustedServerError>> {
-        Self::from_config(&ec.partners)
+        let mut registry = Self::from_config(&ec.partners)?;
+        registry.keep_default_vendor_gates();
+        Ok(registry)
+    }
+
+    /// Gates every known kind's default sources behind that vendor's TCF
+    /// consent, whether or not the kind is configured, so IDs browser ingest
+    /// or batch sync wrote for them reach bidders on GDPR traffic only with
+    /// the vendor's consent.
+    fn keep_default_vendor_gates(&mut self) {
+        for defaults in KIND_DEFAULTS {
+            for source in defaults.sources {
+                self.keep_vendor_gate(source, defaults.tcf_vendor_id());
+            }
+        }
     }
 
     /// Builds the registry from `[ec]` settings and marks every source claimed
@@ -352,7 +390,7 @@ impl PartnerRegistry {
         ec: &Ec,
         is_registered_kind: impl Fn(&str) -> bool,
     ) -> Result<Self, Report<TrustedServerError>> {
-        let mut registry = Self::from_config(&ec.partners)?;
+        let mut registry = Self::from_ec(ec)?;
         for provider in ec.identity_providers.iter().filter(|p| p.enabled) {
             if !is_registered_kind(provider.kind()) {
                 return Err(Report::new(TrustedServerError::Configuration {
@@ -488,6 +526,24 @@ impl PartnerRegistry {
         }
     }
 
+    /// Marks the UIDs written for `source` as stable, so they are kept for
+    /// [`UidLifetimeDays::STABLE`] unless the partner sets
+    /// `uid_lifetime_days`.
+    ///
+    /// Returns `false` when the source has no `[[ec.partners]]` entry.
+    pub fn mark_stable_uids(&mut self, source: &str) -> bool {
+        let Ok(normalized) = normalize_partner_source_domain(source) else {
+            return false;
+        };
+        match self.by_source_domain.get_mut(&normalized) {
+            Some(partner) => {
+                partner.stable_uids = true;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether an enabled identity provider owns `source`.
     #[must_use]
     pub fn is_provider_owned(&self, source: &str) -> bool {
@@ -569,6 +625,8 @@ fn build_partner_config(
         owner_provider_id: None,
         owner_tcf_vendor_ids: Vec::new(),
         excluded_where_gdpr_applies: false,
+        uid_lifetime_days: partner.uid_lifetime_days,
+        stable_uids: false,
     }
 }
 
@@ -716,6 +774,7 @@ mod tests {
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: false,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(api_token.to_owned())),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: false,
@@ -1118,6 +1177,82 @@ mod tests {
         pull_partner.pull_sync_enabled = false;
         PartnerRegistry::from_config(&[pull_partner])
             .expect("should not validate the pull token of a partner without pull sync");
+    }
+
+    #[test]
+    fn uid_lifetime_prefers_config_then_the_stable_default() {
+        // Arrange
+        let day = Duration::from_secs(24 * 60 * 60);
+        let mut pull_partner = make_partner("pull.example.com", &valid_api_token("token-p"));
+        pull_partner.pull_sync_enabled = true;
+        pull_partner.pull_sync_url = Some("https://pull.example.com/sync".to_owned());
+        pull_partner.pull_sync_allowed_domains = vec!["pull.example.com".to_owned()];
+        pull_partner.ts_pull_token = Some(Redacted::new("outbound-token".to_owned()));
+        let mut configured = make_partner("configured.example.com", &valid_api_token("token-c"));
+        configured.uid_lifetime_days =
+            Some(UidLifetimeDays::try_from(90).expect("should accept 90 days"));
+        let partners = vec![
+            make_partner("plain.example.com", &valid_api_token("token-a")),
+            make_partner("owned.example.com", &valid_api_token("token-o")),
+            pull_partner,
+            configured,
+        ];
+        let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+
+        // Act
+        let marked = registry.mark_stable_uids("OWNED.example.com");
+        let marked_configured = registry.mark_stable_uids("configured.example.com");
+        let marked_unknown = registry.mark_stable_uids("unknown.example.com");
+
+        // Assert
+        let lifetime = |source: &str| {
+            registry
+                .get(source)
+                .expect("should register the partner")
+                .uid_lifetime()
+        };
+        assert!(marked, "should mark a configured source");
+        assert!(
+            marked_configured,
+            "should mark a source that sets a lifetime"
+        );
+        assert!(!marked_unknown, "should report a source with no partner");
+        assert_eq!(
+            lifetime("plain.example.com"),
+            None,
+            "should leave an ordinary source on its provider's expiry"
+        );
+        assert_eq!(
+            lifetime("owned.example.com"),
+            Some(365 * day),
+            "should keep a marked source's UIDs for 365 days"
+        );
+        assert_eq!(
+            lifetime("pull.example.com"),
+            Some(365 * day),
+            "should treat a pull-sync partner's UIDs as stable"
+        );
+        assert_eq!(
+            lifetime("configured.example.com"),
+            Some(90 * day),
+            "should prefer the configured lifetime over the stable default"
+        );
+
+        // A vendor provider that claims a pull-sync partner's source sets its
+        // own expiries.
+        registry.mark_provider_owned(
+            "pull.example.com",
+            ProviderId::new("example-provider"),
+            None,
+        );
+        assert_eq!(
+            registry
+                .get("pull.example.com")
+                .expect("should register the partner")
+                .uid_lifetime(),
+            None,
+            "should not treat a provider-owned pull-sync source as stable"
+        );
     }
 
     #[test]
