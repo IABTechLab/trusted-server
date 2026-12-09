@@ -423,9 +423,9 @@ describe('tsjs-prebid production artifacts', () => {
     expect(analyticsArtifact).toContain('_pbjsGlobals');
     expect(shimCode).not.toContain(prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
-    // The minified rehost + identity shim with auction floors measures 72,690
-    // bytes. The limit leaves room for the other shim changes stacked on the
-    // rehost without letting Prebid itself slip into the shim.
+    // The minified rehost + identity shim with auction floors, auction context
+    // and forward-only EIDs measures 73,400 bytes. The limit leaves a little
+    // room without letting Prebid itself slip into the shim.
     expect(Buffer.byteLength(shimCode)).toBeLessThan(74_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });

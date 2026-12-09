@@ -1229,9 +1229,11 @@ In practice, this gives operators both:
 
 Browser and programmatic auction endpoint used by the Trusted Server Prebid adapter.
 
-**Request Body**: Ad units, current-request `eids`, and registered auction
-context as `config` when an integration returns any. The server keeps only the
-`config` keys in `[auction].allowed_context_keys`.
+**Request Body**: Ad units with any Prebid.js floor as `bidfloor` and
+`bidfloorcur`, current-request `eids`, EIDs found only in the auction's
+first-party data as `forwardOnlyEids`, and registered auction context as
+`config` when an integration returns any. The server keeps only the `config`
+keys in `[auction].allowed_context_keys`.
 **Response**: OpenRTB bid response with creatives
 
 See the [`/auction` reference](/guide/api-reference#post-auction) for the body.
