@@ -342,6 +342,7 @@ Core publisher settings for domain, origin, and proxy configuration.
 | `origin_url`                   | String  | Yes      | Full URL of publisher origin server                                                  |
 | `public_origin`                | String  | No       | Browser-facing Trusted Server origin used in rewritten creative URLs                 |
 | `origin_host_header_override`  | String  | No       | Outbound Host header to send while connecting to `origin_url`                        |
+| `origin_client_ip_header`      | String  | No       | Header that carries the resolved client IP to `origin_url`                           |
 | `proxy_secret`                 | String  | Yes      | Secret-store key name for the proxy URL secret                                       |
 | `max_buffered_body_bytes`      | Integer | No       | Buffered-body cap / Fastly stream raw+decoded byte ceiling (default 16 MiB)          |
 | `allow_async_html_finish`      | Boolean | No       | Explicit permission for async HTML EOF work and its delivery cost (default false)    |
@@ -538,6 +539,47 @@ connection target, so Spin ignores this setting and logs a warning at settings
 load. Fastly and Axum send it. Cloudflare
 sends it too, which EdgeZero rates best effort because Cloudflare's routing of
 the override is unqualified.
+
+#### `origin_client_ip_header`
+
+**Purpose**: Optional request header that carries the client IP to the publisher
+origin.
+
+The Fastly and Spin adapters strip client-spoofable forwarding headers such as
+`Fastly-Client-IP` at request entry, so on those adapters the publisher origin
+gets no client address in that header and sees Trusted Server's own egress
+address as the peer. Set this when the origin's WAF rules, logging, rate limits,
+or geolocation read a client-IP header.
+
+**Usage**:
+
+- Writes the client IP Trusted Server resolved into this header on every
+  publisher-origin request
+- Removes any client-supplied copy first, so the origin receives exactly one
+  value that the client cannot choose
+- Omits the header when no client IP was resolved
+- Reaches the origin on template cache misses only: a template cache hit never
+  contacts the origin
+- On Fastly behind a fronting CDN, configure
+  [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well; without
+  it the resolved address is the CDN node, not the reader. Axum, Cloudflare and
+  Spin send the address their runtime reports, which `[trusted_client_ip]` does
+  not change. Behind a load balancer or another CDN that is the proxy address.
+  On Axum, set `EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS` to the proxy's address
+  and `EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY` to the header family it
+  sends (`forwarded` or `x-forwarded`) to send the reader's address instead
+
+**Format**: `fastly-client-ip`, `true-client-ip`, `x-forwarded-for`, or another
+`x-` header that Trusted Server does not reserve. Names starting with `x-ts-`,
+the forwarding headers `x-forwarded-host` and `x-forwarded-proto`, and internal
+headers such as `x-geo-country` are rejected.
+
+- Accepted: `fastly-client-ip`, `x-real-ip`
+- Rejected: `forwarded`, `x-forwarded-host`, `x-ts-client-ip-auth`
+
+**Default**: When omitted, Trusted Server adds no client-IP header, and a
+client-supplied copy of a name the adapter does not strip at request entry (for
+example `X-Real-IP`) reaches the origin unchanged.
 
 #### `proxy_secret`
 
@@ -789,10 +831,12 @@ least 32 ASCII graphic bytes (`!` through `~`) with no whitespace, controls, DEL
 or non-ASCII bytes.
 
 Independently of this section, the Fastly adapter treats `fastly-client-ip` as
-client-spoofable and strips it at request entry, so Trusted Server no longer
-forwards an inbound `Fastly-Client-IP` to the publisher origin. This applies
-even when `[trusted_client_ip]` is absent. Check whether the origin reads that
-header before deploying.
+client-spoofable and strips it at request entry, so Trusted Server does not
+forward an inbound `Fastly-Client-IP` to the publisher origin. This applies
+even when `[trusted_client_ip]` is absent. If the origin reads that header, set
+[`publisher.origin_client_ip_header`](#origin-client-ip-header) so Trusted
+Server sends the address it resolved instead. Enable it only after this section
+is verified; until then the resolved address is the fronting POP.
 
 Startup fails closed if the configured key is missing, empty, invalid UTF-8, or
 resolves to an invalid shared-secret value. Every adapter removes the configured
@@ -954,6 +998,7 @@ name = "Mocktioneer SSP"
 source_domain = "mocktioneer.example"
 bidstream_enabled = true
 # mirror_enabled = true  # mirror provider-written UIDs to a JS-readable cookie (default false)
+# uid_lifetime_days = 365  # keep each provider-written UID this many days (1-365)
 # api_token = "partner_api_token"  # only for inbound identify or batch sync
 # ts_pull_token = "partner_ts_pull_token"  # required when pull sync is enabled
 ```
@@ -1053,7 +1098,8 @@ for a newly minted EC; they reach auctions from the next page load. The same ven
 egress of the provider's `sources`, even while the provider is disabled: while
 it is withheld, every ID for those sources, whether a provider stored it or the
 browser sent it in `ts-eids` or the `/auction` body, is left out of auction
-`user.eids`, `x-ts-eids` and `/_ts/api/v1/identify`. Removing the provider's
+`user.eids` and `x-ts-eids`, and `/_ts/api/v1/identify` answers the source's
+partner `403` without the EC. Removing the provider's
 entry removes that gate, so keep a provider with `enabled = false` while its
 stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
 the EID-persistence purposes alone, so set it for any provider that has a TCF
@@ -1095,8 +1141,9 @@ again once the 30 days pass. An opt-out read from the vendor's cookies is not
 remembered, because the cookies are read again on every navigation. It also
 applies to the request it arrives on: on every route, the vendor's cookies are
 read before any ID leaves the server, and the provider's sources are withheld
-from the publisher auction, `/_ts/page-bids`, `/auction` and identify, whether
-the ID comes from the row or from the browser. No lookup is made to do so.
+from the publisher auction, `/_ts/page-bids` and `/auction`, whether the ID
+comes from the row or from the browser, and identify answers the source's
+partner `403` without the EC. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
 a slower lookup dispatched before it cannot restore the source.
 
@@ -1275,9 +1322,25 @@ of each.
 | `liveramp`   | Optional envelope lookup by hashed email, and its refresh | Yes (`it=4`) | `_lr_env`, `idl_env`        | Yes   | 3       | 15 days                                                                   |
 | `connectid`  | None                                                      | No           | `connectId`                 | No    | 3       | Cookie's `lastSynced` + `ttl`, at most 14 days                            |
 | `uid2`       | Optional token refresh                                    | No           | `__uid2_advertising_token`  | Yes   | 3       | Token's `identity_expires`, else 24 hours                                 |
-| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 30 days, cookie and generated IDs alike                                   |
+| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 365 days                                                                  |
 | `criteo`     | None                                                      | No           | `cto_bidid`                 | No    | 1       | 24 hours                                                                  |
 | `unifiedid`  | None                                                      | No           | `pbjs-unifiedid`            | No    | 1       | 24 hours                                                                  |
+
+**UID lifetime.** The table gives how long each kind keeps an ID it writes;
+without the setting below, no ID is kept past 30 days. A source can have a
+lifetime of its own instead: set `uid_lifetime_days`, from 1 to 365, on its
+`[[ec.partners]]` entry. Each ID a provider then writes for that source is kept
+that many days from the write, in place of the kind's own period, and stays
+valid on the mirror cookie for as long. An exact expiry time from the vendor,
+such as a token's or a cookie's own, still applies when it is earlier. Two
+kinds of source are stable and use 365 days without the setting: the sources
+of an enabled `sharedid` provider, and a pull-sync partner's source that no
+enabled provider claims. Set `uid_lifetime_days = 30` on such a partner to
+keep the shorter period. Do not set a long lifetime for an
+ID the vendor expires, such as a LiveRamp envelope: it would be sent after it
+stops working. A longer lifetime does not delay a newer ID. Vendor cookies are
+still read on every navigation, and a kind's refresh time is unchanged. An ID
+cannot outlive its EC record, which lasts one year from its last write.
 
 **First page view.** Every kind runs on the navigation that mints the EC,
 within `identity_budget_ms`, and its results go into the write that creates the
@@ -1476,18 +1539,19 @@ consent decision comes from its live signals.
 
 ### `[consent]`
 
-| Field                                          | Type          | Default                     | Contract                                                    |
-| ---------------------------------------------- | ------------- | --------------------------- | ----------------------------------------------------------- |
-| `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings |
-| `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                        |
-| `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                       |
-| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent             |
-| `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws        |
-| `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                 |
-| `us_privacy_defaults.lspa_covered`             | Boolean       | `false`                     | Publisher LSPA posture                                      |
-| `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                          |
-| `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                    |
-| `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                         |
+| Field                                          | Type          | Default                     | Contract                                                              |
+| ---------------------------------------------- | ------------- | --------------------------- | --------------------------------------------------------------------- |
+| `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings           |
+| `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                                  |
+| `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                                 |
+| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent                       |
+| `us_states.all_states`                         | Boolean       | `false`                     | Apply US state rules to every US reader, including unresolved regions |
+| `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws                  |
+| `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                           |
+| `us_privacy_defaults.lspa_covered`             | Boolean       | `false`                     | Publisher LSPA posture                                                |
+| `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                                    |
+| `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
+| `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                                   |
 
 In `proxy` mode Trusted Server does not decode the TC string, so it cannot
 confirm TCF Purpose 1 + 4. When a TC cookie is present, it fails closed:
@@ -1504,6 +1568,30 @@ max_consent_age_days = 395
 mode = "restrictive"
 freshness_threshold_days = 30
 ```
+
+With `consent.us_states.all_states = true`, every US reader uses the US state
+EC rules, even when the region is absent or is outside `privacy_states`.
+Without a signal, those rules block EC creation. With the default `false`,
+only listed US regions use those rules among readable regions; a US request
+with a missing or unreadable region still uses the strict US rules.
+
+The default `false` is omitted when serializing configuration, so a new CLI
+can still push the default policy to a binary that predates this option.
+Deploy supporting binaries before publishing `all_states = true`; older
+strict readers reject the enabled key. Before rolling back to an older
+binary, publish configuration with the option disabled or omitted. Allow the
+managed store's propagation window and verify availability of the compatible
+payload across the serving group before activating older binaries. Older
+tools reading TOML directly require the new key to be removed, even if it is
+set to `false`.
+
+In `NonRegulated` jurisdictions, no signal still permits EC creation. A decoded
+TCF Purpose 1 refusal (including an effective GPP EU TCF section), GPC, decoded
+GPP US opt-out, or US Privacy sale opt-out blocks creation and withdraws a held
+EC. The same explicit signals withdraw a held EC when jurisdiction is unknown;
+missing geo alone continues to block creation without withdrawing it. Malformed
+or absent decoded consent is not an explicit refusal. Proxy mode skips decoding,
+so only the directly extracted GPC signal can establish these refusals there.
 
 `applies_in` and `privacy_states` are policy inputs. Review them against the
 publisher's operating jurisdictions instead of assuming the built-in lists are
@@ -2995,16 +3083,17 @@ provider or bidder route.
 
 ### `[auction]`
 
-| Field                  | Type    | Default            | Description                                                                                                  |
-| ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `enabled`              | Boolean | `false`            | Enable the auction orchestrator                                                                              |
-| `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                               |
-| `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                 |
-| `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping) |
-| `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                      |
-| `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                   |
-| `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                   |
-| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                               |
+| Field                  | Type    | Default            | Description                                                                                                                     |
+| ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`              | Boolean | `false`            | Enable the auction orchestrator and `POST /auction`                                                                             |
+| `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                                                  |
+| `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                                    |
+| `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping)                    |
+| `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                                         |
+| `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                                      |
+| `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                                      |
+| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                                                  |
+| `mtls_slot`            | String  | `"blue"`           | Client identity slot that `mtls` providers present, `blue` or `green`; see [Provider mTLS](./auction-orchestration.md#rotation) |
 
 Creative markup delivered by `POST /auction` and the publisher SSAT/page-bids
 path is processed by two independent passes. With `sanitize_creatives = true`
@@ -3030,10 +3119,38 @@ bundle. With all three disabled,
 `adm` ships exactly as the bidder returned it, except that a creative larger than the
 1 MiB per-creative cap is rejected in every mode and its `adm` is dropped.
 Accepted external URLs are not host allowlisted by the sanitizer.
-`rewrite_creatives` and `sanitize_creatives` do not affect HTML or CSS fetched
-through `/first-party/proxy`. An explicitly set `rewrite_clicks` does apply to
-links in proxied HTML; unset, proxied HTML keeps wrapping links. See
+HTML and CSS fetched through `/first-party/proxy` are rewritten only while that
+endpoint is on, which needs `rewrite_creatives = true`; `sanitize_creatives`
+does not affect them. An explicitly set `rewrite_clicks` does apply to links in
+proxied HTML; unset, proxied HTML keeps wrapping links. See
 [Creative Processing](/guide/creative-processing#auction-rewrite-control).
+
+These switches also decide which endpoints answer:
+
+| Endpoint                                 | Answers while                                                                      |
+| ---------------------------------------- | ---------------------------------------------------------------------------------- |
+| `POST /auction`                          | `enabled = true`                                                                   |
+| `GET /first-party/proxy`                 | `rewrite_creatives = true`                                                         |
+| `GET`, `POST /first-party/sign`          | `rewrite_creatives = true`                                                         |
+| `GET /first-party/click`                 | `rewrite_clicks = true`, or `rewrite_creatives = true` with `rewrite_clicks` unset |
+| `GET`, `POST /first-party/proxy-rebuild` | same as `/first-party/click`                                                       |
+
+A turned-off endpoint returns `404` with `Cache-Control: no-store, private`;
+see [Route availability](/guide/api-reference#route-availability). The default
+creative switches keep all four creative endpoints on, and `enabled = false`,
+the default, turns `POST /auction` off.
+
+::: warning Turning a switch off breaks creatives already on a page
+Creatives already on a page keep their rewritten URLs. Once `rewrite_creatives`
+is turned off, they stop loading proxied assets. Once click wrapping is turned
+off, their links land on the `404` instead of the advertiser. Open tabs and
+cached copies of pages served before this upgrade, or before `enabled` was
+turned off, still call `POST /auction` and get the `404` until they are
+reloaded or the cache expires. After `enabled` is turned on, open tabs and
+cached copies of pages served while it was off send no `trustedServer` demand
+until they are reloaded or the cache expires. Publisher code that calls `tsjs.requestAds` keeps calling
+`POST /auction` from fresh pages too, and gets the same `404`.
+:::
 
 ::: warning Existing configs, upgrade sequencing, and rollback
 Default values are omitted from stored JSON; non-default values
@@ -3058,7 +3175,9 @@ in both directions: rolling back from `rewrite_creatives = true` with
 `rewrite_clicks = false` turns click wrapping back on, and rolling back from
 `rewrite_creatives = false` with `rewrite_clicks = true` turns it off. Rolling
 back from any `rewrite_clicks = false` also turns click wrapping back on in HTML
-fetched through `/first-party/proxy`.
+fetched through `/first-party/proxy`. Binaries that predate the endpoint
+switches keep every creative endpoint on whatever the switches say, and answer
+`POST /auction` with a `200` no-bid response while `enabled = false`.
 
 **Environment overlays:** The pinned EdgeZero loader cannot create missing TOML
 leaves. Existing configs must add **both** leaves under `[auction]`
@@ -3069,10 +3188,8 @@ missing leaf is silently ignored. `rewrite_clicks` is unset by default and so
 cannot appear as a TOML leaf until you set it; add `rewrite_clicks = true` or
 `false` under `[auction]` before relying on
 `TRUSTED_SERVER__AUCTION__REWRITE_CLICKS`. The leaf only preserves today's
-behavior when it matches what unset resolves to: with `rewrite_creatives =
-true`, `rewrite_clicks = true` does, but with `rewrite_creatives = false` no
-value does (`true` wraps auction links, `false` stops wrapping links in HTML
-fetched through `/first-party/proxy`).
+behavior when it matches what unset resolves to, which is the value of
+`rewrite_creatives`.
 :::
 
 ### Provider map
@@ -3170,12 +3287,15 @@ timeout_ms = 500
 | `routing`             | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                                      |
 | `profile_config`      | No       | `{}`            | Typed object owned by the selected profile                                                              |
 | `notifications`       | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization                                           |
+| `mtls`                | No       | `false`         | Present the active `mtls_slot` client certificate (Fastly only)                                         |
 
 A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
 `[::1]`. Plain HTTP to any other host requires that provider's
 `allow_insecure_http = true` and is for approved demo or test endpoints only:
 its requests carry client IP, geo, consent signals and identifiers in
-cleartext, and its responses can be altered in transit.
+cleartext, and its responses can be altered in transit. A provider with
+`mtls = true` needs an `https` endpoint; see
+[Provider mTLS](./auction-orchestration.md#provider-mtls).
 
 ### Profile configuration
 
