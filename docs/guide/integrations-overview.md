@@ -8,17 +8,17 @@ loaded by a separate tag.
 
 ## Adapter support
 
-| Adapter      | Release status | Health     | Startup status | Startup health | Provider fan-out | Trusted-client-IP handling     | Request normalization            |
-| ------------ | -------------- | ---------- | -------------- | -------------- | ---------------- | ------------------------------ | -------------------------------- |
-| `axum`       | development    | real       | exit 1         | no             | multiple         | outermost sanitize             | none                             |
-| `cloudflare` | development    | absent     | `500`          | no             | multiple         | outermost sanitize             | none                             |
-| `fastly`     | production     | pre router | `500`          | yes            | multiple         | entry-point resolve + sanitize | none                             |
-| `spin`       | experimental   | real       | `503`          | no             | multiple         | outermost sanitize             | innermost Spin-header derivation |
+See the [adapter-support matrix](./api-reference#adapter-and-startup-support)
+for release status, provider fan-out, and request handling, and the
+[operational response contract](./api-reference#operational-probe-contract)
+for liveness, readiness, and startup-failure responses.
 
-This table summarizes the adapter implementations. “Startup health” means
-`/health` still answers 200 when startup fails. Only Fastly does, because it
-answers `/health` before it builds the application, so that answer does not
-mean configuration loaded. “Provider fan-out” describes whether the adapter
+A liveness answer does not prove configuration loaded. The application probe
+hook adds no dependency polling; native Axum can perform an optional Geo-KV
+lookup before that hook. The linked operational contract describes the exact
+responses, authentication exemptions, and platform timing limits.
+
+“Provider fan-out” describes whether the adapter
 can dispatch one auction to multiple configured providers. See the individual
 [Fastly](/guide/fastly), [Axum](/guide/axum-dev),
 [Cloudflare](/guide/cloudflare), and [Spin](/guide/spin) deployment guides for

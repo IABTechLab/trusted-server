@@ -21,7 +21,7 @@ crates/
   trusted-server-adapter-cloudflare/    # Cloudflare Workers entry point (wasm32-unknown-unknown binary)
   trusted-server-adapter-spin/          # Fermyon Spin entry point (wasm32-wasip1 component)
   trusted-server-cli/                   # Host-target `ts` operator CLI
-  trusted-server-identity-providers/    # Server-side identity provider kinds (used by the Fastly adapter)
+  trusted-server-identity-providers/    # Server-side identity provider kinds (used by the Fastly adapter and the CLI)
   trusted-server-js/                    # TypeScript/JS build — per-integration IIFE bundles
     lib/         # TS source, Vitest tests, esbuild pipeline
 ```
@@ -41,6 +41,7 @@ Supporting files: `edgezero.toml`, `fastly.toml`,
 | Viceroy     | 0.22.0 (from `.tool-versions`)           |
 | Wasmtime    | 48.0.1 (from `.tool-versions`)           |
 | Spin        | 4.1.0 (from `.tool-versions`)            |
+| Wrangler    | 4.83.0 (from `.tool-versions`)           |
 | AWS CLI     | 2.36.45 (from `.tool-versions`)          |
 | Terraform   | 1.16.2 (from `.tool-versions`)           |
 
@@ -65,6 +66,7 @@ EDGEZERO_MANIFEST="<release-root>/edgezero.toml" \
   ts deploy --adapter fastly --service-id <service-id> --application-release "<release-root>"
 
 # Run Axum dev server (native — no Viceroy)
+# Prepare config and secrets first: docs/guide/getting-started.md, Option B.
 cargo run -p trusted-server-adapter-axum
 
 # Test Axum adapter only
@@ -108,8 +110,8 @@ cargo test-axum        # Axum dev server adapter (native)
 cargo test-cloudflare  # Cloudflare Workers adapter (native host)
 cargo test-spin        # Spin adapter route tests (native host)
 
-# Core build-digest filesystem tests are native-only.
-cargo test -p trusted-server-core --test template_build_digest
+# Core build-digest filesystem and AWS example config tests are native-only.
+cargo test -p trusted-server-core --test template_build_digest --test aws_example_config
 
 # Run host-target CLI tests (workspace default target is wasm32-wasip1)
 # Use your host triple, for example x86_64-unknown-linux-gnu on CI/Linux
@@ -138,8 +140,8 @@ cargo clippy-spin-wasm
 cargo clippy-cli
 cargo clippy-codegen
 
-# The native-only core build-digest tests are outside the adapter lint aliases.
-cargo clippy -p trusted-server-core --test template_build_digest -- -D warnings
+# The native-only core build-digest and AWS example tests are outside the adapter lint aliases.
+cargo clippy -p trusted-server-core --test template_build_digest --test aws_example_config -- -D warnings
 
 # Check compilation (per-target aliases — bare `cargo check` fails at the workspace root)
 cargo check-fastly && cargo check-axum && cargo check-cloudflare
@@ -366,22 +368,31 @@ Every PR must pass:
 
 1. `cargo fmt --all -- --check`
 2. `cargo clippy-fastly && cargo clippy-axum && cargo clippy-cloudflare && cargo clippy-cloudflare-wasm && cargo clippy-spin-native && cargo clippy-spin-wasm && cargo clippy-cli && cargo clippy-codegen`
-3. `cargo test-fastly && cargo test-fastly-reuse && cargo test-axum && cargo test-cloudflare && cargo test-spin`
-4. `cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity`
+3. `cargo test-fastly && cargo test-fastly-reuse && cargo test-axum && cargo test-cloudflare && cargo test-spin`, then the Axum Geo feature suites `cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront` and `cargo test --locked -p trusted-server-adapter-axum --features geo-kv`
+4. `cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity --test adapter_identity_guard`
 5. JS build and test (`cd crates/trusted-server-js/lib && npx vitest run`)
 6. JS format (`cd crates/trusted-server-js/lib && npm run format`)
 7. Docs format (`cd docs && npm run format`)
 8. Markdown format outside `docs/` (requires `cd docs && npm ci` first): `docs/node_modules/.bin/prettier --config docs/.prettierrc --check "*.md" ".claude/**/*.md" ".github/**/*.md" "crates/**/*.md" "scripts/**/*.md" "tinybird/**/*.md"`; fix with `--write` in place of `--check`
-9. Native core build-digest test and lint (`cargo test -p trusted-server-core --test template_build_digest` and `cargo clippy -p trusted-server-core --test template_build_digest -- -D warnings`)
+9. Native core build-digest and AWS example config tests and lint (`cargo test -p trusted-server-core --test template_build_digest --test aws_example_config` and `cargo clippy -p trusted-server-core --test template_build_digest --test aws_example_config -- -D warnings`)
 10. Wasm clock lint: `scripts/lint-wasm-clock.sh` (crates built into the Cloudflare Worker must use `web_time`, not the `std::time::{Instant,SystemTime}` `now`/`elapsed` methods, which panic there)
 11. Documentation proposal scripts: `shellcheck scripts/docs-proposal/*.sh && node --test scripts/docs-proposal/hunks.test.mjs && scripts/docs-proposal/test.sh`
 12. URL-host linter on lines the PR adds (`lint-domains` job, PRs only); run it locally with `cargo run --manifest-path crates/trusted-server-cli/Cargo.toml --target <host-triple> --bin ts -- dev lint domains --changed-vs origin/main`, using the PR's base branch in place of `main` when it targets another branch
 13. CI Node pin guard: `node --test scripts/check-ci-node-pin.test.mjs && node scripts/check-ci-node-pin.mjs` with the `.tool-versions` Node (every CI job that compiles Rust sets up the `.tool-versions` Node before its first cargo step)
-14. Fastly absolute-deadline network fixtures under Viceroy (the harness builds the adapter test binary itself): `node crates/trusted-server-adapter-fastly/tests/deadline-origin.mjs "$(command -v viceroy)"`
-15. Worker auction-deadline runtime fixtures (`worker-auction-deadlines.yml`): build and lint the runtime fixture, then run it under the local runtime. For Cloudflare, `cargo build --locked -p trusted-server-adapter-cloudflare --example deadline-runtime --target wasm32-unknown-unknown --features cloudflare` and `node scripts/test-worker-auction-deadlines.mjs cloudflare --runtime "$(command -v wrangler)"` (requires wrangler and the `Cargo.lock` wasm-bindgen CLI). For Spin, `cargo build --locked -p trusted-server-adapter-spin --example deadline-runtime --target wasm32-wasip1 --features spin` and `node scripts/test-worker-auction-deadlines.mjs spin --runtime "$(command -v spin)"`. CI lints each fixture with the same `cargo clippy` arguments plus `-- -D warnings`
+14. Fastly absolute-deadline network fixtures under Viceroy (the harness builds the adapter test binary itself): `node crates/trusted-server-adapter-fastly/tests/deadline-origin.mjs "$(command -v viceroy)"`; the creative-proxy identity policy fixture, `node --test crates/trusted-server-adapter-fastly/tests/proxy-policy-origin.test.mjs && node crates/trusted-server-adapter-fastly/tests/proxy-policy-origin.mjs "$(command -v viceroy)"`; and the identity conformance launcher, `node --test scripts/test-identity-conformance.test.mjs && node scripts/test-identity-conformance.mjs fastly` with `cargo test -p trusted-server-core --lib identity_conformance`
+15. Worker auction-deadline runtime fixtures (`worker-auction-deadlines.yml`): build and lint the runtime fixture, then run it under the local runtime. For Cloudflare, `cargo build --locked -p trusted-server-adapter-cloudflare --example deadline-runtime --target wasm32-unknown-unknown --features cloudflare` and `node scripts/test-worker-auction-deadlines.mjs cloudflare --runtime "$(command -v wrangler)"` (requires wrangler and the `Cargo.lock` wasm-bindgen CLI). For Spin, `cargo build --locked -p trusted-server-adapter-spin --example deadline-runtime --target wasm32-wasip1 --features spin` and `node scripts/test-worker-auction-deadlines.mjs spin --runtime "$(command -v spin)"`. The request-store fixture follows the same steps with `--example store-runtime` in place of `--example deadline-runtime`: check its harness with `node --test scripts/test-runtime-stores.test.mjs`, build it, then run `node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)"` or `node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"`. CI lints each fixture with the same `cargo clippy` arguments plus `-- -D warnings`
 16. Release producer checks: `node --test scripts/release/phase1.test.mjs && shellcheck scripts/release/phase1-build.sh`
 17. Fastly response diff script: `node --test scripts/fastly-response-diff.test.mjs` with the `.tool-versions` Node
 18. Core executor lint: `scripts/lint-core-block-on.sh` (core production code must await, never call `futures::executor::block_on`; adapters bridge at their entry points)
+19. Native provider acceptance script helpers: `node --test 'scripts/tests/*.test.mjs'` with the `.tool-versions` Node. CI runs only these helper tests and never starts Axum against the AppConfig Agent or Secrets Manager, so run the full Docker acceptance, `node scripts/test-native-providers.mjs <absolute binary path>` against a build with `aws-appconfig-agent,aws-secrets-manager`, locally before changing provider-selected startup
+20. Production health/startup contract (`health-startup-contract.yml`): `./scripts/smoke-fastly.sh`, `./scripts/smoke-axum.sh`, `./scripts/smoke-cloudflare.sh`, and `./scripts/smoke-spin.sh`, using the pinned runtimes and Node from `.tool-versions`; `node --test scripts/smoke-fixtures.test.mjs` checks their Node fixtures. These build production artifacts without `test-utils`; any explicit artifact override must point to a fresh build of the tested revision. See `scripts/README.md` for prerequisites and retained diagnostics.
+21. Serving runtime process-environment guard: `scripts/test-runtime-env.sh && scripts/lint-runtime-env.sh`. Production code must use `trusted_server_core::runtime_env!` with a compile-time `TRUSTED_SERVER__` name or a justified Fastly metadata exception. Build scripts, compile-time inputs, tests, operator tools, platform bindings and EdgeZero internals are outside this gate.
+22. Native Axum feature suites: `cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront`, `--features geo-kv` and `--features aws-dynamodb-ec`, each run on its own
+23. Native AWS example (`native-aws-workload.yml`), with the `.tool-versions` Terraform and Node: `node --test deploy/examples/native-aws-workload/test-workflow.mjs deploy/examples/native-aws-workload/test-operator-guide.mjs`, then `terraform fmt -check -recursive`, `terraform init -backend=false -input=false -lockfile=readonly` and `terraform validate` in `deploy/examples/native-aws-workload`, its `retained` root and its `bootstrap` root
+24. Native AWS runtime wrapper (`format.yml` job `native-aws-wrapper`): `shellcheck deploy/runtime/native-aws/entrypoint.sh && node --test deploy/runtime/native-aws/test-entrypoint.mjs`
+25. Native container and record image (`native-container.yml`, Docker): `docker build -t ts-rc-local:test .` and `node scripts/test-native-container.mjs ts-rc-local:test`, then the DynamoDB Local record image run, `node scripts/test-native-ec-image.mjs` (see the workflow for its arguments)
+26. Stock celld records (`stock-celld-records.yml`): the ignored `real_celld` Axum tests against EdgeZero's stock celld service; the workflow sets up the service and its sentinels
+27. Geo consent conformance: `node --test --test-timeout=60000 scripts/test-geo-consent.test.mjs && node scripts/test-geo-consent.mjs "$(command -v viceroy)"` (the real Fastly geo lookup under Viceroy), and the native identity and geo conformance rejection controls: `cargo test -p trusted-server-core --lib identity_conformance && cargo test -p trusted-server-core --lib geo_consent`
 
 CI also runs these HTML EOF checks. Run them locally only when changing EOF
 finalization, publisher or HTML-processor code:
