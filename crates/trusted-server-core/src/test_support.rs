@@ -1,6 +1,8 @@
 #[cfg(test)]
 pub(crate) mod body_read;
 #[cfg(any(test, feature = "test-utils"))]
+pub mod geo_consent;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod identity_conformance;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod ja4;
@@ -202,6 +204,10 @@ pub mod tests {
     /// # Panics
     ///
     /// Panics if the router cannot render its response.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the test harness returns the router's complete response unchanged"
+    )]
     pub async fn run_pre_dispatch_hook<H: PreDispatchHook>(
         hook: H,
         request: Request<Body>,
@@ -906,5 +912,24 @@ pub mod fixtures {
             "id = \"example-provider\"\nkind = \"example-kind\"\nendpoint = \"https://ids.example.com/v1\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]",
         )
         .expect("should parse identity provider")
+    }
+
+    /// An HTTPS auction provider, `example-mtls`, that sets `mtls = true`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the embedded TOML or provider ID is invalid.
+    #[must_use]
+    pub fn mtls_auction_provider() -> (
+        crate::auction::plan::ProviderId,
+        crate::auction::plan::ProviderConfig,
+    ) {
+        (
+            "example-mtls".parse().expect("should parse provider ID"),
+            toml::from_str(
+                "protocol = \"openrtb-2.6\"\nendpoint = \"https://pbs.example.com/openrtb2/auction\"\nrouting = \"all_eligible\"\nmtls = true",
+            )
+            .expect("should parse auction provider"),
+        )
     }
 }

@@ -214,6 +214,7 @@ fn build_state_with_services(
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Cloudflare")?;
     settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
+    trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Cloudflare")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
@@ -850,6 +851,24 @@ mod tests {
     }
 
     #[test]
+    fn mtls_auction_provider_fails_startup() {
+        let mut settings = aps_profile_settings();
+        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        settings.auction.providers.insert(id, provider);
+
+        let Err(error) = build_state_with_settings(settings) else {
+            panic!("should refuse to start with an mtls auction provider");
+        };
+
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("example-mtls")
+                && message.contains("Cloudflare adapter cannot present client certificates"),
+            "should name the provider and the adapter: {message}"
+        );
+    }
+
+    #[test]
     fn enabled_identity_provider_fails_startup() {
         let mut settings = aps_profile_settings();
         settings.ec.identity_providers =
@@ -889,6 +908,7 @@ mod tests {
             "aps-main".parse().expect("should parse APS provider ID"),
             trusted_server_core::auction::ProviderConfig {
                 allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: "aps".to_string(),
                 endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -956,6 +976,7 @@ mod tests {
                         id.parse().expect("should parse provider ID"),
                         trusted_server_core::auction::ProviderConfig {
                             allow_insecure_http: false,
+                            mtls: false,
                             protocol: "openrtb-2.6".to_string(),
                             profile: "standard".to_string(),
                             endpoint: format!("https://{id}.example/openrtb"),
@@ -1368,5 +1389,73 @@ mod startup_contract_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod country_only_us_tests {
+    use super::*;
+    use edgezero_core::http::request_builder;
+    use edgezero_core::params::PathParams;
+    use futures::executor::block_on;
+    use trusted_server_core::consent::jurisdiction::Jurisdiction;
+    use trusted_server_core::platform::HttpClient;
+    use trusted_server_core::test_support::scripted_client::ScriptedHttpClient;
+
+    #[test]
+    fn country_only_us_ec_requires_consent() {
+        let settings = Settings::from_toml(
+            r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "example-user"
+                password = "fictional-password"
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.example.com"
+                proxy_secret = "fictional-proxy-secret"
+                [ec]
+                passphrase = "fictional-passphrase-at-least-32-bytes"
+            "#,
+        )
+        .expect("should parse country-only US settings");
+        for (cookie, allowed) in [("", false), ("__gpp=DBABLA~BVQqAAAAAgA.QA", true)] {
+            let mut req = request_builder()
+                .uri("https://publisher.example.com/article")
+                .header("cf-ipcountry", "US")
+                .header("cf-connecting-ip", "203.0.113.7")
+                .header("cookie", cookie)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build country-only US request");
+            req.extensions_mut()
+                .insert(HttpClient::with_client(ScriptedHttpClient::forbidding()));
+            let ctx = RequestContext::new(req, PathParams::default());
+            let services = build_runtime_services(&ctx).expect("should build runtime services");
+            let req = ctx.into_request().expect("should recover the request");
+            let mut ec = build_ec_context(&settings, &services, &req);
+            assert_eq!(
+                ec.consent().jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply US policy without a state"
+            );
+            assert_eq!(
+                ec.ec_allowed(),
+                allowed,
+                "should require a US consent signal for cookie {cookie:?}"
+            );
+            block_on(ec.generate_if_needed(&settings, None))
+                .expect("should evaluate EC generation");
+            assert_eq!(
+                ec.ec_value().is_some(),
+                allowed,
+                "should mint EC only with the US GPP grant"
+            );
+            assert_eq!(
+                ec.ec_generated(),
+                allowed,
+                "should report the generation outcome"
+            );
+        }
     }
 }

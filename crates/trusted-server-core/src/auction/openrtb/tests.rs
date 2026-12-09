@@ -48,6 +48,7 @@ fn config_with_endpoint(profile: &str, profile_config: Value, endpoint: &str) ->
             provider_id.clone(),
             ProviderConfig {
                 allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: profile.to_string(),
                 endpoint: endpoint.to_string(),
@@ -73,6 +74,7 @@ fn config_with_endpoint(profile: &str, profile_config: Value, endpoint: &str) ->
         },
         mediator: None,
         request_signing: None,
+        mtls_slot: Default::default(),
     }
 }
 
@@ -339,6 +341,23 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
     let cases = [
         ("empty", ConsentContext::default()),
         (
+            "us-country-only-empty",
+            ConsentContext {
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
+            "us-country-only-signals",
+            ConsentContext {
+                raw_us_privacy: Some("1YNN".to_owned()),
+                raw_gpp_string: Some("DBABLA~BVQqAAAAAgA.QA".to_owned()),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
             "gdpr",
             ConsentContext {
                 gdpr_applies: true,
@@ -373,6 +392,40 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 ..Default::default()
             },
         ),
+        (
+            "gpp-not-applicable",
+            ConsentContext {
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::NonRegulated,
+                ..Default::default()
+            },
+        ),
+        (
+            "gdpr-gpp-excludes-tcf",
+            ConsentContext {
+                gdpr_applies: true,
+                raw_tc_string: Some("tc-string".to_string()),
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::Gdpr,
+                ..Default::default()
+            },
+        ),
+        (
+            "us-tcf-gpp",
+            ConsentContext {
+                gdpr_applies: true,
+                raw_tc_string: Some("tc-string".to_string()),
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![7]),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("CA".to_string()),
+                ..Default::default()
+            },
+        ),
     ];
     for (name, consent) in cases {
         for profile in ["standard", "prebid-server", "aps"] {
@@ -393,7 +446,7 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                     json!(u8::from(consent.gdpr_applies)),
                     "{name}"
                 );
-            } else if name == "empty" {
+            } else if name == "empty" || name == "us-country-only-empty" {
                 assert!(regs.is_none(), "{profile} should omit empty regs");
             } else {
                 let regs = regs.expect("should emit actionable regs");
@@ -413,6 +466,26 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 !serialized.contains("1YYY"),
                 "must never synthesize USP from GPC"
             );
+            if name == "us-country-only-signals" {
+                let regs = regs.expect("should forward country-only US signals");
+                assert_eq!(
+                    regs["gdpr"],
+                    json!(0),
+                    "should not serialize the US pseudo-state as GDPR"
+                );
+                for fields in [regs, &regs["ext"]] {
+                    assert_eq!(fields["us_privacy"], "1YNN", "should preserve US Privacy");
+                    assert_eq!(
+                        fields["gpp"], "DBABLA~BVQqAAAAAgA.QA",
+                        "should preserve GPP"
+                    );
+                    assert_eq!(
+                        fields["gpp_sid"],
+                        json!([7]),
+                        "should preserve real GPP section IDs"
+                    );
+                }
+            }
             if name == "usp-gpp" {
                 let regs = regs.expect("should have explicit fields");
                 assert_eq!(regs["us_privacy"], "1YNN");
@@ -421,6 +494,33 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 assert_eq!(regs["ext"]["us_privacy"], "1YNN");
                 assert_eq!(regs["ext"]["gpp"], "gpp-string");
                 assert_eq!(regs["ext"]["gpp_sid"], json!([7, 8]));
+            }
+            if name == "gpp-not-applicable" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string");
+                assert_eq!(regs["gpp_sid"], json!([-1]));
+                assert_eq!(regs["ext"]["gpp"], "gpp-string");
+                assert_eq!(regs["ext"]["gpp_sid"], json!([-1]));
+            }
+            if name == "gdpr-gpp-excludes-tcf" {
+                let regs = regs.expect("should have explicit fields");
+                if profile == "aps" {
+                    assert_eq!(regs["gpp_sid"], json!([-1]), "APS forwards GPP verbatim");
+                } else {
+                    assert!(
+                        regs.get("gpp").is_none() && regs.get("gpp_sid").is_none(),
+                        "{profile} should omit GPP fields that would override regs.gdpr in PBS"
+                    );
+                    assert!(
+                        regs["ext"].get("gpp").is_none() && regs["ext"].get("gpp_sid").is_none(),
+                        "{profile} should omit regs.ext GPP fields"
+                    );
+                }
+            }
+            if name == "us-tcf-gpp" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string", "{profile}");
+                assert_eq!(regs["gpp_sid"], json!([7]), "{profile}");
             }
         }
     }
@@ -1603,6 +1703,16 @@ async fn execute_through_provider(
     routed: &RoutedAuction,
     reply: ScriptedReply,
 ) -> (AuctionResponse, ScriptedHttpClient) {
+    execute_through_provider_with(plan, routed, reply, ScriptedHttpClient::http_client).await
+}
+
+/// [`execute_through_provider`] through the facade `facade` builds over the scripted client.
+async fn execute_through_provider_with(
+    plan: &AuctionPlan,
+    routed: &RoutedAuction,
+    reply: ScriptedReply,
+    facade: impl FnOnce(&ScriptedHttpClient) -> edgezero_core::outbound::HttpClient,
+) -> (AuctionResponse, ScriptedHttpClient) {
     let provider_plan = plan.providers()[0].clone();
     let provider = GenericOpenRtbProvider::new(provider_plan.clone());
     let client = ScriptedHttpClient::new(&TestClock::new());
@@ -1616,8 +1726,7 @@ async fn execute_through_provider(
     else {
         panic!("should build an unsent provider request");
     };
-    let response = client
-        .http_client()
+    let response = facade(&client)
         .send(request)
         .await
         .expect("should answer the provider request");
@@ -1626,6 +1735,120 @@ async fn execute_through_provider(
         .await
         .expect("should parse the provider response");
     (parsed, client)
+}
+
+/// The standard fixture plan with its provider's `mtls` set to `mtls`.
+fn standard_fixture_with_mtls(mtls: bool) -> (AuctionPlan, RoutedAuction) {
+    let (plan, _routed, _request) = standard_fixture();
+    let mut raw = config(
+        "standard",
+        json!({"request_ext": {"fixture": true}, "imp_ext": {"slot_fixture": true}}),
+    );
+    let provider_id = ProviderId::from_str("fictional-provider").expect("should parse provider");
+    let provider = raw
+        .providers
+        .get_mut(&provider_id)
+        .expect("should find provider");
+    provider.routing = RoutingMode::Explicit;
+    provider.mtls = mtls;
+    raw.bidders.insert(
+        crate::auction::plan::BidderId::from_str("exampleBidder").expect("should parse bidder"),
+        BidderRouteConfig {
+            provider: provider_id,
+        },
+    );
+    let secured = AuctionPlan::compile(raw).expect("should compile the mtls fixture plan");
+    assert_eq!(
+        secured.providers()[0].endpoint,
+        plan.providers()[0].endpoint,
+        "should differ from the standard fixture only in mtls"
+    );
+    let inbound = Request::builder()
+        .uri("https://publisher.example/auction")
+        .body(EdgeBody::empty())
+        .expect("should build inbound request");
+    let routed = route_auction(canonical_parity_auction_request(), &inbound, &secured, None);
+    (secured, routed)
+}
+
+fn bid_reply() -> ScriptedReply {
+    ScriptedReply::status(StatusCode::OK).body(
+        serde_json::to_vec(&json!({"seatbid":[{"seat":"fictional-seat","bid":[
+            {"id":"good","impid":"fictional-slot","price":1.25,"adm":"<div>fictional</div>","w":300,"h":250}
+        ]}]}))
+        .expect("should serialize response"),
+    )
+}
+
+#[test]
+fn mtls_provider_presents_the_auction_identity_and_changes_nothing_else() {
+    futures::executor::block_on(async {
+        let (plain_plan, plain_routed) = standard_fixture_with_mtls(false);
+        let (plain, plain_client) = execute_through_provider_with(
+            &plain_plan,
+            &plain_routed,
+            bid_reply(),
+            ScriptedHttpClient::http_client_with_manifest_identities,
+        )
+        .await;
+        let (secured_plan, secured_routed) = standard_fixture_with_mtls(true);
+        let (secured, secured_client) = execute_through_provider_with(
+            &secured_plan,
+            &secured_routed,
+            bid_reply(),
+            ScriptedHttpClient::http_client_with_manifest_identities,
+        )
+        .await;
+
+        let plain_sent = plain_client.requests();
+        let secured_sent = secured_client.requests();
+        assert_eq!(
+            (plain_sent.len(), secured_sent.len()),
+            (1, 1),
+            "should send one request each"
+        );
+        assert_eq!(
+            plain_sent[0].client_identity, None,
+            "should present no identity without mtls"
+        );
+        assert_eq!(
+            secured_sent[0].client_identity.as_deref(),
+            Some(crate::auction::plan::MtlsSlot::Blue.identity_name()),
+            "should present the auction identity with mtls"
+        );
+        let (plain_request, secured_request) = (&plain_sent[0], &secured_sent[0]);
+        assert_eq!(
+            (
+                &secured_request.method,
+                &secured_request.uri,
+                &secured_request.headers,
+                &secured_request.body,
+                &secured_request.timeout,
+                &secured_request.cache_policy,
+                &secured_request.max_decoded_response_bytes,
+            ),
+            (
+                &plain_request.method,
+                &plain_request.uri,
+                &plain_request.headers,
+                &plain_request.body,
+                &plain_request.timeout,
+                &plain_request.cache_policy,
+                &plain_request.max_decoded_response_bytes,
+            ),
+            "should change nothing else about the request"
+        );
+        assert_eq!(
+            (
+                &secured.status,
+                secured.bids.len(),
+                secured.provider.as_str()
+            ),
+            (&plain.status, plain.bids.len(), plain.provider.as_str()),
+            "should parse and attribute the response as without mtls"
+        );
+        assert_eq!(secured.status, BidStatus::Success);
+    });
 }
 
 #[test]
