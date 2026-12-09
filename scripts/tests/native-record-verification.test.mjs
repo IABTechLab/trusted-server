@@ -9,7 +9,7 @@ import {
 
 const prefix = '2026-01-01T00:00:00.000Z INFO  '
 const draining = `${prefix}[edgezero::native] event=lifecycle phase=draining reason=drain_requested grace_ms=3000`
-const written = `${prefix}[trusted_server_core::ec::app::lookups] After-response lookups: write outcome=written`
+const written = `${prefix}[trusted_server_core::ec::after_response] After-response lookups: write outcome=written conflicts=0`
 const stopped = `${prefix}[edgezero::native] event=lifecycle phase=stopped reason=stopped grace_ms=3000`
 const complete = [draining, written, stopped].join('\n')
 
@@ -71,7 +71,7 @@ for (const [name, lines] of [
   ['ACK after stopped', [draining, stopped, written]],
   [
     'wrong target',
-    [draining, written.replace('ec::app::lookups', 'ec::fixture'), stopped],
+    [draining, written.replace('ec::after_response', 'ec::fixture'), stopped],
   ],
   ['wrong level', [draining, written.replace('INFO', 'DEBUG'), stopped]],
   [

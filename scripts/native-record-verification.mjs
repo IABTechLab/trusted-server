@@ -31,8 +31,10 @@ export function assertAfterResponseCompletion(text) {
   )
   const written = records.find(
     (record) =>
-      record?.target === 'trusted_server_core::ec::app::lookups' &&
-      record.message === 'After-response lookups: write outcome=written' &&
+      record?.target === 'trusted_server_core::ec::after_response' &&
+      /^After-response lookups: write outcome=written conflicts=\d+$/.test(
+        record.message
+      ) &&
       draining.index < record.index &&
       record.index < stopped.index
   )
