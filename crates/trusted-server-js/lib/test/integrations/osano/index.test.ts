@@ -148,17 +148,45 @@ describe('integrations/osano consent mirror', () => {
     expect(getCookie(MARKER_COOKIE)).toBe('osano');
   });
 
-  it('omits __gpp_sid for empty or not-applicable section lists', async () => {
+  it('mirrors -1 and 0 sentinel applicableSections into __gpp_sid', async () => {
     document.cookie = '__gpp_sid=stale; path=/';
     document.cookie = `${MARKER_COOKIE}=osano; path=/`;
     setGppApi('ready-gpp', [-1]);
 
-    const result = await mirrorOsanoConsent();
+    const notApplicableResult = await mirrorOsanoConsent();
 
-    expect(result).toBe(true);
+    expect(notApplicableResult).toBe(true);
+    expect(getCookie('__gpp')).toBe('ready-gpp');
+    expect(getCookie('__gpp_sid')).toBe('-1');
+    expect(getCookie(MARKER_COOKIE)).toBe('osano');
+
+    setGppApi('ready-gpp', [0]);
+
+    const undeterminedResult = await mirrorOsanoConsent();
+
+    expect(undeterminedResult).toBe(true);
+    expect(getCookie('__gpp_sid')).toBe('0');
+  });
+
+  it('clears __gpp_sid for empty or absent applicableSections lists', async () => {
+    document.cookie = '__gpp_sid=stale; path=/';
+    document.cookie = `${MARKER_COOKIE}=osano; path=/`;
+    setGppApi('ready-gpp', []);
+
+    const emptyResult = await mirrorOsanoConsent();
+
+    expect(emptyResult).toBe(true);
     expect(getCookie('__gpp')).toBe('ready-gpp');
     expect(getCookie('__gpp_sid')).toBeUndefined();
     expect(getCookie(MARKER_COOKIE)).toBe('osano');
+
+    document.cookie = '__gpp_sid=stale; path=/';
+    setGppApi('ready-gpp', undefined);
+
+    const missingResult = await mirrorOsanoConsent();
+
+    expect(missingResult).toBe(true);
+    expect(getCookie('__gpp_sid')).toBeUndefined();
   });
 
   it('mirrors TCF consent strings from __tcfapi', async () => {

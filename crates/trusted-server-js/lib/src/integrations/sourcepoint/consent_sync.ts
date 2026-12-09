@@ -1,5 +1,8 @@
 import { log } from '../../core/log';
 
+/** Signals that the Sourcepoint consent POST completed on this page. */
+export const SOURCEPOINT_CONSENT_CONFIRMED = 'ts-sourcepoint-consent-confirmed';
+
 export interface ConsentSnapshot {
   gppString: string | null;
   applicableSections: number[];
@@ -44,6 +47,9 @@ export class ConsentSync {
           // The endpoint returns no identity data; discard any error body too.
           void response.body?.cancel().catch(() => {});
           if (response.status !== 204) this.failed(body);
+          else if (!this.stopped && this.lastSnapshot === body) {
+            document.dispatchEvent(new Event(SOURCEPOINT_CONSENT_CONFIRMED));
+          }
         })
         .catch(() => this.failed(body));
     } catch {

@@ -126,6 +126,11 @@ gates and their fail-closed defaults are built in.
   created. A valid US GPP non-opt-out signal can permit creation; GPC and
   explicit US opt-outs block it. The fallback does not assert a particular
   state, change GDPR applicability, or invent a GPP section ID.
+- On Fastly, an empty or malformed subdivision (`?`, `NO REGION`, empty, or
+  one that fails the subdivision syntax check) is dropped and the country kept,
+  so a US request uses the strict US rules and a GDPR country keeps GDPR.
+  Axum's protected CloudFront Geo rejects the whole location for the same
+  input, so the jurisdiction is unknown there and EC creation fails closed.
 - Readable US regions outside `consent.us_states.privacy_states` retain the
   non-regulated rules. With no geolocation data, jurisdiction remains unknown
   and EC creation fails closed.

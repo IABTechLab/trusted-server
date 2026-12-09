@@ -197,6 +197,11 @@ geography remains Unknown. Configured GDPR countries and US privacy states keep
 their existing consent rules. This extraction does not change TCF/GPC/identity
 policy.
 
+A malformed or empty CloudFront subdivision makes the whole location unusable,
+so the request's jurisdiction is unknown and EC creation fails closed. Fastly
+instead drops only the subdivision and keeps the country, so the same input
+there uses the country's rules.
+
 A handler error, such as an oversized request body, passes through the finalize
 middleware, which retains Geo/TS headers without replacing the framework status.
 The pinned EdgeZero has no admitted-error finalizer, so an error EdgeZero

@@ -225,7 +225,7 @@ http.createServer((req, res) => {
       'missing-secret',
       envelope(fixture),
       '',
-      /required app-config secret at .* is missing/,
+      /required app-config secret at .* is missing in trusted_server_secrets(?=;|\r?$)/m,
     ],
   ]) {
     const app = await launch(label, data, secretText)
@@ -271,10 +271,10 @@ http.createServer((req, res) => {
     )
     assert.match(logs, diagnostic, `${label} must report its own cause`)
     const failed = logs.indexOf('Trusted Server initialization failed')
-    const ready = logs.indexOf('phase=ready')
+    const ready = logs.search(/\bevent=lifecycle\b[^\n]*\bphase=ready\b/)
     assert(
       ready === -1 || failed < ready,
-      `${label} must fail initialization before the listener is ready`
+      `${label} must fail initialization before a runner lifecycle-ready event`
     )
     console.log(`PASS ${label} serves the failure router`)
     console.log(logs)
