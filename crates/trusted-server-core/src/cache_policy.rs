@@ -289,15 +289,17 @@ pub fn is_edge_cache_header_name(name: &str) -> bool {
 /// as `not-private` or `no-storey` do not match `private` / `no-store`.
 #[must_use]
 pub fn cache_control_value_has_directive(value: &str, directive: &str) -> bool {
-    let part_has_directive = |part: &str| {
+    cache_control_value_matches(value, |part| {
         let part = part.trim();
         let directive_name = part
             .find(['=', ';'])
             .map_or(part, |end| &part[..end])
             .trim();
         directive_name.eq_ignore_ascii_case(directive)
-    };
+    })
+}
 
+fn cache_control_value_matches(value: &str, matches: impl Fn(&str) -> bool) -> bool {
     let mut quoted = false;
     let mut escaped = false;
     let mut part_start = 0;
@@ -313,14 +315,14 @@ pub fn cache_control_value_has_directive(value: &str, directive: &str) -> bool {
         } else if character == '"' {
             quoted = true;
         } else if character == ',' {
-            if part_has_directive(&value[part_start..index]) {
+            if matches(value[part_start..index].trim()) {
                 return true;
             }
             part_start = index + character.len_utf8();
         }
     }
 
-    part_has_directive(&value[part_start..])
+    matches(value[part_start..].trim())
 }
 
 /// Return true when any `Cache-Control` header value contains `directive`.
@@ -338,6 +340,22 @@ pub fn cache_control_headers_have_directive(headers: &HeaderMap, directive: &str
 pub fn cache_control_headers_are_private_or_no_store(headers: &HeaderMap) -> bool {
     cache_control_headers_have_directive(headers, "private")
         || cache_control_headers_have_directive(headers, "no-store")
+}
+
+/// Returns whether the policy prohibits storage of the entire response by shared caches.
+///
+/// A field-qualified `private` directive protects only the named fields.
+/// Generic directive matching remains appropriate for conservative cache vetoes.
+pub(crate) fn cache_control_headers_forbid_shared_storage(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            cache_control_value_matches(value, |part| {
+                part.eq_ignore_ascii_case("private") || part.eq_ignore_ascii_case("no-store")
+            })
+        })
 }
 
 /// Apply `Cache-Control: no-store, private` and strip all shared-cache headers.

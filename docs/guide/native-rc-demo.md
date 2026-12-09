@@ -192,10 +192,15 @@ located country/subdivision supplies one request-local snapshot to Core and
 response finalization. Missing detail is absent rather than empty text or zero
 coordinates. Complete populated Geo fields retain their existing flat wire
 names. Unselected, untrusted and unavailable outcomes supply no location.
-Country-only US geography retains Core's existing non-regulated fallback; missing
+Country-only US geography uses Core's strict US rules (`UsState("US")`); missing
 geography remains Unknown. Configured GDPR countries and US privacy states keep
 their existing consent rules. This extraction does not change TCF/GPC/identity
 policy.
+
+A malformed or empty CloudFront subdivision makes the whole location unusable,
+so the request's jurisdiction is unknown and EC creation fails closed. Fastly
+instead drops only the subdivision and keeps the country, so the same input
+there uses the country's rules.
 
 A handler error, such as an oversized request body, passes through the finalize
 middleware, which retains Geo/TS headers without replacing the framework status.

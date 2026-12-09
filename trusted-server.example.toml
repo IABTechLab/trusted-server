@@ -71,6 +71,11 @@ public_origin = "https://ads.example.com"
 proxy_secret = "publisher_proxy_secret"
 # Optional: override the outbound Host header sent to origin_url.
 # origin_host_header_override = "www.example.com"
+# Optional: send the resolved client IP to origin_url in this header. The Fastly
+# and Spin adapters strip client-supplied Fastly-Client-IP, so set this when the
+# origin's WAF, logs, or geolocation read it. On Fastly behind a CDN, pair it
+# with [trusted_client_ip].
+# origin_client_ip_header = "fastly-client-ip"
 # Optional: max bytes buffered when a response is post-processed in full (HTML
 # rewriting/injection) instead of streamed. Default 16 MiB; larger responses
 # return 502. Raise for deployments serving very large publisher pages.
@@ -86,6 +91,10 @@ proxy_secret = "publisher_proxy_secret"
 # REQUIRED — Edge Cookie (EC) identity
 # -----------------------------------------------------------------------------
 [ec]
+# Configurable EC lifetime (1-400 days); default one year.
+# max_age_days = 365
+# Same-value renewal on each eligible visit (DEC-13), off by default.
+# sliding_refresh = false
 # Secret Store key for the secret used to derive EC identifiers.
 passphrase = "ec_passphrase"
 # Max partners pulled per navigation (0 = no limit).
@@ -104,10 +113,15 @@ pull_sync_concurrency = 3
 # the Cookie header past the origin's header size limit.
 # forward_eids_cookie_to_origin = false
 # Device-signal rule for EC creation. "lenient" (default) blocks only known
-# non-browser fingerprints (none are listed yet, so it blocks no client today);
-# "strict" also requires trusted JA4 and a recognized User-Agent platform, so
-# clients without JA4 create no EC. Only Fastly supplies trusted JA4.
+# non-browsers, such as a trusted JA4 whose TLS client family contradicts the
+# User-Agent's browser family; "strict" also requires trusted JA4 and a
+# recognized User-Agent platform, so clients without JA4 create no EC.
 # browser_gate = "lenient"
+# JA4 contradictions that do not block EC creation. "off" (default) exempts
+# none; "non_browser" exempts a non-browser TLS stack (Python's) behind a
+# browser User-Agent, for readers behind a TLS-intercepting proxy, while a
+# browser-engine mismatch still blocks; "all" exempts every contradiction.
+# ja4_contradiction_exempt = "off"
 
 # EC record store. Without a provider this is the Fastly shorthand: Fastly
 # opens the KV store this resource link names, while Axum, Cloudflare and Spin
@@ -132,6 +146,11 @@ store = "trusted_server_kv"
 # also mirror provider-written UIDs to the JS-readable __Host-ts-eids-mirror
 # cookie (default false; requires bidstream_enabled)
 # mirror_enabled = false
+# keep each UID a provider writes for this source this many days (1-365), in
+# place of the provider's own period; the mirror keeps it valid as long. Unset,
+# a sharedid source or a pull-sync partner uses 365 days and any other source
+# follows its provider, up to 30 days.
+# uid_lifetime_days = 365
 # Only for inbound identify or batch-sync API access:
 # api_token = "partner_api_token"
 # Required when pull sync is enabled:
@@ -365,8 +384,8 @@ store = "trusted_server_kv"
 # module, or else from `_sharedid`, falling back to the legacy `_pubcid`, and
 # sends it as a device-based (atype 1) ID. `sources` defaults to
 # ["pubcid.org"], which needs a matching [[ec.partners]] entry. Cookie and
-# generated IDs are kept for 30 days, and a live stored ID wins over a
-# different cookie ID.
+# generated IDs are kept for 365 days, or for the partner's uid_lifetime_days,
+# and a live stored ID wins over a different cookie ID.
 # The `_pubcid_optout` cookie suppresses it. With generate = true, when no
 # cookie holds an ID and none is stored, Trusted Server generates a random UUID
 # and stores it in the row. When Prebid keeps SharedID in a cookie, generate
@@ -478,6 +497,8 @@ store = "trusted_server_kv"
 # applies_in = ["AT","BE","BG","HR","CY","CZ","DK","EE","FI","FR","DE","GR","HU","IE","IT","LV","LT","LU","MT","NL","PL","PT","RO","SK","SI","ES","SE","IS","LI","NO","GB"]
 #
 # [consent.us_states]
+# Apply US state rules to every US reader, including those without a region.
+# all_states = false
 # privacy_states = ["CA","VA","CO","CT","UT","MT","OR","TX","FL","DE","IA","NE","NH","NJ","TN","MN","MD","IN","KY","RI"]
 #
 # [consent.us_privacy_defaults]
@@ -604,13 +625,16 @@ proxy = "enabled"
 # Keep disabled until provider endpoints, routes, and profile values below are
 # replaced with deployment-specific settings.
 enabled = false
+# While disabled, POST /auction is turned off and answers a 404.
+
 # Rewrite winning-bid creative asset URLs (images, scripts, styles, media,
 # iframes, CSS url()) to first-party /first-party/proxy endpoints (default
 # true). Set false to leave asset URLs direct. When this or rewrite_clicks is
 # on, a bidder <base> loses its href (a target is kept), and POST /auction
 # creatives get the TSJS runtime. Sanitization
 # is controlled separately by `sanitize_creatives` below. Restore true before
-# rolling back to an older binary that rejects unknown fields.
+# rolling back to an older binary that rejects unknown fields. While false,
+# /first-party/proxy and /first-party/sign are turned off and answer a 404.
 rewrite_creatives = true
 # Wrap creative click-through links (<a href>, <area href>) in signed
 # /first-party/click redirects. Unset (the default) follows rewrite_creatives
@@ -619,6 +643,9 @@ rewrite_creatives = true
 # keep that behavior: any explicit value is stored in the pushed config, and
 # binaries older than this setting reject it. Uncomment it before relying on
 # TRUSTED_SERVER__AUCTION__REWRITE_CLICKS, which cannot create a missing leaf.
+# While this is false, or unset with rewrite_creatives false,
+# /first-party/click and /first-party/proxy-rebuild are turned off and answer
+# a 404.
 # rewrite_clicks = true
 # Strip executable markup (script/object/embed/form/...) from winning-bid adm,
 # removing those elements together with their inner content. Defaults to false
@@ -633,6 +660,11 @@ rewrite_creatives = true
 # blank slots on a script-heavy demand stack.
 sanitize_creatives = false
 timeout_ms = 2000
+# Client identity slot that providers with `mtls = true` present: "blue"
+# (default) or "green". Rotate by provisioning the idle slot's
+# auction-providers-<slot>.* entries, waiting for them to propagate, then
+# switching this. Binaries older than this setting reject "green".
+# mtls_slot = "blue"
 # mediator = "adserver_mock"       # optional mediator integration
 # Context keys the JS client may forward into auction requests (allowlist;
 # empty blocks all).
@@ -645,6 +677,10 @@ profile = "prebid-server"
 endpoint = "https://prebid.example.com/openrtb2/auction"
 # `prebid-server` defaults to 1000 ms when omitted.
 routing = "explicit"
+# Present the active `auction.mtls_slot` client certificate from the Fastly
+# config and secret stores, for a provider that requires mTLS. Fastly only;
+# requires https.
+# mtls = true
 
 [auction.providers.pbs-main.profile_config]
 debug = false
@@ -679,8 +715,9 @@ provider = "pbs-main"
 # Set false to disable server-side ad templates while keeping slot definitions
 # and direct POST /auction callers. Structurally inactive templates fall back to
 # the browser-only `Cache-Control: private, max-age=60` policy (this is one
-# cause of it). Origin private/no-store policies, and bot/prefetch/consent-denied
-# requests, retain their origin policy; CDN-specific cache headers are unchanged.
+# cause of it). Whole-response origin private/no-store policies, and
+# bot/prefetch/consent-denied requests, retain their origin policy;
+# CDN-specific cache headers are unchanged.
 # Restore true, re-push, and finalize before rolling back to a binary that
 # predates this setting.
 enabled = true
@@ -835,6 +872,14 @@ auction_timeout_ms = 500
 # [proxy].allowed_domains. Kept active but disabled.
 [integrations.prebid]
 enabled = false
+# Use "identity" to capture and merge IDs without the browser auction shim.
+mode = "auction"
+# SharedID _cst format: legacy (through Prebid.js 11.13), with-coppa
+# (11.14-11.40), with-addtl-consent (11.41-11.53), or with-null-hash
+# (11.54+). Nonempty Additional Consent and enabled GCM are not supported.
+# The locked generated bundle uses 10.26.0; keep legacy unless replacing it.
+# Publisher coppa=true is not supported by these server hash formats.
+consent_hash_format = "legacy"
 timeout_ms = 1000
 debug = false
 client_side_bidders = []          # bidders running via native Prebid.js adapters

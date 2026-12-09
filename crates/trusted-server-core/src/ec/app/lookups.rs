@@ -20,6 +20,7 @@ use crate::ec::eid_types::UnixSeconds;
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::kv_types::KvEntry;
 use crate::ec::provider::{ClientSignals, RequestCookies};
+use crate::ec::sharedid::{LEGACY_SHAREDID_SOURCE, SHAREDID_SOURCE, sharedid_opted_out};
 use crate::ec::{EcContext, EcKvSnapshot, current_timestamp};
 use crate::platform::RuntimeServices;
 
@@ -165,7 +166,7 @@ pub fn joined_cookie_header(req: &Request) -> String {
     req.headers()
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .filter_map(crate::cookies::cookie_field_text)
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -300,21 +301,31 @@ impl IdentityApp {
     /// Runs on every route before any identity egress, so the publisher auction,
     /// page-bids, `/auction` and identify withhold those sources on the request
     /// the opt-out cookie arrives on. Only cookies are read: no lookup is made.
+    /// Prebid's `_pubcid_optout` cookie opts out of `SharedID` under both of
+    /// its sources, whether or not any provider coordinator is configured.
     pub fn apply_cookie_opt_outs(&self, req: &Request, context: &mut EcContext) {
+        let mut sources: Vec<String> = if sharedid_opted_out(req) {
+            vec![
+                SHAREDID_SOURCE.to_owned(),
+                LEGACY_SHAREDID_SOURCE.to_owned(),
+            ]
+        } else {
+            Vec::new()
+        };
         let coordinators = [self.page_identity(), self.after_response_identity()];
-        if coordinators.iter().all(Option::is_none) {
-            return;
+        if coordinators.iter().any(Option::is_some) {
+            let cookie_header = joined_cookie_header(req);
+            let cookies = RequestCookies::new(&cookie_header)
+                .at(UnixSeconds::new(current_timestamp()))
+                .where_gdpr_applies(context.consent().gdpr_applies);
+            sources.extend(
+                coordinators
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|coordinator| coordinator.cookie_opted_out_sources(cookies))
+                    .map(|source| source.as_str().to_owned()),
+            );
         }
-        let cookie_header = joined_cookie_header(req);
-        let cookies = RequestCookies::new(&cookie_header)
-            .at(UnixSeconds::new(current_timestamp()))
-            .where_gdpr_applies(context.consent().gdpr_applies);
-        let sources: Vec<String> = coordinators
-            .into_iter()
-            .flatten()
-            .flat_map(|coordinator| coordinator.cookie_opted_out_sources(cookies))
-            .map(|source| source.as_str().to_owned())
-            .collect();
         if !sources.is_empty() {
             log::debug!("Identity egress: withholding sources opted out in cookies: {sources:?}");
         }
@@ -404,22 +415,64 @@ impl IdentityApp {
             return;
         }
         let results = lookups.coordinator.collect(&transport, pending).await;
-        let outcome = commit_after_response_lookups(
-            &graph,
-            permit,
-            self.partners(),
-            &lookups.ec_id,
-            &results,
-        )
-        .await;
-        log::info!("After-response lookups: write outcome={outcome}");
+        commit_after_response_lookups(&graph, permit, self.partners(), &lookups.ec_id, &results)
+            .await;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use edgezero_core::Body;
     use edgezero_core::http::{HeaderValue, header, request_builder};
+
+    use crate::ec::EcContext;
+    use crate::ec::app::{IdentityApp, IdentityPlatform};
+    use crate::test_support::tests::create_test_settings;
+
+    #[test]
+    fn pubcid_optout_withholds_both_sharedid_sources_without_a_coordinator() {
+        // Arrange
+        let app = IdentityApp::build(
+            Arc::new(create_test_settings()),
+            IdentityPlatform::default(),
+        )
+        .expect("should build app");
+        let request = |cookie: &'static str| {
+            let mut request = request_builder()
+                .uri("/article")
+                .body(Body::empty())
+                .expect("should build the request");
+            request
+                .headers_mut()
+                .append(header::COOKIE, HeaderValue::from_static("a=1"));
+            request
+                .headers_mut()
+                .append(header::COOKIE, HeaderValue::from_static(cookie));
+            request
+        };
+
+        for (cookie, opted_out) in [("_pubcid_optout=1", true), ("_pubcid=c-1", false)] {
+            let mut context = EcContext::default();
+
+            // Act
+            app.apply_cookie_opt_outs(&request(cookie), &mut context);
+
+            // Assert
+            for source in ["pubcid.org", "sharedid.org", "PUBCID.ORG"] {
+                assert_eq!(
+                    context.source_opted_out_in_cookies(source),
+                    opted_out,
+                    "should withhold {source} only after _pubcid_optout (cookie={cookie})"
+                );
+            }
+            assert!(
+                !context.source_opted_out_in_cookies("ids.example.com"),
+                "should leave other sources alone (cookie={cookie})"
+            );
+        }
+    }
 
     #[test]
     fn provider_signals_preserve_split_cookie_headers() {

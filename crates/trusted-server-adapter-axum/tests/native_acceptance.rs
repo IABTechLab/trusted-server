@@ -55,6 +55,8 @@ use trusted_server_core::ec::eid_types::{ProviderId, UnixSeconds};
 use trusted_server_core::ec::kv_types::{KvEntry, KvMetadata, KvPartnerId, opt_out_uid_hash};
 #[cfg(feature = "geo-cloudfront")]
 use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
+#[cfg(feature = "geo-cloudfront")]
+use trusted_server_core::test_support::ja4::{CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4};
 
 const ADMIN_PASSWORD: &str = "native-admin-password-32-bytes-example";
 const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
@@ -236,6 +238,9 @@ struct Prepared {
     workspace: TempDir,
     data: Value,
     secrets: BTreeMap<String, String>,
+    /// Header a loopback proxy writes JA4 to, trusted through `EdgeZero`'s
+    /// `EDGEZERO__ADAPTER__JA4_*` settings when set.
+    ja4_proxy_header: Option<&'static str>,
 }
 
 impl Prepared {
@@ -274,6 +279,7 @@ impl Prepared {
                 ("native_ec".to_owned(), EC_PASSPHRASE.to_owned()),
                 ("native_forwarder".to_owned(), FORWARDER_SECRET.to_owned()),
             ]),
+            ja4_proxy_header: None,
         };
         let verified = VerifiedConfigBlob::parse(&fixture.envelope())
             .expect("should verify production envelope");
@@ -497,6 +503,11 @@ impl Prepared {
         }
         if let Some(profile) = geo_profile {
             command.env("TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE", profile);
+        }
+        if let Some(header) = self.ja4_proxy_header {
+            command
+                .env("EDGEZERO__ADAPTER__JA4_HEADER", header)
+                .env("EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS", "127.0.0.1/32");
         }
         if cloudfront {
             command
@@ -1045,7 +1056,10 @@ fn absolute_request_target_cannot_override_checked_public_scheme() {
 #[test]
 fn managed_post_bodies_reach_buffered_api_handlers_and_keep_their_limits() {
     let origin = origin::Origin::start("buffered-api");
-    let fixture = Prepared::new(&origin.base_url);
+    let mut fixture = Prepared::new(&origin.base_url);
+    // A turned-off `/auction` answers before it reads the body.
+    fixture.data["auction"]["enabled"] = json!(true);
+    fixture.publish();
     let mut app = fixture.spawn(false);
     app.ready();
     let client = client();
@@ -1724,6 +1738,60 @@ fn prepared_provider_opt_out_filters_cookie_and_body_on_repeated_visits() {
 }
 
 #[cfg(feature = "geo-cloudfront")]
+#[test]
+fn native_ja4_contradiction_refuses_creation() {
+    // Arrange: the real binary trusts JA4 from a loopback proxy header through
+    // EdgeZero's ingress settings, with protected Geo and a record store.
+    const JA4_HEADER: &str = "x-ja4-fixture";
+    let origin = origin::Origin::start("ja4-contradiction");
+    let mut prepared = Prepared::new(&origin.base_url);
+    prepared.data["ec"]["storage"] = json!({"provider":"records","store":"trusted_server_kv"});
+    prepared.ja4_proxy_header = Some(JA4_HEADER);
+    prepared.publish();
+    let mut running = prepared.spawn_with_geo_options(true, None, true);
+    running.ready();
+    let client = client();
+    let navigate = |ja4: &str| {
+        client
+            .get(format!("{}/article", running.base_url()))
+            .header("host", "publisher.example.com")
+            .header(
+                "forwarded",
+                "for=198.51.100.24;proto=https;host=publisher.example.com",
+            )
+            .header("cloudfront-viewer-country", "AU")
+            .header("x-origin-synthetic-fixture", "synthetic-fixture-only")
+            .header("user-agent", CHROME_USER_AGENT)
+            .header(JA4_HEADER, ja4)
+            .header("accept", "text/html")
+            .header("sec-fetch-dest", "document")
+            .send()
+            .expect("should navigate through managed native ingress")
+    };
+
+    // Act: a Chrome User-Agent over Python's TLS stack, then over Chromium's.
+    let contradicted = navigate(PYTHON_JA4);
+    let consistent = navigate(CHROMIUM_JA4);
+
+    // Assert
+    assert_eq!(
+        contradicted.status().as_u16(),
+        200,
+        "should still serve the publisher page"
+    );
+    assert_eq!(
+        ec_response_cookie(&contradicted),
+        None,
+        "should create no EC when the trusted JA4 contradicts the User-Agent"
+    );
+    assert!(
+        ec_response_cookie(&consistent).is_some_and(|ec| !ec.is_empty()),
+        "should create an EC when the trusted JA4 matches the User-Agent"
+    );
+    running.stop_and_assert_no_secret_logs();
+}
+
+#[cfg(feature = "geo-cloudfront")]
 fn prepared_managed_sharedid(origin: &str) -> Prepared {
     let mut prepared = Prepared::new(origin);
     prepared.data["ec"]["storage"] = json!({"provider":"records","store":"trusted_server_kv"});
@@ -1820,10 +1888,24 @@ fn prepared_prebid_optout_withholds_all_partner_identity() {
         .next()
         .expect("should retain SharedID pair")
         .to_owned();
-    let companion = issued_headers
+    // The navigation defers the consent companion until the page reports its
+    // settled TCF state to the EC route.
+    let reported = ingress(
+        client.get(format!("{}/_ts/api/v1/ec", running.base_url())),
+        &format!("ts-ec={ec}; {sharedid}"),
+    )
+    .header("x-ts-prebid-tcf", format!("1:{tc_string}"))
+    .send()
+    .expect("should report TCF through actual EC route");
+    assert_eq!(
+        reported.status().as_u16(),
+        204,
+        "should accept the settled TCF observation"
+    );
+    let companion = cookie_headers(&reported)
         .iter()
         .find(|value| value.starts_with("_pubcid_cst="))
-        .expect("should set consent companion")
+        .expect("should set consent companion after the TCF report")
         .split(';')
         .next()
         .expect("should retain companion pair")
