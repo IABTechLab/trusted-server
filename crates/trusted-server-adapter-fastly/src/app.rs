@@ -1562,7 +1562,10 @@ mod tests {
     use edgezero_core::http::{
         HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
     };
-    use edgezero_core::ingress::RequestIngress;
+    use edgezero_core::ingress::{
+        CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
+        TargetUnavailable,
+    };
     use edgezero_core::ja4::Ja4Source;
     use edgezero_core::key_value_store::NoopKvStore;
     use edgezero_core::outbound::ResponseDecoding;
@@ -1591,6 +1594,7 @@ mod tests {
     };
     use trusted_server_core::ec::registry::PartnerRegistry;
     use trusted_server_core::error::TrustedServerError;
+    use trusted_server_core::forwarder::{FORWARDER_AUTH_HEADER, ForwarderPreparation};
     use trusted_server_core::integrations::{
         HeaderMutation, IntegrationRegistry, IntegrationRequestFilter, RequestFilterDecision,
         RequestFilterEffects, RequestFilterInput,
@@ -1601,8 +1605,11 @@ mod tests {
         TemplateCacheLookup, TemplateCacheMiss, TemplateCacheReservation, TemplateEntry,
         TemplateMetadata,
     };
+    use trusted_server_core::redacted::Redacted;
     use trusted_server_core::response_privacy::TerminalPrivateResponse;
-    use trusted_server_core::settings::{EcPartner, IdentityProviderConfig, Settings};
+    use trusted_server_core::settings::{
+        EcPartner, IdentityProviderConfig, Settings, TrustedForwarderConfig,
+    };
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::ja4::{
         CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4, captured_ja4, insert_browser_signals,
@@ -6940,6 +6947,272 @@ mod tests {
             !recovery_eligible_of(&response),
             "an origin-start failure must not authorize orphan recovery"
         );
+    }
+
+    /// Synthetic US opt-out snapshot shared with the core consent-update tests.
+    const CONSENT_OPT_OUT_GPP: &str = "DBABRg~BVVVVVVVVWA.AA";
+    const CONSENT_PAGE_HOST: &str = "www.publisher.example";
+    const CONSENT_PAGE_ORIGIN: &str = "https://www.publisher.example";
+    const CONSENT_EDGE_HOST: &str = "edge.publisher.example";
+    const CONSENT_FORWARDER_SECRET: &str = "fictional-forwarder-secret-0123456789";
+
+    /// What a fronting service sends about the browser-facing origin.
+    #[derive(Clone, Copy, Debug)]
+    enum ConsentForwarding {
+        /// No forwarding fields.
+        Absent,
+        /// `X-Forwarded-Host`/`-Proto` for the page with the shared credential.
+        Authenticated,
+        /// The same forwarding fields without the credential.
+        Unauthenticated,
+    }
+
+    fn consent_origin_settings(forwarder: bool) -> Settings {
+        let mut settings = test_settings();
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
+        settings.publisher.domain = CONSENT_PAGE_HOST.to_owned();
+        settings.publisher.cookie_domain = ".publisher.example".to_owned();
+        if forwarder {
+            settings.trusted_forwarder = Some(TrustedForwarderConfig {
+                auth_header: FORWARDER_AUTH_HEADER.to_owned(),
+                shared_secret: Redacted::new(CONSENT_FORWARDER_SECRET.to_owned()),
+            });
+        }
+        settings
+    }
+
+    /// Runs the entry point's native forwarder capture and sanitation in order.
+    fn native_forwarder_decision(
+        settings: &Settings,
+        forwarding: ConsentForwarding,
+    ) -> ForwarderPreparation {
+        let mut native = fastly::Request::post(format!("https://{CONSENT_EDGE_HOST}/_ts/consent"));
+        if !matches!(forwarding, ConsentForwarding::Absent) {
+            native.set_header("x-forwarded-host", CONSENT_PAGE_HOST);
+            native.set_header("x-forwarded-proto", "https");
+        }
+        if matches!(forwarding, ConsentForwarding::Authenticated) {
+            native.set_header(FORWARDER_AUTH_HEADER, CONSENT_FORWARDER_SECRET);
+        }
+        let prepared = crate::compat::capture_fastly_forwarder(&mut native, settings);
+        crate::compat::sanitize_fastly_forwarded_headers(&mut native, None);
+        for name in [
+            FORWARDER_AUTH_HEADER,
+            "x-forwarded-host",
+            "x-forwarded-proto",
+        ] {
+            assert!(
+                native.get_header(name).is_none(),
+                "should remove {name} before conversion"
+            );
+        }
+        prepared
+    }
+
+    fn seed_consented_row(state: &AppState, ec_id: &str) {
+        let graph =
+            crate::require_identity_graph(&state.identity).expect("should open identity graph");
+        let mut entry = KvEntry::tombstone(1_700_000_000);
+        entry.consent.ok = true;
+        block_on(graph.create(ec_id, &entry)).expect("should seed a live test identity");
+    }
+
+    fn consent_row_is_live(state: &AppState, ec_id: &str) -> bool {
+        let graph =
+            crate::require_identity_graph(&state.identity).expect("should open identity graph");
+        block_on(graph.get(ec_id))
+            .expect("should read the identity row")
+            .expect("should keep the identity row")
+            .0
+            .consent
+            .ok
+    }
+
+    /// Sends `POST /_ts/consent` as Fastly would hand it to the router, then
+    /// runs the entry point's finalizer.
+    fn route_consent_update(
+        state: &Arc<AppState>,
+        ingress_host: &str,
+        origin: &str,
+        forwarding: ConsentForwarding,
+        ec_id: &str,
+    ) -> Response {
+        let prepared = native_forwarder_decision(&state.settings, forwarding);
+        let body = serde_json::json!({
+            "gppString": CONSENT_OPT_OUT_GPP,
+            "applicableSections": [9],
+        });
+        let mut request = request_builder()
+            .method(Method::POST)
+            .uri(format!("https://{ingress_host}/_ts/consent"))
+            .header(header::HOST, ingress_host)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, format!("ts-ec={ec_id}"))
+            .body(Body::from(body.to_string()))
+            .expect("should build the consent request");
+        request.extensions_mut().insert(RequestIngress::new(
+            CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+            Some(
+                InboundOrigin::parse("https", ingress_host, OriginSource::RuntimeUri)
+                    .expect("should validate the fixture runtime origin"),
+            ),
+            HeaderFidelity::default(),
+        ));
+        request.extensions_mut().insert(prepared);
+        insert_outbound_client(
+            &mut request,
+            HttpClient::with_client(ScriptedHttpClient::forbidding()),
+        );
+        request.extensions_mut().insert(ClientInfo::default());
+        // The geo the entry point's lookup would hold for a US privacy state.
+        request.extensions_mut().insert(RequestGeo::new(
+            None,
+            Some(GeoInfo {
+                country: "US".to_owned(),
+                region: Some("CA".to_owned()),
+                city: None,
+                continent: Some("NA".to_owned()),
+                coordinates: None,
+                metro_code: None,
+                asn: None,
+            }),
+        ));
+        let router = TrustedServerApp::routes_for_state(state);
+        let mut response = block_on(router.oneshot(request)).expect("should route request");
+        let counters = crate::sandbox::SandboxCounters {
+            ordinal: 1,
+            builds: 1,
+            request_id: "request-example".to_owned(),
+        };
+        crate::finalize_response(
+            &mut response,
+            &crate::FinalizeInputs {
+                state,
+                geo: None,
+                counters: &counters,
+            },
+        );
+        response
+    }
+
+    fn ec_cookie_expired(response: &Response) -> bool {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|value| value.starts_with("ts-ec=") && value.contains("Max-Age=0"))
+            })
+    }
+
+    #[test]
+    fn consent_update_withdraws_through_direct_and_authenticated_fronted_origins() {
+        for (name, forwarder, ingress_host, forwarding, ec_id) in [
+            (
+                "direct page host",
+                false,
+                CONSENT_PAGE_HOST,
+                ConsentForwarding::Absent,
+                format!("{}.Cu0001", "c".repeat(64)),
+            ),
+            (
+                "fronted with authenticated forwarder",
+                true,
+                CONSENT_EDGE_HOST,
+                ConsentForwarding::Authenticated,
+                format!("{}.Cu0002", "c".repeat(64)),
+            ),
+        ] {
+            let state = app_state_for_settings(consent_origin_settings(forwarder));
+            seed_consented_row(&state, &ec_id);
+
+            let response = route_consent_update(
+                &state,
+                ingress_host,
+                CONSENT_PAGE_ORIGIN,
+                forwarding,
+                &ec_id,
+            );
+
+            assert_eq!(
+                response.status(),
+                StatusCode::NO_CONTENT,
+                "{name}: should acknowledge the withdrawal"
+            );
+            assert!(
+                ec_cookie_expired(&response),
+                "{name}: should expire the browser's ts-ec cookie on the response"
+            );
+            assert!(
+                !consent_row_is_live(&state, &ec_id),
+                "{name}: should persist the withdrawal as a tombstone"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_update_rejects_untrusted_or_cross_origin_requests() {
+        for (name, forwarder, origin, forwarding, ec_id) in [
+            (
+                "fronted without forwarder",
+                false,
+                CONSENT_PAGE_ORIGIN,
+                ConsentForwarding::Absent,
+                format!("{}.Cu0003", "c".repeat(64)),
+            ),
+            (
+                "raw forwarded headers without credential",
+                true,
+                CONSENT_PAGE_ORIGIN,
+                ConsentForwarding::Unauthenticated,
+                format!("{}.Cu0004", "c".repeat(64)),
+            ),
+            (
+                "cross origin with authenticated forwarder",
+                true,
+                "https://cross-site.example",
+                ConsentForwarding::Authenticated,
+                format!("{}.Cu0005", "c".repeat(64)),
+            ),
+            (
+                // Authenticated forwarding replaces the transport origin, so
+                // a page on the Compute domain no longer passes.
+                "transport origin with authenticated forwarder",
+                true,
+                "https://edge.publisher.example",
+                ConsentForwarding::Authenticated,
+                format!("{}.Cu0006", "c".repeat(64)),
+            ),
+        ] {
+            let state = app_state_for_settings(consent_origin_settings(forwarder));
+            seed_consented_row(&state, &ec_id);
+
+            let response =
+                route_consent_update(&state, CONSENT_EDGE_HOST, origin, forwarding, &ec_id);
+
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{name}: should reject the origin"
+            );
+            assert!(
+                response.headers().get(header::SET_COOKIE).is_none(),
+                "{name}: should set no cookie"
+            );
+            assert!(
+                block_on(response.into_body().into_bytes_bounded(1024))
+                    .expect("should read the rejection body")
+                    .is_empty(),
+                "{name}: should return an empty body"
+            );
+            assert!(
+                consent_row_is_live(&state, &ec_id),
+                "{name}: should leave the identity row live"
+            );
+        }
     }
 }
 #[cfg(test)]

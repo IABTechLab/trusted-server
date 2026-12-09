@@ -54,6 +54,25 @@ impl FastlyViceroy {
         &self,
         wasm_path: &Path,
     ) -> TestResult<(RuntimeProcess, GuestStdout)> {
+        self.spawn_with_config(wasm_path, |config| Ok(config.to_owned()))
+    }
+
+    /// Spawns Viceroy as [`FastlyViceroy::spawn_capturing_stdout`] does, after
+    /// `transform` adjusts the generated runtime config.
+    ///
+    /// The transform receives the config already pointed at this process's
+    /// public origin.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transform's error, [`TestError::RuntimeSpawn`] if the
+    /// process cannot be started, and [`TestError::RuntimeNotReady`] if the
+    /// health check times out.
+    pub(crate) fn spawn_with_config(
+        &self,
+        wasm_path: &Path,
+        transform: impl FnOnce(&str) -> TestResult<String>,
+    ) -> TestResult<(RuntimeProcess, GuestStdout)> {
         let port = super::find_available_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
 
@@ -67,7 +86,7 @@ impl FastlyViceroy {
 
         let config =
             std::fs::read_to_string(&viceroy_config).change_context(TestError::ConfigGeneration)?;
-        let config = viceroy_config_with_public_origin(&config, &base_url)?;
+        let config = transform(&viceroy_config_with_public_origin(&config, &base_url)?)?;
         // Keep relative resource paths anchored beside the supplied config.
         let runtime_config = tempfile::NamedTempFile::new_in(
             viceroy_config

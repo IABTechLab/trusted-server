@@ -288,6 +288,26 @@ impl RuntimeRequestOrigin {
     }
 }
 
+/// The input that supplied the origin [`RequestInfo::from_request`] selected.
+///
+/// Diagnostics read it to explain a same-origin rejection. It never changes
+/// which origin is selected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, derive_more::Display)]
+pub(crate) enum RequestOriginSource {
+    /// An authenticated `[trusted_forwarder]` public origin.
+    #[display("forwarder")]
+    AuthenticatedForwarder,
+    /// The immutable runtime ingress origin.
+    #[display("ingress")]
+    Ingress,
+    /// An adapter-supplied [`RuntimeRequestOrigin`].
+    #[display("runtime")]
+    AdapterRuntime,
+    /// The `Host` header or the request URI authority.
+    #[display("host")]
+    HostOrUri,
+}
+
 /// Effective public request information for URL rewriting.
 ///
 /// Authenticated forwarding takes precedence over transport origin. Without
@@ -333,21 +353,42 @@ impl RequestInfo {
         req: &Request<EdgeBody>,
         client_info: &ClientInfo,
     ) -> Result<Self, Report<TrustedServerError>> {
+        Self::from_request_with_source(req, client_info).map(|(info, _)| info)
+    }
+
+    /// Resolve [`RequestInfo::from_request`] and report which input supplied it.
+    ///
+    /// The selection, validation and errors are exactly those of
+    /// [`RequestInfo::from_request`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustedServerError::BadRequest`] under the same conditions as
+    /// [`RequestInfo::from_request`].
+    pub(crate) fn from_request_with_source(
+        req: &Request<EdgeBody>,
+        client_info: &ClientInfo,
+    ) -> Result<(Self, RequestOriginSource), Report<TrustedServerError>> {
         if let Some(origin) = public_origin(req.extensions()) {
-            return Ok(Self {
-                host: origin.authority.clone(),
-                scheme: origin.scheme.clone(),
-            });
+            return Ok((
+                Self {
+                    host: origin.authority.clone(),
+                    scheme: origin.scheme.clone(),
+                },
+                RequestOriginSource::AuthenticatedForwarder,
+            ));
         }
-        let runtime_origin = req
+        let ingress_origin = req
             .extensions()
             .get::<RequestIngress>()
-            .and_then(RequestIngress::origin)
-            .or_else(|| {
-                req.extensions()
-                    .get::<RuntimeRequestOrigin>()
-                    .map(|origin| &origin.0)
-            });
+            .and_then(RequestIngress::origin);
+        let (runtime_origin, source) = match ingress_origin {
+            Some(origin) => (Some(origin), RequestOriginSource::Ingress),
+            None => match req.extensions().get::<RuntimeRequestOrigin>() {
+                Some(origin) => (Some(&origin.0), RequestOriginSource::AdapterRuntime),
+                None => (None, RequestOriginSource::HostOrUri),
+            },
+        };
         let host = match runtime_origin {
             Some(origin) => origin.authority().to_owned(),
             None => header_or_uri_host(req)?,
@@ -358,7 +399,7 @@ impl RequestInfo {
         let scheme = runtime_origin
             .map(|origin| origin.scheme().to_owned())
             .unwrap_or_else(|| detect_request_scheme(req, client_info));
-        Ok(Self { host, scheme })
+        Ok((Self { host, scheme }, source))
     }
 }
 
@@ -859,6 +900,144 @@ mod tests {
             assert_eq!(
                 info.scheme, expected_scheme,
                 "should honor public, immutable ingress and runtime scheme precedence"
+            );
+        }
+    }
+
+    #[test]
+    fn request_info_reports_the_source_of_each_selected_origin() {
+        let mut settings = crate::test_support::tests::create_test_settings();
+        settings.publisher.domain = "publisher.example.com".to_owned();
+        settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+            auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+            shared_secret: crate::redacted::Redacted::new(
+                "fictional-forwarder-secret-0123456789".to_owned(),
+            ),
+        });
+        for (forwarded, ingress, runtime, host, expected_source, expected_origin) in [
+            (
+                true,
+                true,
+                true,
+                true,
+                RequestOriginSource::AuthenticatedForwarder,
+                "https://publisher.example.com:8443",
+            ),
+            (
+                false,
+                true,
+                true,
+                true,
+                RequestOriginSource::Ingress,
+                "http://internal.example.com:8080",
+            ),
+            (
+                false,
+                false,
+                true,
+                true,
+                RequestOriginSource::AdapterRuntime,
+                "https://runtime.example.com:9443",
+            ),
+            (
+                false,
+                false,
+                false,
+                true,
+                RequestOriginSource::HostOrUri,
+                "http://client-supplied.example.com",
+            ),
+            (
+                false,
+                false,
+                false,
+                false,
+                RequestOriginSource::HostOrUri,
+                "http://uri.example.com",
+            ),
+        ] {
+            let mut request = build_request(Method::POST, "http://uri.example.com/_ts/consent");
+            if host {
+                set_header(&mut request, "host", "client-supplied.example.com");
+            }
+            set_header(
+                &mut request,
+                "x-forwarded-host",
+                "publisher.example.com:8443",
+            );
+            set_header(&mut request, "x-forwarded-proto", "https");
+            if forwarded {
+                set_header(
+                    &mut request,
+                    crate::forwarder::FORWARDER_AUTH_HEADER,
+                    "fictional-forwarder-secret-0123456789",
+                );
+            }
+            if runtime {
+                request.extensions_mut().insert(RuntimeRequestOrigin::new(
+                    InboundOrigin::parse(
+                        "https",
+                        "runtime.example.com:9443",
+                        edgezero_core::ingress::OriginSource::RuntimeUri,
+                    )
+                    .expect("should validate runtime origin"),
+                ));
+            }
+            if ingress {
+                request.extensions_mut().insert(RequestIngress::new(
+                    edgezero_core::ingress::CapturedTarget::Unavailable(
+                        edgezero_core::ingress::TargetUnavailable::NotExposed,
+                    ),
+                    Some(
+                        InboundOrigin::parse(
+                            "http",
+                            "internal.example.com:8080",
+                            edgezero_core::ingress::OriginSource::RuntimeUri,
+                        )
+                        .expect("should validate ingress origin"),
+                    ),
+                    edgezero_core::ingress::HeaderFidelity::default(),
+                ));
+            }
+            crate::test_support::tests::with_request_parts(&mut request, |parts| {
+                crate::forwarder::prepare_trusted_forwarder(parts, &settings);
+            });
+
+            let (info, source) =
+                RequestInfo::from_request_with_source(&request, &default_client_info())
+                    .expect("should accept trusted origin metadata");
+            let plain = RequestInfo::from_request(&request, &default_client_info())
+                .expect("should accept the same metadata without a source");
+
+            assert_eq!(
+                source, expected_source,
+                "should report the branch that selected {expected_origin}"
+            );
+            assert_eq!(
+                format!("{}://{}", info.scheme, info.host),
+                expected_origin,
+                "should select the same origin as before"
+            );
+            assert_eq!(
+                (plain.scheme, plain.host),
+                (info.scheme, info.host),
+                "should keep from_request identical to the sourced resolution"
+            );
+        }
+    }
+
+    #[test]
+    fn request_origin_source_displays_stable_log_tags() {
+        for (source, expected) in [
+            (RequestOriginSource::AuthenticatedForwarder, "forwarder"),
+            (RequestOriginSource::Ingress, "ingress"),
+            (RequestOriginSource::AdapterRuntime, "runtime"),
+            (RequestOriginSource::HostOrUri, "host"),
+        ] {
+            assert_eq!(
+                source.to_string(),
+                expected,
+                "should log a fixed tag for {source:?}"
             );
         }
     }

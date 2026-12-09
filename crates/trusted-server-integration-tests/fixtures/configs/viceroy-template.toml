@@ -36,6 +36,16 @@
             key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.test05"
             data = '{"v":1,"created":1700000000,"consent":{"ok":true,"updated":1700000000},"geo":{"country":"US","region":"CA"}}'
 
+        # Consent-origin scenario rows: direct transport origin, then the
+        # forwarded public origin.
+        [[local_server.kv_stores.trusted_server_kv]]
+            key = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.test06"
+            data = '{"v":1,"created":1700000000,"consent":{"ok":true,"updated":1700000000},"geo":{"country":"US","region":"CA"}}'
+
+        [[local_server.kv_stores.trusted_server_kv]]
+            key = "1111111111111111111111111111111111111111111111111111111111111111.test07"
+            data = '{"v":1,"created":1700000000,"consent":{"ok":true,"updated":1700000000},"geo":{"country":"US","region":"CA"}}'
+
     # These are generated test-only key pairs, not production credentials.
     # The Ed25519 private key (data) and its matching public key (x in jwks_store below)
     # exist solely for signing and verifying tokens in the integration test environment.

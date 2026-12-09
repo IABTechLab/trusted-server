@@ -142,6 +142,44 @@ impl EcTestClient {
         Ok(resp)
     }
 
+    /// `POST {base_url}{path}` with JSON body and extra headers.
+    pub fn post_json_with_headers(
+        &self,
+        path: &str,
+        body: &Value,
+        headers: &[(&str, &str)],
+    ) -> TestResult<Response> {
+        let mut builder = self
+            .client
+            .post(format!("{}{path}", self.base_url))
+            .json(body);
+        for (key, value) in headers {
+            builder = builder.header(*key, *value);
+        }
+        let resp = self
+            .attach_cookies(builder)
+            .send()
+            .change_context(TestError::HttpRequest)
+            .attach(format!("POST {path}"))?;
+        self.track_response_cookies(&resp);
+        Ok(resp)
+    }
+
+    /// `GET {base_url}{path}` with basic auth and no tracked cookies.
+    pub fn get_with_basic_auth(
+        &self,
+        path: &str,
+        username: &str,
+        password: &str,
+    ) -> TestResult<Response> {
+        self.client
+            .get(format!("{}{path}", self.base_url))
+            .basic_auth(username, Some(password))
+            .send()
+            .change_context(TestError::HttpRequest)
+            .attach(format!("GET {path} (basic auth)"))
+    }
+
     /// `POST {base_url}{path}` with JSON body and bearer token auth.
     pub fn post_json_with_bearer(
         &self,

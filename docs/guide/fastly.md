@@ -277,6 +277,132 @@ passes back through a Fastly VCL service that overwrites `Fastly-Client-IP` with
 address, so point `origin_url` at the origin directly or exempt that route from
 the overwrite.
 
+## CDN-fronted public origin
+
+A fronting Fastly service must override `Host` to reach the Trusted Server
+Compute service, because Fastly picks a service by `Host`. Compute then sees
+one of its own domains, not the page the reader is on. Without more
+information, Trusted Server treats that Compute domain as the request origin.
+
+The browser-facing origin matters wherever Trusted Server compares or builds
+URLs. The same-origin check on `POST /_ts/consent` and `POST /_ts/api/v1/ec`
+rejects a page whose `Origin` differs from the request origin, so consent
+updates from the page fail with an empty `403`. Publisher HTML rewriting,
+navigation auctions and the first-party sign endpoint also use the request
+origin.
+
+Send the page origin with the authenticated
+[`[trusted_forwarder]`](./configuration.md#trusted-forwarder) contract.
+Unauthenticated `X-Forwarded-Host` and `X-Forwarded-Proto` never change the
+request origin.
+
+```toml
+[trusted_forwarder]
+auth_header = "x-ts-forwarder-auth"
+shared_secret = "trusted_forwarder_shared_secret"
+```
+
+The forwarded hostname must equal `publisher.domain` or be one of its
+subdomains. Store the credential in the physical store mapped from
+`trusted_server_secrets`, under the key that `shared_secret` names. Use a
+cryptographically random value of at least 32 ASCII graphic bytes.
+
+### Stamp the public origin at the front door
+
+Two steps are needed. Remember the reader's authority and scheme on the first
+visit to the fronting service. Then write the forwarding fields on the final
+hop to Trusted Server. For a TLS request, Fastly VCL services
+[add or append `X-Forwarded-Host`](https://www.fastly.com/documentation/reference/http/http-headers/X-Forwarded-Host/)
+at the edge, and again at a shield when the origin uses TLS. A value set in
+`vcl_recv` therefore reaches Compute as a list, which Trusted Server rejects.
+Setting `bereq` in `vcl_miss` and `vcl_pass` replaces the list with one value.
+
+Add a `recv` snippet. Keep the credential in a write-only edge dictionary:
+
+```vcl
+# recv snippet
+if (fastly.ff.visits_this_service == 0) {
+  # Client-supplied copies never survive, on any route.
+  unset req.http.X-TS-Public-Host;
+  unset req.http.X-TS-Public-Proto;
+  unset req.http.X-TS-Forwarder-Auth;
+
+  # The reader's authority and scheme, before any Host override.
+  set req.http.X-TS-Public-Host = req.http.host;
+  set req.http.X-TS-Public-Proto = if(fastly_info.edge.is_tls, "https", "http");
+}
+```
+
+Add the same body as both a `miss` snippet and a `pass` snippet. Consent
+updates are `POST` requests, so they reach Compute through `vcl_pass`:
+
+```vcl
+# miss and pass snippets
+if (!req.backend.is_shield) {
+  if (req.backend == F_Trusted_Server) {
+    set bereq.http.X-Forwarded-Host = req.http.X-TS-Public-Host;
+    set bereq.http.X-Forwarded-Proto = req.http.X-TS-Public-Proto;
+    set bereq.http.X-TS-Forwarder-Auth =
+      table.lookup(ts_private_config, "trusted_forwarder_secret");
+  }
+  unset bereq.http.X-TS-Public-Host;
+  unset bereq.http.X-TS-Public-Proto;
+}
+```
+
+Replace `F_Trusted_Server` with the VCL name of the backend that reaches the
+Trusted Server Compute service. Backends created in the web interface get an
+`F_` prefix. Store the credential in a dictionary named `ts_private_config`
+under the key `trusted_forwarder_secret`.
+
+- **The first visit keeps the reader's values.** `fastly.ff.visits_this_service`
+  is `0` only at the edge. A shield sees the edge as its client, so its
+  `req.http.host` and `fastly_info.edge.is_tls` no longer describe the reader.
+  The remembered values travel with the request to the shield.
+- **The final hop decides.** `req.backend.is_shield` is `true` on the hop
+  from the edge to a shield, so the fields are written once, where the
+  request leaves for Compute. The credential goes only to the Trusted Server
+  backend, even when the same hostname routes other paths or readers to a
+  different backend. The remembered values never leave the fronting service.
+- **Send one value per field.** Trusted Server ignores the forwarding when
+  any of the three headers appears more than once or carries a list. It then
+  falls back to the Compute domain, and the consent check rejects the page
+  origin again.
+
+The credential header must differ from the `[trusted_client_ip]` header names.
+Startup validation rejects a collision.
+
+### Verify the request origin
+
+The consent endpoint shows which origin Trusted Server resolved, with no
+change to stored state. A body of `{}` gets `403` when the sending page's
+`Origin` differs from the resolved origin. It gets `400` when they match,
+because `{}` is not a valid snapshot. Both answers come before any EC work.
+From the browser console on a page served through the front door, run:
+
+```js
+fetch('/_ts/consent', { method: 'POST', body: '{}' }).then((response) =>
+  console.log(response.status, response.headers.get('x-ts-version'))
+)
+```
+
+Before the handoff is configured, a fronted page gets `403`. Afterwards it
+gets `400`. Treat a response without `X-TS-Version` as inconclusive. Another
+service may have answered, the fronting service may remove the header, or the
+build may not know its version.
+
+Each rejection also logs one `info` line with target
+`trusted_server::same_origin`:
+
+```text
+same-origin check rejected path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false
+```
+
+`source=ingress` with the Compute domain as `expected` means the handoff is
+missing or was ignored. After the handoff works, a rejected cross-site request
+logs `source=forwarder` with the page origin as `expected`. The line never
+includes the received `Origin`, cookies, the body or the credential.
+
 ## Create Config and Secret Stores
 
 For features like request signing, you'll need to create Fastly stores:
