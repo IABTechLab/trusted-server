@@ -12,9 +12,12 @@ use super::lifecycle::EcRouteResponse;
 use super::{AfterResponseLookups, IdentityApp};
 use crate::ec::EcContext;
 use crate::ec::EidSyncSource;
+use crate::ec::finalize::expire_mirror_cookie;
 use crate::ec::mirror::MirrorCookie;
 use crate::ec::page_load::NavigationPermit;
-use crate::ec::sharedid::{SharedIdWriteBackTime, apply_sharedid_write_back};
+use crate::ec::sharedid::{
+    SharedIdWriteBackTime, apply_sharedid_write_back, expire_sharedid_on_denied_consent,
+};
 use crate::error::{IntoHttpResponse as _, http_error};
 use crate::http_util::read_request_body;
 use crate::platform::RuntimeServices;
@@ -147,8 +150,35 @@ impl IdentityApp {
         }
         if request.method() == Method::GET {
             let mut response = response(StatusCode::NO_CONTENT);
+            let mut observations = request.headers().get_all("x-ts-prebid-tcf").iter();
+            let observation = if let Some(value) = observations.next() {
+                let parsed = value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| crate::ec::sharedid::PrebidTcf::parse(value, MAX_SIGNAL));
+                if parsed.is_none() || observations.next().is_some() {
+                    return self::response(StatusCode::BAD_REQUEST);
+                }
+                parsed
+            } else {
+                None
+            };
             if let Ok(mut identity) = self.read_request(services, &request) {
+                if let Some(observation) = observation {
+                    identity.sharedid.observe_tcf_for_hash(observation);
+                }
                 self.apply_cookie_opt_outs(&request, &mut identity.context);
+                // Opt-out cleanup is independent of EC presence and creation
+                // eligibility, and never grants a record-write permit.
+                if identity.context.partner_ids_opted_out() {
+                    expire_sharedid_on_denied_consent(
+                        &self.settings,
+                        &identity.sharedid,
+                        &mut response,
+                    );
+                    expire_mirror_cookie(&identity.context, &mut response);
+                    return response;
+                }
                 // A client refused creation never receives a SharedID cookie.
                 if identity.creation_allowed
                     && identity.context.ec_allowed()
@@ -251,20 +281,6 @@ impl IdentityApp {
     }
 }
 
-// A posted snapshot replaces authoritative request consent, so every declared
-// section must decode. Cookie parsing deliberately remains best-effort.
-fn valid_posted_gpp(value: &str) -> bool {
-    let Ok(parsed) = iab_gpp::v1::GPPString::parse_str(value) else {
-        return false;
-    };
-    parsed
-        .section_ids()
-        .all(|id| parsed.decode_section(*id).is_ok())
-        && parsed
-            .section(iab_gpp::sections::SectionId::TcfEuV2)
-            .is_none_or(|value| crate::consent::tcf::decode_tc_string(value).is_ok())
-}
-
 async fn prepare_snapshot(
     services: &RuntimeServices,
     request: Request,
@@ -278,24 +294,22 @@ async fn prepare_snapshot(
         .map_err(|error| Box::new(response(error.current_context().status_code())))?;
     let snapshot: ConsentSnapshot =
         serde_json::from_slice(&bytes).map_err(|_| Box::new(response(StatusCode::BAD_REQUEST)))?;
+    // `/_ts/consent` validates each GPP value with the same rules. This route
+    // replaces each posted field on its own and keeps absent ones.
     if snapshot.tcf_string.as_ref().is_some_and(|value| {
         value.len() > MAX_SIGNAL
             || !value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
             || crate::consent::tcf::decode_tc_string(value).is_err()
-    }) || snapshot.gpp_string.as_ref().is_some_and(|value| {
-        value.len() > MAX_SIGNAL
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._~=-".contains(&byte))
-            || !valid_posted_gpp(value)
     }) || snapshot
-        .applicable_sections
-        .as_ref()
-        .is_some_and(|sections| {
-            sections.len() > 32 || sections.iter().any(|id| !(1..=65535).contains(id))
-        })
+        .gpp_string
+        .as_deref()
+        .is_some_and(|value| !crate::consent::gpp::valid_posted_gpp_string(value))
+        || snapshot
+            .applicable_sections
+            .as_deref()
+            .is_some_and(|sections| !crate::consent::gpp::valid_posted_gpp_sections(sections))
     {
         return Err(Box::new(response(StatusCode::BAD_REQUEST)));
     }
@@ -386,6 +400,24 @@ mod tests {
     use edgezero_core::ingress::{InboundOrigin, OriginSource};
     use serde_json::json;
 
+    #[test]
+    fn shared_browser_contract_matches_ec_route_limits() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../trusted-server-js/lib/test/fixtures/ec-route-contract.json"
+        ))
+        .expect("should parse the shared browser/server contract");
+        assert_eq!(
+            fixture["limits"]["requestBodyBytes"],
+            json!(MAX_BODY),
+            "should match the browser request-body boundary"
+        );
+        assert_eq!(
+            fixture["limits"]["signalBytes"],
+            json!(MAX_SIGNAL),
+            "should match the browser signal boundary"
+        );
+    }
+
     async fn snapshot(body: serde_json::Value) -> Result<Request, Box<Response>> {
         let mut request = edgezero_core::http::request_builder()
             .method(Method::POST)
@@ -428,6 +460,14 @@ mod tests {
                 "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=1,65535",
             ),
             (
+                json!({"applicableSections": [-1]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=-1",
+            ),
+            (
+                json!({"applicableSections": [0]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=0",
+            ),
+            (
                 json!({"gppString": "DBABLA~BVQqAAAAAgA.QA"}),
                 "euconsent-v2=old-tcf; __gpp_sid=7; unrelated=keep; other=keep-too; __gpp=DBABLA~BVQqAAAAAgA.QA",
             ),
@@ -466,9 +506,8 @@ mod tests {
             json!({"tcString": null}),
             json!({"gppString": null}),
             json!({"applicableSections": null}),
-            json!({"applicableSections": [0]}),
             json!({"applicableSections": [65536]}),
-            json!({"applicableSections": [-1]}),
+            json!({"applicableSections": [-2]}),
             json!({"applicableSections": [1.5]}),
             json!({"applicableSections": vec![7; 33]}),
         ] {

@@ -172,6 +172,9 @@ Expected shape:
 
 Endpoint: `POST /auction`
 
+This step needs `[auction].enabled = true`. Otherwise `POST /auction` is turned
+off and answers `404` without the headers below.
+
 ```bash
 curl -si -X POST "${TS_BASE_URL}/auction" \
   -H "Cookie: ts-ec=${EC_ID}; euconsent-v2=${TCF_CONSENT}" \
@@ -184,7 +187,7 @@ Check response headers:
 - `x-ts-ec-consent`
 - `x-ts-eids`
 
-For returning users, ordinary page views should not refresh `Set-Cookie: ts-ec=...`. A `Set-Cookie` header is expected when the EC is newly generated.
+With the default `ec.sliding_refresh = false`, returning users should receive no renewed `Set-Cookie: ts-ec=...` on ordinary page views. When enabled on Fastly or Axum, an eligible consented document visit renews the same value with the full `ec.max_age_days` lifetime and makes the response private; `/auction` still does not renew it. A newly generated EC also receives `Set-Cookie`. See [Configuration Reference](/guide/configuration#configurable-ec-lifetime-and-sliding-expiration) for the restrictions and record-state limits.
 
 Decode `x-ts-eids`:
 

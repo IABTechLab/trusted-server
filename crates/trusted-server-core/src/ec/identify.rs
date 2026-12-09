@@ -444,6 +444,7 @@ mod tests {
     use super::*;
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{ConsentContext, ConsentSource};
+    use crate::ec::app::{IdentityApp, IdentityPlatform};
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue, UnixSeconds};
     use crate::ec::kv_types::{KvEid, KvEntry, KvNetwork, KvPartnerId, KvUid};
     use crate::ec::registry::PartnerRegistry;
@@ -454,6 +455,7 @@ mod tests {
         purpose_one_only_consent,
     };
     use std::num::NonZeroU16;
+    use std::sync::Arc;
 
     const VALID_API_TOKEN: &str = "identify-test-token-32-bytes-min";
 
@@ -605,6 +607,7 @@ mod tests {
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: true,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(api_token.to_owned())),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: false,
@@ -1362,6 +1365,84 @@ mod tests {
             other_opted_out["uid"], "held-id",
             "should return the source when another provider opted out"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_identify_denies_the_sharedid_partner_after_pubcid_optout() {
+        // Arrange
+        let registry =
+            PartnerRegistry::from_config(&[make_test_partner("pubcid.org", VALID_API_TOKEN)])
+                .expect("should build registry");
+        let settings = create_test_settings();
+        let app = IdentityApp::build(
+            Arc::new(create_test_settings()),
+            IdentityPlatform::default(),
+        )
+        .expect("should build identity app");
+        let kv = KvIdentityGraph::in_memory("identify_pubcid_store");
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1);
+        entry.ids.insert(
+            "pubcid.org".to_owned(),
+            KvPartnerId::single("11111111-1111-4111-8111-111111111111"),
+        );
+        kv.create(&ec_id, &entry)
+            .await
+            .expect("should seed KV entry");
+        let request = |cookie: Option<&str>| {
+            let mut builder = Request::builder()
+                .method("GET")
+                .uri("https://edge.example.com/identify")
+                .header("authorization", format!("Bearer {VALID_API_TOKEN}"));
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            builder
+                .body(EdgeBody::empty())
+                .expect("should build test request")
+        };
+        let context_for = |request: &Request<EdgeBody>| {
+            let mut ec_context = EcContext::new_for_test(
+                Some(ec_id.clone()),
+                ConsentContext {
+                    jurisdiction: Jurisdiction::NonRegulated,
+                    source: ConsentSource::Cookie,
+                    ..ConsentContext::default()
+                },
+            );
+            app.apply_cookie_opt_outs(request, &mut ec_context);
+            ec_context
+        };
+        let plain = request(None);
+        let opted_out_request = request(Some("_pubcid_optout=1"));
+
+        // Act
+        let allowed = handle_identify(&settings, &kv, &registry, &plain, &context_for(&plain))
+            .await
+            .expect("should construct identify response");
+        let opted_out = handle_identify(
+            &settings,
+            &kv,
+            &registry,
+            &opted_out_request,
+            &context_for(&opted_out_request),
+        )
+        .await
+        .expect("should construct identify response");
+
+        // Assert
+        let allowed_body: serde_json::Value = serde_json::from_slice(
+            &allowed
+                .into_body()
+                .into_bytes()
+                .expect("should read response body"),
+        )
+        .expect("should decode identify response");
+        assert_eq!(
+            allowed_body["uid"], "11111111-1111-4111-8111-111111111111",
+            "should return the SharedID without an opt-out"
+        );
+        assert_withheld(opted_out, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -1,4 +1,8 @@
 {
+  "limits": {
+    "requestBodyBytes": 16384,
+    "signalBytes": 8192
+  },
   "description": "Exact sendable request shapes from the Prebid consent queue. The empty snapshot makes no client POST; {} is tested as a server-only contract case. TCF timestamps are zero; route conformance disables age checks for these static parser fixtures.",
   "cases": [
     {
