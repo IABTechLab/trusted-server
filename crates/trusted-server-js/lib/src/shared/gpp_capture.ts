@@ -3,6 +3,8 @@ import { log } from '../core/log';
 export interface GppConsent {
   gppString: string;
   applicableSections: number[];
+  /** The CMP's decoded sections keyed by API prefix, when it supplied them. */
+  parsedSections?: Record<string, unknown>;
 }
 
 type GppCallback = (data: unknown, success?: boolean) => void;
@@ -59,8 +61,12 @@ export class GppConsentCapture {
     const original = Object.getOwnPropertyDescriptor(this.target, '__gpp');
     // A plain writable global is how the standard CMP stub publishes its API.
     // Preserve custom/non-configurable accessors rather than changing their semantics.
-    if (!original || (original.configurable && 'value' in original && original.writable)) {
-      let published = this.target.__gpp;
+    // An inherited accessor that cannot be read is left alone as well.
+    const wrappable =
+      !original || (original.configurable && 'value' in original && original.writable);
+    const initial = wrappable ? this.readApi() : undefined;
+    if (initial) {
+      let published = initial.value;
       const getter = (): GppApi | undefined => published;
       Object.defineProperty(this.target, '__gpp', {
         configurable: true,
@@ -98,8 +104,10 @@ export class GppConsentCapture {
 
   /** Discovers replacement APIs; lifecycle callers may retry an inactive capture. */
   discover(retryInactive = false): void {
+    const current = this.readApi();
+    if (!current) return;
     if (
-      this.target.__gpp !== this.api ||
+      current.value !== this.api ||
       (retryInactive && this.listenerId === undefined && !this.registrationPending)
     ) {
       this.refresh();
@@ -108,7 +116,9 @@ export class GppConsentCapture {
 
   refresh(): void {
     if (this.stopped) return;
-    const next = this.target.__gpp;
+    const current = this.readApi();
+    if (!current) return;
+    const next = current.value;
     if (typeof next !== 'function') {
       if (this.api) {
         this.unsubscribe();
@@ -124,6 +134,19 @@ export class GppConsentCapture {
       this.api = next;
     }
     this.ping(next);
+  }
+
+  /**
+   * Reads `__gpp`, or `undefined` when a third-party accessor throws. An
+   * unreadable accessor is not a decision, so callers keep their current state
+   * and a later lifecycle event tries again.
+   */
+  private readApi(): { value: GppWindow['__gpp'] } | undefined {
+    try {
+      return { value: this.target.__gpp };
+    } catch {
+      return undefined;
+    }
   }
 
   stop(): void {
@@ -251,7 +274,25 @@ export class GppConsentCapture {
     const sections = data.applicableSections;
     const applicableSections =
       Array.isArray(sections) && sections.every(isApplicableGppSection) ? [...sections] : [];
-    this.onConsent({ gppString: data.gppString, applicableSections });
+    // Decoded sections are the CMP's own reading of this string. Consumers
+    // that only mirror or report the string ignore them, so unreadable
+    // decoded data must not cost them the string.
+    let parsedSections: Record<string, unknown> | undefined;
+    const epoch = this.snapshotEpoch;
+    try {
+      const value = data.parsedSections;
+      parsedSections = record(value) ? value : undefined;
+    } catch {
+      parsedSections = undefined;
+    }
+    // A CMP-owned getter can deliver a newer reading while it runs; this one
+    // is then superseded and must not be reported after it.
+    if (epoch !== this.snapshotEpoch) return;
+    this.onConsent({
+      gppString: data.gppString,
+      applicableSections,
+      ...(parsedSections ? { parsedSections } : {}),
+    });
   }
 
   private unsubscribe(): void {

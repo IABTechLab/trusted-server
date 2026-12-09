@@ -1,5 +1,4 @@
 import { log } from '../../core/log';
-import { GppConsentCapture, type GppWindow } from '../../shared/gpp_capture';
 
 import {
   ConsentQueue,
@@ -8,6 +7,7 @@ import {
   type ConsentSnapshot,
   type QueueEntry,
 } from './consent_queue';
+import type { GppReader } from './gpp_reader';
 import {
   expireMirrorCookie,
   liveMirrorEids,
@@ -196,35 +196,29 @@ export class EcRouteClient {
 
 /**
  * Starts consent capture for the EC route. Readings from the publisher's TCF
- * and GPP CMPs feed the client; page lifecycle events rediscover a late or
- * replaced CMP and resend a failed withdrawal.
+ * CMP and the shared GPP reader feed the client; page lifecycle events
+ * rediscover a late or replaced CMP and resend a failed withdrawal.
  */
 export function installEcRouteClient(
   path: string,
+  gpp: GppReader,
   beforeSend: () => void,
   afterConfirmation?: () => void
 ): {
   client: EcRouteClient;
   discover: () => void;
 } {
-  const target = window as GppWindow & { __tcfapi?: unknown };
+  const target = window as Window & { __tcfapi?: unknown };
   const client = new EcRouteClient(path, window.fetch.bind(window), beforeSend, afterConfirmation);
   let latest: ConsentSnapshot = {};
   const tcf = new TcfReader(target, (reading) => {
     latest = { ...latest, tcf: reading };
     client.report(latest);
   });
-  const gpp = new GppConsentCapture(
-    target,
-    (consent) => {
-      latest = { ...latest, gpp: consent };
-      client.report(latest);
-    },
-    // Not-ready and failed reads are not decisions; keep the previous
-    // reading rather than reporting a change. A ready [-1] reading is a
-    // decision that no GPP section applies and arrives through onConsent.
-    () => {}
-  );
+  gpp.onConsent((consent) => {
+    latest = { ...latest, gpp: consent };
+    client.report(latest);
+  });
   const discover = (): void => {
     tcf.discover();
     gpp.discover();
