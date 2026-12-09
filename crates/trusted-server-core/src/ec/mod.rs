@@ -53,6 +53,7 @@ pub mod eids;
 pub mod finalize;
 pub mod generation;
 pub mod identify;
+mod ja4_family;
 pub mod kv;
 pub mod kv_backend;
 pub mod kv_types;
@@ -61,6 +62,7 @@ pub mod page_load;
 pub mod partner;
 pub mod prebid_eids;
 pub mod provider;
+pub mod provider_defaults;
 pub mod rate_limiter;
 pub mod record_backend;
 pub mod registry;
@@ -214,7 +216,7 @@ fn find_cookie_in_any_field(req: &Request<EdgeBody>, name: &str) -> Option<Strin
     req.headers()
         .get_all(http::header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .filter_map(crate::cookies::cookie_field_text)
         .flat_map(cookie::Cookie::split_parse)
         .filter_map(Result::ok)
         .find(|cookie| cookie.name() == name)
@@ -320,7 +322,8 @@ pub struct EcContext {
     client_ip: Option<String>,
     /// Geo information captured pre-routing for downstream KV writes.
     geo_info: Option<GeoInfo>,
-    /// Device signals derived from TLS/H2/UA in the adapter layer.
+    /// Device signals the shared identity app derives from the User-Agent,
+    /// `EdgeZero`'s ingress JA4 and the HTTP/2 fingerprint.
     /// Set via [`EcContext::set_device_signals`] before
     /// [`EcContext::generate_if_needed`] is called.
     device_signals: Option<DeviceSignals>,
@@ -328,11 +331,9 @@ pub struct EcContext {
     kv_snapshot: EcKvSnapshot,
     /// Whether this request may rotate an orphaned EC identity.
     recovery_eligible: bool,
-    /// EIDs the route resolved from the current request: the `/auction` JSON
-    /// body, or the `ts-eids` cookie when the body carried none. Carried to
-    /// request-local identity consumers. Navigation finalization may ingest
-    /// these EIDs; explicit auction body persistence belongs to the shared
-    /// endpoint, independently of cookie fallback.
+    /// Request-local EIDs finalization would ingest beside the `ts-eids`
+    /// cookie. No production route sets them: `/auction` saves its body EIDs
+    /// in the shared endpoint, so only tests supply them.
     client_eids: Option<Vec<Eid>>,
     /// Whether the request carried the retired pull-sync marker cookie.
     pull_marker_present: bool,
@@ -352,6 +353,9 @@ pub struct EcContext {
     /// Sources of identity providers whose first-party cookies on this
     /// request record an opt-out; their IDs never leave the server for it.
     cookie_opted_out_sources: Vec<String>,
+    /// The `SharedID` this response leaves the reader with, when SID-2 and
+    /// SID-6 allow it, as decided by the `SharedID` write-back.
+    kept_sharedid: Option<String>,
     /// Whether Prebid opts this request out of all partner identity delivery.
     partner_ids_opted_out: bool,
 }
@@ -442,6 +446,7 @@ impl EcContext {
             lookup_results: LookupResults::default(),
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
+            kept_sharedid: None,
             partner_ids_opted_out: sharedid::prebid_user_ids_opted_out(req),
         })
     }
@@ -554,11 +559,14 @@ impl EcContext {
         &mut self.consent
     }
 
-    /// Sets the device signals derived from the adapter layer.
+    /// Sets the request's device signals.
     ///
     /// Must be called before [`generate_if_needed`] so that new entries
-    /// include the [`KvDevice`] record. The adapter derives these from
-    /// `req.get_tls_ja4()`, `req.get_client_h2_fingerprint()`, and UA.
+    /// include the [`KvDevice`] record. [`IdentityApp::read_request`] derives
+    /// them from the User-Agent, the JA4 `EdgeZero`'s request ingress
+    /// captured (`ctx.ja4()`) and the platform's HTTP/2 fingerprint.
+    ///
+    /// [`IdentityApp::read_request`]: app::IdentityApp::read_request
     ///
     /// [`KvDevice`]: super::kv_types::KvDevice
     /// [`generate_if_needed`]: Self::generate_if_needed
@@ -617,9 +625,8 @@ impl EcContext {
         self.recovery_eligible
     }
 
-    /// Records the current request's own EIDs (e.g. an `/auction` body) for
-    /// request-local identity use. The auction endpoint persists its explicit
-    /// body separately; finalization never repeats that write.
+    /// Test helper: records request-local EIDs for finalization to ingest.
+    #[cfg(test)]
     pub(crate) fn set_client_eids(&mut self, eids: Vec<Eid>) {
         self.client_eids = Some(eids);
     }
@@ -672,6 +679,17 @@ impl EcContext {
     #[must_use]
     pub(crate) fn mirror_cookie(&self) -> Option<&str> {
         self.mirror_cookie.as_deref()
+    }
+
+    /// The `SharedID` this response leaves the reader with, when the
+    /// `SharedID` write-back ran and SID-2 and SID-6 allow it.
+    #[must_use]
+    pub(crate) fn kept_sharedid(&self) -> Option<&str> {
+        self.kept_sharedid.as_deref()
+    }
+
+    pub(crate) fn set_kept_sharedid(&mut self, sharedid: Option<String>) {
+        self.kept_sharedid = sharedid;
     }
 
     /// Sets the mirror cookie the request carried, for tests.
@@ -822,6 +840,7 @@ impl EcContext {
             lookup_results: LookupResults::default(),
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
+            kept_sharedid: None,
             partner_ids_opted_out: false,
         }
     }
@@ -854,6 +873,7 @@ impl EcContext {
             lookup_results: LookupResults::default(),
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
+            kept_sharedid: None,
             partner_ids_opted_out: false,
         }
     }
@@ -889,6 +909,7 @@ impl EcContext {
             lookup_results: LookupResults::default(),
             pending_entry: None,
             cookie_opted_out_sources: Vec::new(),
+            kept_sharedid: None,
             partner_ids_opted_out: false,
         }
     }

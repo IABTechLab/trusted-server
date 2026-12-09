@@ -105,7 +105,7 @@ unset EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME
 unset EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__KEY
 
 # Write the local config envelope to .edgezero/ and point the server at it.
-ts config push --adapter axum --local --yes
+ts config push --adapter axum --local --manifest "$PWD/edgezero.toml" --yes
 export EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero"
 export EDGEZERO__ADAPTER__DATA_DIR="$PWD/.edgezero"
 
@@ -115,12 +115,27 @@ export EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET="$(openssl rand -base64 32)"
 export EDGEZERO__SECRETS__EC_PASSPHRASE="$(openssl rand -base64 32)"
 export EDGEZERO__SECRETS__HANDLER_PASSWORD="$(openssl rand -base64 32)"
 
-# Build and start the server in the same shell.
-cargo run -p trusted-server-adapter-axum
+# Build and start the server using the same manifest, even if the shell
+# inherited a different EDGEZERO_MANIFEST.
+EDGEZERO_MANIFEST="$PWD/edgezero.toml" ts serve --adapter axum
 ```
 
+`ts serve --adapter axum` runs the serve command in the selected `edgezero.toml`
+with the exported environment. The repository manifest runs
+`cargo run -p trusted-server-adapter-axum`, which is also a supported equivalent
+in this shell. Serve does not push config, set the prepared-store directories,
+load `.env` files, or generate secrets; the preceding steps supply those inputs.
+
+For a custom manifest, use the same absolute file for both selectors:
+`ts config push --adapter axum --local --manifest "$manifest"` and
+`EDGEZERO_MANIFEST="$manifest" ts serve --adapter axum`. Set
+`EDGEZERO__ADAPTER__CONFIG_DIR` to the `.edgezero` directory beside that manifest,
+and `EDGEZERO__ADAPTER__DATA_DIR` to an existing writable directory. Push's
+`--manifest` does not set serve's selection; serve honors `EDGEZERO_MANIFEST`
+before discovering a manifest from its working directory.
+
 The server will be available at `http://localhost:8787`. To use a different port,
-set `EDGEZERO__ADAPTER__PORT=<port>` before `cargo run` and set
+set `EDGEZERO__ADAPTER__PORT=<port>` before `ts serve` and set
 `TRUSTED_SERVER__PUBLISHER__PUBLIC_ORIGIN=http://localhost:<port>` before
 `ts config push` so rewritten creative URLs use the same listener.
 
