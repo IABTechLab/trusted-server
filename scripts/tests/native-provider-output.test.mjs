@@ -25,11 +25,11 @@ async function availablePort() {
   return port
 }
 
-async function withLaunch(code, exercise) {
+async function withLaunch(code, exercise, env = {}) {
   const app = launchNative({
     binary: process.execPath,
     args: ['-e', code],
-    env: {},
+    env,
     port: await availablePort(),
     phase: 'B',
     capture: true,
@@ -186,11 +186,13 @@ test(
 )
 
 test('actual failure launcher inspects late output before normal pipe close', async () => {
-  const writer = `setTimeout(() => process.stdout.write(${JSON.stringify(secret)}, () => process.exit(0)), 250);`
+  // The values arrive through the environment, so no generated code embeds them.
   const code = `
-    require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(writer)}], {stdio: 'inherit'});
-    process.stdout.write(${JSON.stringify(cause)}, () => process.exit(1));
+    const writer = 'setTimeout(() => process.stdout.write(process.env.FIXTURE_SECRET, () => process.exit(0)), 250);';
+    require('node:child_process').spawn(process.execPath, ['-e', writer], {stdio: 'inherit'});
+    process.stdout.write(process.env.FIXTURE_CAUSE, () => process.exit(1));
   `
+  const env = { FIXTURE_CAUSE: cause, FIXTURE_SECRET: secret }
   await withLaunch(code, async (app, closed, observed) => {
     const accepted = decision(app)
     await closed
@@ -203,7 +205,7 @@ test('actual failure launcher inspects late output before normal pipe close', as
       false,
       'Exit is not proof that piped output has finished'
     )
-  })
+  }, env)
 })
 
 test(

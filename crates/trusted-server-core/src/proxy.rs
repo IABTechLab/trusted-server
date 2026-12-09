@@ -25,12 +25,13 @@ use crate::cache_policy::{
     apply_no_store_private_to_headers, cache_control_headers_are_private_or_no_store,
     remove_edge_cache_headers,
 };
+use crate::consent::allows_proxy_ec_disclosure;
 use crate::constants::{
     HEADER_ACCEPT, HEADER_ACCEPT_ENCODING, HEADER_ACCEPT_LANGUAGE, HEADER_REFERER,
     HEADER_USER_AGENT, HEADER_X_FORWARDED_FOR,
 };
 use crate::creative::{CreativeCssProcessor, CreativeHtmlProcessor, first_party_url};
-use crate::ec::EcContext;
+use crate::ec::{EcContext, log_id};
 use crate::edge_cookie::get_ec_id;
 use crate::error::TrustedServerError;
 use crate::outbound::{
@@ -1723,7 +1724,9 @@ fn auction_clicks_switch(settings: &Settings) -> &'static str {
 /// Accepts the same parameters as the proxy scheme, but instead of proxying the
 /// content, it validates the URL and issues a 302 redirect to the reconstructed
 /// target URL. This avoids parsing/downloading the content and lets the browser
-/// navigate directly to the destination under first-party control.
+/// navigate directly to the destination under first-party control. The request
+/// consent context gates EC disclosure; denied consent leaves the validated
+/// target unchanged.
 ///
 /// Answers the turned-off `404` from [`endpoint_turned_off_response`] while
 /// click wrapping is off: `[auction] rewrite_clicks`, or `rewrite_creatives`
@@ -1737,6 +1740,7 @@ fn auction_clicks_switch(settings: &Settings) -> &'static str {
 pub async fn handle_first_party_click(
     settings: &Settings,
     _services: &RuntimeServices,
+    ec: &EcContext,
     req: Request<EdgeBody>,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
     if !settings.auction.rewrites_auction_clicks() {
@@ -1748,8 +1752,8 @@ pub async fn handle_first_party_click(
 
     let SignedTarget {
         target_url: full_for_token,
-        tsurl,
         had_params,
+        ..
     } = reconstruct_and_validate_signed_target(settings, &req.uri().to_string())?;
 
     let ec_id = match get_ec_id(&req) {
@@ -1761,12 +1765,14 @@ pub async fn handle_first_party_click(
     };
 
     let mut redirect_target = full_for_token.clone();
-    if let Some(ref ec_id_value) = ec_id {
+    if allows_proxy_ec_disclosure(ec.consent())
+        && let Some(ref ec_id_value) = ec_id
+    {
         match url::Url::parse(&redirect_target) {
             Ok(mut url) => {
                 upsert_ec_query_param(&mut url, ec_id_value);
                 redirect_target = url.to_string();
-                log::debug!("forwarding EC ID to target url {}", redirect_target);
+                log::debug!("forwards EC ID to click target: {}", log_id(ec_id_value));
             }
             Err(e) => {
                 log::warn!("failed to parse target url for EC ID forwarding: {:?}", e);
@@ -1774,25 +1780,10 @@ pub async fn handle_first_party_click(
         }
     }
 
-    // Log click metadata for observability
-    let ua = req
-        .headers()
-        .get(HEADER_USER_AGENT)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    let referer = req
-        .headers()
-        .get(HEADER_REFERER)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
     log::info!(
-        "redirect tsurl={} params_present={} target={} referer={} ua={} ec_id={}",
-        tsurl,
+        "redirect params_present={} ec_id={}",
         had_params,
-        redirect_target,
-        referer,
-        ua,
-        ec_id.as_deref().unwrap_or("")
+        ec_id.as_deref().map(log_id).unwrap_or_default()
     );
 
     // 302 redirect to target URL
@@ -2247,7 +2238,6 @@ pub async fn handle_first_party_proxy_rebuild(
 #[derive(Debug)]
 struct SignedTarget {
     target_url: String,
-    tsurl: String,
     had_params: bool,
 }
 
@@ -2296,8 +2286,8 @@ fn parse_request_target(req_url: &str) -> Result<url::Url, Report<TrustedServerE
 /// 3. Verifies `tstoken` using the publisher secret. A mismatch yields
 ///    `TrustedServerError::Proxy`.
 /// 4. Validates optional `tsexp` expirations to prevent replay of old signatures.
-/// 5. Returns the reconstructed target URL, the base `tsurl` (without extra params),
-///    and a flag indicating if the original clear URL had query params.
+/// 5. Returns the reconstructed target URL and a flag indicating whether the
+///    original clear URL had query params.
 fn reconstruct_and_validate_signed_target(
     settings: &Settings,
     req_url: &str,
@@ -2377,7 +2367,6 @@ fn reconstruct_and_validate_signed_target(
 
     Ok(SignedTarget {
         target_url: full_for_token,
-        tsurl,
         had_params,
     })
 }
@@ -2400,9 +2389,12 @@ mod tests {
         reconstruct_and_validate_signed_target,
     };
     use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
+    use crate::consent::ConsentContext;
+    use crate::consent::jurisdiction::Jurisdiction;
     use crate::constants::{HEADER_ACCEPT, HEADER_X_FORWARDED_FOR};
     use crate::creative;
     use crate::ec::EcContext;
+    use crate::edge_cookie::get_ec_id;
     use crate::error::{IntoHttpResponse, TrustedServerError};
     use crate::outbound::{
         BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, REDIRECT_CHAIN_DEADLINE,
@@ -2428,6 +2420,7 @@ mod tests {
         assert_endpoint_turned_off, assert_turned_off_log, crate_test_settings_str,
         create_test_settings,
     };
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use bytes::Bytes;
     use edgezero_core::body::Body as EdgeBody;
     use edgezero_core::http::response_builder as edge_response_builder;
@@ -3787,7 +3780,7 @@ mod tests {
             let settings = create_test_settings();
             let req = build_http_request(Method::GET, "https://edge.example/first-party/click");
             let err: Report<TrustedServerError> =
-                handle_first_party_click(&settings, &noop_services(), req)
+                handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
                     .await
                     .expect_err("expected error");
             assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
@@ -3811,9 +3804,10 @@ mod tests {
                     sig
                 ),
             );
-            let resp = handle_first_party_click(&settings, &noop_services(), req)
-                .await
-                .expect("should redirect");
+            let resp =
+                handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
+                    .await
+                    .expect("should redirect");
             assert_eq!(resp.status(), StatusCode::FOUND);
             let loc = resp
                 .headers()
@@ -3846,7 +3840,14 @@ mod tests {
                 HeaderValue::from_static("ec-123"),
             );
 
-            let resp = handle_first_party_click(&settings, &noop_services(), req)
+            let ec = EcContext::new_for_test(
+                None,
+                crate::consent::ConsentContext {
+                    jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                    ..crate::consent::ConsentContext::default()
+                },
+            );
+            let resp = handle_first_party_click(&settings, &noop_services(), &ec, req)
                 .await
                 .expect("should redirect");
 
@@ -3863,6 +3864,224 @@ mod tests {
             assert_eq!(pairs.remove("foo").as_deref(), Some("1"));
             assert_eq!(pairs.remove("ts-ec").as_deref(), Some("ec-123"));
             assert!(pairs.is_empty());
+        });
+    }
+
+    fn click_tc_string(purpose_four: bool) -> String {
+        let mut bytes = [0_u8; 29];
+        bytes[0] = 2 << 2;
+        // Grant all purposes except Purpose 4 in the refusal control.
+        bytes[19..22].fill(0xff);
+        if !purpose_four {
+            bytes[19] &= !(1 << 4);
+        }
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    async fn click_with_consent(
+        cookie: &str,
+        gpc: bool,
+        geo: &GeoInfo,
+        target: &str,
+    ) -> Response<EdgeBody> {
+        let mut settings = create_test_settings();
+        // Synthetic TC strings use a fixed epoch so these tests do not age out.
+        settings.consent.check_expiration = false;
+        let signed = creative::build_click_url(
+            &settings,
+            target,
+            &settings.publisher.effective_public_origin(),
+        );
+        let mut req = build_http_request(Method::GET, signed);
+        req.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("ts-ec=fictional-click-ec-1234567890; {cookie}"))
+                .expect("should build consent cookie"),
+        );
+        if gpc {
+            req.headers_mut()
+                .insert("sec-gpc", HeaderValue::from_static("1"));
+        }
+        let services = noop_services();
+        let ec_context =
+            EcContext::read_from_request_with_geo(&settings, &req, &services, Some(geo))
+                .expect("should read click consent");
+        if cookie.starts_with("euconsent-v2=") {
+            assert!(
+                ec_context.consent().tcf.is_some(),
+                "should decode the TC cookie before exercising the click handler"
+            );
+        }
+        handle_first_party_click(&settings, &services, &ec_context, req)
+            .await
+            .expect("should redirect signed click")
+    }
+
+    fn click_geo(country: &str, region: Option<&str>) -> GeoInfo {
+        GeoInfo::country_region(country, region.map(str::to_owned))
+    }
+
+    #[test]
+    fn click_consent_purpose_four_controls_ec_disclosure() {
+        futures::executor::block_on(async {
+            let target = "https://example.com/landing?campaign=fake";
+            for purpose_four in [false, true] {
+                let cookie = format!("euconsent-v2={}", click_tc_string(purpose_four));
+                let response =
+                    click_with_consent(&cookie, false, &click_geo("DE", None), target).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FOUND,
+                    "should redirect in both consent states"
+                );
+                let location =
+                    response_header(&response, header::LOCATION).expect("should return Location");
+                if purpose_four {
+                    let parsed = url::Url::parse(location).expect("should parse Location");
+                    assert!(
+                        parsed.query_pairs().any(|(key, value)| key == "ts-ec"
+                            && value == "fictional-click-ec-1234567890"),
+                        "should disclose EC with full consent"
+                    );
+                } else {
+                    assert_eq!(
+                        location, target,
+                        "should preserve target exactly when Purpose 4 is refused"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn click_disclosure_applies_current_context_with_an_available_ec() {
+        futures::executor::block_on(async {
+            // Arrange: every case carries an EC; only consent differs.
+            let settings = create_test_settings();
+            let target = "https://example.com/landing?campaign=fake";
+            let ec_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.FAKE01";
+            let allowed = ConsentContext {
+                jurisdiction: Jurisdiction::NonRegulated,
+                ..ConsentContext::default()
+            };
+            for (name, consent, disclose) in [
+                ("allowed", allowed.clone(), true),
+                ("unknown jurisdiction", ConsentContext::default(), false),
+                (
+                    "expired consent",
+                    ConsentContext {
+                        expired: true,
+                        ..allowed.clone()
+                    },
+                    false,
+                ),
+                (
+                    "non-US GPC",
+                    ConsentContext {
+                        gpc: true,
+                        ..allowed.clone()
+                    },
+                    false,
+                ),
+            ] {
+                let signed = creative::build_click_url(
+                    &settings,
+                    target,
+                    &settings.publisher.effective_public_origin(),
+                );
+                let mut request = build_http_request(Method::GET, signed);
+                request.headers_mut().insert(
+                    header::COOKIE,
+                    HeaderValue::from_str(&format!("ts-ec={ec_id}"))
+                        .expect("should build EC cookie"),
+                );
+                assert_eq!(
+                    get_ec_id(&request)
+                        .expect("should read request EC")
+                        .as_deref(),
+                    Some(ec_id),
+                    "should make an EC available to the click handler for {name}"
+                );
+                let context = EcContext::new_for_test(Some(ec_id.to_owned()), consent);
+
+                // Act
+                let response =
+                    handle_first_party_click(&settings, &noop_services(), &context, request)
+                        .await
+                        .expect("should redirect a signed click");
+
+                // Assert
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FOUND,
+                    "should preserve navigation for {name}"
+                );
+                let expected = if disclose {
+                    format!("{target}&ts-ec={ec_id}")
+                } else {
+                    target.to_owned()
+                };
+                assert_eq!(
+                    response_header(&response, header::LOCATION),
+                    Some(expected.as_str()),
+                    "should apply current-request disclosure consent for {name}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn click_decoded_non_us_gpc_withholds_ec() {
+        futures::executor::block_on(async {
+            let target = "https://example.com/landing?campaign=fake";
+            let cookie = format!("euconsent-v2={}", click_tc_string(true));
+            for gpc in [false, true] {
+                let response =
+                    click_with_consent(&cookie, gpc, &click_geo("DE", None), target).await;
+                let location =
+                    response_header(&response, header::LOCATION).expect("should return Location");
+                if gpc {
+                    assert_eq!(
+                        location, target,
+                        "should withhold an available EC for GPC outside the US"
+                    );
+                } else {
+                    assert!(
+                        location.ends_with("&ts-ec=fictional-click-ec-1234567890"),
+                        "should deliver the EC for the otherwise identical decoded consent"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn click_consent_refusal_preserves_existing_signed_query() {
+        futures::executor::block_on(async {
+            let target = "https://example.com/landing?campaign=fake&ts-ec=signed-example-value";
+            let cookie = format!("euconsent-v2={}", click_tc_string(false));
+            let response = click_with_consent(&cookie, false, &click_geo("DE", None), target).await;
+            assert_eq!(
+                response_header(&response, header::LOCATION),
+                Some(target),
+                "should preserve the signed target without replacing its existing query"
+            );
+        });
+    }
+
+    #[test]
+    fn click_consent_us_opt_out_and_gpc_withhold_ec() {
+        futures::executor::block_on(async {
+            let target = "https://example.com/landing?campaign=fake";
+            for (cookie, gpc) in [("us_privacy=1YYY", false), ("us_privacy=1YNN", true)] {
+                let response =
+                    click_with_consent(cookie, gpc, &click_geo("US", Some("CA")), target).await;
+                assert_eq!(
+                    response_header(&response, header::LOCATION),
+                    Some(target),
+                    "should leave the target unchanged after a US opt-out or GPC"
+                );
+            }
         });
     }
 
@@ -4034,7 +4253,9 @@ mod tests {
                 handle_first_party_proxy(settings, &services, &EcContext::default(), req).await
             }
             "/first-party/sign" => handle_first_party_proxy_sign(settings, &services, req).await,
-            "/first-party/click" => handle_first_party_click(settings, &services, req).await,
+            "/first-party/click" => {
+                handle_first_party_click(settings, &services, &EcContext::default(), req).await
+            }
             "/first-party/proxy-rebuild" => {
                 handle_first_party_proxy_rebuild(settings, &services, req).await
             }
@@ -4392,9 +4613,10 @@ mod tests {
                 .body(EdgeBody::empty())
                 .expect("should build origin-form click request");
 
-            let resp = handle_first_party_click(&settings, &noop_services(), req)
-                .await
-                .expect("origin-form click should succeed");
+            let resp =
+                handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
+                    .await
+                    .expect("origin-form click should succeed");
 
             assert_eq!(
                 resp.status(),
@@ -4733,7 +4955,6 @@ mod tests {
         );
         let st = reconstruct_and_validate_signed_target(&settings, &first_party)
             .expect("reconstruct ok");
-        assert_eq!(st.tsurl, "https://cdn.example/asset.js");
         assert!(st.had_params);
         assert_eq!(st.target_url, canonical_clear_url(clear));
     }
@@ -4749,7 +4970,6 @@ mod tests {
         );
         let st = reconstruct_and_validate_signed_target(&settings, &first_party)
             .expect("reconstruct ok");
-        assert_eq!(st.tsurl, clear);
         assert!(!st.had_params);
         assert_eq!(st.target_url, clear);
     }
@@ -4808,9 +5028,10 @@ mod tests {
                 &settings.publisher.effective_public_origin(),
             );
             let req = build_http_request(Method::GET, first_party);
-            let resp = handle_first_party_click(&settings, &noop_services(), req)
-                .await
-                .expect("should redirect");
+            let resp =
+                handle_first_party_click(&settings, &noop_services(), &EcContext::default(), req)
+                    .await
+                    .expect("should redirect");
             assert_eq!(resp.status(), StatusCode::FOUND);
             let cc = response_header(&resp, header::CACHE_CONTROL).unwrap_or("");
             assert!(cc.contains("no-store"));

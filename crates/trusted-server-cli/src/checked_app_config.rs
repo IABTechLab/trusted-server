@@ -1,28 +1,37 @@
-//! The app-config type that `ts config push`, `validate` and `diff` check.
+//! The app-config types that `ts config push`, `validate` and `diff` check.
 //!
 //! [`TrustedServerAppConfig`] validation lives in core, which cannot build
 //! identity providers because the provider crate depends on core. On Fastly
-//! and Axum, a provider that fails to build prevents application startup, so this
-//! wrapper adds [`validate_providers`] to the config checks: a
+//! and Axum, a provider that fails to build prevents application startup, so
+//! [`CheckedAppConfig`] adds [`validate_providers`] to the config checks: a
 //! provider-specific setting error then fails the command before deploy.
 //!
-//! `push` and `diff` name a target adapter, so for one that does not run
-//! identity providers they check [`ProviderlessAppConfig`], which also
-//! rejects enabled providers. `validate` names no adapter and stays
-//! adapter-agnostic: it accepts enabled providers.
+//! `push` and `diff` name a target adapter, and [`adapter_support`] decides
+//! what they check beyond that. Only the Fastly adapter presents client
+//! certificates, so for every other adapter [`NoMtlsAppConfig`] also rejects
+//! auction providers that set `mtls`. Cloudflare and Spin run no identity
+//! providers either, so for them [`ProviderlessAppConfig`] also rejects every
+//! enabled provider. `validate` names no adapter and stays adapter-agnostic:
+//! it accepts both.
 
 use std::borrow::Cow;
 
 use edgezero_core::app_config::{AppConfigMeta, SecretField};
 use error_stack::{AttachmentKind, FrameKind, Report};
 use serde::{Deserialize, Serialize};
+use trusted_server_core::auction::compile_auction_plan;
+use trusted_server_core::auction::plan::reject_auction_mtls;
 use trusted_server_core::config::TrustedServerAppConfig;
 use trusted_server_core::ec::provider::{ProviderConfigError, reject_enabled_providers};
+use trusted_server_core::settings::Settings;
 use trusted_server_identity_providers::validate_providers;
 use validator::{Validate, ValidationError, ValidationErrors};
 
 /// Field that identity-provider build errors are reported under.
 const PROVIDER_VALIDATION_FIELD: &str = "identity_providers";
+
+/// Field that unsupported auction-provider `mtls` errors are reported under.
+const AUCTION_MTLS_VALIDATION_FIELD: &str = "auction_providers";
 
 /// [`TrustedServerAppConfig`] whose validation also builds every enabled
 /// identity provider.
@@ -30,10 +39,16 @@ const PROVIDER_VALIDATION_FIELD: &str = "identity_providers";
 #[serde(transparent)]
 pub(crate) struct CheckedAppConfig(TrustedServerAppConfig);
 
+impl CheckedAppConfig {
+    fn settings(&self) -> &Settings {
+        self.0.settings()
+    }
+}
+
 impl Validate for CheckedAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = self.0.validate().err().unwrap_or_default();
-        if let Err(report) = validate_providers(self.0.settings()) {
+        if let Err(report) = validate_providers(self.settings()) {
             let mut error = ValidationError::new("trusted_server_identity_providers");
             error.message = Some(Cow::Owned(provider_error_message(&report)));
             errors.add(PROVIDER_VALIDATION_FIELD, error);
@@ -52,25 +67,85 @@ impl AppConfigMeta for CheckedAppConfig {
     }
 }
 
-/// Whether the named target adapter runs identity providers.
-///
-/// Fastly and Axum run the shared coordinators. Cloudflare and Spin refuse
-/// to start with an enabled provider.
-pub(crate) fn adapter_runs_identity_providers(adapter: &str) -> bool {
-    matches!(adapter, "fastly" | "axum")
+/// What a target adapter runs, which decides the config type that
+/// `ts config push` and `diff` check for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdapterSupport {
+    /// Runs identity providers and presents auction client certificates:
+    /// [`CheckedAppConfig`].
+    ProvidersAndMtls,
+    /// Runs identity providers but presents no client certificates:
+    /// [`NoMtlsAppConfig`].
+    ProvidersOnly,
+    /// Runs neither: [`ProviderlessAppConfig`].
+    Neither,
 }
 
-/// [`CheckedAppConfig`] for a target adapter that does not run identity
+/// What the named target adapter runs.
+///
+/// Fastly runs identity providers and presents auction client certificates.
+/// Axum runs the shared identity coordinators but refuses to start with an
+/// auction provider that sets `mtls`. Cloudflare, Spin and any other adapter
+/// refuse to start with an enabled identity provider or with an `mtls`
+/// auction provider.
+pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
+    match adapter {
+        "fastly" => AdapterSupport::ProvidersAndMtls,
+        "axum" => AdapterSupport::ProvidersOnly,
+        _ => AdapterSupport::Neither,
+    }
+}
+
+/// [`CheckedAppConfig`] for a target adapter that cannot present client
+/// certificates: validation also rejects every auction provider that sets
+/// `mtls`, so `ts config push` and `diff` fail before deploying a config the
+/// adapter would refuse.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct NoMtlsAppConfig(CheckedAppConfig);
+
+impl NoMtlsAppConfig {
+    fn settings(&self) -> &Settings {
+        self.0.settings()
+    }
+}
+
+impl Validate for NoMtlsAppConfig {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let mut errors = self.0.validate().err().unwrap_or_default();
+        // A plan that fails to compile is already reported by the core checks.
+        if let Ok(plan) = compile_auction_plan(self.settings())
+            && let Err(report) = reject_auction_mtls(&plan, "target")
+        {
+            let mut error = ValidationError::new("trusted_server_adapter_auction_mtls");
+            error.message = Some(Cow::Owned(report.current_context().to_string()));
+            errors.add(AUCTION_MTLS_VALIDATION_FIELD, error);
+        }
+        if errors.errors().is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+impl AppConfigMeta for NoMtlsAppConfig {
+    fn secret_fields() -> Vec<SecretField> {
+        CheckedAppConfig::secret_fields()
+    }
+}
+
+/// [`NoMtlsAppConfig`] for a target adapter that also runs no identity
 /// providers: validation also rejects every enabled provider, so `ts config
 /// push` and `diff` fail before deploying a config the adapter would refuse.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct ProviderlessAppConfig(CheckedAppConfig);
+pub(crate) struct ProviderlessAppConfig(NoMtlsAppConfig);
 
 impl Validate for ProviderlessAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = self.0.validate().err().unwrap_or_default();
-        if let Err(report) = reject_enabled_providers(&self.0.0.settings().ec, "target") {
+        if let Err(report) = reject_enabled_providers(&self.0.settings().ec, "target") {
             let mut error = ValidationError::new("trusted_server_adapter_providers");
             error.message = Some(Cow::Owned(report.current_context().to_string()));
             errors.add(PROVIDER_VALIDATION_FIELD, error);
@@ -85,7 +160,7 @@ impl Validate for ProviderlessAppConfig {
 
 impl AppConfigMeta for ProviderlessAppConfig {
     fn secret_fields() -> Vec<SecretField> {
-        CheckedAppConfig::secret_fields()
+        NoMtlsAppConfig::secret_fields()
     }
 }
 
@@ -126,16 +201,21 @@ mod tests {
     const LIVERAMP_LOOKUP: &str =
         "placement_id = 14\nhashed_email = { enabled = true, path = \".liveramp\" }";
 
+    /// The hashed-email endpoint that a `LiveRamp` lookup needs.
+    const HASHED_EMAIL_ENDPOINT: &str =
+        "[ec.hashed_email]\nendpoint = \"https://www.example.com/api/user/status\"";
+
     /// A config with a `LiveRamp` provider and the hashed-email endpoint.
     fn with_liveramp(settings: &str) -> CheckedAppConfig {
-        with_liveramp_and(
-            settings,
-            "[ec.hashed_email]\nendpoint = \"https://www.example.com/api/user/status\"",
-        )
+        with_liveramp_and(settings, HASHED_EMAIL_ENDPOINT)
     }
 
     fn with_liveramp_and(settings: &str, extra: &str) -> CheckedAppConfig {
-        let config = format!(
+        toml::from_str(&liveramp_config(settings, extra)).expect("should parse app config")
+    }
+
+    fn liveramp_config(settings: &str, extra: &str) -> String {
+        format!(
             "{EXAMPLE_CONFIG}\n\
              [[ec.partners]]\n\
              name = \"liveramp\"\n\
@@ -151,8 +231,7 @@ mod tests {
              [ec.identity_providers.settings]\n\
              {settings}\n\
              {extra}\n"
-        );
-        toml::from_str(&config).expect("should parse app config")
+        )
     }
 
     /// The identity-provider validation message, when there is one.
@@ -179,32 +258,133 @@ mod tests {
             .map(str::to_owned)
     }
 
-    #[test]
-    fn supported_adapters_run_identity_providers() {
-        for adapter in ["fastly", "axum"] {
-            assert!(
-                adapter_runs_identity_providers(adapter),
-                "should run providers on {adapter}"
-            );
+    /// The example config with one auction provider that sets `mtls`.
+    fn with_mtls_auction_provider() -> String {
+        format!(
+            "{EXAMPLE_CONFIG}\n\
+             [auction.providers.example-mtls]\n\
+             protocol = \"openrtb-2.6\"\n\
+             endpoint = \"https://pbs.example.com/openrtb2/auction\"\n\
+             routing = \"all_eligible\"\n\
+             mtls = true\n"
+        )
+    }
+
+    /// Validates `config` with the type that `ts config push` and `diff`
+    /// check for `adapter` in `run.rs`.
+    fn target_errors(adapter: &str, config: &str) -> Option<ValidationErrors> {
+        match adapter_support(adapter) {
+            AdapterSupport::ProvidersAndMtls => validate_as::<CheckedAppConfig>(config),
+            AdapterSupport::ProvidersOnly => validate_as::<NoMtlsAppConfig>(config),
+            AdapterSupport::Neither => validate_as::<ProviderlessAppConfig>(config),
         }
-        for adapter in ["cloudflare", "spin"] {
-            assert!(
-                !adapter_runs_identity_providers(adapter),
-                "should not run providers on {adapter}"
+    }
+
+    fn validate_as<T: Validate + serde::de::DeserializeOwned>(
+        config: &str,
+    ) -> Option<ValidationErrors> {
+        toml::from_str::<T>(config)
+            .expect("should parse app config")
+            .validate()
+            .err()
+    }
+
+    /// The first validation message under `field`, when there is one.
+    fn field_message(errors: Option<&ValidationErrors>, field: &str) -> Option<String> {
+        errors?
+            .field_errors()
+            .get(field)
+            .and_then(|errors| errors.first())
+            .and_then(|error| error.message.as_deref())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn adapter_support_follows_the_target_adapter() {
+        for (adapter, expected) in [
+            ("fastly", AdapterSupport::ProvidersAndMtls),
+            ("axum", AdapterSupport::ProvidersOnly),
+            ("cloudflare", AdapterSupport::Neither),
+            ("spin", AdapterSupport::Neither),
+        ] {
+            assert_eq!(
+                adapter_support(adapter),
+                expected,
+                "should map the {adapter} adapter"
             );
         }
     }
 
     #[test]
-    fn providerless_config_rejects_an_enabled_provider() {
-        let config = ProviderlessAppConfig(with_liveramp(LIVERAMP_LOOKUP));
+    fn axum_target_rejects_an_mtls_auction_provider() {
+        let errors = target_errors("axum", &with_mtls_auction_provider());
 
-        let message = adapter_error(&config).expect("should reject the enabled provider");
+        let message = field_message(errors.as_ref(), AUCTION_MTLS_VALIDATION_FIELD)
+            .expect("should reject the mtls provider for axum");
 
         assert!(
-            message.contains("liveramp") && message.contains("does not run identity providers"),
-            "should name the enabled provider, got: {message}"
+            message.contains("example-mtls")
+                && message.contains("target adapter cannot present client certificates"),
+            "should name the mtls provider, got: {message}"
         );
+    }
+
+    #[test]
+    fn axum_target_accepts_an_enabled_provider() {
+        let errors = target_errors(
+            "axum",
+            &liveramp_config(LIVERAMP_LOOKUP, HASHED_EMAIL_ENDPOINT),
+        );
+
+        assert_eq!(
+            field_message(errors.as_ref(), PROVIDER_VALIDATION_FIELD),
+            None,
+            "should leave the provider to the Axum adapter"
+        );
+    }
+
+    #[test]
+    fn fastly_target_accepts_an_mtls_auction_provider() {
+        let errors = target_errors("fastly", &with_mtls_auction_provider());
+
+        assert_eq!(
+            field_message(errors.as_ref(), AUCTION_MTLS_VALIDATION_FIELD),
+            None,
+            "should leave mtls to the Fastly adapter"
+        );
+        assert_eq!(
+            field_message(errors.as_ref(), PROVIDER_VALIDATION_FIELD),
+            None,
+            "should report no identity-provider error"
+        );
+    }
+
+    #[test]
+    fn cloudflare_and_spin_targets_reject_providers_and_mtls() {
+        for adapter in ["cloudflare", "spin"] {
+            let mtls_errors = target_errors(adapter, &with_mtls_auction_provider());
+            let provider_errors = target_errors(
+                adapter,
+                &liveramp_config(LIVERAMP_LOOKUP, HASHED_EMAIL_ENDPOINT),
+            );
+
+            let mtls_message = field_message(mtls_errors.as_ref(), AUCTION_MTLS_VALIDATION_FIELD)
+                .unwrap_or_else(|| panic!("should reject the mtls provider for {adapter}"));
+            let provider_message =
+                field_message(provider_errors.as_ref(), PROVIDER_VALIDATION_FIELD)
+                    .unwrap_or_else(|| panic!("should reject the enabled provider for {adapter}"));
+
+            assert!(
+                mtls_message.contains("example-mtls")
+                    && mtls_message.contains("target adapter cannot present client certificates"),
+                "should name the mtls provider for {adapter}, got: {mtls_message}"
+            );
+            assert!(
+                provider_message.contains("liveramp")
+                    && provider_message.contains("does not run identity providers"),
+                "should name the enabled provider for {adapter}, got: {provider_message}"
+            );
+        }
     }
 
     #[test]
