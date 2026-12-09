@@ -24,10 +24,11 @@ use crate::ec::page_load::KvWriteError;
 use crate::ec::prebid_eids::{collect_eid_updates, parse_prebid_eids_cookie};
 use crate::ec::registry::PartnerRegistry;
 use crate::ec::sharedid::{
-    canonical_source, canonicalize_sharedid_eid, sharedid_opted_out, strip_opted_out_sharedid_eids,
+    canonical_source, canonicalize_sharedid_eid, prebid_user_ids_opted_out, sharedid_opted_out,
+    strip_opted_out_sharedid_eids,
 };
 use crate::error::TrustedServerError;
-use crate::http_util::read_request_body;
+use crate::http_util::{endpoint_turned_off_response, read_request_body};
 use crate::openrtb::{Eid, Uid};
 use crate::platform::RuntimeServices;
 use crate::settings::Settings;
@@ -136,6 +137,13 @@ pub struct AuctionIdentity<'a> {
 /// are enabled by default. When either is on, a bidder `<base>` loses its
 /// `href` (a `target` is kept) and creative TSJS is injected.
 ///
+/// While the auction is off ([`AuctionOrchestrator::is_enabled`] is `false`,
+/// which production sets from
+/// [`auction.enabled`][`crate::auction_config_types::AuctionConfig::enabled`]),
+/// it instead answers the turned-off `404` from
+/// [`endpoint_turned_off_response`] before it checks the body size or reads the
+/// body, and records no trace or telemetry.
+///
 /// ## Scroll, refresh, and SPA navigation
 ///
 /// This endpoint is intended for **initial page render** and **programmatic
@@ -171,6 +179,10 @@ pub async fn handle_auction(
     services: &RuntimeServices,
     req: Request<EdgeBody>,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+    if !orchestrator.is_enabled() {
+        return Ok(endpoint_turned_off_response("/auction", "auction.enabled"));
+    }
+
     let AuctionIdentity {
         graph: kv,
         registry,
@@ -226,64 +238,13 @@ pub async fn handle_auction(
     };
     let consent_context = ec_context.consent().clone();
 
-    // Identity ingestion is independent of whether this deployment runs bidders.
+    // Identity ingestion runs before the consent gate below, so it does not
+    // depend on whether bidders run. A turned-off auction has already answered.
     let body_snapshot = if persist_body {
         persist_auction_body(kv, registry, ec_context, &http_req, body.eids.as_ref()).await
     } else {
         None
     };
-
-    if !orchestrator.is_enabled() {
-        log::info!("/auction: auction is disabled; returning no-bid response");
-        let auction_request = convert_tsjs_to_auction_request(
-            &body,
-            settings,
-            services,
-            &http_req,
-            consent_context,
-            ec_id.as_deref(),
-            None,
-        )?;
-        let trace = capture_api_trace(&mut http_req, &auction_request);
-        if let Some(trace) = &trace {
-            trace.finish(
-                TraceAuctionTerminalStatus::Skipped,
-                Some(TraceAuctionTerminalReason::PolicySkipped),
-            );
-        }
-        let observation = AuctionObservationContext::from_auction_request(
-            AuctionSource::AuctionApi,
-            &auction_request,
-            ec_context,
-        );
-        let elapsed_ms = observation.elapsed_ms();
-        emit_auction_events_best_effort_lazy(services, || {
-            build_auction_events(
-                observation,
-                AuctionTerminalOutcome::Skipped {
-                    reason: "auction_disabled",
-                    elapsed_ms,
-                },
-            )
-        })
-        .await;
-
-        let empty_result = OrchestrationResult {
-            provider_responses: Vec::new(),
-            mediator_response: None,
-            winning_bids: HashMap::new(),
-            total_time_ms: 0,
-            metadata: HashMap::new(),
-        };
-        return convert_to_openrtb_response_with_trace(
-            &empty_result,
-            settings,
-            &auction_request,
-            ec_context.ec_allowed(),
-            trace.as_ref(),
-        )
-        .map(|conversion| retain_private_trace(conversion.response, trace));
-    }
 
     // Server-side auction consent gate. The publisher-navigation and
     // `/_ts/page-bids` paths fail closed for GDPR/unknown jurisdictions that
@@ -369,12 +330,6 @@ pub async fn handle_auction(
             )
         })
         .flatten();
-    // Retain the parsed request-local EIDs for downstream identity consumers.
-    // The earlier body ingestion persists explicit body data separately from cookies.
-    if let Some(eids) = &client_eids {
-        ec_context.set_client_eids(eids.clone());
-    }
-
     // Read the EC's row whenever an EC store exists: it decides whether the
     // EC may go to bidders as `user.id` (see `bidder_ec_id`), and with a
     // partner registry it supplies the server-side EIDs.
@@ -413,11 +368,17 @@ pub async fn handle_auction(
 
     // Merge current-request client EIDs with KV-resolved EIDs, then apply
     // consent gating before attaching them to the auction request.
-    let client_eids = drop_vendor_denied_client_eids(client_eids, registry, ec_context);
+    let client_eids = filter_client_eids_by_provider_policy(
+        client_eids,
+        registry,
+        &auction_kv_snapshot,
+        ec_context,
+    );
     let merged_eids = strip_opted_out_sharedid_eids(
         merge_auction_eids(client_eids, eids),
         sharedid_opted_out(&http_req),
-    );
+    )
+    .filter(|_| !prebid_user_ids_opted_out(&http_req));
     let had_eids = merged_eids.as_ref().is_some_and(|v| !v.is_empty());
     auction_request.user.eids =
         gate_eids_by_consent(merged_eids, auction_request.user.consent.as_ref());
@@ -549,9 +510,11 @@ fn retain_private_trace(
     response
 }
 
-/// Persists explicit body EIDs independently of bidder enablement.
+/// Persists explicit body EIDs before bidder dispatch.
 ///
-/// No body, denied identity consent or no usable updates costs no record read.
+/// [`handle_auction`] calls this only while the auction is on, since a
+/// turned-off `/auction` answers before it reads the body. No body, denied
+/// identity consent or no usable updates costs no record read.
 async fn persist_auction_body(
     kv: Option<&KvIdentityGraph>,
     registry: Option<&PartnerRegistry>,
@@ -559,7 +522,10 @@ async fn persist_auction_body(
     request: &Request<EdgeBody>,
     raw: Option<&JsonValue>,
 ) -> Option<EcKvSnapshot> {
-    if !context.ec_allowed() || !allows_eid_persistence(context.consent()) {
+    if prebid_user_ids_opted_out(request)
+        || !context.ec_allowed()
+        || !allows_eid_persistence(context.consent())
+    {
         return None;
     }
     let (Some(graph), Some(registry), Some(ec_id)) =
@@ -568,7 +534,12 @@ async fn persist_auction_body(
         return None;
     };
     let body_eids = strip_opted_out_sharedid_eids(
-        drop_vendor_denied_client_eids(parse_client_auction_eids(raw), Some(registry), context),
+        filter_client_eids_by_provider_policy(
+            parse_client_auction_eids(raw),
+            Some(registry),
+            context.kv_snapshot(),
+            context,
+        ),
         sharedid_opted_out(request),
     );
     let updates = collect_eid_updates(None, None, body_eids.as_deref(), registry);
@@ -611,6 +582,9 @@ pub(crate) fn resolve_auction_eids(
     registry: Option<&PartnerRegistry>,
     ec_context: &EcContext,
 ) -> Option<Vec<Eid>> {
+    if ec_context.partner_ids_opted_out() {
+        return None;
+    }
     let registry = registry?;
 
     if !ec_context.ec_allowed() {
@@ -639,12 +613,13 @@ pub(crate) fn resolve_auction_eids(
     )
 }
 
-/// The EC ID bidders may receive, as `user.id` and in a `ts-{ec}` request ID.
+/// The EC ID bidders may receive as `user.id`.
 ///
 /// With an EC store, only an EC whose consented row `snapshot` holds is sent,
 /// the rule identity providers follow: a cookie EC with no row may never have
 /// been issued, and orphan recovery replaces it on the navigation. Without an
 /// EC store no EC has a row or is replaced, so `ec_id` passes unchanged.
+/// [`super::types::UserInfo::for_auction`] then applies the EID consent rule.
 pub(crate) fn bidder_ec_id<'ec>(
     ec_id: Option<&'ec str>,
     kv: Option<&KvIdentityGraph>,
@@ -752,27 +727,33 @@ fn parse_client_auction_uid(raw: &JsonValue) -> Option<Uid> {
     Some(Uid { id, atype, ext })
 }
 
-/// Drops client EIDs whose source is owned by a configured identity provider
-/// whose TCF vendor consent is withheld, client EIDs whose source a provider's
-/// cookies on this request record an opt-out for, and, for a visitor whose
-/// jurisdiction is GDPR, client EIDs whose source a provider excludes where
-/// GDPR applies.
+/// Filters client EIDs using provider consent, request cookies and matching-row policy.
 ///
-/// Only sources marked by a configured provider carry a vendor ID, a GDPR
-/// exclusion or a cookie opt-out, so with no providers configured the input is
-/// returned unchanged.
-pub(crate) fn drop_vendor_denied_client_eids(
+/// A matching persisted row independently withholds sources while an enabled
+/// owner has remembered an opt-out. Missing, failed, not-read or mismatched
+/// snapshots do not establish remembered opt-outs. Request-cookie opt-outs,
+/// vendor consent and GDPR exclusions remain effective independently of the row.
+/// With no providers configured, unrelated and unregistered sources retain
+/// their existing forwarding behavior.
+pub(crate) fn filter_client_eids_by_provider_policy(
     client_eids: Option<Vec<Eid>>,
     registry: Option<&PartnerRegistry>,
+    snapshot: &EcKvSnapshot,
     ec_context: &EcContext,
 ) -> Option<Vec<Eid>> {
+    if ec_context.partner_ids_opted_out() {
+        return None;
+    }
     let Some(registry) = registry else {
         return client_eids;
     };
     let consent = ec_context.consent();
     let mut eids = client_eids?;
+    let entry = ec_context.ec_value().and_then(|id| snapshot.entry_for(id));
+    let now = UnixSeconds::new(current_timestamp());
     let denied = |source: &str| {
-        ec_context.source_opted_out_in_cookies(source)
+        entry.is_some_and(|entry| registry.source_owner_opted_out(source, entry, now))
+            || ec_context.source_opted_out_in_cookies(source)
             || registry.get(source).is_some_and(|partner| {
                 partner.owner_vendor_consent_denied(consent)
                     || partner.excluded_for(consent)
@@ -888,10 +869,11 @@ mod tests {
         noop_services,
     };
     use crate::test_support::body_read::body_read_failure_cases;
-    use crate::test_support::logging::LogCapture;
+    use crate::test_support::logging::{LogCapture, RecordCapture};
     use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
     use crate::test_support::tests::{
-        crate_test_settings_str, create_test_settings, run_pre_dispatch_hook,
+        assert_endpoint_turned_off, assert_turned_off_log, crate_test_settings_str,
+        create_test_settings, run_pre_dispatch_hook,
     };
     use crate::trace::TracePreDispatchHook;
     use base64::Engine as _;
@@ -1003,15 +985,23 @@ mod tests {
         // Arrange
         let mut registry = partner_registry(&["ids.example.com", "other.example.com"]);
         assert!(
-            registry.mark_provider_owned("ids.example.com", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark the provider source"
         );
         let client = client_eids_for(&["ids.example.com", "other.example.com"]);
 
         // Act
-        let kept =
-            drop_vendor_denied_client_eids(client, Some(&registry), &vendor_denied_context())
-                .expect("should keep the list");
+        let kept = filter_client_eids_by_provider_policy(
+            client,
+            Some(&registry),
+            &EcKvSnapshot::NotRead,
+            &vendor_denied_context(),
+        )
+        .expect("should keep the list");
 
         // Assert
         let sources: Vec<&str> = kept.iter().map(|eid| eid.source.as_str()).collect();
@@ -1034,15 +1024,17 @@ mod tests {
         let gdpr = crate::test_support::tests::consent_granting_vendors(vec![1]);
 
         // Act
-        let under_gdpr = drop_vendor_denied_client_eids(
+        let under_gdpr = filter_client_eids_by_provider_policy(
             client_eids_for(&["uidapi.com", "ids.example.com"]),
             Some(&registry),
+            &EcKvSnapshot::NotRead,
             &EcContext::new_for_test(None, gdpr),
         )
         .expect("should keep the list");
-        let elsewhere = drop_vendor_denied_client_eids(
+        let elsewhere = filter_client_eids_by_provider_policy(
             client_eids_for(&["uidapi.com", "ids.example.com"]),
             Some(&registry),
+            &EcKvSnapshot::NotRead,
             &EcContext::new_for_test(None, ConsentContext::default()),
         )
         .expect("should keep the list");
@@ -1066,13 +1058,18 @@ mod tests {
     fn legacy_sharedid_client_eid_follows_the_pubcid_vendor_gate() {
         let mut registry = partner_registry(&["pubcid.org", "ids.example.com"]);
         assert!(
-            registry.mark_provider_owned("pubcid.org", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "pubcid.org",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark the SharedID source"
         );
 
-        let kept = drop_vendor_denied_client_eids(
+        let kept = filter_client_eids_by_provider_policy(
             client_eids_for(&["sharedid.org", "ids.example.com"]),
             Some(&registry),
+            &EcKvSnapshot::NotRead,
             &vendor_denied_context(),
         )
         .expect("should keep the list");
@@ -1091,16 +1088,21 @@ mod tests {
         // Arrange
         let mut registry = partner_registry(&["ids.example.com", "other.example.com"]);
         assert!(
-            registry.mark_provider_owned("ids.example.com", None),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
             "should mark the provider source"
         );
         let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
         ec_context.set_cookie_opted_out_sources(vec!["ids.example.com".to_owned()]);
 
         // Act
-        let kept = drop_vendor_denied_client_eids(
+        let kept = filter_client_eids_by_provider_policy(
             client_eids_for(&["IDS.example.com", "other.example.com"]),
             Some(&registry),
+            &EcKvSnapshot::NotRead,
             &ec_context,
         )
         .expect("should keep the list");
@@ -1115,6 +1117,104 @@ mod tests {
     }
 
     #[test]
+    fn client_opt_out_filter_uses_only_the_matching_snapshot() {
+        // Arrange
+        let mut ec = create_test_settings().ec;
+        ec.partners = vec![counting_test_partner("ids.example.com")];
+        ec.identity_providers = vec![
+            toml::from_str(
+                "id = \"example-provider\"\nkind = \"test\"\nsources = [\"ids.example.com\"]",
+            )
+            .expect("should parse provider"),
+        ];
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        let mut entry = crate::ec::kv_types::KvEntry::tombstone(1);
+        entry.consent.ok = true;
+        entry.opt_outs.insert(
+            crate::ec::eid_types::ProviderId::new("example-provider"),
+            u64::MAX,
+        );
+        let context = make_ec_context(Jurisdiction::NonRegulated, Some("example-ec"));
+        let snapshot = EcKvSnapshot::Present {
+            ec_id: "another-ec".to_owned(),
+            entry: Box::new(entry),
+            generation: None,
+        };
+
+        // Act and assert
+        for snapshot in [
+            snapshot,
+            EcKvSnapshot::NotRead,
+            EcKvSnapshot::Missing {
+                ec_id: "example-ec".to_owned(),
+            },
+            EcKvSnapshot::Failed {
+                ec_id: "example-ec".to_owned(),
+            },
+        ] {
+            let result = filter_client_eids_by_provider_policy(
+                client_eids_for(&["ids.example.com"]),
+                Some(&registry),
+                &snapshot,
+                &context,
+            )
+            .expect("should preserve list");
+            assert_eq!(
+                result.len(),
+                1,
+                "should not borrow an absent or another visitor's opt-out"
+            );
+        }
+    }
+
+    #[test]
+    fn remembered_opt_out_covers_both_sharedid_aliases_and_normalized_inputs() {
+        for owner_source in ["pubcid.org", "sharedid.org"] {
+            for client_source in ["pubcid.org", "sharedid.org", "PUBCID.ORG.", "SHAREDID.ORG."] {
+                let mut ec = create_test_settings().ec;
+                ec.partners = vec![
+                    counting_test_partner("pubcid.org"),
+                    counting_test_partner("sharedid.org"),
+                ];
+                ec.identity_providers =
+                    vec![toml::from_str(&format!(
+                    "id = \"example-provider\"\nkind = \"test\"\nsources = [\"{owner_source}\"]"
+                )).expect("should parse provider")];
+                let registry = PartnerRegistry::from_ec_with_kinds(&ec, |_| true)
+                    .expect("should build registry");
+                let mut entry = crate::ec::kv_types::KvEntry::tombstone(1);
+                entry.consent.ok = true;
+                entry.opt_outs.insert(
+                    crate::ec::eid_types::ProviderId::new("example-provider"),
+                    u64::MAX,
+                );
+                let context = make_ec_context(Jurisdiction::NonRegulated, Some("example-ec"));
+                let snapshot = EcKvSnapshot::Present {
+                    ec_id: "example-ec".to_owned(),
+                    entry: Box::new(entry),
+                    generation: None,
+                };
+                let result = filter_client_eids_by_provider_policy(
+                    client_eids_for(&[client_source, "other.example.com"]),
+                    Some(&registry),
+                    &snapshot,
+                    &context,
+                )
+                .expect("should retain unrelated EID");
+                assert_eq!(
+                    result
+                        .iter()
+                        .map(|eid| eid.source.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["other.example.com"],
+                    "should suppress either SharedID alias: owner={owner_source}, client={client_source}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn client_eids_are_unchanged_without_providers() {
         // Arrange
         let registry = partner_registry(&["ids.example.com"]);
@@ -1122,8 +1222,12 @@ mod tests {
         let before = serde_json::to_string(&client).expect("should serialize");
 
         // Act
-        let kept =
-            drop_vendor_denied_client_eids(client, Some(&registry), &vendor_denied_context());
+        let kept = filter_client_eids_by_provider_policy(
+            client,
+            Some(&registry),
+            &EcKvSnapshot::NotRead,
+            &vendor_denied_context(),
+        );
 
         // Assert
         assert_eq!(
@@ -1160,6 +1264,7 @@ mod tests {
             openrtb_atype: crate::settings::EcPartner::default_openrtb_atype(),
             bidstream_enabled: true,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(crate::redacted::Redacted::new(format!(
                 "token-{source_domain}-32-bytes-minimum-value"
             ))),
@@ -1174,11 +1279,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auction_endpoint_snapshot_is_reused_by_response_finalization() {
-        // `/auction` loads the identity-graph row to resolve server-side EIDs.
-        // Finalization runs afterwards on the same EC context. It must not pay
-        // for a second lookup or write cookie EIDs. Explicit body ingestion belongs
-        // to the endpoint, not finalization (ID-8); this request has no body updates.
+    async fn auction_endpoint_reads_the_row_once_and_writes_nothing_without_body_eids() {
+        // `/auction` loads the identity-graph row once to resolve server-side
+        // EIDs and hands that snapshot to the request context. Explicit body
+        // ingestion belongs to the endpoint (ID-8); this request has no body
+        // updates, so the row stays unchanged.
         let settings = create_test_settings();
         let orchestrator = orchestrator_with(AuctionConfig {
             enabled: true,
@@ -1244,31 +1349,6 @@ mod tests {
             "the endpoint must hand its snapshot to the request context"
         );
 
-        ec_context.set_eid_sync_source(crate::ec::EidSyncSource::Auction);
-        let mut response = http::Response::new(EdgeBody::empty());
-        crate::ec::finalize::ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &registry,
-            &crate::ec::finalize::FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &crate::ec::sharedid::SharedIdRequest::with_value_for_test(
-                    "shared-cookie-id",
-                ),
-                now: Some(crate::ec::eid_types::UnixSeconds::new(
-                    crate::ec::current_timestamp(),
-                )),
-            },
-            &mut response,
-        )
-        .await;
-
-        assert_eq!(
-            lookups.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "finalization must reuse the endpoint snapshot instead of reading again"
-        );
         let (stored, _) = graph
             .get(&ec_id)
             .await
@@ -1341,15 +1421,6 @@ mod tests {
         .await;
 
         assert_eq!(
-            ec_context.client_eids().map(|eids| eids
-                .iter()
-                .map(|eid| eid.source.as_str())
-                .collect::<Vec<_>>()),
-            Some(vec!["id5-sync.com"]),
-            "the endpoint must hand its parsed body EIDs to the request context"
-        );
-
-        assert_eq!(
             graph
                 .get(&ec_id)
                 .await
@@ -1401,7 +1472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auction_disabled_still_persists_consented_body_eids() {
+    async fn turned_off_auction_persists_no_body_eids() {
         let settings = create_test_settings();
         let orchestrator = orchestrator_with(AuctionConfig {
             enabled: false,
@@ -1434,39 +1505,19 @@ mod tests {
             request,
         )
         .await
-        .expect("should return disabled auction response");
-        assert!(
-            response.status().is_success(),
-            "should preserve disabled no-bid behavior"
-        );
+        .expect("should answer the turned-off auction locally");
+
         let row = graph
             .get(&ec_id)
             .await
             .expect("should read record")
             .expect("should retain existing record")
             .0;
-        assert_eq!(
-            row.ids.get("ids.example.com").map(|id| id.uid.as_str()),
-            Some("disabled-body-uid"),
-            "should persist body EIDs even when bidding is disabled"
-        );
         assert!(
-            !response.headers().contains_key(header::SET_COOKIE),
-            "should keep auction response free of identity cookies"
+            !row.ids.contains_key("ids.example.com"),
+            "should persist no body EIDs while the auction is turned off"
         );
-        let bytes = response
-            .into_body()
-            .into_bytes()
-            .expect("should read no-bid response");
-        let payload: JsonValue =
-            serde_json::from_slice(&bytes).expect("should parse no-bid response");
-        assert!(
-            payload
-                .get("seatbid")
-                .and_then(JsonValue::as_array)
-                .is_none_or(Vec::is_empty),
-            "should return no bids while persisting the body EID: {payload}"
-        );
+        assert_endpoint_turned_off(response, "POST /auction with body EIDs and the auction off");
     }
 
     fn body_ingest_request(body_eids: Option<JsonValue>) -> Request<EdgeBody> {
@@ -1538,11 +1589,12 @@ mod tests {
             &mut context,
             Some(graph),
             registry,
-            // `/auction` is not a navigation, so it gets no request time.
             &crate::ec::finalize::FinalizeRequest {
                 eids_cookie: Some(&cookie),
                 sharedid: &crate::ec::sharedid::SharedIdRequest::default(),
-                now: None,
+                now: Some(crate::ec::eid_types::UnixSeconds::new(
+                    crate::ec::current_timestamp(),
+                )),
             },
             &mut response,
         )
@@ -1715,11 +1767,12 @@ mod tests {
                 &mut context,
                 Some(&graph),
                 &registry,
-                // `/auction` is not a navigation, so it gets no request time.
                 &crate::ec::finalize::FinalizeRequest {
                     eids_cookie: Some(&cookie),
                     sharedid: &crate::ec::sharedid::SharedIdRequest::default(),
-                    now: None,
+                    now: Some(crate::ec::eid_types::UnixSeconds::new(
+                        crate::ec::current_timestamp(),
+                    )),
                 },
                 &mut response,
             )
@@ -1892,7 +1945,11 @@ mod tests {
             "unowned.example.com",
         ]);
         assert!(
-            registry.mark_provider_owned("owned.example.com", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "owned.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark source owner"
         );
         let ec_id = format!("{}.bodyid", "d".repeat(64));
@@ -2077,8 +2134,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_auction_endpoint_emits_skipped_telemetry_without_provider_work() {
-        let settings = create_test_settings();
+    async fn turned_off_auction_endpoint_answers_404_without_work() {
+        let mut settings = create_test_settings();
+        settings
+            .integrations
+            .insert_config(
+                "gpt_diagnostics",
+                &json!({"enabled":true,"trace_page_enabled":true}),
+            )
+            .expect("should enable trace capture");
+        let settings = Arc::new(settings);
         let config = AuctionConfig {
             enabled: false,
             providers: AuctionConfig::legacy_provider_map(&["never-contacted"]),
@@ -2094,19 +2159,85 @@ mod tests {
             ..services_with_telemetry(Arc::clone(&telemetry_sink))
         };
         let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-        let body = json!({
-            "adUnits": [{
-                "code": "div-gpt-ad-1",
-                "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-            }]
-        });
+        let request = Request::builder()
+            .method("POST")
+            .header("cookie", "__Host-ts-console=1")
+            .uri("https://test-publisher.example/auction")
+            .body(EdgeBody::from("not json"))
+            .expect("should build turned-off auction request with a body that is not JSON");
+
+        let hook = TracePreDispatchHook::new(
+            Arc::clone(&settings),
+            Arc::new(|_| panic!("should not load setup metadata on API capture")),
+        );
+        let request = run_pre_dispatch_hook(hook, request)
+            .await
+            .expect("should retain ordinary API routing");
+
+        let capture = RecordCapture::start();
+        let response = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            request,
+        )
+        .await
+        .expect("should answer the turned-off auction locally");
+        let records = capture.take();
+
+        assert_turned_off_log(
+            &records,
+            "/auction",
+            "auction.enabled",
+            "POST /auction with the auction off",
+        );
+        assert!(
+            telemetry_sink
+                .batches
+                .lock()
+                .expect("should lock telemetry batches")
+                .is_empty(),
+            "should emit no telemetry"
+        );
+        assert!(
+            response
+                .extensions()
+                .get::<crate::trace::TraceAuctionCarry>()
+                .is_none(),
+            "should capture no trace"
+        );
+        assert_endpoint_turned_off(response, "POST /auction with the auction off");
+        bidders.assert_no_requests();
+    }
+
+    #[tokio::test]
+    async fn turned_off_auction_endpoint_answers_before_the_size_check() {
+        let settings = create_test_settings();
+        let config = AuctionConfig {
+            enabled: false,
+            providers: AuctionConfig::legacy_provider_map(&["never-contacted"]),
+            timeout_ms: 2000,
+            mediator: None,
+            ..Default::default()
+        };
+        let orchestrator = orchestrator_with(config);
+        let bidders = ScriptedHttpClient::forbidding();
+        let services = RuntimeServices {
+            outbound_client: bidders.http_client(),
+            ..noop_services()
+        };
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
         let request = Request::builder()
             .method("POST")
             .uri("https://test-publisher.example/auction")
-            .body(EdgeBody::from(
-                serde_json::to_vec(&body).expect("should serialize disabled-auction body"),
-            ))
-            .expect("should build disabled-auction request");
+            .header(
+                header::CONTENT_LENGTH,
+                (MAX_AUCTION_BODY_SIZE + 1).to_string(),
+            )
+            .body(EdgeBody::empty())
+            .expect("should build an over-limit turned-off auction request");
 
         let response = handle_auction(
             &settings,
@@ -2117,26 +2248,11 @@ mod tests {
             request,
         )
         .await
-        .expect("disabled auction should return a no-bid response");
+        .expect("should answer the over-limit turned-off auction locally");
 
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "disabled auction should return a 200 no-bid response"
-        );
-        let batches = telemetry_sink
-            .batches
-            .lock()
-            .expect("should lock telemetry batches");
-        assert_eq!(batches.len(), 1, "should emit one telemetry batch");
-        let rows = batches[0].rows();
-        assert_eq!(rows.len(), 1, "should emit one skipped summary row");
-        assert_eq!(rows[0].event_kind, "summary", "should emit a summary row");
-        assert_eq!(rows[0].terminal_status.as_deref(), Some("skipped"));
-        assert_eq!(
-            rows[0].terminal_reason.as_deref(),
-            Some("auction_disabled"),
-            "should identify the disabled auction policy"
+        assert_endpoint_turned_off(
+            response,
+            "POST /auction over the size limit with the auction off",
         );
         bidders.assert_no_requests();
     }
@@ -2271,11 +2387,11 @@ mod tests {
                 .expect("should enable trace feature");
             let settings = Arc::new(settings);
             let orchestrator = orchestrator_with(AuctionConfig {
-                enabled: false,
+                enabled: true,
                 ..Default::default()
             });
             let services = services_with_telemetry(Arc::new(RecordingTelemetrySink::default()));
-            let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+            let mut ec_context = make_ec_context(Jurisdiction::Unknown, None);
             let body = json!({"adUnits":[
                 {"code":"filtered","mediaTypes":{"video":{}},"ext":{"trusted_server":{"trace_slot_ref":SECOND}}},
                 {"code":"duplicate","mediaTypes":{"banner":{"sizes":[[300,250]]}},"ext":{"trusted_server":{"trace_slot_ref":FIRST}}},
@@ -2381,7 +2497,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trace_auction_api_frozen_disabled_capture_delivers_private_evidence() {
+    async fn trace_auction_api_frozen_consent_denied_capture_delivers_private_evidence() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -2393,7 +2509,7 @@ mod tests {
         let settings = Arc::new(settings);
 
         let config = AuctionConfig {
-            enabled: false,
+            enabled: true,
             providers: AuctionConfig::legacy_provider_map(&["never-contacted"]),
             timeout_ms: 2000,
             mediator: None,
@@ -2406,7 +2522,7 @@ mod tests {
             outbound_client: bidders.http_client(),
             ..services_with_telemetry(Arc::clone(&telemetry_sink))
         };
-        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+        let mut ec_context = make_ec_context(Jurisdiction::Unknown, None);
         let body = json!({
             "adUnits": [{
                 "code": "div-gpt-ad-1",
@@ -2418,9 +2534,9 @@ mod tests {
             .header("cookie", "__Host-ts-console=1")
             .uri("https://test-publisher.example/auction")
             .body(EdgeBody::from(
-                serde_json::to_vec(&body).expect("should serialize disabled-auction body"),
+                serde_json::to_vec(&body).expect("should serialize consent-denied auction body"),
             ))
-            .expect("should build disabled-auction request");
+            .expect("should build consent-denied auction request");
 
         let hook = TracePreDispatchHook::new(
             Arc::clone(&settings),
@@ -2439,12 +2555,12 @@ mod tests {
             request,
         )
         .await
-        .expect("disabled auction should return a no-bid response");
+        .expect("should return a no-bid response when consent is denied");
 
         assert_eq!(
             response.status(),
             StatusCode::OK,
-            "disabled auction should return a 200 no-bid response"
+            "consent-denied auction should return a 200 no-bid response"
         );
         let carry = response
             .extensions()
@@ -2462,7 +2578,7 @@ mod tests {
         );
         assert_eq!(
             facts["evidence"]["terminal_reason"], "policy_skipped",
-            "should observe the explicit disabled policy"
+            "should observe the explicit consent-denied policy"
         );
         let bytes = response
             .into_body()
@@ -2718,6 +2834,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auction_remembered_opt_out_filters_cookie_and_body_on_repeated_visits() {
+        for enabled in [false, true] {
+            for from_cookie in [false, true] {
+                for opted_out in [false, true] {
+                    // Arrange
+                    let mut settings = create_test_settings();
+                    settings.ec.partners = vec![
+                        counting_test_partner("ids.example.com"),
+                        counting_test_partner("other.example.com"),
+                    ];
+                    if enabled {
+                        settings.ec.identity_providers = vec![toml::from_str(
+                            "id = \"example-provider\"\nkind = \"test\"\nsources = [\"ids.example.com\"]"
+                        ).expect("should parse provider")];
+                    }
+                    let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+                        .expect("should build registry");
+                    let orchestrator = orchestrator_with(AuctionConfig {
+                        enabled: true,
+                        providers: AuctionConfig::legacy_provider_map(&["eid-capture"]),
+                        timeout_ms: 2000,
+                        ..Default::default()
+                    });
+                    let clock = TestClock::new();
+                    let bidder = ScriptedHttpClient::new(&clock);
+                    let services = build_services_with_outbound_client(&bidder, &clock);
+                    let graph = KvIdentityGraph::in_memory("opt-out-store");
+                    let ec_id = format!("{}.opt001", "a".repeat(64));
+                    let mut entry = crate::ec::kv_types::KvEntry::tombstone(1000);
+                    entry.consent.ok = true;
+                    entry.opt_outs.insert(
+                        crate::ec::eid_types::ProviderId::new("example-provider"),
+                        if opted_out { u64::MAX } else { 1 },
+                    );
+                    graph.create(&ec_id, &entry).await.expect("should seed row");
+                    let client = json!([
+                        {"source": if enabled && opted_out { "IDS.EXAMPLE.COM." } else { "ids.example.com" },"uids":[{"id":"owned-client","atype":1}]},
+                        {"source":"other.example.com","uids":[{"id":"unrelated-client","atype":1}]}
+                    ]);
+                    for visit in 0..2 {
+                        bidder.respond_to(
+                            http::Method::POST,
+                            EID_CAPTURE_ENDPOINT,
+                            ScriptedReply::status(StatusCode::NO_CONTENT),
+                        );
+                        let mut body = json!({"adUnits":[{"code":"example-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]});
+                        let mut request = Request::builder()
+                            .method("POST")
+                            .uri("https://publisher.example.com/auction");
+                        if from_cookie {
+                            request = request.header(
+                                "cookie",
+                                format!(
+                                    "ts-eids={}",
+                                    BASE64.encode(
+                                        serde_json::to_vec(&client).expect("should encode EIDs")
+                                    )
+                                ),
+                            );
+                        } else {
+                            body["eids"] = client.clone();
+                        }
+                        let request = request
+                            .body(EdgeBody::from(
+                                serde_json::to_vec(&body).expect("should encode request"),
+                            ))
+                            .expect("should build request");
+                        let mut context = make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id));
+                        // Act
+                        handle_auction(
+                            &settings,
+                            &orchestrator,
+                            AuctionIdentity {
+                                graph: Some(&graph),
+                                registry: Some(&registry),
+                                persist_body: true,
+                            },
+                            &mut context,
+                            &services,
+                            request,
+                        )
+                        .await
+                        .expect("should handle auction");
+                        // Assert on delivery, including the positive and no-provider controls.
+                        let sent = bidder.requests();
+                        assert_eq!(sent.len(), visit + 1, "should dispatch every visit");
+                        let payload: serde_json::Value = serde_json::from_slice(&sent[visit].body)
+                            .expect("should decode bidder request");
+                        let mut sources: Vec<&str> = payload["user"]["eids"]
+                            .as_array()
+                            .expect("should deliver unrelated EID")
+                            .iter()
+                            .filter_map(|eid| eid["source"].as_str())
+                            .collect();
+                        sources.sort_unstable();
+                        let expected = if enabled && opted_out {
+                            vec!["other.example.com"]
+                        } else {
+                            vec!["ids.example.com", "other.example.com"]
+                        };
+                        assert_eq!(
+                            sources, expected,
+                            "should honor remembered policy: enabled={enabled}, cookie={from_cookie}, opted_out={opted_out}, visit={visit}"
+                        );
+                        let stored = graph
+                            .get(&ec_id)
+                            .await
+                            .expect("should read row")
+                            .expect("should retain row")
+                            .0;
+                        if opted_out {
+                            assert_eq!(
+                                stored.opt_outs, entry.opt_outs,
+                                "should never clear active memory from client IDs"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn auction_drops_vendor_denied_body_eids() {
         // Arrange: a provider with vendor 42 owns one source, consent denies it.
         let settings = create_test_settings();
@@ -2738,7 +2977,11 @@ mod tests {
         let services = build_services_with_outbound_client(&bidders, &clock);
         let mut registry = partner_registry(&["ids.example.com", "other.example.com"]);
         assert!(
-            registry.mark_provider_owned("ids.example.com", std::num::NonZeroU16::new(42)),
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
             "should mark the provider source"
         );
         let graph = KvIdentityGraph::in_memory("test_store");
@@ -2892,6 +3135,56 @@ mod tests {
             "should send the auction request to the bidder"
         );
         serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    #[tokio::test]
+    async fn prebid_user_id_optout_withholds_all_eids_from_actual_bidder() {
+        for with_registry in [true, false] {
+            let graph = KvIdentityGraph::in_memory("prebid-optout-bidder");
+            let registry = partner_registry(&["stored.example.com", "body.example.com"]);
+            let ec_id = format!("{}.optout", "a".repeat(64));
+            let mut row = KvEntry::tombstone(crate::ec::current_timestamp());
+            row.consent.ok = true;
+            row.ids.insert(
+                "stored.example.com".to_owned(),
+                KvPartnerId::single("stored-id"),
+            );
+            graph
+                .create(&ec_id, &row)
+                .await
+                .expect("should seed live partner identity");
+            for value in ["1", "yes", "0", ""] {
+                let marker = format!("_pbjs_id_optout={value}");
+                let sent = bid_request_with_headers(
+                    AuctionIdentity {
+                        graph: Some(&graph),
+                        registry: with_registry.then_some(&registry),
+                        persist_body: true,
+                    },
+                    &ec_id,
+                    json!([
+                        {"source":"body.example.com","uids":[{"id":"body-id","atype":1}]},
+                        {"source":"unregistered.example.com","uids":[{"id":"client-id","atype":1}]}
+                    ]),
+                    &["unrelated=present", &marker],
+                )
+                .await;
+                assert!(
+                    sent["user"].get("eids").is_none(),
+                    "should omit every EID regardless of registry: {sent}"
+                );
+                let stored = graph
+                    .get(&ec_id)
+                    .await
+                    .expect("should inspect row")
+                    .expect("should retain EC row")
+                    .0;
+                assert_eq!(
+                    stored.ids, row.ids,
+                    "should not ingest opted-out client identity"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3137,6 +3430,101 @@ mod tests {
             sent,
             Some(ec_id.as_str()),
             "should keep the EC where no EC store holds rows"
+        );
+    }
+
+    /// Runs `/auction` for an active EC under `consent`, without an EC store,
+    /// and returns the bid request the bidder received.
+    async fn bid_request_under_consent(ec_id: &str, consent: ConsentContext) -> serde_json::Value {
+        let settings = create_test_settings();
+        let orchestrator = orchestrator_with(AuctionConfig {
+            enabled: true,
+            providers: AuctionConfig::legacy_provider_map(&["eid-capture"]),
+            timeout_ms: 2000,
+            mediator: None,
+            ..Default::default()
+        });
+        let clock = TestClock::new();
+        let bidders = ScriptedHttpClient::new(&clock);
+        bidders.respond_to(
+            http::Method::POST,
+            EID_CAPTURE_ENDPOINT,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        );
+        let services = build_services_with_outbound_client(&bidders, &clock);
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.to_owned()), consent);
+        let req = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example.com/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&json!({
+                    "adUnits": [
+                        {
+                            "code": "div-gpt-ad-1",
+                            "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+                        }
+                    ]
+                }))
+                .expect("should serialize body"),
+            ))
+            .expect("should build auction request");
+
+        let _ = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            req,
+        )
+        .await;
+
+        let sent = bidders.requests();
+        assert_eq!(
+            sent.len(),
+            1,
+            "should send the auction request to the bidder"
+        );
+        serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    #[tokio::test]
+    async fn auction_sends_no_ec_to_providers_without_purpose_four_consent() {
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+
+        let sent = bid_request_under_consent(
+            &ec_id,
+            crate::test_support::tests::purpose_one_only_consent(),
+        )
+        .await;
+
+        let encoded = sent.to_string();
+        assert!(
+            !encoded.contains(&"a".repeat(64)),
+            "providers should receive no EC when Purpose 4 is refused: {encoded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auction_sends_ec_only_as_user_id_with_purpose_one_and_four_consent() {
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+
+        let sent = bid_request_under_consent(
+            &ec_id,
+            crate::test_support::tests::purpose_one_and_four_consent(),
+        )
+        .await;
+
+        assert_eq!(
+            sent["user"]["id"],
+            json!(ec_id),
+            "providers should receive the EC as user.id with Purposes 1 and 4"
+        );
+        let encoded = sent.to_string();
+        assert_eq!(
+            encoded.matches(&"a".repeat(64)).count(),
+            1,
+            "providers should receive the EC only in user.id: {encoded}"
         );
     }
 
@@ -3869,7 +4257,8 @@ mod tests {
             use crate::platform::test_support::noop_services;
             use crate::test_support::tests::create_test_settings;
 
-            let settings = create_test_settings();
+            let mut settings = create_test_settings();
+            settings.auction.enabled = true;
             let orchestrator = build_orchestrator(&settings).expect("should build orchestrator");
             let services = noop_services();
             let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
@@ -3897,10 +4286,12 @@ mod tests {
         });
     }
 
-    /// Returns an orchestrator with the auction disabled, so a parsed body gets a 200 no-bid.
-    fn disabled_orchestrator() -> AuctionOrchestrator {
+    /// Returns an orchestrator with the auction on and no providers, so a parsed
+    /// body under these tests' unknown-jurisdiction consent gets the consent
+    /// gate's 200 no-bid. A turned-off auction answers before it reads the body.
+    fn enabled_orchestrator() -> AuctionOrchestrator {
         orchestrator_with(AuctionConfig {
-            enabled: false,
+            enabled: true,
             ..Default::default()
         })
     }
@@ -3909,7 +4300,7 @@ mod tests {
     fn auction_reads_a_streamed_body() {
         futures::executor::block_on(async {
             let settings = create_test_settings();
-            let orchestrator = disabled_orchestrator();
+            let orchestrator = enabled_orchestrator();
             let services = noop_services();
             let mut ec_context = EcContext::new_for_test(None, ConsentContext::default());
             let body = serde_json::to_vec(&json!({
@@ -3953,7 +4344,7 @@ mod tests {
     fn auction_body_read_failures_map_to_statuses() {
         futures::executor::block_on(async {
             let settings = create_test_settings();
-            let orchestrator = disabled_orchestrator();
+            let orchestrator = enabled_orchestrator();
             let services = noop_services();
 
             for case in body_read_failure_cases(MAX_AUCTION_BODY_SIZE) {

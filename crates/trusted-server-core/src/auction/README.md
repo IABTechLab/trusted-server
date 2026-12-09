@@ -31,14 +31,15 @@ in `auction::endpoints`, so no provider or profile depends on Fastly types.
 
 `handle_auction` performs these steps:
 
-1. Enforce the body limit and parse the Trusted Server ad-unit request.
-2. Apply the disabled-auction and consent gates before provider work.
-3. Consume the request's existing EC and consent context. The endpoint does not
+1. Answer the turned-off `404` while the auction is off, before any other work.
+2. Enforce the body limit and parse the Trusted Server ad-unit request.
+3. Apply the consent gate before provider work.
+4. Consume the request's existing EC and consent context. The endpoint does not
    generate an EC ID.
-4. Convert the request with `convert_tsjs_to_auction_request`.
-5. Route slots and bidder params through the compiled `AuctionPlan`.
-6. Run the plan-backed orchestrator and optional mediator.
-7. Build the OpenRTB response with `convert_to_openrtb_response`.
+5. Convert the request with `convert_tsjs_to_auction_request`.
+6. Route slots and bidder params through the compiled `AuctionPlan`.
+7. Run the plan-backed orchestrator and optional mediator.
+8. Build the OpenRTB response with `convert_to_openrtb_response`.
 
 ## Configuration boundary
 
@@ -53,7 +54,10 @@ startup and operator validation. It validates:
 
 The Fastly state builder then calls `plan::validate_fastly_backend_bound`,
 which rejects an enabled plan that could need more than 160 Fastly backend
-configurations. The other adapters add no plan check.
+configurations. Axum, Cloudflare and Spin call `plan::reject_auction_mtls`,
+which refuses any provider with `mtls = true`, enabled or not, because only
+Fastly presents a client certificate; the CLI's checked app config applies it
+to non-Fastly targets too.
 
 A plan-backed orchestrator contains generic OpenRTB providers compiled from the
 plan. The `cfg(test)` `AuctionProvider` impls on the concrete Prebid and APS
@@ -170,7 +174,8 @@ values before enabling an auction.
 
 - `mod.rs` compiles plans and builds the shared orchestrator.
 - `endpoints.rs` handles `POST /auction` and converts the browser request.
-- `plan.rs` owns plan validation and the Fastly backend bound.
+- `plan.rs` owns plan validation, the Fastly backend bound and the mTLS refusal
+  for the other adapters.
 - `profile.rs` owns typed OpenRTB profile configuration.
 - `routing.rs` assigns slots and bidder params to providers.
 - `openrtb.rs` builds shared requests and parses standard responses.

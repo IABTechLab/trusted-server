@@ -2,23 +2,22 @@
 
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
 use edgezero_core::http::{Method, Request, Response, StatusCode, header};
 use edgezero_core::router::RouterBuilder;
 use serde::Deserialize;
-use serde_json::json;
 
 use super::lifecycle::EcRouteResponse;
 use super::{AfterResponseLookups, IdentityApp};
 use crate::ec::EcContext;
-use crate::ec::eid_types::UnixSeconds;
-use crate::ec::mirror::{MirrorCookie, build_mirror};
+use crate::ec::EidSyncSource;
+use crate::ec::finalize::expire_mirror_cookie;
+use crate::ec::mirror::MirrorCookie;
 use crate::ec::page_load::NavigationPermit;
-use crate::ec::sharedid::apply_sharedid_write_back;
-use crate::ec::{EidSyncSource, current_timestamp};
+use crate::ec::sharedid::{
+    SharedIdWriteBackTime, apply_sharedid_write_back, expire_sharedid_on_denied_consent,
+};
 use crate::error::{IntoHttpResponse as _, http_error};
 use crate::http_util::read_request_body;
 use crate::platform::RuntimeServices;
@@ -45,6 +44,8 @@ pub const EC_ROUTE_METHODS: [Method; 9] = [
 
 const MAX_BODY: usize = 16 * 1024;
 const MAX_SIGNAL: usize = 8 * 1024;
+/// The EC POST body when the response carries no mirror.
+const EMPTY_MIRROR_JSON: &str = r#"{"v":1,"eids":[]}"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -149,8 +150,35 @@ impl IdentityApp {
         }
         if request.method() == Method::GET {
             let mut response = response(StatusCode::NO_CONTENT);
+            let mut observations = request.headers().get_all("x-ts-prebid-tcf").iter();
+            let observation = if let Some(value) = observations.next() {
+                let parsed = value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| crate::ec::sharedid::PrebidTcf::parse(value, MAX_SIGNAL));
+                if parsed.is_none() || observations.next().is_some() {
+                    return self::response(StatusCode::BAD_REQUEST);
+                }
+                parsed
+            } else {
+                None
+            };
             if let Ok(mut identity) = self.read_request(services, &request) {
+                if let Some(observation) = observation {
+                    identity.sharedid.observe_tcf_for_hash(observation);
+                }
                 self.apply_cookie_opt_outs(&request, &mut identity.context);
+                // Opt-out cleanup is independent of EC presence and creation
+                // eligibility, and never grants a record-write permit.
+                if identity.context.partner_ids_opted_out() {
+                    expire_sharedid_on_denied_consent(
+                        &self.settings,
+                        &identity.sharedid,
+                        &mut response,
+                    );
+                    expire_mirror_cookie(&identity.context, &mut response);
+                    return response;
+                }
                 // A client refused creation never receives a SharedID cookie.
                 if identity.creation_allowed
                     && identity.context.ec_allowed()
@@ -162,6 +190,7 @@ impl IdentityApp {
                         graph,
                         &self.partners,
                         &identity.sharedid,
+                        SharedIdWriteBackTime::EcGet,
                         &mut response,
                     )
                     .await;
@@ -220,49 +249,36 @@ impl IdentityApp {
             header::HeaderValue::from_static("application/json"),
         );
         crate::ec::consent_update::require_reconciliation(&mut result);
+        // The body holds what WB-4 puts in the mirror cookie on this
+        // response: the value set, or kept unchanged, when finalize builds
+        // one. When finalize expires the mirror, or leaves it untouched
+        // because it cannot rebuild it (no readable row, or a live row and no
+        // clock to judge UID liveness and `exp` by), the body lists no EIDs. A
+        // carried cookie the server could not verify is never echoed, so the
+        // body then need not match the cookie the browser keeps. ID-9 adds
+        // the SharedID the response leaves the reader with, only where SID-2
+        // and SID-6 allow it.
         let use_store = identity.store_writes_allowed();
-        self.finalize(
-            &mut identity.context,
-            identity.eids_cookie.as_deref(),
-            &identity.sharedid,
-            use_store,
-            &mut result,
-        )
-        .await;
-        let mirror = match build_mirror(
-            identity
-                .context
-                .ec_value()
-                .and_then(|id| identity.context.kv_snapshot().entry_for(id)),
-            &identity.context,
-            &self.partners,
-            UnixSeconds::new(current_timestamp()),
-        ) {
-            MirrorCookie::Set(value) => URL_SAFE_NO_PAD
-                .decode(value.as_str())
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .unwrap_or_else(|| json!({"v":1,"eids":[]})),
-            MirrorCookie::Expire => json!({"v":1,"eids":[]}),
+        let mirror = self
+            .finalize(
+                &mut identity.context,
+                identity.eids_cookie.as_deref(),
+                &identity.sharedid,
+                use_store,
+                &mut result,
+            )
+            .await;
+        let mirror_json = match &mirror {
+            Some(MirrorCookie::Set(value)) => value.json(),
+            Some(MirrorCookie::Expire) | None => EMPTY_MIRROR_JSON,
         };
-        *result.body_mut() = edgezero_core::body::Body::from(mirror.to_string());
+        *result.body_mut() = edgezero_core::body::Body::from(route_json(
+            mirror_json,
+            identity.context.kept_sharedid(),
+        ));
         finalized(identity.context, after_response, &mut result);
         result
     }
-}
-
-// A posted snapshot replaces authoritative request consent, so every declared
-// section must decode. Cookie parsing deliberately remains best-effort.
-fn valid_posted_gpp(value: &str) -> bool {
-    let Ok(parsed) = iab_gpp::v1::GPPString::parse_str(value) else {
-        return false;
-    };
-    parsed
-        .section_ids()
-        .all(|id| parsed.decode_section(*id).is_ok())
-        && parsed
-            .section(iab_gpp::sections::SectionId::TcfEuV2)
-            .is_none_or(|value| crate::consent::tcf::decode_tc_string(value).is_ok())
 }
 
 async fn prepare_snapshot(
@@ -278,24 +294,22 @@ async fn prepare_snapshot(
         .map_err(|error| Box::new(response(error.current_context().status_code())))?;
     let snapshot: ConsentSnapshot =
         serde_json::from_slice(&bytes).map_err(|_| Box::new(response(StatusCode::BAD_REQUEST)))?;
+    // `/_ts/consent` validates each GPP value with the same rules. This route
+    // replaces each posted field on its own and keeps absent ones.
     if snapshot.tcf_string.as_ref().is_some_and(|value| {
         value.len() > MAX_SIGNAL
             || !value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
             || crate::consent::tcf::decode_tc_string(value).is_err()
-    }) || snapshot.gpp_string.as_ref().is_some_and(|value| {
-        value.len() > MAX_SIGNAL
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._~=-".contains(&byte))
-            || !valid_posted_gpp(value)
     }) || snapshot
-        .applicable_sections
-        .as_ref()
-        .is_some_and(|sections| {
-            sections.len() > 32 || sections.iter().any(|id| !(1..=65535).contains(id))
-        })
+        .gpp_string
+        .as_deref()
+        .is_some_and(|value| !crate::consent::gpp::valid_posted_gpp_string(value))
+        || snapshot
+            .applicable_sections
+            .as_deref()
+            .is_some_and(|sections| !crate::consent::gpp::valid_posted_gpp_sections(sections))
     {
         return Err(Box::new(response(StatusCode::BAD_REQUEST)));
     }
@@ -349,6 +363,24 @@ async fn prepare_snapshot(
     ))
 }
 
+/// The EC POST body: the mirror JSON, with the reader's `SharedID` under
+/// `sharedId` when the write-back kept one.
+fn route_json(mirror_json: &str, sharedid: Option<&str>) -> String {
+    let Some(sharedid) = sharedid else {
+        return mirror_json.to_owned();
+    };
+    match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(mirror_json) {
+        Ok(mut object) => {
+            object.insert("sharedId".to_owned(), serde_json::Value::from(sharedid));
+            serde_json::Value::Object(object).to_string()
+        }
+        Err(_) => {
+            log::warn!("EC route: mirror JSON is not an object, answering without SharedID");
+            mirror_json.to_owned()
+        }
+    }
+}
+
 fn response(status: StatusCode) -> Response {
     let mut response = Response::new(edgezero_core::body::Body::empty());
     *response.status_mut() = status;
@@ -366,6 +398,25 @@ mod tests {
     use crate::platform::test_support::noop_services;
     use edgezero_core::body::Body;
     use edgezero_core::ingress::{InboundOrigin, OriginSource};
+    use serde_json::json;
+
+    #[test]
+    fn shared_browser_contract_matches_ec_route_limits() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../trusted-server-js/lib/test/fixtures/ec-route-contract.json"
+        ))
+        .expect("should parse the shared browser/server contract");
+        assert_eq!(
+            fixture["limits"]["requestBodyBytes"],
+            json!(MAX_BODY),
+            "should match the browser request-body boundary"
+        );
+        assert_eq!(
+            fixture["limits"]["signalBytes"],
+            json!(MAX_SIGNAL),
+            "should match the browser signal boundary"
+        );
+    }
 
     async fn snapshot(body: serde_json::Value) -> Result<Request, Box<Response>> {
         let mut request = edgezero_core::http::request_builder()
@@ -409,6 +460,14 @@ mod tests {
                 "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=1,65535",
             ),
             (
+                json!({"applicableSections": [-1]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=-1",
+            ),
+            (
+                json!({"applicableSections": [0]}),
+                "euconsent-v2=old-tcf; __gpp=old-gpp; unrelated=keep; other=keep-too; __gpp_sid=0",
+            ),
+            (
                 json!({"gppString": "DBABLA~BVQqAAAAAgA.QA"}),
                 "euconsent-v2=old-tcf; __gpp_sid=7; unrelated=keep; other=keep-too; __gpp=DBABLA~BVQqAAAAAgA.QA",
             ),
@@ -447,9 +506,8 @@ mod tests {
             json!({"tcString": null}),
             json!({"gppString": null}),
             json!({"applicableSections": null}),
-            json!({"applicableSections": [0]}),
             json!({"applicableSections": [65536]}),
-            json!({"applicableSections": [-1]}),
+            json!({"applicableSections": [-2]}),
             json!({"applicableSections": [1.5]}),
             json!({"applicableSections": vec![7; 33]}),
         ] {
