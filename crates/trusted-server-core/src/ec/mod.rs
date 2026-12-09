@@ -331,11 +331,9 @@ pub struct EcContext {
     kv_snapshot: EcKvSnapshot,
     /// Whether this request may rotate an orphaned EC identity.
     recovery_eligible: bool,
-    /// EIDs the route resolved from the current request: the `/auction` JSON
-    /// body, or the `ts-eids` cookie when the body carried none. Carried to
-    /// request-local identity consumers. Navigation finalization may ingest
-    /// these EIDs; explicit auction body persistence belongs to the shared
-    /// endpoint, independently of cookie fallback.
+    /// Request-local EIDs finalization would ingest beside the `ts-eids`
+    /// cookie. No production route sets them: `/auction` saves its body EIDs
+    /// in the shared endpoint, so only tests supply them.
     client_eids: Option<Vec<Eid>>,
     /// Whether the request carried the retired pull-sync marker cookie.
     pull_marker_present: bool,
@@ -627,9 +625,8 @@ impl EcContext {
         self.recovery_eligible
     }
 
-    /// Records the current request's own EIDs (e.g. an `/auction` body) for
-    /// request-local identity use. The auction endpoint persists its explicit
-    /// body separately; finalization never repeats that write.
+    /// Test helper: records request-local EIDs for finalization to ingest.
+    #[cfg(test)]
     pub(crate) fn set_client_eids(&mut self, eids: Vec<Eid>) {
         self.client_eids = Some(eids);
     }

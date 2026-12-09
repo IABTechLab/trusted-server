@@ -114,6 +114,7 @@ use trusted_server_core::auction::{
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::DEFAULT_SECRET_STORE_ID;
 use trusted_server_core::constants::ENV_FASTLY_SERVICE_VERSION;
+use trusted_server_core::ec::EcContext;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
 pub(crate) use trusted_server_core::ec::app::AfterResponseLookups;
 #[cfg(test)]
@@ -127,7 +128,6 @@ use trusted_server_core::ec::page_load::NavigationPermit;
 use trusted_server_core::ec::record_backend::{EcRecordLayout, LazyRecordEcKvStore};
 use trusted_server_core::ec::sharedid::SharedIdRequest;
 use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
-use trusted_server_core::ec::{EcContext, EidSyncSource};
 use trusted_server_core::edge_app::install_edge_policies;
 use trusted_server_core::error::{TrustedServerError, http_error, startup_error};
 use trusted_server_core::health::{ProbePreDispatchHook, StartupState};
@@ -739,13 +739,16 @@ async fn run_named_route(
         NamedRouteHandler::SetTester => handle_set_tester(&state.settings),
         NamedRouteHandler::ClearTester => handle_clear_tester(&state.settings),
         NamedRouteHandler::Auction => {
-            ec.ec_context.set_eid_sync_source(EidSyncSource::Auction);
-            let partner_registry = state.identity.partners().as_ref();
-            let registry_ref = if partner_registry.is_empty() {
-                None
+            // A turned-off `/auction` serves no auction: `handle_auction` answers
+            // it with the turned-off `404`, so it needs no partner registry.
+            // Body EIDs are saved by the endpoint itself; finalization ingests
+            // no EID cookies for `/auction`.
+            let registry_ref = if state.orchestrator.is_enabled() {
+                Some(state.identity.partners().as_ref())
             } else {
-                Some(partner_registry)
-            };
+                None
+            }
+            .filter(|registry| !registry.is_empty());
             // A refused client keeps the record service, so bidders still
             // receive only an EC with a consented row, but never writes.
             handle_auction(
@@ -795,7 +798,7 @@ async fn run_named_route(
             handle_first_party_proxy(&state.settings, services, &ec.ec_context, req).await
         }
         NamedRouteHandler::FirstPartyClick => {
-            handle_first_party_click(&state.settings, services, req).await
+            handle_first_party_click(&state.settings, services, &ec.ec_context, req).await
         }
         NamedRouteHandler::FirstPartySign => {
             handle_first_party_proxy_sign(&state.settings, services, req).await
@@ -1495,6 +1498,16 @@ impl Hooks for TrustedServerApp {
         edgezero_core::logging_config!("../../edgezero.toml", adapter)
     }
 
+    /// Returns the repository's `edgezero.toml`, baked at build time.
+    ///
+    /// [`App::from_router`] builds the outbound client-identity policy from this hook, so
+    /// auction providers with `mtls = true` can present the `auction-providers` identity. The
+    /// trait default reports no manifest, which would leave that policy empty. On Fastly the
+    /// policy is the only runtime reader of the hook.
+    fn manifest() -> edgezero_core::manifest::BakedManifest {
+        trusted_server_core::edgezero_manifest::baked_edgezero_manifest()
+    }
+
     fn name() -> &'static str {
         "TrustedServer"
     }
@@ -1533,8 +1546,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, EidSyncSource, FASTLY_PLATFORM,
-        HandlerFuture, NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
+        App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, FASTLY_PLATFORM, HandlerFuture,
+        NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
         PublisherOriginOptions, RuntimeStoreConfig, TrustedServerApp, assemble_app,
         build_orchestrator_with_plan, build_per_request_services, build_state_from_settings,
         compile_auction_plan, handle_publisher_request, load_settings_from_config_store,
@@ -1564,6 +1577,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use trusted_server_core::auction::AuctionEventBatch;
     use trusted_server_core::constants::{ENV_FASTLY_SERVICE_VERSION, HEADER_X_GEO_INFO_AVAILABLE};
+    use trusted_server_core::ec::EidSyncSource;
     use trusted_server_core::ec::app::IdentityProviders;
     use trusted_server_core::ec::coordinator::{ProviderCoordinator, RegisteredProvider};
     #[cfg(test)]
@@ -1587,6 +1601,7 @@ mod tests {
         TemplateCacheLookup, TemplateCacheMiss, TemplateCacheReservation, TemplateEntry,
         TemplateMetadata,
     };
+    use trusted_server_core::response_privacy::TerminalPrivateResponse;
     use trusted_server_core::settings::{EcPartner, IdentityProviderConfig, Settings};
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::ja4::{
@@ -2120,7 +2135,15 @@ mod tests {
     fn router_with_request_filters(
         filters: Vec<Arc<dyn IntegrationRequestFilter>>,
     ) -> RouterService {
-        let settings = test_settings();
+        router_with_settings_and_request_filters(test_settings(), filters)
+    }
+
+    /// Builds the same router as [`router_with_request_filters`] from the
+    /// given settings, so a test can turn endpoints off.
+    fn router_with_settings_and_request_filters(
+        settings: Settings,
+        filters: Vec<Arc<dyn IntegrationRequestFilter>>,
+    ) -> RouterService {
         let plan = Arc::new(
             trusted_server_core::auction::compile_auction_plan(&settings)
                 .expect("should compile auction plan"),
@@ -2342,6 +2365,7 @@ mod tests {
                         .expect("should parse provider ID"),
                     trusted_server_core::auction::ProviderConfig {
                         allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "standard".to_string(),
                         endpoint: format!("https://bid.example:{}/openrtb", 9000 + index),
@@ -2400,6 +2424,7 @@ mod tests {
             "aps-main".parse().expect("should parse APS provider ID"),
             trusted_server_core::auction::ProviderConfig {
                 allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: "aps".to_string(),
                 endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -2631,6 +2656,30 @@ mod tests {
             2,
             "should retry assembly on the next request"
         );
+    }
+
+    #[test]
+    fn assembled_app_accepts_mtls_and_declares_both_auction_client_identity_slots() {
+        let mut settings = test_settings();
+        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        settings.auction.providers.insert(id, provider);
+
+        let retained = assemble_app(Ok(settings), &"")
+            .unwrap_or_else(|_| panic!("should assemble the Fastly app with an mtls provider"));
+
+        for slot in trusted_server_core::auction::plan::MtlsSlot::ALL {
+            let name = edgezero_core::outbound::ClientIdentityName::new(slot.identity_name())
+                .expect("should accept the identity name");
+            assert!(
+                retained
+                    .app
+                    .client_identity_policy()
+                    .identity(&name)
+                    .is_some(),
+                "should attach the manifest's {} identity to the assembled app",
+                slot.identity_name()
+            );
+        }
     }
 
     #[test]
@@ -3442,7 +3491,11 @@ mod tests {
         );
 
         let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
-        assert_eq!(eid_sync_source_of(&auction), Some(EidSyncSource::Auction));
+        assert_eq!(
+            eid_sync_source_of(&auction),
+            None,
+            "should mark no browser EID ingestion for /auction, whose endpoint saves body EIDs"
+        );
 
         let mut page_bids_request = browser_request(Method::GET, "/_ts/page-bids", "empty");
         page_bids_request
@@ -4479,8 +4532,26 @@ mod tests {
 
     #[test]
     fn page_lookup_within_the_deadline_reaches_the_record_and_the_mirror_cookie() {
-        // Arrange
-        let fixture = mirrored_page_identity_fixture(PAGE_LOOKUP_BUDGET / 4);
+        // Arrange: ID-4. The origin and the lookup each take a quarter of the
+        // budget, so overlapped work holds the response a quarter and serial
+        // work a half.
+        let mut fixture = mirrored_page_identity_fixture(PAGE_LOOKUP_BUDGET / 4);
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        fixture.client.respond_to(
+            Method::GET,
+            &format!("{}/article", fixture.state.settings.publisher.origin_url),
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><head></head><body>Example article</body></html>")
+                .after(PAGE_LOOKUP_BUDGET / 4),
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK)
+                .body("p-1")
+                .after(PAGE_LOOKUP_BUDGET / 4),
+        );
         let ec_id = format!("{}.pg0002", "d".repeat(64));
         seed_live_row(&fixture.graph, &ec_id);
 
@@ -4500,8 +4571,8 @@ mod tests {
             "should mirror the provider UID found on this navigation, got {decoded}"
         );
         assert!(
-            held <= PAGE_LOOKUP_BUDGET,
-            "should not hold the response past the lookup deadline, held {held:?}"
+            held < PAGE_LOOKUP_BUDGET / 2,
+            "should start the lookup while the origin fetch is pending, not after it, held {held:?}"
         );
     }
 
@@ -5790,6 +5861,148 @@ mod tests {
         );
     }
 
+    const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+        ("GET", "/first-party/proxy"),
+        ("GET", "/first-party/sign"),
+        ("POST", "/first-party/sign"),
+        ("GET", "/first-party/click"),
+        ("GET", "/first-party/proxy-rebuild"),
+        ("POST", "/first-party/proxy-rebuild"),
+        ("POST", "/auction"),
+    ];
+
+    #[test]
+    fn turned_off_endpoints_answer_404_locally() {
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        settings.auction.rewrite_creatives = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the endpoints turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!("{method} {path}");
+            let request_method =
+                Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+            let response = route(&router, empty_request(request_method, path));
+
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{label}: should answer 404 while turned off"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store, private"),
+                "{label}: should keep the turned-off answer out of every cache"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{label}: should answer the turned-off body as plain text"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<TerminalPrivateResponse>()
+                    .is_some(),
+                "{label}: should leave the router marked terminal-private"
+            );
+            let body = response
+                .into_body()
+                .into_bytes()
+                .unwrap_or_else(|| panic!("{label}: should buffer the turned-off body"));
+            assert_eq!(
+                body.as_ref(),
+                trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+                "{label}: should answer the turned-off body"
+            );
+        }
+    }
+
+    #[test]
+    fn each_switch_turns_off_only_its_own_endpoints() {
+        // The first case is the default auction config: the auction off and
+        // the creative switches at their defaults. The last two set click
+        // wrapping apart from `rewrite_creatives`.
+        for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+            (false, true, None),
+            (true, false, None),
+            (true, false, Some(true)),
+            (true, true, Some(false)),
+        ] {
+            let mut settings = test_settings();
+            settings.auction.enabled = auction_enabled;
+            settings.auction.rewrite_creatives = rewrite_creatives;
+            settings.auction.rewrite_clicks = rewrite_clicks;
+            let state =
+                build_state_from_settings(settings).expect("should build state for the switches");
+            let router = TrustedServerApp::routes_for_state(&state);
+
+            for (method, path) in TURNED_OFF_REQUESTS {
+                let label = format!(
+                    "{method} {path} with auction.enabled = {auction_enabled}, \
+                     rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+                );
+                let expected_off = match *path {
+                    "/auction" => !auction_enabled,
+                    "/first-party/click" | "/first-party/proxy-rebuild" => {
+                        !rewrite_clicks.unwrap_or(rewrite_creatives)
+                    }
+                    _ => !rewrite_creatives,
+                };
+                let request_method =
+                    Method::from_bytes(method.as_bytes()).expect("should parse request method");
+
+                let response = route(&router, empty_request(request_method, path));
+
+                let turned_off = response.status() == StatusCode::NOT_FOUND
+                    && response.into_body().into_bytes().is_some_and(|body| {
+                        body.as_ref()
+                            == trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes()
+                    });
+                assert_eq!(
+                    turned_off, expected_off,
+                    "{label}: should follow only its own switch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turned_off_auction_answers_the_local_404() {
+        // A turned-off `/auction` serves no auction.
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let state = build_state_from_settings(settings)
+            .expect("should build state with the auction turned off");
+        let router = TrustedServerApp::routes_for_state(&state);
+
+        let auction = route(&router, browser_request(Method::POST, "/auction", "empty"));
+
+        assert_eq!(
+            auction.status(),
+            StatusCode::NOT_FOUND,
+            "a turned-off auction should answer 404"
+        );
+        let body = auction
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "a turned-off auction should answer the turned-off body"
+        );
+    }
+
     #[test]
     fn dispatch_unregistered_method_returns_405_at_router_level() {
         // Documents the known router-level behavior for verbs outside the
@@ -6485,6 +6698,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_filter_answer_wins_over_a_turned_off_auction() {
+        let mut settings = test_settings();
+        settings.auction.enabled = false;
+        let challenged = router_with_settings_and_request_filters(
+            settings.clone(),
+            vec![Arc::new(ChallengeRequestFilter)],
+        );
+        let allowed = router_with_settings_and_request_filters(
+            settings,
+            vec![Arc::new(RecordingRequestFilter)],
+        );
+
+        let challenge = route(&challenged, empty_request(Method::POST, "/auction"));
+        let turned_off = route(&allowed, empty_request(Method::POST, "/auction"));
+
+        assert_eq!(
+            challenge.status(),
+            StatusCode::FORBIDDEN,
+            "should keep the request filter's answer while the auction is off"
+        );
+        let challenge_body = challenge
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the challenge body");
+        assert_eq!(
+            challenge_body.as_ref(),
+            b"blocked",
+            "should answer the request filter's body, not the turned-off body"
+        );
+        assert_eq!(
+            turned_off.status(),
+            StatusCode::NOT_FOUND,
+            "should answer the turned-off 404 when the request filter continues"
+        );
+        let turned_off_body = turned_off
+            .into_body()
+            .into_bytes()
+            .expect("should buffer the turned-off body");
+        assert_eq!(
+            turned_off_body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "should answer the turned-off body when the request filter continues"
+        );
+    }
+
     fn recovery_eligible_of(response: &Response) -> bool {
         response
             .extensions()
@@ -6667,11 +6926,6 @@ mod tests {
             StatusCode::FORBIDDEN,
             "the challenge filter should short-circuit auction routing"
         );
-        assert_eq!(
-            eid_sync_source_of(&auction),
-            None,
-            "a challenged auction must not authorize EID persistence"
-        );
     }
 
     #[test]
@@ -6798,5 +7052,102 @@ mod trace_dispatch_tests {
                 .is_some(),
             "should harden disabled feature"
         );
+    }
+}
+
+#[cfg(test)]
+mod country_only_us_tests {
+    use super::*;
+    use crate::platform::{FastlyPlatformConfigStore, FastlyPlatformSecretStore};
+    use edgezero_core::http::request_builder;
+    use futures::executor::block_on;
+    use std::net::IpAddr;
+    use trusted_server_core::consent::jurisdiction::Jurisdiction;
+    use trusted_server_core::platform::{PlatformError, PlatformGeo, UnavailableKvStore};
+    use trusted_server_core::test_support::scripted_client::{ScriptedHttpClient, TestClock};
+
+    struct CountryOnlyUsGeo;
+
+    impl PlatformGeo for CountryOnlyUsGeo {
+        fn lookup(
+            &self,
+            _client_ip: Option<IpAddr>,
+        ) -> Result<Option<GeoInfo>, Report<PlatformError>> {
+            Ok(Some(GeoInfo::country_region("US", None)))
+        }
+    }
+
+    #[test]
+    fn country_only_us_ec_requires_consent() {
+        let settings = Settings::from_toml(
+            r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "example-user"
+                password = "fictional-password"
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.example.com"
+                proxy_secret = "fictional-proxy-secret"
+                [ec]
+                passphrase = "fictional-passphrase-at-least-32-bytes"
+            "#,
+        )
+        .expect("should parse country-only US settings");
+        let app = build_state_from_settings(settings.clone()).expect("should build Fastly state");
+        for (cookie, allowed) in [("", false), ("__gpp=DBABLA~BVQqAAAAAgA.QA", true)] {
+            let req = request_builder()
+                .uri("https://publisher.example.com/article")
+                .header("cookie", cookie)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build country-only US request");
+            let clock = TestClock::new();
+            let client = ScriptedHttpClient::forbidding();
+            let services = RuntimeServices::builder()
+                .config_store(Arc::new(FastlyPlatformConfigStore::with_outbound_client(
+                    client.http_client(),
+                )))
+                .secret_store(Arc::new(FastlyPlatformSecretStore::with_outbound_client(
+                    client.http_client(),
+                )))
+                .kv_store(Arc::new(UnavailableKvStore))
+                .outbound_client(client.http_client())
+                .clock(clock.monotonic_clock())
+                .geo(Arc::new(CountryOnlyUsGeo))
+                .client_info(ClientInfo {
+                    client_ip: Some("203.0.113.7".parse().expect("should parse fixture IP")),
+                    ..ClientInfo::default()
+                })
+                .build();
+            let state = build_ec_request_state(&app.identity, &services, &req);
+            assert!(
+                state.setup_error.is_none(),
+                "should build Fastly EC request state"
+            );
+            let mut ec = state.ec_context;
+            assert_eq!(
+                ec.consent().jurisdiction,
+                Jurisdiction::UsState("US".to_owned()),
+                "should apply US policy without a state"
+            );
+            assert_eq!(
+                ec.ec_allowed(),
+                allowed,
+                "should require a US consent signal for cookie {cookie:?}"
+            );
+            block_on(ec.generate_if_needed(&settings, None))
+                .expect("should evaluate EC generation");
+            assert_eq!(
+                ec.ec_value().is_some(),
+                allowed,
+                "should mint EC only with the US GPP grant"
+            );
+            assert_eq!(
+                ec.ec_generated(),
+                allowed,
+                "should report the generation outcome"
+            );
+        }
     }
 }

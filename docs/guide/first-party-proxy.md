@@ -36,6 +36,23 @@ flowchart TD
 
 ## Core Endpoints
 
+Each endpoint answers only while the switch that runs it is on:
+
+| Endpoint                                           | Switch                                                                                                                                |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `/first-party/proxy`, `/first-party/sign`          | `[auction].rewrite_creatives = true`, the default                                                                                     |
+| `/first-party/click`, `/first-party/proxy-rebuild` | click wrapping for auction creatives: `rewrite_clicks = true`, or `rewrite_creatives = true` with `rewrite_clicks` unset, the default |
+
+While its switch is off, an endpoint returns `404` with the plain-text body
+`This endpoint is turned off` and `Cache-Control: no-store, private`. See
+[Route availability](/guide/api-reference#route-availability) and
+[Auction Configuration](/guide/configuration#auction-configuration).
+
+::: warning
+Creatives already on a page keep their rewritten URLs. Once a switch is turned
+off, they stop loading proxied assets or redirecting clicks.
+:::
+
 ### `/first-party/proxy` - Signed Asset Proxy
 
 Proxies third-party assets with automatic HTML/CSS rewriting.
@@ -112,14 +129,10 @@ GET /first-party/click?tsurl=https://advertiser.example.com/landing&tstoken=sign
 **Behavior**:
 
 1. **Validates** the `tstoken` signature
-2. **Appends** the existing EC ID as `ts-ec` when available
+2. **Appends** an available `ts-ec` only when current-request consent permits disclosure
 3. **Issues** 302 redirect to target (browser navigates directly)
-4. **Logs** click metadata:
-   - Target URL base (`tsurl`)
-   - Whether parameters were present
-   - Full reconstructed URL
-   - Referer, User-Agent
-   - EC ID (if available)
+4. **Logs** whether parameters were present and a redacted EC ID (if available),
+   without target URLs, Referer or User-Agent
 
 **Example**:
 
@@ -136,7 +149,7 @@ Click URL in creative:
 </a>
 ```
 
-User clicks → Server responds:
+With an existing EC and current-request disclosure consent, the server responds:
 
 ```
 HTTP/1.1 302 Found
@@ -465,10 +478,43 @@ retaining forbidden EC is not a compatibility workaround.
 
 ### Click ID forwarding
 
-`/first-party/click` and click rebuild retain their existing identity, signing,
-navigation, and no-store behavior. Endpoint grants affect creative fetches only;
+`/first-party/click` and click rebuild retain their existing signing, navigation,
+and no-store behavior. Endpoint grants affect creative fetches only;
 they do not enable query EC on managed integration assets or change intentional
 identity in integration payloads.
+
+Click redirects forward an existing EC ID when current-request consent permits
+disclosure:
+
+```html
+<a
+  href="https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example.com%2F&tstoken=sig"
+></a>
+```
+
+With disclosure consent, the redirect includes the ID:
+
+```
+302 Found
+Location: https://advertiser.example.com?ts-ec=user123
+```
+
+::: tip Forwarding Conditions
+Click redirects forward EC IDs only when an ID exists in the request and the
+current request permits both EC use and EID disclosure. TCF requires Purposes 1
+and 4 where applicable; expired consent, GPC, applicable US opt-outs and unknown
+jurisdiction block disclosure. Consent at the time the EC was issued is not
+sufficient.
+
+US opt-outs here apply under the same jurisdiction and consent rules as EC
+creation; see the [Consent Model](/guide/edge-cookies#consent-model).
+
+When disclosure is denied, the redirect preserves the validated signed target
+and its existing query without appending an EC ID. A `ts-ec` value already
+embedded in that signed target is preserved too; this click gate controls
+insertion of the request's EC, not arbitrary tracking parameters supplied by the
+creative. Creative fetches follow the endpoint grants above instead.
+:::
 
 ## Configuration
 
@@ -588,7 +634,7 @@ ProxyRequestConfig::new(url)
 
 **Buffered** (default):
 
-- Enables HTML/CSS rewriting
+- Enables HTML/CSS rewriting while `[auction].rewrite_creatives = true`; otherwise HTML and CSS pass through unchanged
 - Decompresses response
 - Higher memory usage
 - Best for: ad creatives, landing pages
@@ -684,6 +730,18 @@ Missing required parameter: tsurl
 - Ensure `tsurl` parameter is present
 - Include `tstoken` in request
 - Verify URL encoding is correct
+
+**Endpoint Turned Off**:
+
+```
+HTTP 404 Not Found
+This endpoint is turned off
+```
+
+**Solutions**:
+
+- Turn on the endpoint's switch: `[auction].rewrite_creatives` for `/first-party/proxy` and `/first-party/sign`, click wrapping for `/first-party/click` and `/first-party/proxy-rebuild` (see [Core Endpoints](#core-endpoints))
+- Expect it for creatives served before the switch was turned off
 
 ### Redirect Limit
 
@@ -787,6 +845,8 @@ Trusted Server:
 Creative policy diagnostics use endpoint ID, normalized origin/path, and decision
 reason. They omit EC, cookies, query strings, and complete final URLs. This is a
 creative-route logging boundary, not repository-wide log redaction.
+
+The click redirect log omits target URLs, Referer, User-Agent and the full EC ID.
 
 ### Diagnostic Headers
 

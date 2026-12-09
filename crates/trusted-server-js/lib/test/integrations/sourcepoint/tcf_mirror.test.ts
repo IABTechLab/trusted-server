@@ -138,6 +138,35 @@ describe('Sourcepoint TCF mirror', () => {
   const grant = consentString(true);
   const deny = consentString(false);
 
+  it('deletes the identity mirror on a same-page Purpose 1 or 4 refusal', () => {
+    const { target, install, cookie } = page();
+    const { api, emit } = cmp();
+    target.__tcfapi = api;
+    install();
+    const mirror = '__Host-ts-eids-mirror';
+    const setMirror = () => {
+      target.document.cookie = `${mirror}=eyJ2IjoxLCJlaWRzIjpbXX0; Path=/; Secure`;
+    };
+
+    setMirror();
+    emit(grant, { purpose: { consents: { 1: true, 4: true } } });
+    expect(cookie(), 'a grant keeps the mirror').toContain(`${mirror}=`);
+
+    emit(grant, {
+      eventStatus: 'useractioncomplete',
+      purpose: { consents: { 1: true, 4: false } },
+    });
+    expect(cookie(), 'a Purpose 4 refusal deletes the mirror').not.toContain(`${mirror}=`);
+
+    setMirror();
+    emit(deny, { eventStatus: 'useractioncomplete', purpose: { consents: { 1: false } } });
+    expect(cookie(), 'a Purpose 1 refusal deletes the mirror').not.toContain(`${mirror}=`);
+
+    setMirror();
+    emit(grant, { gdprApplies: false, purpose: { consents: {} } });
+    expect(cookie(), 'GDPR not applying is no refusal').toContain(`${mirror}=`);
+  });
+
   it('mirrors a settled grant and then carries withdrawal as the original denial string', () => {
     const { target, install, mirror } = page();
     const { api, emit } = cmp();

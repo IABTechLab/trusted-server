@@ -52,6 +52,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use error_stack::{Report, ResultExt as _};
 use serde::Deserialize;
+use trusted_server_core::consent::forwarded_gpp_fields;
 use trusted_server_core::ec::eid_types::SourceDomain;
 use trusted_server_core::ec::provider::{
     CookieRead, HashedEmailPath, IdentityProvider, LookupInput, LookupOutcome,
@@ -376,12 +377,13 @@ impl IdentityProvider for LiveRampProvider {
                     .append_pair("ct", US_PRIVACY_CONSENT)
                     .append_pair("cv", us_privacy);
             }
-            if let Some(gpp) = &consent.raw_gpp_string {
+            let (gpp_string, gpp_sid) = forwarded_gpp_fields(consent);
+            if let Some(gpp) = gpp_string {
                 query.append_pair("gpp", gpp);
             }
             // `gpp_sid` is a single section ID; Prebid also sends only the
             // first applicable section.
-            if let Some(section_id) = consent.gpp_section_ids.as_deref().and_then(<[u16]>::first) {
+            if let Some(section_id) = gpp_sid.and_then(<[i32]>::first) {
                 query.append_pair("gpp_sid", &section_id.to_string());
             }
         }
