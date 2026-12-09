@@ -7,7 +7,7 @@
 #
 # Prerequisites:
 #   - Docker running
-#   - Viceroy installed: cargo install viceroy --version 0.21.0 --locked --force
+#   - Viceroy installed: cargo install viceroy --version 0.22.0 --locked --force
 #   - wasm32-wasip1 target: rustup target add wasm32-wasip1
 #   - Node.js with npx available
 #
@@ -82,7 +82,7 @@ export VICEROY_CONFIG_PATH="$GENERATED_VICEROY_CONFIG_PATH"
 export TRACE_VICEROY_CONFIG_PATH="$BROWSER_ARTIFACTS_DIR/trace/configs/viceroy.toml"
 export TRACE_AUTH_VICEROY_CONFIG_PATH="$BROWSER_ARTIFACTS_DIR/trace-auth/configs/viceroy.toml"
 
-node --test trace-fixture.test.cjs
+node --test trace-fixture.test.cjs readiness.test.cjs
 
 # Cleanup trap: stop any leftover containers on failure
 stop_matching_containers() {

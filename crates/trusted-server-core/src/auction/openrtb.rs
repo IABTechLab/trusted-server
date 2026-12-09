@@ -19,8 +19,9 @@ use super::routing::{
 use super::types::{AdFormat, AdSlot, AuctionResponse, Bid};
 use crate::error::TrustedServerError;
 use crate::openrtb::{
-    Banner, ConsentedProvidersSettings, Device, Format, Geo, Imp, OpenRtbRequest, Publisher, Regs,
-    RegsExt, Site, ToExt as _, TrustedServerExt, User, UserExt, to_openrtb_i32,
+    ApsUserExt, Banner, ConsentedProvidersSettings, Device, Format, Geo, Imp, OpenRtbRequest,
+    Publisher, Regs, RegsExt, Site, ToExt as _, TrustedServerExt, User, UserExt, to_openrtb_i32,
+    to_openrtb_user_eids,
 };
 use crate::request_signing::{RequestSigner, SIGNING_VERSION, SigningParams};
 
@@ -355,11 +356,15 @@ fn build_common_request(
     };
     let body_consent = selected_consent.as_deref();
     let raw_tc = body_consent.and_then(|value| value.raw_tc_string.clone());
-    let user = Some(User {
-        id: common.user.id.clone(),
-        consent: raw_tc.clone(),
-        ext: UserExt {
-            consent: raw_tc,
+    let eids = to_openrtb_user_eids(common.user.eids.as_deref());
+    let user_ext = match policy {
+        ProfilePolicy::Aps(_) => ApsUserExt {
+            consent: raw_tc.clone(),
+            eids: eids.clone(),
+        }
+        .to_ext(),
+        ProfilePolicy::Prebid(_) | ProfilePolicy::Standard(_) => UserExt {
+            consent: raw_tc.clone(),
             consented_providers_settings: matches!(policy, ProfilePolicy::Prebid(_))
                 .then(|| {
                     body_consent
@@ -369,9 +374,14 @@ fn build_common_request(
                         })
                 })
                 .flatten(),
-            eids: common.user.eids.clone(),
         }
         .to_ext(),
+    };
+    let user = Some(User {
+        id: common.user.id.clone(),
+        consent: raw_tc,
+        ext: user_ext,
+        eids,
         ..Default::default()
     });
     let language = normalized_language(routed.prebid_transport_headers(), policy);
@@ -384,10 +394,19 @@ fn build_common_request(
             geo: device.geo.as_ref().map(|geo| Geo {
                 country: Some(geo.country.clone()),
                 region: geo.region.clone(),
-                city: Some(geo.city.clone()),
-                lat: matches!(policy, ProfilePolicy::Prebid(_)).then_some(geo.latitude),
-                lon: matches!(policy, ProfilePolicy::Prebid(_)).then_some(geo.longitude),
-                metro: (geo.metro_code > 0).then(|| geo.metro_code.to_string()),
+                city: geo.city.clone(),
+                lat: geo
+                    .coordinates
+                    .filter(|_| matches!(policy, ProfilePolicy::Prebid(_)))
+                    .map(|coordinates| coordinates.latitude),
+                lon: geo
+                    .coordinates
+                    .filter(|_| matches!(policy, ProfilePolicy::Prebid(_)))
+                    .map(|coordinates| coordinates.longitude),
+                metro: geo
+                    .metro_code
+                    .filter(|code| *code > 0)
+                    .map(|code| code.to_string()),
                 r#type: Some(2),
                 ..Default::default()
             }),
@@ -630,11 +649,7 @@ fn build_regs(
             gdpr: Some(consent.gdpr_applies),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext
-                .gpp_sid
-                .as_ref()
-                .map(|ids| ids.iter().copied().map(i32::from).collect())
-                .unwrap_or_default(),
+            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
             ext: ext.to_ext(),
         });
     }
@@ -664,8 +679,7 @@ fn build_regs(
         Some(false)
     };
     let us_privacy = consent.raw_us_privacy.clone();
-    let gpp = consent.raw_gpp_string.clone();
-    let gpp_sid = consent.gpp_section_ids.clone();
+    let (gpp, gpp_sid) = crate::consent::regs_gpp_fields(consent, gdpr);
     let ext = RegsExt {
         gdpr: gdpr.map(u8::from),
         us_privacy: us_privacy.clone(),
@@ -677,9 +691,7 @@ fn build_regs(
         gdpr,
         us_privacy,
         gpp,
-        gpp_sid: gpp_sid
-            .map(|ids| ids.into_iter().map(i32::from).collect())
-            .unwrap_or_default(),
+        gpp_sid: gpp_sid.unwrap_or_default(),
         ext: ext.to_ext(),
     })
 }
@@ -960,6 +972,8 @@ mod routing_metadata_tests {
                 providers: BTreeMap::from([(
                     provider_id.clone(),
                     ProviderConfig {
+                        allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: profile.to_string(),
                         endpoint: if profile == "aps" {
@@ -981,6 +995,7 @@ mod routing_metadata_tests {
                 )]),
                 mediator: None,
                 request_signing: None,
+                mtls_slot: Default::default(),
             })
             .expect("should compile profile plan");
             let inbound = http::Request::new(edgezero_core::body::Body::empty());
