@@ -9,54 +9,55 @@ use edgezero_adapter_fastly::request::{
 };
 use edgezero_core::app::Hooks as _;
 use edgezero_core::error::EdgeError;
-use edgezero_core::http::{Extensions, Request as HttpRequest, Response as HttpResponse};
+#[cfg(test)]
+use edgezero_core::http::Request as HttpRequest;
+use edgezero_core::http::{Extensions, Response as HttpResponse};
 use edgezero_core::logging::ManagedLoggerError;
 use edgezero_core::time::MonotonicClock;
 use fastly::http::Method as FastlyMethod;
 use fastly::{Request as FastlyRequest, Response as FastlyResponse};
 
 use trusted_server_core::cache_policy::{EdgeCacheHeader, cache_control_headers_have_directive};
-use trusted_server_core::constants::HEADER_X_TS_VERSION;
-use trusted_server_core::ec::checked_current_timestamp;
-use trusted_server_core::ec::coordinator::IdentityCoordinator as _;
-use trusted_server_core::ec::device::DeviceSignals;
-use trusted_server_core::ec::eid_types::UnixSeconds;
-use trusted_server_core::ec::finalize::{FinalizeRequest, ec_finalize_response};
-use trusted_server_core::ec::kv::KvIdentityGraph;
+#[cfg(test)]
 use trusted_server_core::ec::page_load::NavigationPermit;
-use trusted_server_core::ec::registry::PartnerRegistry;
 use trusted_server_core::forwarder::ForwarderPreparation;
 use trusted_server_core::geo::GeoInfo;
+use trusted_server_core::health::{
+    OperationalResponse, Probe, StartupState, classify_probe, probe_response,
+    startup_unavailable_response,
+};
 use trusted_server_core::integrations::RequestFilterEffects;
 use trusted_server_core::platform::ClientInfo;
 use trusted_server_core::proxy::AssetProxyCachePolicy;
 use trusted_server_core::response_privacy::TerminalPrivateResponse;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceTerminalResponse, is_trace_path};
-use trusted_server_core::version_header::git_version_header_value;
 
 mod app;
 mod compat;
 #[cfg(test)]
 mod deadline_network;
 mod delivery;
-mod ec_kv;
+mod ec_record_store;
 mod esi_assembly;
+#[cfg(test)]
+mod identity_conformance;
 mod management_api;
 mod middleware;
 mod platform;
 mod post_delivery;
+#[cfg(test)]
+mod proxy_policy_runtime;
 mod rate_limiter;
 mod sandbox;
 mod template_cache;
 mod tinybird;
 
 use crate::app::{
-    AppState, EcFinalizeState, IdentityLookups, NavigationLookups, RuntimeStoreConfig,
-    TrustedServerApp, assemble_app, load_settings_from_config_store, take_navigation_lookups,
+    AppState, EcFinalizeState, RuntimeStoreConfig, TrustedServerApp, assemble_app,
+    load_settings_from_config_store,
 };
 use crate::delivery::handle_delivery;
-use crate::ec_kv::FastlyEcKvStore;
 use crate::middleware::{
     HEADER_X_TS_FINALIZED, apply_finalize_headers, per_request_synthesized_headers,
     resolve_geo_for_response,
@@ -74,16 +75,28 @@ use crate::tinybird::TelemetryQueue;
 use crate::sandbox::RetirementCounters;
 
 fn health_response(req: &FastlyRequest) -> Option<FastlyResponse> {
-    if req.get_method() == FastlyMethod::GET && req.get_path() == "/health" {
-        let mut response = FastlyResponse::from_status(200).with_body_text_plain("ok");
-        // Compiled-in constant: keeps the probe free of settings and app construction.
-        if let Some(version) = git_version_header_value() {
-            response.set_header(HEADER_X_TS_VERSION, version);
-        }
-        return Some(response);
-    }
+    (classify_probe(req.get_method(), req.get_path()) == Some(Probe::Liveness)).then(|| {
+        native_operational_response(&probe_response(
+            req.get_method(),
+            Probe::Liveness,
+            StartupState::Ready,
+        ))
+    })
+}
 
-    None
+/// Converts a fixed operational response into the SDK response that sends it natively.
+///
+/// Operational responses never reach `EdgeZero`'s egress, so their contract
+/// headers and fixed body bytes are copied as they are. They never stream.
+fn native_operational_response(response: &HttpResponse) -> FastlyResponse {
+    let mut native = FastlyResponse::from_status(response.status().as_u16());
+    for (name, value) in response.headers() {
+        native.append_header(name.as_str(), value.as_bytes());
+    }
+    if let Some(body) = response.body().as_bytes().filter(|body| !body.is_empty()) {
+        native.set_body(body.to_vec());
+    }
+    native
 }
 
 /// Entry point for the Fastly Compute program.
@@ -193,6 +206,8 @@ fn serve_loop(_limits: crate::sandbox::SandboxLimits, _startup: StartupDiagnosti
 /// the sandbox's retained app and sent through `EdgeZero`, which owns the
 /// response; [`handle_delivery`] then decides whether anything is left to do,
 /// and [`log_outbound_observation`] logs the request's backend registrations.
+/// Readiness, and a failed assembly on a publisher fallback method, are
+/// answered natively by [`initialize_dispatch`] instead.
 ///
 /// Every non-panicking path through this function must answer exactly once.
 /// In a reused sandbox the SDK refuses to wait for the next request until the
@@ -276,13 +291,20 @@ fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, startup: &mut Start
     // counters short-circuits, so none of those pays for construction.
     // `initialize` retains only success and returns the error unchanged, so a
     // transient config-store failure answers this request and the next
-    // callback retries assembly.
-    let assembled = sandbox.initialize(|| {
+    // callback retries assembly. Readiness and a failed assembly on a
+    // supported method answer with fixed operational responses instead.
+    let assembled = match initialize_dispatch(sandbox, req.get_method(), req.get_path(), || {
         assemble_app(
             load_settings_from_config_store(&RuntimeStoreConfig::logical()),
             &LogContext::new(ordinal, &request_id),
         )
-    });
+    }) {
+        ApplicationDispatch::Operational(response) => {
+            native_operational_response(&response).send_to_client();
+            return;
+        }
+        ApplicationDispatch::Ordinary(assembled) => assembled,
+    };
     let counters = SandboxCounters::capture(sandbox, ordinal, &request_id);
     match assembled.and_then(|()| retained_app(sandbox)) {
         Ok(retained) => serve(req, retained, &counters, trace_path),
@@ -357,32 +379,36 @@ fn serve(
         geo: request_geo.geo(),
         counters,
     };
-    // Identity lookups a navigation dispatches wait in a request-local slot
-    // until `finalize` collects them. Drop anything an earlier request on
-    // this sandbox left there, which cancels its requests.
-    drop(take_navigation_lookups());
-    let delivery = send_request_with_registries_and_hooks(
-        &retained.app,
-        TrustedServerApp::stores(),
-        req,
-        prepare,
-        |response: &mut HttpResponse| finalize_response(response, &inputs),
-    );
+    let delivery = with_finalization(&inputs, |finalize| {
+        send_request_with_registries_and_hooks(
+            &retained.app,
+            TrustedServerApp::stores(),
+            req,
+            prepare,
+            finalize,
+        )
+    });
     handle_delivery(delivery, counters, |finalized| {
         run_post_delivery(finalized, &queue, settings, &counters.log_context());
     });
-    // A detached response never reaches `finalize`; release its lookups now.
-    drop(take_navigation_lookups());
+}
+
+/// Supplies the production finalization callback to a request lifecycle.
+fn with_finalization<T>(
+    inputs: &FinalizeInputs<'_>,
+    send: impl FnOnce(&mut dyn FnMut(&mut HttpResponse) -> Option<FinalizeState>) -> T,
+) -> T {
+    send(&mut |response| finalize_response(response, inputs))
 }
 
 /// What the native work reads from the SDK client request before `EdgeZero` converts it.
 ///
 /// Only the client request exposes the trusted forwarder, the resolved client
-/// IP, TLS metadata, and device signals.
+/// IP and TLS metadata. EC device signals read JA4 from `EdgeZero`'s request
+/// ingress instead.
 struct ClientRequestValues {
     forwarder: ForwarderPreparation,
     client_info: ClientInfo,
-    device_signals: Option<DeviceSignals>,
     /// The geo lookup for `client_info`'s client IP.
     request_geo: RequestGeo,
 }
@@ -390,8 +416,7 @@ struct ClientRequestValues {
 impl ClientRequestValues {
     /// Reads the client request's values and sanitizes `req` for dispatch.
     ///
-    /// A trace path keeps its forwarded and TLS headers, and reads no device
-    /// signals.
+    /// A trace path keeps its forwarded and TLS headers.
     fn read(req: &mut FastlyRequest, settings: &Settings, trace_path: bool) -> Self {
         let trusted_client_ip = settings.trusted_client_ip.as_ref();
 
@@ -438,9 +463,8 @@ impl ClientRequestValues {
 
         // These accessors only return real values on the client request, so they
         // are read here and carried in the request extensions for
-        // build_per_request_services and EC bot classification.
+        // build_per_request_services.
         let client_info = client_info_from_request(req, resolved_client_ip);
-        let device_signals = (!trace_path).then(|| derive_device_signals(req));
         // The request's one geo lookup, for the resolved client IP. The
         // synthesized headers, `finalize`, the finalize middleware, the trace
         // metadata and the per-request services all read it.
@@ -448,7 +472,6 @@ impl ClientRequestValues {
         Self {
             forwarder,
             client_info,
-            device_signals,
             request_geo,
         }
     }
@@ -456,9 +479,6 @@ impl ClientRequestValues {
     /// Moves the values into `extensions`, with `queue` and the request's synthesized headers.
     fn prepare(self, extensions: &mut Extensions, settings: &Settings, queue: &TelemetryQueue) {
         extensions.insert(self.forwarder);
-        if let Some(device_signals) = self.device_signals {
-            extensions.insert(device_signals);
-        }
         extensions.insert(self.client_info);
         extensions.insert(queue.clone());
         extensions.insert(per_request_synthesized_headers(
@@ -471,8 +491,8 @@ impl ClientRequestValues {
 
 /// What the `finalize` step reads besides the routed response.
 struct FinalizeInputs<'a> {
-    /// The retained application state; its settings, partner registry and
-    /// identity coordinators.
+    /// The retained application state; its settings and the identity app
+    /// with its partner registry and identity coordinators.
     state: &'a AppState,
     /// The geo lookup the entry point ran once for this request.
     geo: Option<&'a GeoInfo>,
@@ -486,8 +506,8 @@ struct FinalizeInputs<'a> {
 /// response is returned untouched. Otherwise it applies the finalize headers
 /// unless the middleware already did, the asset cache policy, EC
 /// finalization, the terminal privacy effects, and, with metrics enabled, the
-/// sandbox counters. EC finalization first collects the identity lookups the
-/// navigation dispatched.
+/// sandbox counters. The handler has already collected the navigation's
+/// page-phase identity lookups into the EC context.
 ///
 /// Returns the inputs post-delivery work needs, pull sync and after-response
 /// lookups, or `None` when the response carries no EC state.
@@ -496,22 +516,22 @@ fn finalize_response(
     inputs: &FinalizeInputs<'_>,
 ) -> Option<FinalizeState> {
     let settings = inputs.state.settings.as_ref();
-    // Identity lookups this request dispatched, taken whatever the response
-    // so none outlives it.
-    let NavigationLookups {
-        page: identity,
-        after_response,
-    } = take_navigation_lookups();
-    // Trace responses keep their exact hardened headers; no finalizer touches them.
+    // Trace and operational responses keep their exact hardened headers; no
+    // finalizer touches them.
     if response
         .extensions()
         .get::<TraceTerminalResponse>()
         .is_some()
+        || response.extensions().get::<OperationalResponse>().is_some()
     {
         return None;
     }
 
-    let ec_state = response.extensions_mut().remove::<EcFinalizeState>();
+    let finalized_ec_route = response.extensions_mut().remove::<app::FinalizedEcRoute>();
+    let needs_identity_finalization = finalized_ec_route.is_none();
+    let ec_state = finalized_ec_route
+        .map(|state| state.0)
+        .or_else(|| response.extensions_mut().remove::<EcFinalizeState>());
     let asset_cache_policy = response.extensions_mut().remove::<AssetProxyCachePolicy>();
     let request_filter_effects = response.extensions_mut().remove::<RequestFilterEffects>();
 
@@ -524,30 +544,73 @@ fn finalize_response(
         policy.apply_after_route_finalization(response, EdgeCacheHeader::SurrogateControl);
     }
 
+    if let Some(effects) = request_filter_effects.as_ref() {
+        effects.apply_to_response(response);
+    }
+
     let state = ec_state.map(|mut ec_state| {
         // `EdgeZero` calls `finalize` synchronously after its dispatch executor
         // has returned, and Fastly's KV SDK completes I/O through blocking
         // hostcalls. Keep this bridge here, never in native or worker executors.
-        // Identity lookups are collected inside it, so their wait never nests
-        // in the router's executor.
-        let partner_registry = futures::executor::block_on(apply_edgezero_ec_finalize(
-            inputs.state,
-            &mut ec_state,
-            identity,
-            response,
-        ));
+        // The navigation's page-phase identity lookups were already collected
+        // by the handler into the EC context.
+        if needs_identity_finalization {
+            futures::executor::block_on(apply_edgezero_ec_finalize(
+                inputs.state,
+                &mut ec_state,
+                response,
+            ));
+        }
+        let after_response = ec_state.after_response.take();
         FinalizeState {
-            partner_registry,
+            identity: Arc::clone(&inputs.state.identity),
             ec_state,
             after_response,
         }
     });
 
-    apply_terminal_response_effects(response, request_filter_effects.as_ref());
+    apply_terminal_response_effects(response);
     if metrics_enabled(settings) {
         attach_sandbox_counters(response, inputs.counters);
     }
     state
+}
+
+/// What the entry point does with a request once initialization has run.
+enum ApplicationDispatch {
+    /// A fixed operational response, sent natively without the application.
+    Operational(HttpResponse),
+    /// Ordinary handling, with the initialization result.
+    Ordinary(Result<(), EdgeError>),
+}
+
+/// Initializes the sandbox's application, then answers readiness and failed startup locally.
+///
+/// `GET` and `HEAD` `/ready` report whether this sandbox now retains an
+/// application and never dispatch. A failed initialization answers every
+/// publisher fallback method with the fixed unavailable response, whatever the
+/// error's status; other methods keep `EdgeZero`'s assembly-error response.
+/// `initialize` still discards the failure, so the next callback retries.
+fn initialize_dispatch(
+    sandbox: &mut Sandbox,
+    method: &edgezero_core::http::Method,
+    path: &str,
+    build: impl FnOnce() -> Result<RetainedApp, EdgeError>,
+) -> ApplicationDispatch {
+    let readiness = classify_probe(method, path) == Some(Probe::Readiness);
+    match sandbox.initialize(build) {
+        Ok(()) if readiness => ApplicationDispatch::Operational(probe_response(
+            method,
+            Probe::Readiness,
+            StartupState::Ready,
+        )),
+        Err(_) if readiness || app::publisher_fallback_methods().contains(method) => {
+            // Assembly logs the actionable cause before mapping its public error.
+            // Avoid a second, less informative diagnostic here.
+            ApplicationDispatch::Operational(startup_unavailable_response(method))
+        }
+        assembled => ApplicationDispatch::Ordinary(assembled),
+    }
 }
 
 /// Builds the counters snapshot response.
@@ -659,76 +722,35 @@ fn take_finalize_sentinel(response: &mut HttpResponse) -> bool {
         .is_some()
 }
 
-/// Runs EC finalization for a routed response and returns the partner registry.
+/// Runs EC finalization for a routed response with the identity app's partner
+/// registry and record store.
 ///
-/// Collects `identity` lookups first, unless the response is a redirect,
-/// whose navigation writes nothing. The caller drives this future with the
-/// one `block_on` outside the router's executor.
+/// The navigation's page-phase lookup results are already on the EC context.
+/// The caller drives this future with the one `block_on` outside the
+/// router's executor.
 async fn apply_edgezero_ec_finalize(
     state: &AppState,
     ec_state: &mut EcFinalizeState,
-    identity: Option<IdentityLookups>,
     response: &mut HttpResponse,
-) -> Arc<PartnerRegistry> {
-    let settings = state.settings.as_ref();
-    // A redirect skips the write, so do not wait for lookups it would discard.
-    let identity = identity.filter(|_| {
-        let redirect = NavigationPermit::is_redirect(response.status());
-        if redirect {
-            log::debug!("Identity lookups dropped: redirect response skips the write");
-        }
-        !redirect
-    });
-    if let Some(IdentityLookups {
-        coordinator,
-        transport,
-        pending,
-    }) = identity
-    {
-        let results = coordinator.collect(&transport, pending).await;
-        ec_state.ec_context.set_lookup_results(results);
-    }
-    let partner_registry = state.partner_registry();
-    let finalize_kv_graph = if ec_state.use_finalize_kv {
-        maybe_identity_graph(settings)
-    } else {
-        None
-    };
-    // Only a navigation with an eligible response uses the request time, so
-    // other responses never read the clock or log its failure.
-    let now = (ec_state.ec_context.has_navigation_permit()
-        && !NavigationPermit::is_redirect(response.status()))
-    .then(checked_current_timestamp)
-    .flatten()
-    .map(UnixSeconds::new);
-    ec_finalize_response(
-        settings,
-        &mut ec_state.ec_context,
-        finalize_kv_graph.as_ref(),
-        &partner_registry,
-        &FinalizeRequest {
-            eids_cookie: ec_state.eids_cookie.as_deref(),
-            sharedid_cookie: ec_state.sharedid_cookie.as_deref(),
-            now,
-        },
-        response,
-    )
-    .await;
-    partner_registry
+) {
+    let identity_app = &state.identity;
+    identity_app
+        .finalize(
+            &mut ec_state.ec_context,
+            ec_state.eids_cookie.as_deref(),
+            &ec_state.sharedid,
+            ec_state.use_finalize_kv,
+            response,
+        )
+        .await;
 }
 
-/// Apply every late response mutation, then restore privacy invariants before headers commit.
-fn apply_terminal_response_effects(
-    response: &mut HttpResponse,
-    request_filter_effects: Option<&RequestFilterEffects>,
-) {
+/// Restores privacy after identity finalization and request-filter effects.
+fn apply_terminal_response_effects(response: &mut HttpResponse) {
     let must_remain_private = response
         .extensions()
         .get::<TerminalPrivateResponse>()
         .is_some();
-    if let Some(effects) = request_filter_effects {
-        effects.apply_to_response(response);
-    }
     if must_remain_private {
         trusted_server_core::response_privacy::enforce_private_no_store(response);
     }
@@ -788,54 +810,24 @@ fn build_ja4_debug_response(req: &FastlyRequest) -> FastlyResponse {
         .with_body(body)
 }
 
-pub(crate) fn maybe_identity_graph(settings: &Settings) -> Option<KvIdentityGraph> {
-    settings.ec.ec_store.as_ref().map(|store_name| {
-        KvIdentityGraph::new(FastlyEcKvStore::new(store_name)).with_ec_config(&settings.ec)
-    })
-}
-
-/// Constructs a `KvIdentityGraph` from settings, or returns an error if the
+/// Returns the identity graph held by the identity app, or an error if the
 /// `ec_store` config is not set.
 ///
 /// Only tests open the graph this way; request paths use
-/// [`maybe_identity_graph`].
+/// [`IdentityApp::identity_graph`](trusted_server_core::ec::app::IdentityApp::identity_graph).
 #[cfg(test)]
 pub(crate) fn require_identity_graph(
-    settings: &Settings,
-) -> Result<KvIdentityGraph, error_stack::Report<trusted_server_core::error::TrustedServerError>> {
-    let store_name = settings.ec.ec_store.as_deref().ok_or_else(|| {
+    identity: &trusted_server_core::ec::app::IdentityApp,
+) -> Result<
+    trusted_server_core::ec::kv::KvIdentityGraph,
+    error_stack::Report<trusted_server_core::error::TrustedServerError>,
+> {
+    identity.identity_graph().ok_or_else(|| {
         error_stack::Report::new(trusted_server_core::error::TrustedServerError::KvStore {
             store_name: "ec.ec_store".to_owned(),
             message: "ec.ec_store is not configured".to_owned(),
         })
-    })?;
-    Ok(KvIdentityGraph::new(FastlyEcKvStore::new(store_name)).with_ec_config(&settings.ec))
-}
-
-/// Extracts a named cookie value from the request's `Cookie` header.
-pub(crate) fn extract_cookie_value(req: &HttpRequest, name: &str) -> Option<String> {
-    let cookie_header = req.headers().get("cookie").and_then(|v| v.to_str().ok())?;
-    for pair in cookie_header.split(';') {
-        let pair = pair.trim();
-        if let Some((key, value)) = pair.split_once('=')
-            && key.trim() == name
-        {
-            return Some(value.trim().to_owned());
-        }
-    }
-    None
-}
-
-/// Derives device signals from TLS, H2, and UA request data.
-///
-/// All extraction is pure in-memory — no KV I/O. The Fastly SDK provides
-/// `get_tls_ja4()` and `get_client_h2_fingerprint()` on client requests.
-pub(crate) fn derive_device_signals(req: &FastlyRequest) -> DeviceSignals {
-    let ua = req.get_header_str("user-agent").unwrap_or("");
-    let ja4 = req.get_tls_ja4();
-    let h2_fp = req.get_client_h2_fingerprint();
-
-    DeviceSignals::derive(ua, ja4, h2_fp)
+    })
 }
 
 #[cfg(test)]
@@ -845,7 +837,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use base64::Engine as _;
-    use edgezero_adapter_fastly::request::FastlyService;
     use edgezero_core::app::App;
     use edgezero_core::body::Body as EdgeBody;
     use edgezero_core::context::RequestContext;
@@ -857,9 +848,11 @@ mod tests {
     };
     use edgezero_core::pre_dispatch::PreDispatchRequest;
     use edgezero_core::router::{PreDispatchHook, RouterService};
+    use error_stack::Report;
     use fastly::mime;
     use std::net::{IpAddr, Ipv4Addr};
 
+    use trusted_server_core::error::{TrustedServerError, startup_error};
     use trusted_server_core::integrations::HeaderMutation;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
@@ -1195,12 +1188,15 @@ mod tests {
             let req = FastlyRequest::get(url);
             let native = is_trace_path(req.get_path());
 
-            let _delivery = FastlyService::new(&app).run_request_with_hooks_for_test(
-                req,
-                |_req, _extensions| {},
-                |_| (),
-                committed,
-            );
+            let _delivery =
+                edgezero_adapter_fastly::request::run_request_with_registries_and_hooks_for_test(
+                    &app,
+                    TrustedServerApp::stores(),
+                    req,
+                    |_req, _extensions| {},
+                    |_| (),
+                    committed,
+                );
 
             // Admission may refuse an odd target before the hook runs, which
             // keeps it out of ordinary dispatch too.
@@ -1249,27 +1245,32 @@ mod tests {
                 counters: &counters,
             };
 
-            let delivery = FastlyService::new(&retained.app).run_request_with_hooks_for_test(
-                FastlyRequest::get("https://publisher.example.com/static/tsjs=tsjs-unified.min.js"),
-                |_req, extensions| {
-                    extensions.insert(ClientInfo::default());
-                    extensions.insert(RequestGeo::default());
-                },
-                |response: &mut HttpResponse| {
-                    statuses.push(response.status());
-                    finalize_response(response, &inputs)
-                },
-                |envelope| {
-                    if request == 0 {
-                        committed_then_failed(
-                            envelope,
-                            edgezero_adapter_fastly::delivery::DeliveryError::Transport,
-                        )
-                    } else {
-                        committed(envelope)
-                    }
-                },
-            );
+            let delivery =
+                edgezero_adapter_fastly::request::run_request_with_registries_and_hooks_for_test(
+                    &retained.app,
+                    TrustedServerApp::stores(),
+                    FastlyRequest::get(
+                        "https://publisher.example.com/static/tsjs=tsjs-unified.min.js",
+                    ),
+                    |_req, extensions| {
+                        extensions.insert(ClientInfo::default());
+                        extensions.insert(RequestGeo::default());
+                    },
+                    |response: &mut HttpResponse| {
+                        statuses.push(response.status());
+                        finalize_response(response, &inputs)
+                    },
+                    |envelope| {
+                        if request == 0 {
+                            committed_then_failed(
+                                envelope,
+                                edgezero_adapter_fastly::delivery::DeliveryError::Transport,
+                            )
+                        } else {
+                            committed(envelope)
+                        }
+                    },
+                );
             handle_delivery(delivery, &counters, |_state| post_delivery += 1);
         }
 
@@ -1320,16 +1321,19 @@ mod tests {
             ),
         ] {
             let capture = LogCapture::start();
-            let delivery = FastlyService::new(&retained.app).run_request_with_hooks_for_test(
-                request,
-                |_req, extensions| {
-                    extensions.insert(per_request_synthesized_headers(&settings, None));
-                    extensions.insert(ClientInfo::default());
-                    extensions.insert(RequestGeo::default());
-                },
-                |response: &mut HttpResponse| finalize_response(response, &inputs),
-                committed,
-            );
+            let delivery =
+                edgezero_adapter_fastly::request::run_request_with_registries_and_hooks_for_test(
+                    &retained.app,
+                    TrustedServerApp::stores(),
+                    request,
+                    |_req, extensions| {
+                        extensions.insert(per_request_synthesized_headers(&settings, None));
+                        extensions.insert(ClientInfo::default());
+                        extensions.insert(RequestGeo::default());
+                    },
+                    |response: &mut HttpResponse| finalize_response(response, &inputs),
+                    committed,
+                );
             handle_delivery(delivery, &counters, |_state| {});
 
             let skipped = capture
@@ -1448,14 +1452,87 @@ mod tests {
 
     fn sample_geo() -> GeoInfo {
         GeoInfo {
-            city: "San Francisco".to_owned(),
+            city: Some("San Francisco".to_owned()),
             country: "US".to_owned(),
-            continent: "NorthAmerica".to_owned(),
-            latitude: 37.7749,
-            longitude: -122.4194,
-            metro_code: 807,
+            continent: Some("NorthAmerica".to_owned()),
+            coordinates: Some(trusted_server_core::platform::GeoCoordinates {
+                latitude: 37.7749,
+                longitude: -122.4194,
+            }),
+            metro_code: Some(807),
             region: Some("CA".to_owned()),
             asn: None,
+        }
+    }
+
+    #[test]
+    fn finalize_preserves_filter_precedence_with_and_without_ec_state() {
+        let mut settings = test_settings();
+        settings.response_headers.insert(
+            "x-datadome-headers".to_owned(),
+            "operator-policy".to_owned(),
+        );
+        let state = app_state(&settings);
+        let geo = sample_geo();
+        let counters = counters();
+        let inputs = FinalizeInputs {
+            state: &state,
+            geo: Some(&geo),
+            counters: &counters,
+        };
+
+        for with_identity in [false, true] {
+            let mut response = response_builder()
+                .header("content-type", "text/html; charset=utf-8")
+                .body(EdgeBody::empty())
+                .expect("should build a document response");
+            if with_identity {
+                let ec_id = format!("{}.ABC123", "a".repeat(64));
+                let request = edgezero_core::http::request_builder()
+                    .method(Method::GET)
+                    .uri("https://publisher.example.com/article")
+                    .header("sec-fetch-dest", "document")
+                    .header("sec-fetch-mode", "navigate")
+                    .header("cookie", format!("ts-ec={ec_id}"))
+                    .header("sec-gpc", "1")
+                    .body(EdgeBody::empty())
+                    .expect("should build a returning navigation");
+                let mut context = trusted_server_core::ec::EcContext::read_from_request_with_geo(
+                    &settings,
+                    &request,
+                    &crate::tinybird::tests::test_services(&ScriptedHttpClient::forbidding()),
+                    Some(&geo),
+                )
+                .expect("should read the request identity");
+                context.set_navigation_permit(
+                    NavigationPermit::classify(&request)
+                        .expect("should classify the document navigation"),
+                );
+                response.extensions_mut().insert(EcFinalizeState {
+                    ec_context: context,
+                    use_finalize_kv: false,
+                    eids_cookie: None,
+                    sharedid: trusted_server_core::ec::sharedid::SharedIdRequest::default(),
+                    after_response: None,
+                });
+            }
+            response.extensions_mut().insert(RequestFilterEffects {
+                request_headers: Vec::new(),
+                response_headers: vec![HeaderMutation::set("x-datadome-headers", "filter-policy")],
+            });
+
+            let finalized = finalize_response(&mut response, &inputs);
+
+            assert_eq!(
+                finalized.is_some(),
+                with_identity,
+                "should transfer exactly the actual identity state"
+            );
+            assert_eq!(
+                response.headers()["x-datadome-headers"],
+                "filter-policy",
+                "should retain filter precedence with identity state={with_identity}"
+            );
         }
     }
 
@@ -1476,19 +1553,25 @@ mod tests {
         // A returning reader withdraws consent with GPC in a US state.
         let ec_id = format!("{}.ABC123", "a".repeat(64));
         let request = edgezero_core::http::request_builder()
+            .method(Method::GET)
             .uri("https://www.example.com/article")
+            .header("sec-fetch-dest", "document")
             .header("cookie", format!("ts-ec={ec_id}"))
             .header("sec-gpc", "1")
             .body(EdgeBody::empty())
             .expect("should build the reader request");
-        let ec_context = trusted_server_core::ec::EcContext::read_from_request_with_geo(
+        let mut ec_context = trusted_server_core::ec::EcContext::read_from_request_with_geo(
             &settings,
             &request,
             &crate::tinybird::tests::test_services(&ScriptedHttpClient::forbidding()),
             Some(&geo),
         )
         .expect("should read the EC context");
+        ec_context.set_navigation_permit(
+            NavigationPermit::classify(&request).expect("should classify the document navigation"),
+        );
         let mut page = response_builder()
+            .header("content-type", "text/html; charset=utf-8")
             .header("cache-control", "public, max-age=600")
             .body(EdgeBody::empty())
             .expect("should build the page response");
@@ -1496,7 +1579,8 @@ mod tests {
             ec_context,
             use_finalize_kv: false,
             eids_cookie: None,
-            sharedid_cookie: None,
+            sharedid: trusted_server_core::ec::sharedid::SharedIdRequest::default(),
+            after_response: None,
         });
 
         let state = finalize_response(&mut page, &inputs);
@@ -1525,8 +1609,8 @@ mod tests {
         );
         assert_eq!(
             page_header("cache-control").as_deref(),
-            Some("private, max-age=0"),
-            "should keep a cookie-bearing response out of shared caches"
+            Some("no-store, private"),
+            "should preserve terminal privacy for a core-generated identity expiry"
         );
 
         // An asset response keeps its protected cache policy and, being
@@ -1649,7 +1733,7 @@ mod tests {
                     HeaderValue::from_str(policy).expect("should encode cache policy"),
                 );
             }
-            apply_terminal_response_effects(&mut response, None);
+            apply_terminal_response_effects(&mut response);
             let original_headers = response.headers().clone();
 
             attach_sandbox_counters(&mut response, &counters);
@@ -1670,7 +1754,7 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build response");
         response.extensions_mut().insert(TerminalPrivateResponse);
-        apply_terminal_response_effects(&mut response, None);
+        apply_terminal_response_effects(&mut response);
 
         attach_sandbox_counters(&mut response, &counters);
 
@@ -1707,7 +1791,8 @@ mod tests {
             ],
         };
 
-        apply_terminal_response_effects(&mut response, Some(&effects));
+        effects.apply_to_response(&mut response);
+        apply_terminal_response_effects(&mut response);
 
         assert_eq!(
             response
@@ -1733,7 +1818,8 @@ mod tests {
             ],
         };
 
-        apply_terminal_response_effects(&mut response, Some(&effects));
+        effects.apply_to_response(&mut response);
+        apply_terminal_response_effects(&mut response);
 
         assert_eq!(
             response
@@ -1744,6 +1830,88 @@ mod tests {
         );
         assert!(response.headers().get("surrogate-control").is_none());
         assert!(response.headers().get("cdn-cache-control").is_none());
+    }
+
+    #[test]
+    fn fastly_graph_selection_selects_the_configured_record_store() {
+        fastly::init();
+        for storage in [
+            None,
+            Some(serde_json::json!({"store":"record_ec_fixture"})),
+            Some(serde_json::json!({"provider":"fastly","store":"record_ec_fixture"})),
+            Some(serde_json::json!({"provider":"records","store":"record_ec_fixture"})),
+        ] {
+            let mut settings = diagnostics_settings();
+            settings.ec.storage = storage
+                .map(|value| serde_json::from_value(value).expect("should parse record reference"));
+            if settings.ec.storage.is_none() {
+                settings.ec.ec_store = Some("record_ec_fixture".to_owned());
+            }
+            let store = crate::app::open_identity_record_store(&settings)
+                .expect("should open the selected record store")
+                .expect("should select a record store");
+            assert_eq!(
+                store.store_name(),
+                "record_ec_fixture",
+                "should open the store the settings select"
+            );
+        }
+        let mut settings = diagnostics_settings();
+        settings.ec.ec_store = None;
+        settings.ec.storage = None;
+        assert!(
+            crate::app::open_identity_record_store(&settings)
+                .expect("should accept settings without EC storage")
+                .is_none(),
+            "should open no store when none is selected"
+        );
+        // `ec_record_store` tests exercise the record lifecycle through the
+        // lazily opened store.
+    }
+
+    #[test]
+    fn late_filter_effects_cannot_make_a_turned_off_response_public() {
+        let mut response = trusted_server_core::http_util::endpoint_turned_off_response(
+            "/auction",
+            "auction.enabled",
+        );
+        let effects = RequestFilterEffects {
+            request_headers: Vec::new(),
+            response_headers: vec![
+                HeaderMutation::set("cache-control", "public, s-maxage=3600"),
+                HeaderMutation::set("surrogate-control", "max-age=3600"),
+                HeaderMutation::set("cdn-cache-control", "public, max-age=3600"),
+            ],
+        };
+
+        effects.apply_to_response(&mut response);
+        apply_terminal_response_effects(&mut response);
+
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, private"),
+            "should restore the turned-off cache policy after late filter effects"
+        );
+        assert!(
+            response.headers().get("surrogate-control").is_none(),
+            "should drop a late surrogate-control on a turned-off response"
+        );
+        assert!(
+            response.headers().get("cdn-cache-control").is_none(),
+            "should drop a late cdn-cache-control on a turned-off response"
+        );
+        let body = response
+            .into_body()
+            .into_bytes()
+            .expect("should keep the turned-off body buffered");
+        assert_eq!(
+            body.as_ref(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "should leave the turned-off body unchanged"
+        );
     }
 
     fn diagnostics_settings() -> Settings {
@@ -1814,7 +1982,8 @@ mod tests {
             ],
         };
 
-        apply_terminal_response_effects(&mut response, Some(&effects));
+        effects.apply_to_response(&mut response);
+        apply_terminal_response_effects(&mut response);
 
         assert!(
             response.headers().get("set-cookie").is_none(),
@@ -1843,7 +2012,7 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build response");
 
-        apply_terminal_response_effects(&mut response, None);
+        apply_terminal_response_effects(&mut response);
 
         assert_eq!(
             response
@@ -1875,12 +2044,14 @@ mod tests {
     fn entry_point_finalize_withholds_geo_from_401() {
         let settings = test_settings();
         let request_geo = GeoInfo {
-            city: "Springfield".to_owned(),
+            city: Some("Springfield".to_owned()),
             country: "US".to_owned(),
-            continent: "NorthAmerica".to_owned(),
-            latitude: 39.78,
-            longitude: -89.65,
-            metro_code: 648,
+            continent: Some("NorthAmerica".to_owned()),
+            coordinates: Some(trusted_server_core::platform::GeoCoordinates {
+                latitude: 39.78,
+                longitude: -89.65,
+            }),
+            metro_code: Some(648),
             region: Some("IL".to_owned()),
             asn: None,
         };
@@ -1957,6 +2128,174 @@ mod tests {
         assert!(
             body.contains("ch-platform: not sent"),
             "should include sec-ch-ua-platform fallback"
+        );
+    }
+
+    #[test]
+    fn native_head_health_is_local_and_uncacheable() {
+        let request = FastlyRequest::head("https://example.com/health?probe=1");
+        let mut response = health_response(&request).expect("should answer HEAD health locally");
+        assert_eq!(
+            response.get_status().as_u16(),
+            200,
+            "should report liveness"
+        );
+        assert_eq!(
+            response.get_header_str("cache-control"),
+            Some("no-store"),
+            "should prevent caching"
+        );
+        assert!(
+            response.get_header("x-ts-fastly-version").is_none(),
+            "should omit runtime version"
+        );
+        assert!(
+            response.take_body_bytes().is_empty(),
+            "should send no HEAD body"
+        );
+    }
+
+    #[test]
+    fn operational_responses_bypass_finalize_and_filter_effects() {
+        let mut settings = test_settings();
+        settings.response_headers.insert(
+            "Cache-Control".to_string(),
+            "public, max-age=3600".to_string(),
+        );
+        settings
+            .response_headers
+            .insert("Set-Cookie".to_string(), "fictional=value".to_string());
+        settings.debug.sandbox_metrics_enabled = true;
+        let state = app_state(&settings);
+        let counters = counters();
+        for mut response in [
+            probe_response(&Method::GET, Probe::Readiness, StartupState::Ready),
+            startup_unavailable_response(&Method::GET),
+        ] {
+            response.extensions_mut().insert(RequestFilterEffects {
+                request_headers: Vec::new(),
+                response_headers: vec![
+                    HeaderMutation::set("cache-control", "public"),
+                    HeaderMutation::append("set-cookie", "fictional=effect"),
+                ],
+            });
+            let headers = response.headers().clone();
+
+            let finalized = finalize_response(
+                &mut response,
+                &FinalizeInputs {
+                    state: &state,
+                    geo: None,
+                    counters: &counters,
+                },
+            );
+
+            assert!(finalized.is_none(), "should hand no EC state on");
+            assert_eq!(
+                response.headers(),
+                &headers,
+                "should preserve terminal operational headers"
+            );
+        }
+    }
+
+    /// A caught startup failure of the named kind, as `assemble_app` returns it.
+    fn startup_failure(kind: &str) -> EdgeError {
+        let error = match kind {
+            "configuration" => TrustedServerError::Configuration {
+                message: "fictional-startup-detail".to_string(),
+            },
+            "bad_request" => TrustedServerError::BadRequest {
+                message: "fictional-startup-detail".to_string(),
+            },
+            _ => TrustedServerError::KvStore {
+                store_name: "fictional-store".to_string(),
+                message: "fictional-startup-detail".to_string(),
+            },
+        };
+        startup_error(&Report::new(error).attach("fictional-attachment"))
+    }
+
+    #[test]
+    fn startup_failure_matrix_preserves_liveness_without_disclosure() {
+        for kind in ["configuration", "bad_request", "kv_store"] {
+            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                    let request = FastlyRequest::new(
+                        Method::from_bytes(method.as_bytes()).expect("should parse method"),
+                        format!("https://example.com{path}"),
+                    );
+                    let mut sandbox = crate::sandbox::Sandbox::default();
+                    let mut response = health_response(&request).unwrap_or_else(|| {
+                        match initialize_dispatch(
+                            &mut sandbox,
+                            request.get_method(),
+                            request.get_path(),
+                            || Err(startup_failure(kind)),
+                        ) {
+                            ApplicationDispatch::Operational(response) => {
+                                native_operational_response(&response)
+                            }
+                            ApplicationDispatch::Ordinary(_) => {
+                                panic!("should answer {method} {path} locally")
+                            }
+                        }
+                    });
+                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                    assert_eq!(
+                        response.get_status().as_u16(),
+                        if live { 200 } else { 503 },
+                        "should classify {method} {path}"
+                    );
+                    assert_eq!(
+                        response.get_header_str("cache-control"),
+                        Some("no-store"),
+                        "should prevent startup caching"
+                    );
+                    assert_eq!(
+                        response.get_header_str("content-type"),
+                        Some(if live {
+                            "text/plain"
+                        } else {
+                            "text/plain; charset=utf-8"
+                        }),
+                        "should preserve startup content type"
+                    );
+                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                        assert!(response.get_header(name).is_none(), "should omit {name}");
+                    }
+                    let expected: &[u8] = if method == "HEAD" {
+                        b""
+                    } else if live {
+                        b"ok"
+                    } else {
+                        b"Service Unavailable\n"
+                    };
+                    assert_eq!(
+                        response.take_body_bytes(),
+                        expected,
+                        "should emit exact safe body for {method} {path}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_startup_keeps_the_assembly_error_for_unsupported_methods() {
+        let mut sandbox = crate::sandbox::Sandbox::default();
+
+        let dispatch = initialize_dispatch(&mut sandbox, &Method::TRACE, "/", || {
+            Err(startup_failure("configuration"))
+        });
+
+        let ApplicationDispatch::Ordinary(Err(error)) = dispatch else {
+            panic!("should leave an unsupported method to the assembly-error response");
+        };
+        assert_eq!(
+            error.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "should keep the startup failure's own status"
         );
     }
 }

@@ -545,6 +545,7 @@ mod tests {
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: true,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(api_token.to_owned())),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: false,
@@ -1189,7 +1190,11 @@ mod tests {
     async fn handle_batch_sync_rejects_mappings_for_a_configured_provider_source() {
         let mut registry = test_registry();
         assert!(
-            registry.mark_provider_owned("ssp.example.com", None),
+            registry.mark_provider_owned(
+                "ssp.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
             "should mark the configured provider source"
         );
         let limiter = MockRateLimiter {

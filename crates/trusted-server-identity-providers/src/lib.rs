@@ -34,8 +34,8 @@ use trusted_server_core::ec::provider::{
     IdentityProvider, ProviderConfigError, ProviderKind as _, build_kind,
 };
 use trusted_server_core::ec::registry::{PartnerRegistry, pull_sync_provider_id};
+use trusted_server_core::ec::sharedid::SharedIdStorage;
 use trusted_server_core::error::TrustedServerError;
-use trusted_server_core::integrations::prebid::{PrebidIntegrationConfig, PrebidUserIdStorageType};
 use trusted_server_core::settings::{
     CollectTiming, Ec, IdentityProviderConfig, ProviderSecrets, Settings,
 };
@@ -96,13 +96,21 @@ fn excludes_where_gdpr_applies(kind: &str, source: &str) -> bool {
     }
 }
 
+/// Whether a provider of `kind` writes stable UIDs: IDs the publisher owns,
+/// which no vendor rotates or expires. Their sources keep a UID for 365 days
+/// unless the partner sets `uid_lifetime_days`.
+fn writes_stable_uids(kind: &str) -> bool {
+    kind == sharedid::SharedId::KIND
+}
+
 /// Builds the partner registry, marking the sources claimed by enabled
 /// configured providers as provider-owned. A pull-sync partner's source is
 /// not marked, so browser ingest and batch sync still fill it.
 ///
 /// The sources any configured provider, enabled or disabled, excludes where
 /// GDPR applies are marked too, so the UIDs already stored for them are
-/// withheld from egress for a GDPR visitor.
+/// withheld from egress for a GDPR visitor. The sources of an enabled
+/// provider whose kind writes stable UIDs are marked stable.
 ///
 /// # Errors
 ///
@@ -114,6 +122,9 @@ pub fn partner_registry(ec: &Ec) -> Result<PartnerRegistry, Report<TrustedServer
         for source in &provider.sources {
             if excludes_where_gdpr_applies(provider.kind(), source) {
                 registry.exclude_where_gdpr_applies(source);
+            }
+            if provider.enabled && writes_stable_uids(provider.kind()) {
+                registry.mark_stable_uids(source);
             }
         }
     }
@@ -263,55 +274,54 @@ pub fn validate_providers(settings: &Settings) -> Result<(), Report<ProviderConf
     Ok(())
 }
 
-/// Prebid `userSync.userIds` names of the `SharedID` module.
-const PREBID_SHAREDID_NAMES: [&str; 2] = ["sharedId", "pubCommonId"];
-
-/// The cookie Prebid's `SharedID` module stores its ID in, as configured in
-/// `integrations.prebid.managed_user_ids[].storage.name`.
+/// Applies Prebid's `SharedID` storage to a `sharedid` provider.
 ///
-/// `None` when Prebid is not configured, manages no `SharedID` module, or
-/// keeps it in local storage.
-fn prebid_sharedid_cookie(settings: &Settings) -> Option<String> {
-    let prebid = match settings.integration_config::<PrebidIntegrationConfig>("prebid") {
-        Ok(prebid) => prebid?,
-        Err(report) => {
-            log::warn!("Identity providers: Prebid config unreadable: {report}");
-            return None;
-        }
-    };
-    prebid
-        .managed_user_ids
-        .into_iter()
-        .filter(|entry| {
-            PREBID_SHAREDID_NAMES
-                .iter()
-                .any(|name| entry.name.eq_ignore_ascii_case(name))
-        })
-        .find_map(|entry| entry.storage)
-        .filter(|storage| storage.storage_type == PrebidUserIdStorageType::Cookie)
-        .map(|storage| storage.name)
-}
-
-/// Fills a `sharedid` provider's `cookie_names` with the cookie Prebid's
-/// `SharedID` module is configured to use, unless the provider sets its own.
+/// When Prebid stores the `SharedID` in a cookie, fills `cookie_names` with
+/// that cookie and turns `generate` on, unless the provider sets either
+/// itself: the server creates a `SharedID` for a reader who has none and
+/// writes it back to the cookie. When Prebid keeps the `SharedID` in local
+/// storage only, turns `generate` off: Prebid never reads a server-made ID
+/// there, so generating one would split the reader's identity.
 fn with_prebid_sharedid_cookie<'config>(
     config: &'config IdentityProviderConfig,
     settings: &Settings,
 ) -> Cow<'config, IdentityProviderConfig> {
-    if config.kind() != sharedid::SharedId::KIND
-        || config.settings.contains_key(sharedid::COOKIE_NAMES_SETTING)
-    {
+    if config.kind() != sharedid::SharedId::KIND {
         return Cow::Borrowed(config);
     }
-    let Some(cookie) = prebid_sharedid_cookie(settings) else {
-        return Cow::Borrowed(config);
-    };
-    let mut config = config.clone();
-    config.settings.insert(
-        sharedid::COOKIE_NAMES_SETTING.to_owned(),
-        serde_json::Value::from(vec![cookie]),
-    );
-    Cow::Owned(config)
+    match settings.sharedid_storage() {
+        SharedIdStorage::Cookie { name: cookie, .. }
+            if !config.settings.contains_key(sharedid::COOKIE_NAMES_SETTING)
+                || !config.settings.contains_key(sharedid::GENERATE_SETTING) =>
+        {
+            let mut config = config.clone();
+            config
+                .settings
+                .entry(sharedid::COOKIE_NAMES_SETTING)
+                .or_insert_with(|| serde_json::Value::from(vec![cookie]));
+            config
+                .settings
+                .entry(sharedid::GENERATE_SETTING)
+                .or_insert(serde_json::Value::Bool(true));
+            Cow::Owned(config)
+        }
+        SharedIdStorage::LocalStorageOnly
+            if config.settings.get(sharedid::GENERATE_SETTING)
+                == Some(&serde_json::Value::Bool(true)) =>
+        {
+            log::warn!(
+                "Identity providers: `{}` does not generate SharedID because Prebid keeps it in local storage",
+                config.id
+            );
+            let mut config = config.clone();
+            config.settings.insert(
+                sharedid::GENERATE_SETTING.to_owned(),
+                serde_json::Value::Bool(false),
+            );
+            Cow::Owned(config)
+        }
+        _ => Cow::Borrowed(config),
+    }
 }
 
 fn build_phase_coordinator(
@@ -348,6 +358,36 @@ fn build_phase_coordinator(
         .map(Some)
 }
 
+/// Builds provider coordinators shared by serving adapters.
+///
+/// # Errors
+///
+/// Returns a configuration error when an enabled provider cannot be constructed.
+pub fn identity_providers(
+    settings: &Settings,
+) -> Result<trusted_server_core::ec::app::IdentityProviders, Report<TrustedServerError>> {
+    let partners = Arc::new(partner_registry(&settings.ec)?);
+    let page = build_coordinator_with(settings, Arc::clone(&partners))
+        .map_err(|error| {
+            error.change_context(TrustedServerError::Configuration {
+                message: "identity provider configuration is invalid".to_owned(),
+            })
+        })?
+        .map(Arc::new);
+    let after_response = build_after_response_coordinator(settings, Arc::clone(&partners))
+        .map_err(|error| {
+            error.change_context(TrustedServerError::Configuration {
+                message: "identity provider configuration is invalid".to_owned(),
+            })
+        })?
+        .map(Arc::new);
+    Ok(trusted_server_core::ec::app::IdentityProviders {
+        partners,
+        page,
+        after_response,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -355,8 +395,407 @@ mod tests {
     use super::*;
     use std::num::NonZeroU32;
 
+    use std::num::NonZeroU16;
     use trusted_server_core::ec::provider::validate_enabled_configs;
+    use trusted_server_core::ec::provider_defaults::{KindDefaults, defaults_for};
     use trusted_server_core::settings::IdentityProviderConfig;
+
+    const SETTINGS_BASE: &str = r#"
+        [[handlers]]
+        path = "^/_ts/admin"
+        username = "admin"
+        password = "example-admin-password"
+
+        [publisher]
+        domain = "www.example.com"
+        cookie_domain = ".example.com"
+        origin_url = "https://origin.example.com"
+        proxy_secret = "example-proxy-secret"
+
+        [ec]
+        passphrase = "example-passphrase-32-bytes-minimum"
+    "#;
+
+    fn settings_with(ec_tables: &str) -> Settings {
+        Settings::from_toml(&format!("{SETTINGS_BASE}\n{ec_tables}"))
+            .expect("should parse test settings")
+    }
+
+    fn kind_defaults(kind: &str) -> &'static KindDefaults {
+        defaults_for(kind).expect("should have defaults for the kind")
+    }
+
+    const SHORT_FORM: &str = r#"
+        [[ec.identity_providers]]
+        kind = "sharedid"
+
+        [[ec.identity_providers]]
+        kind = "id5"
+        [ec.identity_providers.settings]
+        partner_id = 1234
+
+        [[ec.identity_providers]]
+        kind = "criteo"
+    "#;
+
+    /// The long form of [`SHORT_FORM`], written out from the defaults table.
+    fn long_form() -> String {
+        let mut toml = String::new();
+        for kind in ["sharedid", "id5", "criteo"] {
+            let defaults = kind_defaults(kind);
+            for source in defaults.sources {
+                toml.push_str(&format!(
+                    "[[ec.partners]]\nname = {:?}\nsource_domain = {source:?}\nopenrtb_atype = {}\nbidstream_enabled = true\n\n",
+                    defaults.partner_name, defaults.openrtb_atype
+                ));
+            }
+        }
+        for kind in ["sharedid", "id5", "criteo"] {
+            let defaults = kind_defaults(kind);
+            toml.push_str(&format!(
+                "[[ec.identity_providers]]\nid = {kind:?}\nkind = {kind:?}\nallowed_domains = {:?}\nsources = {:?}\n",
+                defaults.allowed_domains, defaults.sources
+            ));
+            if let Some(endpoint) = defaults.endpoint {
+                toml.push_str(&format!("endpoint = {endpoint:?}\n"));
+            }
+            if let Some(id) = defaults.tcf_vendor_id {
+                toml.push_str(&format!("tcf_vendor_id = {id}\n"));
+            }
+            if kind == "id5" {
+                toml.push_str("[ec.identity_providers.settings]\npartner_id = 1234\n");
+            }
+            toml.push('\n');
+        }
+        toml
+    }
+
+    fn provider_summary(ec: &Ec) -> Vec<serde_json::Value> {
+        ec.identity_providers
+            .iter()
+            .map(|config| {
+                json!({
+                    "id": config.id,
+                    "kind": config.kind(),
+                    "enabled": config.enabled,
+                    "endpoint": config.endpoint,
+                    "allowed_domains": config.allowed_domains,
+                    "sources": config.sources,
+                    "tcf_vendor_id": config.tcf_vendor_id,
+                })
+            })
+            .collect()
+    }
+
+    fn partner_summary(ec: &Ec) -> Vec<serde_json::Value> {
+        let mut partners = ec
+            .partners
+            .iter()
+            .map(|partner| {
+                json!({
+                    "name": partner.name,
+                    "source_domain": partner.source_domain,
+                    "openrtb_atype": partner.openrtb_atype,
+                    "bidstream_enabled": partner.bidstream_enabled,
+                })
+            })
+            .collect::<Vec<_>>();
+        partners.sort_by_key(|partner| partner["source_domain"].to_string());
+        partners
+    }
+
+    #[test]
+    fn short_form_resolves_like_the_long_form() {
+        let short = settings_with(SHORT_FORM);
+        let long = settings_with(&long_form());
+
+        assert_eq!(
+            provider_summary(&short.ec),
+            provider_summary(&long.ec),
+            "should resolve to the same providers"
+        );
+        assert_eq!(
+            partner_summary(&short.ec),
+            partner_summary(&long.ec),
+            "should generate the same partner entries"
+        );
+        validate_providers(&short).expect("should validate the short form");
+        assert!(
+            build_coordinator(&short)
+                .expect("should build the coordinator")
+                .is_some(),
+            "should run the listed kinds"
+        );
+    }
+
+    #[test]
+    fn short_form_round_trips_through_serialization() {
+        let short = settings_with(SHORT_FORM);
+        let json = serde_json::to_value(&short.ec).expect("should serialize ec");
+        let mut reparsed: Ec = serde_json::from_value(json).expect("should parse ec");
+        reparsed.apply_provider_defaults();
+
+        assert_eq!(
+            partner_summary(&reparsed),
+            partner_summary(&short.ec),
+            "should not generate partners twice"
+        );
+    }
+
+    #[test]
+    fn bare_liveramp_entry_reads_its_envelope_under_liveramp_com() {
+        let settings = settings_with("[[ec.identity_providers]]\nkind = \"liveramp\"\n");
+
+        validate_providers(&settings).expect("should validate a bare liveramp entry");
+        assert_eq!(
+            provider_summary(&settings.ec),
+            vec![json!({
+                "id": "liveramp",
+                "kind": "liveramp",
+                "enabled": true,
+                "endpoint": null,
+                "allowed_domains": [],
+                "sources": ["liveramp.com"],
+                "tcf_vendor_id": 97,
+            })],
+            "should default the source and vendor and leave the envelope lookup off"
+        );
+        assert_eq!(
+            partner_summary(&settings.ec),
+            vec![json!({
+                "name": "LiveRamp",
+                "source_domain": "liveramp.com",
+                "openrtb_atype": 3,
+                "bidstream_enabled": true,
+            })],
+            "should generate the liveramp.com partner"
+        );
+        assert!(
+            build_coordinator(&settings)
+                .expect("should build the coordinator")
+                .is_some(),
+            "should run the bare liveramp entry"
+        );
+    }
+
+    #[test]
+    fn unlisted_kinds_do_not_run() {
+        let settings = settings_with(
+            r#"
+            [[ec.identity_providers]]
+            kind = "criteo"
+            "#,
+        );
+
+        let ids = settings
+            .ec
+            .identity_providers
+            .iter()
+            .map(|config| config.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["criteo"], "should list only the written kind");
+        assert_eq!(
+            settings.ec.partners.len(),
+            kind_defaults("criteo").sources.len(),
+            "should generate partners only for the listed kind"
+        );
+    }
+
+    #[test]
+    fn written_values_win_over_defaults() {
+        let settings = settings_with(
+            r#"
+            [[ec.partners]]
+            name = "Criteo written"
+            source_domain = "criteo.example.com"
+            bidstream_enabled = false
+
+            [[ec.partners]]
+            name = "ID5 written"
+            source_domain = "id5.example.com"
+            bidstream_enabled = true
+
+            [[ec.identity_providers]]
+            kind = "criteo"
+            sources = ["criteo.example.com"]
+            tcf_vendor_id = 9999
+
+            [[ec.identity_providers]]
+            id = "id5-custom"
+            kind = "id5"
+            endpoint = "https://id5.example.com/gs/v2"
+            allowed_domains = ["id5.example.com"]
+            sources = ["id5.example.com"]
+            [ec.identity_providers.settings]
+            partner_id = 1234
+
+            [[ec.identity_providers]]
+            kind = "sharedid"
+            enabled = false
+            "#,
+        );
+
+        let criteo = &settings.ec.identity_providers[0];
+        assert_eq!(
+            criteo.sources,
+            ["criteo.example.com"],
+            "should keep written sources"
+        );
+        assert_eq!(
+            criteo.tcf_vendor_id.map(NonZeroU16::get),
+            Some(9999),
+            "should keep written vendor ID"
+        );
+        let id5 = &settings.ec.identity_providers[1];
+        assert_eq!(id5.id, "id5-custom", "should keep written id");
+        assert_eq!(
+            id5.endpoint.as_deref(),
+            Some("https://id5.example.com/gs/v2"),
+            "should keep written endpoint"
+        );
+        assert_eq!(
+            id5.tcf_vendor_id,
+            kind_defaults("id5").tcf_vendor_id(),
+            "should default the unwritten vendor ID"
+        );
+        assert_eq!(
+            partner_summary(&settings.ec),
+            [
+                json!({ "name": "Criteo written", "source_domain": "criteo.example.com", "openrtb_atype": 3, "bidstream_enabled": false }),
+                json!({ "name": "ID5 written", "source_domain": "id5.example.com", "openrtb_atype": 3, "bidstream_enabled": true }),
+            ],
+            "should generate no partner for written sources or a disabled kind"
+        );
+        validate_providers(&settings).expect("should validate");
+        let enabled = settings
+            .ec
+            .identity_providers
+            .iter()
+            .filter(|config| config.enabled)
+            .map(|config| config.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            enabled,
+            ["criteo", "id5-custom"],
+            "should switch off the disabled kind"
+        );
+    }
+
+    #[test]
+    fn written_partner_replaces_the_generated_one() {
+        let settings = settings_with(&format!(
+            r#"
+            [[ec.partners]]
+            name = "Criteo written"
+            source_domain = {:?}
+            bidstream_enabled = false
+
+            [[ec.identity_providers]]
+            kind = "criteo"
+            "#,
+            kind_defaults("criteo").sources[0]
+        ));
+
+        assert_eq!(
+            settings.ec.partners.len(),
+            1,
+            "should not generate a duplicate partner"
+        );
+        assert_eq!(
+            settings.ec.partners[0].name, "Criteo written",
+            "should keep the written partner"
+        );
+        assert!(
+            !settings.ec.partners[0].bidstream_enabled,
+            "should keep written fields"
+        );
+    }
+
+    #[test]
+    fn id5_without_partner_id_fails_validation_naming_the_field() {
+        let settings = settings_with(
+            r#"
+            [[ec.identity_providers]]
+            kind = "id5"
+            "#,
+        );
+
+        let error = validate_providers(&settings).expect_err("should require partner_id");
+        assert!(
+            format!("{error:?}").contains("partner_id"),
+            "should name the missing field: {error:?}"
+        );
+        assert!(
+            identity_providers(&settings).is_err(),
+            "should fail startup without partner_id"
+        );
+    }
+
+    #[test]
+    fn default_sources_are_gated_by_vendor_consent_whether_or_not_listed() {
+        let criteo = kind_defaults("criteo");
+        let id5 = kind_defaults("id5");
+        let settings = settings_with(&format!(
+            r#"
+            [[ec.partners]]
+            name = "Criteo browser ingest"
+            source_domain = {:?}
+            bidstream_enabled = true
+
+            [[ec.identity_providers]]
+            kind = "id5"
+            [ec.identity_providers.settings]
+            partner_id = 1234
+            "#,
+            criteo.sources[0]
+        ));
+
+        let registry = partner_registry(&settings.ec).expect("should build registry");
+        let unlisted = registry
+            .get(criteo.sources[0])
+            .expect("should have the partner");
+        assert!(
+            unlisted
+                .owner_tcf_vendor_ids
+                .contains(&criteo.tcf_vendor_id().expect("should have vendor")),
+            "should gate the unlisted kind's source behind its vendor"
+        );
+        let listed = registry
+            .get(id5.sources[0])
+            .expect("should have the partner");
+        assert!(
+            listed
+                .owner_tcf_vendor_ids
+                .contains(&id5.tcf_vendor_id().expect("should have vendor")),
+            "should gate the listed kind's source behind its vendor"
+        );
+    }
+
+    #[test]
+    fn every_registered_kind_has_defaults() {
+        for defaults in trusted_server_core::ec::provider_defaults::KIND_DEFAULTS {
+            assert!(
+                is_registered_kind(defaults.kind),
+                "should register defaulted kind `{}`",
+                defaults.kind
+            );
+        }
+        for kind in [
+            id5::Id5::KIND,
+            liveintent::LiveIntent::KIND,
+            liveramp::LiveRamp::KIND,
+            connectid::ConnectId::KIND,
+            uid2::Uid2::KIND,
+            sharedid::SharedId::KIND,
+            criteo::Criteo::KIND,
+            unifiedid::UnifiedId::KIND,
+        ] {
+            assert!(
+                trusted_server_core::ec::provider_defaults::defaults_for(kind).is_some(),
+                "should have a defaults table for `{kind}`"
+            );
+        }
+    }
 
     fn partners_for(settings: &Settings) -> Arc<PartnerRegistry> {
         Arc::new(partner_registry(&settings.ec).expect("should build partner registry"))
@@ -681,6 +1120,69 @@ mod tests {
     }
 
     #[test]
+    fn sharedid_does_not_generate_when_prebid_uses_local_storage() {
+        let mut settings = settings_with_cookie_providers("page", "page");
+        settings.ec.identity_providers[0]
+            .settings
+            .insert("generate".to_owned(), json!(true));
+        with_prebid_sharedid(
+            &mut settings,
+            &json!({ "type": "html5", "name": "_pubcid" }),
+        );
+
+        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
+
+        assert_eq!(
+            config.settings.get("generate"),
+            Some(&json!(false)),
+            "should not generate a SharedID Prebid would never read"
+        );
+    }
+
+    #[test]
+    fn sharedid_generates_by_default_when_prebid_uses_a_cookie() {
+        // Arrange
+        let mut settings = settings_with_cookie_providers("page", "page");
+        with_prebid_sharedid(
+            &mut settings,
+            &json!({ "type": "cookie", "name": "_pubcid" }),
+        );
+
+        // Act
+        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
+
+        // Assert
+        assert_eq!(
+            config.settings.get("generate"),
+            Some(&json!(true)),
+            "should create a SharedID for a reader who has none"
+        );
+    }
+
+    #[test]
+    fn sharedid_generate_setting_wins_over_the_default() {
+        // Arrange
+        let mut settings = settings_with_cookie_providers("page", "page");
+        settings.ec.identity_providers[0]
+            .settings
+            .insert("generate".to_owned(), json!(false));
+        with_prebid_sharedid(
+            &mut settings,
+            &json!({ "type": "cookie", "name": "_pubcid" }),
+        );
+
+        // Act
+        let config = with_prebid_sharedid_cookie(&settings.ec.identity_providers[0], &settings);
+
+        // Assert
+        assert_eq!(
+            config.settings.get("generate"),
+            Some(&json!(false)),
+            "should honour an explicit generate setting"
+        );
+    }
+
+    #[test]
     fn sharedid_cookie_names_setting_wins_over_prebid() {
         let mut settings = settings_with_cookie_providers("page", "page");
         with_prebid_sharedid(
@@ -1000,6 +1502,77 @@ mod tests {
             "should not mark LiveIntent's own source"
         );
         assert!(!excluded("pubcid.org"), "should not mark other sources");
+    }
+
+    #[test]
+    fn partner_registry_keeps_sharedid_uids_for_a_year_and_vendor_uids_by_their_provider() {
+        // Arrange
+        let settings = settings_with_cookie_providers("page", "page");
+
+        // Act
+        let registry = partner_registry(&settings.ec).expect("should build partner registry");
+
+        // Assert
+        let lifetime = |source: &str| {
+            registry
+                .get(source)
+                .expect("should register the partner")
+                .uid_lifetime()
+        };
+        assert_eq!(
+            lifetime("pubcid.org"),
+            Some(Duration::from_secs(365 * 24 * 60 * 60)),
+            "should keep SharedID UIDs for 365 days"
+        );
+        assert_eq!(
+            lifetime("criteo.com"),
+            None,
+            "should leave a vendor's UIDs on its provider's expiry"
+        );
+    }
+
+    #[test]
+    fn partner_registry_does_not_mark_a_disabled_sharedid_providers_source_stable() {
+        // Arrange
+        let mut settings = settings_with_cookie_providers("page", "page");
+        settings.ec.identity_providers[0].enabled = false;
+
+        // Act
+        let registry = partner_registry(&settings.ec).expect("should build partner registry");
+
+        // Assert
+        assert_eq!(
+            registry
+                .get("pubcid.org")
+                .expect("should register the partner")
+                .uid_lifetime(),
+            None,
+            "should leave a disabled provider's source on the 30-day default"
+        );
+    }
+
+    #[test]
+    fn partner_registry_lets_a_partner_override_the_stable_lifetime() {
+        // Arrange
+        let mut settings = settings_with_cookie_providers("page", "page");
+        settings.ec.partners[0] = toml::from_str(
+            "name = \"pubcid.org\"\nsource_domain = \"pubcid.org\"\n\
+             bidstream_enabled = true\nuid_lifetime_days = 30",
+        )
+        .expect("should parse partner");
+
+        // Act
+        let registry = partner_registry(&settings.ec).expect("should build partner registry");
+
+        // Assert
+        assert_eq!(
+            registry
+                .get("pubcid.org")
+                .expect("should register the partner")
+                .uid_lifetime(),
+            Some(Duration::from_secs(30 * 24 * 60 * 60)),
+            "should prefer the configured lifetime over the stable default"
+        );
     }
 
     #[test]

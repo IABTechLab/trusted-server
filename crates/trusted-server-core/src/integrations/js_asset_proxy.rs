@@ -284,8 +284,7 @@ impl JsAssetProxyIntegration {
         let mut config = ProxyRequestConfig::new(origin_url)
             .with_streaming()
             .with_stream_response()
-            .without_forward_headers()
-            .without_ec_id();
+            .without_forward_headers();
         config.follow_redirects = false;
 
         for header_name in [
@@ -1741,7 +1740,6 @@ mod tests {
 
         assert!(!config.copy_request_headers);
         assert!(!config.follow_redirects);
-        assert!(!config.forward_ec_id);
         assert!(config.stream_passthrough);
         assert!(config.stream_response);
 
