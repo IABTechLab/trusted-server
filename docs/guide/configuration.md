@@ -342,6 +342,7 @@ Core publisher settings for domain, origin, and proxy configuration.
 | `origin_url`                   | String  | Yes      | Full URL of publisher origin server                                                  |
 | `public_origin`                | String  | No       | Browser-facing Trusted Server origin used in rewritten creative URLs                 |
 | `origin_host_header_override`  | String  | No       | Outbound Host header to send while connecting to `origin_url`                        |
+| `origin_client_ip_header`      | String  | No       | Header that carries the resolved client IP to `origin_url`                           |
 | `proxy_secret`                 | String  | Yes      | Secret-store key name for the proxy URL secret                                       |
 | `max_buffered_body_bytes`      | Integer | No       | Buffered-body cap / Fastly stream raw+decoded byte ceiling (default 16 MiB)          |
 | `allow_async_html_finish`      | Boolean | No       | Explicit permission for async HTML EOF work and its delivery cost (default false)    |
@@ -539,6 +540,47 @@ load. Fastly and Axum send it. Cloudflare
 sends it too, which EdgeZero rates best effort because Cloudflare's routing of
 the override is unqualified.
 
+#### `origin_client_ip_header`
+
+**Purpose**: Optional request header that carries the client IP to the publisher
+origin.
+
+The Fastly and Spin adapters strip client-spoofable forwarding headers such as
+`Fastly-Client-IP` at request entry, so on those adapters the publisher origin
+gets no client address in that header and sees Trusted Server's own egress
+address as the peer. Set this when the origin's WAF rules, logging, rate limits,
+or geolocation read a client-IP header.
+
+**Usage**:
+
+- Writes the client IP Trusted Server resolved into this header on every
+  publisher-origin request
+- Removes any client-supplied copy first, so the origin receives exactly one
+  value that the client cannot choose
+- Omits the header when no client IP was resolved
+- Reaches the origin on template cache misses only: a template cache hit never
+  contacts the origin
+- On Fastly behind a fronting CDN, configure
+  [`[trusted_client_ip]`](./fastly.md#cdn-fronted-client-ip) as well; without
+  it the resolved address is the CDN node, not the reader. Axum, Cloudflare and
+  Spin send the address their runtime reports, which `[trusted_client_ip]` does
+  not change. Behind a load balancer or another CDN that is the proxy address.
+  On Axum, set `EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS` to the proxy's address
+  and `EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY` to the header family it
+  sends (`forwarded` or `x-forwarded`) to send the reader's address instead
+
+**Format**: `fastly-client-ip`, `true-client-ip`, `x-forwarded-for`, or another
+`x-` header that Trusted Server does not reserve. Names starting with `x-ts-`,
+the forwarding headers `x-forwarded-host` and `x-forwarded-proto`, and internal
+headers such as `x-geo-country` are rejected.
+
+- Accepted: `fastly-client-ip`, `x-real-ip`
+- Rejected: `forwarded`, `x-forwarded-host`, `x-ts-client-ip-auth`
+
+**Default**: When omitted, Trusted Server adds no client-IP header, and a
+client-supplied copy of a name the adapter does not strip at request entry (for
+example `X-Real-IP`) reaches the origin unchanged.
+
 #### `proxy_secret`
 
 **Purpose**: Secret-store key name for the HMAC-SHA256 value used to sign proxy URLs.
@@ -615,13 +657,12 @@ Integration-owned allocations are outside the framework's bound.
 **Usage**:
 
 - On **buffered adapters without async HTML processing** (Axum, Cloudflare, Spin)
-  it caps the _decoded,
-  post-rewrite_ output buffer for a publisher response processed in full. It
-  also bounds how much decoded gzip output may sit in the heap at any one
-  moment, so a decompression bomb is rejected mid-decode rather than after its
-  full expansion. That second bound is per-step, not a total: a gzip-encoded
-  response passes or fails on the same post-rewrite output size as the identity,
-  deflate and brotli versions of the same body.
+  it caps the _decoded, post-rewrite_ output buffer for a publisher response
+  processed in full. The decoder also charges a cumulative total of _decoded_
+  input against the adapter's input cap (see the Axum, Cloudflare and Spin item
+  below), so a decompression bomb is rejected mid-decode rather than after its
+  full expansion. A compressed response whose decoded size exceeds that input
+  cap fails even when the rewrite would shrink it below this value.
 - On the **Fastly streaming path** the origin body is preserved as a stream, so
   the same value caps the stream twice over: the cumulative _raw_ (still
   compressed) bytes pulled from origin, and the cumulative _decoded_ bytes
@@ -790,10 +831,12 @@ least 32 ASCII graphic bytes (`!` through `~`) with no whitespace, controls, DEL
 or non-ASCII bytes.
 
 Independently of this section, the Fastly adapter treats `fastly-client-ip` as
-client-spoofable and strips it at request entry, so Trusted Server no longer
-forwards an inbound `Fastly-Client-IP` to the publisher origin. This applies
-even when `[trusted_client_ip]` is absent. Check whether the origin reads that
-header before deploying.
+client-spoofable and strips it at request entry, so Trusted Server does not
+forward an inbound `Fastly-Client-IP` to the publisher origin. This applies
+even when `[trusted_client_ip]` is absent. If the origin reads that header, set
+[`publisher.origin_client_ip_header`](#origin-client-ip-header) so Trusted
+Server sends the address it resolved instead. Enable it only after this section
+is verified; until then the resolved address is the fronting POP.
 
 Startup fails closed if the configured key is missing, empty, invalid UTF-8, or
 resolves to an invalid shared-secret value. Every adapter removes the configured
@@ -866,11 +909,11 @@ TRUSTED_SERVER__TESTER_COOKIE__ENABLED=true
 
 ## EC Configuration
 
-Settings for generating privacy-preserving Edge Cookie identifiers. The `ec_store` KV store is the only KV-backed EC lifecycle store; it holds identity graph state, minimal consent metadata, source-domain keyed partner UIDs, and withdrawal tombstones. Live consent is interpreted from request cookies, headers, geolocation, and policy defaults, not separate KV persistence.
+Settings for generating privacy-preserving Edge Cookie identifiers. The shared record service holds identity graph state, minimal consent metadata, source-domain keyed partner UIDs, and withdrawal tombstones. `ec.storage` names a declared logical store; EdgeZero bindings select its provider. The legacy `ec_store` spelling is Fastly-only. Live consent is interpreted from request cookies, headers, geolocation, and policy defaults, not separate KV persistence. See [Native EC persistence](./native-ec-persistence) for provider bindings and startup requirements.
 
 ### Migrating from `consent_store`
 
-The legacy `[consent].consent_store` setting has been removed. Trusted Server uses a strict configuration schema, so TOML and JSON/app-config that still contain `consent_store` fail during configuration loading and prevent normal application state from being built. This is not partial consent degradation: user routes return adapter-specific 5xx startup-error responses until the field is removed. Run `ts config validate` before `ts config push` to catch the stale field before deployment.
+The legacy `[consent].consent_store` setting has been removed. Trusted Server uses a strict configuration schema, so TOML and JSON/app-config that still contain `consent_store` fail during configuration loading and prevent normal application state from being built. This is not partial consent degradation: user routes return the shared `503` startup-error response until the field is removed. Run `ts config validate` before `ts config push` to catch the stale field before deployment.
 
 Legacy consent-store records are not read or migrated into `ec.ec_store`. Their payload schema is not authoritative EC lifecycle state, so do not copy those records into the identity store. You may retain the old store unchanged for a defined rollback window, then unlink its platform resource binding and delete it. No browser-cookie or EC identity-store migration is required.
 
@@ -879,17 +922,57 @@ Legacy consent-store records are not read or migrated into `ec.ec_store`. Their 
 `passphrase` is a key name in `trusted_server_secrets`; the resolved value must
 be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 
-| Field                               | Type           | Required | Description                                                             |
-| ----------------------------------- | -------------- | -------- | ----------------------------------------------------------------------- |
-| `passphrase`                        | String         | Yes      | Publisher passphrase used as HMAC key                                   |
-| `ec_store`                          | String or null | No       | Fastly KV store name for EC identity graph and withdrawal state         |
-| `pull_sync_concurrency`             | Integer        | No       | Maximum concurrent pull-sync requests per organic response              |
-| `cluster_trust_threshold`           | Integer        | No       | Cluster size threshold for identity trust decisions                     |
-| `cluster_recheck_secs`              | Integer        | No       | Legacy compatibility setting; cluster rechecks no longer use timestamps |
-| `partners`                          | Array          | No       | Static partner registry entries                                         |
-| `identity_budget_ms`                | Integer        | No       | Shared identity lookup budget, 1–1000 ms (default 200)                  |
-| `identity_after_response_budget_ms` | Integer        | No       | After-response lookup budget, 1–5000 ms (default 2000)                  |
-| `identity_providers`                | Array          | No       | Server-side identity providers (see below)                              |
+| Field                               | Type           | Required | Description                                                                           |
+| ----------------------------------- | -------------- | -------- | ------------------------------------------------------------------------------------- |
+| `passphrase`                        | String         | Yes      | Publisher passphrase used as HMAC key                                                 |
+| `max_age_days`                      | Integer        | No       | Positive EC cookie lifetime, 1–400 days; default 365                                  |
+| `sliding_refresh`                   | Boolean        | No       | Same-value renewal on every eligible visit; default false                             |
+| `ec_store`                          | String or null | No       | Legacy Fastly-only logical record-store reference; cannot be combined with `storage`  |
+| `storage`                           | Table          | No       | Explicit `provider = "records"` and declared logical `store` for Fastly/Axum identity |
+| `pull_sync_concurrency`             | Integer        | No       | Maximum pull-sync lookups dispatched per navigation (0 = no limit)                    |
+| `cluster_trust_threshold`           | Integer        | No       | Cluster size threshold for identity trust decisions                                   |
+| `cluster_recheck_secs`              | Integer        | No       | Legacy compatibility setting; cluster rechecks no longer use timestamps               |
+| `partners`                          | Array          | No       | Static partner registry entries                                                       |
+| `identity_budget_ms`                | Integer        | No       | Shared identity lookup budget, 1–1000 ms (default 200)                                |
+| `identity_after_response_budget_ms` | Integer        | No       | After-response lookup budget, 1–5000 ms (default 2000)                                |
+| `identity_providers`                | Array          | No       | Server-side identity providers (see below)                                            |
+| `browser_gate`                      | String         | No       | Device-signal rule for EC creation: `lenient` (default) or `strict` (see below)       |
+| `ja4_contradiction_exempt`          | String         | No       | Contradictions that do not block EC creation: `off` (default), `non_browser` or `all` |
+| `forward_eids_cookie_to_origin`     | Boolean        | No       | Forward the `ts-eids` cookie to the publisher origin (default `false`)                |
+
+`browser_gate` decides which clients may create an Edge Cookie from their trusted
+device signals. Consent and the navigation policy apply under both rules.
+
+- `lenient` (default) blocks only known non-browsers: clients whose trusted
+  JA4 names a TLS client family that contradicts the User-Agent's browser
+  family, such as a Chrome User-Agent over Python's TLS stack (see
+  [Edge Cookies](/guide/edge-cookies#request-lifecycle)). A client without
+  trusted JA4, such as one behind a proxy or on a runtime that supplies none,
+  or with a JA4 the rule does not recognize, stays eligible for EC creation.
+- `strict` also requires a JA4 class and a recognized User-Agent platform. A
+  client without trusted JA4 creates no EC. That includes a JA4 the runtime
+  returns but EdgeZero rejects as malformed, such as section 1 alone, which
+  counts as no JA4 under both rules. `strict` blocks everything `lenient`
+  blocks.
+
+`ja4_contradiction_exempt` names the JA4 contradictions that stop blocking
+creation under either rule:
+
+- `off` (default) exempts nothing: every contradiction blocks.
+- `non_browser` exempts a non-browser TLS stack (the rule lists only Python's
+  default TLS context) behind a browser User-Agent. Use it when readers reach the site through a TLS-intercepting
+  proxy, which replaces their JA4 with its own. A User-Agent of one browser
+  engine over another engine's TLS stack still blocks.
+- `all` exempts every contradiction, which turns the JA4 rule off.
+
+An unknown value fails config loading. The rule runs on Fastly and on Axum
+with a trusted JA4 proxy header. Cloudflare creates no ECs yet, so both keys
+have no effect there.
+
+With `forward_eids_cookie_to_origin` unset or `false`, Trusted Server still reads
+`ts-eids` but strips it from the publisher-origin request, so a large EID cookie
+cannot push the origin's `Cookie` header past its size limit. Set it to `true`
+only for an origin that reads `ts-eids` itself.
 
 ::: tip Partner keying
 `source_domain` is the canonical partner key. It matches incoming OpenRTB EID `source` values and is also used as the EC KV `ids` map key.
@@ -905,12 +988,17 @@ outbound pull sync, but cannot authenticate to those inbound APIs.
 ```toml
 [ec]
 passphrase = "ec_passphrase"
-ec_store = "ec_identity_store"
+
+[ec.storage]
+provider = "records"
+store = "trusted_server_kv"
 
 [[ec.partners]]
 name = "Mocktioneer SSP"
 source_domain = "mocktioneer.example"
 bidstream_enabled = true
+# mirror_enabled = true  # mirror provider-written UIDs to a JS-readable cookie (default false)
+# uid_lifetime_days = 365  # keep each provider-written UID this many days (1-365)
 # api_token = "partner_api_token"  # only for inbound identify or batch sync
 # ts_pull_token = "partner_ts_pull_token"  # required when pull sync is enabled
 ```
@@ -919,15 +1007,81 @@ bidstream_enabled = true
 
 ```bash
 TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
-TRUSTED_SERVER__EC__EC_STORE=ec_identity_store
+TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
+
+### Configurable EC lifetime and sliding expiration
+
+**Off by default.** DEC-13 records the team's choice of same-value renewal on
+each eligible visit. With renewal on, returning readers receive `Set-Cookie` on
+eligible visits.
+
+`ec.max_age_days` defaults to 365 and accepts only integers from 1 through 400.
+It controls positive `ts-ec` issuance on creation, rotation and optional renewal;
+withdrawal remains Max-Age=0. Omitted defaults produce the existing one-year
+cookie attributes and configuration payload. Publish settings through app config
+and `ts config push`; no new serving environment read is added.
+
+The backing record keeps a fixed 365-day lifetime that only record writes
+refresh, and neither setting changes it. A lifetime above 365 days therefore lets
+a cookie outlive its record: until a navigation replaces that orphaned EC,
+identify answers `403` and bidders receive no stored EIDs for it.
+
+`ec.sliding_refresh = true` renews the same held EC with its full configured
+lifetime on each eligible, consented Fastly/Axum publisher document. The configured
+browser gate, including trusted JA4 and strict-mode checks, and the existing
+method/status/304 and asset/API eligibility rules are retained. Renewal adds no
+record reads or writes; unread/unavailable state permits it, while known missing,
+revoked, failed or write-failed state suppresses it. **An out-of-band revocation
+of an unread record is not observed until a later request reads that record.**
+
+An origin `ts-ec` mutation suppresses optional renewal for that response, so
+renewal cannot undo an origin deletion or replacement.
+
+Every renewing final response is private and non-storable by shared caches.
+Some returning pages are already private because of assembly or ad synthesis;
+other otherwise-shareable pages lose that cacheability when renewed. A neutral,
+cookie-free raw template may still be cached independently. EC renewal does not
+extend backing-record retention. SharedID, its consent companion and the EID
+mirror keep their independent lifetimes and unchanged-value suppression.
+
+Cloudflare and Spin do not issue EC cookies today; neither switch value enables
+issuance or renewal there. Shared egress hardening applies to all four adapters
+with renewal on or off: cookie-bearing responses require whole-response cache
+privacy, unrelated configured cookies preserve existing cookies, and operator
+cache headers cannot weaken origin field-qualified `private` policies. These
+shared corrections can change responses independently of the renewal setting.
+Enabling renewal on Cloudflare or Spin is follow-up work. With no new setting,
+renewal stays disabled and cookie lifetime attributes preserve the live #1661
+baseline, including its trusted JA4 contradiction checks. Shared cookie-privacy
+and response-cookie preservation fixes also protect responses when renewal is
+disabled. Explicitly changing the lifetime affects
+positive issuance even when renewal is disabled. Browser retention can still be
+shorter than requested; local tests do not qualify Safari/ITP behavior.
+
+The repository design is
+`docs/superpowers/specs/2026-11-23-ec-sliding-expiration-proposal-design.md`.
+It is intentionally outside the published documentation site.
+
+::: warning Upgrade sequencing and rollback
+Older binaries reject unknown EC fields. Upgrade every reader of the shared
+config store before publishing either non-default key through `ts config push`.
+Before rolling back, remove both keys and their environment overrides and
+republish the config while the newer binary is still running.
+:::
+
+An override replaces only a key the TOML already sets; it cannot add one. The
+starter `[ec.storage]` table has no `provider`, so set `provider = "records"` in
+the TOML for Axum rather than through
+`TRUSTED_SERVER__EC__STORAGE__PROVIDER`.
 
 ### Identity providers
 
-`[[ec.identity_providers]]` entries look up a visitor's IDs from a provider's
-server on publisher page navigations. Lookups start before the origin fetch,
-share the `identity_budget_ms` budget, and are collected before the response is
-finalized. Results go into the navigation's single EC row write. A lookup that
+`[[ec.identity_providers]]` entries collect a visitor's IDs from the vendor's
+first-party cookies or a provider's server on eligible publisher document
+navigations and admitted EC POSTs. On publisher navigations, lookups run beside
+the origin fetch. Lookups share the `identity_budget_ms` budget and are collected
+before finalization. Results go into that request's single EC row write. A lookup that
 times out or fails preserves the stored provider IDs and records a retry
 deadline, subject to the pruning and row-size limits described below.
 
@@ -939,36 +1093,62 @@ providers whose requests do not carry the EC ID (each provider kind declares
 this) run against the row the navigation creates, whose consent gates them, and
 their results go into the write that creates the row. If that create fails or
 loses to another writer, their results are dropped. Providers that send the EC
-ID, and `after_response` lookups, wait for the next navigation. The page's own
+ID, and `after_response` lookups, wait for a later eligible request. The page's own
 auction starts before lookups are collected, so it never carries provider IDs
 for a newly minted EC; they reach auctions from the next page load. The same vendor consent gates
 egress of the provider's `sources`, even while the provider is disabled: while
 it is withheld, every ID for those sources, whether a provider stored it or the
 browser sent it in `ts-eids` or the `/auction` body, is left out of auction
-`user.eids`, `x-ts-eids` and `/_ts/api/v1/identify`. Removing the provider's
+`user.eids` and `x-ts-eids`, and `/_ts/api/v1/identify` answers the source's
+partner `403` without the EC. Removing the provider's
 entry removes that gate, so keep a provider with `enabled = false` while its
 stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
 the EID-persistence purposes alone, so set it for any provider that has a TCF
 vendor ID.
 
-Identity providers run only on Fastly. This release registers no provider kind,
-so `ts config validate`, `push` and `diff` reject an enabled provider; keep
-`enabled = false` until a kind ships. The Axum, Cloudflare and Spin adapters
-refuse to start when an enabled provider is configured. On Fastly, an enabled
-provider whose `kind` this build does not include, or whose `settings` its kind
-rejects, also fails startup. Lookups always verify the provider's TLS
+Identity providers run through the shared application on Fastly and Axum.
+`ts config validate`, `push` and `diff` build every enabled provider and reject
+one whose `kind` or `settings` is invalid. `ts config validate` is
+adapter-agnostic. `ts config push` and `ts config diff` reject enabled providers
+for Cloudflare and Spin, whose adapters refuse to start with one configured.
+On Fastly and Axum, invalid enabled provider configuration, such as a `kind`
+this build does not include or `settings` its kind rejects, prevents
+application startup; providers are not silently disabled for individual
+requests. On Fastly, lookups verify the provider's TLS
 certificate, whatever `proxy.certificate_check` says.
 
 A provider owns its `sources`: its results replace whatever the row holds for
-them, and batch sync rejects them and pull sync skips them. Browser-resolved IDs
-(`ts-eids`, `sharedId`) are never stored for an owned source, so a source a
-provider cleared on an opt-out is not refilled from the browser.
+them, and batch sync rejects them. Generic browser EID ingestion from
+`ts-eids` and auction bodies cannot fill an owned source, so a source a provider
+cleared on an opt-out is not refilled by those client copies. IDs accepted by a
+configured provider's own cookie parser follow provider update rules; a genuinely
+new valid provider cookie may clear remembered memory at an eligible commit. Legacy single-UID
+records in provider-owned sources expire immediately on reads. Provider-written
+IDs retain their per-UID expiry, and unowned records retain their existing
+behavior. Active remembered provider opt-outs also suppress client copies from
+`ts-eids` and the `/auction` body in direct, initial-page and page-bids auctions.
+Client EIDs cannot clear that memory. A missing, failed or mismatched row snapshot
+retains existing degraded behavior because it establishes no active opt-out.
 
-When a provider reports an opt-out, its sources are cleared and the row
-remembers the opt-out for 30 days. The provider is not called for that EC
-again until the 30 days pass.
+When a provider reports an opt-out, its sources are cleared. An opt-out the
+vendor's server reports is also remembered in the row for 30 days, and the
+provider is not called for that EC again until the 30 days pass, unless the
+vendor's cookies hold a new ID: that means the visitor opted back in, so the
+opt-out is forgotten. A cookie that only repeats an ID the cookies or the row
+held when the opt-out was reported does not count, because a server refresh
+never rewrites the cookie; the row keeps short hashes of those IDs, not the
+IDs. A vendor that issues the same ID again after an opt-back-in is called
+again once the 30 days pass. An opt-out read from the vendor's cookies is not
+remembered, because the cookies are read again on every navigation. It also
+applies to the request it arrives on: on every route, the vendor's cookies are
+read before any ID leaves the server, and the provider's sources are withheld
+from the publisher auction, `/_ts/page-bids` and `/auction`, whether the ID
+comes from the row or from the browser, and identify answers the source's
+partner `403` without the EC. No lookup is made to do so.
+An opt-out that clears a source also records its time in the row for a day, so
+a slower lookup dispatched before it cannot restore the source.
 
-A `NoMatch` result (including 404/204 in the core framework) records a
+A `NoMatch` result (including a 404 in the core framework) records a
 per-provider retry-after for one hour. A request-build, transport, HTTP or
 parse failure, or a timeout, records five minutes instead. Five minutes allows
 recovery from transient failures; an hour reduces repeated anonymous misses,
@@ -984,19 +1164,36 @@ never renew it.
 The optional `rate_limit_per_hour` default remains unlimited; it is a
 separate traffic control, shared by ECs behind one IP.
 
-| Field                 | Type    | Required | Description                                                             |
-| --------------------- | ------- | -------- | ----------------------------------------------------------------------- |
-| `id`                  | String  | Yes      | Stable provider ID used in logs, metrics and KV ownership               |
-| `kind`                | String  | Yes      | Provider implementation; must be one this build includes                |
-| `enabled`             | Boolean | No       | Whether the provider runs (default `true`)                              |
-| `endpoint`            | String  | Yes      | HTTPS lookup URL; its host must be in `allowed_domains`                 |
-| `allowed_domains`     | Array   | Yes      | Hosts the provider may call                                             |
-| `sources`             | Array   | Yes      | Source domains the provider owns; each needs an `[[ec.partners]]` entry |
-| `tcf_vendor_id`       | Integer | No       | TCF vendor ID that must have vendor consent                             |
-| `collect`             | String  | No       | `"page"` (default) or `"after_response"`; see below                     |
-| `rate_limit_per_hour` | Integer | No       | Most lookups per EC hash per hour; unset means unlimited. See below     |
-| `secrets.token`       | String  | No       | Key in `trusted_server_secrets` for the provider's API token            |
-| `settings`            | Table   | No       | Provider-specific settings, parsed by the provider kind                 |
+Some kinds keep private refresh state with a UID, such as a vendor refresh
+token, and refresh it server side once it is due, also after the UID expires
+while the state is still held. A failing refresh or lookup, a timeout, a
+transport error or any non-`2xx` reply, `429` and `5xx` included, records the
+retry deadline described above, so later navigations skip the vendor for that
+EC until it passes. Trusted Server does not read `Retry-After`, and the deadline
+is kept per EC and provider, so it bounds repeat calls for one EC but not the
+total during a vendor-wide outage or quota breach.
+Refresh state is never served, mirrored, forwarded or shown: the admin view
+shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
+the EC row when the cookies hold none; only `sharedid` then sets a cookie, by
+writing the ID back to Prebid's SharedID cookie (see below).
+
+| Field                 | Type    | Required | Description                                                                           |
+| --------------------- | ------- | -------- | ------------------------------------------------------------------------------------- |
+| `id`                  | String  | Yes      | Stable provider ID used in logs, metrics and KV ownership                             |
+| `kind`                | String  | Yes      | Provider implementation; must be one this build includes                              |
+| `enabled`             | Boolean | No       | Whether the provider runs (default `true`)                                            |
+| `endpoint`            | String  | No       | HTTPS lookup URL, for kinds that make a lookup; its host must be in `allowed_domains` |
+| `allowed_domains`     | Array   | No       | Hosts the provider may call; required with an `endpoint`                              |
+| `sources`             | Array   | Yes      | Source domains the provider owns; each needs an `[[ec.partners]]` entry               |
+| `tcf_vendor_id`       | Integer | No       | TCF vendor ID that must have vendor consent                                           |
+| `collect`             | String  | No       | `"page"` (default) or `"after_response"`; see below                                   |
+| `rate_limit_per_hour` | Integer | No       | Most lookups per EC hash per hour; unset means unlimited. See below                   |
+| `secrets.token`       | String  | No       | Key in `trusted_server_secrets` for the provider's API token                          |
+| `settings`            | Table   | No       | Provider-specific settings, parsed by the provider kind                               |
+
+A `sharedid` provider without `sources` owns `pubcid.org`. Its default
+cookie is the one Prebid's SharedID `storage.name` names, before
+`_sharedid` and `_pubcid`.
 
 **Example**:
 
@@ -1011,9 +1208,6 @@ source_domain = "ids.example.com"
 [[ec.identity_providers]]
 id = "example-provider"
 kind = "example-kind"
-# This release registers no provider kind; an enabled provider fails deploy
-# validation and startup.
-enabled = false
 endpoint = "https://ids.example.com/v1/lookup"
 allowed_domains = ["ids.example.com"]
 sources = ["ids.example.com"]
@@ -1022,15 +1216,74 @@ sources = ["ids.example.com"]
 token = "example_provider_token"
 ```
 
+#### Built-in kind defaults
+
+Each provider kind ships with defaults for its vendor's endpoint, allowed
+hosts, sources, TCF vendor ID and partner entry. List the kind and add only
+the values the vendor assigned to you:
+
+```toml
+[[ec.identity_providers]]
+kind = "sharedid"
+
+[[ec.identity_providers]]
+kind = "id5"
+[ec.identity_providers.settings]
+partner_id = 1234
+
+[[ec.identity_providers]]
+kind = "criteo"
+```
+
+- A kind runs only when you write an entry for it. A release that adds a kind
+  changes nothing for publishers who do not list it.
+- Writing an entry turns the kind on. `enabled = false` keeps the entry but
+  switches the kind off.
+- A field you write replaces its default. Writing `sources` replaces the
+  default sources and the partner entries generated for them.
+- `id` defaults to the kind. Set it only when two entries share one kind.
+- Each default source of an enabled entry that has no `[[ec.partners]]` entry
+  gets one generated from the table, with `bidstream_enabled = true`. A
+  written entry with the same `source_domain` replaces the generated one.
+- Values the vendor assigns to you have no default and stay required: ID5
+  `partner_id`, LiveRamp `placement_id` when an endpoint is set, and secret
+  tokens. LiveIntent `distributor_id` stays optional.
+- On GDPR traffic, IDs from a known kind's default sources reach bidders only
+  with that vendor's TCF consent, whether or not the kind is listed.
+
+| Kind         | Endpoint (allowed host)                               | Sources          | TCF vendor | Partner `atype` |
+| ------------ | ----------------------------------------------------- | ---------------- | ---------- | --------------- |
+| `sharedid`   | none                                                  | `pubcid.org`     | none       | 1               |
+| `id5`        | `https://api.id5-sync.com/gs/v2` (`api.id5-sync.com`) | `id5-sync.com`   | 131        | 1               |
+| `liveintent` | `https://idx.liadm.com/idex` (`idx.liadm.com`)        | `liveintent.com` | 148        | 3               |
+| `liveramp`   | required for the envelope lookup                      | `liveramp.com`   | 97         | 3               |
+| `connectid`  | none                                                  | `yahoo.com`      | 25         | 3               |
+| `uid2`       | optional; required for refresh (operator and region)  | `uidapi.com`     | none       | 3               |
+| `criteo`     | none                                                  | `criteo.com`     | 91         | 1               |
+| `unifiedid`  | none                                                  | `adserver.org`   | 21         | 1               |
+
+Why some values have no default:
+
+- `sharedid` is the publisher's own first-party ID, so it has no vendor to
+  consent to.
+- LiveRamp's envelope lookup is opt-in, so its `endpoint` has no default. Set
+  it together with a `placement_id` and the hashed-email capability.
+- The UID2 refresh endpoint depends on the operator and region. UID2 is
+  withheld wherever GDPR applies, so it has no TCF vendor ID.
+- LiveIntent's default source covers only the default `nonId` attribute.
+  Write `sources` when `resolve` asks for other attributes.
+
+Full-form entries that write every field keep working unchanged.
+
 `collect = "after_response"` lookups run after the response is sent, within
-`identity_after_response_budget_ms`, and only when `ec_store` is configured,
-the response is not a redirect, the navigation's own write succeeded (or had
-nothing to change), the row is live, and the EC was not minted on this
-navigation; a row recovered from an orphaned cookie gets a newly minted EC, so
-its lookups wait for the next navigation. They also run behind an error
-response, including a `502` that Trusted Server generates when the origin is
-unreachable. Their results reach the row in a follow-up write. Providers run
-only on Fastly.
+`identity_after_response_budget_ms`, with a configured record service and an
+eligible HTML document navigation or admitted EC POST. Navigation eligibility is method-neutral and includes HTML error documents and cached-document `304` responses without Content-Type. The request's
+own write must have succeeded (or had nothing to change), the row must be live,
+and the EC must not have been minted on this request. A row recovered from an
+orphaned cookie gets a newly minted EC, so its lookups wait for a later request.
+Redirect statuses 301, 302, 303, 307 and 308 do not authorize follow-up writes. Non-HTML responses other than cached-document `304` also lose the navigation permit; HTML error documents retain it. Results reach the row in a conditional follow-up
+write. Providers run on Fastly and Axum; Axum registers this work with EdgeZero's
+bounded, shutdown-drained after-response API.
 
 ::: warning Rate limit granularity
 `rate_limit_per_hour` is counted per EC hash, which is derived from the client
@@ -1038,16 +1291,22 @@ IP, so ECs behind one IP (a NAT or carrier gateway) share the budget. On
 Fastly it is enforced as a per-minute budget rounded up to at least one lookup
 per minute, so any value below 60 behaves like 60 per hour. Values of 60 and
 above are enforced as `ceil(value / 60)` per minute.
+
+Only Fastly enforces Trusted Server's built-in limits. On Axum,
+`rate_limit_per_hour`, `pull_sync_rate_limit` and
+`ec.partners[].batch_rate_limit` are accepted but not enforced: identity
+providers, pull sync and batch sync run with no built-in limit, and batch sync
+never answers `429`. Apply limits at the deployment edge.
 :::
 
 **Validation**: configuration validation fails when an enabled provider's
 `endpoint` is not HTTPS or its host is not in `allowed_domains`, when it claims
 no sources, when a source has no `[[ec.partners]]` entry, when two enabled
-providers claim the same source, or when its `id` is empty or shared with
+providers claim the same source, or when its `id` (the kind, by default) is shared with
 another enabled provider. `identity_budget_ms` must be 1–1000 and
 `identity_after_response_budget_ms` 1–5000. Deploy validation also rejects an
-empty `secrets.token` key name, and, because this release registers no
-provider kind, any enabled provider. A disabled provider's `secrets.token` is
+empty `secrets.token` key name and any enabled provider whose `kind` this
+build does not include. A disabled provider's `secrets.token` is
 not resolved.
 
 ::: warning Rollback
@@ -1061,6 +1320,217 @@ Builds from before the retry-after fix ignore the new field and discard it
 when rewriting a row, so rollback or mixed-version writers lose retry
 suppression even though the row remains readable.
 :::
+
+`ts config validate`, `ts config push` and `ts config diff` also build every
+enabled provider of a registered kind, so a provider-specific setting error
+(for example a `liveramp` `endpoint` without `placement_id` and
+`hashed_email`, or a `hashed_email` table without `[ec.hashed_email]`) fails
+the command before deploy. On Fastly and Axum the same error prevents
+application startup.
+
+#### Provider kinds
+
+This build includes the kinds below. Use the endpoint, sources and TCF vendor
+ID each vendor gives you; `trusted-server.example.toml` has a commented example
+of each.
+
+| `kind`       | Server call                                               | Hashed email | Default `cookie_names`      | Lockr | `atype` | Kept for                                                                  |
+| ------------ | --------------------------------------------------------- | ------------ | --------------------------- | ----- | ------- | ------------------------------------------------------------------------- |
+| `id5`        | Fetch (`/gs/v2`) when no cookie holds an ID               | Yes (`pd`)   | `id5id`                     | Yes   | 1       | 30 days from each reply, refreshed after 8 hours; bare cookie ID 24 hours |
+| `liveintent` | Identity exchange                                         | No           | `_lc2_fpi` (sent as `duid`) | No    | 3       | Reply's `Expires`, else 24 hours (1 h–30 d)                               |
+| `liveramp`   | Optional envelope lookup by hashed email, and its refresh | Yes (`it=4`) | `_lr_env`, `idl_env`        | Yes   | 3       | 15 days                                                                   |
+| `connectid`  | None                                                      | No           | `connectId`                 | No    | 3       | Cookie's `lastSynced` + `ttl`, at most 14 days                            |
+| `uid2`       | Optional token refresh                                    | No           | `__uid2_advertising_token`  | Yes   | 3       | Token's `identity_expires`, else 24 hours                                 |
+| `sharedid`   | None                                                      | No           | `_sharedid`, `_pubcid`      | No    | 1       | 365 days                                                                  |
+| `criteo`     | None                                                      | No           | `cto_bidid`                 | No    | 1       | 24 hours                                                                  |
+| `unifiedid`  | None                                                      | No           | `pbjs-unifiedid`            | No    | 1       | 24 hours                                                                  |
+
+**UID lifetime.** The table gives how long each kind keeps an ID it writes;
+without the setting below, no ID is kept past 30 days. A source can have a
+lifetime of its own instead: set `uid_lifetime_days`, from 1 to 365, on its
+`[[ec.partners]]` entry. Each ID a provider then writes for that source is kept
+that many days from the write, in place of the kind's own period, and stays
+valid on the mirror cookie for as long. An exact expiry time from the vendor,
+such as a token's or a cookie's own, still applies when it is earlier. Two
+kinds of source are stable and use 365 days without the setting: the sources
+of an enabled `sharedid` provider, and a pull-sync partner's source that no
+enabled provider claims. Set `uid_lifetime_days = 30` on such a partner to
+keep the shorter period. Do not set a long lifetime for an
+ID the vendor expires, such as a LiveRamp envelope: it would be sent after it
+stops working. A longer lifetime does not delay a newer ID. Vendor cookies are
+still read on every navigation, and a kind's refresh time is unchanged. An ID
+cannot outlive its EC record, which lasts one year from its last write.
+
+**First page view.** Every kind runs on the navigation that mints the EC,
+within `identity_budget_ms`, and its results go into the write that creates the
+row, because none sends the EC ID to the vendor. Partner pull sync (an
+`[[ec.partners]]` entry with `pull_sync_enabled`) sends the EC ID to the
+partner, so it waits for the next navigation. Kinds without a server call read their
+first-party cookie, so on the first page view their IDs come only from that
+cookie. In practice the first page's own auction carries no provider IDs;
+they reach bid requests from the next page load.
+
+**Lockr.** The `id5`, `liveramp` and `uid2` kinds accept
+`[ec.identity_providers.settings.lockr]` (`enabled`, `cookie_names`), read
+after the vendor's own cookies and never on a request that carries an EU TCF
+signal (a TC string, or GPP sections that include TCF EU). That test is broader
+than the visitor's jurisdiction: on a site whose CMP writes a TC string for
+every visitor, Lockr cookies are never read. Each kind's
+default Lockr key equals one of its own cookie names, which are already read,
+so enabling Lockr with the defaults reads no extra cookie: set `cookie_names`
+to the key configured in Lockr when it differs. The other kinds reject that
+table.
+
+**Hashed email.** The `id5` and `liveramp` kinds accept
+`[ec.identity_providers.settings.hashed_email]` (`enabled`, `path`) to send a
+signed-in visitor's hashed email. Trusted Server gets it from the publisher
+endpoint in `[ec.hashed_email]`:
+
+```toml
+[ec.hashed_email]
+# Your endpoint; it receives the visitor's whole Cookie header.
+endpoint = "https://www.example.com/api/user/status"
+# Optional cutoff, 1–1000 ms (default 100); below the phase's identity budget.
+timeout_ms = 100
+# Optional: "GET" (default) or "POST".
+# method = "POST"
+# Optional, POST only: sent as is, as application/json unless a
+# content-type header below says otherwise.
+# body = "{}"
+# Optional extra headers: a fixed value, or the value of one of the
+# visitor's cookies (unquoted).
+# [ec.hashed_email.headers]
+# x-session = { cookie = "session" }
+```
+
+The endpoint receives the cookies a browser sends to `publisher.domain`, so it
+must be on `publisher.domain` or one of its subdomains, with no username or
+password in the URL. `ts config validate` and `ts config push` reject any other
+endpoint, and a live config that still has one logs a warning at startup.
+
+An endpoint that authenticates with a header rather than the `Cookie` header
+can take that header from a cookie. When the named cookie is missing, the
+visitor cannot be signed in, so Trusted Server makes no call. Set such a
+header, for example `x-session = { cookie = "session" }`, even when the
+endpoint reads the `Cookie` header. Otherwise a signed-out visitor never gets a
+LiveRamp envelope, so the source stays due and every navigation with a cookie
+calls the endpoint and spends up to `timeout_ms` of the lookups' budget.
+`rate_limit_per_hour` does not cover this call. `headers` cannot
+set `Cookie`, `Host`, `Content-Length` or `Transfer-Encoding`, and `body` is
+rejected without `method = "POST"`. A fixed header value, like `body`, is plain
+app config: `ts config push` publishes it and `ts config diff` can print it, and
+no secret-store reference exists for it. Never put an API key or other
+credential in a fixed value or in `body`.
+
+Trusted Server calls it at most once per collection phase (`page` and
+`after_response` providers each make their own call), and only when an enabled
+provider has a source with no live ID (a refresh never calls it) and the
+request carries cookies. Each provider reads the string at its own `path` in
+the JSON reply. A path uses jq path syntax limited to `.key`, `."quoted key"`
+and `[index]`, for example `.user.hashes.sha256`. The value is sent as
+returned: return what the vendor expects, for LiveRamp and ID5 the lowercase
+hex SHA-256 of the normalised email. A value holding `@` or whitespace cannot
+be a digest, so Trusted Server refuses it as a likely plain email address and
+logs a warning that names the provider, never the value. A non-`2xx` reply, a
+timeout, a body that is not JSON, a missing path or a refused value means no
+hashed email: a `liveramp` lookup is
+skipped and an `id5` fetch is sent without one. The hashed email is used for
+that request only; it is never stored in KV, cookies, headers or logs. The
+call and the lookups after it run beside the origin fetch and share the
+phase's identity budget (`identity_budget_ms`, or
+`identity_after_response_budget_ms`): the lookups get what the call left, so
+the call never delays the origin fetch or extends the deadline. `timeout_ms`
+must therefore be below the budget of each phase with a provider that enables
+the capability, or validation fails. A sign-out or account change is not noticed while a stored ID
+is live. The other kinds reject the table, and a provider that enables it
+without `[ec.hashed_email]` fails validation.
+
+**Opt-out.** An `id5` cookie or fetch reply whose ID is `0`, a `liveramp`
+envelope lookup answered `204`, a `uid2` `optout` identity or refresh reply, and
+SharedID's `_pubcid_optout` cookie report an opt-out: the provider's stored
+UIDs are removed. Prebid's `_pbjs_id_optout` cookie, with any value including
+empty, suppresses all provider lookups and partner EID delivery. On an eligible
+navigation, providers that process the marker remove their stored UIDs. A missing
+record or a vendor-consent check that skips the provider can leave stored UIDs in place. Yahoo keeps the ConnectID opt-out in local storage, which the
+server cannot see, so a `connectId` cookie left after an opt-out is still read
+until it expires.
+
+**GDPR.** UID2 is not offered where GDPR applies: `uid2` is skipped there and
+the row's UIDs for its source are removed, and a `liveintent` provider neither
+resolves nor keeps the `uid2` attribute (`uidapi.com`).
+
+##### `id5`
+
+Settings: `partner_id` (required), `provider_name` (default the publisher
+domain), `cookie_names`, `lockr`, `hashed_email`. When no ID5 cookie holds a usable ID, it
+posts to ID5's server-side fetch endpoint (`/gs/v2`), as ID5's server-side
+fetch documentation describes, with `partner`, `provider`, `o`
+(`server-side-fetch-api`), `u` (`https://` and the publisher domain), `top`
+(1), `v` (the Trusted Server version; ID5 rejects a fetch without it),
+`gdpr`, `gdpr_consent`, `us_privacy`, `gpp_string`, `gpp_sid`
+(comma-joined), `ts`, `ua`, `accept_language`, `ref` (the origin of the
+visitor's `Referer`), the client IP in `ipv4` or `ipv6` (routable addresses
+only), and `s`, the signature of the previous reply. The EC ID is never sent.
+A reply's `ids` are stored as given; a legacy `universal_uid` goes to the
+first configured source. As ID5 asks, the IDs are kept for 30 days from each
+reply, and the reply's signature is kept privately and used to refresh them
+after 8 hours; a reply's `cache_control` is ignored. A cookie holding a fetch
+reply or a bare ID is used instead of a fetch. With a hashed email the fetch also carries `pd`, the
+padded URL-safe base64 of `1=<percent-encoded hashed email>`, as ID5's
+server-side fetch documentation requires.
+
+##### `liveintent`
+
+Settings: `publisher_id`, `distributor_id`, `resolve` (default `["nonId"]`),
+`cookie_names`. Sends the first present first-party cookie as `duid` with the
+consent and network signals; no hashed email. Each `resolve` attribute is
+stored under LiveIntent's fixed source for it, which must be in `sources` (see
+the example config for the list). Without a `distributor_id` LiveIntent
+returns only `nonId`. Its Trade Desk ID (`thetradedesk`) is stored with
+`atype` 1.
+
+##### `liveramp`
+
+Settings: `cookie_names`, `placement_id`, `hashed_email`,
+`refresh_interval_secs` (default 1800, 60 up to below 15 days), `lockr`.
+Reads the RampID envelope from `_lr_env` (LiveRamp ATS) or `idl_env`
+(Prebid's identityLink). With an `endpoint` (LiveRamp's
+`/api/identity/v2/envelope`), which needs `placement_id` and `hashed_email`,
+a signed-in visitor without a live envelope is looked up by hashed email
+(`it=4`), with the placement ID, consent and visitor IP; a visitor without a
+hashed email is not looked up. An envelope obtained this way is refreshed
+every `refresh_interval_secs` at `<endpoint>/refresh` (`it=19`), which needs
+no hashed email; envelopes read from cookies are left to ATS. If the refresh
+API rejects an envelope (`204`), it is kept for one more interval without
+refresh, after which the visitor is looked up by hashed email again. LiveRamp must
+approve the publisher origin for the placement. The EC ID is never sent. The
+earlier Custom ID lookup and its `custom_id_namespace` setting are removed.
+
+##### `connectid`, `sharedid`, `criteo`, `unifiedid`
+
+Cookie-only kinds: no endpoint and no server call; each takes exactly one
+source. `connectid` reads Yahoo's `connectId` JSON cookie. `sharedid` reads
+Prebid's `_sharedid`, falling back to `_pubcid`; when Prebid's SharedID uses
+cookie storage, it reads the cookie Prebid's SharedID module is configured to
+use (its `managed_user_ids` `storage.name`) instead and `generate` defaults to
+`true`. With `generate = true` and no cookie or stored ID it stores a random
+UUID in the row, and a navigation writes it back to Prebid's cookie. For
+SharedID, a live provider-written stored UID wins over a different cookie value.
+An immediately ineligible legacy single does not block a valid new provider
+cookie, including when `generate = false`. When Prebid keeps the SharedID in local
+storage only, `generate` is forced off. `criteo` reads Prebid's `cto_bidid`,
+percent-decoded. `unifiedid` reads the `TDID` field of Prebid's
+`pbjs-unifiedid` cookie and stores it with UID `ext` `{"rtiPartner":"TDID"}`.
+
+##### `uid2`
+
+Settings: `identity_cookie_name` (default `__uid_2`), `cookie_names`, `lockr`.
+Reads the UID2 SDK's `__uid_2` identity, then Prebid's
+`__uid2_advertising_token`, then Lockr cookies. Both clients keep the token in
+localStorage by default, which the server never sees: enable cookie storage.
+With an `endpoint` (the operator's `/v2/token/refresh`), the cookie's refresh
+token is kept privately and the token is refreshed server side from
+`refresh_from`, with no API key or email. Tokens are never generated.
 
 ### Field Details
 
@@ -1081,24 +1551,26 @@ suppression even though the row remains readable.
 ## Consent Configuration
 
 `[consent]` controls request-local interpretation and forwarding of privacy
-signals. It does not create a second consent database. Set `consent_store` to a
-KV store name only when consent should persist with the EC identity graph.
+signals. It does not create a second consent database. The removed
+`consent_store` field is rejected; omit it. Minimal consent metadata and
+withdrawal state belong to the one EC record service, while each request's
+consent decision comes from its live signals.
 
 ### `[consent]`
 
-| Field                                          | Type           | Default                     | Contract                                                    |
-| ---------------------------------------------- | -------------- | --------------------------- | ----------------------------------------------------------- |
-| `mode`                                         | String         | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings |
-| `check_expiration`                             | Boolean        | `true`                      | Check TCF timestamps                                        |
-| `max_consent_age_days`                         | Integer        | `395`                       | Clamped to `1..=3650`                                       |
-| `consent_store`                                | String or null | `null`                      | Optional KV store for EC-linked consent persistence         |
-| `gdpr.applies_in`                              | Array[String]  | EU/EEA and UK codes         | Observability only; does not synthesize consent             |
-| `us_states.privacy_states`                     | Array[String]  | Checked built-in state list | Jurisdictions with active comprehensive privacy laws        |
-| `us_privacy_defaults.notice_given`             | Boolean        | `true`                      | Publisher policy used for GPC-only requests                 |
-| `us_privacy_defaults.lspa_covered`             | Boolean        | `false`                     | Publisher LSPA posture                                      |
-| `us_privacy_defaults.gpc_implies_optout`       | Boolean        | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                          |
-| `conflict_resolution.mode`                     | String         | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                    |
-| `conflict_resolution.freshness_threshold_days` | Integer        | `30`                        | Age difference required by `newest`                         |
+| Field                                          | Type          | Default                     | Contract                                                              |
+| ---------------------------------------------- | ------------- | --------------------------- | --------------------------------------------------------------------- |
+| `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings           |
+| `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                                  |
+| `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                                 |
+| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent                       |
+| `us_states.all_states`                         | Boolean       | `false`                     | Apply US state rules to every US reader, including unresolved regions |
+| `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws                  |
+| `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                           |
+| `us_privacy_defaults.lspa_covered`             | Boolean       | `false`                     | Publisher LSPA posture                                                |
+| `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                                    |
+| `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
+| `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                                   |
 
 In `proxy` mode Trusted Server does not decode the TC string, so it cannot
 confirm TCF Purpose 1 + 4. When a TC cookie is present, it fails closed:
@@ -1115,6 +1587,30 @@ max_consent_age_days = 395
 mode = "restrictive"
 freshness_threshold_days = 30
 ```
+
+With `consent.us_states.all_states = true`, every US reader uses the US state
+EC rules, even when the region is absent or is outside `privacy_states`.
+Without a signal, those rules block EC creation. With the default `false`,
+only listed US regions use those rules among readable regions; a US request
+with a missing or unreadable region still uses the strict US rules.
+
+The default `false` is omitted when serializing configuration, so a new CLI
+can still push the default policy to a binary that predates this option.
+Deploy supporting binaries before publishing `all_states = true`; older
+strict readers reject the enabled key. Before rolling back to an older
+binary, publish configuration with the option disabled or omitted. Allow the
+managed store's propagation window and verify availability of the compatible
+payload across the serving group before activating older binaries. Older
+tools reading TOML directly require the new key to be removed, even if it is
+set to `false`.
+
+In `NonRegulated` jurisdictions, no signal still permits EC creation. A decoded
+TCF Purpose 1 refusal (including an effective GPP EU TCF section), GPC, decoded
+GPP US opt-out, or US Privacy sale opt-out blocks creation and withdraws a held
+EC. The same explicit signals withdraw a held EC when jurisdiction is unknown;
+missing geo alone continues to block creation without withdrawing it. Malformed
+or absent decoded consent is not an explicit refusal. Proxy mode skips decoding,
+so only the directly extracted GPC signal can establish these refusals there.
 
 `applies_in` and `privacy_states` are policy inputs. Review them against the
 publisher's operating jurisdictions instead of assuming the built-in lists are
@@ -1541,8 +2037,10 @@ Matches:
   wildcard IP address all match real URL hosts and are not flagged.
 - `include_domains` controls which asset URLs are newly rewritten or signed. It
   is not enforced when a proxy URL is fetched: a proxy URL issued before a host
-  was removed from the list (for example, in a cached creative) still forwards
-  the EC ID to that host, subject only to `proxy.allowed_domains`.
+  was removed from the list (for example, in a cached creative) can still fetch
+  that host, subject to `proxy.allowed_domains`. EC disclosure is independently
+  evaluated against the current `proxy.identity_endpoints` and request consent
+  on every fetch and redirect; old signatures do not preserve a removed grant.
 
 ::: tip
 When both `include_domains` and `proxy.allowed_domains` are set, keep every
@@ -1598,11 +2096,12 @@ Controls first-party proxy security settings and path-based asset routes.
 
 ### `[proxy]`
 
-| Field               | Type          | Required             | Description                                                 |
-| ------------------- | ------------- | -------------------- | ----------------------------------------------------------- |
-| `allowed_domains`   | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects |
-| `certificate_check` | Boolean       | No (default: `true`) | Must be `true`; origin TLS is always verified               |
-| `asset_routes`      | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins        |
+| Field                | Type          | Required             | Description                                                           |
+| -------------------- | ------------- | -------------------- | --------------------------------------------------------------------- |
+| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects           |
+| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy          |
+| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit creative-proxy HTTPS origin/path EC grants; empty denies all |
+| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                  |
 
 **Example**:
 
@@ -1659,16 +2158,121 @@ See [First-Party Proxy](/guide/first-party-proxy#proxy-allowlist) for usage deta
 
 #### `certificate_check`
 
-**Purpose**: None to configure. Every adapter always verifies origin TLS.
+**Purpose**: Legacy compatibility setting. It does not control certificate
+verification for outbound HTTPS requests, including the publisher origin,
+asset routes and redirects, integrations, auction providers, and identity
+providers such as EC pull sync. The selected adapter and platform determine
+verification.
 
 **Default**: `true`
 
 `ts config validate` and `ts config push` reject `certificate_check = false`. A
-live config that still sets it keeps loading: settings load logs a warning,
-ignores the setting, and origin TLS stays verified. Remove the setting before
-the next push. An origin whose certificate fails verification fails the
-request with the route's 502. For local development, serve the origin over
-plain HTTP instead of with a self-signed certificate.
+live config that still sets it keeps loading: settings load logs a warning
+and ignores the setting without changing the adapter or platform's TLS
+policy. Remove the setting before the next push.
+
+On Fastly, the outbound adapter checks the provider or origin certificate;
+this setting cannot disable that check. Other platforms retain their own
+verification policy. In particular, Cloudflare documents that
+[same-zone Worker subrequests respect zone SSL rules](https://developers.cloudflare.com/workers/configuration/workers-with-page-rules/#ssl),
+and [Full mode does not validate the origin certificate](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full/#limitations).
+The Trusted Server setting does not override or strengthen that platform
+policy. For local development, plain-HTTP origins remain supported.
+
+### `[[proxy.identity_endpoints]]`
+
+Explicitly authorize creative-proxy EC disclosure to selected HTTPS origin/path
+pairs. The default is empty and denies identity everywhere. This is independent
+of `allowed_domains`, whose empty list permits valid hosts: a grant never widens
+fetch permission, enables CORS, or enables identity on managed integration assets.
+
+```toml
+# DEFAULT OFF: leave absent until destinations are reviewed and approved.
+# [[proxy.identity_endpoints]]
+# id = "impression-delivery"
+# origin = "https://measurement.example.com"
+# path_exact = "/events/impression"
+#
+# [[proxy.identity_endpoints]]
+# id = "identity-api"
+# origin = "https://identity.example.com"
+# path_prefix = "/v1/identity/"
+```
+
+| Field         | Validation and matching                                                                             |
+| ------------- | --------------------------------------------------------------------------------------------------- |
+| `id`          | Unique, 1–64 ASCII letters, digits, underscore, or hyphen; used in diagnostics                      |
+| `origin`      | Absolute HTTPS DNS origin, optional nonzero port, no credentials, query, fragment, or non-root path |
+| `path_exact`  | Exact case-sensitive path; mutually exclusive with `path_prefix`                                    |
+| `path_prefix` | `/` or a path ending in `/`; mutually exclusive with `path_exact`                                   |
+
+Origins reject IP literals, wildcards, non-ASCII input, trailing dots, and empty
+labels; use punycode for internationalized names. Host case and explicit `:443`
+normalize to the same origin; another port differs. A root slash normalizes away.
+Paths begin with `/` and reject percent escapes, backslashes, whitespace/control
+characters, query/fragment delimiters, and literal `.`/`..` segments.
+`/events/` matches `/events/a`, but not `/events` or `/events-other/a`.
+Queries do not participate: paths serving both assets and query-selected events
+must be separated before granting identity.
+
+Duplicate normalized selectors are invalid, even with different IDs. Overlaps
+are allowed: exact wins, otherwise the longest prefix wins, independently of
+entry order. Invalid entries fail settings load and `ts config validate`.
+
+Matching uses the authenticated reconstructed target's serialized path; percent
+escapes remaining there withhold identity. Earlier signing may already have
+normalized encoded dot segments or backslashes. On redirects, the raw Location
+path is also checked for percent escapes/backslashes before resolution; query
+escapes alone do not disqualify a path. This policy describes the actual
+reconstructed destination, not unavailable original pre-sign text.
+
+Every hop removes reserved `ts-ec` query pairs, including carried signed values
+and redirect echoes, then appends one canonical existing cookie EC only when
+both the destination and request qualify. Raw `x-ts-ec` is ignored and missing
+identity is never generated. Consent must be unexpired, GPC absent, and both
+existing jurisdiction-based EC creation and EID persistence decisions affirmative;
+when TCF applies this includes effective Purpose 1 and Purpose 4 after signal
+conflict handling. Existing adapter withdrawal/marker finalization is preserved.
+A vendor signature covering a stripped EC value may break.
+
+Matching endpoints always use upstream cache bypass and make the entire response
+chain private/no-store, even without EC. Unmatched resources use platform-default
+caching and preserve origin policy and `Vary`; public caching is not guaranteed.
+Creative sends use fixed `TrustedServer/1.0` UA, valid client Accept/Language, and
+supported normalized encoding only, with no browser cookies, authorization,
+referrer, or client IP. Terminal 3xx responses carrying a retained normalized
+Location fail with 502. The pinned SDK can remove Location without preserving its
+original presence in the finished response; that case can return a headerless
+3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
+Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
+for execution, response protections, and the separate future #982 capability.
+
+Inspect inventory samples without fetching or changing config:
+
+```bash
+ts config proxy explain https://measurement.example.com/events/impression --json --app-config trusted-server.toml --manifest edgezero.toml --no-env
+```
+
+Explain uses the runtime evaluator and existing app-config selection/environment
+overlay semantics. Without `--app-config`, `<app.name>.toml` resolves beside the
+manifest; `--no-env` skips overlays. It takes no EC/consent input; conditional
+eligibility is not proof of reader consent. Allowed and blocked decisions exit
+0; invalid URL/configuration exits nonzero. Neither explain nor audit creates
+identity grants automatically.
+
+**Upgrade:** empty lists are omitted from stored JSON; older binaries reject
+nonempty endpoint configuration. Deploy compatible binaries first, then validate
+and publish rules. Old configs on new binaries immediately get default-off
+identity and new header/redirect behavior. The transition withholds identity;
+use a separately configured blue/green service if that gap is unacceptable.
+
+**Rollback:** publish an old-compatible config without this field before rolling
+back binaries. The old binary restores old forwarding/header behavior, a privacy
+regression requiring an operator decision. Existing signed URLs reaching TS use
+current rules, including after rule removal. Purge relevant shared-cache entries
+where stale responses could skip evaluation; already cached browser responses
+cannot be recalled. Bound rollout expectations by TTLs or use a separately
+reviewed signed-URL version/cache-busting transition.
 
 ### `[[proxy.asset_routes]]`
 
@@ -2171,6 +2775,17 @@ Each `[[integrations.js_asset_proxy.assets]]` entry:
 | `proxy`             | String  | `enabled` | `enabled`, `disabled`, or `blocked` (removes script tags) |
 | `cache_ttl_seconds` | Integer | None      | Optional per-asset downstream cache TTL override          |
 
+JS Asset Proxy decides first for each script whose `src` matches an asset's
+`origin_url`, before other integrations rewrite the tag: `enabled` serves it
+from `path`, `blocked` removes the script, and `disabled` leaves it to other
+integrations.
+
+While `[integrations.prebid]` is enabled, an `enabled` asset whose `origin_url`
+matches Prebid `script_patterns` fails `ts config validate` and server startup,
+because it would load a second Prebid.js next to the managed bundle. Use
+`proxy = "disabled"` to let Prebid intercept the script, or `proxy = "blocked"`
+to remove it.
+
 ### lockr Integration
 
 **Section**: `[integrations.lockr]`
@@ -2487,16 +3102,17 @@ provider or bidder route.
 
 ### `[auction]`
 
-| Field                  | Type    | Default            | Description                                                                                                  |
-| ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `enabled`              | Boolean | `false`            | Enable the auction orchestrator                                                                              |
-| `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                               |
-| `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                 |
-| `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping) |
-| `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                      |
-| `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                   |
-| `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                   |
-| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                               |
+| Field                  | Type    | Default            | Description                                                                                                                     |
+| ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`              | Boolean | `false`            | Enable the auction orchestrator and `POST /auction`                                                                             |
+| `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                                                  |
+| `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                                    |
+| `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping)                    |
+| `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                                         |
+| `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                                      |
+| `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                                      |
+| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                                                  |
+| `mtls_slot`            | String  | `"blue"`           | Client identity slot that `mtls` providers present, `blue` or `green`; see [Provider mTLS](./auction-orchestration.md#rotation) |
 
 Creative markup delivered by `POST /auction` and the publisher SSAT/page-bids
 path is processed by two independent passes. With `sanitize_creatives = true`
@@ -2522,10 +3138,38 @@ bundle. With all three disabled,
 `adm` ships exactly as the bidder returned it, except that a creative larger than the
 1 MiB per-creative cap is rejected in every mode and its `adm` is dropped.
 Accepted external URLs are not host allowlisted by the sanitizer.
-`rewrite_creatives` and `sanitize_creatives` do not affect HTML or CSS fetched
-through `/first-party/proxy`. An explicitly set `rewrite_clicks` does apply to
-links in proxied HTML; unset, proxied HTML keeps wrapping links. See
+HTML and CSS fetched through `/first-party/proxy` are rewritten only while that
+endpoint is on, which needs `rewrite_creatives = true`; `sanitize_creatives`
+does not affect them. An explicitly set `rewrite_clicks` does apply to links in
+proxied HTML; unset, proxied HTML keeps wrapping links. See
 [Creative Processing](/guide/creative-processing#auction-rewrite-control).
+
+These switches also decide which endpoints answer:
+
+| Endpoint                                 | Answers while                                                                      |
+| ---------------------------------------- | ---------------------------------------------------------------------------------- |
+| `POST /auction`                          | `enabled = true`                                                                   |
+| `GET /first-party/proxy`                 | `rewrite_creatives = true`                                                         |
+| `GET`, `POST /first-party/sign`          | `rewrite_creatives = true`                                                         |
+| `GET /first-party/click`                 | `rewrite_clicks = true`, or `rewrite_creatives = true` with `rewrite_clicks` unset |
+| `GET`, `POST /first-party/proxy-rebuild` | same as `/first-party/click`                                                       |
+
+A turned-off endpoint returns `404` with `Cache-Control: no-store, private`;
+see [Route availability](/guide/api-reference#route-availability). The default
+creative switches keep all four creative endpoints on, and `enabled = false`,
+the default, turns `POST /auction` off.
+
+::: warning Turning a switch off breaks creatives already on a page
+Creatives already on a page keep their rewritten URLs. Once `rewrite_creatives`
+is turned off, they stop loading proxied assets. Once click wrapping is turned
+off, their links land on the `404` instead of the advertiser. Open tabs and
+cached copies of pages served before this upgrade, or before `enabled` was
+turned off, still call `POST /auction` and get the `404` until they are
+reloaded or the cache expires. After `enabled` is turned on, open tabs and
+cached copies of pages served while it was off send no `trustedServer` demand
+until they are reloaded or the cache expires. Publisher code that calls `tsjs.requestAds` keeps calling
+`POST /auction` from fresh pages too, and gets the same `404`.
+:::
 
 ::: warning Existing configs, upgrade sequencing, and rollback
 Default values are omitted from stored JSON; non-default values
@@ -2550,7 +3194,9 @@ in both directions: rolling back from `rewrite_creatives = true` with
 `rewrite_clicks = false` turns click wrapping back on, and rolling back from
 `rewrite_creatives = false` with `rewrite_clicks = true` turns it off. Rolling
 back from any `rewrite_clicks = false` also turns click wrapping back on in HTML
-fetched through `/first-party/proxy`.
+fetched through `/first-party/proxy`. Binaries that predate the endpoint
+switches keep every creative endpoint on whatever the switches say, and answer
+`POST /auction` with a `200` no-bid response while `enabled = false`.
 
 **Environment overlays:** The pinned EdgeZero loader cannot create missing TOML
 leaves. Existing configs must add **both** leaves under `[auction]`
@@ -2561,10 +3207,8 @@ missing leaf is silently ignored. `rewrite_clicks` is unset by default and so
 cannot appear as a TOML leaf until you set it; add `rewrite_clicks = true` or
 `false` under `[auction]` before relying on
 `TRUSTED_SERVER__AUCTION__REWRITE_CLICKS`. The leaf only preserves today's
-behavior when it matches what unset resolves to: with `rewrite_creatives =
-true`, `rewrite_clicks = true` does, but with `rewrite_creatives = false` no
-value does (`true` wraps auction links, `false` stops wrapping links in HTML
-fetched through `/first-party/proxy`).
+behavior when it matches what unset resolves to, which is the value of
+`rewrite_creatives`.
 :::
 
 ### Provider map
@@ -2592,7 +3236,8 @@ inventory, debug, and creative controls to the `aps` `profile_config`.
 Only bidder codes listed in `[auction.bidders]` are folded into Trusted Server
 requests. Unlisted publisher bids remain native browser demand. All provider
 endpoints must be absolute HTTPS URLs, except plain HTTP to `127.0.0.1` or
-`[::1]` for a local test bidder.
+`[::1]` for a local test bidder, or a provider that sets `allow_insecure_http`
+for an approved demo or test endpoint.
 
 The old and new blobs are mutually incompatible. Activate the new binary and
 map-shaped config together. A binary-first or config-first rolling deployment
@@ -2651,18 +3296,25 @@ endpoint = "https://mediator.example.com/mediate"
 timeout_ms = 500
 ```
 
-| Provider field   | Required | Default         | Description                                                   |
-| ---------------- | -------- | --------------- | ------------------------------------------------------------- |
-| `protocol`       | Yes      | None            | Must be `openrtb-2.6`                                         |
-| `profile`        | No       | `standard`      | `standard`, `prebid-server`, or `aps`                         |
-| `endpoint`       | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment   |
-| `timeout_ms`     | No       | Profile default | Provider logical budget before the remaining-auction cap      |
-| `routing`        | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles            |
-| `profile_config` | No       | `{}`            | Typed object owned by the selected profile                    |
-| `notifications`  | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization |
+| Provider field        | Required | Default         | Description                                                                                             |
+| --------------------- | -------- | --------------- | ------------------------------------------------------------------------------------------------------- |
+| `protocol`            | Yes      | None            | Must be `openrtb-2.6`                                                                                   |
+| `profile`             | No       | `standard`      | `standard`, `prebid-server`, or `aps`                                                                   |
+| `endpoint`            | Yes      | None            | Absolute HTTPS URL with host and no credentials or fragment; plain HTTP only with `allow_insecure_http` |
+| `allow_insecure_http` | No       | `false`         | Accept a plain `http://` endpoint for this provider only; approved demo/test endpoints only             |
+| `timeout_ms`          | No       | Profile default | Provider logical budget before the remaining-auction cap                                                |
+| `routing`             | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                                      |
+| `profile_config`      | No       | `{}`            | Typed object owned by the selected profile                                                              |
+| `notifications`       | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization                                           |
+| `mtls`                | No       | `false`         | Present the active `mtls_slot` client certificate (Fastly only)                                         |
 
 A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
-`[::1]`.
+`[::1]`. Plain HTTP to any other host requires that provider's
+`allow_insecure_http = true` and is for approved demo or test endpoints only:
+its requests carry client IP, geo, consent signals and identifiers in
+cleartext, and its responses can be altered in transit. A provider with
+`mtls = true` needs an `https` endpoint; see
+[Provider mTLS](./auction-orchestration.md#provider-mtls).
 
 ### Profile configuration
 
@@ -2796,9 +3448,9 @@ restore the origin freshness policy. This includes an absent
 `[creative_opportunities]` section, `enabled = false`, no slot matching the
 path, or a disabled auction. The `private` directive prevents shared caches
 that use `Cache-Control` from storing the document. The policy replaces the
-origin browser cache policy except when the origin sends `private` or
-`no-store`, which are preserved. Bot, prefetch, and consent-denied requests
-also retain the origin policy because they can produce a request-specific
+origin browser cache policy except when the origin sends whole-response
+`private` or `no-store`, which are preserved. Bot, prefetch, and consent-denied
+requests also retain the origin policy because they can produce a request-specific
 representation for the same URL. Error responses and non-document requests
 retain the origin policy.
 
@@ -2993,7 +3645,8 @@ Cookie names match exactly and case-sensitively: `session` and `Session` are
 different names. Use nonempty ASCII HTTP token names; whitespace, `;`, `=`, and
 non-ASCII characters are invalid. Configuration rejects invalid names, duplicates
 within a list, overlap between lists, and TS identity cookies (`ts-ec`, `ts-eids`,
-`sharedId`) in the key list. Identity cookies may be listed for bypass. Wildcards,
+`__Host-ts-eids-mirror` and the SharedID cookie, which is Prebid's configured
+`storage.name` or `sharedId` without one) in the key list. Identity cookies may be listed for bypass. Wildcards,
 prefixes, and regular expressions are not supported. With either list nonempty, parsing of all
 `Cookie` fields after existing request preparation bypasses duplicate key-cookie names,
 invalid names, and malformed key-cookie values. When independence is `true`,
@@ -3333,7 +3986,7 @@ Configuration is validated at startup:
 **Error Format**:
 
 ```
-Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1], with a host and no credentials or fragment
+Configuration error: provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment
 ```
 
 ## Best Practices

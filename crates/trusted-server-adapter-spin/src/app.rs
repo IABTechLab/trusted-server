@@ -16,7 +16,7 @@ use edgezero_core::ingress::{InboundOrigin, OriginSource};
 use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::router::{RouterBuilder, RouterService};
 use error_stack::Report;
-use trusted_server_core::auction::endpoints::handle_auction;
+use trusted_server_core::auction::endpoints::{AuctionIdentity, handle_auction};
 use trusted_server_core::auction::{
     AuctionOrchestrator, build_orchestrator_with_plan, compile_auction_plan,
 };
@@ -24,15 +24,11 @@ use trusted_server_core::cache_policy::EdgeCacheHeader;
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
 use trusted_server_core::config_payload::settings_from_config_blob;
 use trusted_server_core::ec::EcContext;
-use trusted_server_core::ec::admin::{
-    admin_ec_lookup_not_supported as core_admin_ec_lookup_not_supported,
-    deny_admin_diagnostic_fallback, handle_admin_eids_lookup,
-};
-use trusted_server_core::ec::batch_sync::answer_batch_sync_locally;
-use trusted_server_core::ec::identify::answer_identify_locally;
-use trusted_server_core::ec::registry::PartnerRegistry;
+use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
+use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
+use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
 use trusted_server_core::http_util::{RuntimeRequestOrigin, sanitize_forwarded_headers};
 use trusted_server_core::integrations::{IntegrationRegistry, ProxyDispatchInput};
 use trusted_server_core::platform::{ClientInfo, HttpClient, RuntimeServices};
@@ -60,21 +56,21 @@ use crate::middleware::{
 };
 use crate::platform::build_runtime_services;
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
-use crate::platform::{ConfigStoreHandleAdapter, SpinSecretStoreAdapter};
+use crate::platform::{
+    ConfigStoreHandleAdapter, SPIN_DEFAULT_CONFIG_LABEL, SpinSecretStoreAdapter,
+};
 
 // ---------------------------------------------------------------------------
 // AppState
 // ---------------------------------------------------------------------------
-
-/// Spin auto-provides this key-value store label without runtime configuration.
-#[cfg(all(feature = "spin", target_arch = "wasm32"))]
-const SPIN_DEFAULT_CONFIG_STORE: &str = "default";
 
 /// Application state built once at startup and shared across all requests.
 pub struct AppState {
     settings: Arc<Settings>,
     orchestrator: Arc<AuctionOrchestrator>,
     registry: Arc<IntegrationRegistry>,
+    /// Identity state built with the app. This adapter has no EC record store.
+    identity: Arc<IdentityApp>,
     services: Option<RuntimeServices>,
 }
 
@@ -91,7 +87,7 @@ fn build_state() -> Result<Arc<AppState>, Report<TrustedServerError>> {
 
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
 fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
-    let config_store_name = StoreName::from(SPIN_DEFAULT_CONFIG_STORE);
+    let config_store_name = StoreName::from(SPIN_DEFAULT_CONFIG_LABEL);
     let config_key = default_config_key();
     // `for_label` defers open failures to the first read, which the
     // read error branch below reports.
@@ -139,14 +135,28 @@ fn build_state_with_services(
     settings
         .publisher
         .drop_origin_host_header_override_for_spin();
+    settings
+        .ec
+        .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Spin)?;
+    settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
+    trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Spin")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
+    let settings = Arc::new(settings);
+    let identity = IdentityApp::build(Arc::clone(&settings), IdentityPlatform::default())?;
+    // Follows the identity app. The `/_ts/consent` arm in `router_builder`
+    // still answers without a graph or EC finalization, so wiring a record
+    // store here must also route consent updates through finalization, or
+    // the browser will be told to sync and every POST will return 503.
+    let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
+
     Ok(Arc::new(AppState {
-        settings: Arc::new(settings),
+        settings,
         orchestrator: Arc::new(orchestrator),
         registry: Arc::new(registry),
+        identity,
         services,
     }))
 }
@@ -189,8 +199,9 @@ fn publisher_fallback_methods() -> [Method; 7] {
 }
 
 // Named routes paired with the methods they handle directly. Every other
-// publisher-fallback method on these paths is routed to the fallback so it
-// reaches the publisher origin rather than a router-level 405.
+// publisher-fallback method on these paths is routed to the fallback rather
+// than a router-level 405. The fallback forwards it to the publisher origin,
+// except that a `/_ts/` path is answered locally.
 const LEGACY_ADMIN_DENY_METHODS: &[Method] = &[
     Method::GET,
     Method::POST,
@@ -368,20 +379,6 @@ pub(crate) fn normalize_spin_request(req: &mut RequestParts) {
 // Health probe
 // ---------------------------------------------------------------------------
 
-/// Builds the `GET /health` liveness response (`200 ok`, `text/plain`).
-///
-/// Mirrors the Fastly entry point and Axum adapter so deployments reusing
-/// Trusted Server health probes see identical behaviour on Spin. Served only
-/// once application state is built, so a startup failure answers 503 here too.
-/// Spin's platform-provided `/.well-known/spin/health` is left untouched.
-fn health_response() -> Response {
-    let mut resp = Response::new(edgezero_core::body::Body::from("ok"));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    resp
-}
-
 /// Builds the geo-aware [`EcContext`] for consent-gated endpoints (`/auction`,
 /// `/_ts/page-bids`, and the publisher fallback).
 ///
@@ -434,10 +431,6 @@ fn admin_key_management_not_supported() -> Response {
     response
 }
 
-fn admin_ec_lookup_not_supported() -> Response {
-    core_admin_ec_lookup_not_supported()
-}
-
 /// Builds the local `404 Not Found` returned for legacy `/admin/keys/*`
 /// aliases on the Spin adapter.
 ///
@@ -453,6 +446,16 @@ fn legacy_admin_alias_denied() -> Response {
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
+}
+
+// ---------------------------------------------------------------------------
+// Startup error fallback
+// ---------------------------------------------------------------------------
+
+/// Returns a [`RouterService`] with liveness/readiness probes and generic
+/// 503 Service Unavailable responses on ordinary routes. The adapter logs the startup cause before selecting this error-independent policy.
+fn startup_error_router() -> RouterService {
+    startup_unavailable_router(&publisher_fallback_methods())
 }
 
 // ---------------------------------------------------------------------------
@@ -472,15 +475,18 @@ impl Hooks for TrustedServerApp {
     }
 
     fn routes() -> Result<RouterService, EdgeError> {
-        // Every startup failure answers 503 with a generic message, so the
-        // report never reaches an anonymous caller. It is logged at error,
-        // which `EdgeZero`'s managed backend writes to the component's stderr.
-        let state = build_state().map_err(|report| {
-            log::error!("{report:?}");
-            EdgeError::service_unavailable("Service Unavailable")
-        })?;
-
-        Ok(router_builder(&state).build())
+        // A startup failure serves the failure router rather than failing
+        // assembly, so liveness stays up and readiness and every supported
+        // route answer the fixed unavailable response. The report never
+        // reaches an anonymous caller. Its boot-target diagnostic stays visible
+        // when ordinary logging is Off.
+        Ok(match build_state() {
+            Ok(state) => router_builder(&state).build(),
+            Err(report) => {
+                log::error!(target: edgezero_core::BOOT_LOG_TARGET, "{report:?}");
+                startup_error_router()
+            }
+        })
     }
 }
 
@@ -598,23 +604,6 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         let cache_purge_unsupported_handler =
             |_ctx: RequestContext| async { Ok::<Response, EdgeError>(cache_purge_not_supported()) };
 
-        let admin_ec_not_supported_handler = |_ctx: RequestContext| async {
-            Ok::<Response, EdgeError>(admin_ec_lookup_not_supported())
-        };
-
-        // Admin EIDs echo: pure request inspection (no KV), so this adapter
-        // serves the real handler.
-        let s = Arc::clone(&state);
-        let admin_eids_handler = move |ctx: RequestContext| {
-            let s = Arc::clone(&s);
-            async move {
-                let req = ctx.into_request()?;
-                let result = PartnerRegistry::from_ec(&s.settings.ec)
-                    .and_then(|registry| handle_admin_eids_lookup(&registry, &req));
-                Ok::<Response, EdgeError>(result.unwrap_or_else(|e| http_error(&e)))
-            }
-        };
-
         // Partner APIs are answered locally so a partner's Bearer token and
         // mapping body never reach the publisher origin. Every method is
         // claimed: this adapter has no EC record store, so identify and batch
@@ -625,13 +614,19 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             async move {
                 let req = ctx.into_request()?;
                 Ok::<Response, EdgeError>(
-                    answer_identify_locally(&s.settings, &req).unwrap_or_else(|e| http_error(&e)),
+                    s.identity
+                        .unavailable_identify(&req)
+                        .unwrap_or_else(|e| http_error(&e)),
                 )
             }
         };
-        let batch_sync_handler = |ctx: RequestContext| async move {
-            let req = ctx.into_request()?;
-            Ok::<Response, EdgeError>(answer_batch_sync_locally(&req))
+        let batch_state = Arc::clone(&state);
+        let batch_sync_handler = move |ctx: RequestContext| {
+            let state = Arc::clone(&batch_state);
+            async move {
+                let req = ctx.into_request()?;
+                Ok::<Response, EdgeError>(state.identity.batch_sync(req).await)
+            }
         };
 
         // /auction
@@ -662,8 +657,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
                     handle_auction(
                         &s.settings,
                         &s.orchestrator,
-                        None,
-                        None,
+                        AuctionIdentity::default(),
                         &mut ec_context,
                         &services,
                         req,
@@ -717,8 +711,9 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             async move {
                 let services = s.services_for_request(&ctx)?;
                 let req = ctx.into_request()?;
+                let ec = build_ec_context(&s.settings, &services, &req);
                 Ok::<Response, EdgeError>(
-                    handle_first_party_proxy(&s.settings, &services, req)
+                    handle_first_party_proxy(&s.settings, &services, &ec, req)
                         .await
                         .unwrap_or_else(|e| http_error(&e)),
                 )
@@ -732,8 +727,9 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             async move {
                 let services = s.services_for_request(&ctx)?;
                 let req = ctx.into_request()?;
+                let ec_context = build_ec_context(&s.settings, &services, &req);
                 Ok::<Response, EdgeError>(
-                    handle_first_party_click(&s.settings, &services, req)
+                    handle_first_party_click(&s.settings, &services, &ec_context, req)
                         .await
                         .unwrap_or_else(|e| http_error(&e)),
                 )
@@ -782,6 +778,16 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         ) -> Result<Response, EdgeError> {
             let services = state.services_for_request(&ctx)?;
             let mut req = ctx.into_request()?;
+            if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
+                // Reserve this path without an identity graph; never forward
+                // consent snapshots or acknowledge an unpersisted revocation.
+                return Ok(
+                    match IdentityApp::prepare_consent_update(&services, req).await {
+                        Ok(req) => state.identity.consent_update(&req),
+                        Err(response) => *response,
+                    },
+                );
+            }
             if let Some(response) = deny_admin_diagnostic_fallback(&req) {
                 return Ok(response);
             }
@@ -870,10 +876,13 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
 
         let trace_state = Arc::clone(&state);
         let mut builder = RouterService::builder()
-            .pre_dispatch_hook_arc(Arc::new(TracePreDispatchHook::new(
-                Arc::clone(&state.settings),
-                Arc::new(move |request| trace_metadata(&trace_state, request)),
-            )))
+            .pre_dispatch_hook(ProbePreDispatchHook::new(
+                StartupState::Ready,
+                Some(Arc::new(TracePreDispatchHook::new(
+                    Arc::clone(&state.settings),
+                    Arc::new(move |request| trace_metadata(&trace_state, request)),
+                ))),
+            ))
             // Outermost middleware: strips the configured trusted-client-IP
             // headers before anything else sees the request. Must stay first —
             // any middleware registered ahead of it would observe the
@@ -886,12 +895,15 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             // from Spin's synthetic runtime headers) so no handler can opt out of
             // the de-spoofing invariant. Runs after auth so the basic-auth gate
             // continues to see the original request, matching prior behaviour.
-            .middleware(NormalizeMiddleware::new())
-            // Cheap liveness probe, matching the Fastly/Axum adapters. Registered
-            // explicitly so it is not absorbed by the publisher `/{*rest}` fallback.
-            .get("/health", |_ctx: RequestContext| async {
-                Ok::<Response, EdgeError>(health_response())
-            })
+            .middleware(NormalizeMiddleware::new());
+        // The core identity app registers `GET` on the admin EC and EIDs
+        // lookups; without a record store, admin EC lookup answers 501.
+        builder = state.identity.mount(builder);
+        let ec_state = Arc::clone(&state);
+        builder = state.identity.mount_ec_route(builder, move |context| {
+            ec_state.services_for_request(context)
+        });
+        builder = builder
             .get("/.well-known/trusted-server.json", discovery_handler)
             .post("/verify-signature", verify_handler)
             // Canonical admin key routes. These match `Settings::ADMIN_ENDPOINTS`
@@ -905,14 +917,6 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             // credentials and key-management payloads to the origin.
             .post("/_ts/admin/keys/rotate", admin_not_supported_handler)
             .post("/_ts/admin/keys/deactivate", admin_not_supported_handler)
-            // Admin EC lookup routes. Registered explicitly (like the key
-            // routes above) so they never fall through to the publisher
-            // fallback, and they match `Settings::ADMIN_ENDPOINTS` for auth
-            // coverage. The EC identity graph is Fastly KV backed, so this
-            // adapter has no store to read.
-            .get("/_ts/admin/ec", admin_ec_not_supported_handler)
-            .get("/_ts/admin/ec/{id}", admin_ec_not_supported_handler)
-            .get("/_ts/admin/eids", admin_eids_handler)
             .post("/auction", auction_handler)
             .get(PAGE_BIDS_PATH, page_bids_handler.clone())
             .route(PAGE_BIDS_PATH, Method::OPTIONS, page_bids_options_handler)
@@ -947,7 +951,11 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
                 method.clone(),
                 identify_handler.clone(),
             );
-            builder = builder.route("/_ts/api/v1/batch-sync", method.clone(), batch_sync_handler);
+            builder = builder.route(
+                "/_ts/api/v1/batch-sync",
+                method.clone(),
+                batch_sync_handler.clone(),
+            );
         }
 
         for method in LEGACY_ADMIN_DENY_METHODS {
@@ -958,7 +966,8 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         // Mirror the Fastly/Axum publisher fallback: every supported method that is
         // not a named route's primary method falls through to the publisher origin
         // (e.g. HEAD /, OPTIONS /page preflight, HEAD /first-party/proxy) instead of
-        // returning a router-level 405. tsjs handling stays GET-only (see dispatch).
+        // returning a router-level 405, and a `/_ts/` path is answered locally.
+        // tsjs handling stays GET-only (see dispatch).
         for (path, primary_methods) in named_fallback_paths() {
             for method in publisher_fallback_methods() {
                 if !primary_methods.contains(&method) {
@@ -1007,6 +1016,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mtls_auction_provider_fails_startup() {
+        let mut settings = multi_provider_settings();
+        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        settings.auction.providers.insert(id, provider);
+
+        let Err(error) = build_state_with_settings(settings) else {
+            panic!("should refuse to start with an mtls auction provider");
+        };
+
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("example-mtls")
+                && message.contains("Spin adapter cannot present client certificates"),
+            "should name the provider and the adapter: {message}"
+        );
+    }
+
+    #[test]
     fn enabled_identity_provider_fails_startup() {
         let mut settings = multi_provider_settings();
         settings.ec.identity_providers =
@@ -1029,6 +1056,28 @@ mod tests {
         let (mut parts, body) = request.into_parts();
         normalize_spin_request(&mut parts);
         *req = Request::from_parts(parts, body);
+    }
+
+    #[test]
+    fn explicit_ec_storage_is_rejected_before_route_or_provider_work() {
+        for storage in [
+            serde_json::json!({"provider":"fastly","store":"exact-fixture-binding"}),
+            serde_json::json!({"provider":"records","store":"trusted_server_kv"}),
+        ] {
+            let mut settings = Settings::default();
+            settings.ec.storage =
+                Some(serde_json::from_value(storage).expect("should parse pure provider settings"));
+            let error = build_state_with_settings(settings)
+                .err()
+                .expect("should reject unsupported EC provider before route work");
+            assert!(format!("{error:?}").contains("ec.storage.provider is unsupported"));
+        }
+        let mut settings = Settings::default();
+        settings.ec.ec_store = Some("legacy-unsupported-binding".to_owned());
+        assert!(
+            build_state_with_settings(settings).is_err(),
+            "should reject unsupported legacy selection before route or provider work"
+        );
     }
 
     fn multi_provider_settings() -> Settings {
@@ -1058,6 +1107,7 @@ mod tests {
                         id.parse().expect("should parse provider ID"),
                         trusted_server_core::auction::ProviderConfig {
                             allow_insecure_http: false,
+                            mtls: false,
                             protocol: "openrtb-2.6".to_string(),
                             profile: "standard".to_string(),
                             endpoint: format!("https://{id}.example/openrtb"),
@@ -1083,6 +1133,7 @@ mod tests {
             "aps-main".parse().expect("should parse APS provider ID"),
             trusted_server_core::auction::ProviderConfig {
                 allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: "aps".to_string(),
                 endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -1512,20 +1563,41 @@ mod tests {
 
     #[test]
     fn routes_answer_startup_failure_with_generic_service_unavailable() {
-        let Err(error) = TrustedServerApp::routes() else {
-            panic!("should fail startup without the production config store");
-        };
+        // Host targets have no production config store, so startup fails and
+        // `routes()` serves the failure router instead of failing assembly.
+        let router =
+            TrustedServerApp::routes().expect("should serve the failure router when startup fails");
 
-        assert_eq!(
-            error.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "should answer 503 for every startup failure"
-        );
-        assert_eq!(
-            error.message(),
-            "Service Unavailable",
-            "should not echo the startup report to callers"
-        );
+        for (path, status, body) in [
+            ("/health", StatusCode::OK, "ok"),
+            (
+                "/ready",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Service Unavailable\n",
+            ),
+            (
+                "/",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Service Unavailable\n",
+            ),
+        ] {
+            let response = futures::executor::block_on(
+                router.clone().oneshot(
+                    edgezero_core::http::request_builder()
+                        .uri(path)
+                        .body(edgezero_core::body::Body::empty())
+                        .expect("should build request"),
+                ),
+            )
+            .expect("should route startup-failure request");
+
+            assert_eq!(response.status(), status, "should answer {path}");
+            assert_eq!(
+                response.into_body().into_bytes().as_deref(),
+                Some(body.as_bytes()),
+                "should not echo the startup report to callers on {path}"
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -1807,5 +1879,71 @@ mod trace_dispatch_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_contract_tests {
+    use super::*;
+
+    #[test]
+    fn startup_failure_matrix_preserves_liveness_without_disclosure() {
+        futures::executor::block_on(async {
+            let router = startup_error_router();
+            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            edgezero_core::http::request_builder()
+                                .method(method)
+                                .uri(path)
+                                .body(edgezero_core::body::Body::empty())
+                                .expect("should construct startup request"),
+                        )
+                        .await
+                        .expect("should serve startup response");
+                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                    assert_eq!(
+                        response.status().as_u16(),
+                        if live { 200 } else { 503 },
+                        "should classify {method} {path}"
+                    );
+                    assert_eq!(
+                        response.headers()["cache-control"],
+                        "no-store",
+                        "should prevent startup caching"
+                    );
+                    assert_eq!(
+                        response.headers()["content-type"],
+                        if live {
+                            "text/plain"
+                        } else {
+                            "text/plain; charset=utf-8"
+                        },
+                        "should preserve startup content type"
+                    );
+                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                        assert!(!response.headers().contains_key(name), "should omit {name}");
+                    }
+                    let body = response
+                        .into_body()
+                        .into_bytes()
+                        .expect("should read startup body");
+                    let expected: &[u8] = if method == "HEAD" {
+                        b""
+                    } else if live {
+                        b"ok"
+                    } else {
+                        b"Service Unavailable\n"
+                    };
+                    assert_eq!(
+                        body.as_ref(),
+                        expected,
+                        "should emit exact safe body for {method} {path}"
+                    );
+                }
+            }
+        });
     }
 }

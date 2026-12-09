@@ -44,6 +44,9 @@ commands are shown explicitly.
 | `ts dev proxy ca path`           | macOS only    | Print the per-machine CA certificate path                                                        | `ts dev proxy ca path`                                                                                         |
 | `ts dev proxy ca regenerate`     | macOS only    | Regenerate the per-machine CA (invalidates prior trust)                                          | `ts dev proxy ca regenerate`                                                                                   |
 | `ts dev proxy ca uninstall`      | macOS only    | Remove the CA from the OS trust store                                                            | `ts dev proxy ca uninstall`                                                                                    |
+| `ts ec`                          | Linux + macOS | Edge Cookie identity diagnostics through a deployed service's admin routes                       | `ts ec <COMMAND>`                                                                                              |
+| `ts ec eids`                     | Linux + macOS | Preview which configured partners would match `ts-eids` and SharedID cookie values               | `ts ec eids [OPTIONS] --service <SERVICE> <--ts-eids <TS_EIDS>\|--shared-id <SHARED_ID>>`                      |
+| `ts ec show`                     | Linux + macOS | Show the identity-graph record stored for an EC ID and its auction EID preview                   | `ts ec show [OPTIONS] --service <SERVICE> <EC_ID>`                                                             |
 | `ts healthcheck`                 | Linux + macOS | Probe a deployed version until it reports healthy                                                | `ts healthcheck [OPTIONS] --adapter <ADAPTER> --domain <DOMAIN> --service-id <SERVICE_ID> --version <VERSION>` |
 | `ts prebid`                      | Linux + macOS | Trusted Server Prebid commands                                                                   | `ts prebid <COMMAND>`                                                                                          |
 | `ts prebid client`               | Linux + macOS | Generate a local external Prebid client bundle and update config metadata                        | `ts prebid client [OPTIONS]`                                                                                   |
@@ -100,6 +103,18 @@ ts provision --adapter fastly
 ts config push --adapter fastly
 ts serve --adapter fastly
 ```
+
+For Axum, follow [Getting started, Option B](./getting-started#option-b-—-axum-server):
+`ts config push --adapter axum --local` writes the local config map beneath the
+manifest's `.edgezero` directory. Export `EDGEZERO__ADAPTER__CONFIG_DIR` pointing
+there, a writable `EDGEZERO__ADAPTER__DATA_DIR`, and the referenced
+`EDGEZERO__SECRETS__*` values before `ts serve --adapter axum` in the same shell.
+Serve inherits those inputs and runs the manifest's serve command (the repository
+uses `cargo run -p trusted-server-adapter-axum`). It does not publish config,
+load `.env` files, or generate secrets. Restart after changing config or secrets.
+Pair push’s `--manifest` with serve’s `EDGEZERO_MANIFEST` when selecting a custom
+manifest; derive the prepared config directory from that same manifest. The
+quickstart pins both selectors to the repository manifest.
 
 ## Configuration commands
 
@@ -355,6 +370,10 @@ register routes or rewrite HTML until you set
 `assets[].proxy` values to `"enabled"` or `"blocked"`. Some candidates may be
 runtime-injected scripts; JS Asset Proxy only rewrites matching script `src` URLs
 present in HTML processed by Trusted Server.
+
+While `[integrations.prebid]` is enabled, an entry whose URL matches Prebid
+`script_patterns` cannot be `"enabled"`; keep it `"disabled"` so Prebid
+intercepts the script, or set it to `"blocked"`.
 
 If a config already exists, avoid overwriting it:
 

@@ -12,6 +12,142 @@ The Prebid integration enables server-side header bidding through Prebid Server 
 
 Prebid is the leading open-source header bidding solution that allows publishers to offer ad inventory to multiple demand sources simultaneously, maximizing revenue through competition.
 
+## Identity-only mode
+
+To enable identity-only mode, update the existing `[integrations.prebid]` table
+in your application configuration (`trusted-server.toml` or the configuration
+published to your deployment):
+
+```toml
+[integrations.prebid]
+enabled = true
+mode = "identity"
+```
+
+Keep your existing external bundle, module selection and managed User ID settings
+in that table. Do not add a second `[integrations.prebid]` table if one already
+exists. Publish the updated application configuration to activate the mode;
+deploying the application code alone does not select it.
+
+The default, `"auction"`, keeps the existing Trusted Server bidder and GPT refresh
+behavior. Unknown modes fail configuration parsing.
+
+Identity mode still loads the configured external Prebid bundle and applies
+managed User ID configuration and its existing consent handling. Publisher
+bidders, ad units and GPT refresh remain under publisher control: no
+`trustedServer` bidder is registered or added. Include the publisher's required
+bidder and User ID modules in the external bundle as usual. Identity mode leaves
+publisher auction timeout/debug and User Sync settings untouched; configure them
+through Prebid. The auction-mode User Sync preset is not applied in identity mode.
+Managed User ID consent setup still retries at load and during active sampling,
+including when a silent CMP stub is replaced.
+
+After Prebid admits each publisher auction (including prerender activation), tsjs reads `__Host-ts-eids-mirror` and adds its live
+IDs to that auction's first-party data. Existing publisher IDs and other data are
+preserved, and Prebid's normal activity controls apply before bidder delivery.
+The server writes this mirror only for eligible provider-owned IDs from partners
+with `bidstream_enabled` and `mirror_enabled`. Malformed mirrors and expired IDs
+are ignored. Removing or replacing the cookie takes effect on the next auction;
+mirror IDs are never stored in global Prebid configuration. After native User ID
+modules enrich the request, identity mode removes exact duplicate UID data at
+client bidder delivery and in the final Prebid Server HTTP payload, including
+compressed requests. Different IDs, `atype` values and EID/UID metadata remain
+separate. This also normalizes exact duplicates supplied by the publisher in the
+outgoing copy; publisher input objects, global configuration and the native ID
+getter remain unchanged.
+
+Native Prebid User ID module IDs are captured into the existing one-day
+`ts-eids` cookie for server ingestion, including pages that never run an auction.
+Identity mode samples Prebid's unmodified, consent-filtered native getter when
+the shim starts and once per second while the document is visible. It writes
+changed values only and clears stale capture when the native getter returns no
+usable IDs or fails. Publisher-configured `ortb2.user.ext.eids` remain available
+to publisher auctions but are excluded from identity-mode capture.
+
+Prebid can yield while processing queued publisher setup, so its getter may be
+empty during startup even when the carried cookie is still valid. The first
+sample clears that unconfirmed cookie; a later sample restores it once native
+IDs become available. This deliberately avoids retaining IDs for a startup grace
+period that could also delay clearing after consent denial.
+
+Sampling pauses while hidden and on `pagehide`, and resumes with a fresh read
+when visible or after a visible BFCache restore. A hidden document's cookie is
+rechecked on its next active sample. No auction or forced ID refresh is started
+to obtain IDs.
+
+Mirrored IDs are not copied back into this cookie. This mode does not
+independently grant consent. It does not disable server auctions configured
+elsewhere.
+
+### Consent reporting to the EC route
+
+In identity mode, when the mounted EC route has a record store, the server
+injects `window.__tsjs_prebid.ecRoute = "/_ts/api/v1/ec"`. tsjs reports the
+publisher CMP's TCF and GPP decisions to that same-origin route, so a reader who consents after the page loads gets an Edge Cookie on that page
+view and a withdrawal reaches the server without waiting for the next
+navigation. tsjs only observes the existing `__tcfapi` and `__gpp` APIs; it
+never installs a CMP. Without an injected route, or with no CMP on the page, no
+call is made. Auction mode and adapters without a bound identity record store
+omit the route, including adapters where it returns 501.
+
+When Sourcepoint is enabled, it remains the page's only consent reporter through
+`/_ts/consent`, so Prebid receives no `ecRoute`. This holds even when
+`rewrite_sdk = false` or the CMP loads later. Prebid still captures native IDs
+and merges the navigation mirror in identity mode. A settled TCF refusal of
+Purpose 1 or 4 that Sourcepoint observes deletes the mirror cookie at once, so
+later auctions on that page merge no mirrored IDs. Sourcepoint's endpoint does
+not mint identity: these pages wait for a later eligible navigation to establish
+an EC after consent. A TCF-only server reconciliation can also wait for that
+navigation. A future migration must move both reporters onto one queue and
+define identity minting and null-clear behavior together.
+
+Each report is a `POST` with the CMP's TC string (when GDPR applies) and GPP
+string, with at most 32 applicable GPP section IDs. Reports are sent in order,
+one at a time. A newer grant replaces a grant still waiting to be sent, but a
+possible withdrawal is never replaced:
+it is sent after the call in flight and before any later change. A failed
+withdrawal is resent on the next consent change, focus or visibility change;
+a failed grant is dropped until the CMP reports again. Validation rejections
+(400 or 413) discard the rejected report while keeping IDs suppressed, so
+a later valid decision can reach the route. Other statuses, including 422,
+leave delivery uncertain. The browser also rejects reports
+over the route's 8 KiB per-signal or 16 KiB total-body limits before fetch, so a
+local keepalive quota failure cannot strand a later decision.
+
+When EC reporting is active, the route's mirrored IDs and separate `sharedId`
+(as a `pubcid.org` EID) are merged into identity-mode
+publisher auctions in place
+of the mirror cookie while that cookie is unchanged. While a possible
+withdrawal is waiting or in flight, no mirrored or route IDs are merged; a
+TCF denial of Purpose 1 or 4 also deletes the mirror cookie at once. A merge
+happens when the publisher calls `requestBids`, so a withdrawal made while
+Prebid is still delaying that auction does not reach it. Auction mode merges
+nothing in the browser.
+
+Each API's first applicable reading is treated as a possible withdrawal, even
+if it matches a current cookie: the CMP may have changed that cookie since
+navigation. Mirrored IDs wait for confirmation on every page view. An overtaken
+answer also suppresses merging until a later report is confirmed, so its newly
+written cookie cannot reintroduce stale IDs. Suppression starts as soon as a
+distinct report queues behind an in-flight call, because response cookies can
+arrive before its body finishes; a failed body cannot lift suppression either.
+
+### SharedID opt-out
+
+Prebid's SharedID module honors `_pubcid_optout` in a cookie or in
+localStorage, but the server can read only the cookie. In both modes tsjs
+copies an active localStorage opt-out, using Prebid's own rule (a non-empty
+value whose optional `_pubcid_optout_exp` is in the future), into a host-only
+`_pubcid_optout` cookie with a `_ts_pubcid_optout_src` marker. The copy lasts
+until the localStorage expiry or one year, and is removed when the localStorage
+opt-out ends. Unmarked publisher cookies are left alone, but the marker cannot
+identify a publisher overwrite of a marked copy. While the cookie is present
+(including an empty value) or localStorage opt-out is active, identity mode
+drops `pubcid.org` and `sharedid.org` IDs, case-insensitively, from mirrored
+and route IDs. The copy runs at load, on visibility changes, before each route
+report and, in auction mode, before each `requestBids`; in identity mode it
+also runs once per second.
+
 ## Configuration
 
 Prebid configuration has two independent owners:
@@ -22,9 +158,15 @@ Prebid configuration has two independent owners:
 - `[auction.providers.<id>]`, its `profile_config`, `notifications`, and
   `[auction.bidders]` own every Prebid Server request.
 
+A Prebid Server that requires a TLS client certificate, such as the AWS example
+with verification on, needs `mtls = true` on its provider. See
+[Provider mTLS](../auction-orchestration.md#provider-mtls).
+
 ```toml
 [integrations.prebid]
 enabled = true
+# Use "identity" for identity-only browser behavior; "auction" is the default.
+mode = "auction"
 timeout_ms = 1000
 debug = false
 client_side_bidders = ["example-browser"]
@@ -92,6 +234,8 @@ provider = "pbs-main"
 | Field                                           | Default                                                                | Ownership and behavior                                                              |
 | ----------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `enabled`                                       | `true`                                                                 | Enables browser bundle injection/interception; it does not create a server provider |
+| `mode`                                          | `"auction"`                                                            | Use `"identity"` for ID capture/mirroring without browser auction or GPT hooks      |
+| `consent_hash_format`                           | `"legacy"`                                                             | SharedID `_cst` compatibility; see the format table below                           |
 | `account_id`                                    | `None`                                                                 | Optional browser-injected account value                                             |
 | `timeout_ms`                                    | `1000`                                                                 | Browser Prebid.js timeout only                                                      |
 | `debug`                                         | `false`                                                                | Browser Prebid.js debug only                                                        |
@@ -110,6 +254,61 @@ provider = "pbs-main"
 | `managed_user_ids[].storage.name`               | Required when `storage` exists                                         | Cookie or local-storage key the module reads and writes                             |
 | `managed_user_ids[].storage.expires`            | Prebid's own default                                                   | Storage lifetime in days; at least 1. Any per-module ceiling is the module's own    |
 | `managed_user_ids[].storage.refresh_in_seconds` | Prebid's own default                                                   | Seconds before the module may refresh the stored value; at least 1                  |
+
+### SharedID consent-hash compatibility
+
+The server writes Prebid's `<storage.name>_cst` companion for an eligible SharedID after the page reports its TCF state.
+Set `consent_hash_format` under `[integrations.prebid]` to match the Prebid.js
+bundle the page runs:
+
+| Setting              | Prebid.js versions | TCF fields                                    | COPPA contribution   | Handler without data |
+| -------------------- | ------------------ | --------------------------------------------- | -------------------- | -------------------- |
+| `legacy` (default)   | Through 11.13      | GDPR scope and TC string                      | Literal `0`          | Hash of JSON `null`  |
+| `with-coppa`         | 11.14–11.40        | GDPR scope and TC string                      | Hash of JSON `false` | Empty                |
+| `with-addtl-consent` | 11.41–11.53        | GDPR scope, TC string, and Additional Consent | Hash of JSON `false` | Empty                |
+| `with-null-hash`     | 11.54 onward       | GDPR scope, TC string, and Additional Consent | Hash of JSON `false` | Hash of JSON `null`  |
+
+A TC string does not encode the CMP's `gdprApplies` flag. The server defers the companion write on navigation, including when no TC cookie has arrived.
+After the page's CMP reports, the managed Prebid integration sends its
+scope and TC string to the same-origin EC route with a read-only GET.
+Publisher-owned static TCF configurations use the configured consent data.
+When a live CMP and a later static configuration disagree, the integration
+uses Prebid's effective consent information, including the value sent to the bidder.
+A silent CMP on its own leaves the companion deferred.
+The server computes the companion for the configured Prebid format.
+The observation is used only for hashing. Consent enforcement, record
+writes and identity eligibility continue to use the ordinary request
+signals. A repeated observation leaves a matching companion in place.
+
+A handler without data is a TCF, US Privacy, or GPP consent handler whose
+module is absent from the bundle or which resolved no consent. For TCF the browser reports that state explicitly. Prebid.js 11.14 through 11.53
+resolve such a handler before its hash is first read and leave the cached
+hash unset, so the combined hash joins an empty string for it. Prebid.js 11.54
+restored the hash of JSON `null`. Limits below apply to every format.
+
+The repository's package range is `^10.26.0`, and its lockfile resolves
+10.26.0. That range excludes 11.x, so the default matches the generated
+bundle. Choose a newer format explicitly when replacing the external bundle;
+the server does not infer a version from its URL or change the default when
+a dependency changes. Unknown format names are configuration errors.
+
+The newer COPPA contribution applies even without TCF data. All three newer
+formats assume the publisher's default `coppa = false`; pages configured with
+`coppa = true` remain a known mismatch. The setting changes cookie hashing
+only; it does not change consent enforcement or grant identity permissions.
+
+Additional Consent (AC) request transport is not supported. The
+`with-addtl-consent` and `with-null-hash` formats include JSON `null` for
+missing AC, which differs from omitting the field in the earlier formats. A publisher whose CMP reports a nonempty
+`addtlConsent` string still gets a different hash: neither navigation cookies
+nor the EC consent-reporting route currently supply that string to the
+server. An EC-only AC report would also lose the value on the next navigation.
+
+Prebid.js 11.54 adds a Google Consent Mode (GCM) handler to the combined hash
+only when the publisher enables it. Enabled GCM remains a known mismatch;
+pages without that handler can use `with-null-hash`. Raw GPP applicable
+sections, including sentinel values, continue to be hashed as reported by
+the CMP under every format.
 
 ### Server provider options
 
@@ -137,7 +336,8 @@ The typed `profile_config` fields are:
 
 PBS never receives the browser's full `Cookie` header. `both` and
 `cookies_only` forward only `euconsent-v2`, `__gpp`, `__gpp_sid`, and
-`us_privacy`; `openrtb_only` sends no Cookie header. Identity and publisher
+`us_privacy`; `openrtb_only` sends no Cookie header. Without `euconsent-v2`,
+the Sourcepoint `__Host-ts-tcf` mirror is forwarded as `euconsent-v2`. Identity and publisher
 session cookies are excluded in all modes. Unreadable headers and malformed
 cookie pairs are omitted, and no header is sent when no allowed pair remains.
 Cookie parsing matches consent extraction, including trimmed names/values and
@@ -164,6 +364,23 @@ integration has no server bidder list. The validated route keys are injected as
 bids are folded into the `trustedServer.params.bidderParams` envelope. Configured
 `client_side_bidders` and other unowned demand remain native browser bids. Both
 paths compete in the same Prebid.js auction.
+
+While `[auction].enabled = false`, the server answers `POST /auction` with a
+`404`, and the injected config carries `auctionEnabled: false`. The shim then
+sends no `trustedServer` demand. It adds no `trustedServer` bid to any ad unit
+and drops one the publisher configured, and the `trustedServer` adapter builds
+no request, so a publisher alias of it sends nothing either. Every other bidder
+runs as before, as native browser demand. A config without `auctionEnabled`
+means the auction is on. Open tabs and cached copies of pages served before this
+upgrade, or before the auction was turned off, still call `POST /auction` and get
+the `404` until they are reloaded or the cache expires. After the auction is
+turned on, open tabs and cached copies of pages served while it was off send no
+`trustedServer` demand until they are reloaded or the cache expires.
+
+`pbjs.requestBids` selects ad units as Prebid does: `adUnitCodes`, one code or
+a list, narrows the explicit `adUnits`, or else `pbjs.adUnits`. An absent or
+empty `adUnitCodes`, such as `pbjs.requestBids({ adUnitCodes: [] })`, selects
+them all.
 
 The reserved `trustedServer` envelope cannot select a provider or endpoint. Its
 nested bidder keys resolve through `[auction.bidders]`, and one envelope accepts
@@ -469,6 +686,10 @@ Optional Ed25519 request signing for bid request authentication and fraud preven
 
 The `script_patterns` configuration controls which publisher-provided Prebid scripts are intercepted and replaced with empty JavaScript. Trusted Server always injects its managed first-party `/integrations/prebid/bundle.js` script for the configured external bundle, so interception prevents duplicate Prebid instances.
 
+A `[[integrations.js_asset_proxy.assets]]` entry for an intercepted URL must use
+`proxy = "disabled"` (Prebid intercepts it) or `proxy = "blocked"`; `enabled`
+fails validation.
+
 **Pattern Matching**:
 
 - **Suffix matching**: `/prebid.min.js` matches any URL ending with that path
@@ -488,7 +709,7 @@ script_patterns = ["/static/prebid/*", "/assets/js/prebid.min.js"]
 script_patterns = []
 ```
 
-When a request matches a script pattern, Trusted Server returns an empty JavaScript file with aggressive caching (`max-age=31536000`).
+When a request matches a script pattern, Trusted Server returns a JavaScript placeholder with `Cache-Control: private, max-age=60`. The browser can reuse it for a late preload, but shared caches cannot store it.
 
 ### Bid Param Overrides
 
@@ -681,6 +902,13 @@ Prebid.js can expose publisher-configured User ID Module output via
 `pbjs.getUserIdsAsEids()`. The TSJS Prebid shim reads those current-request
 EIDs after auctions and forwards them to Trusted Server when they are available.
 
+EIDs that a publisher or an identity SDK sets directly with
+`pbjs.setConfig({ ortb2: { user: { ext: { eids } } } })` are not User ID Module
+output, so `pbjs.getUserIdsAsEids()` does not return them. The shim also reads
+`ortb2.user.ext.eids` from the Prebid config and appends those EIDs after the
+User ID Module ones. A source present in both is forwarded once with its uids
+merged, and a uid already seen for that source is skipped.
+
 User ID submodule inclusion comes from `bundle.modules.user_id`. The available
 modules and default preset are checked in at
 `crates/trusted-server-js/lib/src/integrations/prebid/user_id_modules.json`.
@@ -838,8 +1066,20 @@ Default EID transmission accepts a qualifying purpose and vendor basis from any
 of Purposes 2–10. Publishers can require Purpose 4 specifically by enabling
 Prebid's `eidsRequireP4Consent` setting. These are the generated bundle's TCF
 defaults; equivalent GPP/US-state browser activity-control modules are not
-bundled, so US-state opt-outs remain enforced at Trusted Server's forwarding
-gate.
+bundled. In configured US-state jurisdictions, Trusted Server enforces decoded
+GPP sale, sharing, targeted-advertising and known-child refusals, plus GPC
+subsections, through EC consent eligibility. A refusal blocks EC creation,
+counts as withdrawal of a held EC, and withholds EC/partner identifiers and
+browser EIDs from server-side auctions. The separate EID forwarding filter
+also enforces TCF/GDPR consent.
+
+Known-child fields participate when their decoded value is `1` (`NoConsent`).
+Trusted Server does not independently determine the reader's age. If a CMP
+encodes a known-child field as `1` for an adult reader, it therefore causes the
+same minting refusal and withdrawal under the configured US-state rules.
+Publishers should check their CMP's actual encoding before upgrading. This
+explicit-refusal rule does not implement every Prebid MSPA activity control;
+values `0` (Not Applicable) and `2` (Consent) are not known-child refusals here.
 
 When entries are configured, Trusted Server owns one deterministic entry per
 configured `name` for publisher configuration applied through the public
@@ -866,11 +1106,16 @@ page or auction. When available, the opaque value follows the standard path:
 1. `pbjs.getUserIdsAsEids()` exposes an entry whose source is `liveramp.com`.
 2. The current `/auction` request includes that entry.
 3. Trusted Server merges and consent-gates it, then forwards it to Prebid
-   Server as `user.ext.eids`.
+   Server as `user.eids`.
 4. The browser also persists the opaque value in the bounded `ts-eids` cookie.
-   The next top-level page navigation ingests it into an EC/KV partner
+   A later eligible document navigation or EC POST ingests it into an EC/KV partner
    configured with `source_domain = "liveramp.com"`, when that partner UID is
-   not already stored. `/auction` and `GET /_ts/page-bids` never write KV.
+   not already stored. While `[auction].enabled` is on, `/auction` also saves
+   explicit body EIDs into an existing live EC record under the same consent,
+   ownership and fill-missing rules. It never creates or revives a record and
+   emits no identity cookie. A turned-off `/auction` answers `404` before it
+   reads the body and saves nothing. `GET /_ts/page-bids` does not write
+   identity records.
 
 Trusted Server treats the RampID envelope as an opaque string. Do not log,
 decode, publish, or dimension metrics by the value. Source names, counts,
@@ -937,7 +1182,7 @@ domain, booleans, source names, counts, and status codes:
 4. Confirm `pbjs.getUserIdsAsEids()` reports source `liveramp.com` without
    recording its value.
 5. Confirm a controlled Prebid Server request contains that source in
-   `user.ext.eids`.
+   `user.eids`.
 6. Confirm a later top-level navigation ingests the source into the configured
    `liveramp.com` EC partner.
 7. Repeat with denied consent and confirm the envelope endpoint is not called,
@@ -954,11 +1199,11 @@ not passed by this implementation.
 
 Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions:
 
-1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` in the browser and sent in the `/auction` request body.
+1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body.
 2. **Server-side EIDs from the EC/KV identity graph** are resolved on the edge from the current EC ID.
 3. Trusted Server **merges and deduplicates** both sets before calling Prebid Server.
-4. The merged result is forwarded downstream as `user.ext.eids` in the OpenRTB request.
-5. On the next top-level page navigation, Trusted Server adds matched partner UIDs that are missing from the EC identity graph, reading the `ts-eids` cookie, then the `sharedId` cookie. The `/auction` request-body EIDs go to bidders on that request only and are never stored, so ingestion is limited by the size-capped `ts-eids` cookie.
+4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request.
+5. While `[auction].enabled` is on, explicit `/auction` body EIDs can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules. A turned-off `/auction` answers `404` before it reads the body and saves none. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
 
 The `ts-eids` cookie also supplies the EID fallback for requests without an EID body, such as `GET /_ts/page-bids`. Identity-graph EID writes follow the same consent rule as bidstream forwarding: under GDPR, TCF Purpose 1 and Purpose 4 must both be consented.
 
@@ -979,10 +1224,10 @@ sequenceDiagram
     K-->>T: KV-derived EIDs
     T->>T: Merge + dedupe client + KV EIDs
     T->>T: Apply consent gating
-    T->>P: OpenRTB request\nuser.ext.eids = merged set
+    T->>P: OpenRTB request\nuser.eids = merged set
     P-->>T: OpenRTB bid response
     T-->>B: Auction response
-    Note over B,K: /auction writes nothing to KV; ts-eids and sharedId\nare ingested on the next top-level navigation
+    Note over B,K: /auction may save explicit body EIDs to an existing live row;\nts-eids and sharedId cookie ingestion waits for a document navigation or EC POST
 ```
 
 ### Merge and deduplication rules
@@ -998,7 +1243,7 @@ sequenceDiagram
 The downstream Prebid Server request includes:
 
 - `user.id` when EC forwarding is allowed
-- `user.ext.eids` containing the merged, deduplicated EID set
+- `user.eids` containing the merged, deduplicated EID set
 - only allowlisted consent cookies in `both` and `cookies_only`; no Cookie header in `openrtb_only`
 
 In practice, this gives operators both:
@@ -1069,7 +1314,7 @@ The shared OpenRTB driver builds Prebid Server requests:
 - Sets `tagid` from the slot ID
 - Adds site metadata with publisher domain, a validated publisher-owned page URL with query and fragment removed, `site.publisher` from the domain, and the browser `Referer` as `site.ref`. Removing query and fragment data from `site.page` can reduce contextual targeting or per-page reporting for sites whose page identity depends on query parameters
 - Injects EC ID in the user object
-- Merges current-request browser EIDs with KV-resolved EIDs and forwards the deduplicated result as `user.ext.eids`
+- Merges current-request browser EIDs with KV-resolved EIDs and forwards the deduplicated result as `user.eids`
 - Forwards user consent string and sets the GDPR flag based on geo and consent presence
 - Translates the `Sec-GPC` header to a US Privacy string (`us_privacy`)
 - Extracts `DNT` and `Accept-Language` headers into device fields

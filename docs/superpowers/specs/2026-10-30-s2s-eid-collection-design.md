@@ -2,7 +2,7 @@
 
 **Date:** 2026-10-30
 **Status:** PR A (#1487) implements PR1 to PR4, PR B (#1489) PR5 and PR6;
-reviewed (see the review log)
+reviewed (see the review log). #1488 adds hashed-email intake (§8.7, #1567).
 **Source of intent:** the S2S EID collection requirements document, kept
 outside this repository (sections referenced as "R§n")
 
@@ -44,15 +44,20 @@ server-side collection, and both feed the same consent-gated KV row.
 
 ### 2.2 Non-goals (firm, from R§6)
 
-- Logged-in identity and email contribution: no hashed-email intake, no
-  `ts-hem` cookie, no `tsjs.setEmail()`, no publisher sign-in changes. The
-  trait carries a typed `HashedEmail` slot that is always empty in V1; a source
-  that requires it is skipped before any call. TS never receives a raw email
-  from the page.
+- Email contribution from the page: no `ts-hem` cookie, no
+  `tsjs.setEmail()`, no publisher sign-in changes. TS never receives a raw
+  email from the page. The one logged-in input is the hashed-email intake of
+  §8.7 (added in #1488): TS asks a publisher endpoint for the visitor's hashed
+  email and keeps it only for the request. Without `[ec.hashed_email]`, a
+  source that requires a hashed email is skipped before any call, as in V1.
 - Proxying vendor identity JavaScript through TS.
 - Concrete vendor implementations (each gets its own spec, see §13.2 F1).
-- Adapters other than Fastly. KV identity remains Fastly-only; Axum,
-  Cloudflare and Spin get this design when EC identity is ported to them.
+- Cloudflare and Spin provider execution remains out of scope. Fastly and
+  Axum use the shared core identity app, including record persistence,
+  page-phase collection and after-response follow-up writes. Broader native
+  provider qualification remains #1581. Shared minting, collision and
+  withdrawal rules apply (§12.3); the single page-load write and backing row
+  before cookie still hold.
 - Cross-browser linking.
 - Vendor segment products and ad-server targeting.
 - Batch sync and admin write paths, except how batch sync treats a
@@ -72,38 +77,37 @@ decision.
 
 These were agreed before drafting and are binding on the rest of the spec.
 
-| #   | Topic                     | Decision                                                                                                                                                                                                   |
-| --- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Which request may write   | Only the top-level document navigation. `/auction`, `/_ts/page-bids` and integration-proxy requests never write KV.                                                                                        |
-| D2  | Provider timing           | Provider requests start when the navigation starts, run concurrently with the origin fetch, and are collected within a shared total budget of about 200 ms. Their results join the navigation's write.     |
-| D3  | Which navigations look up | Any navigation where an enabled provider has a due source (missing or expired UID). NoMatch and failures suppress the provider until its stored retry-after expires (§8.3).                                |
-| D4  | Failed write              | Not retried in that page load. KV and the mirror cookie stay unchanged. A new EC is not issued if its row was not created. The next navigation is a new page load and may write.                           |
-| D5  | Availability              | Provider IDs are guaranteed to `/auction` from the next page load. On the same page they are used if the write already completed.                                                                          |
-| D6  | Mirror cookie             | JavaScript-readable. Holds provider-owned UIDs of `bidstream_enabled` sources only. Never trusted by the server over KV. Filled deterministically up to its size limit.                                    |
-| D6b | Mirror consumer           | The tsjs change that reads the mirror and hands IDs to Prebid is a separate optional PR.                                                                                                                   |
-| D7  | Expiry                    | Declared by the writing provider per UID. A UID without `exp` is served until replaced or removed. Browser and batch IDs carry no `exp` and no owner.                                                      |
-| D8  | Conflicts                 | On a provider-owned source, the provider's UIDs replace that source's UIDs. Browser ingest fills only missing sources and never overwrites provider-owned UIDs. Batch sync rejects provider-owned sources. |
-| D9  | Removal                   | Only consent withdrawal (the existing whole-row tombstone) is in scope. A tombstone wins over concurrent and later collection; IDs return only after consent is granted again.                             |
-| D10 | Pull sync                 | Re-expressed as the first provider on the trait; the separate post-send dispatcher is removed.                                                                                                             |
-| D11 | Consent                   | Existing EID-persistence consent check, plus an optional per-provider TCF vendor ID that must also have vendor consent.                                                                                    |
-| D12 | KV schema                 | Stay on `v: 1` with additive optional fields; no migration.                                                                                                                                                |
-| D13 | Other consumers           | Provider IDs appear in `x-ts-eids` and `/_ts/api/v1/identify`, subject to `bidstream_enabled`, expiry and consent.                                                                                         |
+| #   | Topic                     | Decision                                                                                                                                                                                                                                                                                                   |
+| --- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Which request may write   | Eligible document navigations and admitted EC POSTs. `/auction`, `/_ts/page-bids` and integration-proxy requests never write KV, except that `/auction` saves its body EIDs to a live row (§5.4).                                                                                                          |
+| D2  | Provider timing           | Provider requests start when the navigation starts, run concurrently with the origin fetch, and are collected within a shared total budget of about 200 ms. Their results join the navigation's write.                                                                                                     |
+| D3  | Which navigations look up | Any navigation where an enabled provider has a due source (missing or expired UID). NoMatch and failures suppress the provider until its stored retry-after expires (§8.3).                                                                                                                                |
+| D4  | Failed write              | Not retried in that page load. KV and the mirror cookie stay unchanged. A new EC is not issued if its row was not created. The next navigation is a new page load and may write.                                                                                                                           |
+| D5  | Availability              | Provider IDs are guaranteed to `/auction` from the next page load. On the same page they are used if the write already completed.                                                                                                                                                                          |
+| D6  | Mirror cookie             | JavaScript-readable. Holds provider-owned UIDs of sources with both `bidstream_enabled` and `mirror_enabled` (off by default), leaving out UIDs of sources with a denied gating TCF vendor or a GDPR-region exclusion. Never trusted by the server over KV. Filled deterministically up to its size limit. |
+| D6b | Mirror consumer           | The tsjs change that reads the mirror and hands IDs to Prebid is a separate optional PR.                                                                                                                                                                                                                   |
+| D7  | Expiry                    | Declared by the writing provider per UID. A UID without `exp` is served until replaced or removed. Browser and batch IDs carry no `exp` and no owner.                                                                                                                                                      |
+| D8  | Conflicts                 | On a provider-owned source, the provider's UIDs replace that source's UIDs. Browser ingest fills only missing sources and never overwrites provider-owned UIDs. Batch sync rejects provider-owned sources.                                                                                                 |
+| D9  | Removal                   | Only consent withdrawal (the existing whole-row tombstone) is in scope. A tombstone wins over concurrent and later collection; IDs return only after consent is granted again.                                                                                                                             |
+| D10 | Pull sync                 | Re-expressed as the first provider on the trait; the separate post-send dispatcher is removed.                                                                                                                                                                                                             |
+| D11 | Consent                   | Existing EID-persistence consent check, plus an optional per-provider TCF vendor ID that must also have vendor consent.                                                                                                                                                                                    |
+| D12 | KV schema                 | Stay on `v: 1` with additive optional fields; no migration.                                                                                                                                                                                                                                                |
+| D13 | Other consumers           | Provider IDs appear in `x-ts-eids` and `/_ts/api/v1/identify`, subject to `bidstream_enabled`, expiry and consent.                                                                                                                                                                                         |
 
-§5.2.1 (opt-in `collect = "after_response"`) and §5.6 (refresh state) extend
-D2 and D3 additively; defaults are unchanged.
+§5.2.1 (opt-in `collect = "after_response"`), §5.6 (refresh state) and §8.7
+(hashed-email intake) extend D2 and D3 additively; defaults are unchanged.
 
 ### 3.1 Choices this spec makes to apply those decisions
 
 Reviewers should check these; each follows from a decision above.
 
-- **Navigation test (D1).** A request is a page-load navigation when it is a
-  `GET` on the publisher-proxy route with `Sec-Fetch-Dest: document` and
-  `Sec-Fetch-Mode: navigate`, and its `Sec-Purpose` header, if any, has no
-  `prefetch` token. Requests without Fetch Metadata never write. A navigation
-  whose final response is a 301, 302, 303, 307 or 308 redirect does not write;
-  the redirect target is the page load. A `304` keeps the permit. This is stricter than the existing `is_navigation_request`
-  (which falls back to `Accept: text/html`); that helper keeps its other uses,
-  and the write permit uses the stricter test.
+- **Navigation test (D1).** Fastly and Axum use the shared method-neutral
+  publisher document policy: `Sec-Fetch-Dest: document`, or HTML `Accept`
+  when Fetch Metadata is absent, excluding prefetches and prerenders.
+  Positive identity output requires a nonredirect HTML/XHTML response or
+  document `304`; admitted same-origin EC POSTs have their own permit.
+  GET/HEAD asset-only proxy routes retain their no-identity-lifecycle contract.
+  Redirects drop dispatched page lookups without waiting on either adapter.
 - **Integration-proxy EC minting stops (D1).** Integration-proxy requests can no
   longer create a KV row, so they no longer mint a new EC. Today a new EC is
   only issued when its row exists, so this keeps that invariant.
@@ -113,15 +117,16 @@ Reviewers should check these; each follows from a decision above.
   cookie's EC ID and the active EC ID (when they differ), using a bounded CAS
   retry and, when a store listing proves the key exists, an unconditional
   tombstone. It serves no IDs and expires the mirror cookie, and it expires the
-  EC cookie only when every tombstone succeeded, so a failed write is retried on
-  the next request instead of orphaning the row. Deferring the tombstone to the
+  EC cookie immediately even if a tombstone fails. A failed authoritative
+  withdrawal is logged and the consent-update response reports 503. Deferring the tombstone to the
   next navigation would leave a withdrawn visitor's row live for as long as they
   only make non-navigation requests, which privacy does not allow.
 - **One owner per source (D8).** Config validation rejects two enabled providers
   claiming the same source, so "the owning provider" of a source is always
   unambiguous.
-- **No retry loops on the navigation write (D4).** Existing loops on this path
-  (EC-ID collision on create, orphan recovery) become a single attempt.
+- **No CAS retry loops on the navigation write (D4).** A changed row is not
+  overwritten by retrying a stale update. Create collisions and orphan recovery
+  may generate a fresh EC up to five times within the shared page-load operation.
 
 ## 4. Terms
 
@@ -142,14 +147,14 @@ Reviewers should check these; each follows from a decision above.
 
 ### 5.1 Inputs
 
-| Input                             | Arrives on                                | Persisted?                                  |
-| --------------------------------- | ----------------------------------------- | ------------------------------------------- |
-| `ts-eids` cookie                  | every request                             | Navigation only, via browser ingest (§8.4)  |
-| `sharedId` cookie                 | every request                             | Navigation only, applied last in ingest     |
-| `/auction` body `user.eids`       | `/auction`                                | Never; forwarded to bidders on that request |
-| Provider lookup responses         | navigation (outbound)                     | Navigation write                            |
-| After-response provider responses | navigation, after the response (outbound) | Follow-up CAS update (§5.2.1)               |
-| Batch sync                        | its own endpoint                          | Its own write path (unchanged)              |
+| Input                             | Arrives on                                | Persisted?                                 |
+| --------------------------------- | ----------------------------------------- | ------------------------------------------ |
+| `ts-eids` cookie                  | every request                             | Navigation only, via browser ingest (§8.4) |
+| `sharedId` cookie                 | every request                             | Navigation only, applied last in ingest    |
+| `/auction` body `user.eids`       | `/auction`                                | Fill-missing write to a live row (§5.4)    |
+| Provider lookup responses         | navigation (outbound)                     | Navigation write                           |
+| After-response provider responses | navigation, after the response (outbound) | Follow-up CAS update (§5.2.1)              |
+| Batch sync                        | its own endpoint                          | Its own write path (unchanged)             |
 
 ### 5.2 Navigation (the only writer)
 
@@ -223,8 +228,28 @@ browser             TS (navigation)                          providers   KV
   `unchanged`. A remembered
   opt-out clears only sources the row still stores.
 - The write is a compare-and-swap on the generation read just before it. On
-  conflict the results are dropped; the source stays due and is retried on the
-  next navigation.
+  conflict the row is read again and the update re-planned against it once,
+  never resending the stale plan: results superseded by a provider opt-out
+  recorded since dispatch are discarded, and a row missing or withdrawn at the
+  re-read is skipped. A row withdrawn and given consent again before that read
+  is not detected, on either attempt (#1664). The bounded re-read, re-plan and
+  conditional write is EdgeZero's `RecordHandle::update`, which
+  `KvIdentityGraph` calls through `EcKvStore::update` with its own planner.
+  The graph spends the `AfterResponseWrite` permit before that call and makes
+  it once; the permit never leaves the graph, a conflicting attempt writes
+  nothing, and the loop stops at the first write that lands, so at most one
+  follow-up update lands. A store without that operation reports
+  `Unsupported`, and the graph falls back to last-write-wins: one read, one
+  plan and one unconditional overwrite. If the retry also conflicts, the results
+  are dropped as `conflict`. The lost CAS proves the row exists at a newer
+  generation, so a re-read that returns the generation that just lost or no
+  row at all is a stale read of an eventually consistent store: no second
+  write is made and the results are dropped as `stale_read`. Generations are
+  unique but not ordered, so an older generation cannot be detected; a write
+  planned on one loses its CAS. In each case the source stays due and is
+  retried on the next navigation. `no_row` means only a missing or withdrawn
+  row at the first read, or a row withdrawn at the re-read, and a failed read
+  is reported as `failed`.
 - Results are not mirrored in the already-sent response. They are served from
   KV from the next page load. A browser fallback UID for an owned source is
   replaced by the provider's UID, as in §8.3.
@@ -233,8 +258,10 @@ browser             TS (navigation)                          providers   KV
 - Cost: the instance stays busy after the response for up to the
   after-response budget, which lowers per-instance throughput when sandboxes
   are reused. Keep the budget no larger than the slowest provider needs.
-- Only the Fastly adapter runs identity providers (§2.2). Other adapters
-  refuse to start with an enabled provider.
+- Fastly and Axum run identity providers through the shared core app (§2.2).
+  Axum schedules bounded after-response work and drains it during shutdown;
+  broader provider qualification remains #1581. Cloudflare and Spin reject
+  enabled providers.
 - Cookie reads and generated IDs of an after-response provider also land only
   in the follow-up write, so cookie-only providers should stay `page`.
 
@@ -253,15 +280,32 @@ Exactly one of these, chosen from the request snapshot:
 ### 5.4 Later requests in the same page load
 
 `/auction`, `/_ts/page-bids` and integration proxies read the row snapshot and
-never write. They do not receive a permit, so the write API cannot be called
-(§9.1). EIDs in the `/auction` body go to bidders on that request only.
+do not receive a permit, so the page-load write API cannot be called (§9.1).
+One exception keeps main's behaviour (ID-8 of the
+[server-side identity design](https://github.com/IABTechLab/trusted-server/blob/c7dc9de77d31692412aec2768ae3f11fe0d52bbb/docs/superpowers/specs/2026-11-11-server-side-identity-all-adapters-design.md)):
+EIDs in the `/auction` body go to bidders on that request and are saved to the
+row under browser-ingest rules. They fill only partner UIDs the row lacks, never
+a provider-owned source, and only when consent allows EID persistence and the
+SharedID opt-out is absent. The save is one conditional write of its own
+(`KvIdentityGraph::commit_auction_body`, called by the shared auction endpoint), made only to a live row the request
+read and only when something is missing; it never creates or recovers a row,
+and a conflict drops the EIDs without a retry. Persistence happens before
+bidder dispatch, including when bidding is disabled; finalization never
+repeats the body write. This does not break "a page load
+writes the record once": `/auction` is not a page load, holds no page-load
+permit, and the navigation's own write is unchanged. The `/auction` request's
+`ts-eids` and `sharedId` cookies are still left to the next navigation.
+
+> **Update (2026-12-02):** Since PR #1675, `/auction` checks
+> `[auction].enabled` first. While the auction is off it answers `404` before
+> it reads the body, so it saves no body EIDs.
 
 ### 5.5 Lifecycle per ID origin
 
 | ID origin             | Collected                      | Persisted                     | Mirrored               | Served from KV to `/auction`            |
 | --------------------- | ------------------------------ | ----------------------------- | ---------------------- | --------------------------------------- |
 | `ts-eids`/`sharedId`  | Navigation carrying cookies    | That navigation's write       | Never                  | Next page load (same page via body)     |
-| `/auction` body       | `/auction`                     | Never                         | Never                  | That request only, from the body        |
+| `/auction` body       | `/auction`                     | Fill-missing write (§5.4)     | Never                  | Next page load; that request from body  |
 | Provider lookup       | Navigation where source is due | That navigation's write       | Same response (§10)    | Next page load; same page if write done |
 | After-response lookup | Navigation where source is due | Follow-up CAS update (§5.2.1) | Never on that response | Next page load                          |
 | Batch sync            | Batch endpoint                 | Its own write path            | Never                  | After its write                         |
@@ -282,9 +326,12 @@ never write. They do not receive a permit, so the write API cannot be called
   From F1, vendor cookies are read first on every navigation; a usable cookie ID is
   used instead of a refresh request. Refresh state that is empty, over 2048
   bytes or has no stated time is dropped and the UID is kept.
-- A UID is refresh-due only while it is still live. A failing refresh is
-  therefore retried at most until the UID expires, and the provider's
-  `rate_limit_per_hour` also bounds it.
+- Once a UID expires its source is due like any source without a live UID,
+  and its refresh state is still passed to the provider, so a refresh can
+  still run: a vendor refresh token may outlive the UID (UID2's does). A
+  failing refresh keeps the state and is retried on later navigations;
+  only the provider's `rate_limit_per_hour` bounds the retries, and the
+  state is dropped when the expired UID is pruned on the next write.
 - A refresh reply may report an opt-out (`LookupOutcome::OptedOut`). It is
   handled like a cookie opt-out: the provider's sources are cleared from the
   row.
@@ -323,7 +370,12 @@ never write. They do not receive a permit, so the write API cannot be called
   | `ProviderKind`        | vendor (typed construction) | one per provider kind     | —                                 |
   | `LookupTransport`     | runtime / environment       | `OutboundLookupTransport` | test transport; F4 mock transport |
   | `IdentityCoordinator` | orchestration policy        | `ProviderCoordinator<P>`  | test fake for navigation tests    |
-  | `EcKvStore` (exists)  | KV backend                  | Fastly KV                 | existing in-memory test store     |
+  | `EcKvStore` (exists)  | KV backend                  | core `RecordEcKvStore`    | existing in-memory test store     |
+
+  `RecordEcKvStore` runs over an `EdgeZero` record binding. Fastly selects it
+  through core's `LazyRecordEcKvStore`, which opens the binding on the first
+  EC operation, so a missing store fails only EC work. No adapter crate
+  implements `EcKvStore` outside tests.
 
 - **Static dispatch on the request path.** The coordinator, transport and
   navigation code are generic. The new traits use native `async fn` (with
@@ -492,13 +544,17 @@ through the retained `uid` field, unless that `uid` (the first live provider
 UID) is over 512 bytes: older code rejects such a row whole.
 
 The row also gains `opt_outs`, a map from provider ID to the Unix time until
-which that provider's opt-out is remembered (30 days, §8.3).
+which that provider's opt-out is remembered (30 days, §8.3), `opt_out_uids`,
+hashes of the UIDs known when that opt-out was recorded (§8.3), and
+`revocations`, a map from provider ID to the Unix time of the latest opt-out
+the provider reported that removed its sources from the row (kept for one day,
+§8.3).
 
 `uid` is rewritten on every write to the first live UID of `eids`, and new code
 ignores it when `eids` is non-empty. A known limitation of staying on `v: 1`
 (D12): during a rollout or rollback, older code reads only `uid`, so it can
 serve that UID after its `exp`, and an older writer that re-saves the row drops
-`eids` and `opt_outs`. A UID served past its `exp` and dropped `eids` end at the
+`eids`, `opt_outs`, `opt_out_uids` and `revocations`. A UID served past its `exp` and dropped `eids` end at the
 next write by new code; a dropped opt-out is lost, so that provider is called
 again. Stored values are built only by validation
 (§8.2) or by deserializing rows TS wrote, so `KvEid` and `KvUid` fields are
@@ -660,6 +716,14 @@ pub trait IdentityProvider {
     fn generate(&self, lookup: &LookupInput<'_>) -> Option<Vec<ProviderEid<'static>>> {
         None
     }
+
+    /// Where this provider's hashed email sits in the publisher's status
+    /// response (§8.7); `None` when it uses none.
+    ///
+    /// The default is `None`.
+    fn hashed_email_path(&self) -> Option<&HashedEmailPath> {
+        None
+    }
 }
 
 impl<P: IdentityProvider + ?Sized> IdentityProvider for Box<P> {
@@ -690,7 +754,8 @@ pub struct SourceCapability {
 pub enum SourceInput {
     /// Works for any visitor.
     Anonymous,
-    /// Needs a hashed email. Always skipped in V1.
+    /// Needs a hashed email to be looked up, unless its stored UID is due
+    /// for a refresh (§8.7). Skipped when the provider gets none.
     HashedEmail,
 }
 
@@ -723,7 +788,8 @@ pub struct LookupInput<'a> {
     pub due_sources: &'a [SourceDomain],
     /// This provider's currently stored entries, borrowed from the row.
     pub current: OwnedEntries<'a>,
-    /// Always `None` in V1.
+    /// The hashed email the publisher's status endpoint returned at this
+    /// provider's path (§8.7); `None` without one.
     pub hashed_email: Option<&'a HashedEmail>,
 }
 
@@ -913,8 +979,10 @@ impl core::error::Error for ProviderConfigError {}
 ```
 
 `IdentityProviderConfig` is the deserialized `[[ec.identity_providers]]` entry
-(§12.1). `HashedEmail` is a newtype over a validated lowercase hex SHA-256
-digest with no constructor reachable from request data in V1.
+(§12.1). `HashedEmail` is a newtype over the opaque value the publisher's
+status endpoint returned (§8.7). TS neither normalises nor hashes it; its
+`Debug` output hides the value. `HashedEmailPath` is a parsed path into that
+response.
 
 ## 8. Coordinator
 
@@ -924,7 +992,8 @@ The coordinator owns, for every provider:
 
 1. **Eligibility.** Provider enabled; the EC's row exists and is not
    tombstoned (an EC minted on this navigation, or a cookie EC with no row, is
-   not sent to vendors); at least one due source; sources needing `HashedEmail` removed.
+   not sent to vendors); at least one due source; sources needing `HashedEmail` removed
+   unless they are refresh-due or the provider got a hashed email (§8.7).
    A provider whose request does not carry the EC ID (`sends_ec_id` is
    `false`) also runs for an EC minted on this navigation, against the row the
    navigation will create: its results go into that create, and a failed or
@@ -1018,7 +1087,10 @@ unresolved as `Timeout` (every unresolved slot of a failed batch as `Send`). It
 adds no timing logic of its own. Dropping the pending batch cancels every lookup
 still in flight. On a navigation the request's own client starts the batch
 during routing; the batch stays bound to the serving callback's outbound scope
-and is gathered in `finalize`. After-response lookups use the post-delivery
+and the handler calls the shared `IdentityApp` collector once the response
+status is known, before the response reaches `finalize`. Redirects drop
+pending page lookups without waiting on both Fastly and Axum. The batch is not `Send`, so only the gathered
+results travel on, on the EC context. After-response lookups use the post-delivery
 client and clock.
 
 #### 8.1.2 `IdentityCoordinator`
@@ -1038,9 +1110,10 @@ those rules are not under test.
 /// Coordinates server-side identity lookups for one navigation.
 ///
 /// Implementations own eligibility, consent, destination checks, the shared
-/// time budget, validation, merging and mirror encoding. Providers never see
-/// KV, cookies, HTTP or the clock. Implementations never write KV: the caller
-/// plans the change with `plan_write` and spends the [`PageLoadWrite`] permit.
+/// time budget and validation. Providers never see KV, HTTP or the clock, and
+/// see cookies only as `RequestCookies`. Implementations never write KV: the
+/// caller plans the change with `plan_write` and spends the [`PageLoadWrite`]
+/// permit. The mirror is built by `ec::mirror::build_mirror`.
 #[allow(async_fn_in_trait)]
 pub trait IdentityCoordinator {
     /// Starts lookups for every eligible provider without waiting.
@@ -1236,7 +1309,9 @@ where
             Err(report) => ec.record_write_failure(&report),
         }
     }
-    ec.apply_cookies(&mut response, row.as_ref(), coordinator.mirror(row.as_ref(), ec.consent(), ec.now()));
+    // `ec_finalize_response` then applies the mirror (§10) with
+    // `ec::mirror::build_mirror(row, ec_context, partners, now)`.
+    ec.apply_cookies(&mut response, row.as_ref());
     response
 }
 ```
@@ -1263,6 +1338,10 @@ An EID entry left with no UIDs is dropped. A response that cannot be parsed at
 all is a failure for that provider; other providers and browser input are
 unaffected.
 
+> **Update (2026-12-03):** A source can have a UID lifetime of its own, which
+> replaces a provider's relative `exp` and the 30-day bound on it. See the
+> [stable UID lifetime design](2026-12-03-stable-uid-lifetime-design.md).
+
 ### 8.3 Merge into the row
 
 For each provider with a `Found` outcome and each source in its response:
@@ -1286,14 +1365,30 @@ For each provider with a `Found` outcome and each source in its response:
   ignore the field and discard it on rewrite, losing suppression on rollback.
   #1488 is gated on #1547; the optional hourly rate limit remains unlimited
   by default.
-- `OptedOut` (a refresh reply, or from F1 a cookie) clears every source the provider
-  claims and records the opt-out in the row's `opt_outs` map for 30 days. Until
-  it lapses the provider is skipped as `skipped_opted_out` and not called, and
-  a result from a lookup dispatched before the opt-out was recorded is
-  discarded rather than written over it. Only an opt-out the provider reports
-  (outcome `opted_out`) starts the 30 days; a `skipped_opted_out` skip never
-  renews them, and one whose opt-out lapsed before the write is discarded. Generated and cookie IDs merge like
+- `OptedOut` (a cookie or a vendor server's reply) clears every source the
+  provider claims. Only an opt-out a vendor server reports (outcome
+  `opted_out`) is recorded in the row's `opt_outs` map for 30 days: a cookie
+  opt-out is re-read on every navigation, so it needs no memory. Until a
+  recorded opt-out lapses the provider is skipped as `skipped_opted_out` and
+  not called, and a result from a lookup dispatched before the opt-out was
+  recorded is discarded rather than written over it. A `skipped_opted_out`
+  skip never renews the 30 days, and one whose opt-out lapsed before the write
+  is discarded. The vendor's cookies are read before the recorded opt-out is
+  checked: an ID in them that is new means the visitor opted back in, so the
+  opt-out is forgotten and the ID stored. A recorded opt-out keeps, in the
+  row's `opt_out_uids` map, short hashes of the UIDs known for the provider at
+  dispatch (its cookies' and the row's, at most 16); cookies holding only those
+  UIDs repeat the opted-out identity, because a server refresh never rewrites
+  them, so the provider stays skipped. An opt-out recorded without hashes knew
+  no UID, so any cookie ID is new. Generated and cookie IDs merge like
   `Found`.
+- An `OptedOut` outcome that removes a source also records the time in the
+  row's `revocations` map (a later value if one from the same second is held).
+  Dispatch captures the row's `revocations`; a result for a provider whose
+  revocation differs at the write was superseded by a newer opt-out, from a
+  cookie or a server, and is discarded. An opt-out that removes nothing
+  records none, so it adds no write. Revocations older than a day are pruned
+  with a real change.
 
 Browser ingest (§8.4) is applied in the same in-memory merge, before provider
 results, so the write order never lets browser data overwrite provider data.
@@ -1322,6 +1417,111 @@ ingest may fill the source again. Its `tcf_vendor_id` still gates egress of
 every ID for its sources, stored or sent by the browser, so disabling a
 provider never releases its UIDs without that vendor's consent. Removing the
 provider's entry does drop that gate (#1548). Other providers are unaffected.
+
+### 8.7 Hashed-email intake
+
+LiveRamp's ATS resolves only hashed emails, and ID5 accepts one as partner
+data. The publisher operates TS and already knows whether the visitor is
+signed in, so TS asks the publisher rather than the page.
+
+**Configuration.** `[ec.hashed_email]` names one publisher status endpoint
+(`endpoint`, `https` only) and a `timeout_ms` (1–1000, default 100), and
+optionally how to call it: `method` (`GET`, the default, or `POST`), `body`
+(only with `POST`) and `headers`, a table of extra request headers whose
+values are fixed strings or `{ cookie = "name" }`. A body without `POST`, a
+header name that is not valid or that the call sets itself (`Cookie`, `Host`,
+`Content-Length`, `Transfer-Encoding`), a fixed value that is not a valid
+header value and an empty cookie name fail startup and deploy validation. Both
+coordinators (page and after-response) share it. Provider kinds that can send
+a hashed email declare the hashed-email capability (`liveramp`, `id5`); each
+such provider opts in under `[ec.identity_providers.settings.hashed_email]`
+with `enabled` and `path`. The settings of every other kind reject that table.
+A provider that enables the capability without `[ec.hashed_email]` fails
+startup and deploy validation.
+
+**Path.** `path` is a subset of jq path syntax: it starts with `.` and is a
+sequence of `.key`, `."quoted key"` and `[index]` segments, for example
+`.user.hashes.sha256` or `.ids[0]."ats-hash"`. Anything else (pipes, filters,
+`//`, slices, negative indexes, an empty path) is rejected when the provider
+is built. A missing key, an index out of range or a value that is not a string
+reads as no hashed email.
+
+**When TS calls the endpoint.** In `dispatch`, after each provider's
+eligibility, consent, region, cookie and opt-out steps and before any lookup
+request is built, TS calls the endpoint at most once per `dispatch`, and only
+when some provider with the capability enabled still has a due source that is
+not refresh-due (its UID is missing or expired) and the request carries
+cookies. A refresh never triggers the call, and a navigation with nothing due
+makes none. The page and after-response coordinators (§5.2.1) dispatch
+separately, so a navigation whose hashed-email providers are split across
+both phases makes one call per phase. The call is made before rate-limit and
+destination checks, so a provider those checks then skip may still have
+caused it.
+
+**The call.** A request with `method` to `endpoint` carrying the visitor's
+whole `Cookie` header as received, `Accept: application/json`, the `body` with
+`Content-Type: application/json` when there is one, and the configured
+`headers`, which override those two. A header taken from a cookie carries that
+cookie's first non-empty value, unquoted; when the request has no such cookie
+the visitor cannot be signed in, so no call is made, as for a request without
+cookies. Header values are marked sensitive. Publishers whose session check
+needs a header rather than the `Cookie` header (for example a token from a
+cookie in `X-Session`), or a `POST`, can point TS at their existing endpoint
+this way. The call is sent through the
+coordinator's `LookupTransport` with `timeout_ms` as its cutoff and the same
+64 KiB body cap. The call and the lookups share one deadline, the phase's
+identity budget: lookups start when the call returns, with the budget less
+the time the call took. `timeout_ms` must be below the budget of every phase
+that has a provider with the capability enabled; startup and deploy
+validation reject it otherwise. On the page phase the adapter runs `dispatch`
+beside the origin fetch, joined with it, so the call never delays the origin
+fetch (ID-4 of the server-side identity on every adapter design, #1559). A `2xx` reply with a JSON body is read; any other status, a
+transport error, a timeout or a body that is not JSON means no provider gets a
+hashed email, and TS logs the outcome at debug level without the body.
+
+**The value.** The string at a provider's path is passed on as it is when it
+is non-empty and at most 512 bytes; otherwise the provider gets none. TS does
+not normalise, hash or validate it: the publisher returns what the vendor
+expects (for LiveRamp and ID5, the lowercase hex SHA-256 of the normalised
+email).
+
+**Use.** A provider with a value gets it in `LookupInput::hashed_email`. A
+`SourceInput::HashedEmail` source that is not refresh-due stays due only when
+its provider got a value; otherwise it is removed, and a provider left with no
+due source is skipped as `skipped_input`. An `Anonymous` source is looked up
+either way; for it the hashed email only adds input.
+
+**Retention.** The value lives for the request only. It is never written to
+KV, a cookie, a response header, refresh state or a log, and it goes only to
+providers that enabled the capability and passed consent (§8.1 step 2).
+
+**Not detected.** Calling the endpoint only when a source is due means a
+sign-out or an account change is not noticed while a stored ID is live or
+refreshing: the stored ID serves until it expires, the vendor stops
+refreshing it, or consent is withdrawn.
+
+**Providers.**
+
+- `liveramp`: with `endpoint` and `placement_id`, its source needs a hashed
+  email. A visitor without a live envelope is looked up at the ATS envelope
+  API with `it=4` and the hashed email. A stored envelope TS obtained carries
+  refresh state due `refresh_interval_secs` (default 1800, LiveRamp's
+  recommended 30 minutes) after it was written, and its refresh calls
+  `<endpoint>/refresh` with `it=19` and the envelope, which needs no hashed
+  email. A `204` from the envelope API reports an opt-out. A `204` from the
+  refresh API means LiveRamp no longer accepts the envelope: it is rewritten
+  without refresh state to expire one refresh interval later, so it is not
+  refreshed on every navigation and, once it lapses, a signed-in visitor is
+  looked up by hashed email again. Removing the `endpoint` while stored
+  envelopes still hold refresh state leaves those sources refresh-due with no
+  way to refresh; each such navigation records `request_error` until the
+  envelope expires. Neither call sends
+  the EC ID, so the provider may run on the navigation that mints the EC. The
+  Custom ID lookup (`it=15`) is removed: LiveRamp resolves a Custom ID only
+  through a hashed-email mapping file.
+- `id5`: with a value, the `/gs/v2` fetch body carries `pd`, the padded
+  URL-safe base64 of `1=<percent-encoded value>` (ID5's partner-data key 1 is
+  the SHA-256 email hash). Without one the fetch is unchanged.
 
 ## 9. KV write counting, failure and retry
 
@@ -1363,6 +1563,8 @@ pub struct PageLoadWrite(());
 //     -> Option<(PageLoadWrite, AfterResponseWrite)>;
 
 /// Proof for the one follow-up update; consumed by `commit_after_response_lookups`.
+/// The graph spends it before its first read and makes the retry after a
+/// conflict under it; at most one follow-up write lands.
 #[derive(Debug)]
 pub struct AfterResponseWrite(());
 
@@ -1425,7 +1627,9 @@ PR5 removes it.
 | All providers fail                                  | Retry-only outcomes still plan a write, subject to the usual consent, row-size and conditional-write guards.               |
 | Coordinator budget exceeded                         | Late responses dropped; the response is never held past the budget.                                                        |
 | After-response row missing, withdrawn or EC changed | Nothing written (`no_row`); results dropped.                                                                               |
-| After-response write conflict                       | Results dropped; the source stays due and is retried on the next navigation. The sent response is unaffected.              |
+| After-response row read or write fails              | Nothing written (`failed`); results dropped. A store error is not retried.                                                 |
+| After-response write conflict                       | One re-read and re-plan; if that conflicts too, results dropped and the source stays due. The sent response is unaffected. |
+| After-response re-read is stale                     | No second write (`stale_read`): the re-read returned the lost generation or no row. Results dropped; the source stays due. |
 
 Failed lookups are retried only by a later navigation where the source is
 still due and its retry deadline has expired. If the write fails, no new retry
@@ -1438,23 +1642,83 @@ deadline is persisted.
 | Name      | `__Host-ts-eids-mirror`                                                                      |
 | Flags     | `Path=/; Secure; SameSite=Lax`; no `Domain`; not `HttpOnly`                                  |
 | Max-Age   | Same as the EC cookie                                                                        |
-| Value     | base64url of `{"v":1,"eids":[...]}`; each entry is an OpenRTB EID whose UIDs may carry `exp` |
+| Value     | base64url of `{"v":1,"eids":[...]}`; each entry is an OpenRTB EID whose UIDs all carry `exp` |
 | Size      | Encoded value at most 3,584 bytes                                                            |
 
-- **Contents:** live, provider-owned UIDs of `bidstream_enabled` sources, with
-  their EID-level and UID-level fields.
+- **Contents:** live, provider-owned UIDs of sources whose partner sets both
+  `bidstream_enabled` and `mirror_enabled` (off by default), with their
+  EID-level and UID-level fields. A source's UIDs are left out while the
+  request denies consent to any TCF vendor gating that source: the
+  `tcf_vendor_id` of every configured provider claiming it, enabled or
+  disabled (§8.6). It also leaves out a source a provider excludes where GDPR
+  applies on a GDPR visit, or whose provider cookies on the request record an
+  opt-out.
 - **Fill order:** sources in `[[ec.partners]]` config order; entries and UIDs in
   stored order. Each UID is added if the encoded value still fits; otherwise it
   is skipped and filling continues. KV keeps the complete set.
-- **Set** on every consented navigation response from the row as it stands
-  after the navigation: the committed row, or the snapshot when no write
-  landed. Setting a cookie is not a KV write, and this restores a mirror the
-  browser lost.
-- **Expired** (`Max-Age=0`) on any response where EID consent is absent or
-  withdrawn, whatever happened to the KV write, and on a navigation whose
-  mirror would be empty.
-- **The server never reads it.** Readers on the page must drop UIDs whose `exp`
+- **Built** by `ec::mirror::build_mirror(row, ec_context, partners, now)`, called
+  from `ec_finalize_response`, on consented navigations from the row as it
+  stands after the navigation: the committed row, or the snapshot when no
+  write landed. It is **set** only when its value differs from the one the
+  request carried, so unchanged responses carry no `Set-Cookie`; a mirror the
+  browser lost is restored on the next navigation.
+- **Set only on navigations (WB-1).** Identity cookies (`ts-ec`, `ts-eids`, the
+  mirror) are set only on navigation and EC route responses, never on
+  `/auction`, page-bids, asset or other API responses. Expiring one
+  is allowed on any response already participating in identity finalization.
+  Only core-generated expiry cookies (`Max-Age=0` or a past expiry) survive
+  there, for `ts-ec`, the configured SharedID cookie and its `_cst` companion,
+  and `__Host-ts-eids-mirror`. Origin-supplied identity cookies are filtered;
+  positive identity cookies remain prohibited off eligible responses. Every
+  deletion response passes `enforce_set_cookie_cache_privacy` and remains
+  private without shared-cache directives. Asset-only streaming routes retain
+  their existing no-identity-lifecycle contract.
+- **Expired** (`Max-Age=0`) only when the request carried it: on any response
+  where EID consent is absent or withdrawn, whatever happened to the KV write;
+  on a navigation whose mirror would be empty, including one whose row is
+  missing or withdrawn, even when the clock cannot be read; and, where the mirror cannot be
+  rebuilt (non-navigations, or a navigation whose row cannot be read or whose
+  live row needs a clock that cannot be read), when it
+  holds UIDs of a mirrored partner with a gating TCF vendor the request
+  denies, a source excluded where GDPR applies on a GDPR visit, or one a
+  provider's cookies on the request opt out of. A carried
+  value that does not decode is treated as holding them whenever any
+  mirrored partner is so withheld.
+- **Left untouched** on a navigation whose row cannot be read authoritatively
+  (KV failure), unless the vendor rule above expires it.
+- **The server reads it only to decide whether to set or expire it**, and
+  never trusts it over KV. Readers on the page must drop UIDs whose `exp`
   has passed and strip `exp` before use.
+- **Expiry:** every mirrored UID carries `exp`, at most 30 days ahead (WB-4).
+  The cap is the start of the current UTC day plus 30 days. A UID with a
+  stated expiry is mirrored with the earlier of that expiry and the cap; a
+  UID with no stated expiry (D7) is mirrored with the cap, and KV still
+  serves it until replaced or removed. The cap moves each UTC day, so the
+  server keeps a carried mirror that holds the same UIDs and differs only by
+  an earlier `exp` that is still at least 7 days away and no later than the
+  rebuilt one. An unchanged returning reader therefore gets no mirror
+  `Set-Cookie` until a UID nears its `exp`: about once every 23 days for UIDs
+  at the cap. A changed row or a shortened stated expiry re-sets it at once,
+  and the EC route answers with the mirror the reader keeps. The `exp` counts toward the
+  3,584-byte budget, so UIDs that no longer fit are skipped as before.
+
+  > **Update (2026-12-03):** A source with a UID lifetime of its own uses
+  > that lifetime as its cap in place of the 30 days. See the
+  > [stable UID lifetime design](2026-12-03-stable-uid-lifetime-design.md).
+
+- **Clock:** the page-load write and the mirror build share one request
+  time, read only for a navigation with an eligible, non-redirect response;
+  other steps, such as provider lookups, read the clock separately. If the clock cannot be read, the
+  navigation writes no row (no generated EC is issued and no orphan is
+  rotated) and neither sets nor re-sets the mirror from a live row, since UID
+  liveness and `exp` depend on it. A missing or withdrawn row still expires
+  it, and the consent and vendor rules above can too.
+- **EC route JSON:** the body holds what this response puts in the mirror
+  cookie (ID-9): the value set, or kept unchanged, when the mirror is built.
+  When the response expires the mirror or leaves it untouched because it
+  cannot be rebuilt, the body lists no EIDs. The server never echoes a
+  carried mirror it could not verify, so in the untouched case the body does
+  not match the cookie the browser keeps.
 
 ## 11. Consumers
 
@@ -1511,6 +1775,17 @@ token = "example_provider_token"
 
 [ec.identity_providers.settings]
 # Provider-specific settings, parsed by the provider implementation.
+
+# Optional, only for kinds with the hashed-email capability (§8.7).
+[ec.identity_providers.settings.hashed_email]
+enabled = true
+path = ".user.sha256"
+
+# Optional: the publisher endpoint that returns the signed-in visitor's
+# hashed email (§8.7).
+[ec.hashed_email]
+endpoint = "https://www.example.com/api/user/status"
+timeout_ms = 100
 ```
 
 Startup validation rejects: unknown `kind`; a source with no `[[ec.partners]]`
@@ -1520,7 +1795,12 @@ secrets in deploy validation.
 
 Validation also rejects an empty or duplicate provider `id`, an empty
 `sources` list, a non-HTTPS `endpoint`, and identity budgets outside 1–1000 ms
-(page) and 1–5000 ms (after-response).
+(page) and 1–5000 ms (after-response). For §8.7 it rejects a non-HTTPS
+`[ec.hashed_email].endpoint`, a `timeout_ms` outside 1–1000 ms or not
+below the identity budget of a phase with a capability-enabled provider, a
+`hashed_email` table on a kind without the capability, an enabled capability
+with no `path` or an invalid one, and an enabled capability without
+`[ec.hashed_email]`.
 
 PR3 registers no provider kind, so deploy validation (`ts config validate`,
 `push` and `diff`) rejects every enabled provider; a push therefore cannot
@@ -1544,34 +1824,49 @@ Per provider and navigation, one outcome: `found`, `no_match`, `timeout`,
 outcome label in PR A: a skipped write is logged with its error (a conflict,
 an existing row or a store error), and an update without a generation is
 logged as `no_generation`. A navigation that runs the after-response phase
-(§5.2.1) logs one write outcome: `written`, `unchanged`, `no_row`, `conflict`
-or `failed`. The outcome log holds the provider ID, the outcome and the kept
-and dropped totals; other logs hold the EC ID only in its existing truncated
-form. Raw UIDs, EID values and encrypted envelopes are never logged.
+(§5.2.1) logs one write outcome: `written`, `unchanged`, `no_row`, `conflict`,
+`stale_read` or `failed`, with `conflicts`, the number of its attempts (0–2)
+that lost their CAS. The outcome log holds the provider ID, the outcome and
+the kept and dropped totals; other logs hold the EC ID only in its existing truncated
+form. Raw UIDs, EID values and encrypted envelopes are never logged. The
+hashed-email call (§8.7) logs one debug line per navigation that makes it,
+with the reply status or the transport error only; the hashed email and the
+reply body are never logged.
 
 ### 12.3 Compatibility and rollout
 
 PR A changes behaviour that operators and integrators can observe:
 
-- **EC minting.** A new EC is minted, and its row written, only on a
-  top-level publisher navigation: a `GET` with `Sec-Fetch-Dest: document`,
-  `Sec-Fetch-Mode: navigate`, no `prefetch` in `Sec-Purpose`, and a response
-  that is not a 301, 302, 303, 307 or 308 redirect. Clients without Fetch
-  Metadata get no EC, and integration proxies no longer mint one.
+- **EC minting.** Fastly and Axum use the shared method-neutral browser
+  document policy: `Sec-Fetch-Dest: document`, or HTML `Accept` when Fetch
+  Metadata is absent, with prefetches and prerenders excluded. Positive
+  identity output requires a nonredirect HTML/XHTML response, a document
+  `304`, or an admitted EC POST. GET/HEAD asset proxy routes do not mint.
+  An ID collision on create or orphan recovery retries with a fresh ID,
+  up to five attempts, inside the navigation's one write.
 - **`user.id` withheld.** An EC minted on the current navigation is not sent
   as `user.id`, and that navigation's auction carries no browser `ts-eids`,
-  until a later navigation finds its row.
-- **Browser EIDs.** `/auction` no longer stores its body EIDs, and neither
-  `/auction` nor page-bids writes `ts-eids` or `sharedId`; the next navigation
-  ingests those cookies.
-- **Withdrawal.** The EC cookie is expired only once every tombstone is
-  written or the row is proven absent; while a tombstone fails, the cookie is
-  kept so the next request retries. On main the cookie was expired first.
-- **Vendor consent.** On Fastly, a provider's `tcf_vendor_id` gates every ID
+  until a later navigation finds its row. With an EC KV store, an EC goes to
+  bidders as `user.id` only when the request read a consented row for it
+  (#1549); without one (including Cloudflare and Spin) the consented EC is still sent.
+- **Browser EIDs.** Neither `/auction` nor page-bids writes `ts-eids` or
+  `sharedId`; the next eligible document navigation or admitted EC POST
+  ingests those cookies. `/auction` still
+  stores its body EIDs, as on main, filling missing partner UIDs of a live row
+  in one conditional write (§5.4).
+- **Withdrawal.** An explicit withdrawal expires the EC cookie on every
+  finalized response even when a tombstone fails. The failure is logged and
+  marks the consent-update response failed (503). Core-generated mirror and
+  configured SharedID revocation deletions follow WB-1 (§10).
+- **Vendor consent.** On Fastly and Axum, a provider's `tcf_vendor_id` gates every ID
   of its sources at egress, browser-supplied ones included, and keeps doing so
   while the provider is disabled (§8.6).
 - **Row size cap.** Rows are capped at 16 KiB (`MAX_ENTRY_BYTES`). Batch sync
-  reports `row_full`. A row written before the cap is trimmed only when a
+  reports `row_full` when the submitted mapping would put the row over the cap.
+  Pull sync skips a missing source when the row, measured after pruning expired
+  UIDs and opt-outs, lacks the reserve for a 512-byte UID that needs no JSON
+  escaping, so a full row is not pulled for on every navigation. A row already
+  over the cap is still pulled for. A row written before the cap is trimmed only when a
   write also carries a real change: its largest stored records are dropped
   first, so the change that triggered the write still lands. A provider
   refresh that no longer fits keeps the record it would replace.
@@ -1603,15 +1898,15 @@ PR A alone keeps the old post-send pull-sync write as a separate channel
 adds to it. PR B removes it. Within each pull
 request the units are separate, ordered commits so they stay reviewable.
 
-| PR  | Title                                    | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Depends on      |
-| --- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
-| PR0 | Spec                                     | This document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | —               |
-| PR1 | Full-fidelity EID storage and resolution | `ec::eid_types` value types (§6.2); `KvEid`/`KvUid` additive schema; EID-level fields on `crate::openrtb::Eid`; resolver drops UIDs that are not live; auction merge (§11.1); `x-ts-eids` and identify use it. No new writers.                                                                                                                                                                                                                                                           | PR0             |
-| PR2 | Page-load write permit                   | Navigation classifier; `PageLoadWrite` and `commit_page_load`; single attempt; non-navigation requests read-only except withdrawal tombstones; browser ingest on navigation only; withdrawal handling (§3.1, §5.7); integration-proxy EC minting stops.                                                                                                                                                                                                                                  | PR0             |
-| PR3 | Provider trait and coordinator           | `ec::provider` (`IdentityProvider`, `ProviderKind`), `ec::coordinator` (`IdentityCoordinator`, `ProviderCoordinator<P>`, `LookupTransport`, `OutboundLookupTransport`), provider crate with no kinds, config and validation, consent, allowlist, budgeted fan-out, validation, merge into the navigation write, provider-owned skip in ingest, metrics, example config.                                                                                                                  | PR1, PR2, #1433 |
-| PR4 | Batch sync on provider-owned sources     | Reject and count records for sources an enabled provider claims.                                                                                                                                                                                                                                                                                                                                                                                                                         | PR3             |
-| PR5 | Pull sync as a provider                  | `pull-sync` kind built from existing `[[ec.partners]]` pull-sync settings with no config change; existing per-partner rate limit kept as provider-scoped eligibility; post-send dispatcher and completeness marker removed, leftover marker cookies expired. Behaviour change for existing pull-sync partners: their sources become provider-owned, so browser ingest skips them and, with PR4, batch sync rejects them; once PR6 lands their IDs are mirrored when `bidstream_enabled`. | PR3             |
-| PR6 | Mirror cookie                            | Adds `IdentityCoordinator::mirror` (PR3 ships the trait without it); encoding, fill order, set and expiry rules (§10).                                                                                                                                                                                                                                                                                                                                                                   | PR3             |
+| PR  | Title                                    | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Depends on      |
+| --- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| PR0 | Spec                                     | This document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | —               |
+| PR1 | Full-fidelity EID storage and resolution | `ec::eid_types` value types (§6.2); `KvEid`/`KvUid` additive schema; EID-level fields on `crate::openrtb::Eid`; resolver drops UIDs that are not live; auction merge (§11.1); `x-ts-eids` and identify use it. No new writers.                                                                                                                                                                                                                                                                                                                                            | PR0             |
+| PR2 | Page-load write permit                   | Navigation classifier; `PageLoadWrite` and `commit_page_load`; single attempt; non-navigation requests read-only except withdrawal tombstones; browser ingest on navigation only; withdrawal handling (§3.1, §5.7); integration-proxy EC minting stops.                                                                                                                                                                                                                                                                                                                   | PR0             |
+| PR3 | Provider trait and coordinator           | `ec::provider` (`IdentityProvider`, `ProviderKind`), `ec::coordinator` (`IdentityCoordinator`, `ProviderCoordinator<P>`, `LookupTransport`, `OutboundLookupTransport`), provider crate with no kinds, config and validation, consent, allowlist, budgeted fan-out, validation, merge into the navigation write, provider-owned skip in ingest, metrics, example config.                                                                                                                                                                                                   | PR1, PR2, #1433 |
+| PR4 | Batch sync on provider-owned sources     | Reject and count records for sources an enabled provider claims.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | PR3             |
+| PR5 | Pull sync as a provider                  | `pull-sync` kind built from existing `[[ec.partners]]` pull-sync settings with no config change; existing per-partner rate limit kept as provider-scoped eligibility; post-send dispatcher and completeness marker removed, leftover marker cookies expired. Behaviour for existing pull-sync partners: browser ingest and batch sync keep filling their sources, as before; pull sync fills a source only when it holds no UID. Pull-sync UIDs are provider-written, so once PR6 lands they are mirrored when the partner sets `bidstream_enabled` and `mirror_enabled`. | PR3             |
+| PR6 | Mirror cookie                            | `ec::mirror::build_mirror`, called from `ec_finalize_response`; per-partner `mirror_enabled` opt-in; encoding, fill order, set and expiry rules (§10).                                                                                                                                                                                                                                                                                                                                                                                                                    | PR3             |
 
 ### 13.2 Optional and future (Tech Lead decision)
 
@@ -1671,8 +1966,10 @@ request the units are separate, ordered commits so they stay reviewable.
     request to it; the other provider and browser ingest behave as before.
 15. **Destination rule.** A provider builds a URL whose host is not in
     `allowed_domains`. → No request is sent; counted as `destination_rejected`.
-16. **Hashed-email source.** A source requires `HashedEmail`. → Skipped before
-    any call, counted as `skipped_input`.
+16. **Hashed-email source.** A source requires `HashedEmail` and no hashed
+    email is available (no `[ec.hashed_email]`, or the endpoint returns none
+    at the provider's path). → Skipped before any lookup, counted as
+    `skipped_input`.
 17. **Mirror trimming.** Provider UIDs exceed 3,584 encoded bytes. → The mirror
     holds the deterministic config-order fill of §10; KV holds all of them.
 18. **No secrets or IDs in logs.** Every outcome above produces logs and metrics
@@ -1682,9 +1979,9 @@ request the units are separate, ordered commits so they stay reviewable.
 20. **Redirect.** The navigation's origin response is a 302. → No KV write; the
     redirect target navigation may write.
 21. **Pull-sync partner after PR5.** A partner with pull sync enabled also
-    receives a browser `ts-eids` UID and a batch record. → Both are ignored or
-    rejected as for any provider-owned source; the pull-sync provider's UID is
-    stored and served.
+    receives a browser `ts-eids` UID and a batch record. → Both still fill the
+    source when it holds no UID, as before PR5; pull sync is not called for a
+    source that already holds a live UID, and fills it only when it holds none.
 22. **After-response provider.** Provider A is `collect = "page"` and answers
     in 50 ms; provider B is `collect = "after_response"` and answers in
     900 ms; page budget 200 ms. → The response is sent without waiting for B;
@@ -1693,8 +1990,11 @@ request the units are separate, ordered commits so they stay reviewable.
     them.
 23. **After-response on a withdrawn or changed row.** The row is tombstoned,
     or written by another request, between the page write and B's result. →
-    No row is created or revived; on a generation conflict B's results are
-    dropped and B is asked again on the next navigation.
+    No row is created or revived; on a generation conflict the row is read
+    again and B's results re-planned against it once, so a tombstoned row is
+    skipped; if the retry also conflicts (`conflict`), or the re-read returns
+    the generation that lost or no row (`stale_read`), B's results are dropped
+    without a second write and B is asked again on the next navigation.
 24. **Provider refresh.** A provider-written UID is live until 5000 and holds
     refresh state with `from` 900; the navigation is at 1000 and the request carries no usable vendor
     cookie. → The source is
@@ -1710,6 +2010,20 @@ request the units are separate, ordered commits so they stay reviewable.
 27. **Refresh state is never served.** A row holds a UID with refresh state.
     → `/auction`, the mirror cookie and `x-ts-eids` carry the UID's `id`,
     `atype` and `ext` only.
+28. **Signed-in visitor.** A LiveRamp source has no live envelope and the
+    status endpoint returns a value at the provider's path. → One status
+    call carrying the request's `Cookie` header, then one envelope lookup
+    with `it=4` and that value; the envelope is stored with refresh state.
+    The value appears in no KV row, cookie, header or log.
+29. **Signed-out visitor.** The status endpoint returns `401`, a body
+    without the path, or times out. → No LiveRamp lookup (`skipped_input`);
+    ID5 still fetches without `pd`.
+30. **Refresh needs no status call.** The only due source is a LiveRamp
+    envelope whose refresh state is due. → No status call; one refresh with
+    `it=19` and the stored envelope.
+31. **One status call.** LiveRamp and ID5 both enable the capability and
+    both have due sources. → Exactly one status call; each provider gets the
+    value at its own path.
 
 ## Review log
 
@@ -1806,4 +2120,77 @@ combinations and adapter differences, on the tree after round 5's fix.
   partner; the page that sends it controls the request anyway.
 - Non-blocking, no change: only the Fastly adapter builds the registry with
   provider ownership and vendor gates (§12.3 "On Fastly"); per-adapter deploy
-  validation stays with #1552.
+  validation stays with #1552. Superseded by the shared Fastly/Axum identity
+  app, which now builds ownership and vendor gates for both adapters.
+
+### Round 7 (2026-11-12, PR #1488 at 5d22274c1, Claude Code (Opus 5.5) review agent)
+
+Angle: data flow and edge cases end to end per provider (UID2, ID5,
+LiveRamp, ConnectID, LiveIntent, SharedID, Criteo, Lockr): cookie parsing,
+request building, reply parsing, opt-out, 204 and 404 handling, refresh,
+expiry, and consent and region gating.
+
+- No blocking findings.
+- Non-blocking, fixed in 371e0ccba: LiveIntent kept a blank or `0` ID from
+  the reply; it now uses the shared usable-ID check. A LiveRamp envelope
+  entry without `type` failed the whole reply; it is now skipped.
+- Non-blocking, no change: Lockr's storage format was checked against
+  Prebid's `lockrAIMIdSystem`. It writes only the raw `advertising_token`
+  under `key_name` to a cookie, with no `inserter` and no revoke marker, so
+  neither can be read from cookies.
+- Known, open: LiveIntent partner UIDs carry `ext.provider` of
+  `liveintent.com` rather than the page domain, and a reply's `m` is not
+  copied into the `nonId` EID's `ext`.
+
+### Round 8 (2026-11-12, PR #1488 at 371e0ccba, Claude Code (Opus 5.5) review agent)
+
+Angle: adversarial. Malformed cookies and replies, config combinations,
+clock edges and privacy leaks.
+
+- No blocking findings. Re-checked non-integer, negative, huge and NaN
+  expiry and TTL values (rejected, clamped to 30 days in validation, or
+  read as expired); empty and duplicate cookies, a stale opt-out cookie
+  beside a live ID (the opt-out wins); Lockr names equal to own names, Lockr
+  with empty own cookies, and Lockr under GDPR; and that no cookie value or
+  token is logged.
+- Non-blocking, no change: a UID2 refresh that keeps failing is retried on
+  every navigation until the token expires unless `rate_limit_per_hour` is
+  set. The fix for overdue UID2 refresh state (834af2591) chose this bound.
+
+### Round 9 (2026-11-12, PR #1489 at 4b11d05a1, Claude Code (Opus 5.5) review agent)
+
+Angle: data flow end to end, from partner config and the registry through
+pull sync dispatch, the after-response write and bidstream egress, to the
+mirror cookie and its vendor-consent expiry, on the tree restacked onto PR
+#1488.
+
+- Blocking, fixed (9638d7184): pull sync, now a provider, stored UIDs up to
+  1024 bytes. It runs for existing deployments with no config change, so a
+  row holding a longer pull-sync UID broke rollback, which older builds
+  reject whole (§6.3, §12.3). Pull-sync UIDs over 512 bytes are ignored, as
+  legacy pull sync did.
+- Restack: the mirror's vendor gate now uses the per-source vendor set from
+  PR #1487 round 5, so a disabled provider's denied vendor withholds the
+  source from the mirror and expires a carried mirror holding it, as in the
+  bidstream. Tested; §10, the guide and the changelog no longer name a single
+  owning vendor.
+- Non-blocking, fixed: stale comments on pull-sync ownership and on when a
+  provider claiming a pull-sync source fails.
+
+### Round 10 (2026-11-12, PR #1489 at 9638d7184, Claude Code (Opus 5.5) review agent)
+
+Angle: adversarial. Malformed mirror cookies and pull-sync replies, config
+combinations, adapter differences and privacy leaks.
+
+- No blocking findings. Re-checked forged, undecodable and oversized mirror
+  values (an undecodable one is expired whenever a mirrored vendor is denied;
+  one naming unknown sources is never trusted over KV); non-string, blank and
+  oversized pull-sync UIDs; zero rate limits and tokens that cannot form a
+  header (rejected at startup); `mirror_enabled` without
+  `bidstream_enabled`, and a configured provider or `kind = "pull-sync"`
+  claiming a pull-sync source (rejected); withdrawal and missing EID consent
+  expiring the mirror on every response; and the bot gate on pull sync.
+- Non-blocking, no change: pull sync and provider-written mirror contents
+  exist only on Fastly; other adapters build the mirror from rows without
+  provider UIDs, so it stays unset there (§12.3 "On Fastly"). Superseded by
+  the shared Fastly/Axum identity app; both now support provider-written mirrors.

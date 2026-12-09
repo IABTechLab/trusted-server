@@ -45,7 +45,6 @@ const MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
 
 use super::kv_types::MAX_UID_LENGTH;
 
-#[async_trait::async_trait(?Send)]
 trait BatchSyncWriter {
     async fn upsert_partner_id_if_exists(
         &self,
@@ -55,7 +54,6 @@ trait BatchSyncWriter {
     ) -> Result<UpsertResult, Report<TrustedServerError>>;
 }
 
-#[async_trait::async_trait(?Send)]
 impl BatchSyncWriter for KvIdentityGraph {
     async fn upsert_partner_id_if_exists(
         &self,
@@ -178,8 +176,8 @@ pub fn answer_batch_sync_locally(req: &Request<EdgeBody>) -> Response<EdgeBody> 
     }
 }
 
-async fn handle_batch_sync_with_writer(
-    writer: &dyn BatchSyncWriter,
+async fn handle_batch_sync_with_writer<W: BatchSyncWriter>(
+    writer: &W,
     registry: &PartnerRegistry,
     rate_limiter: &dyn RateLimiter,
     req: Request<EdgeBody>,
@@ -253,8 +251,8 @@ async fn handle_batch_sync_with_writer(
 
 /// Processes mappings for one partner, rejecting all of them when an enabled
 /// identity provider owns the partner's source (spec §8.5).
-async fn process_mappings_for_partner(
-    writer: &dyn BatchSyncWriter,
+async fn process_mappings_for_partner<W: BatchSyncWriter>(
+    writer: &W,
     partner_id: &str,
     provider_owned: bool,
     mappings: &[SyncMapping],
@@ -281,8 +279,8 @@ async fn process_mappings_for_partner(
 /// group. On infrastructure failure, the failing group and all unprocessed
 /// valid groups are rejected as unavailable; already validated invalid inputs
 /// keep their specific errors. Errors are sorted by original input index.
-async fn process_mappings(
-    writer: &dyn BatchSyncWriter,
+async fn process_mappings<W: BatchSyncWriter>(
+    writer: &W,
     partner_id: &str,
     mappings: &[SyncMapping],
 ) -> (usize, Vec<MappingError>) {
@@ -513,7 +511,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait(?Send)]
     impl BatchSyncWriter for MockWriter {
         async fn upsert_partner_id_if_exists(
             &self,
@@ -547,6 +544,8 @@ mod tests {
             source_domain: source_domain.to_owned(),
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: true,
+            mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(api_token.to_owned())),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: false,
@@ -1149,6 +1148,77 @@ mod tests {
             writer.calls().len(),
             2,
             "should stop after the failing group"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_batch_sync_accepts_mappings_for_a_pull_sync_owned_source() {
+        // Arrange: pull sync runs for the source, but no configured provider owns it.
+        let registry = test_registry();
+        let limiter = MockRateLimiter {
+            should_exceed: false,
+        };
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let writer = MockWriter::new(vec![Ok(UpsertResult::Written)]);
+        let body =
+            format!(r#"{{"mappings":[{{"ec_id":"{ec_id}","partner_uid":"one","timestamp":1}}]}}"#);
+
+        // Act
+        let response = handle_batch_sync_with_writer(
+            &writer,
+            &registry,
+            &limiter,
+            authorized_batch_request(&body),
+        )
+        .await
+        .expect("should return success response");
+
+        // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should accept batch mappings for a pull-sync partner"
+        );
+        assert_eq!(
+            response_json(response)["accepted"],
+            1,
+            "should accept the mapping"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_batch_sync_rejects_mappings_for_a_configured_provider_source() {
+        let mut registry = test_registry();
+        assert!(
+            registry.mark_provider_owned(
+                "ssp.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
+            "should mark the configured provider source"
+        );
+        let limiter = MockRateLimiter {
+            should_exceed: false,
+        };
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let writer = MockWriter::new(vec![Ok(UpsertResult::Written)]);
+        let body =
+            format!(r#"{{"mappings":[{{"ec_id":"{ec_id}","partner_uid":"one","timestamp":1}}]}}"#);
+
+        let response = handle_batch_sync_with_writer(
+            &writer,
+            &registry,
+            &limiter,
+            authorized_batch_request(&body),
+        )
+        .await
+        .expect("should return response");
+
+        let json = response_json(response);
+        assert_eq!(json["accepted"], 0, "should accept nothing");
+        assert_eq!(
+            json["errors"][0]["reason"], REASON_PROVIDER_OWNED,
+            "should report provider_owned"
         );
     }
 
