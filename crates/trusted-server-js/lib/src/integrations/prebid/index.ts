@@ -9,9 +9,12 @@
 //   3. Parses the OpenRTB seatbid response via core/auction
 //   4. Maps parsed AuctionBids into Prebid bid response objects
 //
-// In auction mode, the requestBids shim adds "trustedServer" to every ad unit.
+// In auction mode, the requestBids shim adds "trustedServer" to every ad unit
+// so all bids flow through the orchestrator. While the injected config turns the
+// auction off, it removes "trustedServer" instead and sends no /auction request.
 // Identity mode instead merges the server EID mirror into publisher auctions
-// and captures native IDs without changing bidders or GPT refresh.
+// and captures native IDs without changing bidders or GPT refresh, whatever
+// the auction switch says.
 
 import type _pbjsDefault from 'prebid.js';
 
@@ -32,10 +35,14 @@ import type { AuctionSlot, TsjsApi } from '../../core/types';
 import { getActiveTraceCollector, prepareTraceAuctionRequest } from '../../trace/runtime';
 import { createTracePending, type TracePendingHandle } from '../../trace/pending';
 
-import { mergeIdentityMirror } from './identity';
+import { installEcRouteClient, validEcRoute } from './ec_route';
+import { installSharedIdHashReporter } from './sharedid_hash';
+import { mergeIdentityMirror, readMirror, type MirrorEid } from './identity';
 import { deduplicateBidderEids, deduplicatePbsEids } from './identity_dedup';
 import { installNativeIdCapture } from './native_capture';
 import { MAX_OPENRTB_ATYPE } from './openrtb';
+import { isPubcidOptedOut, syncPubcidOptOut } from './pubcid_optout';
+import { TcfListener } from './tcf_listener';
 import {
   PREBID_USER_ID_MODULE_REGISTRY,
   userIdConfigNameAliases,
@@ -203,6 +210,21 @@ interface InjectedPrebidConfig {
   excludedGamAdUnitPathSuffixes?: string[];
   /** Operator-owned Prebid User ID module entries, forwarded verbatim. */
   managedUserIds?: InjectedManagedUserId[];
+  /** Same-origin EC route path; consent reporting stays off without it. */
+  ecRoute?: string;
+  sharedIdHashRoute?: string;
+  /** False when `[auction].enabled` is off. Absent means on. */
+  auctionEnabled?: boolean;
+}
+
+/** SharedID's canonical EID source (SID-3). */
+const SHARED_ID_SOURCE = 'pubcid.org';
+
+/** Drops SharedID from mirrored IDs while the reader has opted out of it (SID-2). */
+function withoutOptedOutSharedId(eids: MirrorEid[]): MirrorEid[] {
+  return eids.length && isPubcidOptedOut()
+    ? eids.filter((eid) => ![SHARED_ID_SOURCE, 'sharedid.org'].includes(eid.source.toLowerCase()))
+    : eids;
 }
 
 /**
@@ -219,7 +241,7 @@ interface InjectedManagedUserId {
 }
 
 interface InjectedManagedUserIdStorage {
-  type: 'cookie' | 'html5';
+  type: 'cookie' | 'html5' | 'cookie&html5';
   name: string;
   expires?: number;
   refreshInSeconds?: number;
@@ -244,6 +266,14 @@ export function getInjectedConfig(): InjectedPrebidConfig | undefined {
 
 function injectedServerSideBidderCodes(config = getInjectedConfig()): string[] {
   return config?.serverSideBidders ?? [];
+}
+
+/**
+ * Whether the server auction is on. While it is off, the server answers
+ * `POST /auction` with a 404, so the shim sends no `trustedServer` demand.
+ */
+function injectedAuctionEnabled(config = getInjectedConfig()): boolean {
+  return config?.auctionEnabled !== false;
 }
 
 /** Collect all unique bidder codes from the provided ad units. */
@@ -721,38 +751,14 @@ function awaitTerminalTcfConsent(
   if (typeof tcfApi !== 'function') return undefined;
 
   let settled = false;
-  let retired = false;
   let answered = false;
-  let listenerId: unknown;
-
-  const removeListener = () => {
-    if (listenerId === undefined || listenerId === null) return;
-    const pendingId = listenerId;
-    listenerId = undefined;
-    try {
-      // Listener ids belong to the API that accepted the subscription. A
-      // replacement may use the same id for an unrelated consumer. Keep using
-      // the original API, including when a retired listener answers late;
-      // bootstrap stubs must forward cleanup to their own backing CMP.
-      (tcfApi as TcfApi).call(window, 'removeEventListener', 2, () => {}, pendingId);
-    } catch (error) {
-      log.error('[tsjs-prebid] terminal TCF consent listener could not be removed', error);
-    }
-  };
+  const listener = new TcfListener(window, tcfApi as TcfApi);
 
   const onCmpEvent = (result: unknown, success: boolean) => {
     // Any callback at all, terminal or not, proves this CMP is reachable and
     // still answering on this subscription.
     answered = true;
-    // Capture the id before any early return. It only ever arrives with a
-    // callback, and without it the subscription can never be removed — so a
-    // retirement that happened before the CMP first answered has to wait for
-    // this moment to do the real removal.
-    if (isRecord(result)) listenerId = result.listenerId;
-    if (retired) {
-      removeListener();
-      return;
-    }
+    if (!listener.capture(result)) return;
     if (settled) return;
     if (success === false) {
       // A refusal is not an absence of GDPR, so managed IDs stay deferred. It
@@ -763,13 +769,14 @@ function awaitTerminalTcfConsent(
     }
     if (!isTerminalTcfResult(result)) return;
     settled = true;
-    removeListener();
+    listener.retire();
     onSettled();
   };
 
   try {
     (tcfApi as TcfApi).call(window, 'addEventListener', 2, onCmpEvent);
   } catch (error) {
+    listener.retire();
     log.error('[tsjs-prebid] CMP consent result could not be awaited', error);
     return undefined;
   }
@@ -778,9 +785,8 @@ function awaitTerminalTcfConsent(
     tcfApi,
     hasAnswered: () => answered,
     retire: () => {
-      retired = true;
       settled = true;
-      removeListener();
+      listener.retire();
     },
   };
 }
@@ -1924,6 +1930,25 @@ function readConfiguredOrtb2Eids(): unknown {
   }
 }
 
+/** Checks Prebid's first-party opt-out marker, including an empty value. */
+function prebidIdsOptedOut(): boolean {
+  try {
+    if (
+      document.cookie.split(';').some((part) => part.trimStart().startsWith('_pbjs_id_optout='))
+    ) {
+      return true;
+    }
+  } catch {
+    // Cookie access can be blocked in an embedded document.
+  }
+  try {
+    return window.localStorage.getItem('_pbjs_id_optout') !== null;
+  } catch {
+    // Local storage may be unavailable even when cookies work.
+    return false;
+  }
+}
+
 /**
  * Collects the EIDs to forward to `/auction` and the `ts-eids` cookie.
  *
@@ -2380,6 +2405,26 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
     }
   }
 
+  // Prebid also honors a localStorage SharedID opt-out the server cannot see;
+  // copy it into the cookie in both modes (SID-2).
+  syncPubcidOptOut();
+  document.addEventListener('visibilitychange', syncPubcidOptOut);
+  const hashPath = validEcRoute(injected?.sharedIdHashRoute, window.location);
+  const hashReporter =
+    hashPath && typeof window.fetch === 'function'
+      ? installSharedIdHashReporter(hashPath, pbjs, () => {
+          const consent = pbjs.getConfig('consentManagement');
+          if (!isRecord(consent)) return undefined;
+          const tcf = hasNamespacedConsentManagement(consent) ? consent.gdpr : consent;
+          return isRecord(tcf) ? tcf : undefined;
+        })
+      : undefined;
+  const ecRoutePath = validEcRoute(injected?.ecRoute, window.location);
+  const ecRoute =
+    ecRoutePath && typeof window.fetch === 'function'
+      ? installEcRouteClient(ecRoutePath, syncPubcidOptOut, hashReporter?.refresh)
+      : undefined;
+
   if (injected?.mode === 'identity') {
     // Native User ID modules enrich after the request hook. Normalize the
     // actual consumers, including PBS's separately serialized FPD fragments.
@@ -2393,10 +2438,13 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       ) => void;
     };
     // Native request hooks run after prerender admission and before Prebid
-    // constructs first-party data. Read the cookie then, rather than retaining
+    // constructs first-party data. Read the mirror then, rather than retaining
     // a snapshot from a request made while the page was still prerendering.
     originalRequestBids.before((next, opts) => {
-      const ortb2 = mergeIdentityMirror(opts.ortb2, () => pbjs.getConfig('ortb2'));
+      const mirror = withoutOptedOutSharedId(
+        ecRoute ? ecRoute.client.mirrorSource() : readMirror()
+      );
+      const ortb2 = mergeIdentityMirror(opts.ortb2, () => pbjs.getConfig('ortb2'), mirror);
       if (ortb2 !== opts.ortb2) opts.ortb2 = ortb2 as typeof opts.ortb2;
       next(opts);
     }, 5);
@@ -2439,6 +2487,9 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
         trySeedManagedUserIds?.();
       }
       syncPrebidEidsCookie(true);
+      syncPubcidOptOut();
+      ecRoute?.discover();
+      hashReporter?.discover();
     });
     recordUserIdModuleDiagnostics();
     return pbjs;
@@ -2533,12 +2584,17 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       return true; // All requests are valid — orchestrator handles filtering
     },
 
-    buildRequests(validBidRequests: TrustedServerBidRequest[]): TrustedServerRequest {
+    buildRequests(validBidRequests: TrustedServerBidRequest[]): TrustedServerRequest | [] {
+      // Prebid copies this spec for a publisher alias of trustedServer, and
+      // refresh keeps alias bids as browser demand, so removing trustedServer
+      // bids alone cannot stop /auction calls while the auction is off.
+      if (!injectedAuctionEnabled()) return [];
       log.debug('[tsjs-prebid] buildRequests', { count: validBidRequests.length });
       const requestScopedBidRequests = [...validBidRequests];
       const hasUserIdApi = typeof pbjs.getUserIdsAsEids === 'function';
-      const auctionEids = collectAuctionEids();
-      if (hasUserIdApi && !auctionEids) {
+      const optedOut = prebidIdsOptedOut();
+      const auctionEids = optedOut ? undefined : collectAuctionEids();
+      if (optedOut || (hasUserIdApi && !auctionEids)) {
         clearPrebidEidsCookie();
       }
       const payload = buildAdRequest(validBidRequests, { eids: auctionEids });
@@ -2615,30 +2671,32 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
 
   // Shim requestBids to inject the trustedServer bidder into every ad unit
   // so plan-owned server-side bids flow through the /auction orchestrator while
-  // every unowned bidder is left untouched.
+  // every unowned bidder is left untouched. While the auction is off it injects
+  // none and removes any present.
   pbjs.requestBids = function (requestObj?: Parameters<typeof originalRequestBids>[0]) {
     log.debug('[tsjs-prebid] requestBids called');
+    syncPubcidOptOut();
     trySeedManagedUserIds?.();
     recordUserIdModuleDiagnostics();
 
     const opts = { ...(requestObj ?? {}) };
+    // Select ad units the way Prebid's requestBids and filterAdUnits do: the
+    // explicit adUnits, else the global units, narrowed by adUnitCodes (one code
+    // or a list) unless it is absent or empty.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const explicitAdUnits = (opts as any).adUnits as TrustedServerAdUnit[] | undefined;
+    const candidateAdUnits: TrustedServerAdUnit[] = (opts as any).adUnits || pbjs.adUnits || [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const requestedAdUnitCodes = Array.isArray((opts as any).adUnitCodes)
-      ? new Set(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          ((opts as any).adUnitCodes as unknown[]).filter(
-            (code): code is string => typeof code === 'string'
-          )
-        )
-      : undefined;
-    const adUnits = (explicitAdUnits ?? (pbjs.adUnits as TrustedServerAdUnit[]) ?? []).filter(
-      (unit) =>
-        explicitAdUnits !== undefined ||
-        requestedAdUnitCodes === undefined ||
-        requestedAdUnitCodes.has(unit.code ?? '')
-    );
+    const rawAdUnitCodes = (opts as any).adUnitCodes as unknown;
+    const requestedAdUnitCodes: unknown[] =
+      rawAdUnitCodes == null
+        ? []
+        : Array.isArray(rawAdUnitCodes)
+          ? rawAdUnitCodes
+          : [rawAdUnitCodes];
+    const adUnits =
+      requestedAdUnitCodes.length === 0
+        ? candidateAdUnits
+        : candidateAdUnits.filter((unit) => requestedAdUnitCodes.includes(unit.code));
     const isSyntheticRefresh =
       adUnits.length > 0 && adUnits.every((unit) => syntheticRefreshAdUnits.has(unit));
     const publisherAdUnitCodes = new Set(
@@ -2664,7 +2722,10 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       );
     }
 
-    // Ensure every ad unit has a trustedServer bid entry
+    const auctionEnabled = injectedAuctionEnabled();
+
+    // Ensure every ad unit has a trustedServer bid entry, or none while the
+    // auction is off
     for (const unit of adUnits) {
       if (!syntheticRefreshAdUnits.has(unit)) {
         const snapshot = capturePublisherAdUnitSnapshot(unit, serverSideBidders);
@@ -2675,6 +2736,14 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
 
       if (!Array.isArray(unit.bids)) {
         unit.bids = [];
+      }
+
+      // While the auction is off, /auction answers 404, so the unit keeps only
+      // its browser demand: no trustedServer bid is added and any present one,
+      // including a refresh unit's, is dropped.
+      if (!auctionEnabled) {
+        unit.bids = unit.bids.filter((bid) => bid?.bidder !== ADAPTER_CODE);
+        continue;
       }
 
       // Preserve params only for bidder codes owned by the validated auction
@@ -3125,7 +3194,11 @@ const EID_COOKIE_MAX_AGE = 86400;
 
 /** Clears any previously persisted Prebid EIDs cookie. */
 function clearPrebidEidsCookie(): void {
-  document.cookie = `${EID_COOKIE_NAME}=; Path=/; Secure; SameSite=Lax; Max-Age=0`;
+  try {
+    document.cookie = `${EID_COOKIE_NAME}=; Path=/; Secure; SameSite=Lax; Max-Age=0`;
+  } catch {
+    // A browser that blocks cookie writes can still send an ID-free auction.
+  }
 }
 
 /**
@@ -3205,7 +3278,7 @@ function syncPrebidEidsCookie(identityCapture = false): void {
     if (!identityCapture || currentValue() !== undefined) clearPrebidEidsCookie();
   };
   try {
-    const eids = collectAuctionEids(identityCapture);
+    const eids = prebidIdsOptedOut() ? undefined : collectAuctionEids(identityCapture);
     const payload = eids ? fitAuctionEidsToCookie(eids) : undefined;
     if (!payload) {
       clearStale();

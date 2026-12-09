@@ -230,12 +230,16 @@ function expectNoUnexpectedNetworkActivity(stubs) {
   ).toEqual([]);
 }
 
-function installServerState(pageWindow, { analytics = false, managedUserIds } = {}) {
+function installServerState(
+  pageWindow,
+  { analytics = false, managedUserIds, auctionEnabled } = {}
+) {
   pageWindow.eval('window.pbjs = { que: [], cmd: [] };');
   pageWindow.__tsjs_prebid = {
     clientSideBidders: [],
     serverSideBidders: ['appnexus'],
     ...(managedUserIds ? { managedUserIds } : {}),
+    ...(auctionEnabled === undefined ? {} : { auctionEnabled }),
   };
 
   if (analytics) {
@@ -315,6 +319,77 @@ async function runAuction(pageWindow, fetchSpy) {
   expect(generated.bids[0].params).toEqual({ bidderParams: {}, storedRequest: false });
 }
 
+// Run one auction whose ad unit carries a trustedServer bid and a bid from a
+// publisher alias of trustedServer, and wait for Prebid to finish it.
+function runAliasAuction(pageWindow) {
+  pageWindow.pbjs.aliasBidder('trustedServer', 'exampleAlias');
+  const slot = pageWindow.document.createElement('div');
+  slot.id = 'ad-slot-1';
+  pageWindow.document.body.appendChild(slot);
+
+  return new Promise((resolve) =>
+    pageWindow.pbjs.requestBids({
+      adUnits: [
+        {
+          code: 'ad-slot-1',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          bids: [
+            { bidder: 'trustedServer', params: {} },
+            { bidder: 'exampleAlias', params: {} },
+          ],
+        },
+      ],
+      timeout: 1000,
+      bidsBackHandler: resolve,
+    })
+  );
+}
+
+// Every request, on any transport, that went to the auction endpoint.
+function auctionRequests(stubs) {
+  return stubs.requests.filter((entry) =>
+    requestUrl(entry.url ?? entry.resource).includes('/auction')
+  );
+}
+
+async function postedBidders({ resource, init, body }) {
+  const text =
+    init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
+  return JSON.parse(text).adUnits.flatMap((unit) => unit.bids.map((bid) => bid.bidder));
+}
+
+// The ad-unit codes in every POST /auction payload, sorted.
+async function postedUnitCodes(stubs) {
+  const codes = await Promise.all(
+    auctionRequests(stubs).map(async ({ resource, init, body }) => {
+      const text =
+        init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
+      return JSON.parse(text).adUnits.map((unit) => unit.code);
+    })
+  );
+  return codes.flat().sort();
+}
+
+function bannerUnit(code) {
+  return { code, mediaTypes: { banner: { sizes: [[300, 250]] } }, bids: [] };
+}
+
+// Run one auction through the real requestBids and wait for Prebid to finish it.
+function requestBidsAndWait(pageWindow, options) {
+  for (const code of ['ad-slot-1', 'ad-slot-2']) {
+    const slot = pageWindow.document.createElement('div');
+    slot.id = code;
+    pageWindow.document.body.appendChild(slot);
+  }
+  return new Promise((resolve) =>
+    pageWindow.pbjs.requestBids({ ...options, timeout: 1000, bidsBackHandler: resolve })
+  );
+}
+
+function hasTrustedServerBid(unit) {
+  return unit.bids.some((bid) => bid.bidder === 'trustedServer');
+}
+
 function expectManifest(manifest, analytics) {
   expect(manifest).toMatchObject({
     schemaVersion: 1,
@@ -338,10 +413,9 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
-    // Trace lifecycle, identity capture and `ortb2.user.ext.eids` forwarding
-    // admitted request hooks and final identity deduplication stay below 58 KB.
-    // Importing the separate Prebid runtime (above 200 KB) must fail this guard.
-    expect(shimCode.length).toBeLessThan(58_000);
+    // The shim includes the CMP reporter for the SharedID consent hash.
+    // Keep it below 72 KB to catch accidental imports of the separate runtime.
+    expect(shimCode.length).toBeLessThan(72_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
@@ -521,6 +595,103 @@ describe('tsjs-prebid production artifacts', () => {
       expect(pageWindow.__tsjs_prebid_bundle.modules.analytics).toEqual([]);
       expect(pageWindow.__tsjs_prebid_bundle.runtimeCodes.analytics).toEqual([]);
       await runAuction(pageWindow, stubs.fetchSpy);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  it('sends no POST /auction from trustedServer or its alias while the auction is off', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow, { auctionEnabled: false });
+
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      await runAliasAuction(pageWindow);
+
+      expect(auctionRequests(stubs)).toEqual([]);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  it('posts to /auction from trustedServer and its alias when the injected config omits auctionEnabled', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      await runAliasAuction(pageWindow);
+
+      const bidders = await Promise.all(auctionRequests(stubs).map(postedBidders));
+      expect(bidders.flat().sort()).toEqual(['exampleAlias', 'trustedServer']);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  // Real Prebid 10.26 decides which units an auction covers. The shim must add
+  // its bid to exactly those units: the /auction payload shows the units it
+  // missed, and the untouched units show the ones it would have over-selected.
+  it.each([
+    ['a single adUnitCodes string', { adUnitCodes: 'ad-slot-1' }, ['ad-slot-1']],
+    ['an empty adUnitCodes list', { adUnitCodes: [] }, ['ad-slot-1', 'ad-slot-2']],
+  ])(
+    'selects global ad units as Prebid does for %s',
+    async (_, options, selected) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        const stubs = installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow);
+
+        pageWindow.eval(noAnalyticsArtifact.bundleCode);
+        pageWindow.eval(shimCode);
+        pageWindow.pbjs.addAdUnits([bannerUnit('ad-slot-1'), bannerUnit('ad-slot-2')]);
+        await requestBidsAndWait(pageWindow, options);
+
+        expect(await postedUnitCodes(stubs)).toEqual(selected);
+        for (const unit of pageWindow.pbjs.adUnits) {
+          expect(
+            hasTrustedServerBid(unit),
+            `${unit.code} should get a bid only when selected`
+          ).toBe(selected.includes(unit.code));
+        }
+        expectNoUnexpectedNetworkActivity(stubs);
+      } finally {
+        dom.window.close();
+      }
+    },
+    60_000
+  );
+
+  it('narrows explicit adUnits by adUnitCodes as Prebid does', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      const selectedUnit = bannerUnit('ad-slot-1');
+      const otherUnit = bannerUnit('ad-slot-2');
+      await requestBidsAndWait(pageWindow, {
+        adUnits: [selectedUnit, otherUnit],
+        adUnitCodes: ['ad-slot-1'],
+      });
+
+      expect(await postedUnitCodes(stubs)).toEqual(['ad-slot-1']);
+      expect(hasTrustedServerBid(selectedUnit)).toBe(true);
+      expect(otherUnit.bids).toEqual([]);
       expectNoUnexpectedNetworkActivity(stubs);
     } finally {
       dom.window.close();

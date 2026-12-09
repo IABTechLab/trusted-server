@@ -130,8 +130,9 @@ inventory, CSP, iframe/script creative behavior, impression reporting, and
 click-through behavior with the APS account team before production rollout.
 
 The common provider `endpoint` is required and must be an absolute HTTPS URL
-with a host and no credentials or fragment; plain HTTP is accepted only for
-`127.0.0.1` and `[::1]`, which local test bidders use. The legacy `/e/dtb/bid` path is
+with a host and no credentials or fragment; plain HTTP is accepted for
+`127.0.0.1` and `[::1]`, which local test bidders use, and otherwise only when
+the provider sets `allow_insecure_http` for an approved demo or test endpoint. The legacy `/e/dtb/bid` path is
 rejected. `timeout_ms` belongs beside `endpoint`; when omitted, the `aps`
 profile default is 800 ms. Runtime caps it by the remaining auction budget.
 
@@ -186,7 +187,7 @@ Trusted Server builds the APS request independently from its Prebid Server reque
 - `ext.sdk = { "source": "prebid", "version": "2.2.0" }`;
 - secure banner impressions and configured floors;
 - page, site, device, and consent fields allowed by the existing privacy gates; and
-- eligible EIDs only when consent policy permits them.
+- eligible EIDs only when consent policy permits them, in both `user.eids` and `user.ext.eids` (the field the Prebid.js APS adapter uses).
 
 Precise latitude/longitude, disallowed identifiers, unsupported media types, and Trusted Server/Prebid-only extensions are not forwarded. The page URL is a validated publisher-owned URL with query and fragment removed; the raw browser `Referer` is not forwarded as `site.ref`. Unsafe or oversized page URLs are omitted or replaced by the validated publisher fallback.
 

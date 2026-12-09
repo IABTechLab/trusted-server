@@ -9,11 +9,12 @@ use edgezero_cli::args::{
 use trusted_server_core::constants::TS_GIT_VERSION;
 
 use crate::checked_app_config::{
-    CheckedAppConfig, ProviderlessAppConfig, adapter_runs_identity_providers,
+    AdapterSupport, CheckedAppConfig, NoMtlsAppConfig, ProviderlessAppConfig, adapter_support,
 };
 use crate::commands::audit::{AuditArgs, run_audit};
 use crate::commands::config::ad_templates::{AdTemplatesCommand, run_ad_templates};
 use crate::commands::config::init::{ConfigInitArgs, run_config_init};
+use crate::commands::config::proxy::{ProxyCommand, run_proxy};
 use crate::commands::pbs::{self, PbsArgs};
 use crate::prebid_bundle::{NpmPrebidBundleGenerator, PrebidBundleArgs, run_bundle};
 
@@ -54,6 +55,9 @@ enum Command {
     Config(ConfigCommand),
     /// Deploy the project through a target adapter.
     Deploy(DeployArgs),
+    /// Edge Cookie identity diagnostics through a deployed service's admin routes.
+    #[command(subcommand)]
+    Ec(crate::commands::ec::EcCommand),
     /// Probe a deployed version until it reports healthy.
     Healthcheck(HealthcheckArgs),
     /// Trusted Server Prebid commands.
@@ -63,6 +67,15 @@ enum Command {
     /// Roll a service back to a previously active deployment version.
     Rollback(RollbackArgs),
     /// Serve the project locally through a target adapter.
+    ///
+    /// For Axum, first run `ts config push --adapter axum --local`, then export
+    /// `EDGEZERO__ADAPTER__CONFIG_DIR` pointing at the manifest's `.edgezero`
+    /// directory, a writable `EDGEZERO__ADAPTER__DATA_DIR`, and the referenced
+    /// `EDGEZERO__SECRETS__*` values in the same shell. This command inherits
+    /// those inputs and runs the manifest's serve command; it does not push
+    /// config, load .env files, or generate secrets. Pair push's `--manifest` with
+    /// `EDGEZERO_MANIFEST` for this command so both select the same manifest.
+    /// Restart after a push.
     Serve(ServeArgs),
     /// Local developer tools (e.g. the macOS/Linux production-hostname proxy).
     #[command(subcommand)]
@@ -79,11 +92,21 @@ enum ConfigCommand {
     AdTemplates(AdTemplatesCommand),
     /// Initialize a Trusted Server config file from the example template.
     Init(ConfigInitArgs),
+    /// Explain creative proxy destination and disclosure policy.
+    #[command(subcommand)]
+    Proxy(ProxyCommand),
     /// Diff `trusted-server.toml` against the live `EdgeZero` config.
     Diff(ConfigDiffArgs),
     /// Reclaim orphaned chunk entries leaked from prior oversized pushes.
     Gc(ConfigGcArgs),
     /// Push `trusted-server.toml` as a blob envelope through `EdgeZero`.
+    ///
+    /// Axum writes `.edgezero/local-config-<store>.json` next to the manifest.
+    /// Start Axum with `EDGEZERO__ADAPTER__CONFIG_DIR` pointing there, a writable
+    /// `EDGEZERO__ADAPTER__DATA_DIR`, and referenced `EDGEZERO__SECRETS__*` values.
+    /// `ts serve --adapter axum` inherits these inputs from the same shell.
+    /// Pair `--manifest` here with `EDGEZERO_MANIFEST` when starting that server.
+    /// Restart the server after publishing changed config or secrets.
     Push(ConfigPushArgs),
     /// Validate `edgezero.toml` and the typed Trusted Server config.
     Validate(ConfigValidateArgs),
@@ -142,14 +165,21 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
         Command::Audit(args) => run_audit(&args),
         Command::Build(args) => edgezero_cli::run_build(&args).map(|()| RunOutcome::Success),
         Command::Config(ConfigCommand::AdTemplates(args)) => run_ad_templates(&args),
+        Command::Config(ConfigCommand::Proxy(args)) => run_proxy(&args),
         Command::Config(ConfigCommand::Init(args)) => {
             run_config_init(&args).map(|()| RunOutcome::Success)
         }
         Command::Config(ConfigCommand::Diff(args)) => {
-            let diff = if adapter_runs_identity_providers(&args.adapter) {
-                edgezero_cli::run_config_diff_typed::<CheckedAppConfig>(&args)
-            } else {
-                edgezero_cli::run_config_diff_typed::<ProviderlessAppConfig>(&args)
+            let diff = match adapter_support(&args.adapter) {
+                AdapterSupport::ProvidersAndMtls => {
+                    edgezero_cli::run_config_diff_typed::<CheckedAppConfig>(&args)
+                }
+                AdapterSupport::ProvidersOnly => {
+                    edgezero_cli::run_config_diff_typed::<NoMtlsAppConfig>(&args)
+                }
+                AdapterSupport::Neither => {
+                    edgezero_cli::run_config_diff_typed::<ProviderlessAppConfig>(&args)
+                }
             };
             match diff {
                 Ok(edgezero_cli::DiffExit { code: 0 }) => Ok(RunOutcome::Success),
@@ -161,14 +191,18 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
         Command::Config(ConfigCommand::Gc(args)) => {
             edgezero_cli::run_config_gc(&args).map(|()| RunOutcome::Success)
         }
-        Command::Config(ConfigCommand::Push(args)) => {
-            if adapter_runs_identity_providers(&args.adapter) {
+        Command::Config(ConfigCommand::Push(args)) => match adapter_support(&args.adapter) {
+            AdapterSupport::ProvidersAndMtls => {
                 edgezero_cli::run_config_push_typed::<CheckedAppConfig>(&args)
-            } else {
+            }
+            AdapterSupport::ProvidersOnly => {
+                edgezero_cli::run_config_push_typed::<NoMtlsAppConfig>(&args)
+            }
+            AdapterSupport::Neither => {
                 edgezero_cli::run_config_push_typed::<ProviderlessAppConfig>(&args)
             }
-            .map(|()| RunOutcome::Success)
         }
+        .map(|()| RunOutcome::Success),
         Command::Config(ConfigCommand::Validate(args)) => {
             edgezero_cli::run_config_validate_typed::<CheckedAppConfig>(&args)
                 .map(|()| RunOutcome::Success)
@@ -199,6 +233,11 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
             crate::commands::cache::run(command, &mut out).map(|()| RunOutcome::Success)
+        }
+        Command::Ec(command) => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            crate::commands::ec::run(command, &mut out).map(|()| RunOutcome::Success)
         }
         Command::Origin(command) => {
             let stdout = std::io::stdout();

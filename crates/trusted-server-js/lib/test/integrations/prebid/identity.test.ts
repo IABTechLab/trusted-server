@@ -648,14 +648,17 @@ describe('server-owned Prebid mode', () => {
   let pubads: { refresh: unknown; __tsRefreshWrapped?: boolean };
   let publisherRefresh: ReturnType<typeof vi.fn>;
 
-  async function selfInitialize(mode: 'auction' | 'identity') {
+  async function selfInitialize(
+    mode: 'auction' | 'identity',
+    injected: Record<string, unknown> = {}
+  ) {
     window.dispatchEvent(new PageTransitionEvent('pagehide'));
     delete page.__tsjsPrebidShimInstalled;
     vi.resetModules();
     prebid = mockPrebid();
     original = prebid.requestBids;
     page.pbjs = prebid;
-    page.__tsjs_prebid = { mode };
+    page.__tsjs_prebid = { mode, ...injected };
     publisherRefresh = vi.fn();
     pubads = { refresh: publisherRefresh };
     page.googletag = { cmd: { push: (fn: () => void) => fn() }, pubads: () => pubads };
@@ -680,5 +683,33 @@ describe('server-owned Prebid mode', () => {
     delete page.__tsjsPrebidShimInstalled;
     reinstall({ mode: 'identity' } as Parameters<typeof reinstall>[0]);
     expect(prebid.registerBidAdapter).toHaveBeenCalled();
+  });
+
+  it('installs no auction hooks in identity mode while the auction is off', async () => {
+    await selfInitialize('identity', { auctionEnabled: false });
+    const unit = {
+      code: 'example-unit',
+      bids: [{ bidder: 'trustedServer' }, { bidder: 'publisher' }],
+    };
+
+    prebid.requestBids({ adUnits: [unit] });
+
+    expect(prebid.registerBidAdapter).not.toHaveBeenCalled();
+    expect(pubads.__tsRefreshWrapped).toBeUndefined();
+    expect(unit.bids).toEqual([{ bidder: 'trustedServer' }, { bidder: 'publisher' }]);
+    expect(original).toHaveBeenCalledOnce();
+  });
+
+  it('drops the trustedServer bid in auction mode while the auction is off', async () => {
+    await selfInitialize('auction', { auctionEnabled: false });
+    const unit = {
+      code: 'example-unit',
+      bids: [{ bidder: 'trustedServer' }, { bidder: 'publisher' }],
+    };
+
+    prebid.requestBids({ adUnits: [unit] });
+
+    expect(prebid.registerBidAdapter).toHaveBeenCalled();
+    expect(unit.bids).toEqual([{ bidder: 'publisher' }]);
   });
 });

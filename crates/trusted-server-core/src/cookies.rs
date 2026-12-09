@@ -7,7 +7,7 @@ pub(crate) mod template_cache_policy;
 
 use cookie::{Cookie, CookieJar};
 use edgezero_core::body::Body as EdgeBody;
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use http::Request;
 use http::header;
 
@@ -85,24 +85,36 @@ pub fn parse_cookies_to_jar(s: &str) -> CookieJar {
     jar
 }
 
+/// Returns a `Cookie` field's text when it is valid UTF-8.
+///
+/// Browsers send UTF-8 cookie values as raw bytes, which
+/// [`http::HeaderValue::to_str`] rejects because they are not visible ASCII.
+/// This applies the rule `EdgeZero` uses when it forwards headers, so a field
+/// holding one non-ASCII cookie still yields every other cookie in it.
+#[must_use]
+pub(crate) fn cookie_field_text(value: &http::HeaderValue) -> Option<&str> {
+    core::str::from_utf8(value.as_bytes()).ok()
+}
+
 /// Extracts and parses cookies from an HTTP request.
 ///
 /// Attempts to parse the Cookie header into a [`CookieJar`] for easy access
-/// to individual cookies.
+/// to individual cookies. A field holding UTF-8 cookie values is accepted, as
+/// [`cookie_field_text`] judges it, so a non-ASCII cookie does not hide the
+/// others in the field.
 ///
 /// # Errors
 ///
-/// - [`TrustedServerError::InvalidHeaderValue`] if the Cookie header contains invalid UTF-8
+/// - [`TrustedServerError::InvalidHeaderValue`] if the Cookie header is not valid UTF-8
 pub fn handle_request_cookies(
     req: &Request<EdgeBody>,
 ) -> Result<Option<CookieJar>, Report<TrustedServerError>> {
     if let Some(header_value) = req.headers().get(header::COOKIE) {
-        let header_value_str =
-            header_value
-                .to_str()
-                .change_context(TrustedServerError::InvalidHeaderValue {
-                    message: "Cookie header contains invalid UTF-8".to_owned(),
-                })?;
+        let header_value_str = cookie_field_text(header_value).ok_or_else(|| {
+            Report::new(TrustedServerError::InvalidHeaderValue {
+                message: "Cookie header contains invalid UTF-8".to_owned(),
+            })
+        })?;
         let jar = parse_cookies_to_jar(header_value_str);
         Ok(Some(jar))
     } else {
@@ -114,14 +126,27 @@ pub fn handle_request_cookies(
 /// Returns the named value from the request's selected `Cookie` header.
 ///
 /// Values are trimmed and may contain additional `=` characters. A missing or
-/// non-UTF-8 selected header returns `None`.
+/// selected header that is not valid UTF-8 returns `None`.
 #[must_use]
 pub fn extract_cookie_value<B>(req: &Request<B>, name: &str) -> Option<String> {
-    let cookie_header = req.headers().get(header::COOKIE)?.to_str().ok()?;
+    let cookie_header = cookie_field_text(req.headers().get(header::COOKIE)?)?;
     cookie_header.split(';').find_map(|pair| {
         let (key, value) = pair.trim().split_once('=')?;
         (key.trim() == name).then(|| value.trim().to_owned())
     })
+}
+
+/// Returns the first named cookie value across every request Cookie field.
+pub(crate) fn cookie_value_all_fields<'a, B>(req: &'a Request<B>, name: &str) -> Option<&'a str> {
+    req.headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(cookie_field_text)
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| {
+            let (key, value) = pair.trim().split_once('=')?;
+            (key.trim() == name).then(|| value.trim())
+        })
 }
 
 #[cfg(test)]
@@ -217,6 +242,31 @@ mod tests {
             .expect("should have cookie jar");
 
         assert!(jar.iter().count() == 0);
+    }
+
+    #[test]
+    fn handle_request_cookies_reads_cookies_beside_a_utf8_value() {
+        let mut req = build_request(None);
+        req.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_bytes("ts-ec=abc; city=M\u{fc}nchen".as_bytes())
+                .expect("should build header value"),
+        );
+
+        let jar = handle_request_cookies(&req)
+            .expect("should accept a UTF-8 cookie header")
+            .expect("should return a jar");
+
+        assert_eq!(
+            jar.get("ts-ec").map(Cookie::value),
+            Some("abc"),
+            "should read the other cookies in a field with a non-ASCII value"
+        );
+        assert_eq!(
+            jar.get("city").map(Cookie::value),
+            Some("M\u{fc}nchen"),
+            "should keep the UTF-8 value"
+        );
     }
 
     #[test]
