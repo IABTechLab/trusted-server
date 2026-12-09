@@ -3,7 +3,10 @@ use config::{Config, Environment, File, FileFormat};
 use error_stack::{Report, ResultExt};
 use glob::{MatchOptions, Pattern};
 use regex::Regex;
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeOwned, Visitor},
+};
 use serde_json::Value as JsonValue;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -68,6 +71,23 @@ pub struct Publisher {
     #[serde(default)]
     #[validate(custom(function = validate_host_header_override))]
     pub origin_host_header_override: Option<String>,
+    /// Optional request header that carries the client IP to `origin_url`.
+    ///
+    /// The Fastly and Spin adapters strip client-spoofable forwarding headers
+    /// such as `Fastly-Client-IP` at request entry, so an origin whose WAF rules,
+    /// logging, or geolocation read one of them would otherwise receive no client
+    /// address. When set, every publisher-origin request carries this header
+    /// with the client IP Trusted Server resolved, replacing any client-supplied
+    /// copy. On Fastly behind a fronting CDN, configure [`TrustedClientIpConfig`]
+    /// as well; without it the resolved address is the CDN node, not the reader.
+    /// Axum, Cloudflare and Spin send the address their runtime reports, which
+    /// [`TrustedClientIpConfig`] does not change.
+    ///
+    /// Skipped from serialization while unset for the same rollback reason as
+    /// [`Self::allow_async_html_finish`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[validate(custom(function = validate_origin_client_ip_header))]
+    pub origin_client_ip_header: Option<String>,
     /// Secret used to encrypt/decrypt proxied URLs in `/first-party/proxy`.
     /// Keep this secret stable to allow existing links to decode.
     #[validate(custom(function = validate_redacted_not_empty))]
@@ -154,6 +174,7 @@ impl Default for Publisher {
             origin_url: String::default(),
             public_origin: None,
             origin_host_header_override: None,
+            origin_client_ip_header: None,
             proxy_secret: Redacted::default(),
             max_buffered_body_bytes: default_max_buffered_body_bytes(),
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
@@ -288,6 +309,7 @@ impl Publisher {
     ///     origin_url: "https://origin.example.com:8080".to_string(),
     ///     public_origin: None,
     ///     origin_host_header_override: None,
+    ///     origin_client_ip_header: None,
     ///     proxy_secret: Redacted::new("proxy-secret".to_string()),
     ///     max_buffered_body_bytes: 16 * 1024 * 1024,
     ///     html_finalization_timeout_ms: 5000,
@@ -521,6 +543,16 @@ pub struct EcPartner {
         deserialize_with = "from_value_or_str"
     )]
     pub mirror_enabled: bool,
+    /// Days each UID a provider writes for this partner's source is kept,
+    /// from 1 through 365.
+    ///
+    /// Replaces the lifetime the provider would give the UID, and bounds how
+    /// long it stays valid on the mirror. An exact expiry time from the
+    /// vendor still applies when it is earlier. Unset, a stable source (a
+    /// publisher first-party ID or a pull-sync partner) keeps its UIDs for
+    /// 365 days and any other source follows its provider, up to 30 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid_lifetime_days: Option<UidLifetimeDays>,
     /// Plaintext API token used by inbound batch sync and identify requests.
     ///
     /// When present, the token is hashed at startup for auth lookups. Omitting
@@ -561,6 +593,28 @@ pub struct EcPartner {
 }
 
 impl EcPartner {
+    /// The bidstream-enabled entry generated for a provider kind's default
+    /// `source`, with every other field at its default.
+    #[must_use]
+    pub fn generated(name: &str, source: &str, openrtb_atype: i32) -> Self {
+        Self {
+            name: name.to_owned(),
+            source_domain: source.to_owned(),
+            openrtb_atype,
+            bidstream_enabled: true,
+            mirror_enabled: false,
+            api_token: None,
+            batch_rate_limit: Self::default_batch_rate_limit(),
+            pull_sync_enabled: false,
+            pull_sync_url: None,
+            pull_sync_allowed_domains: Vec::new(),
+            pull_sync_ttl_sec: Self::default_pull_sync_ttl_sec(),
+            pull_sync_rate_limit: Self::default_pull_sync_rate_limit(),
+            ts_pull_token: None,
+            uid_lifetime_days: None,
+        }
+    }
+
     /// Whether this partner runs pull sync as an identity provider. Its
     /// source is not provider-owned, so browser ingest and batch sync still
     /// fill it.
@@ -659,14 +713,90 @@ impl EcPartner {
     }
 }
 
+/// Validated lifetime of a partner's provider-written UIDs in days, from 1
+/// through 365 inclusive.
+///
+/// The upper bound is the lifetime of the EC row that holds the UIDs. The
+/// private value ensures typed configuration cannot bypass the same bounds
+/// enforced during TOML and JSON deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct UidLifetimeDays(u16);
+
+impl TryFrom<u16> for UidLifetimeDays {
+    type Error = Report<TrustedServerError>;
+
+    fn try_from(days: u16) -> Result<Self, Self::Error> {
+        error_stack::ensure!(
+            (1..=365).contains(&days),
+            TrustedServerError::Configuration {
+                message: "ec.partners uid_lifetime_days must be an integer between 1 and 365"
+                    .to_owned(),
+            }
+        );
+        Ok(Self(days))
+    }
+}
+
+impl UidLifetimeDays {
+    /// Lifetime of a stable source that sets no `uid_lifetime_days`: 365 days.
+    pub const STABLE: Self = Self(365);
+
+    /// Returns the lifetime as a duration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::settings::UidLifetimeDays;
+    ///
+    /// let lifetime = UidLifetimeDays::try_from(90).expect("should accept 90 days");
+    /// assert_eq!(lifetime.as_duration().as_secs(), 7_776_000);
+    /// ```
+    #[must_use]
+    pub fn as_duration(self) -> Duration {
+        Duration::from_secs(u64::from(self.0) * 24 * 60 * 60)
+    }
+}
+
+struct UidLifetimeDaysVisitor;
+
+impl serde::de::Visitor<'_> for UidLifetimeDaysVisitor {
+    type Value = UidLifetimeDays;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("uid_lifetime_days as an integer between 1 and 365")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, days: u64) -> Result<Self::Value, E> {
+        let days = u16::try_from(days)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Unsigned(days), &self))?;
+        UidLifetimeDays::try_from(days).map_err(E::custom)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, days: i64) -> Result<Self::Value, E> {
+        let days = u16::try_from(days)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(days), &self))?;
+        UidLifetimeDays::try_from(days).map_err(E::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for UidLifetimeDays {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UidLifetimeDaysVisitor)
+    }
+}
+
 /// One `[[ec.identity_providers]]` entry.
 ///
-/// A `sharedid` provider with no `sources` claims `pubcid.org`, the source
-/// Prebid sends `SharedID` under.
+/// Fields left unset take their kind's built-in defaults when settings load;
+/// see [`crate::ec::provider_defaults`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct IdentityProviderConfig {
     /// Unique provider ID; recorded as the owner of the UIDs it writes.
+    ///
+    /// Defaults to the kind; needed only when two entries share one kind.
+    #[serde(default)]
     pub id: String,
     /// Implementation kind, matched by the provider crate's `build`.
     kind: String,
@@ -710,14 +840,16 @@ pub struct IdentityProviderConfig {
     /// config pipeline.
     #[serde(default)]
     pub settings: serde_json::Map<String, JsonValue>,
+    /// Whether `sources` came from the kind's defaults, so settings
+    /// normalization generates their `[[ec.partners]]` entries.
+    #[serde(skip)]
+    sources_defaulted: bool,
 }
 
 impl<'de> Deserialize<'de> for IdentityProviderConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut config = Self::deserialize(deserializer)?;
-        if config.kind == SHAREDID_PROVIDER_KIND && config.sources.is_empty() {
-            config.sources = vec![SHAREDID_DEFAULT_SOURCE.to_owned()];
-        }
+        config.apply_kind_defaults();
         Ok(config)
     }
 }
@@ -728,15 +860,41 @@ impl Serialize for IdentityProviderConfig {
     }
 }
 
-/// Provider kind of Prebid's `SharedID`.
-const SHAREDID_PROVIDER_KIND: &str = "sharedid";
-
-/// Source a `sharedid` provider claims when none is configured.
-pub const SHAREDID_DEFAULT_SOURCE: &str = "pubcid.org";
-
 impl IdentityProviderConfig {
     const fn default_enabled() -> bool {
         true
+    }
+
+    /// Fills `id` from the kind, and every default-able field left unset
+    /// from the kind's [`crate::ec::provider_defaults::KindDefaults`].
+    fn apply_kind_defaults(&mut self) {
+        if self.id.is_empty() {
+            self.id.clone_from(&self.kind);
+        }
+        let Some(defaults) = crate::ec::provider_defaults::defaults_for(&self.kind) else {
+            return;
+        };
+        if self.endpoint.is_none() {
+            self.endpoint = defaults.endpoint.map(str::to_owned);
+        }
+        if self.allowed_domains.is_empty() {
+            self.allowed_domains = defaults
+                .allowed_domains
+                .iter()
+                .map(|domain| (*domain).to_owned())
+                .collect();
+        }
+        if self.sources.is_empty() && !defaults.sources.is_empty() {
+            self.sources = defaults
+                .sources
+                .iter()
+                .map(|source| (*source).to_owned())
+                .collect();
+            self.sources_defaulted = true;
+        }
+        if self.tcf_vendor_id.is_none() {
+            self.tcf_vendor_id = defaults.tcf_vendor_id();
+        }
     }
 
     /// Builds an enabled page-phase config with no TCF vendor, no rate limit,
@@ -761,6 +919,7 @@ impl IdentityProviderConfig {
             rate_limit_per_hour: None,
             secrets: ProviderSecrets::default(),
             settings: serde_json::Map::new(),
+            sources_defaulted: false,
         }
     }
 
@@ -785,6 +944,69 @@ pub enum CollectTiming {
     AfterResponse,
 }
 
+/// Rule that decides whether a client's device signals allow Edge Cookie
+/// creation.
+///
+/// Mapped from `[ec].browser_gate`. Consent and the navigation policy still
+/// apply under either rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserGate {
+    /// Blocks only known non-browsers: a trusted JA4 whose TLS client family
+    /// contradicts the User-Agent's browser family (unless
+    /// `ja4_contradiction_exempt` exempts it), or JA4 and HTTP/2 fingerprints
+    /// matching a known non-browser pattern (the built-in table lists none
+    /// yet). Missing JA4 does not block.
+    #[default]
+    Lenient,
+    /// Also requires a JA4 class and a recognized User-Agent platform, so a
+    /// client without trusted JA4 does not create an identity. Only Fastly,
+    /// and Axum with `EdgeZero`'s trusted JA4 proxy header, supply trusted JA4
+    /// today; other adapters create no identity under this rule.
+    ///
+    /// This gates creation only. Fastly and Axum keep the identity graph for an
+    /// existing EC that fails the rule, so reads still see a consented row,
+    /// and gate that request's store writes on the same rule; a consent
+    /// withdrawal is still written.
+    Strict,
+}
+
+impl BrowserGate {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Which trusted JA4 and User-Agent contradictions stop blocking Edge Cookie
+/// creation.
+///
+/// Mapped from `[ec].ja4_contradiction_exempt`. A contradiction is a trusted
+/// JA4 whose TLS client family differs from the browser family the
+/// User-Agent claims (ID-7). An exempted contradiction no longer blocks
+/// creation under either [`BrowserGate`] rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ja4ContradictionExempt {
+    /// Exempts nothing: every contradiction blocks creation.
+    #[default]
+    Off,
+    /// Exempts a non-browser TLS stack (such as Python's) behind a browser
+    /// User-Agent, as a TLS-intercepting proxy in front of readers produces.
+    /// A User-Agent of one browser engine over another engine's TLS stack
+    /// still blocks.
+    NonBrowser,
+    /// Exempts every contradiction, which turns the rule off.
+    All,
+}
+
+impl Ja4ContradictionExempt {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Secret values for one identity provider.
 ///
 /// `EdgeZero` secret paths address fixed field names, so V1 supports one
@@ -795,6 +1017,85 @@ pub struct ProviderSecrets {
     /// Secret Store key whose value is the provider's token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<Redacted<String>>,
+}
+
+/// Validated EC cookie lifetime in days, from 1 through 400 inclusive.
+///
+/// Defaults to 365 days. The private value ensures typed configuration cannot
+/// bypass the same bounds enforced during TOML and JSON deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct MaxAgeDays(u16);
+
+impl Default for MaxAgeDays {
+    fn default() -> Self {
+        Self(365)
+    }
+}
+
+impl TryFrom<u16> for MaxAgeDays {
+    type Error = Report<TrustedServerError>;
+
+    fn try_from(days: u16) -> Result<Self, Self::Error> {
+        error_stack::ensure!(
+            (1..=400).contains(&days),
+            TrustedServerError::Configuration {
+                message: "ec.max_age_days must be an integer between 1 and 400".to_owned(),
+            }
+        );
+        Ok(Self(days))
+    }
+}
+
+impl MaxAgeDays {
+    /// Returns the cookie lifetime in seconds.
+    ///
+    /// The validated 400-day upper bound fits within an [`i32`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::settings::MaxAgeDays;
+    ///
+    /// let lifetime = MaxAgeDays::try_from(30).expect("should accept 30 days");
+    /// assert_eq!(lifetime.as_seconds(), 2_592_000);
+    /// ```
+    #[must_use]
+    pub fn as_seconds(self) -> i32 {
+        i32::from(self.0) * 24 * 60 * 60
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+struct MaxAgeDaysVisitor;
+
+impl Visitor<'_> for MaxAgeDaysVisitor {
+    type Value = MaxAgeDays;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ec.max_age_days as an integer between 1 and 400")
+    }
+
+    fn visit_u64<E: de::Error>(self, days: u64) -> Result<Self::Value, E> {
+        let days = u16::try_from(days)
+            .map_err(|_| E::invalid_value(de::Unexpected::Unsigned(days), &self))?;
+        MaxAgeDays::try_from(days).map_err(E::custom)
+    }
+
+    fn visit_i64<E: de::Error>(self, days: i64) -> Result<Self::Value, E> {
+        let days = u16::try_from(days)
+            .map_err(|_| E::invalid_value(de::Unexpected::Signed(days), &self))?;
+        MaxAgeDays::try_from(days).map_err(E::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for MaxAgeDays {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(MaxAgeDaysVisitor)
+    }
 }
 
 /// The publisher endpoint that returns a signed-in visitor's hashed email
@@ -942,6 +1243,16 @@ impl HashedEmailSource {
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct Ec {
+    /// EC cookie lifetime in days, from 1 through 400. Defaults to 365.
+    #[serde(default, skip_serializing_if = "MaxAgeDays::is_default")]
+    pub max_age_days: MaxAgeDays,
+
+    /// Renew a held EC on eligible, consented publisher documents without extra reads.
+    ///
+    /// Defaults to disabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sliding_refresh: bool,
+
     /// Publisher passphrase used as HMAC key for EC generation.
     #[validate(custom(function = Ec::validate_passphrase))]
     pub passphrase: Redacted<String>,
@@ -997,8 +1308,12 @@ pub struct Ec {
     pub identity_budget_ms: u64,
 
     /// Time budget, in milliseconds, for lookups of providers with
-    /// `collect = "after_response"`, measured from their dispatch after the
-    /// response has been sent.
+    /// `collect = "after_response"`, measured from lookup dispatch.
+    ///
+    /// On Axum the complete registered task also uses this budget, starting
+    /// when the SDK releases the response body, before the live-row read.
+    /// This includes the guarded follow-up write. The shared shutdown grace
+    /// can cancel the task sooner.
     #[serde(
         default = "Ec::default_identity_after_response_budget_ms",
         skip_serializing_if = "Ec::is_default_identity_after_response_budget_ms",
@@ -1018,6 +1333,21 @@ pub struct Ec {
         deserialize_with = "vec_from_seq_or_map"
     )]
     pub identity_providers: Vec<IdentityProviderConfig>,
+
+    /// Device-signal rule for Edge Cookie creation; `lenient` by default.
+    ///
+    /// Skipped from serialization at its default, like the identity fields,
+    /// so a config blob that leaves it unset still loads in a runtime built
+    /// before it.
+    #[serde(default, skip_serializing_if = "BrowserGate::is_default")]
+    pub browser_gate: BrowserGate,
+
+    /// JA4 and User-Agent contradictions that do not block Edge Cookie
+    /// creation; `off` by default, so every contradiction blocks.
+    ///
+    /// Skipped from serialization at its default, like `browser_gate`.
+    #[serde(default, skip_serializing_if = "Ja4ContradictionExempt::is_default")]
+    pub ja4_contradiction_exempt: Ja4ContradictionExempt,
 
     /// The publisher endpoint that returns a signed-in visitor's hashed
     /// email, for providers with the hashed-email capability.
@@ -1040,6 +1370,8 @@ pub struct Ec {
 impl Default for Ec {
     fn default() -> Self {
         Self {
+            max_age_days: MaxAgeDays::default(),
+            sliding_refresh: false,
             passphrase: Redacted::default(),
             ec_store: None,
             storage: None,
@@ -1050,6 +1382,8 @@ impl Default for Ec {
             identity_budget_ms: Self::default_identity_budget_ms(),
             identity_after_response_budget_ms: Self::default_identity_after_response_budget_ms(),
             identity_providers: Vec::new(),
+            browser_gate: BrowserGate::default(),
+            ja4_contradiction_exempt: Ja4ContradictionExempt::default(),
             hashed_email: None,
             forward_eids_cookie_to_origin: false,
         }
@@ -1065,6 +1399,33 @@ impl Ec {
         "trusted-server-placeholder-secret",
         "replace-with-random-ec-passphrase",
     ];
+
+    /// Adds an `[[ec.partners]]` entry for each default source of an enabled
+    /// `[[ec.identity_providers]]` entry that did not write `sources`, unless
+    /// a written entry has that `source_domain`.
+    ///
+    /// Idempotent: a config that already went through it is unchanged.
+    pub fn apply_provider_defaults(&mut self) {
+        for config in &self.identity_providers {
+            if !config.sources_defaulted || !config.enabled {
+                continue;
+            }
+            let Some(defaults) = crate::ec::provider_defaults::defaults_for(&config.kind) else {
+                continue;
+            };
+            for source in defaults.sources {
+                let written = self.partners.iter().any(|partner| {
+                    partner
+                        .source_domain
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(source)
+                });
+                if !written {
+                    self.partners.push(defaults.partner_for(source));
+                }
+            }
+        }
+    }
 
     /// Normalizes every partner's `pull_sync_allowed_domains`: trimmed,
     /// lowercased and without a trailing dot, matching how request hosts are
@@ -3865,6 +4226,7 @@ impl Settings {
         self.debug.auction_html_comment_options.normalize();
         self.tinybird.normalize();
         self.ec.normalize_pull_sync_domains();
+        self.ec.apply_provider_defaults();
         self.integrations
             .remove_legacy_static_secret_store_selectors();
         self.consent.validate();
@@ -4515,6 +4877,36 @@ fn parse_public_origin(value: &str) -> Result<Url, ValidationError> {
     Ok(parsed)
 }
 
+/// Accepts the standard CDN client-IP headers, `x-forwarded-for`, or another
+/// `x-` header that Trusted Server does not reserve for its own use.
+///
+/// The spoofable forwarding names `x-forwarded-host` and `x-forwarded-proto`
+/// are rejected like `forwarded`, because an origin reads them as the request's
+/// host and scheme, not as a client address.
+fn validate_origin_client_ip_header(value: &str) -> Result<(), ValidationError> {
+    let header = http::HeaderName::from_bytes(value.as_bytes())
+        .map_err(|_| ValidationError::new("invalid_origin_client_ip_header"))?;
+    let name = header.as_str();
+    let allowed = matches!(
+        name,
+        "fastly-client-ip" | "true-client-ip" | "x-forwarded-for"
+    ) || (name.starts_with("x-")
+        && !name.starts_with("x-ts-")
+        && !SPOOFABLE_FORWARDED_HEADERS.contains(&name)
+        && !INTERNAL_HEADERS.contains(&name));
+    if !allowed {
+        let mut err = ValidationError::new("unsafe_origin_client_ip_header");
+        err.message = Some(
+            "origin_client_ip_header must be fastly-client-ip, true-client-ip, x-forwarded-for, \
+             or an x- header that Trusted Server does not reserve"
+                .into(),
+        );
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 fn validate_host_header_override(value: &str) -> Result<(), ValidationError> {
     if let Err(reason) = validate_host_header_override_value(value) {
         let mut err = ValidationError::new("invalid_host_header_override");
@@ -4839,6 +5231,129 @@ mod tests {
         );
     }
 
+    /// `Ec` denies unknown fields, so a binary built before `browser_gate`
+    /// existed must still accept a default blob.
+    #[test]
+    fn default_browser_gate_is_lenient_and_omitted_for_rollback() {
+        let ec = Ec::default();
+
+        assert_eq!(
+            ec.browser_gate,
+            BrowserGate::Lenient,
+            "should default to the lenient rule"
+        );
+        let serialized = serde_json::to_value(&ec).expect("should serialize");
+        assert!(
+            serialized.get("browser_gate").is_none(),
+            "a default blob must not carry the field, or an older binary rejects it: {serialized}"
+        );
+    }
+
+    /// `Ec` denies unknown fields, so a binary built before
+    /// `ja4_contradiction_exempt` existed must still accept a default blob.
+    #[test]
+    fn default_ja4_contradiction_exempt_is_off_and_omitted_for_rollback() {
+        let ec = Ec::default();
+
+        assert_eq!(
+            ec.ja4_contradiction_exempt,
+            Ja4ContradictionExempt::Off,
+            "should block every contradiction by default"
+        );
+        let serialized = serde_json::to_value(&ec).expect("should serialize");
+        assert!(
+            serialized.get("ja4_contradiction_exempt").is_none(),
+            "a default blob must not carry the field, or an older binary rejects it: {serialized}"
+        );
+    }
+
+    #[test]
+    fn ja4_contradiction_exempt_loads_from_toml() {
+        let settings =
+            Settings::from_toml(&crate_test_settings_str()).expect("should parse test settings");
+        assert_eq!(
+            settings.ec.ja4_contradiction_exempt,
+            Ja4ContradictionExempt::Off,
+            "should exempt nothing when the key is omitted"
+        );
+
+        for (value, expected) in [
+            ("off", Ja4ContradictionExempt::Off),
+            ("non_browser", Ja4ContradictionExempt::NonBrowser),
+            ("all", Ja4ContradictionExempt::All),
+        ] {
+            let toml = crate_test_settings_str().replace(
+                "[ec]\n",
+                &format!("[ec]\nja4_contradiction_exempt = \"{value}\"\n"),
+            );
+            assert_ne!(
+                toml,
+                crate_test_settings_str(),
+                "should insert the key into the [ec] table"
+            );
+            let settings = Settings::from_toml(&toml).expect("should parse the exemption");
+            assert_eq!(
+                settings.ec.ja4_contradiction_exempt, expected,
+                "should load {value:?}"
+            );
+            let serialized = serde_json::to_value(&settings.ec).expect("should serialize");
+            assert_eq!(
+                serialized.get("ja4_contradiction_exempt"),
+                (expected != Ja4ContradictionExempt::Off)
+                    .then(|| json!(value))
+                    .as_ref(),
+                "should serialize only a non-default exemption"
+            );
+        }
+
+        for value in ["\"non-browser\"", "\"none\"", "true"] {
+            let toml = crate_test_settings_str().replace(
+                "[ec]\n",
+                &format!("[ec]\nja4_contradiction_exempt = {value}\n"),
+            );
+            assert!(
+                Settings::from_toml(&toml).is_err(),
+                "should reject the unknown exemption {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_gate_loads_from_toml() {
+        let settings =
+            Settings::from_toml(&crate_test_settings_str()).expect("should parse test settings");
+        assert_eq!(
+            settings.ec.browser_gate,
+            BrowserGate::Lenient,
+            "should use the lenient rule when the key is omitted"
+        );
+
+        let toml = crate_test_settings_str().replace("[ec]\n", "[ec]\nbrowser_gate = \"strict\"\n");
+        assert_ne!(
+            toml,
+            crate_test_settings_str(),
+            "should insert the key into the [ec] table"
+        );
+        let settings = Settings::from_toml(&toml).expect("should parse strict browser gate");
+        assert_eq!(
+            settings.ec.browser_gate,
+            BrowserGate::Strict,
+            "should load the strict rule"
+        );
+        let serialized = serde_json::to_value(&settings.ec).expect("should serialize");
+        assert_eq!(
+            serialized.get("browser_gate"),
+            Some(&json!("strict")),
+            "should serialize a non-default rule"
+        );
+
+        let toml = crate_test_settings_str().replace("[ec]\n", "[ec]\nbrowser_gate = \"off\"\n");
+        assert!(
+            Settings::from_toml(&toml).is_err(),
+            "should reject an unknown browser gate rule"
+        );
+    }
+
     #[test]
     fn pull_sync_allowed_domains_are_normalized_at_load() {
         let toml = format!(
@@ -4961,6 +5476,79 @@ mod tests {
             assert!(
                 serialized.get(field).is_none(),
                 "should omit default {field} for older binaries: {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn ec_cookie_lifetime_defaults_preserve_serialized_shape() {
+        let settings = Settings::from_toml(&crate_test_settings_str())
+            .expect("should parse settings without lifetime fields");
+        let serialized = serde_json::to_value(&settings.ec).expect("should serialize EC settings");
+        assert!(
+            serialized.get("max_age_days").is_none(),
+            "should omit default lifetime"
+        );
+        assert!(
+            serialized.get("sliding_refresh").is_none(),
+            "should omit disabled refresh"
+        );
+    }
+
+    #[test]
+    fn ec_cookie_lifetime_accepts_bounds_and_refresh() {
+        for days in [1, 30, 365, 400] {
+            let toml = crate_test_settings_str().replace(
+                "[ec]",
+                &format!("[ec]\nmax_age_days = {days}\nsliding_refresh = true"),
+            );
+            let settings = Settings::from_toml(&toml).expect("should accept valid lifetime");
+            let serialized =
+                serde_json::to_value(settings.ec).expect("should serialize EC settings");
+            assert_eq!(
+                serialized["sliding_refresh"],
+                json!(true),
+                "should retain enabled refresh"
+            );
+            if days != 365 {
+                assert_eq!(
+                    serialized["max_age_days"],
+                    json!(days),
+                    "should retain custom lifetime"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ec_cookie_lifetime_rejects_invalid_toml_and_json() {
+        for invalid in ["0", "401", "-1", "1.5", "true", "\"30\""] {
+            let toml = crate_test_settings_str()
+                .replace("[ec]", &format!("[ec]\nmax_age_days = {invalid}"));
+            let error = Settings::from_toml(&toml).expect_err("should reject invalid lifetime");
+            assert!(
+                format!("{error:?}").contains("ec.max_age_days"),
+                "should identify lifetime field: {error:?}"
+            );
+        }
+        let settings =
+            Settings::from_toml(&crate_test_settings_str()).expect("should parse settings");
+        for invalid in [
+            json!(0),
+            json!(401),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!("30"),
+            json!(null),
+        ] {
+            let mut value = serde_json::to_value(&settings).expect("should serialize settings");
+            value["ec"]["max_age_days"] = invalid;
+            let error =
+                Settings::from_json_value(value).expect_err("should reject invalid JSON lifetime");
+            assert!(
+                format!("{error:?}").contains("ec.max_age_days"),
+                "should identify lifetime field: {error:?}"
             );
         }
     }
@@ -5179,6 +5767,51 @@ mod tests {
             serialized.get("mirror_enabled").is_none(),
             "a default partner must not carry the field, or an older binary rejects it: {serialized}"
         );
+    }
+
+    #[test]
+    fn partner_uid_lifetime_accepts_bounds_and_is_omitted_when_unset() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        let unset: EcPartner = toml::from_str(base).expect("should parse a partner without it");
+        assert!(
+            unset.uid_lifetime_days.is_none(),
+            "should default to no configured lifetime"
+        );
+        assert!(
+            serde_json::to_value(&unset)
+                .expect("should serialize partner")
+                .get("uid_lifetime_days")
+                .is_none(),
+            "should omit an unset lifetime"
+        );
+        for days in [1_u16, 30, 365] {
+            let partner: EcPartner = toml::from_str(&format!("{base}\nuid_lifetime_days = {days}"))
+                .expect("should accept a lifetime within bounds");
+            assert_eq!(
+                partner.uid_lifetime_days.map(UidLifetimeDays::as_duration),
+                Some(Duration::from_secs(u64::from(days) * 24 * 60 * 60)),
+                "should keep the configured lifetime"
+            );
+            assert_eq!(
+                serde_json::to_value(&partner).expect("should serialize partner")["uid_lifetime_days"],
+                json!(days),
+                "should serialize the configured lifetime"
+            );
+        }
+    }
+
+    #[test]
+    fn partner_uid_lifetime_rejects_values_outside_one_to_365() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        for invalid in ["0", "366", "-1", "1.5", "true", "\"30\""] {
+            let error =
+                toml::from_str::<EcPartner>(&format!("{base}\nuid_lifetime_days = {invalid}"))
+                    .expect_err("should reject an invalid lifetime");
+            assert!(
+                error.to_string().contains("uid_lifetime_days"),
+                "should identify the lifetime field for {invalid}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -5621,6 +6254,7 @@ mod tests {
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: false,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(CANARY_EC_PARTNER_API_TOKEN.to_string())),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: false,
@@ -6401,6 +7035,39 @@ mod tests {
             format!("{err:?}").contains("tinybird.access_enabled"),
             "should report unsupported tinybird.access_enabled setting: {err:?}"
         );
+    }
+
+    #[test]
+    fn settings_parses_us_all_states_with_false_default() {
+        let defaults =
+            Settings::from_toml(&crate_test_settings_str()).expect("should parse default settings");
+        assert!(
+            !defaults.consent.us_states.all_states,
+            "should default all_states to false"
+        );
+        let value = serde_json::to_value(defaults).expect("should serialize default settings");
+        assert!(
+            value["consent"]["us_states"].get("all_states").is_none(),
+            "should omit the default policy for strict legacy readers"
+        );
+        for enabled in [false, true] {
+            let toml = format!(
+                "{}\n[consent.us_states]\nall_states = {enabled}\n",
+                crate_test_settings_str()
+            );
+            let settings = Settings::from_toml(&toml).expect("should parse all_states TOML");
+            let value = serde_json::to_value(settings).expect("should serialize settings");
+            assert_eq!(
+                value["consent"]["us_states"].get("all_states"),
+                enabled.then_some(&json!(true)),
+                "should serialize only the enabled all_states policy"
+            );
+            let decoded = Settings::from_json_value(value).expect("should parse all_states JSON");
+            assert_eq!(
+                decoded.consent.us_states.all_states, enabled,
+                "should preserve the configured policy through JSON"
+            );
+        }
     }
 
     #[test]
@@ -7365,6 +8032,75 @@ origin_host_header_overide = "www.example.com""#,
         }
     }
 
+    fn settings_with_origin_client_ip_header(
+        header: &str,
+    ) -> Result<Settings, Report<TrustedServerError>> {
+        let toml_str = crate_test_settings_str().replacen(
+            "[publisher]",
+            &format!("[publisher]\norigin_client_ip_header = {header:?}"),
+            1,
+        );
+        Settings::from_toml(&toml_str)
+    }
+
+    #[test]
+    fn origin_client_ip_header_defaults_to_unset_and_stays_out_of_serialized_config() {
+        let settings =
+            Settings::from_toml(&crate_test_settings_str()).expect("should parse test settings");
+
+        let serialized =
+            serde_json::to_value(&settings.publisher).expect("should serialize publisher");
+
+        assert_eq!(
+            settings.publisher.origin_client_ip_header, None,
+            "should leave the origin client IP header unset by default"
+        );
+        assert!(
+            serialized.get("origin_client_ip_header").is_none(),
+            "should omit the unset field so older binaries can read the blob"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_origin_client_ip_headers() {
+        for header in [
+            "fastly-client-ip",
+            "Fastly-Client-IP",
+            "true-client-ip",
+            "x-forwarded-for",
+            "x-real-ip",
+        ] {
+            let settings = settings_with_origin_client_ip_header(header)
+                .unwrap_or_else(|err| panic!("should accept {header:?}: {err:?}"));
+            assert_eq!(
+                settings.publisher.origin_client_ip_header.as_deref(),
+                Some(header),
+                "should keep the configured header name"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_origin_client_ip_headers() {
+        for header in [
+            "",
+            "bad header",
+            "host",
+            "cookie",
+            "forwarded",
+            "x-ts-ec",
+            "x-ts-client-ip-auth",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-geo-country",
+        ] {
+            assert!(
+                settings_with_origin_client_ip_header(header).is_err(),
+                "origin_client_ip_header {header:?} should fail validation"
+            );
+        }
+    }
+
     #[test]
     fn integration_parse_errors_hide_invalid_values() {
         for enabled in [true, false] {
@@ -7678,6 +8414,7 @@ source_domain = "partner.example.com"
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled: false,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: api_token.map(|token| Redacted::new(token.to_owned())),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: true,
@@ -8225,6 +8962,7 @@ source_domain = "partner.example.com"
             origin_url: "https://origin.example.com:8080".to_string(),
             public_origin: None,
             origin_host_header_override: None,
+            origin_client_ip_header: None,
             proxy_secret: Redacted::new("test-secret".to_string()),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
@@ -8239,6 +8977,7 @@ source_domain = "partner.example.com"
             origin_url: "https://origin.example.com".to_string(),
             public_origin: None,
             origin_host_header_override: None,
+            origin_client_ip_header: None,
             proxy_secret: Redacted::new("test-secret".to_string()),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
@@ -8253,6 +8992,7 @@ source_domain = "partner.example.com"
             origin_url: "http://localhost:9090".to_string(),
             public_origin: None,
             origin_host_header_override: None,
+            origin_client_ip_header: None,
             proxy_secret: Redacted::new("test-secret".to_string()),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
@@ -8267,6 +9007,7 @@ source_domain = "partner.example.com"
             origin_url: "localhost:9090".to_string(),
             public_origin: None,
             origin_host_header_override: None,
+            origin_client_ip_header: None,
             proxy_secret: Redacted::new("test-secret".to_string()),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
@@ -8281,6 +9022,7 @@ source_domain = "partner.example.com"
             origin_url: "http://192.168.1.1:8080".to_string(),
             public_origin: None,
             origin_host_header_override: None,
+            origin_client_ip_header: None,
             proxy_secret: Redacted::new("test-secret".to_string()),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
@@ -8295,6 +9037,7 @@ source_domain = "partner.example.com"
             origin_url: "http://[::1]:8080".to_string(),
             public_origin: None,
             origin_host_header_override: None,
+            origin_client_ip_header: None,
             proxy_secret: Redacted::new("test-secret".to_string()),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),

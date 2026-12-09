@@ -6,7 +6,9 @@
 use std::env::VarError;
 use std::fs;
 
-use edgezero_adapter_axum::geo::{NativeGeoSelection, ProtectedCloudFrontAlb};
+use edgezero_adapter_axum::dev_server::AxumRunOptions;
+use edgezero_adapter_axum::geo::{NativeGeoCapability, NativeGeoSelection, ProtectedCloudFrontAlb};
+use edgezero_core::geo::GeoProviderId;
 use error_stack::Report;
 use serde::Deserialize;
 
@@ -15,17 +17,26 @@ pub const PROFILE_FILE_ENV: &str = "TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE";
 
 pub(crate) const GEO_STORE_ID: &str = "geo_index";
 
-/// `EdgeZero`'s native Geo provider setting, read when no TS profile is supplied.
+/// `EdgeZero`'s native Geo provider setting, which [`AxumRunOptions`] reads when no TS
+/// profile is supplied.
+#[cfg(test)]
 const EDGEZERO_GEO_PROVIDER_ENV: &str = "EDGEZERO__ADAPTER__GEO__PROVIDER";
 
 /// Declare the Geo store only for deployments selecting KV Geo through native settings.
 pub(crate) fn kv_selected() -> bool {
     cfg!(feature = "geo-kv")
-        && matches!(
-            trusted_server_core::runtime_env!(PROFILE_FILE_ENV),
-            Err(VarError::NotPresent)
-        )
-        && trusted_server_core::runtime_env!(EDGEZERO_GEO_PROVIDER_ENV).as_deref() == Ok("kv")
+        && trusted_server_core::runtime_env!(PROFILE_FILE_ENV, os).is_none()
+        && AxumRunOptions::from_env()
+            .ok()
+            .and_then(|options| {
+                options
+                    .geo_capability_for::<crate::app::TrustedServerApp>()
+                    .ok()
+            })
+            .is_some_and(|capability| {
+                matches!(capability, NativeGeoCapability::Selected { provider, .. }
+                    if provider == GeoProviderId::kv())
+            })
 }
 
 /// Safe startup categories that never retain profile bytes or policy inputs.
@@ -103,13 +114,14 @@ fn parse_selection(bytes: &str) -> Result<NativeGeoSelection, Report<NativeGeoPr
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::ffi::OsString;
     #[cfg(target_os = "linux")]
     use std::os::unix::ffi::OsStrExt as _;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
     #[cfg(target_os = "linux")]
     use std::path::{Path, PathBuf};
-
-    use edgezero_adapter_axum::dev_server::AxumRunOptions;
-    use edgezero_adapter_axum::geo::NativeGeoCapability;
 
     use super::*;
 
@@ -155,27 +167,40 @@ mod tests {
     fn geo_kv_store_declaration_distinguishes_absent_and_non_unicode_profiles() {
         let directory = tempfile::tempdir().expect("should create Geo profile directory");
         let path = readable_non_unicode_off_profile(directory.path());
-        temp_env::with_vars(
-            [
-                (PROFILE_FILE_ENV, None),
-                (
-                    "EDGEZERO__ADAPTER__GEO__PROVIDER",
-                    Some(std::ffi::OsStr::new("kv")),
-                ),
-            ],
-            || {
+        let mut selected = vec![(PROFILE_FILE_ENV, None)];
+        selected.extend(native_kv_selection());
+        temp_env::with_vars(selected, || {
+            assert!(
+                kv_selected(),
+                "should declare the Geo store when KV is selected without a profile"
+            );
+            temp_env::with_var(PROFILE_FILE_ENV, Some(path.as_os_str()), || {
                 assert!(
-                    kv_selected(),
-                    "should declare the Geo store when KV is selected without a profile"
+                    !kv_selected(),
+                    "should not declare the Geo store when a non-Unicode profile is supplied"
                 );
-                temp_env::with_var(PROFILE_FILE_ENV, Some(path.as_os_str()), || {
-                    assert!(
-                        !kv_selected(),
-                        "should not declare the Geo store when a non-Unicode profile is supplied"
-                    );
-                });
-            },
-        );
+            });
+        });
+    }
+
+    /// A valid `EdgeZero` KV Geo pin: a 64-hex generation and a 32-byte digest.
+    const KV_GEO_PIN: &str = concat!(
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "@",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    );
+
+    /// A complete native KV Geo selection. [`kv_selected`] resolves it through
+    /// [`AxumRunOptions`], which needs every KV field, not only the provider.
+    fn native_kv_selection() -> Vec<(&'static str, Option<&'static str>)> {
+        vec![
+            (EDGEZERO_GEO_PROVIDER_ENV, Some("kv")),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", Some(GEO_STORE_ID)),
+            ("EDGEZERO__ADAPTER__GEO__PIN", Some(KV_GEO_PIN)),
+            ("EDGEZERO__ADAPTER__GEO__READER_IP", Some("direct-peer")),
+            ("EDGEZERO__ADAPTER__GEO__LOOKUP_TIMEOUT_MS", Some("200")),
+            ("EDGEZERO__ADAPTER__GEO__MAX_IN_FLIGHT", Some("4")),
+        ]
     }
 
     const PROFILE: &str = r#"version = 1
@@ -197,36 +222,49 @@ origin_credential_header_name = "x-origin-fixture-private-name"
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn selected_profile_preserves_non_unicode_path_input() {
+        let directory = tempfile::tempdir().expect("should create profile directory");
+        let path = directory.path().join(OsString::from_vec(vec![0xff]));
+        temp_env::with_var(PROFILE_FILE_ENV, Some(path.as_os_str()), || {
+            assert_eq!(
+                trusted_server_core::runtime_env!(PROFILE_FILE_ENV, os).as_deref(),
+                Some(path.as_os_str()),
+                "should preserve the original OS-string path"
+            );
+            let error = load_selection()
+                .expect_err("should reject an unavailable selected path without falling back");
+            assert_eq!(
+                *error.current_context(),
+                NativeGeoProfileError::Unavailable,
+                "should treat the input as a selected path"
+            );
+        });
+    }
+
     #[test]
     fn kv_store_is_declared_only_for_native_kv_selection_without_a_profile() {
-        temp_env::with_vars(
-            [
-                (PROFILE_FILE_ENV, None),
-                (EDGEZERO_GEO_PROVIDER_ENV, Some("kv")),
-            ],
-            || {
-                assert_eq!(
-                    kv_selected(),
-                    cfg!(feature = "geo-kv"),
-                    "should declare the Geo store for native KV selection only when geo-kv is compiled"
-                );
-            },
-        );
-        temp_env::with_vars(
-            [
-                (
-                    PROFILE_FILE_ENV,
-                    Some("/nonexistent/native-geo-profile.toml"),
-                ),
-                (EDGEZERO_GEO_PROVIDER_ENV, Some("kv")),
-            ],
-            || {
-                assert!(
-                    !kv_selected(),
-                    "should not declare the Geo store when a TS profile overrides native settings"
-                );
-            },
-        );
+        let mut selected = vec![(PROFILE_FILE_ENV, None)];
+        selected.extend(native_kv_selection());
+        temp_env::with_vars(selected, || {
+            assert_eq!(
+                kv_selected(),
+                cfg!(feature = "geo-kv"),
+                "should declare the Geo store for native KV selection only when geo-kv is compiled"
+            );
+        });
+        let mut overridden = vec![(
+            PROFILE_FILE_ENV,
+            Some("/nonexistent/native-geo-profile.toml"),
+        )];
+        overridden.extend(native_kv_selection());
+        temp_env::with_vars(overridden, || {
+            assert!(
+                !kv_selected(),
+                "should not declare the Geo store when a TS profile overrides native settings"
+            );
+        });
         for provider in [None, Some("off"), Some("cloudfront")] {
             temp_env::with_vars(
                 [
