@@ -295,6 +295,10 @@ writes the record once": `/auction` is not a page load, holds no page-load
 permit, and the navigation's own write is unchanged. The `/auction` request's
 `ts-eids` and `sharedId` cookies are still left to the next navigation.
 
+> **Update (2026-12-02):** Since PR #1675, `/auction` checks
+> `[auction].enabled` first. While the auction is off it answers `404` before
+> it reads the body, so it saves no body EIDs.
+
 ### 5.5 Lifecycle per ID origin
 
 | ID origin             | Collected                      | Persisted                     | Mirrored               | Served from KV to `/auction`            |
@@ -1333,6 +1337,10 @@ An EID entry left with no UIDs is dropped. A response that cannot be parsed at
 all is a failure for that provider; other providers and browser input are
 unaffected.
 
+> **Update (2026-12-03):** A source can have a UID lifetime of its own, which
+> replaces a provider's relative `exp` and the 30-day bound on it. See the
+> [stable UID lifetime design](2026-12-03-stable-uid-lifetime-design.md).
+
 ### 8.3 Merge into the row
 
 For each provider with a `Found` outcome and each source in its response:
@@ -1676,6 +1684,11 @@ still due.
   at the cap. A changed row or a shortened stated expiry re-sets it at once,
   and the EC route answers with the mirror the reader keeps. The `exp` counts toward the
   3,584-byte budget, so UIDs that no longer fit are skipped as before.
+
+  > **Update (2026-12-03):** A source with a UID lifetime of its own uses
+  > that lifetime as its cap in place of the 30 days. See the
+  > [stable UID lifetime design](2026-12-03-stable-uid-lifetime-design.md).
+
 - **Clock:** the page-load write and the mirror build share one request
   time, read only for a navigation with an eligible, non-redirect response;
   other steps, such as provider lookups, read the clock separately. If the clock cannot be read, the

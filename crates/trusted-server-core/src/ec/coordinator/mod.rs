@@ -952,6 +952,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 pending.early.push(skip(SkipReason::SnapshotUnavailable));
                 continue;
             }
+            // TODO(#1684): Populate this policy with legacy pull-sync partners' TCF vendor IDs.
             let vendor_denied = registered
                 .policy
                 .tcf_vendor_id

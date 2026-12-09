@@ -140,6 +140,10 @@ export default withMermaid(
           text: 'Deployment',
           items: [
             { text: 'Fastly', link: '/guide/fastly' },
+            {
+              text: 'Auction Provider mTLS',
+              link: '/guide/auction-provider-mtls',
+            },
             { text: 'Axum', link: '/guide/axum-dev' },
             {
               text: 'Axum Production Startup',

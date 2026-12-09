@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 
 import { JSDOM, requestInterceptor } from 'jsdom';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -24,6 +25,7 @@ let outputDirectory;
 let analyticsArtifact;
 let noAnalyticsArtifact;
 let managedUserIdArtifact;
+let serverArtifact;
 let shimCode;
 let coreCode;
 
@@ -53,6 +55,11 @@ beforeAll(async () => {
   managedUserIdArtifact = await buildArtifact({
     bidder: ['rubiconBidAdapter'],
     userId: ['sharedIdSystem', 'identityLinkIdSystem'],
+  });
+
+  serverArtifact = await buildArtifact({
+    bidder: ['prebidServerBidAdapter'],
+    userId: ['sharedIdSystem'],
   });
 
   const { build } = await import('vite');
@@ -223,12 +230,16 @@ function expectNoUnexpectedNetworkActivity(stubs) {
   ).toEqual([]);
 }
 
-function installServerState(pageWindow, { analytics = false, managedUserIds } = {}) {
+function installServerState(
+  pageWindow,
+  { analytics = false, managedUserIds, auctionEnabled } = {}
+) {
   pageWindow.eval('window.pbjs = { que: [], cmd: [] };');
   pageWindow.__tsjs_prebid = {
     clientSideBidders: [],
     serverSideBidders: ['appnexus'],
     ...(managedUserIds ? { managedUserIds } : {}),
+    ...(auctionEnabled === undefined ? {} : { auctionEnabled }),
   };
 
   if (analytics) {
@@ -308,6 +319,77 @@ async function runAuction(pageWindow, fetchSpy) {
   expect(generated.bids[0].params).toEqual({ bidderParams: {}, storedRequest: false });
 }
 
+// Run one auction whose ad unit carries a trustedServer bid and a bid from a
+// publisher alias of trustedServer, and wait for Prebid to finish it.
+function runAliasAuction(pageWindow) {
+  pageWindow.pbjs.aliasBidder('trustedServer', 'exampleAlias');
+  const slot = pageWindow.document.createElement('div');
+  slot.id = 'ad-slot-1';
+  pageWindow.document.body.appendChild(slot);
+
+  return new Promise((resolve) =>
+    pageWindow.pbjs.requestBids({
+      adUnits: [
+        {
+          code: 'ad-slot-1',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          bids: [
+            { bidder: 'trustedServer', params: {} },
+            { bidder: 'exampleAlias', params: {} },
+          ],
+        },
+      ],
+      timeout: 1000,
+      bidsBackHandler: resolve,
+    })
+  );
+}
+
+// Every request, on any transport, that went to the auction endpoint.
+function auctionRequests(stubs) {
+  return stubs.requests.filter((entry) =>
+    requestUrl(entry.url ?? entry.resource).includes('/auction')
+  );
+}
+
+async function postedBidders({ resource, init, body }) {
+  const text =
+    init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
+  return JSON.parse(text).adUnits.flatMap((unit) => unit.bids.map((bid) => bid.bidder));
+}
+
+// The ad-unit codes in every POST /auction payload, sorted.
+async function postedUnitCodes(stubs) {
+  const codes = await Promise.all(
+    auctionRequests(stubs).map(async ({ resource, init, body }) => {
+      const text =
+        init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
+      return JSON.parse(text).adUnits.map((unit) => unit.code);
+    })
+  );
+  return codes.flat().sort();
+}
+
+function bannerUnit(code) {
+  return { code, mediaTypes: { banner: { sizes: [[300, 250]] } }, bids: [] };
+}
+
+// Run one auction through the real requestBids and wait for Prebid to finish it.
+function requestBidsAndWait(pageWindow, options) {
+  for (const code of ['ad-slot-1', 'ad-slot-2']) {
+    const slot = pageWindow.document.createElement('div');
+    slot.id = code;
+    pageWindow.document.body.appendChild(slot);
+  }
+  return new Promise((resolve) =>
+    pageWindow.pbjs.requestBids({ ...options, timeout: 1000, bidsBackHandler: resolve })
+  );
+}
+
+function hasTrustedServerBid(unit) {
+  return unit.bids.some((bid) => bid.bidder === 'trustedServer');
+}
+
 function expectManifest(manifest, analytics) {
   expect(manifest).toMatchObject({
     schemaVersion: 1,
@@ -331,13 +413,9 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
-    // The original shim measures 40,354 characters. Shared strict trace JSON
-    // validation, request-ID hook association, and bounded pending lifecycle add
-    // 11,676 characters (52,030 total). Later changes brought it to 52,462, and
-    // merging `ortb2.user.ext.eids` into the auction EIDs adds 179 (52,641 total).
-    // Keep a narrow 53 KB guard: Prebid remains a separate artifact above 200 KB, and importing
-    // its runtime or private rendering helpers must still fail this regression.
-    expect(shimCode.length).toBeLessThan(53_000);
+    // The shim includes the CMP reporter for the SharedID consent hash.
+    // Keep it below 72 KB to catch accidental imports of the separate runtime.
+    expect(shimCode.length).toBeLessThan(72_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
@@ -517,6 +595,103 @@ describe('tsjs-prebid production artifacts', () => {
       expect(pageWindow.__tsjs_prebid_bundle.modules.analytics).toEqual([]);
       expect(pageWindow.__tsjs_prebid_bundle.runtimeCodes.analytics).toEqual([]);
       await runAuction(pageWindow, stubs.fetchSpy);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  it('sends no POST /auction from trustedServer or its alias while the auction is off', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow, { auctionEnabled: false });
+
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      await runAliasAuction(pageWindow);
+
+      expect(auctionRequests(stubs)).toEqual([]);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  it('posts to /auction from trustedServer and its alias when the injected config omits auctionEnabled', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      await runAliasAuction(pageWindow);
+
+      const bidders = await Promise.all(auctionRequests(stubs).map(postedBidders));
+      expect(bidders.flat().sort()).toEqual(['exampleAlias', 'trustedServer']);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  // Real Prebid 10.26 decides which units an auction covers. The shim must add
+  // its bid to exactly those units: the /auction payload shows the units it
+  // missed, and the untouched units show the ones it would have over-selected.
+  it.each([
+    ['a single adUnitCodes string', { adUnitCodes: 'ad-slot-1' }, ['ad-slot-1']],
+    ['an empty adUnitCodes list', { adUnitCodes: [] }, ['ad-slot-1', 'ad-slot-2']],
+  ])(
+    'selects global ad units as Prebid does for %s',
+    async (_, options, selected) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        const stubs = installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow);
+
+        pageWindow.eval(noAnalyticsArtifact.bundleCode);
+        pageWindow.eval(shimCode);
+        pageWindow.pbjs.addAdUnits([bannerUnit('ad-slot-1'), bannerUnit('ad-slot-2')]);
+        await requestBidsAndWait(pageWindow, options);
+
+        expect(await postedUnitCodes(stubs)).toEqual(selected);
+        for (const unit of pageWindow.pbjs.adUnits) {
+          expect(
+            hasTrustedServerBid(unit),
+            `${unit.code} should get a bid only when selected`
+          ).toBe(selected.includes(unit.code));
+        }
+        expectNoUnexpectedNetworkActivity(stubs);
+      } finally {
+        dom.window.close();
+      }
+    },
+    60_000
+  );
+
+  it('narrows explicit adUnits by adUnitCodes as Prebid does', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      const selectedUnit = bannerUnit('ad-slot-1');
+      const otherUnit = bannerUnit('ad-slot-2');
+      await requestBidsAndWait(pageWindow, {
+        adUnits: [selectedUnit, otherUnit],
+        adUnitCodes: ['ad-slot-1'],
+      });
+
+      expect(await postedUnitCodes(stubs)).toEqual(['ad-slot-1']);
+      expect(hasTrustedServerBid(selectedUnit)).toBe(true);
+      expect(otherUnit.bids).toEqual([]);
       expectNoUnexpectedNetworkActivity(stubs);
     } finally {
       dom.window.close();
@@ -787,5 +962,599 @@ describe('active trace through real Prebid 10.26 registered adapters', () => {
       }
     },
     10000
+  );
+});
+
+describe('identity-only mode through the production Prebid bidder consumer', () => {
+  it.each([false, true])(
+    'deduplicates native overlap in the publisher PBS payload with gzip=%s',
+    async (gzip) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        const stubs = installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow);
+        pageWindow.TextDecoder = TextDecoder;
+        pageWindow.TextEncoder = TextEncoder;
+        pageWindow.Blob = Blob;
+        pageWindow.CompressionStream = CompressionStream;
+        pageWindow.__tsjs_prebid.mode = 'identity';
+        pageWindow.eval(serverArtifact.bundleCode);
+        const pbjs = pageWindow.pbjs;
+        await pbjs.processQueue();
+        pageWindow.eval(shimCode);
+        const native = { source: 'pubcid.org', uids: [{ id: 'server-overlap', atype: 1 }] };
+        pageWindow.document.cookie = `__Host-ts-eids-mirror=${Buffer.from(JSON.stringify({ v: 1, eids: [native] })).toString('base64url')}; Path=/; Secure`;
+        pbjs.setConfig({
+          bidderTimeout: 50,
+          s2sConfig: {
+            enabled: true,
+            endpointCompression: gzip,
+            accountId: 'example-account',
+            bidders: ['exampleServer'],
+            allowUnknownBidderCodes: true,
+            timeout: 50,
+            endpoint: 'https://pbs.example.com/openrtb2/auction',
+          },
+          userSync: {
+            auctionDelay: 100,
+            userIds: [{ name: 'sharedId', value: { pubcid: 'server-overlap' } }],
+          },
+        });
+        await pbjs.requestBids({
+          adUnits: [
+            {
+              code: 'server-duplicate-unit',
+              mediaTypes: { banner: { sizes: [[300, 250]] } },
+              bids: [{ bidder: 'exampleServer', params: { placementId: 'example' } }],
+            },
+          ],
+        });
+        const requests = stubs.requests.filter((request) =>
+          requestUrl(request.url ?? request.resource).includes('pbs.example.com/openrtb2/auction')
+        );
+        expect(requests).toHaveLength(1);
+        const request = requests[0];
+        const body =
+          request.body ??
+          request.init?.body ??
+          (typeof request.resource === 'object'
+            ? new Uint8Array(await request.resource.arrayBuffer())
+            : new URL(requestUrl(request.url ?? request.resource)).searchParams.get('data'));
+        const payload = JSON.parse(
+          gzip
+            ? gunzipSync(body).toString()
+            : typeof body === 'string'
+              ? body
+              : Buffer.from(body).toString()
+        );
+        expect(new URL(requestUrl(request.url ?? request.resource)).searchParams.has('gzip')).toBe(
+          gzip
+        );
+        expect(payload.user.ext.eids).toEqual([native]);
+        expect(pbjs.getUserIdsAsEids()).toEqual([native]);
+      } finally {
+        dom.window.close();
+      }
+    }
+  );
+
+  it.each(
+    ['cold', 'warm'].flatMap((initialization) =>
+      ['same', 'id', 'atype', 'uid-metadata', 'eid-metadata', 'publisher'].map((variant) => [
+        initialization,
+        variant,
+      ])
+    )
+  )(
+    'deduplicates native overlap after %s initialization while preserving %s identity data',
+    async (initialization, variant) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        const stubs = installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow);
+        pageWindow.TextDecoder = TextDecoder;
+        pageWindow.__tsjs_prebid.mode = 'identity';
+        pageWindow.eval(noAnalyticsArtifact.bundleCode);
+        const pbjs = pageWindow.pbjs;
+        await pbjs.processQueue();
+        const received = [];
+        const code = 'exampleDuplicateConsumer';
+        pbjs.registerBidAdapter(undefined, code, {
+          code,
+          supportedMediaTypes: ['banner'],
+          isBidRequestValid: () => true,
+          buildRequests(bids, request) {
+            received.push({
+              eids: structuredClone(request.ortb2.user?.ext?.eids ?? []),
+              bidEids: structuredClone(bids[0].userIdAsEids ?? []),
+            });
+            return [];
+          },
+          interpretResponse: () => [],
+        });
+        pageWindow.eval(shimCode);
+        const native = { source: 'pubcid.org', uids: [{ id: 'overlap-native', atype: 1 }] };
+        const mirrors = {
+          same: native,
+          publisher: native,
+          id: { ...native, uids: [{ id: 'another-id', atype: 1 }] },
+          atype: { ...native, uids: [{ id: 'overlap-native', atype: 2 }] },
+          'uid-metadata': {
+            ...native,
+            uids: [{ id: 'overlap-native', atype: 1, ext: { partner: 'example' } }],
+          },
+          'eid-metadata': { ...native, ext: { partner: 'example' } },
+        };
+        const mirror = variant === 'publisher' ? [] : [mirrors[variant]];
+        const expected =
+          variant === 'publisher' ? [native] : variant === 'same' ? mirror : [...mirror, native];
+        pageWindow.document.cookie = `__Host-ts-eids-mirror=${Buffer.from(JSON.stringify({ v: 1, eids: mirror })).toString('base64url')}; Path=/; Secure`;
+        pbjs.setConfig({
+          bidderTimeout: 50,
+          ...(variant === 'publisher'
+            ? { ortb2: { user: { ext: { eids: [native, native] } } } }
+            : {}),
+          userSync: {
+            auctionDelay: 100,
+            userIds: [{ name: 'sharedId', value: { pubcid: 'overlap-native' } }],
+          },
+        });
+        const originalGlobal = structuredClone(pbjs.getConfig('ortb2'));
+        if (initialization === 'warm') {
+          await expect.poll(() => pbjs.getUserIdsAsEids()).toEqual([native]);
+        }
+        const earlyNative = [];
+        pbjs.requestBids.before((next, options) => {
+          earlyNative.push(structuredClone(pbjs.getUserIdsAsEids()));
+          next(options);
+        }, 4);
+        const adUnits = [
+          {
+            code: 'duplicate-unit',
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            bids: [{ bidder: code }],
+          },
+        ];
+        await pbjs.requestBids({ adUnits });
+        expect(earlyNative).toEqual([initialization === 'cold' ? [] : [native]]);
+        expect(pbjs.getUserIdsAsEids()).toEqual([native]);
+        expect(received).toEqual([{ eids: expected, bidEids: expected }]);
+        pageWindow.document.cookie = '__Host-ts-eids-mirror=; Path=/; Secure; Max-Age=0';
+        await pbjs.requestBids({ adUnits });
+        expect(received[1]).toEqual({ eids: [native], bidEids: [native] });
+        expect(pbjs.getConfig('ortb2')).toEqual(originalGlobal);
+        expectNoUnexpectedNetworkActivity(stubs);
+      } finally {
+        dom.window.close();
+      }
+    }
+  );
+
+  it('clears unconfirmed carried capture during queued startup and recaptures native IDs', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+      pageWindow.__tsjs_prebid.mode = 'identity';
+      const expected = [{ source: 'pubcid.org', uids: [{ id: 'queued-native', atype: 1 }] }];
+      pageWindow.document.cookie = `ts-eids=${pageWindow.btoa(JSON.stringify(expected))}; Path=/; Secure`;
+      pageWindow.pbjs.que.push(() =>
+        pageWindow.pbjs.setConfig({
+          userSync: { userIds: [{ name: 'sharedId', value: { pubcid: 'queued-native' } }] },
+        })
+      );
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      const cookie = () =>
+        pageWindow.document.cookie.split('; ').find((part) => part.startsWith('ts-eids='));
+      // An empty getter cannot distinguish initialization from consent denial.
+      // Keep fail-closed clearing; never grant a startup grace period to IDs.
+      expect(cookie()).toBeUndefined();
+      await expect
+        .poll(
+          () => {
+            const value = cookie();
+            return value ? JSON.parse(pageWindow.atob(value.slice('ts-eids='.length))) : undefined;
+          },
+          { timeout: 5000 }
+        )
+        .toEqual(expected);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('recovers managed IDs after a silent CMP is replaced without auctions or config calls', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow, {
+        managedUserIds: [
+          {
+            name: 'sharedId',
+            params: { create: false },
+            storage: { type: 'cookie', name: 'example-shared-id', expires: 1 },
+          },
+        ],
+      });
+      pageWindow.__tsjs_prebid.mode = 'identity';
+      pageWindow.__tcfapi = vi.fn();
+      pageWindow.document.cookie = 'example-shared-id=managed-retry; Path=/; Secure';
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      const pbjs = pageWindow.pbjs;
+      await expect.poll(() => pageWindow.document.readyState).toBe('complete');
+      const request = vi.spyOn(pbjs, 'requestBids');
+      const publisherConfig = vi.spyOn(pbjs, 'setConfig');
+      expect(pbjs.getUserIdsAsEids()).toEqual([]);
+      const replacement = vi.fn((command, _version, callback) => {
+        if (command === 'addEventListener')
+          callback({ gdprApplies: false, eventStatus: 'tcloaded', listenerId: 1 }, true);
+        else if (command === 'removeEventListener') callback(true);
+      });
+      pageWindow.__tcfapi = replacement;
+      await expect
+        .poll(() => pbjs.getUserIdsAsEids(), { timeout: 3500 })
+        .toEqual([{ source: 'pubcid.org', uids: [{ id: 'managed-retry', atype: 1 }] }]);
+      expect(replacement).toHaveBeenCalledWith('addEventListener', 2, expect.any(Function));
+      expect(request).not.toHaveBeenCalled();
+      expect(publisherConfig).not.toHaveBeenCalled();
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it.each([
+    ['complete', false],
+    ['complete', true],
+    ['loading', false],
+    ['loading', true],
+  ])(
+    'preserves publisher User Sync policy when installed during %s with custom filters=%s',
+    async (readyState, customFilters) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow);
+        pageWindow.__tsjs_prebid.mode = 'identity';
+        pageWindow.eval(noAnalyticsArtifact.bundleCode);
+        const pbjs = pageWindow.pbjs;
+        await pbjs.processQueue();
+        Object.defineProperty(pageWindow.document, 'readyState', {
+          configurable: true,
+          value: readyState,
+        });
+        pbjs.setConfig({
+          userSync: {
+            syncEnabled: false,
+            auctionDelay: 800,
+            syncDelay: 900,
+            ...(customFilters
+              ? { filterSettings: { iframe: { bidders: ['example'], filter: 'exclude' } } }
+              : {}),
+          },
+        });
+        const before = structuredClone(pbjs.getConfig('userSync'));
+        pageWindow.eval(shimCode);
+        pageWindow.dispatchEvent(new pageWindow.Event('load'));
+        expect(pbjs.getConfig('userSync')).toEqual(before);
+        pbjs.setConfig({
+          userSync: { filterSettings: { iframe: { bidders: ['example'], filter: 'exclude' } } },
+        });
+        const configured = structuredClone(pbjs.getConfig('userSync'));
+        pageWindow.dispatchEvent(new pageWindow.Event('load'));
+        expect(pbjs.getConfig('userSync')).toEqual(configured);
+      } finally {
+        dom.window.close();
+      }
+    }
+  );
+
+  it.each(['remove', 'replace'])(
+    'preserves request hooks and reads the mirror after prerender admission: %s',
+    async (action) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        const stubs = installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow);
+        pageWindow.TextDecoder = TextDecoder;
+        pageWindow.__tsjs_prebid.mode = 'identity';
+        pageWindow.eval(noAnalyticsArtifact.bundleCode);
+        const pbjs = pageWindow.pbjs;
+        await pbjs.processQueue();
+        const received = [];
+        const code = 'exampleAdmissionConsumer';
+        pbjs.registerBidAdapter(undefined, code, {
+          code,
+          supportedMediaTypes: ['banner'],
+          isBidRequestValid: () => true,
+          buildRequests(_bids, request) {
+            received.push(structuredClone(request.ortb2.user?.ext?.eids ?? []));
+            return [];
+          },
+          interpretResponse: () => [],
+        });
+        pbjs.setConfig({ bidderTimeout: 50 });
+        const nativeRequest = pbjs.requestBids;
+        const publisherHook = vi.fn((next, options) => next(options));
+        pbjs.que.push(() => pbjs.requestBids.before(publisherHook, 20));
+        pageWindow.eval(shimCode);
+        for (const method of ['before', 'after', 'getHooks', 'removeAll']) {
+          expect(pbjs.requestBids[method]).toBe(nativeRequest[method]);
+        }
+        await pbjs.processQueue();
+        expect(pbjs.requestBids.getHooks({ hook: publisherHook })).toHaveLength(1);
+        let prerendering = true;
+        Object.defineProperty(pageWindow.document, 'prerendering', { get: () => prerendering });
+        const mirror = (id) => {
+          const eids = [{ source: 'admission.example', uids: [{ id, atype: 1 }] }];
+          pageWindow.document.cookie = `__Host-ts-eids-mirror=${Buffer.from(JSON.stringify({ v: 1, eids })).toString('base64url')}; Path=/; Secure`;
+          return eids;
+        };
+        mirror('old-id');
+        const options = {
+          adUnits: [
+            {
+              code: 'admission-unit',
+              mediaTypes: { banner: { sizes: [[300, 250]] } },
+              bids: [{ bidder: code }],
+            },
+          ],
+          ortb2: { site: { name: 'publisher' } },
+        };
+        const original = structuredClone(options);
+        const pending = pbjs.requestBids(options);
+        expect(received).toEqual([]);
+        let expected = [];
+        if (action === 'replace') expected = mirror('new-id');
+        else pageWindow.document.cookie = '__Host-ts-eids-mirror=; Path=/; Secure; Max-Age=0';
+        prerendering = false;
+        pageWindow.document.dispatchEvent(new pageWindow.Event('prerenderingchange'));
+        await pending;
+        expect(received).toEqual([expected]);
+        expect(publisherHook).toHaveBeenCalledOnce();
+        expect(options).toEqual(original);
+        expectNoUnexpectedNetworkActivity(stubs);
+      } finally {
+        dom.window.close();
+      }
+    }
+  );
+
+  it('captures native IDs without an auction and follows actual native consent filtering', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+      pageWindow.__tsjs_prebid.mode = 'identity';
+      pageWindow.eval(managedUserIdArtifact.bundleCode);
+      // A publisher ATS callback that has not completed keeps Prebid's actual
+      // async initialization pending while the synchronous shared ID is usable.
+      pageWindow.ats = { retrieveEnvelope: vi.fn() };
+      const pbjs = pageWindow.pbjs;
+      const consent = (allowed) => ({
+        consentManagement: {
+          gdpr: {
+            cmpApi: 'static',
+            consentData: {
+              gdprApplies: true,
+              tcString: 'CPexampleConsent',
+              purpose: { consents: { 1: allowed }, legitimateInterests: {} },
+              vendor: { consents: { 123: allowed }, legitimateInterests: {} },
+              publisher: { restrictions: {} },
+              specialFeatureOptins: {},
+            },
+            rules: [{ purpose: 'storage', enforcePurpose: true, enforceVendor: true }],
+          },
+        },
+      });
+      pbjs.setConfig({
+        ...consent(true),
+        gvlMapping: { sharedId: 123, identityLink: 123 },
+        userSync: {
+          auctionDelay: 0,
+          syncDelay: 3000,
+          autoRefresh: true,
+          userIds: [
+            { name: 'sharedId', value: { pubcid: 'no-auction-native' } },
+            { name: 'identityLink', params: { pid: 'example-publisher-id', notUse3P: true } },
+          ],
+        },
+      });
+      const publisher = {
+        user: {
+          ext: { eids: [{ source: 'publisher.example', uids: [{ id: 'configured-only' }] }] },
+        },
+      };
+      pbjs.setConfig({ ortb2: publisher });
+      const requestBids = vi.spyOn(pbjs, 'requestBids');
+      let asyncIdsSettled = false;
+      pbjs.getUserIdsAsync().then(() => {
+        asyncIdsSettled = true;
+      });
+      pageWindow.eval(shimCode);
+      const cookieEids = () => {
+        const encoded = pageWindow.document.cookie
+          .split('; ')
+          .find((part) => part.startsWith('ts-eids='))
+          ?.slice('ts-eids='.length);
+        return encoded === undefined ? undefined : JSON.parse(pageWindow.atob(encoded));
+      };
+      await expect
+        .poll(cookieEids, { timeout: 5000 })
+        .toEqual([{ source: 'pubcid.org', uids: [{ id: 'no-auction-native', atype: 1 }] }]);
+      expect(asyncIdsSettled).toBe(false);
+      expect(pbjs.getConfig('userSync.auctionDelay')).toBe(0);
+      const mirror = [{ source: 'mirror.example', uids: [{ id: 'not-native', atype: 1 }] }];
+      pageWindow.document.cookie = `__Host-ts-eids-mirror=${Buffer.from(JSON.stringify({ v: 1, eids: mirror })).toString('base64url')}; Path=/; Secure`;
+      pbjs.setConfig(consent(false));
+      await expect.poll(() => pbjs.getUserIdsAsEids(), { timeout: 5000 }).toEqual([]);
+      await expect.poll(cookieEids, { timeout: 5000 }).toBeUndefined();
+      expect(pbjs.getConfig('ortb2')).toEqual(publisher);
+      pbjs.setConfig(consent(true));
+      await expect
+        .poll(cookieEids, { timeout: 5000 })
+        .toEqual([{ source: 'pubcid.org', uids: [{ id: 'no-auction-native', atype: 1 }] }]);
+      expect(requestBids).not.toHaveBeenCalled();
+      expect(asyncIdsSettled).toBe(false);
+      expect(stubs.requests).toEqual([]);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide'));
+      dom.window.close();
+    }
+  }, 20000);
+
+  it.each([false, true])(
+    'keeps mirror data request-local and honors transmitEids denial=%s',
+    async (denied) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        const stubs = installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow);
+        pageWindow.TextDecoder = TextDecoder;
+        pageWindow.__tsjs_prebid.mode = 'identity';
+        pageWindow.eval(noAnalyticsArtifact.bundleCode);
+        const pbjs = pageWindow.pbjs;
+        const received = [];
+        const adapterCode = 'exampleIdentityConsumer';
+        pbjs.registerBidAdapter(undefined, adapterCode, {
+          code: adapterCode,
+          gvlid: 123,
+          supportedMediaTypes: ['banner'],
+          isBidRequestValid: () => true,
+          buildRequests(bids, bidderRequest) {
+            received.push({
+              eids: structuredClone(bidderRequest.ortb2.user?.ext?.eids ?? []),
+              bidEids: structuredClone(bids[0].userIdAsEids ?? []),
+            });
+            return [];
+          },
+          interpretResponse: () => [],
+        });
+        pbjs.setConfig({
+          bidderTimeout: 50,
+          gvlMapping: { sharedId: 123 },
+          consentManagement: {
+            gdpr: {
+              cmpApi: 'static',
+              consentData: {
+                getTCData: {
+                  gdprApplies: true,
+                  tcString: 'CPexampleTCStringForTests',
+                  purpose: { consents: { 1: true, 2: true, 4: !denied }, legitimateInterests: {} },
+                  vendor: { consents: { 123: true }, legitimateInterests: {} },
+                  publisher: { restrictions: {} },
+                  specialFeatureOptins: {},
+                },
+              },
+              rules: [
+                {
+                  purpose: 'personalizedAds',
+                  enforcePurpose: true,
+                  enforceVendor: true,
+                  eidsRequireP4Consent: true,
+                },
+              ],
+            },
+          },
+          userSync: { userIds: [{ name: 'sharedId', value: { pubcid: 'native-fixture-id' } }] },
+        });
+        const globalPublisher = {
+          source: 'global-overlap.example',
+          ext: { owner: 'publisher' },
+          uids: [{ id: 'global-overlap', atype: 1 }],
+        };
+        const requestPublisher = {
+          source: 'request-overlap.example',
+          ext: { owner: 'publisher' },
+          uids: [{ id: 'request-overlap', atype: 1 }],
+        };
+        pbjs.setConfig({ ortb2: { user: { eids: [globalPublisher] } } });
+        const originalGlobal = structuredClone(pbjs.getConfig('ortb2'));
+        const registration = vi.spyOn(pbjs, 'registerBidAdapter');
+        const refresh = vi.fn();
+        pageWindow.googletag = {
+          cmd: { push: (callback) => callback() },
+          pubads: () => ({ refresh }),
+        };
+        pageWindow.eval(shimCode);
+        const mirror = [
+          {
+            source: 'mirror.example',
+            ext: { origin: 'fixture' },
+            uids: [{ id: 'server-fixture-id', atype: 1 }],
+          },
+        ];
+        mirror.push(
+          { ...globalPublisher, ext: { owner: 'mirror' } },
+          { ...requestPublisher, ext: { owner: 'mirror' } }
+        );
+        pageWindow.document.cookie = `__Host-ts-eids-mirror=${Buffer.from(JSON.stringify({ v: 1, eids: mirror })).toString('base64url')}; Path=/; Secure`;
+        const adUnits = [
+          {
+            code: 'identity-unit',
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            bids: [{ bidder: adapterCode, params: {} }],
+          },
+        ];
+        const requestData = { user: { ext: { eids: [requestPublisher] } } };
+        const originalRequest = structuredClone(requestData);
+        const run = () =>
+          new Promise((resolve) =>
+            pbjs.requestBids({ adUnits, ortb2: requestData, bidsBackHandler: resolve })
+          );
+        await run();
+        expect(received).toHaveLength(1);
+        const native = pbjs.getUserIdsAsEids();
+        expect(native.flatMap((eid) => eid.uids).map((uid) => uid.id)).toContain(
+          'native-fixture-id'
+        );
+        if (denied) {
+          expect(received[0]).toEqual({ eids: [], bidEids: [] });
+        } else {
+          expect(received[0].eids).toEqual(
+            expect.arrayContaining([mirror[0], globalPublisher, requestPublisher, ...native])
+          );
+          expect(received[0].bidEids).toEqual(received[0].eids);
+          for (const publisher of [globalPublisher, requestPublisher]) {
+            expect(received[0].eids.filter((eid) => eid.source === publisher.source)).toEqual([
+              publisher,
+            ]);
+          }
+        }
+        const ingestCookie = pageWindow.document.cookie
+          .split('; ')
+          .find((part) => part.startsWith('ts-eids='));
+        expect(JSON.parse(pageWindow.atob(ingestCookie.slice('ts-eids='.length)))).toEqual(native);
+        pageWindow.document.cookie = '__Host-ts-eids-mirror=; Path=/; Secure; Max-Age=0';
+        await run();
+        expect(received).toHaveLength(2);
+        expect(received[1].eids.some((eid) => eid.source === 'mirror.example')).toBe(false);
+        expect(pbjs.getConfig('ortb2')).toEqual(originalGlobal);
+        expect(requestData).toEqual(originalRequest);
+        expect(registration).not.toHaveBeenCalled();
+        expect(pageWindow.googletag.pubads().refresh).toBe(refresh);
+        expect(adUnits[0].bids.map((bid) => bid.bidder)).toEqual([adapterCode]);
+        expect(
+          stubs.requests.some((request) =>
+            requestUrl(request.url ?? request.resource).includes('/auction')
+          )
+        ).toBe(false);
+        expectNoUnexpectedNetworkActivity(stubs);
+      } finally {
+        dom.window.close();
+      }
+    }
   );
 });
