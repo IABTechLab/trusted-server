@@ -26,7 +26,9 @@ They now use the checked macro alongside the original seven reads. Its Unicode
 return contract rejects non-Unicode profile environment values even when the
 underlying Unix file is readable; the operator guide records that requirement.
 The five production passes select adapter features explicitly and exclude
-`test-utils`; identity providers are primary packages only in the Fastly passes.
+`test-utils`; identity providers are primary packages in the Fastly passes.
+Native Axum also checks its identity-provider workspace dependency through the
+adapter target.
 Compiler fixtures also run metadata-only checks for Linux ARM64.
 
 ## Decisions
@@ -103,8 +105,9 @@ forbidden constants passed to the checked macro. Positive fixtures cover the
 approved prefix, each platform exception, constants, compile-time names,
 `#[cfg(test)]` helpers and modules, and deliberate poison inputs in test code.
 
-Run the guard against the actual tree. Run only targeted tests, formatting and
-linting for changed code; the full CI list is explicitly deferred to hosted CI.
+Run the guard against the actual tree, then complete the applicable required
+local checks from `AGENTS.md`. Confirm hosted checks separately for the new
+revision; historical green checks do not qualify changed source.
 On a disposable copy, inject a legacy read and show the actual guard rejects
 it. Build and start the real branch's Axum binary through the local task setup,
 verify startup and an application response, and stop owned processes. Never

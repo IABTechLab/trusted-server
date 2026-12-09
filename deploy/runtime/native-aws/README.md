@@ -49,16 +49,16 @@ way. Empty explicitly selected Geo input fails rather than selecting Off. With
 no profile content, inherited pointers cannot enable Geo. The application owns
 validation of both formats.
 
-For shared EC records, supply `TRUSTED_SERVER__EC_RECORDS_ENABLED=true` before
-the application starts. The wrapper passes this declaration through unchanged;
-it does not infer or enable it by parsing the binding file. The application
-declares the stable layout before EdgeZero prepares `kv.trusted_server_kv`.
+For shared EC records, the application declares the stable layout itself before
+EdgeZero prepares `kv.trusted_server_kv`; no environment switch selects it, and
+the wrapper does not infer anything from the binding file.
 Published application configuration then selects `ec.storage.provider="records"`
 and logical `store="trusted_server_kv"`, while the native binding selects
 `aws-dynamodb-records` or `celld-records`. Endpoint, table/namespace and access
 configuration belong to the binding, not to `ec.storage` or image arguments.
-Legacy `TRUSTED_SERVER__EC_DYNAMODB_ENABLED` selection is obsolete and the app
-rejects it.
+The obsolete `TRUSTED_SERVER__EC_RECORDS_ENABLED` and
+`TRUSTED_SERVER__EC_DYNAMODB_ENABLED` switches are no longer read: the app
+ignores both, and setting either selects nothing.
 
 After publication the wrapper removes those input-content variables and any
 task-supplied local-provider directories, then execs the application. The
