@@ -120,9 +120,8 @@ fn app_config_envelope(
             "invalid Trusted Server integration config: {error}"
         ))
     })?;
-    // This builder supplies native and Cloudflare fixtures. Fastly's generator
-    // reads the shared source separately and keeps its explicit binding.
-    table_mut(&mut table, "ec")?.remove("storage");
+    // The source keeps its provider-less [ec.storage]: Fastly runtimes open
+    // that store, and the native, Cloudflare and Spin runtimes run without one.
     customize(&mut table)?;
     let app_config: TrustedServerAppConfig =
         toml::Value::Table(table).try_into().map_err(|error| {
@@ -181,7 +180,9 @@ pub fn cloudflare_auction_config_json(origin_port: u16) -> TestResult<String> {
     cloudflare_binding_json(&serde_json::json!({ CONFIG_BLOB_KEY: envelope }))
 }
 
-/// One standard `OpenRTB` provider an auction fixture routes every eligible slot to.
+/// One `OpenRTB` provider in an auction fixture.
+///
+/// Without `prebid_server_bidder` it is a standard provider that receives every eligible slot.
 pub struct AuctionBidderFixture {
     /// Provider ID.
     pub id: String,
@@ -189,6 +190,11 @@ pub struct AuctionBidderFixture {
     pub endpoint: String,
     /// Configured provider timeout.
     pub timeout_ms: u32,
+    /// Makes the provider a `prebid-server` provider with explicit routing, and routes this
+    /// bidder code to it.
+    pub prebid_server_bidder: Option<String>,
+    /// Sets the provider's `mtls`.
+    pub mtls: bool,
 }
 
 /// Builds the integration app-config envelope with the auction enabled over `bidders`.
@@ -208,6 +214,27 @@ pub fn auction_app_config_envelope(
     })
 }
 
+/// Builds [`auction_app_config_envelope`] with `auction.mtls_slot` set to `mtls_slot`.
+///
+/// # Errors
+///
+/// Returns a fixture-generation error when configuration validation fails.
+pub fn auction_app_config_envelope_with_mtls_slot(
+    origin_port: u16,
+    bidders: &[AuctionBidderFixture],
+    auction_timeout_ms: u32,
+    mtls_slot: &str,
+) -> TestResult<String> {
+    app_config_envelope(origin_port, false, |table| {
+        enable_auction(table, bidders, auction_timeout_ms)?;
+        table_mut(table, "auction")?.insert(
+            "mtls_slot".to_string(),
+            toml::Value::String(mtls_slot.to_owned()),
+        );
+        Ok(())
+    })
+}
+
 /// Enables the auction in `table` over `bidders` alone, with `auction_timeout_ms`.
 fn enable_auction(
     table: &mut toml::Table,
@@ -215,10 +242,23 @@ fn enable_auction(
     auction_timeout_ms: u32,
 ) -> TestResult<()> {
     let mut providers = toml::Table::new();
+    let mut routes = toml::Table::new();
     for bidder in bidders {
+        let (profile, routing) = match &bidder.prebid_server_bidder {
+            Some(code) => {
+                let mut route = toml::Table::new();
+                route.insert(
+                    "provider".to_string(),
+                    toml::Value::String(bidder.id.clone()),
+                );
+                routes.insert(code.clone(), toml::Value::Table(route));
+                ("prebid-server", "explicit")
+            }
+            None => ("standard", "all_eligible"),
+        };
         let provider: toml::Table = toml::from_str(&format!(
-            "protocol = \"openrtb-2.6\"\nprofile = \"standard\"\nendpoint = \"{}\"\ntimeout_ms = {}\nrouting = \"all_eligible\"\n",
-            bidder.endpoint, bidder.timeout_ms
+            "protocol = \"openrtb-2.6\"\nprofile = \"{profile}\"\nendpoint = \"{}\"\ntimeout_ms = {}\nrouting = \"{routing}\"\nmtls = {}\n",
+            bidder.endpoint, bidder.timeout_ms, bidder.mtls
         ))
         .map_err(|error| {
             Report::new(TestError::ConfigGeneration)
@@ -233,7 +273,11 @@ fn enable_auction(
         toml::Value::Integer(i64::from(auction_timeout_ms)),
     );
     auction.insert("providers".to_string(), toml::Value::Table(providers));
-    auction.remove("bidders");
+    if routes.is_empty() {
+        auction.remove("bidders");
+    } else {
+        auction.insert("bidders".to_string(), toml::Value::Table(routes));
+    }
     Ok(())
 }
 
@@ -508,16 +552,33 @@ mod tests {
             "should explicitly enable isolated trace fixture"
         );
     }
+    /// Asserts that an envelope's EC storage opens the store only on Fastly.
+    fn assert_fastly_only_storage(envelope: &str, fixture: &str) {
+        let envelope: edgezero_core::blob_envelope::BlobEnvelope =
+            serde_json::from_str(envelope).expect("should parse fixture envelope");
+        let settings = serde_json::from_value::<TrustedServerAppConfig>(envelope.data)
+            .expect("should read fixture settings")
+            .into_settings();
+        assert!(
+            matches!(
+                settings.ec.resolve_storage(EcRuntime::Fastly),
+                Ok(Some(EcStorageSelection::Fastly("trusted_server_kv")))
+            ),
+            "{fixture} should open the identity graph on Fastly"
+        );
+        for runtime in [EcRuntime::Native, EcRuntime::Cloudflare, EcRuntime::Spin] {
+            assert!(
+                matches!(settings.ec.resolve_storage(runtime), Ok(None)),
+                "{fixture} should run without EC storage on {runtime:?}"
+            );
+        }
+    }
+
     #[test]
-    fn native_and_cloudflare_fixtures_do_not_select_a_fastly_graph() {
+    fn fixtures_select_ec_storage_only_on_fastly() {
         let native = super::integration_app_config_envelope(8888)
             .expect("should generate native fixture envelope");
-        let envelope: edgezero_core::blob_envelope::BlobEnvelope =
-            serde_json::from_str(&native).expect("should parse native envelope");
-        assert!(
-            envelope.data["ec"].get("storage").is_none(),
-            "should retain native unconfigured persistence"
-        );
+        assert_fastly_only_storage(&native, "integration");
         for binding in [
             super::cloudflare_config_json(8888),
             super::cloudflare_auction_config_json(8888),
@@ -528,12 +589,7 @@ mod tests {
             let encoded = binding[trusted_server_core::config_payload::CONFIG_BLOB_KEY]
                 .as_str()
                 .expect("should contain existing envelope");
-            let envelope: edgezero_core::blob_envelope::BlobEnvelope =
-                serde_json::from_str(encoded).expect("should parse Cloudflare envelope");
-            assert!(
-                envelope.data["ec"].get("storage").is_none(),
-                "should retain Cloudflare unconfigured persistence"
-            );
+            assert_fastly_only_storage(encoded, "Cloudflare");
         }
     }
 

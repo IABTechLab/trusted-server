@@ -56,6 +56,7 @@ use error_stack::{Report, ResultExt as _};
 use http::header::{CONTENT_TYPE, ORIGIN};
 use http::{HeaderMap, HeaderValue, Method};
 use serde::{Deserialize, Serialize};
+use trusted_server_core::consent::forwarded_gpp_fields;
 use trusted_server_core::ec::eid_types::{SourceDomain, UnixSeconds};
 use trusted_server_core::ec::provider::{
     CookieRead, EidLevelFields, EidShape, HashedEmailPath, IdentityProvider, LookupInput,
@@ -438,6 +439,7 @@ impl IdentityProvider for Id5Provider {
         let consent = lookup.consent;
         let origin = format!("https://{}", lookup.publisher_domain);
         let routable_ip = lookup.client.ip.filter(|ip| is_routable_ip(*ip));
+        let (gpp_string, gpp_sid) = forwarded_gpp_fields(consent);
         let body = FetchBody {
             partner: self.partner_id,
             provider: self
@@ -452,8 +454,8 @@ impl IdentityProvider for Id5Provider {
             gdpr: u8::from(consent.gdpr_applies),
             gdpr_consent: consent.raw_tc_string.as_deref(),
             us_privacy: consent.raw_us_privacy.as_deref(),
-            gpp_string: consent.raw_gpp_string.as_deref(),
-            gpp_sid: consent.gpp_section_ids.as_deref().map(join_section_ids),
+            gpp_string,
+            gpp_sid: gpp_sid.map(join_section_ids),
             ts: request_timestamp(lookup.now)?,
             ua: lookup.client.user_agent,
             accept_language: lookup.client.accept_language,
@@ -853,6 +855,56 @@ mod tests {
         assert!(
             provider().hashed_email_path().is_none(),
             "should read no hashed email by default"
+        );
+    }
+
+    #[test]
+    fn omits_gpp_fields_that_exclude_tcf_eu_next_to_gdpr() {
+        // Arrange: GDPR applies, but the governing GPP sections leave out
+        // EU TCF, which a receiver reading gpp_sid as authoritative takes as
+        // "GDPR does not apply".
+        let provider = provider();
+        let consent = ConsentContext {
+            jurisdiction: trusted_server_core::consent::jurisdiction::Jurisdiction::Gdpr,
+            gdpr_applies: true,
+            raw_tc_string: Some("CP_example".to_owned()),
+            raw_gpp_string: Some("DBA_example".to_owned()),
+            gpp_section_ids: Some(vec![7]),
+            ..ConsentContext::default()
+        };
+        let lookup = LookupInput {
+            ec_id: "ec-example",
+            consent: &consent,
+            client: ClientSignals {
+                ip: None,
+                user_agent: None,
+                referer: None,
+                accept_language: None,
+            },
+            publisher_domain: "www.example.com",
+            due_sources: &[],
+            current: OwnedEntries::empty(),
+            cookies: RequestCookies::default(),
+            hashed_email: None,
+            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
+        };
+
+        // Act
+        let request = provider
+            .build_request(&lookup)
+            .expect("should build request");
+        let body: serde_json::Value =
+            serde_json::from_slice(&request.body).expect("should send JSON");
+
+        // Assert
+        assert_eq!(body["gdpr"], 1, "should send gdpr=1");
+        assert_eq!(
+            body["gdpr_consent"], "CP_example",
+            "should send the TC string"
+        );
+        assert!(
+            body.get("gpp_string").is_none() && body.get("gpp_sid").is_none(),
+            "should omit GPP fields that exclude TCF EU, as the auction does, got {body}"
         );
     }
 

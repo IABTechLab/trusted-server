@@ -14,16 +14,32 @@ kind = "http"
 version = "0.1.0"
 
 # -- Capabilities ------------------------------------------------------------
+# Client identities are optional: only the Fastly adapter presents them, and
+# the other adapters refuse a config whose auction providers set `mtls`.
+
+[capabilities]
+optional = ["outbound-client-identity"]
+
 # Publisher origins and integrations may use HTTP or HTTPS. An absent list means
 # HTTPS only, and `"*"` allows both, matching the Spin manifest's allowed hosts.
 
 [capabilities.outbound]
 hosts = ["*"]
 
+# The client certificates that auction providers with `mtls = true` present,
+# one identity per rotation slot. `auction.mtls_slot` selects the active slot
+# (`blue` by default). Each binds to the [stores.config] and [stores.secrets] defaults,
+# which hold `<identity>.certificate`, `<identity>.hosts` and
+# `<identity>.private-key`. Rotate by filling the idle slot, then switching
+# `auction.mtls_slot`. See the auction orchestration guide.
+[capabilities.outbound.client-identities.auction-providers-blue]
+
+[capabilities.outbound.client-identities.auction-providers-green]
+
 # -- Stores ------------------------------------------------------------------
 # Logical store ids only. These are the portable Trusted Server names; the
 # physical store each adapter binds is overridable out of band (Fastly binds
-# `ec_identity_store`/`trusted_server_config`/secret stores in `fastly.toml`,
+# `trusted_server_kv`/`trusted_server_config`/secret stores in `fastly.toml`,
 # Spin via its runtime config, Cloudflare via bindings), so the ids here do not
 # have to match any one platform's names. `default` is the primary logical id.
 

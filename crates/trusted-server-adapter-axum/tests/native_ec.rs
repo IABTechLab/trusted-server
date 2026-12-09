@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use edgezero_adapter_axum::key_value_store::PersistentKvStore;
 use edgezero_core::body::Body;
-use edgezero_core::http::{Method, Request, Response, header};
+use edgezero_core::http::{HeaderValue, Method, Request, Response, header};
 use edgezero_core::key_value_store::KvHandle;
 use edgezero_core::record_store::RecordLayout;
 use edgezero_core::router::RouterService;
@@ -28,6 +28,9 @@ use trusted_server_core::platform::{
 };
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::nextjs_auction::{self, NextJsAuctionOrigin};
+use trusted_server_core::test_support::scripted_client::{
+    ScriptedHttpClient, ScriptedReply, TestClock,
+};
 
 #[cfg(feature = "celld-ec")]
 #[path = "support/celld.rs"]
@@ -577,14 +580,19 @@ async fn consent_update_tombstones_the_native_row_from_the_posted_snapshot() {
 #[tokio::test(flavor = "current_thread")]
 async fn consent_update_grant_without_identity_does_not_mint() {
     let store = Store::default();
-    let response = call(
-        &allowed_router(store.clone()),
-        consent_update(
-            &json!({ "gppString": "DBABLA~BVQqAAAAAgA.QA", "applicableSections": [7] }),
-            None,
+    let mut update = consent_update(
+        &json!({ "gppString": "DBABLA~BVQqAAAAAgA.QA", "applicableSections": [7] }),
+        None,
+    );
+    // A browser in a region that permits creation: only the route itself
+    // stands between this request and a new identity.
+    update.headers_mut().insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
         ),
-    )
-    .await;
+    );
+    let response = call(&allowed_router(store.clone()), update).await;
 
     assert_eq!(response.status(), 204, "should acknowledge the grant");
     assert!(
@@ -631,12 +639,6 @@ async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_m
         "image".parse().expect("should set subresource destination"),
     );
     assert!(ec_cookie(&call(&app, asset).await).is_none());
-    let mut bot = request(Method::GET, "/article", None);
-    bot.headers_mut().insert(
-        header::USER_AGENT,
-        "curl/8.0".parse().expect("should set bot UA"),
-    );
-    assert!(ec_cookie(&call(&app, bot).await).is_none());
     let mut identify = request(Method::GET, "/_ts/api/v1/identify", None);
     identify.headers_mut().insert(
         header::AUTHORIZATION,
@@ -669,6 +671,7 @@ async fn integration_route_navigation_does_not_mint() {
         "aps-main".parse().expect("should parse APS provider ID"),
         trusted_server_core::auction::ProviderConfig {
             allow_insecure_http: false,
+            mtls: false,
             protocol: "openrtb-2.6".to_string(),
             profile: "aps".to_string(),
             endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -749,8 +752,7 @@ async fn delayed_storage_yields_to_health_and_cancels_without_cookie() {
     let store = Store::default();
     store.pause_writes.store(true, Ordering::SeqCst);
     let app = allowed_router(store.clone());
-    let article = call(&app, request(Method::GET, "/article", None));
-    tokio::pin!(article);
+    let mut article = Box::pin(call(&app, request(Method::GET, "/article", None)));
     tokio::select! {
         _ = store.started.notified() => {},
         _ = &mut article => panic!("storage should remain pending"),
@@ -761,14 +763,25 @@ async fn delayed_storage_yields_to_health_and_cancels_without_cookie() {
     )
     .await
     .expect("health should proceed on the same current thread while storage waits");
-    assert_eq!(health.status(), 200);
-    assert!(ec_cookie(&health).is_none());
+    assert_eq!(
+        health.status(),
+        200,
+        "should answer health while storage waits"
+    );
     assert!(
-        store.is_empty().await,
-        "should retain no persistent identity rows"
+        ec_cookie(&health).is_none(),
+        "should set no identity cookie on the health probe"
     );
     // Dropping the pending request models cancellation before acknowledgement.
-    // No synchronous executor/worker must be joined before this runtime exits.
+    // Releasing storage afterwards must not complete the cancelled write.
+    drop(article);
+    store.resume.notify_one();
+    // A write detached from its request would land within this window.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        store.is_empty().await,
+        "should leave no identity row once the cancelled write is released"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -935,4 +948,627 @@ async fn graph_cluster_count_uses_a_complete_record_partition() {
         2,
         "should exclude completion markers"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_app_batch_sync_updates_the_navigation_record() {
+    let store = Store::default();
+    let app = allowed_router(store.clone());
+    let issued = call(&app, request(Method::GET, "/article", None)).await;
+    let ec = ec_cookie(&issued).expect("should create a navigation identity");
+    let mut sync = request(Method::POST, "/_ts/api/v1/batch-sync", None);
+    sync.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer native-fixture-partner-token-32-bytes-minimum"
+            .parse()
+            .expect("should set partner token"),
+    );
+    *sync.body_mut() = Body::from(
+        serde_json::to_vec(&json!({"mappings":[{
+            "ec_id":ec,"partner_uid":"batch-local-uid","timestamp":1
+        }]}))
+        .expect("should encode batch"),
+    );
+    let response = call(&app, sync).await;
+    assert_eq!(
+        response.status(),
+        200,
+        "should execute batch sync locally with the shared store"
+    );
+    assert!(
+        ec_cookie(&response).is_none(),
+        "should keep partner API cookie-free"
+    );
+    let stored = store
+        .lookup(&ec)
+        .await
+        .expect("should read store")
+        .expect("should retain navigation record");
+    let row: serde_json::Value =
+        serde_json::from_slice(&stored.body).expect("should decode record");
+    assert_eq!(
+        row["ids"]["partner.example.com"]["uid"], "batch-local-uid",
+        "should update the same authoritative record"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_creation_without_ja4_does_not_require_a_browser_user_agent() {
+    let store = Store::default();
+    let app = allowed_router(store.clone());
+    let mut navigation = request(Method::GET, "/article", None);
+    navigation.headers_mut().remove(header::USER_AGENT);
+    let response = call(&app, navigation).await;
+    let ec = ec_cookie(&response).expect("should issue identity when trusted JA4 is absent");
+    assert!(
+        store
+            .lookup(&ec)
+            .await
+            .expect("should read store")
+            .is_some(),
+        "should persist before issuance"
+    );
+}
+
+fn ec_post(cookie: Option<&str>) -> Request {
+    let mut req = request(Method::POST, "/_ts/api/v1/ec", cookie);
+    req.headers_mut().insert(
+        header::ORIGIN,
+        "http://test-publisher.example.com"
+            .parse()
+            .expect("should set same origin"),
+    );
+    *req.body_mut() =
+        Body::from(serde_json::to_vec(&json!({})).expect("should encode consent snapshot"));
+    req
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ec_route_creates_record_and_rejects_cross_origin_before_writes() {
+    let store = Store::default();
+    let app = allowed_router(store.clone());
+    let created = call(&app, ec_post(None)).await;
+    assert_eq!(created.status(), 200, "should answer the EC POST locally");
+    let ec = ec_cookie(&created).expect("should issue EC on its own response");
+    assert!(
+        store
+            .lookup(&ec)
+            .await
+            .expect("should read store")
+            .is_some(),
+        "should create backing row before response"
+    );
+    assert_eq!(
+        created
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .expect("should disable caching"),
+        "no-store, private",
+        "should keep EC response private"
+    );
+    let mut invalid = ec_post(None);
+    invalid.headers_mut().insert(
+        header::ORIGIN,
+        "https://other.example.com"
+            .parse()
+            .expect("should set cross origin"),
+    );
+    let denied = call(&app, invalid).await;
+    assert_eq!(denied.status(), 403, "should reject cross-origin minting");
+    assert!(
+        ec_cookie(&denied).is_none(),
+        "should not issue on rejection"
+    );
+    let get = call(&app, request(Method::GET, "/_ts/api/v1/ec", None)).await;
+    assert_eq!(get.status(), 204, "should answer GET without minting");
+    assert!(ec_cookie(&get).is_none(), "should never mint on pixel GET");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn identify_withdrawal_tombstones_and_expires_browser_ec() {
+    let store = Store::default();
+    let created = call(
+        &allowed_router(store.clone()),
+        request(Method::GET, "/article", None),
+    )
+    .await;
+    let ec = ec_cookie(&created).expect("should create live record");
+    let app = router(
+        store.clone(),
+        Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
+    );
+    let mut identify = request(
+        Method::GET,
+        "/_ts/api/v1/identify",
+        Some(&format!("ts-ec={ec}")),
+    );
+    identify
+        .headers_mut()
+        .insert("sec-gpc", "1".parse().expect("should request withdrawal"));
+    identify.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer native-fixture-partner-token-32-bytes-minimum"
+            .parse()
+            .expect("should authenticate partner"),
+    );
+    let denied = call(&app, identify).await;
+    assert_eq!(
+        denied.status(),
+        403,
+        "should refuse withdrawn identity lookup"
+    );
+    let cookies: Vec<_> = denied
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .collect();
+    assert_eq!(
+        cookies.len(),
+        1,
+        "should emit only EC withdrawal deletion on identify"
+    );
+    let deletion = cookies[0].to_str().expect("should decode EC deletion");
+    assert!(
+        deletion.starts_with("ts-ec=;") && deletion.contains("Max-Age=0"),
+        "should expire browser EC on the tombstoning response"
+    );
+    let row: serde_json::Value = serde_json::from_slice(
+        &store
+            .lookup(&ec)
+            .await
+            .expect("should read store")
+            .expect("should retain withdrawal record")
+            .body,
+    )
+    .expect("should decode record");
+    assert_eq!(
+        row["consent"]["ok"], false,
+        "should tombstone withdrawal on identify"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn first_party_route_withdrawal_tombstones_and_expires_browser_ec() {
+    for path in [
+        "/first-party/click?tsurl=https%3A%2F%2Fads.example.com%2Fland",
+        "/first-party/proxy?tsurl=https%3A%2F%2Fads.example.com%2Fpixel.gif",
+        "/first-party/sign?url=https%3A%2F%2Fads.example.com%2Fpixel.gif",
+        "/.well-known/trusted-server.json",
+        "/static/tsjs=tsjs-unified.min.js",
+    ] {
+        let store = Store::default();
+        let created = call(
+            &allowed_router(store.clone()),
+            request(Method::GET, "/article", None),
+        )
+        .await;
+        let ec = ec_cookie(&created).expect("should create live record");
+        let regulated = router(
+            store.clone(),
+            Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
+        );
+        let mut withdrawal = request(Method::GET, path, Some(&format!("ts-ec={ec}")));
+        withdrawal
+            .headers_mut()
+            .insert("sec-gpc", "1".parse().expect("should request withdrawal"));
+
+        let response = call(&regulated, withdrawal).await;
+
+        assert_eq!(
+            ec_cookie(&response).as_deref(),
+            Some(""),
+            "should expire the browser EC on {path}"
+        );
+        let row: serde_json::Value = serde_json::from_slice(
+            &store
+                .lookup(&ec)
+                .await
+                .expect("should read store")
+                .expect("should retain withdrawal record")
+                .body,
+        )
+        .expect("should decode record");
+        assert_eq!(
+            row["consent"]["ok"], false,
+            "should tombstone the withdrawal on {path}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ec_withdrawal_storage_failure_is_not_acknowledged_as_success() {
+    let store = Store::default();
+    let created = call(
+        &allowed_router(store.clone()),
+        request(Method::GET, "/article", None),
+    )
+    .await;
+    let ec = ec_cookie(&created).expect("should create live record");
+    let app = router(
+        store.clone(),
+        Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
+    );
+    store.fail_writes.store(true, Ordering::SeqCst);
+    let mut withdrawal = ec_post(Some(&format!("ts-ec={ec}")));
+    withdrawal.headers_mut().insert(
+        "sec-gpc",
+        "1".parse().expect("should request genuine withdrawal"),
+    );
+    let response = call(&app, withdrawal).await;
+    assert_eq!(
+        response.status(),
+        503,
+        "should report that authoritative withdrawal could not be persisted"
+    );
+    assert_eq!(
+        ec_cookie(&response).as_deref(),
+        Some(""),
+        "should still expire the browser identity on the EC response"
+    );
+    let row: serde_json::Value = serde_json::from_slice(
+        &store
+            .lookup(&ec)
+            .await
+            .expect("should read store")
+            .expect("should retain original record")
+            .body,
+    )
+    .expect("should decode record");
+    assert_eq!(
+        row["consent"]["ok"], true,
+        "should prove the failed store left a live authoritative row"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sliding_ec_renews_only_the_held_identity_on_publisher_documents_without_storage() {
+    let identity = format!("{}.test01", "a".repeat(64));
+    let cookie = format!("ts-ec={identity}");
+    for sliding in [false, true] {
+        let mut configured = serde_json::to_value(settings()).expect("should serialize settings");
+        configured["ec"]["sliding_refresh"] = json!(sliding);
+        configured["ec"]["max_age_days"] = json!(30);
+        configured["ec"]["ec_store"] = serde_json::Value::Null;
+        configured["ec"]["storage"] = serde_json::Value::Null;
+        let settings: Settings = serde_json::from_value(configured)
+            .expect("should configure sliding EC without storage");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        for (path, content_type) in [("/article", "text/html"), ("/asset.css", "text/css")] {
+            origin.respond_to(
+                Method::GET,
+                &format!("{}{path}", settings.publisher.origin_url),
+                ScriptedReply::status(axum::http::StatusCode::OK)
+                    .header("content-type", content_type)
+                    .header("cache-control", "public, max-age=600")
+                    .body("<html><head></head><body>Example article</body></html>"),
+            );
+        }
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(Geo(Some(GeoInfo::country_region("AU", None)))))
+            .client_info(ClientInfo {
+                client_ip: Some("198.51.100.42".parse().expect("should parse fixture IP")),
+                ..ClientInfo::default()
+            })
+            .build();
+        let app = TrustedServerApp::routes_with_settings_and_services(settings, services)
+            .expect("should construct router without identity storage");
+        let page = call(&app, request(Method::GET, "/article", Some(&cookie))).await;
+        assert_eq!(
+            page.status(),
+            200,
+            "should serve the actual publisher document"
+        );
+        assert_eq!(
+            ec_cookie(&page).as_deref(),
+            sliding.then_some(identity.as_str()),
+            "should renew the same held identity only when enabled"
+        );
+        if sliding {
+            let emitted: Vec<_> = page.headers().get_all(header::SET_COOKIE).iter().collect();
+            assert_eq!(emitted.len(), 1, "should emit exactly one EC renewal");
+            assert_eq!(
+                emitted[0].to_str().expect("should encode cookie"),
+                format!(
+                    "ts-ec={identity}; Domain=.test-publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=2592000; HttpOnly"
+                ),
+                "should use the full configured duration and preserve attributes"
+            );
+            assert_eq!(
+                page.headers()[header::CACHE_CONTROL],
+                "private, max-age=0",
+                "should apply cookie privacy after late EC finalization"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "/asset.css"),
+            (Method::GET, "/_ts/api/v1/ec"),
+            (Method::POST, "/_ts/api/v1/ec"),
+            (Method::GET, "/health"),
+            (Method::POST, "/_ts/api/v1/identify"),
+        ] {
+            let mut req = request(method, path, Some(&cookie));
+            if path.ends_with(".css") {
+                req.headers_mut().insert(
+                    "sec-fetch-dest",
+                    "style".parse().expect("should mark asset request"),
+                );
+            }
+            let response = call(&app, req).await;
+            if path == "/_ts/api/v1/ec" {
+                assert_eq!(
+                    response.status(),
+                    501,
+                    "should preserve unsupported EC route"
+                );
+            }
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "should not renew on {path}, enabled={sliding}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn operator_cache_headers_preserve_cookieless_origin_field_privacy() {
+    let identity = format!("{}.test01", "a".repeat(64));
+    let cookie = format!("ts-ec={identity}");
+    let policy = "max-age=600, private=\"X-Reader-Hint\"";
+    for sliding in [false, true] {
+        let mut configured = serde_json::to_value(settings()).expect("should serialize settings");
+        configured["ec"]["sliding_refresh"] = json!(sliding);
+        configured["ec"]["storage"] = serde_json::Value::Null;
+        configured["ec"]["ec_store"] = serde_json::Value::Null;
+        configured["response_headers"]["cache-control"] = json!("public, max-age=3600");
+        configured["response_headers"]["surrogate-control"] = json!("max-age=3600");
+        configured["response_headers"]["x-operator"] = json!("present");
+        let settings: Settings =
+            serde_json::from_value(configured).expect("should configure operator cache regression");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            &format!("{}/asset.css", settings.publisher.origin_url),
+            ScriptedReply::status(axum::http::StatusCode::OK)
+                .header("content-type", "text/css")
+                .header("cache-control", policy)
+                .header("x-reader-hint", "reader-specific")
+                .body("body { color: black; }"),
+        );
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(Geo(Some(GeoInfo::country_region("AU", None)))))
+            .client_info(ClientInfo::default())
+            .build();
+        let app = TrustedServerApp::routes_with_settings_and_services(settings, services)
+            .expect("should construct operator cache regression router");
+        let mut req = request(Method::GET, "/asset.css", Some(&cookie));
+        req.headers_mut().insert(
+            "sec-fetch-dest",
+            "style".parse().expect("should mark non-document request"),
+        );
+
+        let response = call(&app, req).await;
+
+        assert_eq!(response.status(), 200, "should serve the origin response");
+        assert_eq!(
+            response.headers()["x-operator"],
+            "present",
+            "should exercise operator finalization on the actual routed response"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            policy,
+            "should preserve field-level privacy with renewal enabled={sliding}"
+        );
+        assert_eq!(
+            response.headers()["x-reader-hint"],
+            "reader-specific",
+            "should retain the protected origin field"
+        );
+        assert!(
+            !response.headers().contains_key("surrogate-control"),
+            "should reject operator shared-cache overrides"
+        );
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should reach the cookieless guard regardless of renewal configuration"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sliding_ec_preserves_origin_mutations_operator_cookies_and_whole_response_privacy() {
+    let identity = format!("{}.test01", "a".repeat(64));
+    let cookie = format!("ts-ec={identity}");
+    for (status, policy, origin_cookie, operator_cookie, renews) in [
+        (
+            200,
+            "max-age=600, private=\"X-Reader-Hint\"",
+            None,
+            None,
+            true,
+        ),
+        (
+            304,
+            "max-age=600, private=\"X-Reader-Hint, X-Other\"",
+            None,
+            None,
+            true,
+        ),
+        (200, "no-store, private=\"X-Reader-Hint\"", None, None, true),
+        (
+            200,
+            "private, max-age=60",
+            None,
+            Some("operator=present; Path=/"),
+            true,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec=; Domain=.test-publisher.example.com; Path=/; Max-Age=0"),
+            None,
+            false,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec=origin-value; Path=/"),
+            None,
+            false,
+        ),
+        (
+            200,
+            "public, max-age=600",
+            Some("ts-ec-other=present; Path=/"),
+            None,
+            true,
+        ),
+    ] {
+        let mut configured = serde_json::to_value(settings()).expect("should serialize settings");
+        configured["ec"]["sliding_refresh"] = json!(true);
+        configured["ec"]["storage"] = serde_json::Value::Null;
+        configured["ec"]["ec_store"] = serde_json::Value::Null;
+        if let Some(value) = operator_cookie {
+            configured["response_headers"]["set-cookie"] = json!(value);
+        }
+        let settings: Settings =
+            serde_json::from_value(configured).expect("should configure renewal regression");
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        let mut reply = ScriptedReply::status(
+            axum::http::StatusCode::from_u16(status).expect("should parse fixture status"),
+        )
+        .header("cache-control", policy)
+        .header("etag", "fixture-validator")
+        .header("surrogate-control", "max-age=600");
+        if status != 304 {
+            reply = reply.header("content-type", "text/html");
+        }
+        if let Some(value) = origin_cookie {
+            reply = reply.header("set-cookie", value);
+        }
+        origin.respond_to(
+            Method::GET,
+            &format!("{}/article", settings.publisher.origin_url),
+            reply,
+        );
+        let services = RuntimeServices::builder()
+            .config_store(Arc::new(UnusedStores))
+            .secret_store(Arc::new(UnusedStores))
+            .kv_store(Arc::new(UnavailableKvStore))
+            .outbound_client(origin.http_client())
+            .clock(clock.monotonic_clock())
+            .geo(Arc::new(Geo(Some(GeoInfo::country_region("AU", None)))))
+            .client_info(ClientInfo {
+                client_ip: Some("198.51.100.42".parse().expect("should parse fixture IP")),
+                ..ClientInfo::default()
+            })
+            .build();
+        let app = TrustedServerApp::routes_with_settings_and_services(settings, services)
+            .expect("should construct regression router");
+        let response = call(&app, request(Method::GET, "/article", Some(&cookie))).await;
+        assert_eq!(
+            response.status().as_u16(),
+            status,
+            "should preserve origin status"
+        );
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().expect("should encode fixture cookie"))
+            .collect();
+        let renewals = cookies
+            .iter()
+            .filter(|value| value.starts_with(&format!("ts-ec={identity};")))
+            .count();
+        assert_eq!(
+            renewals,
+            usize::from(renews),
+            "should preserve renewal alongside unrelated cookies and skip origin EC mutations"
+        );
+        for expected in [origin_cookie, operator_cookie].into_iter().flatten() {
+            assert_eq!(
+                cookies.iter().filter(|value| **value == expected).count(),
+                1,
+                "should preserve each unrelated or origin cookie exactly once"
+            );
+        }
+        let actual_policy = response.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .expect("should encode cache policy");
+        assert!(
+            actual_policy
+                .split(',')
+                .any(|part| matches!(part.trim(), "private" | "no-store")),
+            "should forbid whole-response shared storage: {actual_policy}"
+        );
+        assert!(
+            !response.headers().contains_key("surrogate-control"),
+            "should strip independent shared-cache policy"
+        );
+        if status == 304 {
+            assert_eq!(
+                response.headers()[header::ETAG],
+                "fixture-validator",
+                "should preserve revalidation validator"
+            );
+        }
+        if policy.starts_with("no-store") {
+            assert_eq!(
+                actual_policy, policy,
+                "should preserve stricter origin cache policy"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_operator_representation_controls_identity_cookie_eligibility() {
+    for (content_type, creates) in [("text/html", true), ("application/json", false)] {
+        let mut configured = settings();
+        configured
+            .response_headers
+            .insert("content-type".to_owned(), content_type.to_owned());
+        let app = router_with_settings(
+            configured,
+            Store::default(),
+            Some(GeoInfo::country_region("AU", None)),
+        );
+        let response = call(&app, request(Method::GET, "/article", None)).await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            content_type,
+            "should deliver configured representation"
+        );
+        assert_eq!(
+            ec_cookie(&response).is_some(),
+            creates,
+            "should authorize positive EC only for the delivered document representation"
+        );
+        let post = ec_post(None);
+        let response = call(&app, post).await;
+        assert_eq!(
+            response.status(),
+            200,
+            "should retain explicit EC POST issuance"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            content_type,
+            "should preserve configured EC POST representation precedence"
+        );
+    }
 }

@@ -30,6 +30,7 @@ use http::header::{DATE, EXPIRES, ORIGIN};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use trusted_server_core::consent::forwarded_gpp_fields;
 use trusted_server_core::ec::eid_types::{MAX_EXT_BYTES, SourceDomain};
 use trusted_server_core::ec::provider::{
     EidLevelFields, EidShape, IdentityProvider, LookupInput, LookupOutcome, ProviderCapabilities,
@@ -299,10 +300,11 @@ impl IdentityProvider for LiveIntentProvider {
             if let Some(us_privacy) = &consent.raw_us_privacy {
                 query.append_pair("us_privacy", us_privacy);
             }
-            if let Some(gpp) = &consent.raw_gpp_string {
+            let (gpp_string, gpp_sid) = forwarded_gpp_fields(consent);
+            if let Some(gpp) = gpp_string {
                 query.append_pair("gpp_s", gpp);
             }
-            if let Some(ids) = &consent.gpp_section_ids {
+            if let Some(ids) = gpp_sid {
                 query.append_pair("gpp_as", &join_section_ids(ids));
             }
             query.append_pair("pu", &origin);

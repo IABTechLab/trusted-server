@@ -22,6 +22,7 @@ struct Args {
     origin_url: Option<String>,
     public_origin: Option<String>,
     provider_endpoint_origin: Option<String>,
+    proxy_allowed_domains: Vec<String>,
 }
 
 fn main() -> Result<(), DynError> {
@@ -54,6 +55,7 @@ fn run(args: &Args) -> Result<(), DynError> {
             &template,
             args.origin_url.as_deref(),
             args.public_origin.as_deref(),
+            &args.proxy_allowed_domains,
         )?
     };
 
@@ -82,6 +84,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, DynError> 
     let mut origin_url = None;
     let mut public_origin = None;
     let mut provider_endpoint_origin = None;
+    let mut proxy_allowed_domains = Vec::new();
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -96,6 +99,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, DynError> 
             "--provider-endpoint-origin" => {
                 provider_endpoint_origin =
                     Some(next_string_arg(&mut iter, "--provider-endpoint-origin")?);
+            }
+            "--proxy-allowed-domain" => {
+                proxy_allowed_domains.push(next_string_arg(&mut iter, "--proxy-allowed-domain")?);
             }
             "--help" | "-h" => return Err(error_box(usage())),
             other => {
@@ -112,6 +118,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, DynError> 
             "--provider-endpoint-origin requires --app-config",
         ));
     }
+    if !proxy_allowed_domains.is_empty() && app_config.is_some() {
+        return Err(error_box(
+            "--proxy-allowed-domain only retargets an existing config; it cannot be combined with --app-config",
+        ));
+    }
 
     Ok(Args {
         template: template
@@ -121,6 +132,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, DynError> 
         origin_url,
         public_origin,
         provider_endpoint_origin,
+        proxy_allowed_domains,
     })
 }
 
@@ -169,7 +181,7 @@ fn next_string_arg(
 }
 
 fn usage() -> String {
-    "usage: generate-viceroy-config --template <path> [--app-config <path>] --output <path> [--origin-url <url>] [--public-origin <url>] [--provider-endpoint-origin <url> (requires --app-config)]\nWithout --app-config, retarget the blob in an already generated Viceroy config.".to_string()
+    "usage: generate-viceroy-config --template <path> [--app-config <path>] --output <path> [--origin-url <url>] [--public-origin <url>] [--provider-endpoint-origin <url> (requires --app-config)] [--proxy-allowed-domain <host>... (without --app-config)]\nWithout --app-config, retarget the blob in an already generated Viceroy config. Each --proxy-allowed-domain adds one entry to the runtime's proxy.allowed_domains, replacing the embedded list.".to_string()
 }
 
 fn build_app_config_envelope(
@@ -185,6 +197,7 @@ fn build_app_config_envelope(
         origin_url,
         public_origin,
         provider_endpoint_origin,
+        &[],
     )
 }
 
@@ -193,6 +206,7 @@ fn serialize_app_config_envelope(
     origin_url: Option<&str>,
     public_origin: Option<&str>,
     provider_endpoint_origin: Option<&str>,
+    proxy_allowed_domains: &[String],
 ) -> Result<String, DynError> {
     let mut settings = app_config.into_settings();
     if let Some(origin_url) = origin_url {
@@ -203,6 +217,11 @@ fn serialize_app_config_envelope(
     }
     if let Some(origin) = provider_endpoint_origin {
         rewrite_provider_endpoints(&mut settings, origin)?;
+    }
+    // An open creative proxy refuses loopback IP literals, so a runtime whose
+    // fixtures listen on loopback has to name them in an explicit allowlist.
+    if !proxy_allowed_domains.is_empty() {
+        settings.proxy.allowed_domains = proxy_allowed_domains.to_vec();
     }
     let app_config = TrustedServerAppConfig::new(settings)
         .map_err(|report| error_box(format!("invalid Trusted Server app config: {report:?}")))?;
@@ -221,6 +240,7 @@ fn retarget_generated_config(
     config: &str,
     origin_url: Option<&str>,
     public_origin: Option<&str>,
+    proxy_allowed_domains: &[String],
 ) -> Result<String, DynError> {
     let mut config: toml::Value = toml::from_str(config)?;
     let contents = config
@@ -237,7 +257,13 @@ fn retarget_generated_config(
     let envelope: BlobEnvelope = serde_json::from_str(envelope_json)?;
     envelope.verify()?;
     let app_config = serde_json::from_value(envelope.data)?;
-    let envelope_json = serialize_app_config_envelope(app_config, origin_url, public_origin, None)?;
+    let envelope_json = serialize_app_config_envelope(
+        app_config,
+        origin_url,
+        public_origin,
+        None,
+        proxy_allowed_domains,
+    )?;
     contents[CONFIG_BLOB_KEY] = toml::Value::String(envelope_json);
     Ok(toml::to_string(&config)?)
 }
@@ -455,7 +481,7 @@ mod tests {
         );
 
         let retargeted =
-            retarget_generated_config(&generated, None, Some("http://127.0.0.1:43131"))
+            retarget_generated_config(&generated, None, Some("http://127.0.0.1:43131"), &[])
                 .expect("should retarget the generated trace config");
         let retargeted: toml::Value =
             toml::from_str(&retargeted).expect("should parse the retargeted trace config");
@@ -494,6 +520,7 @@ mod tests {
                 origin_url: Some("http://127.0.0.1:9999".to_string()),
                 public_origin: None,
                 provider_endpoint_origin: None,
+                proxy_allowed_domains: Vec::new(),
             },
             "should parse expected args"
         );
@@ -573,7 +600,7 @@ mod tests {
 
         for port in [43127, 43128] {
             let public_origin = format!("http://127.0.0.1:{port}");
-            let retargeted = retarget_generated_config(&generated, None, Some(&public_origin))
+            let retargeted = retarget_generated_config(&generated, None, Some(&public_origin), &[])
                 .expect("should retarget existing config");
             let mut retargeted: toml::Value =
                 toml::from_str(&retargeted).expect("should parse retargeted config");
@@ -683,8 +710,80 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_accepts_repeated_proxy_allowed_domains_when_retargeting() {
+        let args = parse_args([
+            "--template".to_string(),
+            "generated.toml".to_string(),
+            "--output".to_string(),
+            "runtime.toml".to_string(),
+            "--proxy-allowed-domain".to_string(),
+            "127.0.0.1".to_string(),
+            "--proxy-allowed-domain".to_string(),
+            "*.example.com".to_string(),
+        ])
+        .expect("should parse repeated proxy allowlist entries");
+
+        assert_eq!(
+            args.proxy_allowed_domains,
+            vec!["127.0.0.1".to_string(), "*.example.com".to_string()],
+            "should keep every proxy allowlist entry in order"
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_proxy_allowed_domain_with_app_config() {
+        let result = parse_args([
+            "--template".to_string(),
+            "template.toml".to_string(),
+            "--app-config".to_string(),
+            "trusted-server.toml".to_string(),
+            "--output".to_string(),
+            "generated.toml".to_string(),
+            "--proxy-allowed-domain".to_string(),
+            "127.0.0.1".to_string(),
+        ]);
+
+        assert!(
+            result.is_err(),
+            "should not silently ignore a proxy allowlist when generating from an app config"
+        );
+    }
+
+    #[test]
+    fn retargeting_sets_only_the_proxy_allowlist() {
+        let json = build_app_config_envelope(APP_CONFIG, None, None, None)
+            .expect("should build original envelope");
+        let generated = inject_generated_config_stores(TEMPLATE, &json)
+            .expect("should generate original config");
+
+        let retargeted =
+            retarget_generated_config(&generated, None, None, &["127.0.0.1".to_string()])
+                .expect("should retarget with a proxy allowlist");
+        let retargeted: toml::Value =
+            toml::from_str(&retargeted).expect("should parse retargeted config");
+        let envelope: BlobEnvelope = serde_json::from_str(
+            retargeted["local_server"]["config_stores"][DEFAULT_CONFIG_STORE_ID]["contents"]
+                [CONFIG_BLOB_KEY]
+                .as_str()
+                .expect("should contain a blob"),
+        )
+        .expect("should parse retargeted envelope");
+        envelope
+            .verify()
+            .expect("should verify retargeted envelope");
+
+        let mut expected: BlobEnvelope =
+            serde_json::from_str(&json).expect("should parse original envelope");
+        expected.data["proxy"]["allowed_domains"] = serde_json::json!(["127.0.0.1"]);
+        assert_eq!(
+            envelope.data, expected.data,
+            "should change only proxy.allowed_domains"
+        );
+    }
+
+    #[test]
     fn retargeting_a_template_without_a_generated_blob_fails() {
-        let result = retarget_generated_config(TEMPLATE, None, Some("http://127.0.0.1:43129"));
+        let result = retarget_generated_config(TEMPLATE, None, Some("http://127.0.0.1:43129"), &[]);
 
         assert!(
             result.is_err(),

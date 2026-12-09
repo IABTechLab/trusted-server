@@ -42,7 +42,10 @@ pub trait IdentityProvider: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`ProviderError::Request`] when the input cannot form a request.
+    /// Returns [`ProviderError::NoLookup`] when the provider makes no lookup
+    /// for this request, for example a kind that only reads cookies or one
+    /// missing a per-request input such as a routable client IP, and
+    /// [`ProviderError::Request`] when the input cannot form a request.
     fn build_request(
         &self,
         lookup: &LookupInput<'_>,
@@ -274,8 +277,12 @@ impl<'a> RequestCookies<'a> {
 
     /// The same cookies, for a request where GDPR does or does not apply.
     ///
-    /// The coordinator sets it from the request consent, for readers whose
-    /// cookie writers stay off where GDPR applies.
+    /// The coordinator sets it from the request consent's EU TCF signal
+    /// ([`crate::consent::types::ConsentContext::gdpr_applies`]), for readers
+    /// whose cookie writers stay off where GDPR applies. That signal is
+    /// present whenever a TC string is, so it is broader than the visitor's
+    /// detected jurisdiction, which decides the sources a provider excludes
+    /// where GDPR applies.
     #[must_use]
     pub fn where_gdpr_applies(self, gdpr_applies: bool) -> Self {
         Self {
@@ -307,6 +314,25 @@ impl<'a> RequestCookies<'a> {
     #[must_use]
     pub fn now(&self) -> UnixSeconds {
         self.now
+    }
+
+    /// Returns whether cookie `name` is present, including an empty value.
+    ///
+    /// Presence-only opt-out markers must not use [`Self::get`], which skips
+    /// empty values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::ec::provider::RequestCookies;
+    /// assert!(RequestCookies::new("optout=").contains("optout"));
+    /// ```
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.header
+            .split(';')
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(key, _)| key.trim() == name)
     }
 
     /// Returns the first non-empty value of cookie `name`, undecoded and
@@ -485,20 +511,28 @@ pub const MAX_HASHED_EMAIL_BYTES: usize = 512;
 /// A visitor's hashed email, as the publisher's status endpoint returned it
 /// (spec §8.7).
 ///
-/// The value is opaque: Trusted Server neither normalises, hashes nor
-/// validates it beyond its length. It lives for one request and is never
-/// stored or logged, so `Debug` hides it.
+/// The value is opaque: Trusted Server neither normalises nor hashes it, and
+/// checks only its length and that it cannot be a plain email address. It
+/// lives for one request and is never stored or logged, so `Debug` hides it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HashedEmail(Box<str>);
 
 impl HashedEmail {
     /// Wraps a value returned by the publisher's status endpoint.
     ///
-    /// Returns `None` for an empty value or one longer than
-    /// [`MAX_HASHED_EMAIL_BYTES`].
+    /// Returns `None` for an empty value, one longer than
+    /// [`MAX_HASHED_EMAIL_BYTES`], or one holding `@` or whitespace. No
+    /// digest the vendors take holds either, so such a value is most likely a
+    /// plain email address read from the wrong `path`, which must never leave
+    /// the server.
     #[must_use]
     pub fn new(value: &str) -> Option<Self> {
-        (!value.is_empty() && value.len() <= MAX_HASHED_EMAIL_BYTES).then(|| Self(Box::from(value)))
+        let digest_shaped = !value.is_empty()
+            && value.len() <= MAX_HASHED_EMAIL_BYTES
+            && !value
+                .chars()
+                .any(|character| character == '@' || character.is_whitespace());
+        digest_shaped.then(|| Self(Box::from(value)))
     }
 
     /// Returns the value.
@@ -782,6 +816,10 @@ pub enum ProviderExpiry {
 /// Why a provider could not build a request or parse a response.
 #[derive(Debug, derive_more::Display)]
 pub enum ProviderError {
+    /// The provider makes no lookup for this request: its kind never calls a
+    /// server, or a per-request input it needs is missing. Not a failure.
+    #[display("provider makes no lookup for this request")]
+    NoLookup,
     /// The input cannot form a request.
     #[display("provider request could not be built")]
     Request,
@@ -1081,6 +1119,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hashed_email_refuses_a_plain_email_address() {
+        for value in ["reader@example.com", "ab cd", "abcd\n", "\tabcd"] {
+            assert!(
+                HashedEmail::new(value).is_none(),
+                "should refuse {value:?}, which is not a digest"
+            );
+        }
+        assert!(
+            HashedEmail::new("ab+c/=d").is_some(),
+            "should keep accepting an opaque digest"
+        );
+    }
+
     struct Fixed(ProviderCapabilities);
 
     impl IdentityProvider for Fixed {
@@ -1213,6 +1265,22 @@ mod tests {
             Some(&json!(3)),
             "should keep provider settings"
         );
+    }
+
+    #[test]
+    fn cookie_presence_includes_empty_optout_markers() {
+        for header in ["marker=", "other=1; marker=", "marker=\"\"", "marker=yes"] {
+            assert!(
+                RequestCookies::new(header).contains("marker"),
+                "should detect {header}"
+            );
+        }
+        for header in ["", "other=1", "not_marker=1", "marker"] {
+            assert!(
+                !RequestCookies::new(header).contains("marker"),
+                "should require exact cookie presence: {header}"
+            );
+        }
     }
 
     #[test]

@@ -2011,7 +2011,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "base16ct 1.0.0",
  "edgezero-core",
@@ -2025,7 +2025,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-axum"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2065,7 +2065,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-cloudflare"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2092,7 +2092,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-fastly"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2124,7 +2124,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-spin"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2151,7 +2151,7 @@ dependencies = [
 [[package]]
 name = "edgezero-cli"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "chrono",
  "clap",
@@ -2176,7 +2176,7 @@ dependencies = [
 [[package]]
 name = "edgezero-core"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "adler2",
  "alloc-no-stdlib",
@@ -2221,7 +2221,7 @@ dependencies = [
 [[package]]
 name = "edgezero-macros"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "log",
  "proc-macro2",
@@ -2236,7 +2236,7 @@ dependencies = [
 [[package]]
 name = "edgezero-store-aws"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2259,7 +2259,7 @@ dependencies = [
 [[package]]
 name = "edgezero-store-celld"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=ef5cbf30878e0c6cdb8c706117c02add75493531#ef5cbf30878e0c6cdb8c706117c02add75493531"
+source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.0#cfcbfd2f41934176bef8f1c48b5a91a927a42e28"
 dependencies = [
  "async-trait",
  "base64",
@@ -7174,15 +7174,18 @@ dependencies = [
  "error-stack",
  "futures",
  "log",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "temp-env",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "trusted-server-core",
- "url",
+ "trusted-server-identity-providers",
 ]
 
 [[package]]

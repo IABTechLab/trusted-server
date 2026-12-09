@@ -112,8 +112,8 @@ pub(crate) fn bounded_expiry(ttl: Option<Duration>) -> ProviderExpiry {
 
 /// Joins GPP section IDs with commas, as vendors expect them.
 #[must_use]
-pub(crate) fn join_section_ids(ids: &[u16]) -> String {
-    ids.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
+pub(crate) fn join_section_ids(ids: &[i32]) -> String {
+    ids.iter().map(i32::to_string).collect::<Vec<_>>().join(",")
 }
 
 /// Agent type of the person-based IDs read from vendor cookies.
@@ -337,6 +337,13 @@ impl CookieReader {
     /// The Lockr cookie names to read for this request: none where GDPR
     /// applies, because Lockr AIM does not run there, so a Lockr cookie on
     /// such a request is a leftover rather than a current delivery.
+    ///
+    /// "Where GDPR applies" here means the request carries an EU TCF signal
+    /// ([`RequestCookies::gdpr_applies`]), not that the visitor's detected
+    /// jurisdiction is GDPR, which is the test the sources excluded where GDPR
+    /// applies use. The TCF signal is the broader test: on a site whose CMP
+    /// writes a TC string for every visitor, no Lockr cookie is read for any
+    /// visitor.
     fn lockr_names<'reader>(
         &'reader self,
         cookies: RequestCookies<'_>,

@@ -20,6 +20,7 @@ const ADAPTER_CRATES: &[&str] = &[
 const IDENTITY_ENTRY_POINTS: &[&str] = &[
     "PartnerRegistry::from_config",
     "PartnerRegistry::from_ec",
+    "PartnerRegistry::from_ec_with_kinds",
     "answer_batch_sync_locally",
     "answer_identify_locally",
     "commit_after_response_lookups",
@@ -27,77 +28,12 @@ const IDENTITY_ENTRY_POINTS: &[&str] = &[
     "generate_if_needed",
     "handle_batch_sync",
     "handle_identify",
+    "trusted_server_identity_providers::partner_registry",
 ];
 
 /// Adapter uses that remain until the EC lifecycle and the identify and
 /// batch-sync routes move into the core identity app, as `(file, symbol)`.
-const PENDING_LIFECYCLE_MOVE: &[(&str, &str)] = &[
-    (
-        "trusted-server-adapter-axum/src/app.rs",
-        "answer_batch_sync_locally",
-    ),
-    (
-        "trusted-server-adapter-axum/src/app.rs",
-        "answer_identify_locally",
-    ),
-    (
-        "trusted-server-adapter-axum/src/app.rs",
-        "ec_finalize_response",
-    ),
-    (
-        "trusted-server-adapter-axum/src/app.rs",
-        "generate_if_needed",
-    ),
-    ("trusted-server-adapter-axum/src/app.rs", "handle_identify"),
-    (
-        "trusted-server-adapter-axum/src/app.rs",
-        "PartnerRegistry::from_config",
-    ),
-    (
-        "trusted-server-adapter-cloudflare/src/app.rs",
-        "answer_batch_sync_locally",
-    ),
-    (
-        "trusted-server-adapter-cloudflare/src/app.rs",
-        "answer_identify_locally",
-    ),
-    (
-        "trusted-server-adapter-fastly/src/app.rs",
-        "answer_batch_sync_locally",
-    ),
-    (
-        "trusted-server-adapter-fastly/src/app.rs",
-        "answer_identify_locally",
-    ),
-    (
-        "trusted-server-adapter-fastly/src/app.rs",
-        "generate_if_needed",
-    ),
-    (
-        "trusted-server-adapter-fastly/src/app.rs",
-        "handle_batch_sync",
-    ),
-    (
-        "trusted-server-adapter-fastly/src/app.rs",
-        "handle_identify",
-    ),
-    (
-        "trusted-server-adapter-fastly/src/main.rs",
-        "ec_finalize_response",
-    ),
-    (
-        "trusted-server-adapter-fastly/src/post_delivery.rs",
-        "commit_after_response_lookups",
-    ),
-    (
-        "trusted-server-adapter-spin/src/app.rs",
-        "answer_batch_sync_locally",
-    ),
-    (
-        "trusted-server-adapter-spin/src/app.rs",
-        "answer_identify_locally",
-    ),
-];
+const PENDING_LIFECYCLE_MOVE: &[(&str, &str)] = &[];
 
 fn crates_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -121,7 +57,8 @@ fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
 /// Returns `source` with comments removed and string and character literal
 /// contents blanked, keeping every other character in place.
 ///
-/// Line comments, nested block comments, escaped and raw strings are handled,
+/// Line comments, nested block comments, escaped and raw strings (raw byte and
+/// C strings included) are handled,
 /// so a `//` inside a string literal does not hide the code after it.
 fn strip_comments_and_literals(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
@@ -203,11 +140,21 @@ fn strip_comments_and_literals(source: &str) -> String {
 }
 
 /// Returns the number of `#` marks when a raw string literal starts at `index`.
+///
+/// A raw byte or C string (`br"..."`, `cr#"..."#`) starts with its `b` or `c`
+/// prefix, so the `r` may follow that prefix as long as no identifier runs into
+/// the prefix itself.
 fn raw_string_hashes(chars: &[char], index: usize) -> Option<usize> {
-    if chars[index] != 'r'
-        || index
-            .checked_sub(1)
-            .is_some_and(|before| is_ident(chars[before]))
+    if chars[index] != 'r' {
+        return None;
+    }
+    let start = match index.checked_sub(1).map(|before| chars[before]) {
+        Some('b' | 'c') => index - 1,
+        _ => index,
+    };
+    if start
+        .checked_sub(1)
+        .is_some_and(|before| is_ident(chars[before]))
     {
         return None;
     }
@@ -702,4 +649,35 @@ fn contains_symbol_matches_whole_paths_only() {
         ),
         "should match a path"
     );
+}
+
+#[test]
+fn identity_entry_points_cover_the_partner_registry_constructors() {
+    for source in [
+        "fn f(ec: &Ec) { let r = PartnerRegistry::from_ec_with_kinds(ec, |_| true); }\n",
+        "fn f(ec: &Ec) { let r = trusted_server_identity_providers::partner_registry(ec); }\n",
+    ] {
+        let code = code_of(source);
+
+        assert!(
+            IDENTITY_ENTRY_POINTS
+                .iter()
+                .any(|symbol| contains_symbol(&code, symbol)),
+            "should flag a partner registry built outside the core app in {source:?}"
+        );
+    }
+}
+
+#[test]
+fn non_test_source_skips_raw_byte_and_c_string_contents() {
+    for literal in [r##"br#"a"b"#"##, r##"cr#"a"b"#"##, r#"br"a""#] {
+        let source = format!("fn f() {{ let b = {literal}; }}\nfn g() {{ handle_identify(); }}\n");
+
+        let code = code_of(&source);
+
+        assert!(
+            contains_symbol(&code, "handle_identify"),
+            "should keep code after the raw literal {literal}"
+        );
+    }
 }

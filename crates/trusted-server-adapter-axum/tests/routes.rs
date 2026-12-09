@@ -21,6 +21,7 @@ use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::router::RouterService;
 use trusted_server_adapter_axum::app::TrustedServerApp;
 use trusted_server_core::config_payload::{CONFIG_BLOB_KEY, DEFAULT_CONFIG_STORE_ID};
+use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::nextjs_auction;
@@ -55,6 +56,9 @@ fn test_settings() -> Settings {
 
             [ec]
             passphrase = "test-secret-key-32-bytes-minimum"
+
+            [auction]
+            enabled = true
         "#,
     )
     .expect("should parse route test settings")
@@ -307,6 +311,8 @@ fn axum_main_serves_the_failure_router_when_settings_fail() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_trusted-server-axum"))
         .env_clear()
         .env("EDGEZERO__ADAPTER__CONFIG_DIR", workspace.path())
+        // Prepare the declared local record store before exercising blob validation.
+        .env("EDGEZERO__ADAPTER__DATA_DIR", workspace.path())
         .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
         .env("EDGEZERO__ADAPTER__PORT", port.to_string())
         .env("EDGEZERO__LOGGING__LEVEL", "info")
@@ -449,6 +455,7 @@ async fn aps_profile_serves_renderer_through_adapter_fallback() {
         "aps-main".parse().expect("should parse APS provider ID"),
         trusted_server_core::auction::ProviderConfig {
             allow_insecure_http: false,
+            mtls: false,
             protocol: "openrtb-2.6".to_string(),
             profile: "aps".to_string(),
             endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -961,6 +968,32 @@ async fn unrouted_trusted_server_path_answers_404_locally() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_slash_trusted_server_path_answers_404_locally() {
+    let origin = ScriptedHttpClient::new(&TestClock::new());
+    origin.respond_to(
+        edgezero_core::http::Method::POST,
+        "https://origin.test-publisher.example.com/_ts/api/v1/unknown",
+        ScriptedReply::status(edgezero_core::http::StatusCode::OK)
+            .header("content-type", "text/plain")
+            .body("served by origin"),
+    );
+    let server = TestServer::with_origin(test_settings(), origin).await;
+    let paths = ["//_ts/api/v1/unknown"];
+
+    let mut statuses = Vec::new();
+    for path in paths {
+        statuses.push(send_partner_api_request(&server, "POST", path).await);
+    }
+
+    assert_eq!(
+        statuses,
+        vec![404; paths.len()],
+        "should answer a repeated-slash /_ts/ path locally: {paths:?}"
+    );
+    server.assert_no_outbound_requests();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_route_without_credentials_includes_www_authenticate_header() {
     let server = TestServer::with_test_settings().await;
     let resp = send(
@@ -1230,6 +1263,104 @@ async fn first_party_proxy_rebuild_is_routed() {
         "/first-party/proxy-rebuild must be routed"
     );
     server.assert_no_outbound_requests();
+}
+
+const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+    ("GET", "/first-party/proxy"),
+    ("GET", "/first-party/sign"),
+    ("POST", "/first-party/sign"),
+    ("GET", "/first-party/click"),
+    ("GET", "/first-party/proxy-rebuild"),
+    ("POST", "/first-party/proxy-rebuild"),
+    ("POST", "/auction"),
+];
+
+/// Build the shared route test settings with the auction and creative
+/// rewriting off.
+fn turned_off_settings() -> Settings {
+    let mut settings = test_settings();
+    settings.auction.enabled = false;
+    settings.auction.rewrite_creatives = false;
+    settings
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_off_endpoints_answer_404_locally() {
+    let server = TestServer::start(turned_off_settings()).await;
+
+    for (method, path) in TURNED_OFF_REQUESTS {
+        let label = format!("{method} {path}");
+        let resp = send(server.request(method, path)).await;
+
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "{label}: should answer 404 while turned off"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, private"),
+            "{label}: should keep the turned-off answer out of every cache"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8"),
+            "{label}: should answer the turned-off body as plain text"
+        );
+        let body = resp.bytes().await.expect("should read the turned-off body");
+        assert_eq!(
+            body.as_ref(),
+            ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "{label}: should answer the turned-off body"
+        );
+    }
+    server.assert_no_outbound_requests();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_switch_turns_off_only_its_own_endpoints() {
+    // The first case is the default auction config: the auction off and the
+    // creative switches at their defaults. The last two set click
+    // wrapping apart from `rewrite_creatives`.
+    for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+        (false, true, None),
+        (true, false, None),
+        (true, false, Some(true)),
+        (true, true, Some(false)),
+    ] {
+        let mut settings = test_settings();
+        settings.auction.enabled = auction_enabled;
+        settings.auction.rewrite_creatives = rewrite_creatives;
+        settings.auction.rewrite_clicks = rewrite_clicks;
+        let server = TestServer::start(settings).await;
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!(
+                "{method} {path} with auction.enabled = {auction_enabled}, \
+                 rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+            );
+            let expected_off = match *path {
+                "/auction" => !auction_enabled,
+                "/first-party/click" | "/first-party/proxy-rebuild" => {
+                    !rewrite_clicks.unwrap_or(rewrite_creatives)
+                }
+                _ => !rewrite_creatives,
+            };
+            let resp = send(server.request(method, path)).await;
+
+            let status = resp.status().as_u16();
+            let body = resp.bytes().await.expect("should read the response body");
+            let turned_off = status == 404 && body.as_ref() == ENDPOINT_TURNED_OFF_BODY.as_bytes();
+            assert_eq!(
+                turned_off, expected_off,
+                "{label}: should follow only its own switch"
+            );
+        }
+    }
 }
 
 /// Regression test: a Next.js navigation with a pending auction must buffer to

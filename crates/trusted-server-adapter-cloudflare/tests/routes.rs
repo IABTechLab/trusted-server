@@ -14,14 +14,22 @@ use edgezero_core::body::Body;
 use edgezero_core::http::{
     HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
 };
-use edgezero_core::ingress::{IngressDispatchOutcome, IngressFraming, IngressHeadAccounting};
+use edgezero_core::ingress::{
+    CapturedTarget, HeaderFidelity, InboundOrigin, IngressDispatchOutcome, IngressFraming,
+    IngressHeadAccounting, OriginSource, RequestIngress, TargetUnavailable,
+};
+use edgezero_core::ja4::Ja4Source;
 use edgezero_core::outbound::{ResponseDecoding, ResponseMode};
 use edgezero_core::response_egress_framing::ResponseEgressFramingMode;
 use edgezero_core::router::RouterService;
 use trusted_server_adapter_cloudflare::app::TrustedServerApp;
 use trusted_server_core::constants::TS_GIT_VERSION;
+use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
 use trusted_server_core::settings::Settings;
+use trusted_server_core::test_support::ja4::{
+    CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4, captured_ja4, insert_ja4,
+};
 use trusted_server_core::test_support::publisher_input_cap::{self, Served};
 use trusted_server_core::test_support::scripted_client::{
     RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
@@ -61,6 +69,9 @@ fn test_settings() -> Settings {
 
             [ec]
             passphrase = "test-secret-key-32-bytes-minimum"
+
+            [auction]
+            enabled = true
         "#,
     )
     .expect("should parse route test settings")
@@ -920,6 +931,123 @@ async fn tsjs_route_prefix_is_handled_not_5xx() {
     );
 }
 
+const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
+    ("GET", "/first-party/proxy"),
+    ("GET", "/first-party/sign"),
+    ("POST", "/first-party/sign"),
+    ("GET", "/first-party/click"),
+    ("GET", "/first-party/proxy-rebuild"),
+    ("POST", "/first-party/proxy-rebuild"),
+    ("POST", "/auction"),
+];
+
+/// Build a router from [`test_settings`] with the auction and creative
+/// rewriting off.
+fn turned_off_router() -> RouterService {
+    let mut settings = test_settings();
+    settings.auction.enabled = false;
+    settings.auction.rewrite_creatives = false;
+
+    TrustedServerApp::routes_with_settings(settings)
+        .expect("should build router with the endpoints turned off")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_off_endpoints_answer_404_locally() {
+    let router = turned_off_router();
+
+    for (method, path) in TURNED_OFF_REQUESTS {
+        let label = format!("{method} {path}");
+        let req = request_builder()
+            .method(*method)
+            .uri(*path)
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build turned-off request");
+
+        let resp = route(router.clone(), req).await;
+
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "{label}: should answer 404 while turned off"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, private"),
+            "{label}: should keep the turned-off answer out of every cache"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8"),
+            "{label}: should answer the turned-off body as plain text"
+        );
+        let body = resp
+            .into_body()
+            .into_bytes()
+            .unwrap_or_else(|| panic!("{label}: should buffer the turned-off body"));
+        assert_eq!(
+            body.as_ref(),
+            ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "{label}: should answer the turned-off body"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_switch_turns_off_only_its_own_endpoints() {
+    // The first case is the default auction config: the auction off and the
+    // creative switches at their defaults. The last two set click
+    // wrapping apart from `rewrite_creatives`.
+    for (auction_enabled, rewrite_creatives, rewrite_clicks) in [
+        (false, true, None),
+        (true, false, None),
+        (true, false, Some(true)),
+        (true, true, Some(false)),
+    ] {
+        let mut settings = test_settings();
+        settings.auction.enabled = auction_enabled;
+        settings.auction.rewrite_creatives = rewrite_creatives;
+        settings.auction.rewrite_clicks = rewrite_clicks;
+        let router = TrustedServerApp::routes_with_settings(settings)
+            .expect("should build router for the switches");
+
+        for (method, path) in TURNED_OFF_REQUESTS {
+            let label = format!(
+                "{method} {path} with auction.enabled = {auction_enabled}, \
+                 rewrite_creatives = {rewrite_creatives}, rewrite_clicks = {rewrite_clicks:?}"
+            );
+            let expected_off = match *path {
+                "/auction" => !auction_enabled,
+                "/first-party/click" | "/first-party/proxy-rebuild" => {
+                    !rewrite_clicks.unwrap_or(rewrite_creatives)
+                }
+                _ => !rewrite_creatives,
+            };
+            let req = request_builder()
+                .method(*method)
+                .uri(*path)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build switch request");
+
+            let resp = route(router.clone(), req).await;
+
+            let turned_off = resp.status().as_u16() == 404
+                && resp
+                    .into_body()
+                    .into_bytes()
+                    .is_some_and(|body| body.as_ref() == ENDPOINT_TURNED_OFF_BODY.as_bytes());
+            assert_eq!(
+                turned_off, expected_off,
+                "{label}: should follow only its own switch"
+            );
+        }
+    }
+}
+
 /// Regression test: a Next.js navigation with a pending auction must buffer to
 /// the structural body close. The Flight payload carries a literal `</body>`, so
 /// a parser-blind seam would inject bids early and split the RSC data.
@@ -1281,6 +1409,139 @@ async fn identify_and_batch_sync_answer_other_methods_405_locally() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sliding_ec_configuration_preserves_unsupported_platform_responses() {
+    let mut baseline = Vec::new();
+    for configuration in [None, Some(false), Some(true)] {
+        let mut configured =
+            serde_json::to_value(test_settings()).expect("should serialize route settings");
+        if let Some(sliding) = configuration {
+            configured["ec"]["sliding_refresh"] = serde_json::json!(sliding);
+            configured["ec"]["max_age_days"] = serde_json::json!(30);
+        }
+        let settings: Settings =
+            serde_json::from_value(configured).expect("should configure EC sliding refresh");
+        let cases = [
+            (Method::GET, "/article", StatusCode::OK),
+            (Method::HEAD, "/article", StatusCode::OK),
+            (Method::GET, "/asset.css", StatusCode::OK),
+            (Method::GET, "/_ts/api/v1/ec", StatusCode::NOT_IMPLEMENTED),
+            (Method::POST, "/_ts/api/v1/ec", StatusCode::NOT_IMPLEMENTED),
+            (
+                Method::GET,
+                "/_ts/api/v1/identify",
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                Method::POST,
+                "/_ts/api/v1/batch-sync",
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                Method::POST,
+                "/_ts/api/v1/identify",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ];
+        for (index, (method, path, status)) in cases.into_iter().enumerate() {
+            let origin = ScriptedHttpClient::new(&TestClock::new());
+            if !path.starts_with("/_ts/") {
+                origin.respond_to(
+                    method.clone(),
+                    &format!("{ORIGIN}{path}"),
+                    ScriptedReply::status(StatusCode::OK)
+                        .header(
+                            "content-type",
+                            if path.ends_with(".css") {
+                                "text/css"
+                            } else {
+                                "text/html"
+                            },
+                        )
+                        .header("cache-control", "public, max-age=60")
+                        .body("<html><head></head><body>Example article</body></html>"),
+                );
+            }
+            let request = request_builder()
+                .method(method)
+                .uri(format!("https://test-publisher.example.com{path}"))
+                .header(header::HOST, "test-publisher.example.com")
+                .header("sec-fetch-dest", "document")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36")
+                .header(header::ACCEPT, "text/html")
+                .header(
+                    header::COOKIE,
+                    format!("us_privacy=1YNN; ts-ec={}.test01", "a".repeat(64)),
+                )
+                .body(Body::empty())
+                .expect("should build returning reader request");
+            let router = TrustedServerApp::routes_with_settings(settings.clone())
+                .expect("should build configured platform router");
+            let response = route_to_origin(router, request, &origin).await;
+            assert_eq!(
+                response.status(),
+                status,
+                "should preserve routed status for {path}"
+            );
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "should not issue identity cookies on this platform for {path}"
+            );
+            let head = (response.status(), response.headers().clone());
+            let body = response
+                .into_body()
+                .into_bytes()
+                .expect("should collect routed response");
+            if configuration.is_some() {
+                assert_eq!(
+                    (head, body),
+                    baseline[index],
+                    "should preserve complete HTTP response for {path}"
+                );
+            } else {
+                baseline.push((head, body));
+            }
+            if path.starts_with("/_ts/") {
+                origin.assert_no_requests();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ec_route_creates_no_record_whatever_the_bot_management_ja4() {
+    // EdgeZero captures `cf.botManagement.ja4` as a runtime TLS JA4, but
+    // Cloudflare binds no EC record store yet, so the EC route answers 501
+    // before reading identity: neither a contradicting nor a matching JA4
+    // reaches the ID-7 rule, and no EC cookie is issued.
+    for ja4 in [CHROMIUM_JA4, PYTHON_JA4] {
+        let mut req = request_builder()
+            .method(Method::POST)
+            .uri("https://test-publisher.example.com/_ts/api/v1/ec")
+            .header(header::ORIGIN, "https://test-publisher.example.com")
+            .header(header::USER_AGENT, CHROME_USER_AGENT)
+            .body(Body::empty())
+            .expect("should build EC request");
+        insert_ja4(
+            req.extensions_mut(),
+            captured_ja4(ja4, Ja4Source::RuntimeTls),
+        );
+
+        let resp = route(test_router(), req).await;
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_IMPLEMENTED,
+            "should answer 501 without a record store for JA4 {ja4:?}"
+        );
+        assert!(
+            resp.headers().get(header::SET_COOKIE).is_none(),
+            "should issue no identity cookie for JA4 {ja4:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrouted_trusted_server_path_answers_404_locally() {
     let origin = ScriptedHttpClient::new(&TestClock::new());
     origin.respond_to(
@@ -1314,5 +1575,93 @@ async fn unrouted_trusted_server_path_answers_404_locally() {
         ),
         "should answer the unrouted /_ts/ path with a local JSON 404"
     );
+    origin.assert_no_requests();
+}
+
+/// Public origin of the test publisher, as the Worker's ingress records it.
+const PUBLISHER_ORIGIN: &str = "https://test-publisher.example.com";
+
+/// A `/_ts/consent` request with `method`, sent by a page on `page_origin`.
+///
+/// It carries the ingress origin `EdgeZero` records for a Worker request, so
+/// the same-origin check compares `page_origin` with the public HTTPS origin.
+fn consent_update_request(method: Method, page_origin: &str) -> Request {
+    let mut request = request_builder()
+        .method(method)
+        .uri(format!("{PUBLISHER_ORIGIN}/_ts/consent"))
+        .header(header::HOST, "test-publisher.example.com")
+        .header(header::ORIGIN, page_origin)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"gppString":null,"applicableSections":[]}"#))
+        .expect("should build consent update request");
+    request.extensions_mut().insert(RequestIngress::new(
+        CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+        Some(
+            InboundOrigin::parse(
+                "https",
+                "test-publisher.example.com",
+                OriginSource::RuntimeUri,
+            )
+            .expect("should parse the ingress origin"),
+        ),
+        HeaderFidelity::default(),
+    ));
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_update_answers_locally_without_record_store() {
+    let origin = ScriptedHttpClient::forbidding();
+
+    let same_origin = route_to_origin(
+        test_router(),
+        consent_update_request(Method::POST, PUBLISHER_ORIGIN),
+        &origin,
+    )
+    .await;
+    let cross_origin = route_to_origin(
+        test_router(),
+        consent_update_request(Method::POST, "https://foreign.example.com"),
+        &origin,
+    )
+    .await;
+
+    assert_eq!(
+        same_origin.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "should not acknowledge a consent snapshot it cannot persist"
+    );
+    assert!(
+        same_origin.headers().get(header::SET_COOKIE).is_none(),
+        "should not set cookies for an unpersisted consent snapshot"
+    );
+    assert_eq!(
+        cross_origin.status(),
+        StatusCode::FORBIDDEN,
+        "should reject a consent snapshot from another origin"
+    );
+    for method in [
+        Method::GET,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+    ] {
+        let response = route_to_origin(
+            test_router(),
+            consent_update_request(method.clone(), PUBLISHER_ORIGIN),
+            &origin,
+        )
+        .await;
+        assert_eq!(
+            (response.status(), response.headers().get(header::ALLOW)),
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Some(&HeaderValue::from_static("POST"))
+            ),
+            "should answer {method} with a local 405 that allows only POST"
+        );
+    }
     origin.assert_no_requests();
 }
