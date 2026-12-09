@@ -55,6 +55,9 @@ enum Command {
     Config(ConfigCommand),
     /// Deploy the project through a target adapter.
     Deploy(DeployArgs),
+    /// Edge Cookie identity diagnostics through a deployed service's admin routes.
+    #[command(subcommand)]
+    Ec(crate::commands::ec::EcCommand),
     /// Probe a deployed version until it reports healthy.
     Healthcheck(HealthcheckArgs),
     /// Trusted Server Prebid commands.
@@ -64,6 +67,15 @@ enum Command {
     /// Roll a service back to a previously active deployment version.
     Rollback(RollbackArgs),
     /// Serve the project locally through a target adapter.
+    ///
+    /// For Axum, first run `ts config push --adapter axum --local`, then export
+    /// `EDGEZERO__ADAPTER__CONFIG_DIR` pointing at the manifest's `.edgezero`
+    /// directory, a writable `EDGEZERO__ADAPTER__DATA_DIR`, and the referenced
+    /// `EDGEZERO__SECRETS__*` values in the same shell. This command inherits
+    /// those inputs and runs the manifest's serve command; it does not push
+    /// config, load .env files, or generate secrets. Pair push's `--manifest` with
+    /// `EDGEZERO_MANIFEST` for this command so both select the same manifest.
+    /// Restart after a push.
     Serve(ServeArgs),
     /// Local developer tools (e.g. the macOS/Linux production-hostname proxy).
     #[command(subcommand)]
@@ -88,6 +100,13 @@ enum ConfigCommand {
     /// Reclaim orphaned chunk entries leaked from prior oversized pushes.
     Gc(ConfigGcArgs),
     /// Push `trusted-server.toml` as a blob envelope through `EdgeZero`.
+    ///
+    /// Axum writes `.edgezero/local-config-<store>.json` next to the manifest.
+    /// Start Axum with `EDGEZERO__ADAPTER__CONFIG_DIR` pointing there, a writable
+    /// `EDGEZERO__ADAPTER__DATA_DIR`, and referenced `EDGEZERO__SECRETS__*` values.
+    /// `ts serve --adapter axum` inherits these inputs from the same shell.
+    /// Pair `--manifest` here with `EDGEZERO_MANIFEST` when starting that server.
+    /// Restart the server after publishing changed config or secrets.
     Push(ConfigPushArgs),
     /// Validate `edgezero.toml` and the typed Trusted Server config.
     Validate(ConfigValidateArgs),
@@ -214,6 +233,11 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
             crate::commands::cache::run(command, &mut out).map(|()| RunOutcome::Success)
+        }
+        Command::Ec(command) => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            crate::commands::ec::run(command, &mut out).map(|()| RunOutcome::Success)
         }
         Command::Origin(command) => {
             let stdout = std::io::stdout();

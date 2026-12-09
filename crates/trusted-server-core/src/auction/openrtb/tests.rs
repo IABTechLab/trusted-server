@@ -341,6 +341,23 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
     let cases = [
         ("empty", ConsentContext::default()),
         (
+            "us-country-only-empty",
+            ConsentContext {
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
+            "us-country-only-signals",
+            ConsentContext {
+                raw_us_privacy: Some("1YNN".to_owned()),
+                raw_gpp_string: Some("DBABLA~BVQqAAAAAgA.QA".to_owned()),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
             "gdpr",
             ConsentContext {
                 gdpr_applies: true,
@@ -429,7 +446,7 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                     json!(u8::from(consent.gdpr_applies)),
                     "{name}"
                 );
-            } else if name == "empty" {
+            } else if name == "empty" || name == "us-country-only-empty" {
                 assert!(regs.is_none(), "{profile} should omit empty regs");
             } else {
                 let regs = regs.expect("should emit actionable regs");
@@ -449,6 +466,26 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 !serialized.contains("1YYY"),
                 "must never synthesize USP from GPC"
             );
+            if name == "us-country-only-signals" {
+                let regs = regs.expect("should forward country-only US signals");
+                assert_eq!(
+                    regs["gdpr"],
+                    json!(0),
+                    "should not serialize the US pseudo-state as GDPR"
+                );
+                for fields in [regs, &regs["ext"]] {
+                    assert_eq!(fields["us_privacy"], "1YNN", "should preserve US Privacy");
+                    assert_eq!(
+                        fields["gpp"], "DBABLA~BVQqAAAAAgA.QA",
+                        "should preserve GPP"
+                    );
+                    assert_eq!(
+                        fields["gpp_sid"],
+                        json!([7]),
+                        "should preserve real GPP section IDs"
+                    );
+                }
+            }
             if name == "usp-gpp" {
                 let regs = regs.expect("should have explicit fields");
                 assert_eq!(regs["us_privacy"], "1YNN");

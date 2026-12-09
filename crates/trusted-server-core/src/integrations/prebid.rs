@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
-#[cfg(test)]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -38,7 +37,9 @@ use crate::auction::routing::{PrebidTransportHeaders, ProviderAuctionInput};
 #[cfg(test)]
 use crate::auction::types::{AuctionContext, AuctionRequest, MediaType};
 use crate::auction::types::{AuctionResponse, Bid as AuctionBid};
-use crate::cache_policy::{CacheControlPolicy, EdgeCacheHeader};
+#[cfg(test)]
+use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
+use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
 use crate::consent_config::ConsentForwardingMode;
 use crate::constants::{COOKIE_EUCONSENT_V2, COOKIE_GPP, COOKIE_GPP_SID, COOKIE_US_PRIVACY};
 use crate::cookies::{CONSENT_COOKIE_NAMES, parse_cookies_to_jar, tcf_consent_cookie};
@@ -1163,8 +1164,13 @@ impl PrebidIntegration {
             .change_context(TrustedServerError::Prebid {
                 message: "Failed to build Prebid script handler response".to_string(),
             })?;
-        CacheControlPolicy::NoStorePrivate
-            .apply_to_headers(response.headers_mut(), EdgeCacheHeader::None);
+        // Let a late preload reuse the placeholder, but expire it quickly because
+        // this URL serves the real script when Trusted Server stops handling it.
+        CachePolicy {
+            browser_ttl: Some(Duration::from_secs(60)),
+            ..CachePolicy::private_revalidate()
+        }
+        .apply_to_headers(response.headers_mut(), EdgeCacheHeader::None);
         Ok(response)
     }
 
@@ -5181,13 +5187,15 @@ external_bundle_sri = "sha384-AAAA"
             .and_then(|value| value.to_str().ok())
             .expect("should have cache-control");
         assert_eq!(
-            cache_control, "no-store, private",
-            "neutralized stable shim must not be cached for a year"
+            cache_control, "private, max-age=60",
+            "should cache the placeholder briefly in the browser only"
         );
-        assert!(
-            response.headers().get("surrogate-control").is_none(),
-            "neutralized shim must not emit edge-cache headers"
-        );
+        for header_name in EDGE_CACHE_HEADER_NAMES {
+            assert!(
+                !response.headers().contains_key(*header_name),
+                "should not emit shared-cache header {header_name} for the placeholder"
+            );
+        }
 
         let body = String::from_utf8(
             response
