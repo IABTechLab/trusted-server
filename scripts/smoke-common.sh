@@ -193,6 +193,7 @@ smoke_initialize_config() {
     local origin_port="$3"
     local listener_port="$4"
     SMOKE_APP_CONFIG="$workspace/trusted-server.toml"
+    # The starter's provider-less [ec.storage] starts every adapter as written.
     "$SMOKE_TS_BIN" config init --app-config "$SMOKE_APP_CONFIG"
     export TRUSTED_SERVER__PUBLISHER__DOMAIN="127.0.0.1"
     export TRUSTED_SERVER__PUBLISHER__COOKIE_DOMAIN="127.0.0.1"

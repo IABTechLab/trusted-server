@@ -8,11 +8,14 @@ use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use edgezero_core::app::{Hooks as _, StoreMetadata};
+use edgezero_core::blob_envelope::BlobEnvelope;
+use serde_json::json;
 use trusted_server_adapter_axum::app::TrustedServerApp;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 
@@ -29,19 +32,66 @@ const EC_PASSPHRASE: &str = "native-fixture-passphrase-32-bytes-minimum";
 const SHORT_EC_PASSPHRASE: &str = "SENTINEL-short-ec-7f3a";
 const LEGACY_PREFIX: &str = "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_";
 
+#[cfg(feature = "celld-ec")]
+#[path = "support/celld.rs"]
+mod celld_fixture;
+
+#[cfg(feature = "celld-ec")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires official CELLD_EC_TEST_BINARY and matching EDGEZERO_CELLD_STORE_SERVICE"]
+async fn real_celld_provider_prepares_from_published_envelope_and_fails_closed_on_outage() {
+    let mut celld = celld_fixture::CelldFixture::new();
+    for _ in 0..2 {
+        let mut server = ServerFixture::new(Some(&storage_envelope(
+            json!({"provider":"records","store":"trusted_server_kv"}),
+        )));
+        let mut binding = serde_json::to_value(celld.settings()).expect("should serialize binding");
+        binding["provider"] = json!("celld-records");
+        server.record_binding(binding);
+        server.spawn(false, false);
+        server.wait_ready();
+        let store = celld.store().await;
+        assert!(
+            !trusted_server_core::ec::kv_backend::EcKvStore::key_exists(
+                &store,
+                &format!("{}.neverissued", "a".repeat(64))
+            )
+            .await
+            .expect("should strongly read the stock celld store service")
+        );
+        drop(server);
+        celld.restart();
+    }
+    let mut binding =
+        serde_json::to_value(celld.settings()).expect("should serialize final binding");
+    binding["provider"] = json!("celld-records");
+    celld.stop();
+    let mut server = ServerFixture::new(Some(&storage_envelope(
+        json!({"provider":"records","store":"trusted_server_kv"}),
+    )));
+    server.record_binding(binding);
+    server.spawn(false, false);
+    server.assert_failed_before_listen("startup kv: trusted_server_kv: provider unavailable");
+}
+
 /// Local route that runs the response middleware without reaching an origin:
 /// the TSJS handler answers an unknown bundle hash with `404`.
 const GEO_ROUTE: &str = "/static/tsjs=0000000000000000";
 
-// This wire diagnostic comes from the pinned EdgeZero Axum adapter's
-// dev_server.rs log_native_lifecycle. HTTP answers alone cannot prove which
-// child owns a listener after a port-allocation race.
+// These wire diagnostics come from the pinned EdgeZero Axum adapter's
+// dev_server.rs: log_native_lifecycle and the listener bind error mapping.
+// Check both contracts when updating the dependency; HTTP readiness alone
+// cannot prove which child owns a listener after a port-allocation race.
 const READY_EVENT: &str = "event=lifecycle phase=ready reason=ready";
+const BIND_IN_USE: &str = "startup bind: listener: address in use";
 
 struct ServerFixture {
     root: PathBuf,
     addr: SocketAddr,
     child: Option<Child>,
+    command: Option<Command>,
+    logs: [Arc<Mutex<Vec<u8>>>; 2],
+    log_readers: Vec<thread::JoinHandle<std::io::Result<()>>>,
 }
 
 fn reserve_port() -> tokio::net::TcpSocket {
@@ -65,6 +115,43 @@ fn fixture_port_reservation_does_not_create_a_listener() {
         TcpStream::connect_timeout(&address, Duration::from_millis(20)).is_err(),
         "port allocation itself must not create a listener observed by concurrent startup probes"
     );
+}
+
+#[test]
+fn geo_consent_fixture_retries_an_occupied_port() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("should occupy fixture port");
+    let occupied_address = occupied.local_addr().expect("should read occupied address");
+    occupied
+        .set_nonblocking(true)
+        .expect("should poll competing listener");
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(35);
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if let Ok((mut stream, _)) = occupied.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut request = [0; 1024];
+                    let _ = stream.read(&mut request);
+                    // A foreign healthy response must never establish this child's readiness.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut server = ServerFixture::new(Some(ENVELOPE));
+        server.addr = occupied_address;
+        server.spawn(false, false);
+        server.wait_ready();
+        stop.store(true, Ordering::Relaxed);
+        assert_ne!(
+            server.addr, occupied_address,
+            "should retry instead of accepting a foreign healthy listener"
+        );
+        server.stop_and_assert_no_secret_logs();
+    });
 }
 
 impl ServerFixture {
@@ -93,7 +180,23 @@ impl ServerFixture {
             root,
             addr,
             child: None,
+            command: None,
+            logs: [
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Mutex::new(Vec::new())),
+            ],
+            log_readers: Vec::new(),
         }
+    }
+
+    fn record_binding(&self, binding: serde_json::Value) {
+        let mut document = json!({"version":1,"kv":{}});
+        document["kv"]["trusted_server_kv"] = binding;
+        fs::write(
+            self.root.join("record-bindings.toml"),
+            toml::to_string(&document).expect("should encode EdgeZero binding"),
+        )
+        .expect("should write isolated native record binding");
     }
 
     fn spawn(&mut self, missing_secret: bool, short_passphrase: bool) {
@@ -106,13 +209,31 @@ impl ServerFixture {
         short_passphrase: bool,
         profile: Option<&str>,
     ) {
+        self.spawn_inputs(missing_secret, short_passphrase, profile, None);
+    }
+
+    fn spawn_inputs(
+        &mut self,
+        missing_secret: bool,
+        short_passphrase: bool,
+        profile: Option<&str>,
+        legacy: Option<&str>,
+    ) {
+        for output in &self.logs {
+            output
+                .lock()
+                .expect("should reset previous child diagnostics")
+                .clear();
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_trusted-server-axum"));
         command
             .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
             .env("EDGEZERO__LOGGING__LEVEL", "info")
             .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
             .env("EDGEZERO__ADAPTER__PORT", self.addr.port().to_string())
             .env("EDGEZERO__ADAPTER__CONFIG_DIR", &self.root)
+            .env("EDGEZERO__ADAPTER__DATA_DIR", &self.root)
             .env("EDGEZERO__SECRETS__PROXY_KEY", PROXY_SECRET)
             .env("EDGEZERO__SECRETS__ADMIN_KEY", ADMIN_PASSWORD)
             // Valid legacy inputs: a fallback to them would let a missing
@@ -126,6 +247,10 @@ impl ServerFixture {
             .env(format!("{LEGACY_PREFIX}ADMIN_KEY"), ADMIN_PASSWORD)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let bindings = self.root.join("record-bindings.toml");
+        if bindings.is_file() {
+            command.env("EDGEZERO__STORE_BINDINGS_FILE", bindings);
+        }
         if let Some(profile) = profile {
             let path = self.root.join("native-geo.toml");
             fs::write(&path, profile).expect("should write synthetic Geo profile");
@@ -141,11 +266,48 @@ impl ServerFixture {
                 },
             );
         }
+        if let Some(value) = legacy {
+            command.env("TRUSTED_SERVER__EC_DYNAMODB_ENABLED", value);
+        }
         self.child = Some(
             command
                 .spawn()
                 .expect("should spawn production native binary"),
         );
+        self.command = Some(command);
+        self.capture_child_logs();
+    }
+
+    fn capture_child_logs(&mut self) {
+        let child = self.child.as_mut().expect("should own child log pipes");
+        let stdout = child.stdout.take().expect("should own child stdout");
+        let stderr = child.stderr.take().expect("should own child stderr");
+        self.log_readers
+            .push(capture_log(stdout, Arc::clone(&self.logs[0])));
+        self.log_readers
+            .push(capture_log(stderr, Arc::clone(&self.logs[1])));
+    }
+
+    fn diagnostics(&self) -> String {
+        self.logs
+            .iter()
+            .map(|output| {
+                String::from_utf8_lossy(&output.lock().expect("should read captured child logs"))
+                    .into_owned()
+            })
+            .collect::<String>()
+    }
+
+    fn finish_logs(&mut self) {
+        for reader in self.log_readers.drain(..) {
+            let result = reader.join();
+            if !thread::panicking() {
+                assert!(
+                    matches!(result, Ok(Ok(()))),
+                    "should finish draining owned child logs: {result:?}"
+                );
+            }
+        }
     }
 
     fn assert_failed_before_listen(&mut self, expected: &str) {
@@ -169,17 +331,13 @@ impl ServerFixture {
                     !status.success(),
                     "should exit nonzero on initialization failure"
                 );
-                let output = self
-                    .child
+                self.child
                     .take()
                     .expect("should own child output")
-                    .wait_with_output()
-                    .expect("should collect startup diagnostics");
-                let diagnostic = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                    .wait()
+                    .expect("should reap failed child");
+                self.finish_logs();
+                let diagnostic = self.diagnostics();
                 assert!(
                     diagnostic.contains(expected),
                     "should explain startup failure: {diagnostic}"
@@ -244,14 +402,9 @@ impl ServerFixture {
             "should keep serving the failure router"
         );
         child.kill().expect("should stop production child");
-        let output = child
-            .wait_with_output()
-            .expect("should collect startup diagnostics");
-        let diagnostic = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        child.wait().expect("should reap production child");
+        self.finish_logs();
+        let diagnostic = self.diagnostics();
         assert!(
             diagnostic.contains(expected),
             "should explain startup failure: {diagnostic}"
@@ -272,17 +425,10 @@ impl ServerFixture {
     /// Liveness stays `200` after a caught initialization failure, so only
     /// readiness shows that initialization succeeded.
     fn wait_ready(&mut self) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
+        let mut retries = 0;
         loop {
-            if let Ok(response) = self.get("/ready") {
-                assert!(
-                    response.starts_with("HTTP/1.1 200"),
-                    "should become ready only after successful initialization: {response}"
-                );
-                return self
-                    .get("/health")
-                    .expect("should answer liveness once ready");
-            }
             let status = self
                 .child
                 .as_mut()
@@ -290,28 +436,77 @@ impl ServerFixture {
                 .try_wait()
                 .expect("should poll child");
             let diagnostic = if status.is_some() {
-                let output = self
-                    .child
+                self.child
                     .take()
                     .expect("should own failed child")
-                    .wait_with_output()
-                    .expect("should collect startup diagnostics");
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
+                    .wait()
+                    .expect("should reap failed child");
+                self.finish_logs();
+                self.diagnostics()
             } else {
                 String::new()
             };
+            if status.is_some()
+                && diagnostic.contains(BIND_IN_USE)
+                && retries < 4
+                && Instant::now() < deadline
+            {
+                retries += 1;
+                assert_no_secrets(&diagnostic);
+                // The failed child's readers have been joined above. Clear
+                // its output before any reader for the next attempt can run.
+                for output in &self.logs {
+                    output
+                        .lock()
+                        .expect("should reset failed-attempt diagnostics")
+                        .clear();
+                }
+                let reservation = reserve_port();
+                self.addr = reservation.local_addr().expect("should read retry address");
+                drop(reservation);
+                self.child = Some(
+                    self.command
+                        .as_mut()
+                        .expect("should retain startup command")
+                        .env("EDGEZERO__ADAPTER__PORT", self.addr.port().to_string())
+                        .spawn()
+                        .expect("should retry port collision"),
+                );
+                self.capture_child_logs();
+                continue;
+            }
             assert!(
                 status.is_none(),
                 "should keep running after valid prepared-store initialization: {diagnostic}"
             );
             assert!(
                 Instant::now() < deadline,
-                "should become ready within the test bound"
+                "should observe child diagnostic {READY_EVENT:?} and HTTP readiness within the test bound: address={} attempt={} elapsed={:?}; {}",
+                self.addr,
+                retries + 1,
+                started.elapsed(),
+                self.diagnostics()
             );
+            // Readiness belongs to this child, not whichever process won the port.
+            if self.diagnostics().contains(READY_EVENT)
+                && let Ok(response) = self.get("/ready")
+            {
+                assert!(
+                    response.starts_with("HTTP/1.1 200"),
+                    "should become ready only after successful initialization: {response}"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "should observe child diagnostic {READY_EVENT:?} and HTTP readiness within the test bound: address={} attempt={} elapsed={:?}; {}",
+                    self.addr,
+                    retries + 1,
+                    started.elapsed(),
+                    self.diagnostics()
+                );
+                return self
+                    .get("/health")
+                    .expect("should answer liveness once ready");
+            }
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -320,14 +515,9 @@ impl ServerFixture {
     fn stop_and_assert_no_secret_logs(&mut self) {
         let mut child = self.child.take().expect("should own running child");
         child.kill().expect("should stop the running server");
-        let output = child
-            .wait_with_output()
-            .expect("should collect running server output");
-        assert_no_secrets(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        child.wait().expect("should reap running server");
+        self.finish_logs();
+        assert_no_secrets(&self.diagnostics());
     }
 
     fn get(&self, path: &str) -> std::io::Result<String> {
@@ -373,8 +563,121 @@ impl Drop for ServerFixture {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.finish_logs();
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn capture_log(
+    mut reader: impl std::io::Read + Send + 'static,
+    output: Arc<Mutex<Vec<u8>>>,
+) -> thread::JoinHandle<std::io::Result<()>> {
+    thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        loop {
+            let length = reader.read(&mut buffer)?;
+            if length == 0 {
+                return Ok(());
+            }
+            output
+                .lock()
+                .expect("should append captured child log")
+                .extend_from_slice(&buffer[..length]);
+        }
+    })
+}
+
+fn storage_envelope(storage: serde_json::Value) -> String {
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(ENVELOPE).expect("should decode fixture envelope");
+    let mut data = envelope["data"].take();
+    data["ec"]["storage"] = storage;
+    serde_json::to_string(&BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned()))
+        .expect("should encode existing envelope format")
+}
+
+#[test]
+fn obsolete_ec_environment_does_not_select_or_override_declared_storage() {
+    let configured = storage_envelope(json!({"provider":"records","store":"trusted_server_kv"}));
+    for envelope in [ENVELOPE, configured.as_str()] {
+        let mut server = ServerFixture::new(Some(envelope));
+        server.spawn_inputs(false, false, None, Some("true"));
+        server.wait_ready();
+        server.stop_and_assert_no_secret_logs();
+    }
+}
+
+#[test]
+fn unsupported_ec_storage_serves_the_failure_router_and_uncompiled_providers_fail_before_listen() {
+    // EC storage the application rejects follows the shared startup-failure
+    // contract; only provider preparation, which EdgeZero runs before the
+    // initializer, stops the process before it listens.
+    let mut server = ServerFixture::new(Some(&storage_envelope(
+        json!({"provider":"fastly","store":"exact-binding"}),
+    )));
+    server.spawn(false, false);
+    server.assert_serves_failure_router("unsupported by the selected serving runtime");
+
+    let configured = storage_envelope(json!({"provider":"records","store":"trusted_server_kv"}));
+    let mut server = ServerFixture::new(Some(&configured));
+    server.spawn(false, false);
+    server.wait_ready();
+    server.stop_and_assert_no_secret_logs();
+
+    let mut server = ServerFixture::new(Some(&storage_envelope(
+        json!({"provider":"records","store":"undeclared-identity"}),
+    )));
+    server.spawn(false, false);
+    server.assert_serves_failure_router("configured EC record store is not prepared");
+
+    for binding in [
+        (!cfg!(feature="aws-dynamodb-ec")).then(|| json!({"provider":"aws-dynamodb-records","region":"us-east-1","table":"example-identity","namespace":"fixture"})),
+        (!cfg!(feature="celld-ec")).then(|| json!({"provider":"celld-records","endpoint":"http://127.0.0.1:7780","store":"identity","access":{"mode":"trusted-network"}})),
+    ].into_iter().flatten() {
+        let mut server = ServerFixture::new(Some(&configured));
+        server.record_binding(binding);
+        server.spawn(false, false);
+        server.assert_failed_before_listen("provider not compiled");
+    }
+}
+
+#[cfg(feature = "celld-ec")]
+#[test]
+fn selected_celld_captures_only_its_explicit_bootstrap_reference_before_network() {
+    let mut server = ServerFixture::new(Some(&storage_envelope(
+        json!({"provider":"records","store":"trusted_server_kv"}),
+    )));
+    server.record_binding(json!({"provider":"celld-records","endpoint":"https://127.0.0.1:7780","store":"identity","access":{"mode":"authenticated","token_env":"FIXTURE_MISSING_CELLD_TOKEN"}}));
+    server.spawn(false, false);
+    server.assert_failed_before_listen("celld token: configured value absent");
+}
+
+#[test]
+fn local_records_require_data_dir_even_without_identity_storage() {
+    // ENVELOPE deliberately omits ec.storage: declarations prepare before app config loads.
+    let mut server = ServerFixture::new(Some(ENVELOPE));
+    server.child = Some(
+        Command::new(env!("CARGO_BIN_EXE_trusted-server-axum"))
+            .env_clear()
+            .env("EDGEZERO__LOGGING__LEVEL", "info")
+            .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
+            .env("EDGEZERO__ADAPTER__PORT", server.addr.port().to_string())
+            .env("EDGEZERO__ADAPTER__CONFIG_DIR", &server.root)
+            .env("EDGEZERO__SECRETS__PROXY_KEY", PROXY_SECRET)
+            .env("EDGEZERO__SECRETS__ADMIN_KEY", ADMIN_PASSWORD)
+            .env("EDGEZERO__SECRETS__EC_KEY", EC_PASSPHRASE)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("should spawn native startup without a data directory"),
+    );
+    server.capture_child_logs();
+    server.assert_failed_before_listen("DATA_DIR: required for declared stores");
+
+    // The same no-identity config starts once its local provider has a writable root.
+    server.spawn(false, false);
+    server.wait_ready();
+    server.stop_and_assert_no_secret_logs();
 }
 
 #[test]
@@ -585,10 +888,20 @@ fn managed_geo_is_partial_immutable_per_request_and_withheld_from_auth_errors() 
 #[test]
 #[cfg(feature = "geo-cloudfront")]
 fn admitted_body_error_keeps_managed_geo_without_losing_framework_status() {
-    let mut server = ServerFixture::new(Some(ENVELOPE));
+    // A turned-off `/auction` answers 404 before it reads the body, so the
+    // payload limit needs the auction on.
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(ENVELOPE).expect("should decode fixture envelope");
+    let mut data = envelope["data"].take();
+    data["auction"] = json!({"enabled": true});
+    let envelope =
+        serde_json::to_string(&BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned()))
+            .expect("should encode existing envelope format");
+    let mut server = ServerFixture::new(Some(&envelope));
     server.spawn_configured(false, false, Some(GEO_PROFILE));
     server.wait_ready();
     let client = reqwest::blocking::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .expect("should create local fixture client");
@@ -711,6 +1024,7 @@ mod managed_geo_consumers {
     use reqwest::blocking::Client;
     use serde_json::{Value, json};
     use tokio::sync::oneshot;
+    use trusted_server_core::test_support::geo_consent;
 
     struct CapturedRequest {
         path: String,
@@ -786,7 +1100,10 @@ mod managed_geo_consumers {
                 let _ = stop.send(());
             }
             if let Some(worker) = self.worker.take() {
-                worker.join().expect("should stop local capture runtime");
+                let result = worker.join();
+                if !thread::panicking() {
+                    assert!(result.is_ok(), "should stop local capture runtime");
+                }
             }
         }
     }
@@ -909,6 +1226,106 @@ mod managed_geo_consumers {
     }
 
     #[test]
+    fn geo_consent_runtime_axum() {
+        let upstream = LocalUpstream::start();
+        let mut accepted = ServerFixture::new(Some(&envelope(&upstream)));
+        accepted.spawn_configured(false, false, Some(GEO_PROFILE));
+        accepted.wait_ready();
+        let mut untrusted = ServerFixture::new(Some(&envelope(&upstream)));
+        untrusted.spawn_configured(
+            false,
+            false,
+            Some(&GEO_PROFILE.replace("127.0.0.1/32", "192.0.2.1/32")),
+        );
+        untrusted.wait_ready();
+        let mut unselected = ServerFixture::new(Some(&envelope(&upstream)));
+        unselected.spawn_configured(false, false, Some("version = 1\n[geo]\nprovider = 'off'"));
+        unselected.wait_ready();
+        let client = client();
+        for &location in geo_consent::LOCATIONS.iter() {
+            // A synchronous provider cannot time out. ProviderFailure is an
+            // injected managed-outcome case in geo_conformance, not a runtime
+            // failure a header-only CloudFront provider can produce.
+            if location.source == geo_consent::Source::Error {
+                continue;
+            }
+            let server = match location.source {
+                geo_consent::Source::Untrusted => &untrusted,
+                geo_consent::Source::Unselected => &unselected,
+                _ => &accepted,
+            };
+            for signal in [
+                geo_consent::Signal::None,
+                geo_consent::Signal::Purpose1,
+                geo_consent::Signal::Denied,
+            ] {
+                let exchange = geo_consent::Exchange {
+                    location,
+                    signal,
+                    kind: geo_consent::Kind::Auction,
+                    ec: None,
+                };
+                let (method, path) = exchange.target();
+                let mut request = client.request(method, format!("http://{}{path}", server.addr));
+                for (name, value) in exchange.headers() {
+                    request = request.header(name, value);
+                }
+                request = request.body(exchange.body());
+                if let Some(country) = location.country {
+                    request = request.header("cloudfront-viewer-country", country);
+                }
+                if let Some(region) = location.region {
+                    request = request.header("cloudfront-viewer-country-region", region);
+                }
+                let response = request.send().unwrap_or_else(|error| {
+                    panic!(
+                        "should send real process auction request for {} {signal:?}: {error}",
+                        location.name
+                    )
+                });
+                assert_eq!(
+                    response.status(),
+                    reqwest::StatusCode::OK,
+                    "should accept {} {signal:?}",
+                    location.name
+                );
+                let response_status = response.status();
+                let headers = response.headers().clone();
+                let body: Value = response
+                    .json()
+                    .expect("should consume real process auction response");
+                let mut bids = Vec::new();
+                if exchange.expects_dispatch() {
+                    assert_bid(&body);
+                    let captured = upstream.receive();
+                    assert_eq!(
+                        captured.path, "/bid",
+                        "should capture actual bidder dispatch"
+                    );
+                    bids.push(
+                        serde_json::from_slice(&captured.body)
+                            .expect("should capture process OpenRTB"),
+                    );
+                } else {
+                    assert_denied(&body, &upstream);
+                }
+                geo_consent::verify_auction(
+                    &exchange,
+                    &geo_consent::Observed {
+                        status: response_status,
+                        headers,
+                        bids,
+                    },
+                    true,
+                );
+            }
+        }
+        for server in [&mut accepted, &mut untrusted, &mut unselected] {
+            server.stop_and_assert_no_secret_logs();
+        }
+    }
+
+    #[test]
     fn protected_origin_credential_is_stripped_before_publisher_forwarding() {
         let upstream = LocalUpstream::start();
         let mut server = ServerFixture::new(Some(&envelope(&upstream)));
@@ -1028,7 +1445,11 @@ mod managed_geo_consumers {
 fn handwritten_store_metadata_matches_the_manifest() {
     let manifest = include_str!("../../../edgezero.toml");
     let stores = TrustedServerApp::stores();
-    for (kind, metadata) in [("config", stores.config), ("secrets", stores.secrets)] {
+    for (kind, metadata) in [
+        ("config", stores.config),
+        ("secrets", stores.secrets),
+        ("kv", stores.kv),
+    ] {
         let StoreMetadata { default, ids } =
             metadata.expect("should declare required native store");
         let section = manifest
@@ -1048,6 +1469,28 @@ fn handwritten_store_metadata_matches_the_manifest() {
                 .filter_map(|(index, part)| (index % 2 == 1).then_some(part))
                 .collect()
         };
+        if kind == "kv" {
+            // The manifest declares every adapter's KV stores: Fastly and Spin's
+            // generic runtime store and the EC record store. Axum declares only
+            // the record store, so each of its KV IDs must be one the manifest
+            // declares.
+            let manifest_ids = quoted_values("ids");
+            assert!(
+                manifest_ids.contains(&default),
+                "should default to a KV store the manifest declares"
+            );
+            let undeclared: Vec<&str> = ids
+                .iter()
+                .copied()
+                .filter(|id| !manifest_ids.contains(id))
+                .collect();
+            assert_eq!(
+                undeclared,
+                Vec::<&str>::new(),
+                "should declare only KV stores the manifest declares"
+            );
+            continue;
+        }
         assert_eq!(
             quoted_values("default"),
             vec![default],
@@ -1069,7 +1512,4 @@ fn handwritten_store_metadata_matches_the_manifest() {
         DEFAULT_SECRET_STORE_ID,
         "should default to the core secret store id"
     );
-    assert!(stores.kv.is_none(), "should not prepare unused generic KV");
-    // The portable manifest may declare KV for other adapters. Native startup
-    // selects only its handwritten config/secret metadata above.
 }
