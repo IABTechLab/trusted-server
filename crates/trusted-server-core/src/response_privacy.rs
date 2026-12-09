@@ -13,7 +13,8 @@ use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, 
 
 use crate::cache_policy::{
     CacheControlPolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
-    is_edge_cache_header_name, remove_edge_cache_headers,
+    cache_control_headers_forbid_shared_storage, is_edge_cache_header_name,
+    remove_edge_cache_headers,
 };
 use crate::settings::Settings;
 
@@ -108,7 +109,7 @@ fn cache_control_is_private_or_no_store(response: &Response) -> bool {
 
 /// Returns whether `Cache-Control` prohibits storage by shared caches.
 pub(crate) fn cache_control_forbids_shared_storage(headers: &HeaderMap) -> bool {
-    cache_control_headers_are_private_or_no_store(headers)
+    cache_control_headers_forbid_shared_storage(headers)
 }
 
 fn has_generated_inactive_ad_stack_browser_cache_policy(response: &Response) -> bool {
@@ -198,7 +199,8 @@ pub fn enforce_uncacheable_cache_privacy(response: &mut Response) {
 /// must never be shared-cached, or a shared cache could replay one user's
 /// `Set-Cookie` to others.
 ///
-/// Origin `private`/`no-store` policies remain unchanged, but the generated
+/// Whole-response origin `private`/`no-store` policies remain unchanged.
+/// Field-qualified `private` is insufficient for cookie privacy. The generated
 /// inactive-stack browser policy is downgraded to `private, max-age=0`. CDN
 /// cache headers are always stripped so a cookie response cannot retain shared
 /// cacheability.
@@ -245,7 +247,8 @@ enum OperatorHeaderScope {
 /// (`Cache-Control` and runtime edge-cache headers) are skipped so operators
 /// cannot re-enable shared caching for per-user payloads. After the operator
 /// headers are applied the cookie-privacy downgrade runs once more, so a
-/// configured `Set-Cookie` combined with public edge-cache headers cannot
+/// configured `Set-Cookie` is appended once without replacing existing cookies.
+/// A configured cookie combined with public edge-cache headers cannot
 /// produce a shared-cacheable cookie-bearing response.
 ///
 /// The entries [`warn_skipped_operator_response_headers`] reports are skipped
@@ -274,7 +277,9 @@ fn apply_operator_response_headers(
 ) {
     enforce_set_cookie_cache_privacy(response);
 
-    let response_is_uncacheable = cache_control_forbids_shared_storage(response.headers());
+    // Preserve field-level origin privacy too: operator overrides must not
+    // remove restrictions even when they allow storage of the remaining fields.
+    let response_is_uncacheable = cache_control_is_private_or_no_store(response);
     enforce_uncacheable_cache_privacy(response);
 
     // Representation and cookie provenance settle before identity finalization.
@@ -299,7 +304,18 @@ fn apply_operator_response_headers(
         {
             continue;
         }
-        response.headers_mut().insert(name, value);
+        if name == header::SET_COOKIE {
+            if !response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|existing| existing == value)
+            {
+                response.headers_mut().append(name, value);
+            }
+        } else {
+            response.headers_mut().insert(name, value);
+        }
     }
 
     enforce_uncacheable_cache_privacy(response);
@@ -430,6 +446,29 @@ mod tests {
             response.headers()[header::CACHE_CONTROL],
             "private, max-age=0",
             "should retain cookie cache privacy after the cookie is filtered"
+        );
+    }
+
+    #[test]
+    fn configured_cookie_preserves_existing_cookies_without_duplicates() {
+        let settings =
+            settings_with_response_headers(&[("set-cookie", "operator=present; Path=/")]);
+        let mut response = response_builder()
+            .header(header::SET_COOKIE, "ts-ec=held; Path=/")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build cookie response");
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().expect("should encode cookie"))
+            .collect();
+        assert_eq!(
+            cookies,
+            ["ts-ec=held; Path=/", "operator=present; Path=/"],
+            "should preserve both cookies exactly once across repeated finalization"
         );
     }
 
@@ -572,7 +611,9 @@ mod tests {
             ("public, x=\"private, no-store\"", false),
             (r#"public, x="private\", no-store", max-age=60"#, false),
             (r#"public, x="private\\", no-store"#, true),
-            ("Private=\"set-cookie\", max-age=60", true),
+            ("Private=\"set-cookie\", max-age=60", false),
+            ("private=\"X-Reader-Hint, no-store\", max-age=60", false),
+            ("Private, max-age=60", true),
             ("No-Store", true),
         ] {
             let response = response_builder()
@@ -766,6 +807,62 @@ mod tests {
             !response.headers().contains_key("surrogate-control"),
             "cookie privacy downgrade should strip edge-cache headers"
         );
+    }
+
+    #[test]
+    fn preserves_field_qualified_private_against_operator_cache_headers_without_cookie() {
+        let mut settings = settings_with_response_headers(&[
+            ("cache-control", "public, max-age=3600"),
+            ("x-operator", "present"),
+        ]);
+        for name in EDGE_CACHE_HEADER_NAMES {
+            settings
+                .response_headers
+                .insert((*name).to_string(), "max-age=3600".to_string());
+        }
+        let origin_policy = "max-age=600, private=\"X-Reader-Hint\"";
+        let mut response = response_builder()
+            .header(header::CACHE_CONTROL, origin_policy)
+            .header("x-reader-hint", "reader-specific")
+            .header(header::ETAG, "\"origin\"")
+            .header("surrogate-control", "max-age=600")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build cookieless origin response");
+
+        for _ in 0..2 {
+            apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                origin_policy,
+                "should preserve the origin's field-level privacy across operator passes"
+            );
+            for name in EDGE_CACHE_HEADER_NAMES {
+                assert!(
+                    !response.headers().contains_key(*name),
+                    "should prevent shared-cache overrides through {name}"
+                );
+            }
+            assert_eq!(
+                response.headers()["x-reader-hint"],
+                "reader-specific",
+                "should retain the field protected by the origin policy"
+            );
+            assert_eq!(
+                response.headers()[header::ETAG],
+                "\"origin\"",
+                "should retain origin revalidation metadata"
+            );
+            assert_eq!(
+                response.headers()["x-operator"],
+                "present",
+                "should still apply unrelated operator headers"
+            );
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "should exercise the cookieless operator guard"
+            );
+        }
     }
 
     #[test]

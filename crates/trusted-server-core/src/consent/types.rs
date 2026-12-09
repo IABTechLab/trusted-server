@@ -25,14 +25,15 @@ use core::fmt;
 ///
 /// | Field | Source | Standard |
 /// |---|---|---|
-/// | [`raw_tc_string`](Self::raw_tc_string) | `euconsent-v2` cookie | IAB TCF v2 |
+/// | [`raw_tc_string`](Self::raw_tc_string) | `euconsent-v2` cookie, else `__Host-ts-tcf` | IAB TCF v2 |
 /// | [`raw_gpp_string`](Self::raw_gpp_string) | `__gpp` cookie | IAB GPP |
 /// | [`raw_gpp_sid`](Self::raw_gpp_sid) | `__gpp_sid` cookie | IAB GPP |
 /// | [`raw_us_privacy`](Self::raw_us_privacy) | `us_privacy` cookie | IAB US Privacy (CCPA) |
 /// | [`gpc`](Self::gpc) | `Sec-GPC` header | Global Privacy Control |
 #[derive(Debug, Clone, Default)]
 pub struct RawConsentSignals {
-    /// TCF v2 consent string from the `euconsent-v2` cookie.
+    /// TCF v2 consent string from the `euconsent-v2` cookie, falling back to
+    /// the Sourcepoint `__Host-ts-tcf` mirror.
     pub raw_tc_string: Option<String>,
     /// GPP consent string from the `__gpp` cookie.
     pub raw_gpp_string: Option<String>,
@@ -107,15 +108,30 @@ impl fmt::Display for RawConsentSignals {
 /// [`super::build_consent_context`].
 #[derive(Debug, Clone, Default)]
 pub struct ConsentContext {
-    /// Raw TC String from `euconsent-v2` cookie, passed as-is in `user.consent`.
+    /// Raw TC String from the `euconsent-v2` cookie or the Sourcepoint
+    /// `__Host-ts-tcf` mirror, passed as-is in `user.consent`.
     pub raw_tc_string: Option<String>,
     /// Raw GPP string from `__gpp` cookie, passed as-is in `regs.gpp`.
     pub raw_gpp_string: Option<String>,
-    /// GPP section IDs derived from decoded `__gpp` data.
+    /// Applicable GPP section IDs declared by the CMP (`__gpp_sid` cookie).
     ///
-    /// The `__gpp_sid` cookie is treated as a transport hint and validated
-    /// against decoded section IDs when both are present.
-    pub gpp_section_ids: Option<Vec<u16>>,
+    /// Preserves CMP sentinel values (`[-1]` = no section applies, `[0]` =
+    /// undetermined) verbatim so downstream consumers can distinguish an
+    /// explicit CMP list from header-derived fallback.
+    pub applicable_sections: Option<Vec<i32>>,
+    /// Effective GPP section IDs forwarded in `regs.gpp_sid` and `regs.ext.gpp_sid`.
+    ///
+    /// Derived from [`applicable_sections`](Self::applicable_sections) when
+    /// explicit (`[-1]` or positive section IDs, with stray sentinels dropped),
+    /// falling back to decoded `__gpp` header section IDs when absent or `[0]`.
+    /// When no header is available (`__gpp` absent or undecodable, or proxy
+    /// mode), `[0]` and other sentinel-only lists resolve to `None`, as an
+    /// absent `__gpp_sid` does: the `0` stub value names no section.
+    ///
+    /// Non-APS `OpenRTB` builders omit this list (and `regs.gpp`) when
+    /// `regs.gdpr = 1` outside a US-state jurisdiction but the list excludes
+    /// EU TCF section 2.
+    pub gpp_section_ids: Option<Vec<i32>>,
     /// Raw US Privacy string from `us_privacy` cookie.
     pub raw_us_privacy: Option<String>,
     /// Raw Google Additional Consent (AC) string.
@@ -154,6 +170,7 @@ impl ConsentContext {
     pub fn is_empty(&self) -> bool {
         self.raw_tc_string.is_none()
             && self.raw_gpp_string.is_none()
+            && self.applicable_sections.is_none()
             && self.gpp_section_ids.is_none()
             && self.raw_us_privacy.is_none()
             && self.raw_ac_string.is_none()
@@ -170,7 +187,8 @@ impl ConsentContext {
 
 /// Decoded TCF v2.x consent data.
 ///
-/// Extracted from either a standalone TC String (`euconsent-v2` cookie)
+/// Extracted from either a standalone TC String (`euconsent-v2` cookie or
+/// the Sourcepoint `__Host-ts-tcf` mirror)
 /// or from the EU TCF v2.2 section within a GPP string.
 ///
 /// Only the core segment (segment type 0) is decoded. Publisher restrictions,
@@ -571,6 +589,18 @@ mod tests {
             ..Default::default()
         };
         assert!(!ctx.is_empty(), "should not be empty with gpc=true");
+    }
+
+    #[test]
+    fn consent_context_not_empty_with_applicable_sections() {
+        let ctx = ConsentContext {
+            applicable_sections: Some(vec![-1]),
+            ..Default::default()
+        };
+        assert!(
+            !ctx.is_empty(),
+            "should not be empty with applicable_sections present"
+        );
     }
 
     #[test]
