@@ -300,6 +300,7 @@ mod tests {
             pull_sync_rate_limit: 100,
             ts_pull_token: Some(Redacted::new("example-pull-token".to_owned())),
             mirror_enabled: false,
+            uid_lifetime_days: None,
         }];
         settings
     }

@@ -16,7 +16,7 @@ use crate::ec::batch_sync::{answer_batch_sync_locally, handle_batch_sync};
 use crate::ec::consent::ec_consent_withdrawn;
 use crate::ec::device::DeviceSignals;
 use crate::ec::eid_types::UnixSeconds;
-use crate::ec::finalize::{FinalizeRequest, ec_finalize_response};
+use crate::ec::finalize::{FinalizeRequest, ec_finalize_response_with_document};
 use crate::ec::identify::{answer_identify_locally, cors_preflight_identify, handle_identify};
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::kv_backend::EcKvStore;
@@ -114,7 +114,8 @@ impl IdentityApp {
             graph: self.identity_graph(),
             creation_allowed,
             eids_cookie: cookie_value_all_fields(request, COOKIE_TS_EIDS).map(str::to_owned),
-            sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request),
+            sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request)
+                .with_consent_hash_format(self.consent_hash_format),
         })
     }
 
@@ -212,7 +213,7 @@ impl IdentityApp {
         .then(checked_current_timestamp)
         .flatten()
         .map(UnixSeconds::new);
-        let mirror = ec_finalize_response(
+        let mirror = ec_finalize_response_with_document(
             &self.settings,
             context,
             graph.as_ref(),
@@ -223,6 +224,7 @@ impl IdentityApp {
                 now,
             },
             response,
+            document && !ec_route,
         )
         .await;
         if !eligible {

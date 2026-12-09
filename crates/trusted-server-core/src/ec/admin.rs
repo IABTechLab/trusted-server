@@ -515,7 +515,7 @@ struct AdminEidsResponse {
     parse_error: Option<String>,
     /// Whether the configured `SharedID` cookie was present on the request.
     sharedid_present: bool,
-    /// Whether the request carried `_pubcid_optout`, which keeps the
+    /// Whether the request carried either `SharedID` opt-out marker, which keeps the
     /// `SharedID` out of the ingestion preview.
     sharedid_opted_out: bool,
     /// Number of partners configured in the registry.
@@ -564,7 +564,7 @@ enum DroppedEidReason {
 /// Echoes the request's `ts-eids` cookie and the `SharedID` cookie named
 /// `sharedid_cookie`: the parsed EID list plus a preview of what cookie
 /// ingestion would write into the EC entry's `ids` map given the configured
-/// partner registry. A `_pubcid_optout` cookie keeps the `SharedID` out of
+/// partner registry. Either `_pubcid_optout` or `_pbjs_id_optout` keeps the `SharedID` out of
 /// the preview. Pure request inspection — no KV access — so it works on
 /// every adapter.
 ///
@@ -704,6 +704,7 @@ mod tests {
             openrtb_atype: EcPartner::default_openrtb_atype(),
             bidstream_enabled,
             mirror_enabled: false,
+            uid_lifetime_days: None,
             api_token: Some(Redacted::new(format!("test-token-{source_domain:-<32}"))),
             batch_rate_limit: EcPartner::default_batch_rate_limit(),
             pull_sync_enabled: false,
