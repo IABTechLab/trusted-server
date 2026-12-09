@@ -67,19 +67,35 @@ The local manifest provides public development-only values for the starter
 config's three secret references. Do not reuse them outside local development.
 The server will be available at `http://localhost:7676`.
 
-### Option B — Axum dev server
+### Option B — Axum server
 
 No Fastly account, CLI, or Viceroy needed. Runs natively on your machine.
 
-The Axum adapter reads the pushed config envelope from a local config
-directory and its secret values from environment variables. It validates both
-before it listens and exits with status 1 if either is missing or invalid. It
-does **not** auto-load `.env` files, so export the variables into your shell
-before starting the server.
+The Axum server reads its config envelope from a local config-store file in
+`EDGEZERO__ADAPTER__CONFIG_DIR` and its secrets from `EDGEZERO__SECRETS__*`
+variables. It does **not** auto-load `.env` files, so export the variables into
+your shell before starting the server.
+
+The local record store is declared at boot even when `ec.storage` is omitted.
+`EDGEZERO__ADAPTER__DATA_DIR` must therefore name a writable directory for local
+starts, including a deployment without identity storage. Store preparation runs
+before the application config is loaded. Remote-only store bindings do not
+require a local data directory.
+
+Copy `trusted-server.example.toml` to `trusted-server.toml`. In the copied
+file, add `provider` to the existing storage table:
+
+```toml
+[ec.storage]
+provider = "records"
+store = "trusted_server_kv"
+```
+
+The starter's default provider is Fastly-only. Set the native provider explicitly
+in TOML: environment overlays can replace existing keys but cannot add one.
 
 ```bash
-# Create the local app config and apply the non-secret development overlay.
-cp trusted-server.example.toml trusted-server.toml
+# Apply the non-secret development overlay.
 set -a && source .env.dev && set +a
 # Axum listens on 8787, not the Viceroy port in .env.dev.
 export TRUSTED_SERVER__PUBLISHER__PUBLIC_ORIGIN=http://localhost:8787
@@ -89,8 +105,9 @@ unset EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME
 unset EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__KEY
 
 # Write the local config envelope to .edgezero/ and point the server at it.
-ts config push --adapter axum --local --yes
+ts config push --adapter axum --local --manifest "$PWD/edgezero.toml" --yes
 export EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero"
+export EDGEZERO__ADAPTER__DATA_DIR="$PWD/.edgezero"
 
 # Populate the three secret references from the starter config for this shell.
 # Use stable values only if you need existing proxy URLs or EC IDs to remain valid.
@@ -98,21 +115,48 @@ export EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET="$(openssl rand -base64 32)"
 export EDGEZERO__SECRETS__EC_PASSPHRASE="$(openssl rand -base64 32)"
 export EDGEZERO__SECRETS__HANDLER_PASSWORD="$(openssl rand -base64 32)"
 
-# Build and start the dev server in the same shell.
-cargo run -p trusted-server-adapter-axum
+# Build and start the server using the same manifest, even if the shell
+# inherited a different EDGEZERO_MANIFEST.
+EDGEZERO_MANIFEST="$PWD/edgezero.toml" ts serve --adapter axum
 ```
 
+`ts serve --adapter axum` runs the serve command in the selected `edgezero.toml`
+with the exported environment. The repository manifest runs
+`cargo run -p trusted-server-adapter-axum`, which is also a supported equivalent
+in this shell. Serve does not push config, set the prepared-store directories,
+load `.env` files, or generate secrets; the preceding steps supply those inputs.
+
+For a custom manifest, use the same absolute file for both selectors:
+`ts config push --adapter axum --local --manifest "$manifest"` and
+`EDGEZERO_MANIFEST="$manifest" ts serve --adapter axum`. Set
+`EDGEZERO__ADAPTER__CONFIG_DIR` to the `.edgezero` directory beside that manifest,
+and `EDGEZERO__ADAPTER__DATA_DIR` to an existing writable directory. Push's
+`--manifest` does not set serve's selection; serve honors `EDGEZERO_MANIFEST`
+before discovering a manifest from its working directory.
+
 The server will be available at `http://localhost:8787`. To use a different port,
-set `EDGEZERO__ADAPTER__PORT=<port>` before `cargo run` and set
+set `EDGEZERO__ADAPTER__PORT=<port>` before `ts serve` and set
 `TRUSTED_SERVER__PUBLISHER__PUBLIC_ORIGIN=http://localhost:<port>` before
 `ts config push` so rewritten creative URLs use the same listener.
 
-**Environment variable conventions used by the Axum adapter:**
+Each secret variable is `EDGEZERO__SECRETS__` followed by the uppercased secret
+reference name from `trusted-server.toml`: `handler_password`,
+`publisher_proxy_secret` and `ec_passphrase` in the starter config. Startup
+reads only the references the config uses. If one is missing, the process
+listens with the failure router, answers `/ready` and ordinary supported routes with `503`,
+and logs the config field of the missing secret. Restart the process to pick
+up a changed config or secret.
 
 | Purpose            | Variable                        | Example                                          |
 | ------------------ | ------------------------------- | ------------------------------------------------ |
 | Config directory   | `EDGEZERO__ADAPTER__CONFIG_DIR` | `EDGEZERO__ADAPTER__CONFIG_DIR="$PWD/.edgezero"` |
 | Secret store value | `EDGEZERO__SECRETS__{KEY}`      | `EDGEZERO__SECRETS__EC_PASSPHRASE=…`             |
+
+`TRUSTED_SERVER__*` app-setting overrides are applied by `ts config push` when
+it builds the envelope. The running server does not apply these overrides.
+The separate native Geo boot input,
+`TRUSTED_SERVER__NATIVE_GEO_PROFILE_FILE`, selects a protected source profile;
+see [Optional protected native Geo](./native-rc-demo#optional-protected-native-geo).
 
 `EDGEZERO__ADAPTER__CONFIG_DIR` must be an existing absolute directory. The
 server reads `local-config-trusted_server_config.json` from it, the file
@@ -132,14 +176,19 @@ exports ephemeral secret values only into the current shell; do not put secret
 values in the TOML config, the pushed config, or a source-controlled environment
 file.
 
-> **Dev server limitations:** The Axum adapter does not support KV store,
-> geo lookup, config/secret-store writes, or admin key-management routes.
-> See [Architecture](/guide/architecture) for the full list.
+> **Axum capabilities:** The shared identity app uses EdgeZero's prepared record
+> service; the local provider stores records in `EDGEZERO__ADAPTER__DATA_DIR`.
+> Native Geo is Off by default; protected CloudFront Geo requires an explicit
+> feature and trusted boot configuration as described in the native startup
+> guide. Generic platform KV operations, config/secret-store writes and admin
+> key-management mutations remain unavailable.
+> See [Architecture](/guide/architecture) for the full list, and
+> [Axum production startup](/guide/native-rc-demo) for AWS-backed stores.
 
 ### Build the Project
 
 ```bash
-# Axum dev server (native)
+# Axum server (native)
 cargo build -p trusted-server-adapter-axum
 
 # Fastly adapter (WASM)
