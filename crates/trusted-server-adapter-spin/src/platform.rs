@@ -1,17 +1,26 @@
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+use core::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use bytes::Bytes;
+#[cfg(all(feature = "spin", target_arch = "wasm32"))]
+use edgezero_adapter_spin::config_store::SpinConfigStore;
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 use edgezero_core::config_store::ConfigStoreHandle;
 use edgezero_core::error::EdgeError;
-use edgezero_core::key_value_store::{KvHandle, KvPage, KvStore};
 use error_stack::Report;
 use trusted_server_core::outbound::request_outbound_client;
 use trusted_server_core::platform::{
-    ClientInfo, GeoInfo, KvError, PlatformConfigStore, PlatformError, PlatformGeo, PlatformKvStore,
+    ClientInfo, GeoInfo, PlatformConfigStore, PlatformError, PlatformGeo, PlatformKvStore,
     PlatformSecretStore, RuntimeServices, StoreId, StoreName, UnavailableKvStore,
 };
+
+/// Key-value label that holds the startup app config and the request-time
+/// config, including request-signing metadata.
+///
+/// Spin grants this label to a component without runtime configuration.
+#[cfg(all(feature = "spin", target_arch = "wasm32"))]
+pub(crate) const SPIN_DEFAULT_CONFIG_LABEL: &str = "default";
 
 #[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 const SPIN_VARIABLE_HEX: &[u8; 16] = b"0123456789abcdef";
@@ -20,8 +29,10 @@ const SPIN_VARIABLE_HEX: &[u8; 16] = b"0123456789abcdef";
 // Noop stubs — used when a handle is absent (native CI, missing binding)
 // ---------------------------------------------------------------------------
 
+#[cfg(not(all(feature = "spin", target_arch = "wasm32")))]
 struct NoopConfigStore;
 
+#[cfg(not(all(feature = "spin", target_arch = "wasm32")))]
 #[async_trait::async_trait(?Send)]
 impl PlatformConfigStore for NoopConfigStore {
     fn get(&self, _: &StoreName, _: &str) -> Result<String, Report<PlatformError>> {
@@ -57,20 +68,35 @@ impl PlatformSecretStore for NoopSecretStore {
 }
 
 // ---------------------------------------------------------------------------
-// edgezero handle adapters — injected by edgezero_adapter_spin::run_app
+// edgezero handle adapters
 // ---------------------------------------------------------------------------
+
+// Synchronous platform reads must keep driving suspended WASI imports.
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+fn wait_for_host<F: Future>(future: F) -> F::Output {
+    #[cfg(all(feature = "spin", target_arch = "wasm32"))]
+    {
+        spin_sdk::wit_bindgen::block_on(future)
+    }
+    #[cfg(not(all(feature = "spin", target_arch = "wasm32")))]
+    {
+        futures::executor::block_on(future)
+    }
+}
 
 /// Bridges edgezero's [`ConfigStoreHandle`] to [`PlatformConfigStore`].
 ///
 /// Spin config stores are KV-backed, so reads preserve the requested key
 /// verbatim. Writes are unsupported on current Spin runtime config and return
 /// typed errors.
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 pub(crate) struct ConfigStoreHandleAdapter(pub(crate) ConfigStoreHandle);
 
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 #[async_trait::async_trait(?Send)]
 impl PlatformConfigStore for ConfigStoreHandleAdapter {
     fn get(&self, _store_name: &StoreName, key: &str) -> Result<String, Report<PlatformError>> {
-        futures::executor::block_on(self.0.get(key))
+        wait_for_host(self.0.get(key))
             .map_err(|error| {
                 Report::new(PlatformError::ConfigStore).attach(format!(
                     "config store lookup failed for key `{key}`: {error}"
@@ -152,49 +178,6 @@ fn spin_secret_variable_name(
     Ok(format!("{store_variable}_{key_variable}"))
 }
 
-/// Bridges edgezero's [`KvHandle`] to [`PlatformKvStore`].
-///
-/// Delegates all operations through `KvHandle`'s raw-bytes API. Spin KV has no
-/// native TTL support, so [`put_bytes_with_ttl`](KvStore::put_bytes_with_ttl)
-/// returns `KvError::Unsupported` rather than silently writing a non-expiring
-/// record. `KvHandle` returns `KvError::Validation` for invalid keys, TTLs, or
-/// values before delegating to the backend. Callers of the generic platform KV
-/// interface must handle that capability difference explicitly.
-struct KvHandleAdapter(KvHandle);
-
-#[async_trait::async_trait(?Send)]
-impl KvStore for KvHandleAdapter {
-    async fn get_bytes(&self, key: &str) -> Result<Option<Bytes>, KvError> {
-        self.0.get_bytes(key).await
-    }
-
-    async fn put_bytes(&self, key: &str, value: Bytes) -> Result<(), KvError> {
-        self.0.put_bytes(key, value).await
-    }
-
-    async fn put_bytes_with_ttl(
-        &self,
-        key: &str,
-        value: Bytes,
-        ttl: Duration,
-    ) -> Result<(), KvError> {
-        self.0.put_bytes_with_ttl(key, value, ttl).await
-    }
-
-    async fn delete(&self, key: &str) -> Result<(), KvError> {
-        self.0.delete(key).await
-    }
-
-    async fn list_keys_page(
-        &self,
-        prefix: &str,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<KvPage, KvError> {
-        self.0.list_keys_page(prefix, cursor, limit).await
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SpinSecretStoreAdapter — WASM target + spin feature only
 // ---------------------------------------------------------------------------
@@ -224,7 +207,7 @@ impl PlatformSecretStore for SpinSecretStoreAdapter {
         key: &str,
     ) -> Result<Vec<u8>, Report<PlatformError>> {
         let variable_name = spin_secret_variable_name(store_name, key)?;
-        match futures::executor::block_on(spin_sdk::variables::get(&variable_name)) {
+        match wait_for_host(spin_sdk::variables::get(&variable_name)) {
             Ok(value) => Ok(value.into_bytes()),
             Err(error) => Err(Report::new(PlatformError::SecretStore).attach(format!(
                 "secret lookup failed for key `{key}` as Spin variable `{variable_name}`: {error}"
@@ -249,9 +232,17 @@ impl PlatformSecretStore for SpinSecretStoreAdapter {
 
 /// Construct [`RuntimeServices`] for an incoming Spin request.
 ///
-/// Config and KV are sourced from the `EdgeZero` handles that `run_app` injects
-/// before routing. Secrets are read synchronously from Spin component
-/// variables because Trusted Server's platform secret trait is sync.
+/// Config reads come from the `default` key-value label that startup reads,
+/// whatever store name the caller passes, so request-signing metadata
+/// (`current-kid`, `active-kids` and public JWKs) and any other request-time
+/// config key live there. The host build has no Spin runtime and answers every
+/// config read with an error.
+///
+/// Generic runtime KV is unavailable: every KV operation answers
+/// `KvError::Unavailable`.
+///
+/// Secrets are read synchronously from Spin component variables because
+/// Trusted Server's platform secret trait is sync.
 ///
 /// The outbound client is the one the request context carries, with the proxy
 /// marker turned off, and the clock is the context's monotonic clock.
@@ -266,15 +257,15 @@ pub fn build_runtime_services(
     let client_ip = extract_client_ip(ctx);
     let outbound_client = request_outbound_client(ctx)?;
 
-    let config_store: Arc<dyn PlatformConfigStore> = ctx
-        .config_store_default()
-        .map(|h| Arc::new(ConfigStoreHandleAdapter(h)) as Arc<dyn PlatformConfigStore>)
-        .unwrap_or_else(|| Arc::new(NoopConfigStore));
+    #[cfg(all(feature = "spin", target_arch = "wasm32"))]
+    let config_store: Arc<dyn PlatformConfigStore> =
+        Arc::new(ConfigStoreHandleAdapter(ConfigStoreHandle::new(Arc::new(
+            SpinConfigStore::for_label(SPIN_DEFAULT_CONFIG_LABEL.to_owned()),
+        ))));
+    #[cfg(not(all(feature = "spin", target_arch = "wasm32")))]
+    let config_store: Arc<dyn PlatformConfigStore> = Arc::new(NoopConfigStore);
 
-    let kv_store: Arc<dyn PlatformKvStore> = ctx
-        .kv_store_default()
-        .map(|h| Arc::new(KvHandleAdapter(h)) as Arc<dyn PlatformKvStore>)
-        .unwrap_or_else(|| Arc::new(UnavailableKvStore));
+    let kv_store: Arc<dyn PlatformKvStore> = Arc::new(UnavailableKvStore);
 
     #[cfg(all(feature = "spin", target_arch = "wasm32"))]
     let secret_store: Arc<dyn PlatformSecretStore> = Arc::new(SpinSecretStoreAdapter);

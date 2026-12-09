@@ -1,0 +1,5 @@
+# This overrides the root deny-by-default context for this Dockerfile only.
+# Keep operator input/state/config files out of the deployment-image context.
+# Re-include the file alone: a directory rule would re-include its contents.
+**
+!deploy/runtime/native-aws/entrypoint.sh

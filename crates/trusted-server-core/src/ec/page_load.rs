@@ -1,57 +1,57 @@
 //! The one-KV-write-per-page-load rule, enforced by types.
 //!
-//! A request classified as a top-level document navigation receives a
+//! A request classified as a browser document navigation receives a
 //! [`NavigationPermit`]. Once the final response status is known it becomes a
 //! [`PageLoadWrite`], which [`KvIdentityGraph::commit_page_load`] consumes.
 //! Neither type is `Clone`, so one navigation makes at most one write before
 //! its response.
 //!
-//! Two writes fall outside this rule. [`AfterResponseWrite`], confirmed
+//! Four writes fall outside this rule. [`AfterResponseWrite`], confirmed
 //! alongside the page load's permit, allows one follow-up update after the
 //! response has been sent, carrying only the results of after-response
-//! identity lookups. A consent withdrawal's tombstone is a privacy write on
-//! any request that carries the EC cookie, and takes no permit.
+//! identity lookups. The graph spends it once and makes its one bounded
+//! update under it, so at most one follow-up update lands. A consent
+//! withdrawal's tombstone is a privacy write on any request that carries the
+//! EC cookie, and takes no permit. Auction body EIDs use a separate
+//! conditional update of an existing live row; that operation cannot create
+//! or recover identity and never receives a navigation permit. Partner
+//! identify, which holds no navigation permit, saves a lazily
+//! evaluated `cluster_size` to a live row in one best-effort conditional
+//! write that also renews the row's TTL.
 //!
 //! [`KvIdentityGraph::commit_page_load`]: super::kv::KvIdentityGraph::commit_page_load
 
 use edgezero_core::body::Body as EdgeBody;
-use http::{Method, Request, StatusCode};
+use error_stack::Report;
+use http::{Request, StatusCode};
 
 use super::EcKvSnapshot;
 use super::kv_types::KvEntry;
+use crate::error::TrustedServerError;
+use crate::http_util::is_navigation_request;
 
 /// Issued to a request classified as a page-load navigation.
 #[derive(Debug)]
 pub struct NavigationPermit(());
 
 impl NavigationPermit {
-    /// Returns a permit when `request` is a top-level document navigation:
-    /// `GET`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate`, and no
-    /// `prefetch` token in `Sec-Purpose`.
+    /// Authorizes the single write of an admitted same-origin EC POST.
+    ///
+    /// Called only by the shared EC route after bounded consent validation.
+    pub(crate) fn for_ec_route() -> Self {
+        Self(())
+    }
+
+    /// Returns a permit when `request` is a browser document navigation per
+    /// [`is_navigation_request`]: `Sec-Fetch-Dest: document`, or, without
+    /// Fetch Metadata, an `Accept` header naming `text/html`.
+    ///
+    /// This classifier checks navigation signals independently of method.
     ///
     /// Call once per request, from the publisher-proxy route only.
     #[must_use]
     pub fn classify(request: &Request<EdgeBody>) -> Option<Self> {
-        let headers = request.headers();
-        let header_is = |name: &str, expected: &str| {
-            headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-        };
-        let prefetch = headers
-            .get("sec-purpose")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split([';', ','])
-                    .any(|token| token.trim().eq_ignore_ascii_case("prefetch"))
-            });
-        let navigation = request.method() == Method::GET
-            && header_is("sec-fetch-dest", "document")
-            && header_is("sec-fetch-mode", "navigate")
-            && !prefetch;
-        navigation.then_some(Self(()))
+        is_navigation_request(request).then_some(Self(()))
     }
 
     /// Confirms the permit once the final response status is known.
@@ -115,8 +115,12 @@ impl PageLoadWrite {
 /// response has been sent.
 ///
 /// Issued only by [`NavigationPermit::confirm_with_after_response`] and
-/// consumed by [`KvIdentityGraph::commit_after_response`]. It is not `Clone`,
-/// so a navigation makes at most one follow-up write.
+/// consumed by [`KvIdentityGraph::commit_after_response`], which spends it
+/// before its first read, whether or not a write follows. That call's bounded
+/// update re-reads and re-plans only after a write that lost its CAS and so
+/// wrote nothing, and stops at the first write that lands, so at most one
+/// follow-up write lands. It is not `Clone`, so a navigation makes that call
+/// at most once.
 ///
 /// [`KvIdentityGraph::commit_after_response`]: super::kv::KvIdentityGraph::commit_after_response
 #[derive(Debug)]
@@ -132,6 +136,39 @@ impl AfterResponseWrite {
     pub fn for_test() -> Self {
         Self(())
     }
+}
+
+/// What [`KvIdentityGraph::commit_after_response`] did.
+///
+/// [`KvIdentityGraph::commit_after_response`]: super::kv::KvIdentityGraph::commit_after_response
+#[derive(Debug)]
+#[must_use]
+pub struct AfterResponseCommit<S> {
+    /// `Ok` when the update landed.
+    pub result: Result<(), AfterResponseRejection<S>>,
+    /// The number of attempts that lost their CAS.
+    pub conflicts: u8,
+}
+
+/// Why a follow-up update did not land.
+#[derive(Debug)]
+pub enum AfterResponseRejection<S> {
+    /// The plan for the row as read has nothing to write, for the reason the
+    /// planner gave.
+    Skipped(S),
+    /// The row changed since each read, the retry's included, so the results
+    /// are dropped.
+    Conflict,
+    /// After a lost CAS, the re-read returned the generation that had just
+    /// lost or no row at all, though the lost CAS proves the row exists at a
+    /// newer generation, so the results are dropped without a second write.
+    StaleRead,
+    /// Reading or writing the row failed in the store's conditional update,
+    /// or the row as read could not be parsed. It was not retried.
+    StoreFailed(Report<TrustedServerError>),
+    /// The planned row could not be serialized, or the single guarded write
+    /// of a store without a conditional update failed.
+    WriteFailed(Report<KvWriteError>),
 }
 
 /// KV generation a conditional write expects.
@@ -217,10 +254,18 @@ mod tests {
     }
 
     #[test]
-    fn classify_rejects_missing_fetch_metadata_iframes_and_prefetch() {
+    fn classify_follows_the_shared_navigation_rule() {
+        assert!(
+            NavigationPermit::classify(&request(&[("sec-fetch-dest", "document")])).is_some(),
+            "should permit a document navigation without Sec-Fetch-Mode"
+        );
+        assert!(
+            NavigationPermit::classify(&request(&[("accept", "text/html")])).is_some(),
+            "should fall back to an Accept header naming text/html without Fetch Metadata"
+        );
         assert!(
             NavigationPermit::classify(&request(&[])).is_none(),
-            "should reject without fetch metadata"
+            "should reject without fetch metadata or an HTML Accept header"
         );
         assert!(
             NavigationPermit::classify(&request(&[
@@ -230,11 +275,13 @@ mod tests {
             .is_none(),
             "should reject iframe"
         );
-        let mut prefetch = DOCUMENT.to_vec();
-        prefetch.push(("sec-purpose", "prefetch;prerender"));
         assert!(
-            NavigationPermit::classify(&request(&prefetch)).is_none(),
-            "should reject prefetch"
+            NavigationPermit::classify(&request(&[
+                ("sec-fetch-dest", "image"),
+                ("accept", "text/html")
+            ]))
+            .is_none(),
+            "should prefer Sec-Fetch-Dest over the Accept fallback"
         );
     }
 
