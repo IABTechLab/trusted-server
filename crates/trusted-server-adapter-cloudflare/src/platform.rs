@@ -2,16 +2,12 @@
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use bytes::Bytes;
-use edgezero_core::config_store::ConfigStoreHandle;
 use edgezero_core::error::EdgeError;
-use edgezero_core::key_value_store::{KvHandle, KvPage, KvStore};
 use error_stack::Report;
 use trusted_server_core::outbound::request_outbound_client;
 use trusted_server_core::platform::{
-    ClientInfo, GeoInfo, KvError, PlatformConfigStore, PlatformError, PlatformGeo, PlatformKvStore,
+    ClientInfo, GeoInfo, PlatformConfigStore, PlatformError, PlatformGeo, PlatformKvStore,
     PlatformSecretStore, RuntimeServices, StoreId, StoreName, UnavailableKvStore,
 };
 
@@ -50,91 +46,6 @@ impl PlatformSecretStore for NoopSecretStore {
 
     async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
         Err(Report::new(PlatformError::SecretStore).attach("secret store not available"))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// edgezero handle adapters — no #[cfg] needed; platform-specific store
-// construction is handled by edgezero's run_app before we receive the ctx.
-// ---------------------------------------------------------------------------
-
-/// Bridges edgezero's [`ConfigStoreHandle`] (injected by `run_app` from the
-/// `TRUSTED_SERVER_CONFIG` env-var binding) to [`PlatformConfigStore`].
-///
-/// Reads delegate through the handle. Writes are unsupported on all current
-/// adapter targets and return errors.
-///
-/// Note: Cloudflare config is a single flat JSON env-var binding — all keys
-/// live in one namespace. The `store_name` argument is intentionally ignored;
-/// callers cannot route to a different store by passing a different name.
-struct ConfigStoreHandleAdapter(ConfigStoreHandle);
-
-#[async_trait::async_trait(?Send)]
-impl PlatformConfigStore for ConfigStoreHandleAdapter {
-    fn get(&self, _store_name: &StoreName, key: &str) -> Result<String, Report<PlatformError>> {
-        futures::executor::block_on(self.0.get(key))
-            .map_err(|e| {
-                Report::new(PlatformError::ConfigStore)
-                    .attach(format!("config store lookup failed: {e}"))
-            })?
-            .map(|value| String::from(value.as_str()))
-            .ok_or_else(|| {
-                Report::new(PlatformError::ConfigStore).attach(format!("key not found: {key}"))
-            })
-    }
-
-    async fn put(&self, _: &StoreId, _: &str, _: &str) -> Result<(), Report<PlatformError>> {
-        Err(Report::new(PlatformError::ConfigStore).attach("config store writes are not supported"))
-    }
-
-    async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
-        Err(Report::new(PlatformError::ConfigStore).attach("config store writes are not supported"))
-    }
-}
-
-/// Bridges edgezero's [`KvHandle`] (injected by `run_app` from the
-/// `TRUSTED_SERVER_KV` KV namespace binding) to [`PlatformKvStore`].
-///
-/// Delegates all operations through `KvHandle`'s raw-bytes API, which includes
-/// key/value validation before forwarding to the underlying store.
-///
-/// Note: key/value validation runs twice — once inside this `KvHandle` and once
-/// inside the `KvHandle` that `RuntimeServices::kv_handle()` constructs from
-/// this adapter. The overhead is negligible (string length checks only) and
-/// avoided by the fact that we reuse the already-opened `env.kv()` handle from
-/// `run_app` rather than opening a new one.
-struct KvHandleAdapter(KvHandle);
-
-#[async_trait::async_trait(?Send)]
-impl KvStore for KvHandleAdapter {
-    async fn get_bytes(&self, key: &str) -> Result<Option<Bytes>, KvError> {
-        self.0.get_bytes(key).await
-    }
-
-    async fn put_bytes(&self, key: &str, value: Bytes) -> Result<(), KvError> {
-        self.0.put_bytes(key, value).await
-    }
-
-    async fn put_bytes_with_ttl(
-        &self,
-        key: &str,
-        value: Bytes,
-        ttl: Duration,
-    ) -> Result<(), KvError> {
-        self.0.put_bytes_with_ttl(key, value, ttl).await
-    }
-
-    async fn delete(&self, key: &str) -> Result<(), KvError> {
-        self.0.delete(key).await
-    }
-
-    async fn list_keys_page(
-        &self,
-        prefix: &str,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<KvPage, KvError> {
-        self.0.list_keys_page(prefix, cursor, limit).await
     }
 }
 
@@ -190,12 +101,14 @@ impl PlatformSecretStore for CloudflareSecretStoreAdapter {
 
 /// Construct [`RuntimeServices`] for an incoming Cloudflare Workers request.
 ///
-/// Config and KV are sourced from the edgezero handles that `run_app` injects
-/// before routing — via the `TRUSTED_SERVER_CONFIG` env-var binding and the
-/// `TRUSTED_SERVER_KV` KV namespace declared in `cloudflare.toml`. No
-/// platform-specific `#[cfg]` is required for these two stores.
+/// The Worker declares no stores to `EdgeZero`, so no request carries a store
+/// registry. Request-time config is unsupported: every config read fails, so
+/// request signing cannot read its metadata, discovery answers 500 and
+/// `/verify-signature` answers `verified: false`. Startup config comes from the
+/// `TRUSTED_SERVER_CONFIG` variable instead. Generic runtime KV is unavailable:
+/// every KV operation answers `KvError::Unavailable`.
 ///
-/// Secrets still require direct `worker::Env` access because
+/// Secrets require direct `worker::Env` access because
 /// `SecretHandle::get_bytes` is async while `PlatformSecretStore::get_bytes`
 /// is sync; the underlying `env.secret()` call is synchronous at the JS level.
 ///
@@ -216,17 +129,9 @@ pub fn build_runtime_services(
     let client_ip = extract_client_ip(ctx);
     let outbound_client = request_outbound_client(ctx)?;
 
-    // Config: use the ConfigStoreHandle injected by run_app — no #[cfg] needed.
-    let config_store: Arc<dyn PlatformConfigStore> = ctx
-        .config_store_default()
-        .map(|h| Arc::new(ConfigStoreHandleAdapter(h)) as Arc<dyn PlatformConfigStore>)
-        .unwrap_or_else(|| Arc::new(NoopConfigStore));
+    let config_store: Arc<dyn PlatformConfigStore> = Arc::new(NoopConfigStore);
 
-    // KV: use the KvHandle injected by run_app — no #[cfg] needed.
-    let kv_store: Arc<dyn PlatformKvStore> = ctx
-        .kv_store_default()
-        .map(|h| Arc::new(KvHandleAdapter(h)) as Arc<dyn PlatformKvStore>)
-        .unwrap_or_else(|| Arc::new(UnavailableKvStore));
+    let kv_store: Arc<dyn PlatformKvStore> = Arc::new(UnavailableKvStore);
 
     // Secrets: still requires wasm32-specific env.secret() (async/sync mismatch).
     #[cfg(target_arch = "wasm32")]
@@ -275,14 +180,13 @@ pub fn build_runtime_services(
 ///
 /// `cf-ipcountry` is available on all plans. `cf-ipcity`, `cf-ipcontinent`,
 /// `cf-iplatitude`, and `cf-iplongitude` require an Enterprise plan. Absent or
-/// unparseable values default to empty strings or `0.0`. Country code `XX`
-/// (Cloudflare's "unknown" sentinel) is treated as absent.
+/// unparseable values are absent. Coordinates are available only when both
+/// values parse. Country code `XX` is treated as absent.
 struct CloudflareGeo {
     country: String,
-    city: String,
-    continent: String,
-    latitude: f64,
-    longitude: f64,
+    city: Option<String>,
+    continent: Option<String>,
+    coordinates: Option<trusted_server_core::platform::GeoCoordinates>,
 }
 
 impl PlatformGeo for CloudflareGeo {
@@ -294,9 +198,8 @@ impl PlatformGeo for CloudflareGeo {
             city: self.city.clone(),
             country: self.country.clone(),
             continent: self.continent.clone(),
-            latitude: self.latitude,
-            longitude: self.longitude,
-            metro_code: 0,
+            coordinates: self.coordinates,
+            metro_code: None,
             region: None,
             asn: None,
         }))
@@ -314,29 +217,32 @@ fn build_geo(ctx: &edgezero_core::context::RequestContext) -> CloudflareGeo {
     let city = headers
         .get("cf-ipcity")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let continent = headers
         .get("cf-ipcontinent")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let latitude = headers
         .get("cf-iplatitude")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
+        .and_then(|s| s.parse::<f64>().ok());
     let longitude = headers
         .get("cf-iplongitude")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
+        .and_then(|s| s.parse::<f64>().ok());
+    let coordinates = latitude.zip(longitude).map(|(latitude, longitude)| {
+        trusted_server_core::platform::GeoCoordinates {
+            latitude,
+            longitude,
+        }
+    });
     CloudflareGeo {
         country,
         city,
         continent,
-        latitude,
-        longitude,
+        coordinates,
     }
 }
 
@@ -391,6 +297,11 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
+    use trusted_server_core::consent::jurisdiction::{Jurisdiction, detect_jurisdiction};
+    use trusted_server_core::consent::{
+        ConsentContext, allows_ec_creation, consent_allows_server_side_auction,
+    };
+    use trusted_server_core::consent_config::ConsentConfig;
 
     #[derive(Default)]
     struct WakeCounter(AtomicUsize);
@@ -615,15 +526,138 @@ mod tests {
             .expect("should perform geo lookup")
             .expect("should return GeoInfo when country is set");
         assert_eq!(info.country, "US", "should populate country");
-        assert_eq!(info.city, "New York", "should populate city");
-        assert_eq!(info.continent, "NA", "should populate continent");
-        assert!(
-            (info.latitude - 40.71).abs() < 0.01,
-            "should populate latitude"
+        assert_eq!(
+            info.city.as_deref(),
+            Some("New York"),
+            "should populate city"
         );
-        assert!(
-            (info.longitude - (-74.01)).abs() < 0.01,
-            "should populate longitude"
+        assert_eq!(
+            info.continent.as_deref(),
+            Some("NA"),
+            "should populate continent"
         );
+        let coordinates = info.coordinates.expect("should populate coordinate pair");
+        assert_eq!(
+            coordinates.latitude, 40.71,
+            "should retain the supplied cf-iplatitude value"
+        );
+        assert_eq!(
+            coordinates.longitude, -74.01,
+            "should retain the supplied cf-iplongitude value"
+        );
+    }
+
+    #[test]
+    fn build_geo_country_projection_preserves_core_consent_policy() {
+        let config = ConsentConfig::default();
+        let expected = vec![
+            (
+                Some("US"),
+                Jurisdiction::UsState("US".to_owned()),
+                true,
+                false,
+            ),
+            (Some("XK"), Jurisdiction::NonRegulated, true, true),
+            (Some("T1"), Jurisdiction::NonRegulated, true, true),
+            (Some("JP"), Jurisdiction::NonRegulated, true, true),
+            (Some("DE"), Jurisdiction::Gdpr, false, false),
+            (Some("GB"), Jurisdiction::Gdpr, false, false),
+            (Some("XX"), Jurisdiction::Unknown, false, false),
+            (None, Jurisdiction::Unknown, false, false),
+        ];
+        let actual: Vec<_> = expected
+            .iter()
+            .map(|(country, _, _, _)| {
+                let ctx = match country {
+                    Some(country) => make_ctx_with_header("cf-ipcountry", country),
+                    None => make_ctx_without_header(),
+                };
+                let geo = build_geo(&ctx)
+                    .lookup(None)
+                    .expect("should project Cloudflare country into Core GeoInfo");
+                if let Some(geo) = &geo {
+                    assert_eq!(
+                        geo,
+                        &GeoInfo::country_region(&geo.country, None),
+                        "should preserve country-only Cloudflare geography without inventing detail"
+                    );
+                }
+                let consent = ConsentContext {
+                    jurisdiction: detect_jurisdiction(geo.as_ref(), &config),
+                    ..ConsentContext::default()
+                };
+                assert!(
+                    consent.tcf.is_none() && !consent.gdpr_applies,
+                    "should not synthesize a TCF signal from Cloudflare geography"
+                );
+                (
+                    *country,
+                    consent.jurisdiction.clone(),
+                    consent_allows_server_side_auction(&consent),
+                    allows_ec_creation(&consent),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            actual, expected,
+            "should retain baseline jurisdiction, auction admission and EC creation policy for Cloudflare countries"
+        );
+    }
+
+    #[test]
+    fn build_geo_country_only_does_not_invent_detail() {
+        let ctx = make_ctx_with_header("cf-ipcountry", "US");
+        let info = build_geo(&ctx)
+            .lookup(None)
+            .expect("should look up geo")
+            .expect("should have country");
+        assert_eq!(
+            info,
+            GeoInfo::country_region("US", None),
+            "should project a country-only US header without inventing optional Geo detail"
+        );
+    }
+
+    #[test]
+    fn build_geo_requires_both_parseable_coordinates_and_preserves_zero() {
+        for (latitude, longitude, has_coordinates) in [
+            (None, None, false),
+            (Some("0"), None, false),
+            (None, Some("0"), false),
+            (Some("bad"), Some("0"), false),
+            (Some("0"), Some("bad"), false),
+            (Some("0"), Some("0"), true),
+        ] {
+            let mut builder = request_builder()
+                .uri("https://example.com/")
+                .header("cf-ipcountry", "US");
+            if let Some(value) = latitude {
+                builder = builder.header("cf-iplatitude", value);
+            }
+            if let Some(value) = longitude {
+                builder = builder.header("cf-iplongitude", value);
+            }
+            let request = builder
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build request");
+            let ctx = RequestContext::new(request, PathParams::default());
+            let info = build_geo(&ctx)
+                .lookup(None)
+                .expect("should look up geo")
+                .expect("should have country");
+            assert_eq!(
+                info.coordinates.is_some(),
+                has_coordinates,
+                "should require both parseable coordinates for latitude {latitude:?} and longitude {longitude:?}"
+            );
+            if has_coordinates {
+                assert_eq!(
+                    info.coordinates_string().as_deref(),
+                    Some("0,0"),
+                    "should preserve supplied zero coordinates for latitude {latitude:?} and longitude {longitude:?}"
+                );
+            }
+        }
     }
 }

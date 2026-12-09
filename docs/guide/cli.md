@@ -104,6 +104,18 @@ ts config push --adapter fastly
 ts serve --adapter fastly
 ```
 
+For Axum, follow [Getting started, Option B](./getting-started#option-b-—-axum-server):
+`ts config push --adapter axum --local` writes the local config map beneath the
+manifest's `.edgezero` directory. Export `EDGEZERO__ADAPTER__CONFIG_DIR` pointing
+there, a writable `EDGEZERO__ADAPTER__DATA_DIR`, and the referenced
+`EDGEZERO__SECRETS__*` values before `ts serve --adapter axum` in the same shell.
+Serve inherits those inputs and runs the manifest's serve command (the repository
+uses `cargo run -p trusted-server-adapter-axum`). It does not publish config,
+load `.env` files, or generate secrets. Restart after changing config or secrets.
+Pair push’s `--manifest` with serve’s `EDGEZERO_MANIFEST` when selecting a custom
+manifest; derive the prepared config directory from that same manifest. The
+quickstart pins both selectors to the repository manifest.
+
 ## Configuration commands
 
 Create a starter Trusted Server config:
