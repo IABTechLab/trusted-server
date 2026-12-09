@@ -9,7 +9,6 @@ pub const COOKIE_TS_EIDS: &str = "ts-eids";
 /// JS-readable mirror of provider-owned bidstream UIDs (spec §10).
 pub const COOKIE_TS_EIDS_MIRROR: &str = "__Host-ts-eids-mirror";
 pub const COOKIE_TS_TESTER: &str = "ts-tester";
-pub const COOKIE_SHAREDID: &str = "sharedId";
 
 pub const HEADER_X_PUB_USER_ID: HeaderName = HeaderName::from_static("x-pub-user-id");
 pub const HEADER_X_TS_EC: HeaderName = HeaderName::from_static("x-ts-ec");
@@ -96,6 +95,10 @@ pub const INTERNAL_HEADERS: &[&str] = &[
 // Consent-related cookie names
 pub const COOKIE_EUCONSENT_V2: &str = "euconsent-v2";
 /// Host-only copy of the Sourcepoint TCF decision for first-party requests.
+///
+/// Keep in sync with `COOKIE` in
+/// `crates/trusted-server-js/lib/src/integrations/sourcepoint/tcf_mirror.ts`,
+/// which writes this cookie.
 pub const COOKIE_SOURCEPOINT_TCF: &str = "__Host-ts-tcf";
 pub const COOKIE_GPP: &str = "__gpp";
 pub const COOKIE_GPP_SID: &str = "__gpp_sid";

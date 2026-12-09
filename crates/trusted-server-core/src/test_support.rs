@@ -1,9 +1,17 @@
 #[cfg(test)]
 pub(crate) mod body_read;
 #[cfg(any(test, feature = "test-utils"))]
+pub mod geo_consent;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod identity_conformance;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod ja4;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod logging;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod publisher_input_cap;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod record_ec;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod scripted_client;
 
@@ -127,14 +135,17 @@ pub mod tests {
 
     use bytes::Bytes;
     use edgezero_core::body::Body;
+    use edgezero_core::body::Body as EdgeBody;
     use edgezero_core::context::RequestContext;
     use edgezero_core::error::EdgeError;
     use edgezero_core::http::RequestParts;
     use edgezero_core::router::{PreDispatchHook, RouterService};
-    use http::{Request, Response};
+    use http::{Request, Response, StatusCode, header};
 
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{ConsentContext, ConsentSource, TcfConsent};
+    use crate::http_util::ENDPOINT_TURNED_OFF_BODY;
+    use crate::response_privacy::TerminalPrivateResponse;
     use crate::settings::Settings;
 
     /// GDPR consent with TCF Purposes 1 and 4 and the given vendor consents.
@@ -193,6 +204,10 @@ pub mod tests {
     /// # Panics
     ///
     /// Panics if the router cannot render its response.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the test harness returns the router's complete response unchanged"
+    )]
     pub async fn run_pre_dispatch_hook<H: PreDispatchHook>(
         hook: H,
         request: Request<Body>,
@@ -315,6 +330,98 @@ pub mod tests {
             source: ConsentSource::Cookie,
             ..ConsentContext::default()
         }
+    }
+
+    /// GDPR consent granting TCF Purposes 1 (storage/EC) and 4 (personalized
+    /// ads), so both EC use and EID persistence are allowed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`purpose_one_only_consent`] does not provide TCF consent.
+    #[must_use]
+    pub fn purpose_one_and_four_consent() -> ConsentContext {
+        let mut consent = purpose_one_only_consent();
+        let tcf = consent
+            .tcf
+            .as_mut()
+            .expect("should have TCF consent in purpose_one_only_consent");
+        // Purpose 4 is index 3.
+        tcf.purpose_consents[3] = true;
+        consent
+    }
+
+    /// Asserts that `response` is the local `404` of a turned-off endpoint.
+    ///
+    /// Checks the status, the exact [`ENDPOINT_TURNED_OFF_BODY`],
+    /// `Content-Type`, `Cache-Control: no-store, private` and the
+    /// [`TerminalPrivateResponse`] marker that
+    /// [`crate::http_util::endpoint_turned_off_response`] sets. Every message
+    /// names `label`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any of those differ, or when the body is a stream.
+    pub(crate) fn assert_endpoint_turned_off(response: Response<EdgeBody>, label: &str) {
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{label}: should answer 404 while turned off"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8"),
+            "{label}: should answer plain text while turned off"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, private"),
+            "{label}: should keep the turned-off answer out of every cache"
+        );
+        assert!(
+            response
+                .extensions()
+                .get::<TerminalPrivateResponse>()
+                .is_some(),
+            "{label}: should mark the turned-off answer terminal-private"
+        );
+        let body = response
+            .into_body()
+            .into_bytes()
+            .unwrap_or_else(|| panic!("{label}: should buffer the turned-off body"));
+        assert_eq!(
+            body.as_ref(),
+            ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "{label}: should answer the turned-off body"
+        );
+    }
+
+    /// Assert that a turned-off endpoint logged exactly one `debug` line naming
+    /// `path` and `switch`, and nothing at `warn` or `error`.
+    pub(crate) fn assert_turned_off_log(
+        records: &[crate::test_support::logging::CapturedRecord],
+        path: &str,
+        switch: &str,
+        label: &str,
+    ) {
+        assert!(
+            records.iter().all(|record| record.level > log::Level::Warn),
+            "{label}: should log nothing at warn or error: {records:?}"
+        );
+        let expected = format!("answering {path} locally with 404 because {switch} is off");
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.level == log::Level::Debug && record.message == expected)
+                .count(),
+            1,
+            "{label}: should log one debug line naming the switch: {records:?}"
+        );
     }
 }
 
@@ -692,11 +799,13 @@ pub mod nextjs_auction {
         ) -> Result<Option<GeoInfo>, Report<PlatformError>> {
             Ok(Some(GeoInfo {
                 country: "AU".to_owned(),
-                city: "Example City".to_owned(),
-                continent: "Oceania".to_owned(),
-                latitude: 0.0,
-                longitude: 0.0,
-                metro_code: 0,
+                city: Some("Example City".to_owned()),
+                continent: Some("Oceania".to_owned()),
+                coordinates: Some(crate::platform::GeoCoordinates {
+                    latitude: 0.0,
+                    longitude: 0.0,
+                }),
+                metro_code: Some(0),
                 region: None,
                 asn: None,
             }))
@@ -803,5 +912,24 @@ pub mod fixtures {
             "id = \"example-provider\"\nkind = \"example-kind\"\nendpoint = \"https://ids.example.com/v1\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\"]",
         )
         .expect("should parse identity provider")
+    }
+
+    /// An HTTPS auction provider, `example-mtls`, that sets `mtls = true`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the embedded TOML or provider ID is invalid.
+    #[must_use]
+    pub fn mtls_auction_provider() -> (
+        crate::auction::plan::ProviderId,
+        crate::auction::plan::ProviderConfig,
+    ) {
+        (
+            "example-mtls".parse().expect("should parse provider ID"),
+            toml::from_str(
+                "protocol = \"openrtb-2.6\"\nendpoint = \"https://pbs.example.com/openrtb2/auction\"\nrouting = \"all_eligible\"\nmtls = true",
+            )
+            .expect("should parse auction provider"),
+        )
     }
 }
