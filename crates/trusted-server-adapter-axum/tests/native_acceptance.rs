@@ -1056,7 +1056,10 @@ fn absolute_request_target_cannot_override_checked_public_scheme() {
 #[test]
 fn managed_post_bodies_reach_buffered_api_handlers_and_keep_their_limits() {
     let origin = origin::Origin::start("buffered-api");
-    let fixture = Prepared::new(&origin.base_url);
+    let mut fixture = Prepared::new(&origin.base_url);
+    // A turned-off `/auction` answers before it reads the body.
+    fixture.data["auction"]["enabled"] = json!(true);
+    fixture.publish();
     let mut app = fixture.spawn(false);
     app.ready();
     let client = client();
@@ -1885,10 +1888,24 @@ fn prepared_prebid_optout_withholds_all_partner_identity() {
         .next()
         .expect("should retain SharedID pair")
         .to_owned();
-    let companion = issued_headers
+    // The navigation defers the consent companion until the page reports its
+    // settled TCF state to the EC route.
+    let reported = ingress(
+        client.get(format!("{}/_ts/api/v1/ec", running.base_url())),
+        &format!("ts-ec={ec}; {sharedid}"),
+    )
+    .header("x-ts-prebid-tcf", format!("1:{tc_string}"))
+    .send()
+    .expect("should report TCF through actual EC route");
+    assert_eq!(
+        reported.status().as_u16(),
+        204,
+        "should accept the settled TCF observation"
+    );
+    let companion = cookie_headers(&reported)
         .iter()
         .find(|value| value.starts_with("_pubcid_cst="))
-        .expect("should set consent companion")
+        .expect("should set consent companion after the TCF report")
         .split(';')
         .next()
         .expect("should retain companion pair")
