@@ -91,6 +91,16 @@ pub enum DispatchAuctionOutcome {
     Dispatched(DispatchedAuction),
 }
 
+/// Structured provider responses retained by a synchronous dispatch error.
+struct FailedDispatchResponses(Vec<AuctionResponse>);
+
+/// Return the provider responses carried by a synchronous auction error.
+pub(crate) fn failed_dispatch_responses(error: &Report<TrustedServerError>) -> &[AuctionResponse] {
+    error
+        .downcast_ref::<FailedDispatchResponses>()
+        .map_or(&[], |responses| responses.0.as_slice())
+}
+
 impl DispatchedAuction {
     /// Consume the dispatch token without collecting provider responses.
     ///
@@ -390,20 +400,23 @@ impl AuctionOrchestrator {
                 .collect_dispatched_auction(dispatched, context.services, context)
                 .await),
             DispatchAuctionOutcome::DispatchFailed {
+                provider_responses,
                 fatal_admission_error,
                 ..
             } => {
                 if let Some(trace) = trace {
                     trace.finish_dispatch_failed(false);
                 }
-                if let Some(error) = fatal_admission_error {
-                    return Err(error.change_context(TrustedServerError::Auction {
+                let error = match fatal_admission_error {
+                    Some(error) => error.change_context(TrustedServerError::Auction {
                         message: "Planned auction admission failed".to_string(),
-                    }));
-                }
-                Err(Report::new(TrustedServerError::Auction {
-                    message: "All eligible planned provider requests failed to launch".to_string(),
-                }))
+                    }),
+                    None => Report::new(TrustedServerError::Auction {
+                        message: "All eligible planned provider requests failed to launch"
+                            .to_string(),
+                    }),
+                };
+                Err(error.attach_opaque(FailedDispatchResponses(provider_responses)))
             }
             DispatchAuctionOutcome::NotStarted => {
                 if self.planned_providers.is_empty() {
@@ -1325,7 +1338,7 @@ mod tests {
     };
     use http::{Method, StatusCode};
 
-    use crate::auction::orchestrator::DispatchAuctionOutcome;
+    use crate::auction::orchestrator::{DispatchAuctionOutcome, failed_dispatch_responses};
     use crate::auction::plan::{
         AuctionPlan, AuctionPlanConfig, NotificationConfig, ProviderConfig, ProviderId, RoutingMode,
     };
@@ -1693,9 +1706,12 @@ mod tests {
                 let bidders = ScriptedHttpClient::new(&clock);
                 failure.script(&bidders, 2);
                 let services = build_services_with_outbound_client(&bidders, &clock);
+                let mediator_launches = Arc::new(AtomicUsize::new(0));
                 let orchestrator = AuctionOrchestrator::from_plan(
                     launch_plan(&[("launch-fail", failure.endpoint())]),
-                    None,
+                    Some(Arc::new(CountingMediator {
+                        launches: Arc::clone(&mediator_launches),
+                    })),
                 );
                 let settings = create_test_settings();
                 let inbound = http::Request::new(edgezero_core::body::Body::empty());
@@ -1740,6 +1756,11 @@ mod tests {
                     bidders.requests().len(),
                     2 * failure.requests_per_auction(),
                     "{failure:?} should send no bid request beyond the failed registrations"
+                );
+                assert_eq!(
+                    mediator_launches.load(Ordering::Relaxed),
+                    0,
+                    "{failure:?} should bypass mediation when every bidder launch fails"
                 );
             }
         }
@@ -6797,6 +6818,14 @@ mod tests {
                 let report = format!("{error:?}");
                 assert!(report.contains("Planned auction admission failed"));
                 assert!(report.contains("current-kid"));
+                let [response] = failed_dispatch_responses(&error) else {
+                    panic!("should keep one planned provider response on admission failure");
+                };
+                assert_eq!(response.provider, "signed", "should identify the provider");
+                assert_eq!(
+                    response.metadata["error_type"], ERROR_TYPE_LAUNCH_FAILED,
+                    "should classify the admission failure as a launch failure"
+                );
             }
 
             assert_eq!(config_store.reads.load(Ordering::Relaxed), 1);
