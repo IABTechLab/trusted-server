@@ -382,7 +382,14 @@ failure cannot skip the other checks. The HTML processor benchmark smoke test
 runs as `cargo test -p trusted-server-core --bench html_processor_bench`.
 Never use `cache: npm` on `actions/setup-node`: it saves a per-PR copy on every
 miss and evicts main's caches. Restore with `.github/actions/npm-cache` and save
-with `actions/cache/save` only on pushes to `main`. Rust cache keys are grouped by target directory, profile and mode, with one saver per key; some restore-only jobs only partly match their saver's compiled units. `setup-rust` passes `cache-on-failure: false`. Keys and their savers: `rust-native` (`test-axum`), `rust-cli` (`test-cli`), `rust-wasip1` (`test-rust`), `rust-release-wasip1` (health-startup Fastly), `rust-wasm-unknown` (`test-cloudflare`), `rust-release-wasm-unknown` (health-startup Cloudflare), `cargo-spin` and `cargo-clippy`; other jobs pass `save-cache: "false"`. Reuse a key instead of
+with `actions/cache/save` only on pushes to `main`. Rust cache keys are grouped
+by target directory, profile and mode, with one saver per key; some restore-only
+jobs only partly match their saver's compiled units. `setup-rust` passes
+`cache-on-failure: false`. Keys and their savers: `rust-native` (`test-axum`),
+`rust-cli` (`test-cli`), `rust-wasip1` (`test-rust`), `rust-release-wasip1`
+(health-startup Fastly), `rust-wasm-unknown` (`test-cloudflare`),
+`rust-release-wasm-unknown` (health-startup Cloudflare), `cargo-spin` and
+`cargo-clippy`; other jobs pass `save-cache: "false"`. Reuse a key instead of
 adding a per-job one, and check total cache size before adding any.
 
 Every PR must pass:

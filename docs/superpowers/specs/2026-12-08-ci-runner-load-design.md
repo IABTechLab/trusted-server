@@ -42,7 +42,8 @@ documentation-only changes.
 
 The change that would reduce the load most is running the end-to-end tier
 only on the path to `main`. That is a policy decision for maintainers, so it
-is described under [Follow-up](#follow-up-run-end-to-end-workflows-only-on-the-path-to-main)
+is described under
+[Follow-up](#follow-up-run-end-to-end-workflows-only-on-the-path-to-main)
 and is not part of this change.
 
 ## Goals
@@ -172,7 +173,8 @@ every push.
   group, keyed by target directory (`target/debug` or `target/<triple>/...`),
   profile (debug or release) and mode (build and test, or check and clippy).
   Each key has one saver; restore-only jobs reuse whatever compiled units
-  overlap with it, which for several of them is only partial. rust-cache saves a key only if it does
+  overlap with it, which for several of them is only partial. rust-cache saves a
+  key only if it does
   not exist, so each group has exactly one saver per runner OS and every other
   member passes `save-cache: "false"`. Saving stays main-only, and
   `setup-rust` passes `cache-on-failure: false` because rust-cache never
@@ -194,7 +196,10 @@ every push.
   an uncached `cargo install viceroy` (about 5 minutes) and its Cloudflare leg
   no longer runs an uncached `cargo install worker-build` (about 1.5
   minutes). Both binaries are restored by version key and saved only on
-  `main`. `test.yml` and the integration setup action now restore Viceroy the same way: `test.yml` saves it only on pushes to `main`, and the integration setup action, which runs only on PRs, restores without saving. The Viceroy key is the one `test.yml` and the integration setup
+  `main`. `test.yml` and the integration setup action now restore Viceroy the
+  same way: `test.yml` saves it only on pushes to `main`, and the integration
+  setup action, which runs only on PRs, restores without saving. The Viceroy key
+  is the one `test.yml` and the integration setup
   action already use.
 
 PR runs cannot save Rust caches, so the Rust-cache effect is measurable only
@@ -238,7 +243,8 @@ and 36 jobs, median 159 and 33):
 - Cancellation: about 4% of runs were superseded while running.
 - Repeated work: about 2 runner minutes (CLI recompile about 40 s, optimised
   benchmark build about 74 s).
-- Merged script jobs: 6 fewer jobs per push, so about 30 instead of about 36. Every job waits for a runner slot, so fewer jobs matters even where
+- Merged script jobs: 6 fewer jobs per push, so about 30 instead of about 36.
+  Every job waits for a runner slot, so fewer jobs matters even where
   minutes barely change.
 - Documentation filter: about 1% of PRs.
 - Cache eviction: the Rust-cache effect is measurable only after merge. Once
@@ -254,12 +260,23 @@ This is a whole-PR before/after comparison of one run pair at commit e3b6819
 (moved steps plus merged jobs), not the effect of repeated work alone; the
 repeated-work estimate above is about 2 minutes.
 
-The cache fix is an estimate, not a measurement. It counts only jobs whose build matches a saver's; per-job compile minutes are from the `e3b6819` run, where these jobs compiled third-party crates cold.
+The cache fix is an estimate, not a measurement. It counts only jobs whose build
+matches a saver's; per-job compile minutes are from the `e3b6819` run, where
+these jobs compiled third-party crates cold.
 
-- Same build as a saver (about 35 compile minutes): `cargo test`, both `test-cli` legs, `test-cloudflare`, and the Fastly and Cloudflare health legs.
-- Partial overlap (about 26 compile minutes): `lint-domains` (its `cargo run` builds without dev-dependencies, so many crates' features differ from the saver's test build), `test-fastly-eof`, `test-parity`, the Axum and Spin health legs, integration artifact preparation, `stock-celld-records` and both worker-deadline legs.
+- Same build as a saver (about 35 compile minutes): `cargo test`, both
+  `test-cli` legs, `test-cloudflare`, and the Fastly and Cloudflare health legs.
+- Partial overlap (about 26 compile minutes): `lint-domains` (its `cargo run`
+  builds without dev-dependencies, so many crates' features differ from the
+  saver's test build), `test-fastly-eof`, `test-parity`, the Axum and Spin
+  health legs, integration artifact preparation, `stock-celld-records` and both
+  worker-deadline legs.
 
-The same native check of the Cloudflare adapter took about 50 s warm and 118 s cold, so third-party crates are roughly 55 to 60% of a cold job's compile time. That gives about 19 to 21 minutes from full matches and a few more from partial ones: roughly 20 to 25 runner minutes per push, about 12 to 15% of the baseline. This is checked after merge.
+The same native check of the Cloudflare adapter took about 50 s warm and 118 s
+cold, so third-party crates are roughly 55 to 60% of a cold job's compile time.
+That gives about 19 to 21 minutes from full matches and a few more from partial
+ones: roughly 20 to 25 runner minutes per push, about 12 to 15% of the baseline.
+This is checked after merge.
 
 Even with the estimate, this change will not fix the queue alone. The
 follow-up below is where most of the reduction is.

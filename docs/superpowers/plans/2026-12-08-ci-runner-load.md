@@ -10,9 +10,11 @@ end-to-end workflows skip documentation-only changes. No ruleset change;
 required check names are unchanged. End-to-end gating by base branch is a
 documented follow-up, not part of this plan.
 
-**Files:** `.github/workflows/{test,format,integration-tests,health-startup-contract,worker-auction-deadlines,stock-celld-records,codeql,native-aws-workload,native-container,pbs-example}.yml`,
+**Files:**
+`.github/workflows/{test,format,integration-tests,health-startup-contract,worker-auction-deadlines,stock-celld-records,codeql,native-aws-workload,native-container,pbs-example}.yml`,
 `.github/actions/{npm-cache,setup-rust,setup-integration-test-env}/action.yml`,
-`scripts/tests/ci-doc-paths.test.mjs` (new), `deploy/runtime/native-aws/README.md`,
+`scripts/tests/ci-doc-paths.test.mjs` (new),
+`deploy/runtime/native-aws/README.md`,
 `AGENTS.md` (CI Gates section; `CLAUDE.md` is a symlink to it),
 `docs/superpowers/specs/2026-12-08-ci-runner-load-design.md` and
 `docs/superpowers/plans/2026-12-08-ci-runner-load.md`.
