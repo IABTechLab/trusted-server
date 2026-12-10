@@ -49,6 +49,8 @@ runs:
       with:
         node-version: ${{ steps.node-version.outputs.node-version }}
 
+    # The only npm restore in integration jobs, browser jobs included; a second
+    # restore of the same key would download the archive again.
     - name: Restore npm cache
       uses: ./.github/actions/npm-cache
       with:

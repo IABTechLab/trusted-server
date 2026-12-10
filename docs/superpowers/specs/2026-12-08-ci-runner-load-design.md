@@ -162,7 +162,8 @@ every push.
   pushes to `main`, and only on an exact-key miss: `test-typescript` saves the
   TSJS lockfile and `format-docs` saves the `docs/` lockfile. The browser
   lockfile is never saved because `integration-tests.yml` is PR-only, so
-  those jobs restore the TSJS key and download browser packages.
+  those jobs restore the TSJS key once, through the shared integration setup
+  action, and download browser packages.
 - **Rust: fewer, smaller caches.** `setup-rust` sets
   `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
   `line-tables-only`, which keeps file and line in backtraces but shrinks
