@@ -232,6 +232,11 @@ store = "trusted_server_kv"
 # body = "{}"
 # [ec.hashed_email.headers]
 # x-session = { cookie = "session" }
+# Query parameters take the same two forms and are appended to the
+# endpoint. Set `hash = "sha256"` when the endpoint returns the plain email:
+# Trusted Server trims, lowercases and hashes it.
+# [ec.hashed_email.query]
+# session = { cookie = "session" }
 #
 # ID5 (kind "id5"): anonymous lookup, no secrets. The first source receives
 # the legacy `universal_uid`. `partner_id` has no default and is required.

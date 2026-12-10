@@ -19,6 +19,7 @@ use error_stack::{Report, ResultExt as _};
 use serde::Deserialize as _;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
+use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use crate::consent::ConsentContext;
@@ -512,8 +513,10 @@ pub const MAX_HASHED_EMAIL_BYTES: usize = 512;
 /// (spec §8.7).
 ///
 /// The value is opaque: Trusted Server neither normalises nor hashes it, and
-/// checks only its length and that it cannot be a plain email address. It
-/// lives for one request and is never stored or logged, so `Debug` hides it.
+/// checks only its length and that it cannot be a plain email address, unless
+/// the endpoint returns a plain email that [`HashedEmail::from_plain_email`]
+/// hashes. It lives for one request and is never stored or logged, so `Debug`
+/// hides it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HashedEmail(Box<str>);
 
@@ -533,6 +536,28 @@ impl HashedEmail {
                 .chars()
                 .any(|character| character == '@' || character.is_whitespace());
         digest_shaped.then(|| Self(Box::from(value)))
+    }
+
+    /// Hashes a plain email from the publisher's status endpoint
+    /// (`hash = "sha256"`, spec §8.7).
+    ///
+    /// Trims surrounding whitespace, lowercases the email and returns the
+    /// lowercase hex SHA-256 of the result. Returns `None` for a value longer
+    /// than [`MAX_HASHED_EMAIL_BYTES`], or one that is not an email: without
+    /// exactly one `@`, with an empty part on either side of it, or with
+    /// whitespace inside it. The email itself is never kept.
+    #[must_use]
+    pub fn from_plain_email(value: &str) -> Option<Self> {
+        if value.len() > MAX_HASHED_EMAIL_BYTES {
+            return None;
+        }
+        let email = value.trim().to_lowercase();
+        let (local, domain) = email.split_once('@')?;
+        let email_shaped = !local.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && !email.chars().any(char::is_whitespace);
+        email_shaped.then(|| Self(Box::from(hex::encode(Sha256::digest(email.as_bytes())))))
     }
 
     /// Returns the value.
@@ -1029,6 +1054,37 @@ pub fn reject_enabled_providers(ec: &Ec, adapter: &str) -> Result<(), Report<Tru
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_email_is_trimmed_lowercased_and_hashed() {
+        let hashed = HashedEmail::from_plain_email(" Visitor@Example.COM\t")
+            .expect("should hash a plain email");
+
+        assert_eq!(
+            hashed.as_str(),
+            "01a57457d5887a322fbfbefe0e99c7dc86826610c9fee7e6b122b5e79e7726d1",
+            "should be the lowercase hex SHA-256 of visitor@example.com"
+        );
+    }
+
+    #[test]
+    fn values_that_are_not_emails_are_not_hashed() {
+        let too_long = format!("a@{}", "b".repeat(MAX_HASHED_EMAIL_BYTES));
+        for value in [
+            "",
+            "0123456789abcdef",
+            "@example.com",
+            "visitor@",
+            "a@b@example.com",
+            "vis itor@example.com",
+            too_long.as_str(),
+        ] {
+            assert!(
+                HashedEmail::from_plain_email(value).is_none(),
+                "should refuse {value:?} as not an email"
+            );
+        }
+    }
     use serde::Deserialize;
     use serde_json::json;
 

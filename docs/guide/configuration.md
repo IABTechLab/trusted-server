@@ -1373,6 +1373,8 @@ endpoint in `[ec.hashed_email]`:
 endpoint = "https://www.example.com/api/user/status"
 # Optional cutoff, 1–1000 ms (default 100); below the phase's identity budget.
 timeout_ms = 100
+# Optional: the endpoint returns the plain email; Trusted Server hashes it.
+# hash = "sha256"
 # Optional: "GET" (default) or "POST".
 # method = "POST"
 # Optional, POST only: sent as is, as application/json unless a
@@ -1382,6 +1384,10 @@ timeout_ms = 100
 # visitor's cookies (unquoted).
 # [ec.hashed_email.headers]
 # x-session = { cookie = "session" }
+# Optional query parameters, in the same two forms, appended to the
+# endpoint.
+# [ec.hashed_email.query]
+# session = { cookie = "session" }
 ```
 
 The endpoint receives the cookies a browser sends to `publisher.domain`, so it
@@ -1412,7 +1418,24 @@ and `[index]`, for example `.user.hashes.sha256`. The value is sent as
 returned: return what the vendor expects, for LiveRamp and ID5 the lowercase
 hex SHA-256 of the normalised email. A value holding `@` or whitespace cannot
 be a digest, so Trusted Server refuses it as a likely plain email address and
-logs a warning that names the provider, never the value. A non-`2xx` reply, a
+logs a warning that names the provider, never the value.
+
+An endpoint that takes the session token in its query string rather than a
+header can take it from a cookie the same way, under `[ec.hashed_email.query]`,
+for example `session = { cookie = "session" }`. The parameters are appended to
+the endpoint, form-encoded; a parameter the endpoint already carries fails
+validation, and a missing cookie means no call. Trusted Server never logs the
+status call's URL.
+
+An endpoint that returns the signed-in visitor's plain email but no hash of it
+can be used with `hash = "sha256"`. Each provider's `path` then points at the
+email; Trusted Server trims it, lowercases it and sends the lowercase hex
+SHA-256 of the result. A value that is not an email (no `@`, more than one, an
+empty side, or whitespace inside) is refused with a warning that names the
+provider, never the value. The email is held only while it is hashed and is
+never sent, stored or logged.
+
+A non-`2xx` reply, a
 timeout, a body that is not JSON, a missing path or a refused value means no
 hashed email: a `liveramp` lookup is
 skipped and an `id5` fetch is sent without one. The hashed email is used for
