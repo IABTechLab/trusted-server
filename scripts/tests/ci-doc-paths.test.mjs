@@ -44,14 +44,13 @@ function* rustFiles(directory) {
 // A plain or raw (`r"..."`, `r#"..."#`, any number of `#`) string literal.
 const literal = String.raw`(?:r(#*)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*")`
 const patterns = {
-  start: /\binclude(?:_str|_bytes)?!\s*\(/g,
+  start: /\binclude(?:_str|_bytes)?!/g,
   space: /\s*/y,
   literal: new RegExp(literal, 'y'),
-  concat: /concat!\s*\(/y,
-  manifest: /env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)/y,
-  comma: /,/y,
-  close: /\)/y,
 }
+
+// Rust macros accept any of these delimiter pairs around their arguments.
+const closingDelimiter = { '(': ')', '[': ']', '{': '}' }
 
 // Consumes `pattern` at `position`; returns the match or null.
 function eat(source, pattern, position) {
@@ -59,36 +58,95 @@ function eat(source, pattern, position) {
   return pattern.exec(source)
 }
 
-function skipSpace(source, position) {
-  return position + eat(source, patterns.space, position)[0].length
+// Skips whitespace and comments, which Rust treats alike: `//` to the end of
+// the line and `/* ... */`, which nests. An unterminated block comment runs to
+// the end of the source, so the caller's next match fails.
+function skipTrivia(source, position) {
+  for (;;) {
+    position += eat(source, patterns.space, position)[0].length
+    if (source.startsWith('//', position)) {
+      const end = source.indexOf('\n', position)
+      position = end === -1 ? source.length : end
+    } else if (source.startsWith('/*', position)) {
+      let depth = 0
+      do {
+        if (source.startsWith('/*', position)) {
+          depth += 1
+          position += 2
+        } else if (source.startsWith('*/', position)) {
+          depth -= 1
+          position += 2
+        } else {
+          position += 1
+        }
+      } while (depth > 0 && position < source.length)
+    } else {
+      return position
+    }
+  }
 }
 
-// Parses the argument of one include macro starting after its `(`: a literal,
-// or `concat!(...)` of string literals optionally led by
-// `env!("CARGO_MANIFEST_DIR")`. Returns null for any other form.
-function parseIncludeArgument(source, afterOpen) {
-  let position = skipSpace(source, afterOpen)
+// After a macro's `!`: skips trivia and consumes the opening delimiter.
+// Returns the expected closing delimiter and the position after the opener,
+// or null.
+function macroOpen(source, afterBang) {
+  const position = skipTrivia(source, afterBang)
+  const close = closingDelimiter[source[position]]
+  return close ? { close, position: position + 1 } : null
+}
+
+// Consumes the `name!(` of a named macro call at `position`, or returns null.
+function namedMacroOpen(source, position, name) {
+  if (!source.startsWith(`${name}!`, position)) return null
+  return macroOpen(source, position + name.length + 1)
+}
+
+// Consumes an optional trailing comma and the closing delimiter; returns the
+// position after it, or null.
+function closeArguments(source, position, close) {
+  position = skipTrivia(source, position)
+  if (source[position] === ',') position = skipTrivia(source, position + 1)
+  return source[position] === close ? position + 1 : null
+}
+
+// Consumes `env!("CARGO_MANIFEST_DIR")`; returns the position after it, or
+// null.
+function manifestDir(source, position) {
+  const open = namedMacroOpen(source, position, 'env')
+  if (!open) return null
+  position = skipTrivia(source, open.position)
+  const key = eat(source, patterns.literal, position)
+  if (!key || literalValue(key[0]) !== 'CARGO_MANIFEST_DIR') return null
+  return closeArguments(source, position + key[0].length, open.close)
+}
+
+// Parses the argument of one include macro, given its opener: a literal, or
+// `concat!(...)` of string literals optionally led by
+// `env!("CARGO_MANIFEST_DIR")`. Comments may appear wherever whitespace may.
+// Returns null for any other form.
+function parseIncludeArgument(source, open) {
+  let position = skipTrivia(source, open.position)
   const parts = []
   let manifest = false
-  const concat = eat(source, patterns.concat, position)
+  const concat = namedMacroOpen(source, position, 'concat')
   if (concat) {
-    position = skipSpace(source, position + concat[0].length)
+    position = skipTrivia(source, concat.position)
     for (;;) {
-      const manifestMatch = eat(source, patterns.manifest, position)
+      const afterManifest = manifestDir(source, position)
       const literalMatch = eat(source, patterns.literal, position)
-      if (manifestMatch && parts.length === 0 && !manifest) {
+      if (afterManifest !== null && parts.length === 0 && !manifest) {
         manifest = true
-        position += manifestMatch[0].length
+        position = afterManifest
       } else if (literalMatch) {
         parts.push(literalValue(literalMatch[0]))
         position += literalMatch[0].length
       } else {
         return null
       }
-      position = skipSpace(source, position)
-      const comma = eat(source, patterns.comma, position)
-      if (comma) position = skipSpace(source, position + 1)
-      if (eat(source, patterns.close, position)) {
+      position = skipTrivia(source, position)
+      const comma = source[position] === ','
+      if (comma) position = skipTrivia(source, position + 1)
+      if (source[position] === concat.close) {
         position += 1
         break
       }
@@ -101,11 +159,7 @@ function parseIncludeArgument(source, afterOpen) {
     parts.push(literalValue(literalMatch[0]))
     position += literalMatch[0].length
   }
-  position = skipSpace(source, position)
-  if (eat(source, patterns.comma, position)) {
-    position = skipSpace(source, position + 1)
-  }
-  if (!eat(source, patterns.close, position)) return null
+  if (closeArguments(source, position, open.close) === null) return null
   return { value: parts.join(''), manifest }
 }
 
@@ -139,7 +193,8 @@ function embeddedPaths(file, source, root) {
   const unsupported = []
   for (const match of source.matchAll(patterns.start)) {
     const afterOpen = match.index + match[0].length
-    const parsed = parseIncludeArgument(source, afterOpen)
+    const open = macroOpen(source, afterOpen)
+    const parsed = open && parseIncludeArgument(source, open)
     if (parsed) {
       const base = parsed.manifest
         ? crateDirectory(file, root)
@@ -491,6 +546,14 @@ const embeddingForms = {
   raw: `const A: &str = include_str!(r#"../../../${guide}"#);`,
   manifest: `const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../${guide}"\n));`,
   manifestRaw: `const A: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), r"/../../${guide}"));`,
+  // Rust treats comments as whitespace, so they must not hide an include.
+  blockComment: `const A: &str = include_str!(/* Source example */ "../../../${guide}");`,
+  lineComment: `const A: &str = include_str!(\n    // Source example\n    "../../../${guide}",\n);`,
+  nestedComment: `const A: &str = include_str! /* a /* b */ c */ ("../../../${guide}");`,
+  manifestComments: `const A: &str = include_str!(concat!(\n    // Crate root.\n    env!(/* key */ "CARGO_MANIFEST_DIR"),\n    /* path */ "/../../${guide}", // trailing\n));`,
+  // Macro arguments may use brackets or braces as well as parentheses.
+  brackets: `const A: &str = include_str!["../../../${guide}"];`,
+  braces: `const A: &str = include_str!{concat![env!{"CARGO_MANIFEST_DIR"}, "/../../${guide}"]};`,
 }
 
 for (const [form, source] of Object.entries(embeddingForms)) {
