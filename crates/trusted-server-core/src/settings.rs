@@ -1253,6 +1253,12 @@ pub struct Ec {
     #[serde(default, skip_serializing_if = "is_false")]
     pub sliding_refresh: bool,
 
+    /// Allow built-in auctions to send a consent-eligible EC as `OpenRTB` `user.id`.
+    ///
+    /// Defaults to disabled and is omitted from serialized config at that default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub send_to_bidders: bool,
+
     /// Publisher passphrase used as HMAC key for EC generation.
     #[validate(custom(function = Ec::validate_passphrase))]
     pub passphrase: Redacted<String>,
@@ -1372,6 +1378,7 @@ impl Default for Ec {
         Self {
             max_age_days: MaxAgeDays::default(),
             sliding_refresh: false,
+            send_to_bidders: false,
             passphrase: Redacted::default(),
             ec_store: None,
             storage: None,
@@ -5518,6 +5525,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ec_send_to_bidders_round_trips_only_when_enabled() {
+        let base = format!(
+            "{}\n[proxy]\nallowed_domains = [\"*.example\"]",
+            crate_test_settings_str()
+        );
+        for (input, expected) in [("", false), ("false", false), ("true", true)] {
+            let mut toml = base.clone();
+            if !input.is_empty() {
+                toml = toml.replace("[ec]", &format!("[ec]\nsend_to_bidders = {input}"));
+            }
+            let settings = Settings::from_toml(&toml).expect("should parse bidder forwarding");
+            let config = crate::config::TrustedServerAppConfig::new(settings)
+                .expect("should validate config for publication");
+            let serialized = serde_json::to_value(config).expect("should serialize app config");
+            assert_eq!(
+                serialized["ec"].get("send_to_bidders"),
+                expected.then_some(JsonValue::Bool(true)).as_ref(),
+                "should emit the key only when enabled"
+            );
+            let restored = Settings::from_json_value(serialized)
+                .expect("should reload published settings at runtime");
+            assert_eq!(
+                restored.ec.send_to_bidders, expected,
+                "should preserve forwarding"
+            );
+        }
+        assert!(
+            !Ec::default().send_to_bidders,
+            "should default to private bidding"
+        );
+
+        let invalid = crate_test_settings_str().replace("[ec]", "[ec]\nsend_to_bidders = 1");
+        assert!(
+            Settings::from_toml(&invalid).is_err(),
+            "should require a boolean"
+        );
     }
 
     #[test]

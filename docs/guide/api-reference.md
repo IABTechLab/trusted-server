@@ -213,6 +213,11 @@ independent `[auction].sanitize_creatives`, `[auction].rewrite_creatives` and
 `[auction].rewrite_clicks` settings; sanitization is opt-in, asset rewriting is
 enabled by default, and click wrapping follows `rewrite_creatives` unless set.
 
+Outbound bid requests omit OpenRTB `user.id` by default. Set
+`send_to_bidders = true` under `[ec]` to forward an eligible EC, subject to
+the existing consent and record checks. See
+[Sending the EC to bidders](/guide/configuration#sending-the-ec-to-bidders).
+
 Configured provider IDs appear in response metadata and provider responses.
 Consumers that previously matched the literal provider name `prebid` must use
 the configured provider ID, such as `pbs-main`.
@@ -341,6 +346,10 @@ endpoint has no built-in authentication, CORS grant, or rate limiter.
 **Configuration:** `[creative_opportunities]`, `[auction]`, slot page patterns,
 provider profiles, and consent settings. Bot and prefetch requests retain slot
 shape but skip live provider calls.
+
+Outbound bid requests omit OpenRTB `user.id` by default. Setting
+`[ec].send_to_bidders` to `true` permits eligible EC forwarding under the
+same consent and record checks used by publisher navigation and `/auction`.
 
 **Example:**
 
@@ -1436,7 +1445,7 @@ available when a deployment needs either.
 | Prebid bundle     | `GET /integrations/prebid/bundle.js`; no request body; proxies the configured external bundle                                                                          | Requires `external_bundle_url` and its host in `proxy.allowed_domains`; `v` must satisfy the configured cache mode; response strips unsafe headers and applies the bundle cache contract                                                             | `curl -i 'https://edge.example.com/integrations/prebid/bundle.js?v=<configured-sha256>'`                                                  |
 | Prebid blockers   | `GET` each exact configured `script_patterns` path; returns `200` empty JavaScript to suppress the publisher bundle                                                    | No upstream call; empty list registers none; dedicated CORS is not applicable                                                                                                                                                                        | `curl -i https://edge.example.com/prebid.js`                                                                                              |
 | Sourcepoint CDN   | `GET`, `HEAD`, `OPTIONS`, or `POST /integrations/sourcepoint/cdn/*`; suffix/query and a bounded body proxy to `cdn_origin`; selected consent cookies can round-trip    | Upstream status preserved; cookie-bearing responses are private; eligible static responses use `cache_ttl_seconds`; redirect locations and eligible JS/HTML content are rewritten first-party                                                        | `curl -i https://edge.example.com/integrations/sourcepoint/cdn/unified/wrapperMessagingWithoutDetection.js`                               |
-| Testlight auction | `POST /integrations/testlight/auction`; OpenRTB JSON is bounded, parsed, and sent to the configured endpoint with `user.id` populated from the consent-allowed EC ID   | Malformed/oversized input and transport errors use shared mappings; upstream status/body preserved; no added cache/CORS policy and no EC response header                                                                                             | `curl -X POST https://edge.example.com/integrations/testlight/auction -H 'Content-Type: application/json' -d '{"imp":[{"id":"slot-1"}]}'` |
+| Testlight auction | `POST /integrations/testlight/auction`; bounded OpenRTB JSON is sent to the configured endpoint with `user.id` from an accepted `ts-ec` cookie                         | Malformed/oversized input and transport errors use shared mappings; upstream status/body preserved; no added cache/CORS policy and no EC response header                                                                                             | `curl https://edge.example.com/integrations/testlight/auction -H Content-Type:application/json -b ts-ec=sample -d '{"imp":[{"id":"1"}]}'` |
 
 `adserver_mock`, `creative`, `gpt_diagnostics`, `nextjs`, and `osano` have no
 HTTP endpoint. Their request schema, statuses, cache/CORS contract, rate limit,
@@ -1508,7 +1517,10 @@ Proxies to `cdn.permutive.com` for static assets.
 
 #### POST /integrations/testlight/auction
 
-Testing auction endpoint with EC ID injection.
+Development auction proxy. When enabled, it requires an accepted `ts-ec`
+cookie and uses the cookie value as upstream `user.id`. Testlight applies
+this rewrite independently of `[ec].send_to_bidders`, request consent and
+EC record checks.
 
 **Request Body:**
 
@@ -1522,7 +1534,8 @@ Testing auction endpoint with EC ID injection.
 ```
 
 **Response:**
-Proxies to configured endpoint with `user.id` populated with EC ID.
+Returns the configured endpoint's upstream status and response body. JSON
+responses are reserialized and returned as `application/json`.
 
 **Response Headers:**
 

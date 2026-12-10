@@ -6,10 +6,14 @@ proxy and HTML-rewrite seams. Enabling it requires a valid upstream endpoint.
 ## Auction proxy
 
 `POST /integrations/testlight/auction` accepts a bounded JSON body. The
-request must carry a valid `ts-ec` cookie. Testlight replaces `user.id`
-with the derived EC ID while preserving unknown JSON fields, then sends the
+request must carry an accepted `ts-ec` cookie. Testlight replaces `user.id`
+with that cookie's value while preserving unknown JSON fields, then sends the
 request upstream as JSON. The registry removes the internal EC header before
-dispatch, and Testlight explicitly disables EC-header forwarding.
+dispatch.
+
+Enabling Testlight enables this forwarding even when `[ec].send_to_bidders`
+is `false`. This development route forwards the cookie value without checking
+request consent or reading an EC record.
 
 The upstream response remains status- and header-preserving except for
 `Content-Length`, which is removed after bounded collection. Valid JSON is
