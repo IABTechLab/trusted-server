@@ -434,12 +434,10 @@ jobs:
         id: setup-chrome
         uses: browser-actions/setup-chrome@v1
 
-      # Runs the plain CLI tests plus the ignored browser fixtures with their
-      # zero-match guard. Linux uses the runner image's Chrome; this is the only
-      # Linux run of the browser fixtures.
-      - name: cargo test (browser fixtures)
+      - name: cargo test
         if: runner.os == 'Linux'
-        run: ./scripts/test-cli.sh
+        run: |
+          cargo test --manifest-path crates/trusted-server-cli/Cargo.toml --target "$(rustc -vV | sed -n 's/host: //p')"
 
       # Release builds take their facts from these inputs; check that the
       # actual CLI binary embeds them unchanged. The fictional commit differs
@@ -493,6 +491,15 @@ jobs:
           fi
           cargo test --manifest-path crates/trusted-server-cli/Cargo.toml --target "$TARGET" \
             --test proxy_trust_linux -- --ignored
+
+      # The ignored browser fixtures, with their zero-match guard; the plain CLI
+      # tests already ran above. Linux uses the runner image's Chrome; this is
+      # the only Linux run of the browser fixtures. It runs last and even after
+      # an earlier failure, so a Chrome-only failure cannot skip the other
+      # checks and they cannot hide its result.
+      - name: cargo test (browser fixtures)
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
+        run: ./scripts/test-cli.sh --browser-only
 
   lint-domains:
     # Server-side counterpart to the `ts dev install-hooks` pre-commit hook,

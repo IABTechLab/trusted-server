@@ -374,9 +374,11 @@ root-level `*.md` are ignored). Documentation that Rust embeds with
 `include_str!` must be re-included in each filter, currently
 `docs/guide/integration-guide.md`; `scripts/tests/ci-doc-paths.test.mjs`
 fails when one is missing. `test.yml` and `format.yml` hold required checks and
-are never path-filtered. In `test.yml`, `./scripts/test-cli.sh` (CLI tests plus
-the ignored browser fixtures, with their zero-match guard) runs in the Linux
-leg of the `ts CLI, native` job, and the HTML processor benchmark smoke test
+are never path-filtered. In `test.yml`, the Linux leg of the `ts CLI, native`
+job runs the plain CLI tests and its other checks first, then
+`./scripts/test-cli.sh --browser-only` (the ignored browser fixtures, with
+their zero-match guard) as its last step under `!cancelled()`, so a Chrome-only
+failure cannot skip the other checks. The HTML processor benchmark smoke test
 runs as `cargo test -p trusted-server-core --bench html_processor_bench`.
 Never use `cache: npm` on `actions/setup-node`: it saves a per-PR copy on every
 miss and evicts main's caches. Restore with `.github/actions/npm-cache` and save

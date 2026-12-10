@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Usage: scripts/test-cli.sh [--browser-only] [host-triple]
+# Runs the plain CLI tests, then the ignored browser fixtures. --browser-only
+# skips the plain tests, for a CI step that runs them separately.
+BROWSER_ONLY=0
+if [ "${1:-}" = "--browser-only" ]; then
+  BROWSER_ONLY=1
+  shift
+fi
+
 HOST_TARGET="${1:-$(rustc -vV | awk '/host:/ { print $2 }')}"
 if [ -z "$HOST_TARGET" ]; then
   echo "Failed to detect host target" >&2
@@ -18,7 +27,9 @@ if ! rustup target list --installed | awk -v target="$HOST_TARGET" '$0 == target
   rustup target add "$HOST_TARGET"
 fi
 
-cargo test --package trusted-server-cli --target "$HOST_TARGET"
+if [ "$BROWSER_ONLY" -eq 0 ]; then
+  cargo test --package trusted-server-cli --target "$HOST_TARGET"
+fi
 export TS_AUDIT_BROWSER_TESTS=1
 AUDIT_BROWSER_TEST_FILTERS=(
   "commands::audit::browser::tests::"
