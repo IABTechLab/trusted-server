@@ -155,16 +155,16 @@ concurrency:
       Keep `cache-save-if` main-only and pass `cache-on-failure: false`, so a
       failed saver run on `main` cannot pin a partial cache for the group.
 
-      | Key                         | Saver                                    | Restore-only users                                                               |
-      | --------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------- |
-      | `rust-native`               | `test-axum`                              | `test-parity` (partial), health-startup Axum leg (partial), integration setup action (partial) |
-      | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains` (partial; built without dev-dependencies), `stock-celld-records` (partial; `--all-features`, explicit `--target` host-triple builds) |
-      | `rust-wasip1`               | `test-rust`                              | `worker-auction-deadlines` Spin leg (partial) |
-      | `rust-release-wasip1`       | health-startup Fastly leg                | `test-fastly-eof` (partial), health-startup Spin leg (partial) |
-      | `rust-wasm-unknown`         | `test-cloudflare` (debug check)          | `worker-auction-deadlines` Cloudflare leg (partial) |
-      | `rust-release-wasm-unknown` | health-startup Cloudflare leg            | none                                                                             |
-      | `cargo-spin`                | `test-spin`                              | none                                                                             |
-      | `cargo-clippy`              | `format-rust`                            | none                                                                             |
+  | Key                         | Saver                                    | Restore-only users                                                                                                                                  |
+  | --------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `rust-native`               | `test-axum`                              | `test-parity` (partial), health-startup Axum leg (partial), integration setup action (partial)                                                      |
+  | `rust-cli`                  | `test-cli` (each OS leg saves its entry) | `lint-domains` (partial; built without dev-dependencies), `stock-celld-records` (partial; `--all-features`, explicit `--target` host-triple builds) |
+  | `rust-wasip1`               | `test-rust`                              | `worker-auction-deadlines` Spin leg (partial)                                                                                                       |
+  | `rust-release-wasip1`       | health-startup Fastly leg                | `test-fastly-eof` (partial), health-startup Spin leg (partial)                                                                                      |
+  | `rust-wasm-unknown`         | `test-cloudflare` (debug check)          | `worker-auction-deadlines` Cloudflare leg (partial)                                                                                                 |
+  | `rust-release-wasm-unknown` | health-startup Cloudflare leg            | none                                                                                                                                                |
+  | `cargo-spin`                | `test-spin`                              | none                                                                                                                                                |
+  | `cargo-clippy`              | `format-rust`                            | none                                                                                                                                                |
 
 - [x] Restore Viceroy in `test.yml` and the integration setup action with
       `actions/cache/restore`, saving only on pushes to `main` (the integration
