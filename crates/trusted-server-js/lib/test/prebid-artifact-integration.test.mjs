@@ -482,6 +482,127 @@ describe('tsjs-prebid production artifacts', () => {
     }
   );
 
+  // Prebid 10.26's tcfControl falls back to each purpose's default rule when
+  // an explicit `gdpr.rules` array omits it. The relay guard relies on that:
+  // writing `rules: [basicAds]` must leave Purpose 1 enforcement in place, and
+  // adding `basicAds` to a publisher's storage-only rules must match the
+  // default Purpose 2 gate. These cases fail if a Prebid upgrade changes it.
+  async function runRelayRulesPage({ relaySoftVendorException, purpose1, rules }) {
+    const dom = createPage();
+    const pageWindow = dom.window;
+    const stubs = installNetworkAndConsoleStubs(pageWindow);
+    installServerState(pageWindow, { relaySoftVendorException });
+    pageWindow.eval(noAnalyticsArtifact.bundleCode);
+    pageWindow.eval(shimCode);
+
+    const gdpr = {
+      cmpApi: 'static',
+      consentData: {
+        gdprApplies: true,
+        tcString: 'example-consent',
+        purpose: { consents: { 1: purpose1, 2: true }, legitimateInterests: {} },
+        vendor: { consents: {}, legitimateInterests: {} },
+        // Prebid checks vendorless modules such as SharedID against publisher
+        // purpose consents.
+        publisher: { consents: { 1: purpose1 }, legitimateInterests: {} },
+      },
+      ...(rules === undefined ? {} : { rules }),
+    };
+    pageWindow.pbjs.setConfig({
+      consentManagement: { gdpr },
+      userSync: {
+        syncEnabled: false,
+        userIds: [{ name: 'sharedId', storage: { type: 'cookie', name: '_pubcid', expires: 1 } }],
+      },
+    });
+    const slot = pageWindow.document.createElement('div');
+    slot.id = 'relay-rules-slot';
+    pageWindow.document.body.appendChild(slot);
+
+    await new Promise((resolve) => {
+      pageWindow.pbjs.requestBids({
+        adUnits: [
+          {
+            code: slot.id,
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            bids: [
+              { bidder: 'appnexus', params: { placementId: 1 } },
+              { bidder: 'rubicon', params: { accountId: 1, siteId: 1, zoneId: 1 } },
+            ],
+          },
+        ],
+        timeout: 1000,
+        bidsBackHandler: resolve,
+      });
+    });
+
+    const enforcement = pageWindow.pbjs
+      .getEvents()
+      .filter(({ eventType }) => eventType === 'tcf2Enforcement')
+      .at(-1).args;
+    return {
+      dom,
+      stubs,
+      enforcement,
+      rules: pageWindow.pbjs.getConfig('consentManagement').gdpr.rules,
+    };
+  }
+
+  it.each([
+    { relaySoftVendorException: undefined, purpose1: false },
+    { relaySoftVendorException: true, purpose1: false },
+    { relaySoftVendorException: undefined, purpose1: true },
+    { relaySoftVendorException: true, purpose1: true },
+  ])(
+    'keeps default Purpose 1 storage enforcement when the relay writes basic-ads rules: %j',
+    async ({ relaySoftVendorException, purpose1 }) => {
+      const page = await runRelayRulesPage({ relaySoftVendorException, purpose1 });
+      try {
+        if (relaySoftVendorException) {
+          // The relay replaced the absent rule set with a basic-ads rule only.
+          expect(page.rules).toEqual([
+            expect.objectContaining({
+              purpose: 'basicAds',
+              softVendorExceptions: ['trustedServer'],
+            }),
+          ]);
+        } else {
+          expect(page.rules).toBeUndefined();
+        }
+        // SharedID is vendorless, so Purpose 1 alone decides its device access.
+        expect(page.enforcement.storageBlocked.includes('sharedId')).toBe(!purpose1);
+        expectNoUnexpectedNetworkActivity(page.stubs);
+      } finally {
+        page.dom.window.close();
+      }
+    }
+  );
+
+  it.each([undefined, true])(
+    'keeps the default basic-ads gate for publisher storage-only rules, relay exception %s',
+    async (relaySoftVendorException) => {
+      const storageRule = { purpose: 'storage', enforcePurpose: true, enforceVendor: true };
+      const page = await runRelayRulesPage({
+        relaySoftVendorException,
+        purpose1: true,
+        rules: [storageRule],
+      });
+      try {
+        expect(page.rules[0]).toEqual(storageRule);
+        // Without the relay rule, Prebid still applies its default basic-ads
+        // gate: the vendorless relay and rubicon are both blocked. The relay
+        // rule changes only the relay's outcome.
+        expect(page.enforcement.biddersBlocked).toContain('rubicon');
+        expect(page.enforcement.biddersBlocked.includes('trustedServer')).toBe(
+          relaySoftVendorException !== true
+        );
+        expectNoUnexpectedNetworkActivity(page.stubs);
+      } finally {
+        page.dom.window.close();
+      }
+    }
+  );
+
   it('keeps the served shim Prebid-free', () => {
     expect(analyticsArtifact.bundleCode).toContain(analyticsArtifact.manifest.prebidVersion);
     expect(analyticsArtifact.bundleCode).toContain('_pbjsGlobals');

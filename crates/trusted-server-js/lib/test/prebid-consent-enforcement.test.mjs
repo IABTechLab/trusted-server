@@ -148,6 +148,7 @@ async function runGdprPage(
     throwAfterRelayConfig = false,
     replaceTcfApiBeforeLateEvent = false,
     replaceStalledCmp = false,
+    replaceStubBeforeRelay = false,
     tcDataOverrides,
     lateTcDataOverrides,
     waitPastConsentTimeoutMs = 0,
@@ -191,9 +192,14 @@ async function runGdprPage(
   let registeredConsentListenerCount = 0;
   let removedConsentListenerCount = 0;
   let replacementApiRemoveCount = 0;
+  // A bootstrap stub queues calls until the real CMP drains the queue and
+  // takes over the global. Calls that reach the stub afterwards are lost.
+  let stubDrained = false;
+  let drainedStubSubscriptionCount = 0;
+  const realCmpListenerIds = [];
   const event = (listenerId) => ({ ...tcData(grants, listenerId), ...tcDataOverrides });
   const consentData = event();
-  const cmp = (command, _version, callback, parameter) => {
+  const answerCmp = (command, _version, callback, parameter) => {
     if (command === 'addEventListener') {
       const listenerId = nextListenerId++;
       consentListeners.set(listenerId, callback);
@@ -213,6 +219,24 @@ async function runGdprPage(
       }
       callback(true, true);
     }
+  };
+  const cmp = (command, version, callback, parameter) => {
+    if (stubDrained) {
+      if (command === 'addEventListener') drainedStubSubscriptionCount += 1;
+      return;
+    }
+    answerCmp(command, version, callback, parameter);
+  };
+  const realCmp = (command, version, callback, parameter) => {
+    if (command === 'addEventListener' && typeof callback === 'function') {
+      const recordId = (result, success) => {
+        if (result?.listenerId !== undefined) realCmpListenerIds.push(result.listenerId);
+        callback(result, success);
+      };
+      answerCmp(command, version, recordId, parameter);
+      return;
+    }
+    answerCmp(command, version, callback, parameter);
   };
 
   if (!lateCmp) pageWindow.__tcfapi = cmp;
@@ -282,6 +306,10 @@ async function runGdprPage(
     ),
   });
   const beforeRelay = consentCheckpoint();
+  if (replaceStubBeforeRelay) {
+    stubDrained = true;
+    pageWindow.__tcfapi = realCmp;
+  }
   if (prepareRelayBeforeLateConfig) {
     pageWindow.pbjs.requestBids({
       adUnits: [
@@ -364,6 +392,9 @@ async function runGdprPage(
     removedConsentListenerCount,
     remainingConsentListenerCount: consentListeners.size,
     replacementApiRemoveCount,
+    drainedStubSubscriptionCount,
+    realCmpListenerIds: [...new Set(realCmpListenerIds)],
+    remainingConsentListenerIds: [...consentListeners.keys()],
   };
 }
 
@@ -601,6 +632,39 @@ describe('external bundle TCF enforcement', () => {
       }
     }
   );
+
+  it('subscribes relay rule writes through the CMP that replaced the activation stub', async () => {
+    const result = await runGdprPage(
+      { purpose1: false, vendor97: false },
+      {
+        prepareRelayBeforeLateConfig: true,
+        replaceStubBeforeRelay: true,
+        latePublisherConsentManagement: {
+          gdpr: {
+            cmpApi: 'static',
+            consentData: tcData({ purpose1: false, vendor97: false }),
+          },
+        },
+        cmpEventAfterLateConfig: {},
+      }
+    );
+    try {
+      expect(result.beforeRelay.consentManagement.gdpr.cmpApi).toBe('iab');
+      // Prebid's relay subscription reached the replacement CMP, which
+      // answered it, instead of a stub whose queue was already drained.
+      expect(result.drainedStubSubscriptionCount).toBe(0);
+      expect(result.realCmpListenerIds.length).toBeGreaterThan(0);
+      // After publisher takeover, the replacement's subscriptions are removed
+      // through the replacement itself.
+      for (const listenerId of result.realCmpListenerIds) {
+        expect(result.remainingConsentListenerIds).not.toContain(listenerId);
+      }
+      expect(envelopeRequests(result.requestedUrls)).toEqual([]);
+      expect(result.cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
+    } finally {
+      result.close();
+    }
+  });
 
   it('retires automatic IAB consent when late static GDPR configuration takes ownership', async () => {
     const deniedStaticConsent = {

@@ -836,43 +836,49 @@ function activateManagedUserIdTcfConsent(
       return undefined;
     }
 
-    const originalTcfApi = tcfApi as TcfApi;
     // Prebid owns the callback once it subscribes. Guard every subscription
     // created under this automatic owner, including internal relay rule
     // updates, so a delayed CMP response cannot overwrite consent after
     // publisher ownership transfers.
-    const guardedTcfApi: TcfApi = function (command, version, callback, parameter) {
-      if (command !== 'addEventListener' || typeof callback !== 'function') {
-        return originalTcfApi.call(window, command, version, callback, parameter);
-      }
-
-      const guardedCallback = (result: unknown, success: boolean) => {
-        if (activation.acceptCmpEvents) {
-          callback(result, success);
-          return;
+    const guardTcfApi = (targetTcfApi: TcfApi): TcfApi =>
+      function (command, version, callback, parameter) {
+        if (command !== 'addEventListener' || typeof callback !== 'function') {
+          return targetTcfApi.call(window, command, version, callback, parameter);
         }
 
-        try {
-          const listenerId = isRecord(result) ? result.listenerId : undefined;
-          if (listenerId !== undefined && listenerId !== null) {
-            // Cleanup belongs to the API that accepted this subscription,
-            // even if another CMP now occupies the global with its own ids.
-            originalTcfApi.call(window, 'removeEventListener', version, () => {}, listenerId);
+        const guardedCallback = (result: unknown, success: boolean) => {
+          if (activation.acceptCmpEvents) {
+            callback(result, success);
+            return;
           }
-        } catch (error) {
-          log.error(
-            '[tsjs-prebid] stale automatic IAB consent listener could not be removed',
-            error
-          );
-        }
-      };
 
-      return originalTcfApi.call(window, command, version, guardedCallback, parameter);
-    };
+          try {
+            const listenerId = isRecord(result) ? result.listenerId : undefined;
+            if (listenerId !== undefined && listenerId !== null) {
+              // Cleanup belongs to the API that accepted this subscription,
+              // even if another CMP now occupies the global with its own ids.
+              targetTcfApi.call(window, 'removeEventListener', version, () => {}, listenerId);
+            }
+          } catch (error) {
+            log.error(
+              '[tsjs-prebid] stale automatic IAB consent listener could not be removed',
+              error
+            );
+          }
+        };
+
+        return targetTcfApi.call(window, command, version, guardedCallback, parameter);
+      };
 
     const tcfWindow = window as typeof window & { __tcfapi: TcfApi };
     activation.applyConfig = (value) => {
       const previousTcfApi = tcfWindow.__tcfapi;
+      // Each write makes Prebid subscribe again. Send it to the CMP that holds
+      // the global now: a bootstrap stub replaced after activation may queue
+      // the subscription where nothing will ever answer it.
+      const guardedTcfApi = guardTcfApi(
+        typeof previousTcfApi === 'function' ? previousTcfApi : (tcfApi as TcfApi)
+      );
       tcfWindow.__tcfapi = guardedTcfApi;
       try {
         return setConfig(value);
