@@ -1,30 +1,35 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr as _;
-use std::sync::Arc;
 
 use base64::Engine as _;
 use edgezero_core::body::Body as EdgeBody;
-use http::{Request, header};
+use http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 
-use super::test_executor::execute_standard_fixture;
 use super::*;
 use crate::auction::plan::{
     AuctionPlan, AuctionPlanConfig, BidderId, BidderRouteConfig, NotificationConfig,
     ProviderConfig, ProviderId, RoutingMode,
 };
 use crate::auction::provider::{GenericOpenRtbProvider, ProviderRequestOutcome};
+use crate::auction::routing::RoutedAuction;
 use crate::auction::routing::route_auction;
-use crate::auction::test_support::canonical_parity_auction_request;
+use crate::auction::test_support::{
+    aps_user_eids, assert_no_user_eids, canonical_parity_auction_request,
+    server_side_auction_request, user_eids,
+};
+use crate::auction::types::AuctionResponse;
 use crate::auction::types::{AdFormat, AdSlot, BidStatus, MediaType};
 use crate::consent::jurisdiction::Jurisdiction;
 use crate::consent::{ConsentContext, ConsentSource};
-use crate::platform::PlatformHttpClient;
 use crate::platform::test_support::{
-    HashMapConfigStore, HashMapSecretStore, NoopHttpClient, StubBackend, StubHttpClient,
-    build_services_with_backend_and_http_client, build_services_with_config_secret_and_http_client,
+    HashMapConfigStore, HashMapSecretStore, build_services_with_config_and_secret,
 };
 use crate::request_signing::RequestSigner;
+use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
+use crate::test_support::tests::{
+    VALID_SYNTHETIC_ID, purpose_one_and_four_consent, purpose_one_only_consent,
+};
 
 fn config(profile: &str, profile_config: Value) -> AuctionPlanConfig {
     config_with_endpoint(
@@ -42,6 +47,8 @@ fn config_with_endpoint(profile: &str, profile_config: Value, endpoint: &str) ->
         providers: BTreeMap::from([(
             provider_id.clone(),
             ProviderConfig {
+                allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: profile.to_string(),
                 endpoint: endpoint.to_string(),
@@ -67,6 +74,7 @@ fn config_with_endpoint(profile: &str, profile_config: Value, endpoint: &str) ->
         },
         mediator: None,
         request_signing: None,
+        mtls_slot: Default::default(),
     }
 }
 
@@ -163,18 +171,192 @@ fn deterministic_signer() -> RequestSigner {
             .encode([7_u8; 32])
             .into_bytes(),
     );
-    let services = build_services_with_config_secret_and_http_client(
+    let services = build_services_with_config_and_secret(
         HashMapConfigStore::new(config_data),
         HashMapSecretStore::new(secret_data),
-        Arc::new(NoopHttpClient),
     );
     RequestSigner::from_services(&services).expect("should load deterministic signer")
+}
+
+/// Build an auction request for an active EC through the server-side auction
+/// builder, with slots that the Prebid Server and APS test profiles admit.
+fn identity_auction_request(consent: &ConsentContext) -> crate::auction::types::AuctionRequest {
+    let mut request = server_side_auction_request(VALID_SYNTHETIC_ID, consent);
+    // The canonical slots route to the configured Prebid Server bidder. Slots
+    // carry no identity, so the identity fields still come from the real builder.
+    request.slots = canonical_parity_auction_request().slots;
+    request
+}
+
+/// Serialize the outbound body a profile builds for `request`, as both the
+/// exact JSON text and a parsed value.
+fn identity_body(profile: &str, request: crate::auction::types::AuctionRequest) -> (String, Value) {
+    let config = if profile == "aps" {
+        json!({"account_id": "example-account-id"})
+    } else {
+        json!({})
+    };
+    let (plan, routed) = routed_with_request(profile, config, request, None);
+    let finalization = RequestFinalization {
+        signer: None,
+        signing_params: SigningParams {
+            request_id: routed.inputs()[0].common_request().id.clone(),
+            request_host: "publisher.example".to_string(),
+            request_scheme: "https".to_string(),
+            timestamp: 1_706_900_000,
+        },
+    };
+    let built = match build_request(
+        &routed.inputs()[0],
+        &routed,
+        &plan.providers()[0],
+        321,
+        &finalization,
+    )
+    .expect("should build request")
+    {
+        OpenRtbBuildOutcome::Ready(request) => request,
+        OpenRtbBuildOutcome::NoImpressions => panic!("should retain impression"),
+    };
+    let text = serde_json::to_string(&built).expect("should serialize request");
+    let value = serde_json::from_str(&text).expect("should parse serialized request");
+    (text, value)
+}
+
+/// The EC's stable hash prefix. Any EC-derived value in a body contains it.
+fn ec_hash_prefix() -> &'static str {
+    VALID_SYNTHETIC_ID
+        .split_once('.')
+        .map(|(hash, _)| hash)
+        .expect("should have a hash prefix")
+}
+
+#[test]
+fn bid_bodies_carry_no_ec_without_purpose_four_consent() {
+    for profile in ["prebid-server", "aps"] {
+        let (body, _) = identity_body(
+            profile,
+            identity_auction_request(&purpose_one_only_consent()),
+        );
+
+        assert!(
+            !body.contains(ec_hash_prefix()),
+            "{profile} body should carry no EC when Purpose 4 is refused: {body}"
+        );
+    }
+}
+
+#[test]
+fn bid_bodies_carry_ec_only_as_user_id_with_purpose_one_and_four_consent() {
+    for profile in ["prebid-server", "aps"] {
+        let (body, value) = identity_body(
+            profile,
+            identity_auction_request(&purpose_one_and_four_consent()),
+        );
+
+        assert_eq!(
+            value["user"]["id"],
+            json!(VALID_SYNTHETIC_ID),
+            "{profile} body should send the EC as user.id with Purposes 1 and 4"
+        );
+        let request_id = value["id"].as_str().expect("should have a request id");
+        assert!(
+            request_id.starts_with("ts-req-") && !request_id.contains(ec_hash_prefix()),
+            "{profile} request id should be random, got {request_id}"
+        );
+        assert_eq!(
+            body.matches(ec_hash_prefix()).count(),
+            1,
+            "{profile} body should carry the EC only in user.id: {body}"
+        );
+    }
+}
+
+#[test]
+fn geo_exports_omit_unavailable_partial_fields_across_profiles() {
+    for (profile, config) in [
+        ("prebid-server", json!({})),
+        ("standard", json!({})),
+        ("aps", json!({"account_id": "example-account"})),
+    ] {
+        for region in [None, Some("CA".to_owned())] {
+            let mut request = canonical_parity_auction_request();
+            request.device.as_mut().expect("should have device").geo = Some(
+                crate::platform::GeoInfo::country_region("US", region.clone()),
+            );
+            let serialized =
+                serde_json::to_value(build_with_request(profile, config.clone(), request, None))
+                    .expect("should serialize partial geography");
+            let mut expected = json!({"country": "US", "type": 2});
+            if let Some(region) = region {
+                expected["region"] = json!(region);
+            }
+            assert_eq!(serialized["device"]["geo"], expected, "{profile}");
+        }
+    }
+}
+
+#[test]
+fn geo_exports_preserve_populated_fields_and_real_zero_coordinates() {
+    for (profile, config) in [
+        ("prebid-server", json!({})),
+        ("standard", json!({})),
+        ("aps", json!({"account_id": "example-account"})),
+    ] {
+        for coordinates in [
+            crate::platform::GeoCoordinates {
+                latitude: 12.34,
+                longitude: 56.78,
+            },
+            crate::platform::GeoCoordinates {
+                latitude: 0.0,
+                longitude: 0.0,
+            },
+        ] {
+            let mut request = canonical_parity_auction_request();
+            request
+                .device
+                .as_mut()
+                .expect("should have device")
+                .geo
+                .as_mut()
+                .expect("should have geo")
+                .coordinates = Some(coordinates);
+            let serialized =
+                serde_json::to_value(build_with_request(profile, config.clone(), request, None))
+                    .expect("should serialize populated geography");
+            let mut expected = json!({"country": "US", "region": "CA", "city": "Example City",
+                "metro": "501", "type": 2});
+            if profile == "prebid-server" {
+                expected["lat"] = json!(coordinates.latitude);
+                expected["lon"] = json!(coordinates.longitude);
+            }
+            assert_eq!(serialized["device"]["geo"], expected, "{profile}");
+        }
+    }
 }
 
 #[test]
 fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
     let cases = [
         ("empty", ConsentContext::default()),
+        (
+            "us-country-only-empty",
+            ConsentContext {
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
+            "us-country-only-signals",
+            ConsentContext {
+                raw_us_privacy: Some("1YNN".to_owned()),
+                raw_gpp_string: Some("DBABLA~BVQqAAAAAgA.QA".to_owned()),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("US".to_owned()),
+                ..Default::default()
+            },
+        ),
         (
             "gdpr",
             ConsentContext {
@@ -210,6 +392,40 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 ..Default::default()
             },
         ),
+        (
+            "gpp-not-applicable",
+            ConsentContext {
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::NonRegulated,
+                ..Default::default()
+            },
+        ),
+        (
+            "gdpr-gpp-excludes-tcf",
+            ConsentContext {
+                gdpr_applies: true,
+                raw_tc_string: Some("tc-string".to_string()),
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![-1]),
+                gpp_section_ids: Some(vec![-1]),
+                jurisdiction: Jurisdiction::Gdpr,
+                ..Default::default()
+            },
+        ),
+        (
+            "us-tcf-gpp",
+            ConsentContext {
+                gdpr_applies: true,
+                raw_tc_string: Some("tc-string".to_string()),
+                raw_gpp_string: Some("gpp-string".to_string()),
+                applicable_sections: Some(vec![7]),
+                gpp_section_ids: Some(vec![7]),
+                jurisdiction: Jurisdiction::UsState("CA".to_string()),
+                ..Default::default()
+            },
+        ),
     ];
     for (name, consent) in cases {
         for profile in ["standard", "prebid-server", "aps"] {
@@ -230,7 +446,7 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                     json!(u8::from(consent.gdpr_applies)),
                     "{name}"
                 );
-            } else if name == "empty" {
+            } else if name == "empty" || name == "us-country-only-empty" {
                 assert!(regs.is_none(), "{profile} should omit empty regs");
             } else {
                 let regs = regs.expect("should emit actionable regs");
@@ -250,6 +466,26 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 !serialized.contains("1YYY"),
                 "must never synthesize USP from GPC"
             );
+            if name == "us-country-only-signals" {
+                let regs = regs.expect("should forward country-only US signals");
+                assert_eq!(
+                    regs["gdpr"],
+                    json!(0),
+                    "should not serialize the US pseudo-state as GDPR"
+                );
+                for fields in [regs, &regs["ext"]] {
+                    assert_eq!(fields["us_privacy"], "1YNN", "should preserve US Privacy");
+                    assert_eq!(
+                        fields["gpp"], "DBABLA~BVQqAAAAAgA.QA",
+                        "should preserve GPP"
+                    );
+                    assert_eq!(
+                        fields["gpp_sid"],
+                        json!([7]),
+                        "should preserve real GPP section IDs"
+                    );
+                }
+            }
             if name == "usp-gpp" {
                 let regs = regs.expect("should have explicit fields");
                 assert_eq!(regs["us_privacy"], "1YNN");
@@ -258,6 +494,33 @@ fn consent_matrix_preserves_pbs_standard_and_aps_policies() {
                 assert_eq!(regs["ext"]["us_privacy"], "1YNN");
                 assert_eq!(regs["ext"]["gpp"], "gpp-string");
                 assert_eq!(regs["ext"]["gpp_sid"], json!([7, 8]));
+            }
+            if name == "gpp-not-applicable" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string");
+                assert_eq!(regs["gpp_sid"], json!([-1]));
+                assert_eq!(regs["ext"]["gpp"], "gpp-string");
+                assert_eq!(regs["ext"]["gpp_sid"], json!([-1]));
+            }
+            if name == "gdpr-gpp-excludes-tcf" {
+                let regs = regs.expect("should have explicit fields");
+                if profile == "aps" {
+                    assert_eq!(regs["gpp_sid"], json!([-1]), "APS forwards GPP verbatim");
+                } else {
+                    assert!(
+                        regs.get("gpp").is_none() && regs.get("gpp_sid").is_none(),
+                        "{profile} should omit GPP fields that would override regs.gdpr in PBS"
+                    );
+                    assert!(
+                        regs["ext"].get("gpp").is_none() && regs["ext"].get("gpp_sid").is_none(),
+                        "{profile} should omit regs.ext GPP fields"
+                    );
+                }
+            }
+            if name == "us-tcf-gpp" {
+                let regs = regs.expect("should have explicit fields");
+                assert_eq!(regs["gpp"], "gpp-string", "{profile}");
+                assert_eq!(regs["gpp_sid"], json!([7]), "{profile}");
             }
         }
     }
@@ -807,7 +1070,7 @@ fn pbs_driver_exact_golden_preserves_profile_policy() {
     };
     assert_eq!(
         serde_json::to_string(&request).expect("should serialize PBS driver request"),
-        r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"request_host":"publisher.example","request_scheme":"https"}}}"#,
+        r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"request_host":"publisher.example","request_scheme":"https"}}}"#,
         "should preserve PBS parity differences"
     );
 }
@@ -866,7 +1129,7 @@ fn aps_driver_exact_golden_preserves_profile_policy() {
     let request = build("aps", json!({"account_id": "example-account-id"}), None);
     assert_eq!(
         serde_json::to_string(&request).expect("should serialize APS driver request"),
-        r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}],"w":300,"h":250,"topframe":0},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"account":"example-account-id","sdk":{"source":"prebid","version":"2.2.0"}}}"#,
+        r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}],"w":300,"h":250,"topframe":0},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"account":"example-account-id","sdk":{"source":"prebid","version":"2.2.0"}}}"#,
         "should preserve APS parity differences"
     );
 }
@@ -925,17 +1188,17 @@ fn signed_profiles_and_unsigned_standard_have_exact_full_goldens() {
         (
             "standard",
             json!({"request_ext": {"fictional": true}}),
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"fictional":true,"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"fictional":true,"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
         ),
         (
             "prebid-server",
             json!({}),
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
         ),
         (
             "aps",
             json!({"account_id": "example-account-id"}),
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}],"w":300,"h":250,"topframe":0},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"account":"example-account-id","sdk":{"source":"prebid","version":"2.2.0"},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}],"w":300,"h":250,"topframe":0},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"account":"example-account-id","sdk":{"source":"prebid","version":"2.2.0"},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
         ),
     ];
     for (profile, config, expected) in cases {
@@ -954,9 +1217,53 @@ fn signed_profiles_and_unsigned_standard_have_exact_full_goldens() {
             None,
         ))
         .expect("should serialize unsigned standard request"),
-        r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"fictional":true}}"#,
+        r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"fictional":true}}"#,
         "unsigned standard wire fixture should stay exact"
     );
+}
+
+#[test]
+fn every_profile_writes_eids_to_openrtb_26_user_eids() {
+    let expected =
+        [json!({"source": "identity.example", "uids": [{"id": "fictional-uid", "atype": 1}]})];
+    for (profile, profile_config) in [("standard", json!({})), ("prebid-server", json!({}))] {
+        let request = build(profile, profile_config, None);
+
+        let value = serde_json::to_value(request).expect("should serialize request");
+
+        assert_eq!(
+            user_eids(&value, profile),
+            expected,
+            "{profile} should carry the routed EIDs only in user.eids"
+        );
+    }
+
+    let request = build("aps", json!({"account_id": "example-account-id"}), None);
+
+    let value = serde_json::to_value(request).expect("should serialize request");
+
+    assert_eq!(
+        aps_user_eids(&value, "aps"),
+        expected,
+        "aps should carry the routed EIDs in user.eids and user.ext.eids"
+    );
+}
+
+#[test]
+fn every_profile_omits_both_eid_fields_without_eids() {
+    for (profile, profile_config) in [
+        ("standard", json!({})),
+        ("prebid-server", json!({})),
+        ("aps", json!({"account_id": "example-account-id"})),
+    ] {
+        let mut common = canonical_parity_auction_request();
+        common.user.eids = None;
+        let request = build_with_request(profile, profile_config, common, None);
+
+        let value = serde_json::to_value(request).expect("should serialize request");
+
+        assert_no_user_eids(&value, profile);
+    }
 }
 
 #[test]
@@ -1387,105 +1694,239 @@ fn notification_suppression_matrix_uses_only_exact_valid_returned_seat() {
     );
 }
 
-#[test]
-fn fictional_standard_executor_covers_bid_no_bid_malformed_unused_and_redirect() {
-    futures::executor::block_on(async {
-        let (plan, routed, request) = standard_fixture();
-        let provider = &plan.providers()[0];
-        let client = Arc::new(StubHttpClient::new());
-        client.push_response(
-            200,
-            serde_json::to_vec(&json!({"id":"mismatch","seatbid":[{"seat":"fictional-seat","bid":[
-                {"id":"good","impid":"fictional-slot","price":1.25,"adm":"<div>fictional</div>","w":300,"h":250},
-                {"id":"bad","impid":"fictional-slot","price":null,"adm":"bad","w":300,"h":250}
-            ]}]})).expect("should serialize response"),
-        );
-        let response = execute_standard_fixture(
-            provider,
-            &routed.inputs()[0],
-            &request,
-            &StubBackend,
-            client.as_ref(),
-        )
+/// Builds, sends, and parses one request through the real provider and a scripted client.
+///
+/// The client answers the provider's endpoint with `reply`, and the parsed response comes
+/// back with the client so the test can read what was sent.
+async fn execute_through_provider(
+    plan: &AuctionPlan,
+    routed: &RoutedAuction,
+    reply: ScriptedReply,
+) -> (AuctionResponse, ScriptedHttpClient) {
+    execute_through_provider_with(plan, routed, reply, ScriptedHttpClient::http_client).await
+}
+
+/// [`execute_through_provider`] through the facade `facade` builds over the scripted client.
+async fn execute_through_provider_with(
+    plan: &AuctionPlan,
+    routed: &RoutedAuction,
+    reply: ScriptedReply,
+    facade: impl FnOnce(&ScriptedHttpClient) -> edgezero_core::outbound::HttpClient,
+) -> (AuctionResponse, ScriptedHttpClient) {
+    let provider_plan = plan.providers()[0].clone();
+    let provider = GenericOpenRtbProvider::new(provider_plan.clone());
+    let client = ScriptedHttpClient::new(&TestClock::new());
+    client.respond_to(Method::POST, provider_plan.endpoint.as_str(), reply);
+    let ProviderRequestOutcome::Ready {
+        request,
+        parse_state,
+    } = provider
+        .request_bids_routed(&routed.inputs()[0], routed, 321, None)
+        .expect("should build one provider request")
+    else {
+        panic!("should build an unsent provider request");
+    };
+    let response = facade(&client)
+        .send(request)
         .await
-        .expect("should execute ordinary fixture");
+        .expect("should answer the provider request");
+    let parsed = provider
+        .parse_response_with_state(response, 0, parse_state.as_deref())
+        .await
+        .expect("should parse the provider response");
+    (parsed, client)
+}
+
+/// The standard fixture plan with its provider's `mtls` set to `mtls`.
+fn standard_fixture_with_mtls(mtls: bool) -> (AuctionPlan, RoutedAuction) {
+    let (plan, _routed, _request) = standard_fixture();
+    let mut raw = config(
+        "standard",
+        json!({"request_ext": {"fixture": true}, "imp_ext": {"slot_fixture": true}}),
+    );
+    let provider_id = ProviderId::from_str("fictional-provider").expect("should parse provider");
+    let provider = raw
+        .providers
+        .get_mut(&provider_id)
+        .expect("should find provider");
+    provider.routing = RoutingMode::Explicit;
+    provider.mtls = mtls;
+    raw.bidders.insert(
+        crate::auction::plan::BidderId::from_str("exampleBidder").expect("should parse bidder"),
+        BidderRouteConfig {
+            provider: provider_id,
+        },
+    );
+    let secured = AuctionPlan::compile(raw).expect("should compile the mtls fixture plan");
+    assert_eq!(
+        secured.providers()[0].endpoint,
+        plan.providers()[0].endpoint,
+        "should differ from the standard fixture only in mtls"
+    );
+    let inbound = Request::builder()
+        .uri("https://publisher.example/auction")
+        .body(EdgeBody::empty())
+        .expect("should build inbound request");
+    let routed = route_auction(canonical_parity_auction_request(), &inbound, &secured, None);
+    (secured, routed)
+}
+
+fn bid_reply() -> ScriptedReply {
+    ScriptedReply::status(StatusCode::OK).body(
+        serde_json::to_vec(&json!({"seatbid":[{"seat":"fictional-seat","bid":[
+            {"id":"good","impid":"fictional-slot","price":1.25,"adm":"<div>fictional</div>","w":300,"h":250}
+        ]}]}))
+        .expect("should serialize response"),
+    )
+}
+
+#[test]
+fn mtls_provider_presents_the_auction_identity_and_changes_nothing_else() {
+    futures::executor::block_on(async {
+        let (plain_plan, plain_routed) = standard_fixture_with_mtls(false);
+        let (plain, plain_client) = execute_through_provider_with(
+            &plain_plan,
+            &plain_routed,
+            bid_reply(),
+            ScriptedHttpClient::http_client_with_manifest_identities,
+        )
+        .await;
+        let (secured_plan, secured_routed) = standard_fixture_with_mtls(true);
+        let (secured, secured_client) = execute_through_provider_with(
+            &secured_plan,
+            &secured_routed,
+            bid_reply(),
+            ScriptedHttpClient::http_client_with_manifest_identities,
+        )
+        .await;
+
+        let plain_sent = plain_client.requests();
+        let secured_sent = secured_client.requests();
+        assert_eq!(
+            (plain_sent.len(), secured_sent.len()),
+            (1, 1),
+            "should send one request each"
+        );
+        assert_eq!(
+            plain_sent[0].client_identity, None,
+            "should present no identity without mtls"
+        );
+        assert_eq!(
+            secured_sent[0].client_identity.as_deref(),
+            Some(crate::auction::plan::MtlsSlot::Blue.identity_name()),
+            "should present the auction identity with mtls"
+        );
+        let (plain_request, secured_request) = (&plain_sent[0], &secured_sent[0]);
+        assert_eq!(
+            (
+                &secured_request.method,
+                &secured_request.uri,
+                &secured_request.headers,
+                &secured_request.body,
+                &secured_request.timeout,
+                &secured_request.cache_policy,
+                &secured_request.max_decoded_response_bytes,
+            ),
+            (
+                &plain_request.method,
+                &plain_request.uri,
+                &plain_request.headers,
+                &plain_request.body,
+                &plain_request.timeout,
+                &plain_request.cache_policy,
+                &plain_request.max_decoded_response_bytes,
+            ),
+            "should change nothing else about the request"
+        );
+        assert_eq!(
+            (
+                &secured.status,
+                secured.bids.len(),
+                secured.provider.as_str()
+            ),
+            (&plain.status, plain.bids.len(), plain.provider.as_str()),
+            "should parse and attribute the response as without mtls"
+        );
+        assert_eq!(secured.status, BidStatus::Success);
+    });
+}
+
+#[test]
+fn standard_provider_covers_bid_no_bid_malformed_unused_and_redirect() {
+    futures::executor::block_on(async {
+        let (plan, routed, _request) = standard_fixture();
+        let endpoint = plan.providers()[0].endpoint.as_str().to_owned();
+        let (response, client) = execute_through_provider(
+            &plan,
+            &routed,
+            ScriptedReply::status(StatusCode::OK).body(
+                serde_json::to_vec(&json!({"id":"mismatch","seatbid":[{"seat":"fictional-seat","bid":[
+                    {"id":"good","impid":"fictional-slot","price":1.25,"adm":"<div>fictional</div>","w":300,"h":250},
+                    {"id":"bad","impid":"fictional-slot","price":null,"adm":"bad","w":300,"h":250}
+                ]}]})).expect("should serialize response"),
+            ),
+        )
+        .await;
         assert_eq!(response.status, BidStatus::Success);
         assert_eq!(response.bids.len(), 1, "should isolate malformed sibling");
         assert_eq!(
             response.metadata["routing"]["unused_bidder_params_count"],
             1
         );
+        let sent = client.requests();
         assert_eq!(
-            client.recorded_request_uris(),
-            vec![provider.endpoint.as_str()]
+            sent.iter()
+                .map(|request| request.uri.to_string())
+                .collect::<Vec<_>>(),
+            vec![endpoint.clone()]
         );
-        let headers = &client.recorded_request_headers()[0];
         assert!(
-            !headers.iter().any(|(name, _)| name == "authorization"),
-            "fixture must add no authentication"
+            !sent[0].headers.contains_key(header::AUTHORIZATION),
+            "should add no authentication"
         );
-        let body: Value = serde_json::from_slice(&client.recorded_request_bodies()[0])
-            .expect("should parse recorded body");
+        let body: Value =
+            serde_json::from_slice(&sent[0].body).expect("should parse recorded body");
         assert_eq!(body["ext"]["fixture"], true, "should send static extension");
 
-        let no_bid = Arc::new(StubHttpClient::new());
-        no_bid.push_response(204, Vec::new());
-        let response = execute_standard_fixture(
-            provider,
-            &routed.inputs()[0],
-            &request,
-            &StubBackend,
-            no_bid.as_ref(),
+        let (response, _client) = execute_through_provider(
+            &plan,
+            &routed,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
         )
-        .await
-        .expect("should execute no-bid fixture");
+        .await;
         assert_eq!(response.status, BidStatus::NoBid);
 
-        let malformed = Arc::new(StubHttpClient::new());
-        malformed.push_response(200, b"not-json".to_vec());
-        let response = execute_standard_fixture(
-            provider,
-            &routed.inputs()[0],
-            &request,
-            &StubBackend,
-            malformed.as_ref(),
+        let (response, _client) = execute_through_provider(
+            &plan,
+            &routed,
+            ScriptedReply::status(StatusCode::OK).body("not-json"),
         )
-        .await
-        .expect("should classify malformed response");
+        .await;
         assert_eq!(response.status, BidStatus::Error);
         assert_eq!(response.metadata["error_type"], "parse_response");
 
-        let redirect = Arc::new(StubHttpClient::new());
-        redirect.push_response_with_headers(
-            302,
-            Vec::new(),
-            vec![("location", "https://redirect.example.test/openrtb")],
-        );
-        let response = execute_standard_fixture(
-            provider,
-            &routed.inputs()[0],
-            &request,
-            &StubBackend,
-            redirect.as_ref(),
+        let (response, redirect) = execute_through_provider(
+            &plan,
+            &routed,
+            ScriptedReply::status(StatusCode::FOUND)
+                .header("location", "https://redirect.example.test/openrtb"),
         )
-        .await
-        .expect("should classify redirect");
+        .await;
         assert_eq!(response.status, BidStatus::Error);
         assert_eq!(response.metadata["error_type"], "http_status");
         assert_eq!(response.metadata["http_status"], 302);
+        let sent = redirect.requests();
         assert_eq!(
-            redirect.recorded_request_uris(),
-            vec![provider.endpoint.as_str()],
+            sent.iter()
+                .map(|request| request.uri.to_string())
+                .collect::<Vec<_>>(),
+            vec![endpoint],
             "a 3xx Location must not trigger a second HTTP request"
         );
         assert_eq!(
-            redirect.recorded_backend_names(),
-            vec!["stub-backend"],
-            "the common driver must perform exactly one underlying send for a 3xx"
+            sent[0].host_authority, "exchange.example.test",
+            "should send the request to the provider's own authority"
         );
-        let spec = provider.backend_spec();
-        assert_eq!(spec.host, "exchange.example.test");
-        assert_eq!(spec.discriminator.as_deref(), Some("fictional-provider"));
     });
 }
 
@@ -1510,47 +1951,27 @@ fn prebid_endpoint_normalization_reaches_generic_execution_and_preserves_custom_
                 .body(EdgeBody::empty())
                 .expect("should build inbound request");
             let routed = route_auction(canonical_parity_auction_request(), &inbound, &plan, None);
-            let provider_plan = plan.providers()[0].clone();
-            let provider = GenericOpenRtbProvider::new(provider_plan.clone());
-            let client = Arc::new(StubHttpClient::new());
-            client.push_response(204, Vec::new());
-            let services = build_services_with_backend_and_http_client(
-                Arc::new(StubBackend),
-                Arc::clone(&client) as Arc<dyn PlatformHttpClient>,
+
+            let (response, client) = execute_through_provider(
+                &plan,
+                &routed,
+                ScriptedReply::status(StatusCode::NO_CONTENT),
+            )
+            .await;
+
+            let sent = client.requests();
+            assert_eq!(sent.len(), 1, "should send exactly one request");
+            assert_eq!(
+                response.provider, "fictional-provider",
+                "should parse the provider response"
             );
-            let mut reserved_backend_names = HashSet::new();
-
-            let outcome = provider
-                .request_bids_routed(
-                    &routed.inputs()[0],
-                    &routed,
-                    321,
-                    321,
-                    None,
-                    &services,
-                    &mut reserved_backend_names,
-                )
-                .await
-                .expect("should launch one Prebid Server request");
-            let ProviderRequestOutcome::Pending { request, .. } = outcome else {
-                panic!("should launch a pending Prebid Server request");
-            };
-            let selected = services
-                .http_client()
-                .select(vec![request])
-                .await
-                .expect("should select one Prebid Server response");
-            let response = selected
-                .ready
-                .expect("should receive the Prebid Server response");
-
-            assert_eq!(response.response.status(), http::StatusCode::NO_CONTENT);
-            assert_eq!(client.recorded_backend_names(), vec!["stub-backend"]);
-            assert_eq!(client.recorded_request_methods(), vec!["POST"]);
-            assert_eq!(client.recorded_request_uris(), vec![expected_endpoint]);
-            assert_eq!(provider_plan.backend_spec().host, "pbs.example");
-            let body: Value = serde_json::from_slice(&client.recorded_request_bodies()[0])
-                .expect("should parse recorded Prebid Server body");
+            assert_eq!(
+                (sent[0].method.as_str(), sent[0].uri.to_string()),
+                ("POST", expected_endpoint.to_owned())
+            );
+            assert_eq!(sent[0].host_authority, "pbs.example");
+            let body: Value =
+                serde_json::from_slice(&sent[0].body).expect("should parse recorded body");
             assert!(
                 !body
                     .as_object()
@@ -1558,6 +1979,46 @@ fn prebid_endpoint_normalization_reaches_generic_execution_and_preserves_custom_
                     .is_empty()
             );
         }
+    });
+}
+
+#[test]
+fn opted_in_http_provider_is_sent_plain_http_on_its_configured_port() {
+    futures::executor::block_on(async {
+        let mut raw =
+            config_with_endpoint("prebid-server", json!({}), "http://pbs.example.com:8000");
+        raw.providers
+            .values_mut()
+            .for_each(|provider| provider.allow_insecure_http = true);
+        let plan = AuctionPlan::compile(raw).expect("should compile the opted-in HTTP provider");
+        let inbound = Request::builder()
+            .uri("https://publisher.example/auction")
+            .body(EdgeBody::empty())
+            .expect("should build inbound request");
+        let routed = route_auction(canonical_parity_auction_request(), &inbound, &plan, None);
+
+        let (_response, client) = execute_through_provider(
+            &plan,
+            &routed,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        )
+        .await;
+
+        let sent = client.requests();
+        assert_eq!(sent.len(), 1, "should send exactly one request");
+        assert_eq!(
+            (
+                sent[0].uri.scheme_str(),
+                sent[0].uri.port_u16(),
+                sent[0].uri.to_string()
+            ),
+            (
+                Some("http"),
+                Some(8000),
+                "http://pbs.example.com:8000/openrtb2/auction".to_owned()
+            ),
+            "should target the opted-in provider without TLS on its configured port"
+        );
     });
 }
 

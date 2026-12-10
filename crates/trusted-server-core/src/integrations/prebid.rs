@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
-#[cfg(test)]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,8 +12,11 @@ use base64::{
     },
 };
 use edgezero_core::body::Body as EdgeBody;
+use edgezero_core::outbound::OutboundResponse;
+#[cfg(test)]
+use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding};
 use error_stack::{Report, ResultExt};
-use http::header::HeaderValue;
+use http::header::{HeaderMap, HeaderValue};
 use http::{Method, StatusCode, header};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -35,31 +37,30 @@ use crate::auction::routing::{PrebidTransportHeaders, ProviderAuctionInput};
 #[cfg(test)]
 use crate::auction::types::{AuctionContext, AuctionRequest, MediaType};
 use crate::auction::types::{AuctionResponse, Bid as AuctionBid};
-use crate::cache_policy::{CacheControlPolicy, EdgeCacheHeader};
+#[cfg(test)]
+use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
+use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
 use crate::consent_config::ConsentForwardingMode;
 use crate::constants::{COOKIE_EUCONSENT_V2, COOKIE_GPP, COOKIE_GPP_SID, COOKIE_US_PRIVACY};
-use crate::cookies::{CONSENT_COOKIE_NAMES, parse_cookies_to_jar};
+use crate::cookies::{CONSENT_COOKIE_NAMES, parse_cookies_to_jar, tcf_consent_cookie};
 use crate::error::TrustedServerError;
 #[cfg(test)]
 use crate::http_util::RequestInfo;
 use crate::integrations::{
     AttributeRewriteAction, IntegrationAttributeContext, IntegrationAttributeRewriter,
     IntegrationEndpoint, IntegrationHeadInjector, IntegrationHtmlContext, IntegrationProxy,
-    IntegrationRegistration, UPSTREAM_RTB_MAX_RESPONSE_BYTES, collect_response_bounded,
-};
-#[cfg(test)]
-use crate::integrations::{
-    ensure_integration_backend_with_timeout, predict_integration_backend_name,
+    IntegrationRegistration, UPSTREAM_RTB_MAX_RESPONSE_BYTES,
 };
 #[cfg(test)]
 use crate::openrtb::{
     Banner, ConsentedProvidersSettings, Device, Format, Geo, Imp, ImpExt, ImpStoredRequest,
     OpenRtbRequest, PrebidExt, PrebidImpExt, Publisher, Regs, RegsExt, RequestExt, Site, ToExt,
-    TrustedServerExt, User, UserExt, to_openrtb_i32,
+    TrustedServerExt, User, UserExt, to_openrtb_i32, to_openrtb_user_eids,
 };
 #[cfg(test)]
-use crate::platform::PlatformHttpRequest;
-use crate::platform::{PlatformResponse, RuntimeServices};
+use crate::outbound::{DEFAULT_BUFFERED_RESPONSE_BYTES, buffered, outbound_request};
+use crate::outbound::{OutboundRequestSource, outbound_error};
+use crate::platform::RuntimeServices;
 use crate::proxy::{ProxyRequestConfig, is_host_allowed, proxy_request};
 #[cfg(test)]
 use crate::request_signing::{RequestSigner, SIGNING_VERSION, SigningParams};
@@ -256,6 +257,9 @@ pub enum PrebidUserIdStorageType {
     Cookie,
     /// Store the module's value in browser local storage.
     Html5,
+    /// Store the module's value in both a browser cookie and local storage.
+    #[serde(rename = "cookie&html5")]
+    CookieAndHtml5,
 }
 
 /// Browser storage settings forwarded verbatim to a Prebid User ID module.
@@ -520,10 +524,50 @@ pub struct PrebidBundleModulesConfig {
     pub analytics: Option<Vec<String>>,
 }
 
-/// Browser-only Prebid integration settings.
+/// Browser behavior installed by the Prebid integration.
+#[derive(Debug, Default, Copy, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrebidMode {
+    /// Install the Trusted Server bidder and publisher auction integration.
+    #[default]
+    Auction,
+    /// Capture native IDs and merge the server mirror into publisher auctions.
+    Identity,
+}
+
+/// Prebid's consent-hash field lists, disabled-COPPA representation and
+/// contribution of a consent handler without data.
+///
+/// Request transport for Additional Consent and Google Consent Mode is not
+/// supported; publishers enabling those signals can still differ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrebidConsentHashFormat {
+    /// Prebid.js through 11.13: two TCF fields, literal `0` for COPPA, and
+    /// the hash of JSON `null` for a handler without data.
+    #[default]
+    Legacy,
+    /// Prebid.js 11.14 through 11.40: two TCF fields, hashed COPPA `false`,
+    /// and an empty contribution for a handler without data.
+    WithCoppa,
+    /// Prebid.js 11.41 through 11.53: three TCF fields, hashed COPPA `false`,
+    /// and an empty contribution for a handler without data.
+    WithAddtlConsent,
+    /// Prebid.js 11.54 onward: three TCF fields, hashed COPPA `false`, and
+    /// the hash of JSON `null` for a handler without data.
+    WithNullHash,
+}
+
+/// Browser Prebid integration and companion-cookie compatibility settings.
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct PrebidIntegrationConfig {
+    /// Browser integration mode; defaults to [`PrebidMode::Auction`].
+    #[serde(default)]
+    pub mode: PrebidMode,
+    /// Format used for `SharedID`'s server-written consent-hash companion.
+    #[serde(default)]
+    pub consent_hash_format: PrebidConsentHashFormat,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -575,6 +619,8 @@ pub struct PrebidIntegrationConfig {
 impl Default for PrebidIntegrationConfig {
     fn default() -> Self {
         Self {
+            mode: PrebidMode::default(),
+            consent_hash_format: PrebidConsentHashFormat::default(),
             enabled: default_enabled(),
             account_id: None,
             timeout_ms: default_timeout_ms(),
@@ -675,6 +721,8 @@ impl IntegrationConfig for PrebidIntegrationConfig {
 impl From<&LegacyPrebidServerConfig> for PrebidIntegrationConfig {
     fn from(config: &LegacyPrebidServerConfig) -> Self {
         Self {
+            mode: PrebidMode::default(),
+            consent_hash_format: PrebidConsentHashFormat::default(),
             enabled: config.enabled,
             account_id: config.account_id.clone(),
             timeout_ms: config.timeout_ms,
@@ -1123,8 +1171,13 @@ impl PrebidIntegration {
             .change_context(TrustedServerError::Prebid {
                 message: "Failed to build Prebid script handler response".to_string(),
             })?;
-        CacheControlPolicy::NoStorePrivate
-            .apply_to_headers(response.headers_mut(), EdgeCacheHeader::None);
+        // Let a late preload reuse the placeholder, but expire it quickly because
+        // this URL serves the real script when Trusted Server stops handling it.
+        CachePolicy {
+            browser_ttl: Some(Duration::from_secs(60)),
+            ..CachePolicy::private_revalidate()
+        }
+        .apply_to_headers(response.headers_mut(), EdgeCacheHeader::None);
         Ok(response)
     }
 
@@ -1147,6 +1200,7 @@ impl PrebidIntegration {
             } else {
                 Vec::new()
             }),
+            auction_enabled: plan.enabled(),
             ..InjectedPrebidClientConfig::from(browser_config)
         };
         let config_json = serialize_injected_prebid_config(&payload);
@@ -1301,7 +1355,6 @@ impl PrebidIntegration {
         })?;
 
         let proxy_config = ProxyRequestConfig::new(target_url)
-            .without_ec_id()
             .without_forward_headers()
             .with_streaming()
             .with_allowed_domains(&settings.proxy.allowed_domains)
@@ -1515,6 +1568,49 @@ impl IntegrationHeadInjector for PrebidIntegration {
         PREBID_INTEGRATION_ID
     }
 
+    fn head_inserts_with_identity_routes(
+        &self,
+        ctx: &IntegrationHtmlContext<'_>,
+        can_read: bool,
+        can_report: bool,
+    ) -> Vec<String> {
+        let mut inserts = self.head_inserts_with_ec_route(ctx, can_report);
+        if can_read
+            && crate::ec::sharedid::SharedIdStorage::from_managed_user_ids(
+                &self.config.managed_user_ids,
+            )
+            .write_back_cookie()
+            .is_some()
+        {
+            inserts.insert(
+                1,
+                format!(
+                    r#"<script>window.__tsjs_prebid.sharedIdHashRoute="{}";</script>"#,
+                    crate::ec::app::EC_PATH,
+                ),
+            );
+        }
+        inserts
+    }
+
+    fn head_inserts_with_ec_route(
+        &self,
+        ctx: &IntegrationHtmlContext<'_>,
+        ec_route_available: bool,
+    ) -> Vec<String> {
+        let mut inserts = self.head_inserts(ctx);
+        if self.config.mode == PrebidMode::Identity && ec_route_available {
+            inserts.insert(
+                1,
+                format!(
+                    r#"<script>window.__tsjs_prebid.ecRoute="{}";</script>"#,
+                    crate::ec::app::EC_PATH,
+                ),
+            );
+        }
+        inserts
+    }
+
     fn head_inserts(&self, _ctx: &IntegrationHtmlContext<'_>) -> Vec<String> {
         if let Some(inserts) = &self.planned_head_inserts {
             return inserts.clone();
@@ -1593,6 +1689,7 @@ impl<'a> From<&'a PrebidManagedUserIdConfig> for InjectedManagedUserId<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InjectedPrebidClientConfig<'a> {
+    mode: PrebidMode,
     account_id: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     managed_user_ids: Vec<InjectedManagedUserId<'a>>,
@@ -1607,11 +1704,14 @@ struct InjectedPrebidClientConfig<'a> {
     client_side_bidders: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     excluded_gam_ad_unit_path_suffixes: &'a [String],
+    /// Whether the server auction is on. Declared last so it serializes last.
+    auction_enabled: bool,
 }
 
 impl<'a> From<&'a PrebidIntegrationConfig> for InjectedPrebidClientConfig<'a> {
     fn from(config: &'a PrebidIntegrationConfig) -> Self {
         Self {
+            mode: config.mode,
             account_id: config.account_id.as_deref().unwrap_or_default(),
             managed_user_ids: config
                 .managed_user_ids
@@ -1625,6 +1725,7 @@ impl<'a> From<&'a PrebidIntegrationConfig> for InjectedPrebidClientConfig<'a> {
             server_side_bidders: None,
             client_side_bidders: &config.client_side_bidders,
             excluded_gam_ad_unit_path_suffixes: &config.excluded_gam_ad_unit_path_suffixes,
+            auction_enabled: true,
         }
     }
 }
@@ -2047,7 +2148,7 @@ fn non_empty_override_object(
 #[cfg(test)]
 fn copy_request_headers(
     from: &http::Request<EdgeBody>,
-    to: &mut http::Request<EdgeBody>,
+    to: &mut HeaderMap,
     consent_forwarding: ConsentForwardingMode,
     client_ip: Option<std::net::IpAddr>,
 ) {
@@ -2065,7 +2166,7 @@ fn copy_request_headers(
 /// Applies the common browser-header and consent-cookie policy for PBS.
 pub(crate) fn apply_prebid_transport_headers(
     from: &PrebidTransportHeaders,
-    to: &mut http::Request<EdgeBody>,
+    to: &mut HeaderMap,
     consent_forwarding: ConsentForwardingMode,
     client_ip: Option<std::net::IpAddr>,
 ) {
@@ -2089,7 +2190,7 @@ fn apply_prebid_header_values(
     user_agent: Option<&HeaderValue>,
     referer: Option<&HeaderValue>,
     accept_language: Option<&HeaderValue>,
-    to: &mut http::Request<EdgeBody>,
+    to: &mut HeaderMap,
     consent_forwarding: ConsentForwardingMode,
     client_ip: Option<std::net::IpAddr>,
 ) {
@@ -2099,24 +2200,23 @@ fn apply_prebid_header_values(
         (header::ACCEPT_LANGUAGE, accept_language),
     ] {
         if let Some(value) = value {
-            to.headers_mut().insert(name, value.clone());
+            to.insert(name, value.clone());
         }
     }
 
     if let Some(ip) = client_ip
         && let Ok(value) = HeaderValue::from_str(&ip.to_string())
     {
-        to.headers_mut()
-            .insert(header::HeaderName::from_static("x-forwarded-for"), value);
+        to.insert(header::HeaderName::from_static("x-forwarded-for"), value);
     }
 
     // Rebuild the destination header so no stale or arbitrary cookies survive.
-    to.headers_mut().remove(header::COOKIE);
+    to.remove(header::COOKIE);
     if consent_forwarding == ConsentForwardingMode::OpenrtbOnly {
         return;
     }
     if let Some(value) = consent_cookies.header() {
-        to.headers_mut().insert(header::COOKIE, value.clone());
+        to.insert(header::COOKIE, value.clone());
     }
 }
 
@@ -2147,7 +2247,13 @@ impl PrebidConsentCookies {
         let jar = parse_cookies_to_jar(header);
         let mut pairs = Vec::new();
         for name in CONSENT_COOKIE_NAMES {
-            let Some(cookie) = jar.get(name) else {
+            let selected = if *name == COOKIE_EUCONSENT_V2 {
+                // Use the canonical name on the wire, including in cookies-only mode.
+                tcf_consent_cookie(&jar)
+            } else {
+                jar.get(name)
+            };
+            let Some(cookie) = selected else {
                 continue;
             };
             if let Some(value) = prebid_cookie_value(name, cookie.value()) {
@@ -2236,6 +2342,11 @@ impl PrebidConsentCookies {
     }
 }
 
+/// Returns whether a trimmed `__gpp_sid` token is a valid decimal or `-1` sentinel.
+fn is_valid_gpp_sid_token(section: &str) -> bool {
+    section == "-1" || (!section.is_empty() && section.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Preserves safe values and normalizes decimal GPP section whitespace.
 fn prebid_cookie_value<'a>(name: &str, value: &'a str) -> Option<Cow<'a, str>> {
     if valid_prebid_cookie_value(name, value) {
@@ -2253,7 +2364,7 @@ fn prebid_cookie_value<'a>(name: &str, value: &'a str) -> Option<Cow<'a, str>> {
     let sections = unquoted.split(',').map(str::trim).collect::<Vec<_>>();
     if sections
         .iter()
-        .any(|section| section.is_empty() || !section.bytes().all(|byte| byte.is_ascii_digit()))
+        .any(|section| !is_valid_gpp_sid_token(section))
     {
         return None;
     }
@@ -2271,11 +2382,9 @@ fn valid_prebid_cookie_value(name: &str, value: &str) -> bool {
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .unwrap_or(value);
-    // GPP section IDs use comma-separated decimals, already accepted by consent extraction.
+    // GPP section IDs use comma-separated decimals (plus `-1` sentinel), already accepted by consent extraction.
     if name == COOKIE_GPP_SID && value.contains(',') {
-        return value.split(',').all(|section| {
-            !section.is_empty() && section.bytes().all(|byte| byte.is_ascii_digit())
-        });
+        return value.split(',').all(is_valid_gpp_sid_token);
     }
     // RFC 6265 cookie-octet excludes whitespace, quotes, commas, semicolons and backslashes.
     value
@@ -2305,26 +2414,29 @@ pub(crate) async fn parse_planned_prebid_response(
     provider_id: &str,
     profile: &PrebidProfilePlan,
     input: &ProviderAuctionInput,
-    response: PlatformResponse,
+    response: OutboundResponse,
     response_time_ms: u64,
     auction_id: &str,
 ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-    let response = response.response;
     let status = response.status();
     let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body_bytes = collect_response_bounded(
-        response.into_body(),
-        UPSTREAM_RTB_MAX_RESPONSE_BYTES,
-        "prebid",
-    )
-    .await
-    .change_context(TrustedServerError::Prebid {
-        message: "Failed to read Prebid response body".to_string(),
-    });
+    // The request buffered the response under the same cap.
+    let body_bytes = response
+        .into_bytes_bounded(UPSTREAM_RTB_MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|error| {
+            outbound_error(
+                error,
+                TrustedServerError::Prebid {
+                    message: "Failed to read Prebid response body".to_string(),
+                },
+                OutboundRequestSource::Internal,
+            )
+        });
 
     if !status.is_success() {
         log::warn!("Prebid auction {auction_id:?} returned non-success status: {status}");
@@ -2332,7 +2444,7 @@ pub(crate) async fn parse_planned_prebid_response(
             Ok(body_bytes) => Some(body_bytes),
             Err(error) => {
                 log::warn!(
-                    "Prebid auction {auction_id:?} failed to read non-success response body: {error:?}"
+                    "Provider '{provider_id}' Prebid auction {auction_id:?} failed to read non-success response body: {error:?}"
                 );
                 None
             }
@@ -2901,11 +3013,11 @@ impl PrebidAuctionProvider {
                     .map(|ac| ConsentedProvidersSettings {
                         consented_providers: Some(ac.clone()),
                     }),
-                // EIDs resolved from the KV identity graph and consent-gated
-                // in `handle_auction` via `gate_eids_by_consent`.
-                eids: request.user.eids.clone(),
             }
             .to_ext(),
+            // EIDs resolved from the KV identity graph and consent-gated
+            // in `handle_auction` via `gate_eids_by_consent`.
+            eids: to_openrtb_user_eids(request.user.eids.as_deref()),
             ..Default::default()
         });
 
@@ -2961,19 +3073,15 @@ impl PrebidAuctionProvider {
                 ip: d.ip.clone(),
                 geo: d.geo.as_ref().map(|geo| Geo {
                     country: Some(geo.country.clone()),
-                    city: Some(geo.city.clone()),
+                    city: geo.city.clone(),
                     region: geo.region.clone(),
-                    lat: Some(geo.latitude),
-                    lon: Some(geo.longitude),
-                    // DMA/metro code: convert i64 to string for OpenRTB.
-                    // Fastly returns 0 for "no metro code"; negative values
-                    // are not realistic for DMA codes so the > 0 guard is
-                    // sufficient.
-                    metro: if geo.metro_code > 0 {
-                        Some(geo.metro_code.to_string())
-                    } else {
-                        None
-                    },
+                    lat: geo.coordinates.map(|coordinates| coordinates.latitude),
+                    lon: geo.coordinates.map(|coordinates| coordinates.longitude),
+                    // Fastly returns 0 for "no metro code".
+                    metro: geo
+                        .metro_code
+                        .filter(|code| *code > 0)
+                        .map(|code| code.to_string()),
                     r#type: Some(2),
                     ..Default::default()
                 }),
@@ -3130,18 +3238,16 @@ impl PrebidAuctionProvider {
         // backward compatibility with older exchanges. Extract top-level
         // values first, then clone once into the ext to avoid extra copies.
         let us_privacy = ctx.raw_us_privacy.clone();
-        let gpp = ctx.raw_gpp_string.clone();
-        let gpp_sid = ctx.gpp_section_ids.clone();
+        let (gpp, gpp_sid) = crate::consent::regs_gpp_fields(ctx, gdpr);
 
         // RegsExt uses u8 for GDPR (Prebid convention) while the top-level
         // Regs uses bool (OpenRTB proto). Map accordingly.
         let gdpr_u8 = gdpr.map(u8::from);
-        let gpp_sid_u16 = gpp_sid.clone();
         let ext = RegsExt {
             gdpr: gdpr_u8,
             us_privacy: us_privacy.clone(),
             gpp: gpp.clone(),
-            gpp_sid: gpp_sid_u16,
+            gpp_sid: gpp_sid.clone(),
         };
 
         Some(Regs {
@@ -3149,9 +3255,7 @@ impl PrebidAuctionProvider {
             gdpr,
             us_privacy,
             gpp,
-            gpp_sid: gpp_sid
-                .map(|ids| ids.into_iter().map(i32::from).collect())
-                .unwrap_or_default(),
+            gpp_sid: gpp_sid.unwrap_or_default(),
             ext: ext.to_ext(),
         })
     }
@@ -3243,11 +3347,10 @@ impl PrebidAuctionProvider {
 
     async fn parse_response_inner(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
         auction_id: Option<&str>,
     ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-        let response = response.response;
         let status = response.status();
         let content_type = response
             .headers()
@@ -3255,16 +3358,18 @@ impl PrebidAuctionProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
 
-        // Parse response — collect_response_bounded caps memory from misbehaving providers.
-        let body_bytes = collect_response_bounded(
-            response.into_body(),
-            UPSTREAM_RTB_MAX_RESPONSE_BYTES,
-            "prebid",
-        )
-        .await
-        .change_context(TrustedServerError::Prebid {
-            message: "Failed to read Prebid response body".to_string(),
-        });
+        let body_bytes = response
+            .into_bytes_bounded(UPSTREAM_RTB_MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|error| {
+                outbound_error(
+                    error,
+                    TrustedServerError::Prebid {
+                        message: "Failed to read Prebid response body".to_string(),
+                    },
+                    OutboundRequestSource::Internal,
+                )
+            });
 
         if !status.is_success() {
             let auction_id = auction_id.unwrap_or("<unavailable>");
@@ -3613,60 +3718,47 @@ impl AuctionProvider for PrebidAuctionProvider {
             }
         }
 
-        // Create HTTP request
-        let mut pbs_req = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(self.auction_endpoint_url())
-            .body(EdgeBody::empty())
-            .change_context(TrustedServerError::Prebid {
-                message: "Failed to build Prebid request".to_string(),
-            })?;
-        copy_request_headers(
-            context.request,
-            &mut pbs_req,
-            self.config.consent_forwarding,
-            context.services.client_info().client_ip,
-        );
-
         let pbs_body = serde_json::to_vec(&openrtb).change_context(TrustedServerError::Prebid {
             message: "Failed to serialize Prebid request body".to_string(),
         })?;
+        let target = outbound_request(http::Method::POST, &self.auction_endpoint_url()).map_err(
+            |error| {
+                outbound_error(
+                    error,
+                    TrustedServerError::Prebid {
+                        message: "Failed to build Prebid request".to_string(),
+                    },
+                    OutboundRequestSource::Internal,
+                )
+            },
+        )?;
+        // Uses context.timeout_ms (auction-scoped) rather than the 15 s fixed
+        // timeout proxy endpoints use.
+        let mut pbs_req = buffered(
+            target,
+            Duration::from_millis(u64::from(context.timeout_ms)),
+            DEFAULT_BUFFERED_RESPONSE_BYTES,
+            ResponseDecoding::Decode,
+        )
+        .cache_policy(OutboundCachePolicy::Bypass)
+        .body(pbs_body);
+        copy_request_headers(
+            context.request,
+            pbs_req.headers_mut(),
+            self.config.consent_forwarding,
+            context.services.client_info().client_ip,
+        );
         pbs_req.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        *pbs_req.body_mut() = EdgeBody::from(pbs_body);
 
-        // Uses context.timeout_ms (auction-scoped) rather than the 15 s fixed
-        // timeout in ensure_integration_backend, which is for proxy endpoints.
-        // Send request asynchronously with auction-scoped timeout
-        let backend_name = ensure_integration_backend_with_timeout(
-            context.services,
-            &self.config.server_url,
-            "prebid",
-            Duration::from_millis(u64::from(context.timeout_ms)),
-        )
-        .change_context(TrustedServerError::Auction {
-            message: format!(
-                "Failed to resolve backend for Prebid Server endpoint: {}",
-                self.config.server_url
-            ),
-        })?;
-        let pending = context
-            .services
-            .http_client()
-            .send_async(PlatformHttpRequest::new(pbs_req, backend_name).with_cache_bypass())
-            .await
-            .change_context(TrustedServerError::Prebid {
-                message: "Failed to send async request to Prebid Server".to_string(),
-            })?;
-
-        Ok(ProviderRequestOutcome::pending(pending))
+        Ok(ProviderRequestOutcome::ready(pbs_req))
     }
 
     async fn parse_response(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
     ) -> Result<AuctionResponse, Report<TrustedServerError>> {
         self.parse_response_inner(response, response_time_ms, None)
@@ -3675,7 +3767,7 @@ impl AuctionProvider for PrebidAuctionProvider {
 
     async fn parse_response_with_context(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
         request: &AuctionRequest,
         _context: &AuctionContext<'_>,
@@ -3694,22 +3786,6 @@ impl AuctionProvider for PrebidAuctionProvider {
 
     fn is_enabled(&self) -> bool {
         self.config.enabled
-    }
-
-    fn backend_name(&self, services: &RuntimeServices, timeout_ms: u32) -> Option<String> {
-        predict_integration_backend_name(
-            services,
-            &self.config.server_url,
-            PREBID_INTEGRATION_ID,
-            Duration::from_millis(u64::from(timeout_ms)),
-        )
-        .inspect_err(|e| {
-            log::error!(
-                "Failed to predict backend name for Prebid server URL '{}': {e:?}",
-                self.config.server_url
-            );
-        })
-        .ok()
     }
 }
 
@@ -3763,32 +3839,40 @@ mod tests {
         ProviderId, RoutingMode,
     };
     use crate::auction::test_support::{
-        canonical_parity_auction_request,
-        create_test_auction_context as shared_test_auction_context,
+        assert_no_user_eids, canonical_parity_auction_request,
+        create_test_auction_context as shared_test_auction_context, user_eids,
     };
     use crate::auction::types::{
         AdFormat, AdSlot, AuctionContext, AuctionRequest, DeviceInfo, PublisherInfo, UserInfo,
     };
 
     use crate::consent::{ConsentContext, ConsentSource};
+    use crate::ec::app::{IdentityApp, IdentityPlatform};
+    use crate::ec::kv_backend::test_support::InMemoryEcKv;
     use crate::geo::GeoInfo;
     use crate::html_processor::{HtmlProcessorConfig, create_html_processor};
     use crate::integrations::{
         AttributeRewriteAction, IntegrationDocumentState, IntegrationRegistry,
     };
+    use crate::outbound::{
+        BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, REDIRECT_CHAIN_DEADLINE,
+    };
+    use crate::platform::test_support::build_services_with_outbound_client;
     use crate::platform::test_support::{
-        HashMapConfigStore, HashMapSecretStore, NoopConfigStore, NoopGeo, NoopHttpClient,
-        NoopSecretStore, StubHttpClient, build_services_with_config_secret_and_http_client,
-        build_services_with_http_client, build_services_with_http_client_and_client_ip,
+        HashMapConfigStore, HashMapSecretStore, build_services_with_config_and_secret,
     };
-    use crate::platform::{
-        ClientInfo, PlatformBackend, PlatformBackendSpec, PlatformError, RuntimeServices,
-    };
+
     use crate::settings::Settings;
     use crate::streaming_processor::{Compression, PipelineConfig, StreamingPipeline};
+    use crate::test_support::scripted_client::{
+        ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock, outbound_response,
+    };
     use crate::test_support::tests::create_test_settings;
     use base64::engine::general_purpose::STANDARD as TEST_BASE64_STANDARD;
     use bytes::Bytes;
+    use edgezero_core::outbound::{
+        OutboundCachePolicy, OutboundRequest, ResponseDecoding, ResponseMode,
+    };
     use http::Method;
     use serde_json::json;
     use std::collections::{BTreeMap, HashMap};
@@ -3890,63 +3974,6 @@ mod tests {
         }
     }
 
-    struct PredictOnlyBackend;
-
-    impl PlatformBackend for PredictOnlyBackend {
-        fn naming_policy(&self) -> crate::platform::BackendNamingPolicy {
-            crate::platform::BackendNamingPolicy::Axum
-        }
-
-        fn predict_name(
-            &self,
-            spec: &PlatformBackendSpec,
-        ) -> Result<String, Report<PlatformError>> {
-            Ok(format!(
-                "predicted_{}_{}_{}_{}",
-                spec.scheme,
-                spec.host,
-                spec.first_byte_timeout.as_millis(),
-                spec.between_bytes_timeout.as_millis()
-            ))
-        }
-
-        fn ensure(&self, _spec: &PlatformBackendSpec) -> Result<String, Report<PlatformError>> {
-            Ok("unused".to_string())
-        }
-    }
-
-    fn services_with_backend(backend: impl PlatformBackend + 'static) -> RuntimeServices {
-        RuntimeServices::builder()
-            .config_store(Arc::new(NoopConfigStore))
-            .secret_store(Arc::new(NoopSecretStore))
-            .kv_store(Arc::new(edgezero_core::key_value_store::NoopKvStore))
-            .backend(Arc::new(backend))
-            .http_client(Arc::new(NoopHttpClient))
-            .geo(Arc::new(NoopGeo))
-            .client_info(ClientInfo {
-                client_ip: None,
-                tls_protocol: None,
-                tls_cipher: None,
-                ..ClientInfo::default()
-            })
-            .build()
-    }
-
-    #[test]
-    fn prebid_backend_name_delegates_to_platform_backend_prediction() {
-        let provider = PrebidAuctionProvider::new(base_config());
-        let services = services_with_backend(PredictOnlyBackend);
-
-        let backend_name = provider
-            .backend_name(&services, 123)
-            .expect("should predict backend name through platform backend");
-
-        assert_eq!(
-            backend_name, "predicted_https_prebid.example_123_123",
-            "should cap both first-byte and between-bytes timeouts to the auction budget"
-        );
-    }
-
     fn test_sri(algorithm: &str, digest: &[u8]) -> String {
         format!("{algorithm}-{}", TEST_BASE64_STANDARD.encode(digest))
     }
@@ -3981,11 +4008,16 @@ mod tests {
         .expect("should parse response body as utf-8")
     }
 
+    /// The RTB response cap as a body length.
+    fn rtb_cap_len() -> usize {
+        usize::try_from(UPSTREAM_RTB_MAX_RESPONSE_BYTES).expect("should fit the RTB cap in usize")
+    }
+
     fn prebid_platform_response(
         status: StatusCode,
         content_type: Option<&str>,
         body: impl Into<Vec<u8>>,
-    ) -> PlatformResponse {
+    ) -> OutboundResponse {
         prebid_platform_response_with_body(status, content_type, EdgeBody::from(body.into()))
     }
 
@@ -3993,13 +4025,13 @@ mod tests {
         status: StatusCode,
         content_type: Option<&str>,
         body: EdgeBody,
-    ) -> PlatformResponse {
+    ) -> OutboundResponse {
         let mut builder = http::Response::builder().status(status);
         if let Some(content_type) = content_type {
             builder = builder.header(header::CONTENT_TYPE, content_type);
         }
 
-        PlatformResponse::new(
+        outbound_response(
             builder
                 .body(body)
                 .expect("should build Prebid platform response"),
@@ -4044,12 +4076,8 @@ mod tests {
     }
 
     #[test]
-    fn prebid_provider_uses_platform_http_client_for_bid_request() {
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response(200, br#"{"seatbid":[]}"#.to_vec());
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+    fn prebid_provider_returns_an_unsent_bid_request() {
+        let services = crate::platform::test_support::noop_services();
         let settings = make_settings();
         let provider = PrebidAuctionProvider::new(base_config());
         let auction_request = create_test_auction_request();
@@ -4062,7 +4090,6 @@ mod tests {
             settings: &settings,
             request: &http_req,
             timeout_ms: 500,
-            transport_timeout_ms: 500,
             provider_responses: None,
             services: &services,
         };
@@ -4070,28 +4097,25 @@ mod tests {
         let outcome =
             futures::executor::block_on(provider.request_bids(&auction_request, &context))
                 .expect("should start request");
-        let ProviderRequestOutcome::Pending { request, .. } = outcome else {
-            panic!("should return a pending Prebid request");
+        let ProviderRequestOutcome::Ready { request, .. } = outcome else {
+            panic!("should return an unsent Prebid request");
         };
 
-        assert!(
-            request.backend_name().is_some(),
-            "should preserve backend correlation"
+        assert_eq!(
+            (request.method(), request.uri().to_string()),
+            (&http::Method::POST, provider.auction_endpoint_url()),
+            "should build one POST to the auction endpoint"
         );
         assert_eq!(
-            stub.recorded_backend_names().len(),
-            1,
-            "should launch one upstream request through PlatformHttpClient"
+            request.into_parts().cache_policy,
+            OutboundCachePolicy::Bypass,
+            "should bypass caches for personalized bid traffic"
         );
     }
 
     #[test]
     fn request_bids_sets_trusted_server_request_host_to_publisher_domain_not_edge_host() {
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response(200, br#"{"seatbid":[]}"#.to_vec());
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = crate::platform::test_support::noop_services();
         let settings = make_settings();
         let provider = PrebidAuctionProvider::new(base_config());
         let auction_request = create_test_auction_request();
@@ -4109,18 +4133,13 @@ mod tests {
             settings: &settings,
             request: &http_req,
             timeout_ms: 500,
-            transport_timeout_ms: 500,
             provider_responses: None,
             services: &services,
         };
 
-        futures::executor::block_on(provider.request_bids(&auction_request, &context))
-            .expect("should start request");
-
-        let bodies = stub.recorded_request_bodies();
-        assert_eq!(bodies.len(), 1, "should send one upstream PBS request");
-        let sent: Json =
-            serde_json::from_slice(&bodies[0]).expect("should parse sent OpenRTB request body");
+        let request = unsent_bid_request(&provider, &auction_request, &context);
+        let sent: Json = serde_json::from_slice(&request_body(request))
+            .expect("should parse sent OpenRTB request body");
         let request_host = sent["ext"]["trusted_server"]["request_host"]
             .as_str()
             .expect("should set ext.trusted_server.request_host");
@@ -4128,6 +4147,29 @@ mod tests {
             request_host, auction_request.publisher.domain,
             "request_host should be the publisher domain, not the edge Host header"
         );
+    }
+
+    /// Runs the provider's `request_bids` and returns the request it built, unsent.
+    fn unsent_bid_request(
+        provider: &PrebidAuctionProvider,
+        request: &AuctionRequest,
+        context: &AuctionContext<'_>,
+    ) -> OutboundRequest {
+        let outcome = futures::executor::block_on(provider.request_bids(request, context))
+            .expect("should build the PBS request");
+        let ProviderRequestOutcome::Ready { request, .. } = outcome else {
+            panic!("should return an unsent PBS request");
+        };
+        request
+    }
+
+    /// The buffered body of an unsent request.
+    fn request_body(request: OutboundRequest) -> Bytes {
+        request
+            .into_parts()
+            .body
+            .into_bytes()
+            .expect("should buffer the PBS request body")
     }
 
     fn create_test_auction_context<'a>(
@@ -4284,6 +4326,99 @@ server_url = "https://prebid.example/openrtb2/auction"
     }
 
     #[test]
+    fn ec_route_injection_requires_identity_mode_and_a_bound_record_store() {
+        for mode in ["identity", "auction"] {
+            for (sourcepoint_enabled, rewrite_sdk) in [
+                (None, true),
+                (Some(false), true),
+                (Some(true), true),
+                (Some(true), false),
+            ] {
+                let mut settings = make_settings();
+                if let Some(enabled) = sourcepoint_enabled {
+                    settings
+                        .integrations
+                        .insert_config(
+                            "sourcepoint",
+                            &json!({
+                                "enabled": enabled, "rewrite_sdk": rewrite_sdk,
+                            }),
+                        )
+                        .expect("should configure Sourcepoint consent synchronization");
+                }
+                settings
+                    .integrations
+                    .insert_config(
+                        PREBID_INTEGRATION_ID,
+                        &json!({
+                            "enabled": true,
+                            "mode": mode,
+                            "managed_user_ids": [{"name":"sharedId","storage":{"type":"cookie","name":"_pubcid"}}],
+                            "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js"
+                        }),
+                    )
+                    .expect("should configure Prebid mode");
+                let plan = Arc::new(
+                    crate::auction::compile_auction_plan(&settings)
+                        .expect("should compile auction plan"),
+                );
+                let mut registry = IntegrationRegistry::with_plan(&settings, plan)
+                    .expect("should build integration registry");
+                let mut identity =
+                    IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
+                        .expect("should build unsupported identity app");
+                let document_state = IntegrationDocumentState::default();
+                let context = IntegrationHtmlContext {
+                    request_host: "pub.example",
+                    request_scheme: "https",
+                    origin_host: "origin.example",
+                    document_state: &document_state,
+                };
+                registry = registry
+                    .clone()
+                    .with_identity_graph_available(identity.identity_graph().is_some());
+                assert!(
+                    !registry.head_inserts(&context).join("").contains("ecRoute"),
+                    "should omit route when the app returns 501, even in identity mode"
+                );
+                Arc::get_mut(&mut identity)
+                    .expect("should own identity app")
+                    .bind_record_store(Arc::new(InMemoryEcKv::new("prebid-injection")));
+                registry = registry
+                    .clone()
+                    .with_identity_graph_available(identity.identity_graph().is_some());
+                let inserts = registry.head_inserts(&context);
+                assert!(
+                    inserts
+                        .iter()
+                        .any(|snippet| snippet.contains("sharedIdHashRoute")),
+                    "should allow read-only hash completion in either mode and with either consent writer"
+                );
+                let route = inserts.iter().position(|insert| insert.contains("ecRoute"));
+                assert_eq!(
+                    route.is_some(),
+                    mode == "identity" && sourcepoint_enabled != Some(true),
+                    "should inject only identity mode with a real bound store and no Sourcepoint writer"
+                );
+                if let Some(index) = route {
+                    assert!(
+                        index > 0 && inserts[0].contains("window.__tsjs_prebid="),
+                        "should create the config before assigning its EC route"
+                    );
+                    assert!(
+                        inserts[index].contains("/_ts/api/v1/ec"),
+                        "should inject the mounted same-origin route path"
+                    );
+                    assert!(
+                        inserts[index + 1].contains("src="),
+                        "should assign the route before loading the external bundle"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn planned_registration_canonicalizes_excluded_gam_ad_unit_path_suffixes() {
         let mut settings = make_settings();
         settings
@@ -4368,6 +4503,39 @@ refresh_in_seconds = 3600
             storage.refresh_in_seconds,
             Some(3600),
             "should preserve refresh interval"
+        );
+    }
+
+    #[test]
+    fn managed_user_ids_accept_prebid_cookie_and_html5_storage() {
+        let config = parse_prebid_toml(
+            r#"
+[integrations.prebid]
+server_url = "https://prebid.example/openrtb2/auction"
+
+[[integrations.prebid.managed_user_ids]]
+name = "exampleId"
+
+[integrations.prebid.managed_user_ids.storage]
+type = "cookie&html5"
+name = "example_env"
+"#,
+        );
+
+        let [entry] = config.managed_user_ids.as_slice() else {
+            panic!("should parse exactly one managed User ID entry");
+        };
+        let storage = entry.storage.as_ref().expect("should parse storage");
+
+        assert_eq!(
+            storage.storage_type,
+            PrebidUserIdStorageType::CookieAndHtml5,
+            "should accept Prebid's combined storage mechanism"
+        );
+        assert_eq!(
+            serde_json::to_value(storage.storage_type).expect("should serialize storage type"),
+            json!("cookie&html5"),
+            "should forward the combined mechanism to Prebid unchanged"
         );
     }
 
@@ -5028,13 +5196,15 @@ external_bundle_sri = "sha384-AAAA"
             .and_then(|value| value.to_str().ok())
             .expect("should have cache-control");
         assert_eq!(
-            cache_control, "no-store, private",
-            "neutralized stable shim must not be cached for a year"
+            cache_control, "private, max-age=60",
+            "should cache the placeholder briefly in the browser only"
         );
-        assert!(
-            response.headers().get("surrogate-control").is_none(),
-            "neutralized shim must not emit edge-cache headers"
-        );
+        for header_name in EDGE_CACHE_HEADER_NAMES {
+            assert!(
+                !response.headers().contains_key(*header_name),
+                "should not emit shared-cache header {header_name} for the placeholder"
+            );
+        }
 
         let body = String::from_utf8(
             response
@@ -5329,7 +5499,7 @@ external_bundle_sri = "sha384-AAAA"
         );
     }
     #[test]
-    fn external_bundle_handler_fetches_and_sanitizes_with_platform_client() {
+    fn external_bundle_handler_fetches_and_sanitizes_the_bundle() {
         futures::executor::block_on(async {
             let sha256 = "a".repeat(64);
             let mut config = base_config();
@@ -5338,20 +5508,19 @@ external_bundle_sri = "sha384-AAAA"
             let mut settings = make_settings();
             settings.proxy.allowed_domains = vec!["assets.example".to_string()];
 
-            let stub = Arc::new(StubHttpClient::new());
-            stub.push_response_with_headers(
-                200,
-                b"console.log('bundle');".to_vec(),
-                vec![
-                    (header::CONTENT_TYPE.as_str(), "text/html"),
-                    (header::CACHE_CONTROL.as_str(), "private, max-age=0"),
-                    (header::SET_COOKIE.as_str(), "bad=1; Path=/"),
-                    ("x-upstream", "leak"),
-                ],
+            let clock = TestClock::new();
+            let upstream = ScriptedHttpClient::new(&clock);
+            upstream.respond_to(
+                Method::GET,
+                "https://assets.example/prebid/trusted-prebid.js",
+                ScriptedReply::status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE.as_str(), "text/html")
+                    .header(header::CACHE_CONTROL.as_str(), "private, max-age=0")
+                    .header(header::SET_COOKIE.as_str(), "bad=1; Path=/")
+                    .header("x-upstream", "leak")
+                    .body("console.log('bundle');"),
             );
-            let services = build_services_with_http_client(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let services = build_services_with_outbound_client(&upstream, &clock);
             let req = http::Request::builder()
                 .method(Method::GET)
                 .uri(format!(
@@ -5397,28 +5566,28 @@ external_bundle_sri = "sha384-AAAA"
                 "should preserve bundle bytes"
             );
 
+            let requests = upstream.requests();
+            assert_eq!(requests.len(), 1, "should make one upstream request");
+            let sent = &requests[0];
             assert_eq!(
-                stub.recorded_request_uris(),
-                vec!["https://assets.example/prebid/trusted-prebid.js".to_string()],
+                sent.uri.to_string(),
+                "https://assets.example/prebid/trusted-prebid.js",
                 "should fetch the configured external bundle URL without adding EC query params"
             );
-            let recorded_headers = stub.recorded_request_headers();
-            assert_eq!(
-                recorded_headers.len(),
-                1,
-                "should make one upstream request"
-            );
-            assert!(
-                !recorded_headers[0]
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(header::COOKIE.as_str())),
-                "external bundle fetch should not forward client cookies"
-            );
-            assert!(
-                !recorded_headers[0]
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(header::ACCEPT.as_str())),
-                "external bundle fetch should not forward client headers"
+            // Neither the client's cookies nor its other headers reach the bundle host.
+            sent.assert_headers(&[]);
+            sent.assert_followed_transport(
+                ExpectedTransport {
+                    timeout: BUFFERED_TIMEOUT,
+                    response_mode: ResponseMode::Buffered {
+                        max_bytes: DEFAULT_BUFFERED_RESPONSE_BYTES,
+                    },
+                    response_decoding: ResponseDecoding::Original,
+                    cache_policy: OutboundCachePolicy::PlatformDefault,
+                },
+                clock
+                    .monotonic_clock()
+                    .deadline_after(REDIRECT_CHAIN_DEADLINE),
             );
         });
     }
@@ -5449,6 +5618,66 @@ external_bundle_sri = "sha384-AAAA"
                 .iter()
                 .any(|r| r.path == PREBID_BUNDLE_ROUTE && r.method == Method::GET),
             "should register the bundle route"
+        );
+    }
+
+    #[test]
+    fn consent_hash_format_defaults_and_validates() {
+        let config: PrebidIntegrationConfig =
+            serde_json::from_value(json!({})).expect("should parse default browser config");
+        assert_eq!(
+            serde_json::to_value(&config).expect("should serialize browser config")["consent_hash_format"],
+            json!("legacy"),
+            "should preserve the legacy hash format by default"
+        );
+        for format in [
+            "legacy",
+            "with-coppa",
+            "with-addtl-consent",
+            "with-null-hash",
+        ] {
+            let config: PrebidIntegrationConfig =
+                serde_json::from_value(json!({"consent_hash_format": format}))
+                    .expect("should parse a supported consent hash format");
+            assert_eq!(
+                serde_json::to_value(&config).expect("should serialize browser config")["consent_hash_format"],
+                json!(format),
+                "should preserve the selected format"
+            );
+        }
+        assert!(
+            serde_json::from_value::<PrebidIntegrationConfig>(
+                json!({"consent_hash_format": "unknown"})
+            )
+            .is_err(),
+            "should reject an unknown consent hash format"
+        );
+    }
+
+    #[test]
+    fn browser_mode_defaults_and_validates() {
+        let config: PrebidIntegrationConfig =
+            serde_json::from_value(json!({})).expect("should parse default browser config");
+        assert_eq!(
+            config.mode,
+            PrebidMode::Auction,
+            "should default to auction mode"
+        );
+        let config: PrebidIntegrationConfig = serde_json::from_value(json!({"mode": "identity"}))
+            .expect("should parse identity mode");
+        assert_eq!(
+            config.mode,
+            PrebidMode::Identity,
+            "should select identity mode"
+        );
+        assert!(
+            serde_json::from_value::<PrebidIntegrationConfig>(json!({"mode": "other"})).is_err(),
+            "should reject an unknown mode"
+        );
+        let payload = serialize_injected_prebid_config(&InjectedPrebidClientConfig::from(&config));
+        assert!(
+            payload.contains(r#""mode":"identity""#),
+            "should inject identity mode"
         );
     }
 
@@ -5685,6 +5914,7 @@ external_bundle_sri = "sha384-AAAA"
         let integration = PrebidIntegration::new(base_config());
         let mut browser_config = PrebidIntegrationConfig::default();
         browser_config.account_id = Some("browser-account".to_string());
+        browser_config.mode = PrebidMode::Identity;
         browser_config.timeout_ms = 1750;
         browser_config.debug = false;
         let plan = AuctionPlan::compile(AuctionPlanConfig {
@@ -5693,6 +5923,8 @@ external_bundle_sri = "sha384-AAAA"
                 (
                     ProviderId::from_str("pbs-primary").expect("should parse provider ID"),
                     ProviderConfig {
+                        allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "prebid-server".to_string(),
                         endpoint: "https://primary.example.test/openrtb".to_string(),
@@ -5705,6 +5937,8 @@ external_bundle_sri = "sha384-AAAA"
                 (
                     ProviderId::from_str("pbs-secondary").expect("should parse provider ID"),
                     ProviderConfig {
+                        allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "prebid-server".to_string(),
                         endpoint: "https://secondary.example.test/openrtb".to_string(),
@@ -5733,12 +5967,17 @@ external_bundle_sri = "sha384-AAAA"
             ]),
             mediator: None,
             request_signing: None,
+            mtls_slot: Default::default(),
         })
         .expect("should compile plan while browser integration is not part of compilation");
 
         let inserts = integration.head_inserts_for_plan(&browser_config, &plan);
         let script = &inserts[0];
 
+        assert!(
+            script.contains(r#""mode":"identity""#),
+            "should inject planned browser mode"
+        );
         assert!(script.contains(r#""timeout":1750,"debug":false"#));
         assert!(
             script.contains(r#""serverSideBidders":["primaryRoute","secondaryRoute"]"#),
@@ -5748,6 +5987,10 @@ external_bundle_sri = "sha384-AAAA"
         assert!(!script.contains("pbs-secondary"));
         assert!(!script.contains("3000"));
         assert!(!script.contains("4000"));
+        assert!(
+            script.contains(r#""auctionEnabled":true"#),
+            "should mark an enabled auction: {script}"
+        );
 
         let disabled_plan = plan.clone().with_enabled(false);
         let disabled_inserts = integration.head_inserts_for_plan(&browser_config, &disabled_plan);
@@ -5755,6 +5998,47 @@ external_bundle_sri = "sha384-AAAA"
             disabled_inserts[0].contains(r#""serverSideBidders":[]"#),
             "auction kill switch should suppress browser server-side bidders: {}",
             disabled_inserts[0]
+        );
+        assert!(
+            disabled_inserts[0].contains(r#""auctionEnabled":false"#),
+            "should mark a disabled auction: {}",
+            disabled_inserts[0]
+        );
+
+        // An empty `serverSideBidders` is not the signal: an enabled auction
+        // whose providers have no browser routes stays on.
+        let routeless_plan = AuctionPlan::compile(AuctionPlanConfig {
+            timeout_ms: 2500,
+            providers: BTreeMap::from([(
+                ProviderId::from_str("pbs-primary").expect("should parse provider ID"),
+                ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
+                    protocol: "openrtb-2.6".to_string(),
+                    profile: "prebid-server".to_string(),
+                    endpoint: "https://primary.example.test/openrtb".to_string(),
+                    timeout_ms: Some(3000),
+                    routing: RoutingMode::Explicit,
+                    notifications: NotificationConfig::default(),
+                    profile_config: json!({"debug": true}),
+                },
+            )]),
+            bidders: BTreeMap::new(),
+            mediator: None,
+            request_signing: None,
+            mtls_slot: Default::default(),
+        })
+        .expect("should compile an enabled plan without browser routes");
+        let routeless_inserts = integration.head_inserts_for_plan(&browser_config, &routeless_plan);
+        assert!(
+            routeless_inserts[0].contains(r#""serverSideBidders":[]"#),
+            "should inject no browser route codes: {}",
+            routeless_inserts[0]
+        );
+        assert!(
+            routeless_inserts[0].contains(r#""auctionEnabled":true"#),
+            "should keep an enabled auction on without browser routes: {}",
+            routeless_inserts[0]
         );
     }
 
@@ -6243,12 +6527,14 @@ external_bundle_sri = "sha384-AAAA"
             user_agent: Some("TestAgent".to_string()),
             ip: None,
             geo: Some(GeoInfo {
-                city: "Berlin".to_string(),
+                city: Some("Berlin".to_string()),
                 country: "DE".to_string(),
-                continent: "EU".to_string(),
-                latitude: 52.52,
-                longitude: 13.405,
-                metro_code: 0,
+                continent: Some("EU".to_string()),
+                coordinates: Some(crate::platform::GeoCoordinates {
+                    latitude: 52.52,
+                    longitude: 13.405,
+                }),
+                metro_code: Some(0),
                 region: None,
                 asn: None,
             }),
@@ -6337,12 +6623,14 @@ external_bundle_sri = "sha384-AAAA"
             user_agent: Some("TestAgent".to_string()),
             ip: None,
             geo: Some(GeoInfo {
-                city: "New York".to_string(),
+                city: Some("New York".to_string()),
                 country: "US".to_string(),
-                continent: "NA".to_string(),
-                latitude: 40.7128,
-                longitude: -74.006,
-                metro_code: 501,
+                continent: Some("NA".to_string()),
+                coordinates: Some(crate::platform::GeoCoordinates {
+                    latitude: 40.7128,
+                    longitude: -74.006,
+                }),
+                metro_code: Some(501),
                 region: Some("NY".to_string()),
                 asn: None,
             }),
@@ -6376,12 +6664,14 @@ external_bundle_sri = "sha384-AAAA"
             user_agent: Some("TestAgent".to_string()),
             ip: None,
             geo: Some(GeoInfo {
-                city: "New York".to_string(),
+                city: Some("New York".to_string()),
                 country: "US".to_string(),
-                continent: "NA".to_string(),
-                latitude: 40.7128,
-                longitude: -74.006,
-                metro_code: 501,
+                continent: Some("NA".to_string()),
+                coordinates: Some(crate::platform::GeoCoordinates {
+                    latitude: 40.7128,
+                    longitude: -74.006,
+                }),
+                metro_code: Some(501),
                 region: Some("NY".to_string()),
                 asn: None,
             }),
@@ -6525,7 +6815,7 @@ external_bundle_sri = "sha384-AAAA"
         assert_eq!(
             regs.gpp_sid,
             vec![2i32, 6i32],
-            "should convert gpp_sid u16 to i32"
+            "should populate top-level regs.gpp_sid"
         );
 
         // Verify dual-placement in ext
@@ -6542,6 +6832,185 @@ external_bundle_sri = "sha384-AAAA"
             ext.get("gpp_sid"),
             Some(&serde_json::json!([2, 6])),
             "should mirror gpp_sid in regs.ext"
+        );
+    }
+
+    #[test]
+    fn build_regs_forwards_applicable_us_section_without_gdpr_true() {
+        let gpp_string = crate::consent::gpp::tests::gpp_with_sections(&[
+            (2, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+        let mut ctx =
+            crate::consent::build_context_from_signals(&crate::consent::RawConsentSignals {
+                raw_gpp_string: Some(gpp_string.clone()),
+                raw_gpp_sid: Some("7".to_owned()),
+                ..Default::default()
+            });
+        ctx.jurisdiction = crate::consent::jurisdiction::Jurisdiction::UsState("CA".to_owned());
+
+        let regs = PrebidAuctionProvider::build_regs(Some(&ctx))
+            .expect("should produce regs for US GPP context");
+
+        assert_eq!(
+            regs.gdpr,
+            Some(false),
+            "US request with __gpp_sid=7 should emit gdpr=false, not gdpr=true"
+        );
+        assert_eq!(regs.gpp.as_deref(), Some(gpp_string.as_str()));
+        assert_eq!(regs.gpp_sid, vec![7i32], "should forward applicable [7]");
+
+        let ext = regs
+            .ext
+            .as_ref()
+            .expect("should mirror fields into regs.ext");
+        assert_eq!(ext.get("gdpr"), Some(&serde_json::json!(0)));
+        assert_eq!(ext.get("gpp_sid"), Some(&serde_json::json!([7])));
+    }
+
+    #[test]
+    fn build_regs_forwards_not_applicable_gpp_sid_sentinel() {
+        let ctx = ConsentContext {
+            raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
+            applicable_sections: Some(vec![-1]),
+            gpp_section_ids: Some(vec![-1]),
+            jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+            ..Default::default()
+        };
+
+        let regs = PrebidAuctionProvider::build_regs(Some(&ctx))
+            .expect("should produce regs for GPP [-1] sentinel");
+
+        assert_eq!(regs.gdpr, Some(false));
+        assert_eq!(
+            regs.gpp_sid,
+            vec![-1i32],
+            "should forward -1 in top-level regs.gpp_sid"
+        );
+        let ext = regs
+            .ext
+            .as_ref()
+            .expect("should mirror fields into regs.ext");
+        assert_eq!(
+            ext.get("gpp_sid"),
+            Some(&serde_json::json!([-1])),
+            "should mirror -1 in regs.ext.gpp_sid"
+        );
+    }
+
+    #[test]
+    fn build_regs_omits_gpp_fields_when_gdpr_applies_but_gpp_sid_excludes_tcf() {
+        // PBS-Go treats a non-empty regs.gpp_sid without section 2 as "GDPR
+        // does not apply" and ignores regs.gdpr = 1, which would disable its
+        // per-vendor TCF enforcement. Omit both GPP fields in that case.
+        for (sids, jurisdiction, gdpr_applies) in [
+            (
+                vec![-1],
+                crate::consent::jurisdiction::Jurisdiction::Gdpr,
+                true,
+            ),
+            (
+                vec![7],
+                crate::consent::jurisdiction::Jurisdiction::Gdpr,
+                true,
+            ),
+            (
+                vec![0],
+                crate::consent::jurisdiction::Jurisdiction::Gdpr,
+                true,
+            ),
+            (
+                vec![7],
+                crate::consent::jurisdiction::Jurisdiction::Gdpr,
+                false,
+            ),
+            (
+                vec![7],
+                crate::consent::jurisdiction::Jurisdiction::Unknown,
+                true,
+            ),
+            (
+                vec![-1],
+                crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                true,
+            ),
+        ] {
+            let ctx = ConsentContext {
+                raw_tc_string: gdpr_applies.then(|| "CPXxRfA".to_string()),
+                raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
+                gpp_section_ids: Some(sids.clone()),
+                gdpr_applies,
+                jurisdiction: jurisdiction.clone(),
+                ..Default::default()
+            };
+
+            let regs = PrebidAuctionProvider::build_regs(Some(&ctx))
+                .expect("should produce regs for GDPR context");
+
+            assert_eq!(
+                regs.gdpr,
+                Some(true),
+                "should keep gdpr=1 for {sids:?} {jurisdiction:?}"
+            );
+            assert!(
+                regs.gpp.is_none(),
+                "should omit regs.gpp for {sids:?} {jurisdiction:?}"
+            );
+            assert!(
+                regs.gpp_sid.is_empty(),
+                "should omit regs.gpp_sid for {sids:?} {jurisdiction:?}"
+            );
+            let ext = regs
+                .ext
+                .as_ref()
+                .expect("should mirror fields into regs.ext");
+            assert_eq!(ext.get("gdpr"), Some(&serde_json::json!(1)));
+            assert!(
+                ext.get("gpp").is_none() && ext.get("gpp_sid").is_none(),
+                "should omit regs.ext GPP fields for {sids:?} {jurisdiction:?}"
+            );
+        }
+
+        // US-state requests with a standalone TC cookie (CMPs using TCF in the
+        // US) keep the CMP-declared US section so PBS applies US rules.
+        for sids in [vec![7], vec![-1]] {
+            let us_tcf = ConsentContext {
+                raw_tc_string: Some("CPXxRfA".to_string()),
+                raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
+                gpp_section_ids: Some(sids.clone()),
+                gdpr_applies: true,
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::UsState("CA".to_owned()),
+                ..Default::default()
+            };
+            let regs = PrebidAuctionProvider::build_regs(Some(&us_tcf))
+                .expect("should produce regs for US TCF context");
+            assert_eq!(regs.gdpr, Some(true));
+            assert_eq!(
+                regs.gpp.as_deref(),
+                Some("DBACNYA~CPXxRfA"),
+                "US-state request should keep regs.gpp for {sids:?}"
+            );
+            assert_eq!(
+                regs.gpp_sid, sids,
+                "US-state request should keep regs.gpp_sid for {sids:?}"
+            );
+        }
+
+        let tcf_applicable = ConsentContext {
+            raw_tc_string: Some("CPXxRfA".to_string()),
+            raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
+            gpp_section_ids: Some(vec![2, 7]),
+            gdpr_applies: true,
+            jurisdiction: crate::consent::jurisdiction::Jurisdiction::Gdpr,
+            ..Default::default()
+        };
+        let regs = PrebidAuctionProvider::build_regs(Some(&tcf_applicable))
+            .expect("should produce regs for TCF-applicable GPP");
+        assert_eq!(regs.gpp.as_deref(), Some("DBACNYA~CPXxRfA"));
+        assert_eq!(
+            regs.gpp_sid,
+            vec![2, 7],
+            "should forward gpp_sid that includes section 2"
         );
     }
 
@@ -6611,7 +7080,7 @@ external_bundle_sri = "sha384-AAAA"
             gdpr_applies: true,
             raw_us_privacy: Some("1YNN".to_string()),
             raw_gpp_string: Some("DBACNYA~CPXxRfA".to_string()),
-            gpp_section_ids: Some(vec![7]),
+            gpp_section_ids: Some(vec![2, 7]),
             jurisdiction: crate::consent::jurisdiction::Jurisdiction::Gdpr,
             ..Default::default()
         };
@@ -6647,10 +7116,10 @@ external_bundle_sri = "sha384-AAAA"
             "ext.gpp should mirror top-level"
         );
 
-        assert_eq!(regs.gpp_sid, vec![7i32]);
+        assert_eq!(regs.gpp_sid, vec![2i32, 7i32]);
         assert_eq!(
             ext.get("gpp_sid"),
-            Some(&serde_json::json!([7])),
+            Some(&serde_json::json!([2, 7])),
             "ext.gpp_sid should mirror top-level"
         );
     }
@@ -6810,12 +7279,14 @@ external_bundle_sri = "sha384-AAAA"
             user_agent: Some("TestAgent".to_string()),
             ip: Some("1.2.3.4".to_string()),
             geo: Some(GeoInfo {
-                city: "New York".to_string(),
+                city: Some("New York".to_string()),
                 country: "US".to_string(),
-                continent: "NA".to_string(),
-                latitude: 40.7128,
-                longitude: -74.006,
-                metro_code: 501,
+                continent: Some("NA".to_string()),
+                coordinates: Some(crate::platform::GeoCoordinates {
+                    latitude: 40.7128,
+                    longitude: -74.006,
+                }),
+                metro_code: Some(501),
                 region: Some("NY".to_string()),
                 asn: None,
             }),
@@ -6844,9 +7315,62 @@ external_bundle_sri = "sha384-AAAA"
             Some("501"),
             "should set metro (DMA code)"
         );
-        assert_eq!(geo.country.as_deref(), Some("US"));
-        assert_eq!(geo.city.as_deref(), Some("New York"));
-        assert_eq!(geo.region.as_deref(), Some("NY"));
+        assert_eq!(
+            geo.country.as_deref(),
+            Some("US"),
+            "should export the supplied US country to Prebid"
+        );
+        assert_eq!(
+            geo.city.as_deref(),
+            Some("New York"),
+            "should export the supplied New York city to Prebid"
+        );
+        assert_eq!(
+            geo.region.as_deref(),
+            Some("NY"),
+            "should export the supplied NY region to Prebid"
+        );
+    }
+
+    #[test]
+    fn to_openrtb_partial_geo_omits_missing_detail_and_preserves_supplied_zero() {
+        let provider = PrebidAuctionProvider::new(base_config());
+        let settings = make_settings();
+        let request = build_test_request();
+        let context = create_test_auction_context(&settings, &request);
+        for coordinates in [
+            None,
+            Some(crate::platform::GeoCoordinates {
+                latitude: 0.0,
+                longitude: 0.0,
+            }),
+        ] {
+            let mut auction_request = create_test_auction_request();
+            let mut geo = GeoInfo::country_region("US", Some("CA".to_owned()));
+            geo.coordinates = coordinates;
+            auction_request.device = Some(DeviceInfo {
+                user_agent: None,
+                ip: None,
+                geo: Some(geo),
+            });
+            let openrtb = provider.to_openrtb(
+                &auction_request,
+                &context,
+                None,
+                make_request_info(&context),
+            );
+            let serialized = serde_json::to_value(openrtb).expect("should serialize request");
+            let geo = &serialized["device"]["geo"];
+            let mut expected = serde_json::json!({"country": "US", "region": "CA", "type": 2});
+            if coordinates.is_some() {
+                expected["lat"] = serde_json::json!(0.0);
+                expected["lon"] = serde_json::json!(0.0);
+            }
+            assert_eq!(
+                *geo, expected,
+                "should export only supplied US/CA Geo detail to Prebid with coordinates {coordinates:?}"
+            );
+        }
     }
 
     #[test]
@@ -7086,30 +7610,30 @@ external_bundle_sri = "sha384-AAAA"
         let provider = PrebidAuctionProvider::new(base_config());
         let mut auction_request = create_test_auction_request();
         auction_request.user.eids = Some(vec![
-            crate::openrtb::Eid {
-                source: "liveramp.com".to_owned(),
-                uids: vec![crate::openrtb::Uid {
+            crate::openrtb::Eid::new(
+                "liveramp.com".to_owned(),
+                vec![crate::openrtb::Uid {
                     id: "LR_xyz".to_owned(),
                     atype: Some(3),
                     ext: None,
                 }],
-            },
-            crate::openrtb::Eid {
-                source: "id5-sync.com".to_owned(),
-                uids: vec![crate::openrtb::Uid {
+            ),
+            crate::openrtb::Eid::new(
+                "id5-sync.com".to_owned(),
+                vec![crate::openrtb::Uid {
                     id: "ID5_abc".to_owned(),
                     atype: Some(1),
                     ext: None,
                 }],
-            },
-            crate::openrtb::Eid {
-                source: "google.com".to_owned(),
-                uids: vec![crate::openrtb::Uid {
+            ),
+            crate::openrtb::Eid::new(
+                "google.com".to_owned(),
+                vec![crate::openrtb::Uid {
                     id: "pair-id".to_owned(),
                     atype: Some(571187),
                     ext: None,
                 }],
-            },
+            ),
         ]);
 
         let settings = make_settings();
@@ -7124,23 +7648,16 @@ external_bundle_sri = "sha384-AAAA"
         );
 
         let serialized = serde_json::to_value(&openrtb).expect("should serialize OpenRTB request");
-        let ext_eids = &serialized["user"]["ext"]["eids"];
-        assert!(ext_eids.is_array(), "should populate user.ext.eids");
-        assert_eq!(ext_eids.as_array().unwrap().len(), 3, "should have 3 EIDs");
+        let eids = user_eids(&serialized, "prebid");
+        assert_eq!(eids.len(), 3, "should have 3 EIDs");
         assert_eq!(
-            ext_eids[0]["source"], "liveramp.com",
+            eids[0]["source"], "liveramp.com",
             "should include liveramp EID"
         );
+        assert_eq!(eids[1]["source"], "id5-sync.com", "should include id5 EID");
+        assert_eq!(eids[2]["source"], "google.com", "should include PAIR EID");
         assert_eq!(
-            ext_eids[1]["source"], "id5-sync.com",
-            "should include id5 EID"
-        );
-        assert_eq!(
-            ext_eids[2]["source"], "google.com",
-            "should include PAIR EID"
-        );
-        assert_eq!(
-            ext_eids[2]["uids"][0]["atype"], 571187,
+            eids[2]["uids"][0]["atype"], 571187,
             "should preserve PAIR's vendor-specific atype"
         );
     }
@@ -7162,10 +7679,7 @@ external_bundle_sri = "sha384-AAAA"
         );
 
         let serialized = serde_json::to_value(&openrtb).expect("should serialize OpenRTB request");
-        assert!(
-            serialized["user"]["ext"]["eids"].is_null(),
-            "should omit user.ext.eids when no EIDs available"
-        );
+        assert_no_user_eids(&serialized, "prebid without EIDs");
     }
 
     #[test]
@@ -7489,7 +8003,7 @@ external_bundle_sri = "sha384-AAAA"
         let response = prebid_platform_response(
             StatusCode::BAD_GATEWAY,
             Some("text/plain"),
-            vec![b'x'; UPSTREAM_RTB_MAX_RESPONSE_BYTES + 1],
+            vec![b'x'; rtb_cap_len() + 1],
         );
 
         let auction_response = futures::executor::block_on(provider.parse_response(response, 42))
@@ -7507,7 +8021,7 @@ external_bundle_sri = "sha384-AAAA"
         config.debug = true;
         let provider = PrebidAuctionProvider::new(config);
         let stream = futures::stream::iter([
-            Bytes::from(vec![b'x'; UPSTREAM_RTB_MAX_RESPONSE_BYTES]),
+            Bytes::from(vec![b'x'; rtb_cap_len()]),
             Bytes::from_static(b"x"),
         ]);
         let response = prebid_platform_response_with_body(
@@ -7661,7 +8175,6 @@ external_bundle_sri = "sha384-AAAA"
             settings: &settings,
             request: &http_req,
             timeout_ms: 1000,
-            transport_timeout_ms: 1000,
             provider_responses: None,
             services: &services,
         };
@@ -9169,6 +9682,8 @@ set = { networkId = 42 }
             providers: BTreeMap::from([(
                 provider_id.clone(),
                 ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "prebid-server".to_string(),
                     endpoint: "https://pbs.example/openrtb2/auction".to_string(),
@@ -9186,6 +9701,7 @@ set = { networkId = 42 }
             )]),
             mediator: None,
             request_signing: None,
+            mtls_slot: Default::default(),
         })
         .expect("should compile planned PBS test plan");
         let inbound = http::Request::new(EdgeBody::empty());
@@ -9606,67 +10122,6 @@ set = { networkId = 42 }
     }
 
     #[test]
-    fn planned_parser_bounds_oversized_success_and_error_bodies() {
-        let profile = planned_prebid_profile(true);
-        for response in [
-            prebid_platform_response(
-                StatusCode::OK,
-                Some("application/json"),
-                vec![b'x'; UPSTREAM_RTB_MAX_RESPONSE_BYTES + 1],
-            ),
-            prebid_platform_response_with_body(
-                StatusCode::OK,
-                Some("application/json"),
-                EdgeBody::stream(futures::stream::iter([
-                    Bytes::from(vec![b'x'; UPSTREAM_RTB_MAX_RESPONSE_BYTES]),
-                    Bytes::from_static(b"x"),
-                ])),
-            ),
-        ] {
-            assert!(
-                futures::executor::block_on(parse_planned_prebid_response(
-                    "pbs-instance",
-                    &profile,
-                    &planned_prebid_input(&["fictional-slot"]),
-                    response,
-                    42,
-                    "auction-oversized-success",
-                ))
-                .is_err(),
-                "oversized successful planned PBS responses must fail bounded collection"
-            );
-        }
-
-        for response in [
-            prebid_platform_response(
-                StatusCode::BAD_GATEWAY,
-                Some("text/plain"),
-                vec![b'x'; UPSTREAM_RTB_MAX_RESPONSE_BYTES + 1],
-            ),
-            prebid_platform_response_with_body(
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some("text/plain"),
-                EdgeBody::stream(futures::stream::iter([
-                    Bytes::from(vec![b'x'; UPSTREAM_RTB_MAX_RESPONSE_BYTES]),
-                    Bytes::from_static(b"x"),
-                ])),
-            ),
-        ] {
-            let expected_status = response.response.status().as_u16();
-            let parsed = futures::executor::block_on(parse_planned_prebid_response(
-                "pbs-instance",
-                &profile,
-                &planned_prebid_input(&["fictional-slot"]),
-                response,
-                42,
-                "auction-oversized-error",
-            ))
-            .expect("should preserve HTTP classification for oversized planned error body");
-            assert_oversized_http_error_is_classified(&parsed, expected_status);
-        }
-    }
-
-    #[test]
     fn parse_bid_extracts_cache_id_from_ext_prebid_cache_bids() {
         let bid_json = serde_json::json!({
             "id": "bid-id-123",
@@ -9974,6 +10429,7 @@ set = { networkId = 42 }
                 bidders: std::collections::BTreeMap::new(),
                 mediator: None,
                 request_signing: None,
+                mtls_slot: Default::default(),
             })
             .expect("should compile empty plan");
         let routed = crate::auction::routing::route_auction(
@@ -9989,7 +10445,7 @@ set = { networkId = 42 }
 
         apply_prebid_transport_headers(
             routed.prebid_transport_headers(),
-            &mut outbound,
+            outbound.headers_mut(),
             ConsentForwardingMode::OpenrtbOnly,
             routed.attested_client_ip(),
         );
@@ -10072,7 +10528,7 @@ set = { networkId = 42 }
                     .headers_mut()
                     .append(header::COOKIE, HeaderValue::from_static("another=secret"));
 
-                copy_request_headers(&inbound, &mut outbound, mode, None);
+                copy_request_headers(&inbound, outbound.headers_mut(), mode, None);
 
                 let expected = if mode == ConsentForwardingMode::OpenrtbOnly {
                     None
@@ -10104,7 +10560,7 @@ set = { networkId = 42 }
                 );
                 let mut outbound = http::Request::new(EdgeBody::empty());
 
-                copy_request_headers(&inbound, &mut outbound, mode, None);
+                copy_request_headers(&inbound, outbound.headers_mut(), mode, None);
 
                 assert!(
                     !outbound.headers().contains_key(header::COOKIE),
@@ -10119,6 +10575,16 @@ set = { networkId = 42 }
         for (input, expected, requires_body) in [
             ("us_privacy = 1YYN", Some("us_privacy=1YYN"), false),
             (
+                "__Host-ts-tcf=TC-example",
+                Some("euconsent-v2=TC-example"),
+                false,
+            ),
+            (
+                "__Host-ts-tcf=bridge; euconsent-v2=publisher",
+                Some("euconsent-v2=publisher"),
+                false,
+            ),
+            (
                 "euconsent-v2=\"TC==\"; __gpp_sid=\"2, 6\"",
                 Some("euconsent-v2=\"TC==\"; __gpp_sid=\"2,6\""),
                 false,
@@ -10127,6 +10593,15 @@ set = { networkId = 42 }
                 "__gpp_sid=2, 6; __gpp_sid=7, 8",
                 Some("__gpp_sid=7,8"),
                 false,
+            ),
+            ("__gpp_sid=-1", Some("__gpp_sid=-1"), false),
+            ("__gpp_sid=\" -1 \"", Some("__gpp_sid=\"-1\""), false),
+            ("__gpp_sid=0", Some("__gpp_sid=0"), false),
+            ("__gpp_sid=-1, 7", Some("__gpp_sid=-1,7"), false),
+            (
+                "__gpp_sid=-2, 7; us_privacy=1YYN",
+                Some("us_privacy=1YYN"),
+                true,
             ),
             (
                 "__gpp=first; __gpp=bad\\value; us_privacy=1YYN",
@@ -10222,7 +10697,7 @@ set = { networkId = 42 }
 
         copy_request_headers(
             &from,
-            &mut to,
+            to.headers_mut(),
             ConsentForwardingMode::Both,
             Some(std::net::IpAddr::from([203, 0, 113, 7])),
         );
@@ -10255,7 +10730,7 @@ set = { networkId = 42 }
             .body(EdgeBody::empty())
             .expect("should build outbound request");
 
-        copy_request_headers(&from, &mut to, ConsentForwardingMode::Both, None);
+        copy_request_headers(&from, to.headers_mut(), ConsentForwardingMode::Both, None);
 
         assert!(
             !to.headers().contains_key("x-forwarded-for"),
@@ -10300,10 +10775,7 @@ set = { networkId = 42 }
                 None,
             ),
         ] {
-            let stub = Arc::new(StubHttpClient::new());
-            stub.push_response(204, Vec::new());
-            let services = build_services_with_http_client_and_client_ip(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>,
+            let services = crate::platform::test_support::noop_services_with_client_ip(
                 std::net::IpAddr::from([203, 0, 113, 9]),
             );
             let settings = make_settings();
@@ -10327,17 +10799,17 @@ set = { networkId = 42 }
                 settings: &settings,
                 request: &inbound,
                 timeout_ms: 321,
-                transport_timeout_ms: 321,
                 provider_responses: None,
                 services: &services,
             };
 
-            futures::executor::block_on(provider.request_bids(&auction_request, &context))
-                .expect("should dispatch PBS request");
-
-            let headers = stub.recorded_request_header_bytes();
-            assert_eq!(headers.len(), 1, "should dispatch one request");
-            let headers = &headers[0];
+            let request = unsent_bid_request(&provider, &auction_request, &context);
+            let headers = request
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+                .collect::<Vec<_>>();
+            let headers = &headers;
             assert_eq!(
                 header_value(headers, "referer"),
                 Some(b"https://referrer.example/story?fictional=1".as_slice())
@@ -10357,12 +10829,8 @@ set = { networkId = 42 }
             );
             assert_eq!(header_value(headers, "cookie"), expected_cookie);
 
-            let body = stub
-                .recorded_request_bodies()
-                .into_iter()
-                .next()
-                .expect("should capture PBS request body");
-            let body: Json = serde_json::from_slice(&body).expect("should parse PBS request body");
+            let body: Json = serde_json::from_slice(&request_body(request))
+                .expect("should parse PBS request body");
             assert_eq!(
                 body["site"]["ref"], "https://referrer.example/story?fictional=1",
                 "should place the raw Referer in PBS site.ref as well as forwarding it"
@@ -10389,7 +10857,6 @@ set = { networkId = 42 }
             settings: &settings,
             request: &inbound,
             timeout_ms: 321,
-            transport_timeout_ms: 321,
             provider_responses: None,
             services: &services,
         };
@@ -10409,7 +10876,7 @@ set = { networkId = 42 }
         );
         assert_eq!(
             disabled,
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"request_host":"publisher.example","request_scheme":"https"}}}"#,
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"request_host":"publisher.example","request_scheme":"https"}}}"#,
             "should preserve the complete disabled PBS wire shape"
         );
 
@@ -10422,10 +10889,9 @@ set = { networkId = 42 }
                 .encode([7_u8; 32])
                 .into_bytes(),
         );
-        let signing_services = build_services_with_config_secret_and_http_client(
+        let signing_services = build_services_with_config_and_secret(
             HashMapConfigStore::new(config_data),
             HashMapSecretStore::new(secret_data),
-            Arc::new(NoopHttpClient),
         );
         let signer = RequestSigner::from_services(&signing_services)
             .expect("should load deterministic test signer");
@@ -10448,7 +10914,7 @@ set = { networkId = 42 }
             serde_json::to_string(&enabled).expect("should serialize enabled PBS request");
         assert_eq!(
             enabled,
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
             "should preserve the complete enabled PBS wire shape"
         );
     }
