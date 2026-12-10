@@ -400,7 +400,7 @@ impl AuctionOrchestrator {
                 .collect_dispatched_auction(dispatched, context.services, context)
                 .await),
             DispatchAuctionOutcome::DispatchFailed {
-                provider_responses,
+                mut provider_responses,
                 fatal_admission_error,
                 ..
             } => {
@@ -416,6 +416,14 @@ impl AuctionOrchestrator {
                             .to_string(),
                     }),
                 };
+                // Routing placeholders have no bidder call to attribute.
+                provider_responses.retain(|response| {
+                    response
+                        .metadata
+                        .get("error_type")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(ERROR_TYPE_LAUNCH_FAILED)
+                });
                 Err(error.attach_opaque(FailedDispatchResponses(provider_responses)))
             }
             DispatchAuctionOutcome::NotStarted => {

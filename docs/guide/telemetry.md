@@ -19,7 +19,10 @@ Emission is best effort. Failure to construct, queue, or send telemetry is
 logged and does not change the customer response, which the client already
 has. Each batch is limited to 512 rows and `tinybird.max_body_bytes` bytes.
 Each request has a 2 s total timeout and a 1 s connect timeout, and bypasses
-the cache.
+the cache. When a synchronous auction launch failure exceeds the batch limit,
+Fastly queues the summary first and splits the rows that fit across up to four
+requests. Those requests share one 2 s budget and retain the 512-row limit for
+the auction. Rows that exceed the limits are logged as dropped.
 
 ## Privacy boundary
 

@@ -2068,6 +2068,11 @@ routing = "all_eligible"
 protocol = "openrtb-2.6"
 endpoint = '{unregistered}'
 routing = "all_eligible"
+
+[auction.providers.ineligible]
+protocol = "openrtb-2.6"
+endpoint = "https://ineligible.example/auction"
+routing = "explicit"
 "#,
             crate_test_settings_str()
         );
