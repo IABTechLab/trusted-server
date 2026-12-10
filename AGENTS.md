@@ -365,8 +365,9 @@ IntegrationRegistration::builder(ID)
 ## CI Gates
 
 Superseded PR runs are cancelled: each workflow's `concurrency` group is the PR
-number, and pushes to `main` and manual runs get a group per run, so none of
-them is cancelled. `integration-tests.yml`, `health-startup-contract.yml`,
+number for a run's first attempt. Re-runs, pushes to `main` and manual runs get
+a group per run, so none of them is cancelled, and re-running an older push
+cannot cancel the current head's checks. `integration-tests.yml`, `health-startup-contract.yml`,
 `worker-auction-deadlines.yml` and `stock-celld-records.yml` skip
 documentation-only PRs through a `pull_request` `paths` filter (`docs/**` and
 root-level `*.md` are ignored). Documentation that Rust embeds with

@@ -21,12 +21,14 @@ documented follow-up, not part of this plan.
 
 Concurrency block for every workflow that runs on `pull_request`. Non-PR runs
 get their own group, because GitHub replaces a waiting run in a shared group
-even without `cancel-in-progress`:
+even without `cancel-in-progress`. Re-runs also get their own group and do not
+cancel: a re-run keeps its original commit and event, so in the PR group it
+would cancel the current head's run:
 
 ```yaml
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 ```
 
 ## Tasks

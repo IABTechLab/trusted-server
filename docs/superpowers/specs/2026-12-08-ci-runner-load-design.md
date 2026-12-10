@@ -70,8 +70,8 @@ Every workflow that runs on `pull_request` gets:
 
 ```yaml
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 ```
 
 PR runs share one group per PR, so a new push cancels the older run. Every
@@ -80,6 +80,12 @@ GitHub replaces a waiting run with a newer one even when
 `cancel-in-progress` is false, so a group shared by pushes to `main` would
 drop runs for some commits. With a group per run, every `main` commit keeps
 its result and keeps saving caches.
+
+Only a run's first attempt joins the PR group. A re-run keeps the commit and
+`pull_request` event of the run it repeats, so in the PR group a re-run of an
+older push would cancel the current head's required checks. Re-runs
+(`github.run_attempt` above 1) therefore get a group per run and do not cancel
+anything. A re-run that a later push supersedes runs to completion.
 
 ### 2. Remove repeated work inside jobs
 
@@ -209,6 +215,7 @@ tool-install caches are visible on the PR itself.
 | Any code PR                  | Full suite                | Full suite                                | Same tests executed; required names unchanged                                     | Test-name inventory of the draft vs a `main` run               |
 | Push to `main`               | Full suite                | Full suite, one group per run             | No `main` run is cancelled or replaced                                            | Group expression uses `run_id` outside PRs                     |
 | Two pushes to one PR         | Both runs finish          | Older run cancelled                       | Only same-PR, same-workflow runs cancel each other                                | Two quick pushes to the draft                                  |
+| Re-run of an older PR run    | Runs alongside the head   | Runs alongside the head                   | A re-run never cancels the current head's run                                     | Group expression uses `run_id` when `run_attempt` is above 1   |
 | Documentation-only PR        | Full suite                | Required checks run, end-to-end skipped   | `integration-guide.md` still triggers the integration workflow                    | Filter guard test; guide-only and docs-only pushes             |
 | Linux browser-fixture tests  | Run in the Axum job       | Run in the Linux `test-cli` job           | Same filters, same zero-match guard                                               | Test names in the new job's log                                |
 | Benchmark smoke test         | `cargo bench -- --test`   | `cargo test --bench`                      | Every benchmark still runs once                                                   | Same two benchmarks reported by both commands                  |
