@@ -1265,7 +1265,11 @@ eligible HTML document navigation or admitted EC POST. Navigation eligibility is
 own write must have succeeded (or had nothing to change), the row must be live,
 and the EC must not have been minted on this request. A row recovered from an
 orphaned cookie gets a newly minted EC, so its lookups wait for a later request.
-Redirect statuses 301, 302, 303, 307 and 308 do not authorize follow-up writes. Non-HTML responses other than cached-document `304` also lose the navigation permit; HTML error documents retain it. Results reach the row in a conditional follow-up
+Redirect statuses 301, 302, 303, 307 and 308 do not authorize follow-up writes. Non-HTML responses other than cached-document `304` also lose the navigation permit; HTML error documents retain it. The plain-text `5xx` that Trusted Server
+generates itself, such as the `502` returned when the publisher origin is
+unreachable, is not an HTML document, so no page rendered and no lookup is sent
+to a provider behind it. An HTML `5xx` page that the origin sends is an HTML
+error document, so lookups still run behind it. Results reach the row in a conditional follow-up
 write. Providers run on Fastly and Axum; Axum registers this work with EdgeZero's
 bounded, shutdown-drained after-response API.
 
