@@ -1179,16 +1179,21 @@ parse failure, or a timeout, records five minutes instead. Five minutes allows
 recovery from transient failures; an hour reduces repeated anonymous misses,
 at the cost of delaying discovery of a newly available ID. These intervals
 apply to both page and after-response collection. The lookup outcome itself
-does not clear stored IDs. Retry memory is discarded before any IDs are
-trimmed to fit the row-size cap, so a full row may not retain backoff, and a
-row already over the cap is never rewritten for retry memory alone. Existing
-expiry pruning still applies. While the retry-after is live the provider is
-skipped, including refresh lookups. At its deadline the provider becomes
-eligible again. A successful lookup or generated result, or a fresh opt-out,
-clears that provider's retry-after. Cookie-only updates preserve it. An ID
-read from the vendor's cookies does not make another source's failed lookup
-successful, so that lookup's miss or failure interval is still recorded.
-Ordinary skips never renew it.
+does not clear stored IDs. Retry memory never takes room from an ID under the
+row-size cap. IDs are sized without it, including by pull sync and batch sync,
+and it is kept only as far as it still fits beside them, so a full row may not
+retain backoff. A row already over the cap is never rewritten for retry memory
+alone, and a change the cap rejects never writes just to remove backoff.
+Recording a miss or failure writes the EC row, so an EC for which a provider
+finds no ID causes a row write about once an hour for that provider, or every
+five minutes while the vendor is failing. Existing expiry pruning still
+applies. While the retry-after is live the provider is skipped, including
+refresh lookups. At its deadline the provider becomes eligible again. A
+successful lookup or generated result, or a fresh opt-out, clears that
+provider's retry-after. Cookie-only updates preserve it. An ID read from the
+vendor's cookies does not make another source's failed lookup successful, so
+that lookup's miss or failure interval is still recorded. Ordinary skips never
+renew it.
 
 The optional `rate_limit_per_hour` default remains unlimited; it is a
 separate traffic control, shared by ECs behind one IP.
