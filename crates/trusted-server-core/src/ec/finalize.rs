@@ -3228,40 +3228,47 @@ mod tests {
         let mut ec_context = returning_user_context(&ec_id, snapshot, navigation);
         ec_context.set_mirror_cookie_for_test(mirror);
         ec_context.set_lookup_results(lookups);
-        let mut partner = make_partner("ids.example.com");
-        partner.mirror_enabled = true;
-        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
         let owner_vendor = match gate {
-            MirrorGate::Open => None,
-            MirrorGate::VendorDenied => {
-                *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
-                NonZeroU16::new(9999)
-            }
-            MirrorGate::RegionExcluded => {
-                *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
-                assert!(
-                    registry.exclude_where_gdpr_applies("ids.example.com"),
-                    "should exclude the source"
-                );
-                None
-            }
+            MirrorGate::Open | MirrorGate::RegionExcluded => None,
+            MirrorGate::VendorDenied => NonZeroU16::new(9999),
             MirrorGate::CookieOptedOut => {
                 ec_context.set_cookie_opted_out_sources(vec!["ids.example.com".to_owned()]);
                 None
             }
         };
-        registry.mark_provider_owned(
-            "ids.example.com",
-            crate::ec::eid_types::ProviderId::new("example-provider"),
-            owner_vendor,
-        );
-        let registry = registry
-            .with_stored_owner(
-                "example-provider",
-                &["ids.example.com"],
-                owner_vendor.map(NonZeroU16::get),
-            )
-            .with_stored_owner("pull-sync:ids.example.com", &["ids.example.com"], None);
+        if matches!(gate, MirrorGate::VendorDenied | MirrorGate::RegionExcluded) {
+            *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
+        }
+        // The partner runs pull sync, so the registry configures its
+        // generated `pull-sync:ids.example.com` owner as it does in
+        // production, next to the enabled `example-provider`.
+        let mut partner = make_partner("ids.example.com");
+        partner.mirror_enabled = true;
+        partner.pull_sync_enabled = true;
+        partner.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+        partner.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
+        partner.ts_pull_token = Some(Redacted::new(
+            "example-pull-token-32-bytes-minimum".to_owned(),
+        ));
+        let mut ec = settings.ec.clone();
+        ec.partners = vec![partner];
+        ec.identity_providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "example-provider",
+                "kind": "example",
+                "sources": ["ids.example.com"],
+                "tcf_vendor_id": owner_vendor
+            }))
+            .expect("should parse the provider"),
+        ];
+        let mut registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        if matches!(gate, MirrorGate::RegionExcluded) {
+            assert!(
+                registry.exclude_where_gdpr_applies("ids.example.com"),
+                "should exclude the source"
+            );
+        }
         let mut response = empty_response();
 
         let decision = ec_finalize_response(
