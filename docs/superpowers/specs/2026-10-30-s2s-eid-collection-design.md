@@ -81,7 +81,7 @@ These were agreed before drafting and are binding on the rest of the spec.
 | --- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | D1  | Which request may write   | Eligible document navigations and admitted EC POSTs. `/auction`, `/_ts/page-bids` and integration-proxy requests never write KV, except that `/auction` saves its body EIDs to a live row (§5.4).                                                                                                          |
 | D2  | Provider timing           | Provider requests start when the navigation starts, run concurrently with the origin fetch, and are collected within a shared total budget of about 200 ms. Their results join the navigation's write.                                                                                                     |
-| D3  | Which navigations look up | Any navigation where an enabled provider has a due source (missing or expired UID). No-match results are not cached in V1.                                                                                                                                                                                 |
+| D3  | Which navigations look up | Any navigation where an enabled provider has a due source (missing or expired UID). NoMatch and failures suppress the provider until its stored retry-after expires (§8.3).                                                                                                                                |
 | D4  | Failed write              | Not retried in that page load. KV and the mirror cookie stay unchanged. A new EC is not issued if its row was not created. The next navigation is a new page load and may write.                                                                                                                           |
 | D5  | Availability              | Provider IDs are guaranteed to `/auction` from the next page load. On the same page they are used if the write already completed.                                                                                                                                                                          |
 | D6  | Mirror cookie             | JavaScript-readable. Holds provider-owned UIDs of sources with both `bidstream_enabled` and `mirror_enabled` (off by default), leaving out UIDs of sources with a denied gating TCF vendor or a GDPR-region exclusion. Never trusted by the server over KV. Filled deterministically up to its size limit. |
@@ -223,8 +223,9 @@ browser             TS (navigation)                          providers   KV
 - The follow-up write contains provider results only; browser ingest stays in
   the page write. It never creates or revives a row: a missing, tombstoned or
   withdrawn row, or one whose EC ID changed during the request, is skipped.
-- When no result can change the row (nothing found, nothing to clear), the
-  phase skips the read and the write and logs `unchanged`. A remembered
+- When no result can change the row (no IDs to store or clear and no retry
+  deadline to record), the phase skips the read and the write and logs
+  `unchanged`. A remembered
   opt-out clears only sources the row still stores.
 - The write is a compare-and-swap on the generation read just before it. On
   conflict the row is read again and the update re-planned against it once,
@@ -1348,7 +1349,32 @@ For each provider with a `Found` outcome and each source in its response:
 - The validated entries replace every UID of that source in the row, including
   unowned ones (D8). Each written UID records `owner` and `exp`.
 - Sources the provider claims but did not return stay unchanged.
-- `NoMatch`, failures, timeouts and skipped providers leave the row unchanged.
+- `NoMatch` records one hour of per-provider retry memory in `retry_after`;
+  failures (request-build, transport, HTTP and parse errors) and timeouts
+  record five minutes. This includes an empty validated result classified as
+  `NoMatch`, and a lookup whose IDs are all for sources GDPR excludes. Five
+  minutes allows recovery from transient failures, while an hour reduces
+  repeated anonymous misses at the cost of slower discovery of a newly
+  available ID. Both collection phases persist this state. These outcomes do
+  not clear stored IDs themselves. Retry memory, including stored deadlines,
+  never takes room from a UID under the row-size cap: the planner trims UIDs
+  with it set aside, then puts back this navigation's deadlines, else the
+  stored ones, as far as they fit. The pull-sync room check and the batch-sync
+  writer size IDs without it too. A full row may therefore lose backoff; a
+  row already over the cap is not rewritten for retry memory alone, and a
+  change the cap rejects never writes just to remove backoff. Recording a
+  miss or failure writes the row, so each provider that finds no ID adds
+  about one row write per EC per hour, or per five minutes while it fails.
+  Existing expiry pruning still applies. A live deadline suppresses every
+  source of that provider, refreshes included; the provider becomes due again
+  at expiry. A successful lookup or generated result and a fresh `OptedOut`
+  clear its retry state. Cookie-only updates preserve the deadline. When
+  cookie IDs are kept alongside another source's failed lookup, its miss or
+  failure interval is still recorded, even if those cookie IDs are later
+  excluded. Skips neither create nor renew it. Rows without the field default
+  to empty state; older readers ignore the field and discard it on rewrite,
+  losing suppression on rollback. The optional hourly rate limit remains
+  unlimited by default.
 - `OptedOut` (a cookie or a vendor server's reply) clears every source the
   provider claims. Only an opt-out a vendor server reports (outcome
   `opted_out`) is recorded in the row's `opt_outs` map for 30 days: a cookie
@@ -1607,8 +1633,8 @@ PR5 removes it.
 | CAS conflict or store error                         | No retry. Row unchanged. Mirror built from the unchanged row. New EC cookie not set. Counted.                              |
 | Tombstone write fails                               | Bounded CAS retry first. Mirror expired and no IDs served (consent gating). EC cookie kept so the next request retries it. |
 | EC-ID collision on create                           | Same as a CAS conflict; the next navigation generates a new EC.                                                            |
-| Provider timeout/outage/invalid                     | That provider's results are dropped; the write proceeds with everything else that is valid.                                |
-| All providers fail                                  | The write proceeds if browser ingest changed anything; otherwise no write.                                                 |
+| Provider timeout/outage/invalid                     | No new IDs are stored for that provider; its five-minute retry deadline is included in the write with other valid results. |
+| All providers fail                                  | Retry-only outcomes still plan a write, subject to the usual consent, row-size and conditional-write guards.               |
 | Coordinator budget exceeded                         | Late responses dropped; the response is never held past the budget.                                                        |
 | After-response row missing, withdrawn or EC changed | Nothing written (`no_row`); results dropped.                                                                               |
 | After-response row read or write fails              | Nothing written (`failed`); results dropped. A store error is not retried.                                                 |
@@ -1616,7 +1642,8 @@ PR5 removes it.
 | After-response re-read is stale                     | No second write (`stale_read`): the re-read returned the lost generation or no row. Results dropped; the source stays due. |
 
 Failed lookups are retried only by a later navigation where the source is
-still due.
+still due and its retry deadline has expired. If the write fails, no new retry
+deadline is persisted.
 
 ## 10. Mirror cookie
 
@@ -1802,7 +1829,7 @@ examples use placeholders.
 
 Per provider and navigation, one outcome: `found`, `no_match`, `timeout`,
 `http_error`, `transport_error`, `request_error`, `invalid_response`, `opted_out`, `skipped_no_row`, `skipped_consent`,
-`skipped_not_due`, `skipped_input`, `skipped_rate_limited`, `skipped_opted_out`,
+`skipped_not_due`, `skipped_retry_after`, `skipped_input`, `skipped_rate_limited`, `skipped_opted_out`,
 `destination_rejected`; plus the totals of UIDs kept and dropped. The page-load write emits no
 outcome label in PR A: a skipped write is logged with its error (a conflict,
 an existing row or a store error), and an update without a generation is

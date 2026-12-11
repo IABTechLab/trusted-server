@@ -32,7 +32,7 @@ use super::page_load::{
     RowChange,
 };
 use super::registry::PartnerRegistry;
-use super::write_plan::{WritePlanInput, plan_write};
+use super::write_plan::{WritePlanInput, plan_write, set_aside_retry_after};
 use super::{EcKvSnapshot, checked_current_timestamp, current_timestamp, log_id};
 
 /// Maximum number of CAS retry attempts before giving up.
@@ -956,18 +956,25 @@ impl KvIdentityGraph {
                 super::kv_types::KvPartnerId::single(uid.to_owned()),
             );
 
-            let (body, meta_str) =
-                match Self::serialize_entry_unless_full(&entry, self.store_name())? {
-                    SerializedEntry::Fits { body, meta } => (body, meta),
-                    SerializedEntry::TooLarge(bytes) => {
-                        log::warn!(
-                            "upsert_partner_id_if_exists: row for '{}' would be {bytes} bytes \
+            let mut serialized = Self::serialize_entry_unless_full(&entry, self.store_name())?;
+            // Retry memory yields to every partner ID, as in the write
+            // planner, so a row is full only when the ID does not fit
+            // without it.
+            if matches!(serialized, SerializedEntry::TooLarge(_)) && !entry.retry_after.is_empty() {
+                set_aside_retry_after(&mut entry);
+                serialized = Self::serialize_entry_unless_full(&entry, self.store_name())?;
+            }
+            let (body, meta_str) = match serialized {
+                SerializedEntry::Fits { body, meta } => (body, meta),
+                SerializedEntry::TooLarge(bytes) => {
+                    log::warn!(
+                        "upsert_partner_id_if_exists: row for '{}' would be {bytes} bytes \
                              (limit {MAX_ENTRY_BYTES}); partner '{partner_id}' not written",
-                            log_id(ec_id),
-                        );
-                        return Ok(UpsertResult::RowFull);
-                    }
-                };
+                        log_id(ec_id),
+                    );
+                    return Ok(UpsertResult::RowFull);
+                }
+            };
 
             match self
                 .write_entry(
@@ -1660,6 +1667,7 @@ mod tests {
         ConflictInjectingEcKv, InMemoryEcKv, WriteFailingEcKv,
     };
     use crate::ec::kv_types::{KvEid, KvUid};
+    use crate::ec::write_plan::serialized_len;
 
     fn auction_body_registry() -> PartnerRegistry {
         let partner = serde_json::from_value(serde_json::json!({
@@ -2399,6 +2407,9 @@ mod tests {
             );
             partner += 1;
         }
+        entry
+            .retry_after
+            .insert(ProviderId::new("example-provider"), 6000);
         kv.create(&ec_id, &entry)
             .await
             .expect("should create a near-full row");
@@ -2418,9 +2429,64 @@ mod tests {
             .await
             .expect("should read the row")
             .expect("should keep the row");
+        assert_eq!(stored, entry, "should leave the refused row unchanged");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upsert_partner_id_if_exists_sets_retry_memory_aside_for_an_id_that_fits_without_it() {
+        // Arrange: the partner ID fills the row exactly once its retry memory
+        // is set aside.
+        let kv = KvIdentityGraph::in_memory("test_store");
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let uid = "u".repeat(500);
+        let mut with_id = live_entry();
+        with_id.ids.insert(
+            "batch.example.com".to_owned(),
+            crate::ec::kv_types::KvPartnerId::single(uid.clone()),
+        );
+        let pad = MAX_ENTRY_BYTES - serialized_len(&with_id);
+        let mut entry = live_entry();
+        entry.geo.country.push_str(&"d".repeat(pad));
+        entry
+            .retry_after
+            .insert(ProviderId::new("example-provider"), 6000);
+        kv.create(&ec_id, &entry)
+            .await
+            .expect("should create a row that fits with its deadline");
+
+        // Act
+        let result = kv
+            .upsert_partner_id_if_exists(&ec_id, "batch.example.com", &uid)
+            .await
+            .expect("should write the partner ID");
+
+        // Assert
+        assert_eq!(
+            result,
+            UpsertResult::Written,
+            "should not let retry memory refuse a partner ID that fits without it"
+        );
+        let (stored, _) = kv
+            .get(&ec_id)
+            .await
+            .expect("should read the row")
+            .expect("should keep the row");
+        assert_eq!(
+            stored
+                .ids
+                .get("batch.example.com")
+                .map(|record| &record.uid),
+            Some(&uid),
+            "should store the partner ID"
+        );
         assert!(
-            !stored.ids.contains_key("full.example.com"),
-            "should not write the refused partner ID"
+            stored.retry_after.is_empty(),
+            "should drop the retry memory that no longer fits"
+        );
+        assert_eq!(
+            serialized_len(&stored),
+            MAX_ENTRY_BYTES,
+            "should fill the row exactly"
         );
     }
 

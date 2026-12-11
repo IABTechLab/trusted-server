@@ -1082,7 +1082,8 @@ first-party cookies or a provider's server on eligible publisher document
 navigations and admitted EC POSTs. On publisher navigations, lookups run beside
 the origin fetch. Lookups share the `identity_budget_ms` budget and are collected
 before finalization. Results go into that request's single EC row write. A lookup that
-times out or fails leaves the row unchanged.
+times out or fails preserves the stored provider IDs and records a retry
+deadline, subject to the pruning and row-size limits described below.
 
 Lookups run only when consent allows EID persistence, and, when
 `tcf_vendor_id` is set and TCF applies to the request, only with TCF vendor
@@ -1147,15 +1148,39 @@ partner `403` without the EC. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
 a slower lookup dispatched before it cannot restore the source.
 
+A `NoMatch` result (including a 404 in the core framework) records a
+per-provider retry-after for one hour. A request-build, transport, HTTP or
+parse failure, or a timeout, records five minutes instead. Five minutes allows
+recovery from transient failures; an hour reduces repeated anonymous misses,
+at the cost of delaying discovery of a newly available ID. These intervals
+apply to both page and after-response collection. The lookup outcome itself
+does not clear stored IDs. Retry memory never takes room from an ID under the
+row-size cap. IDs are sized without it, including by pull sync and batch sync,
+and it is kept only as far as it still fits beside them, so a full row may not
+retain backoff. A row already over the cap is never rewritten for retry memory
+alone, and a change the cap rejects never writes just to remove backoff.
+Recording a miss or failure writes the EC row, so an EC for which a provider
+finds no ID causes a row write about once an hour for that provider, or every
+five minutes while the vendor is failing. Existing expiry pruning still
+applies. While the retry-after is live the provider is skipped, including
+refresh lookups. At its deadline the provider becomes eligible again. A
+successful lookup or generated result, or a fresh opt-out, clears that
+provider's retry-after. Cookie-only updates preserve it. An ID read from the
+vendor's cookies does not make another source's failed lookup successful, so
+that lookup's miss or failure interval is still recorded. Ordinary skips never
+renew it.
+
+The optional `rate_limit_per_hour` default remains unlimited; it is a
+separate traffic control, shared by ECs behind one IP.
+
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
-while the state is still held. A failing refresh is retried on later
-navigations, bounded only by `rate_limit_per_hour`. A failing lookup is the
-same: a timeout, a transport error or any non-`2xx` reply, `429` and `5xx`
-included, leaves nothing behind, so the next navigation that finds the source
-due calls the vendor again. Trusted Server does not read `Retry-After` or back
-off, and `rate_limit_per_hour` counts lookups per EC hash, not per vendor, so it
-does not slow the calls during a vendor-wide outage or quota breach.
+while the state is still held. A failing refresh or lookup, a timeout, a
+transport error or any non-`2xx` reply, `429` and `5xx` included, records the
+retry deadline described above, so later navigations skip the vendor for that
+EC until it passes. Trusted Server does not read `Retry-After`, and the deadline
+is kept per EC and provider, so it bounds repeat calls for one EC but not the
+total during a vendor-wide outage or quota breach.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; only `sharedid` then sets a cookie, by
@@ -1299,7 +1324,10 @@ budget to a non-default value, cannot be loaded by a build from before
 identity providers. Roll the runtime back only with a blob that leaves them
 out. Rows holding a provider UID over 512 bytes also fail to load on such a
 build, and an older writer drops a row's `eids` and provider opt-outs when it
-rewrites the row.
+rewrites the row. Rows without `retry_after` load with empty retry state.
+Builds from before the retry-after fix ignore the new field and discard it
+when rewriting a row, so rollback or mixed-version writers lose retry
+suppression even though the row remains readable.
 :::
 
 `ts config validate`, `ts config push` and `ts config diff` also build every

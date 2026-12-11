@@ -308,14 +308,16 @@ async fn ec_route_refused_client_with_existing_identity_never_calls_page_provide
             vec![EXISTING_EC.to_owned()],
             "should never create another identity"
         );
+        let mut stored = graph
+            .get(EXISTING_EC)
+            .await
+            .expect("should inspect returning row")
+            .expect("should retain existing identity")
+            .0;
+        // A lookup that finds nothing records only its retry deadline.
+        stored.retry_after.clear();
         assert_eq!(
-            graph
-                .get(EXISTING_EC)
-                .await
-                .expect("should inspect returning row")
-                .expect("should retain existing identity")
-                .0,
-            row,
+            stored, row,
             "should preserve the seeded identity when the provider returns no data"
         );
     }

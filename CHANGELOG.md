@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Identity providers now remember a miss or a failed lookup for each EC between navigations (#1547). A `NoMatch` result, a `404` included, skips the provider for that EC for one hour, and a timeout or a request-build, transport, HTTP or parse failure skips it for five minutes. The skip covers refresh lookups and also spares a pull-sync partner in backoff the after-response row read. A skipped provider's `Identity lookup` line logs `outcome=skipped_retry_after`, or `outcome=found` when IDs read from the vendor's cookies are kept on that navigation. When no after-response lookup is due because every pull-sync partner there is in backoff or holds its ID, the after-response phase logs only `After-response lookups skipped: nothing due`, at debug level. A successful lookup or generated ID, or a fresh opt-out, clears the deadline, while IDs read from the vendor's cookies leave it in place. The deadline is stored in the EC row's new `retry_after` map, which never takes room from a partner ID under the row-size cap. Recording a miss or failure writes the EC row, so an EC for which a provider finds no ID now causes a row write about once an hour for that provider, or every five minutes while the vendor is failing, where it caused none before. Builds from before this change ignore the field and drop it when they rewrite a row, so a rollback loses the suppression but keeps the row readable.
+
 ## [1.0.0]
 
 ### Added
