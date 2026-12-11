@@ -113,8 +113,8 @@ impl PlatformSecretStore for CloudflareSecretStoreAdapter {
 /// is sync; the underlying `env.secret()` call is synchronous at the JS level.
 ///
 /// Geo information is read from Cloudflare's injected request headers
-/// (`cf-ipcountry`, etc.) which are present on all plans; headers absent on
-/// the native host target simply produce empty/zero defaults.
+/// (`cf-ipcountry`, `cf-region-code`, etc.); headers absent on the native host
+/// target simply produce empty/zero defaults.
 ///
 /// The outbound client is the one the request context carries, with the proxy
 /// marker turned off, and the clock is the context's monotonic clock.
@@ -182,8 +182,14 @@ pub fn build_runtime_services(
 /// `cf-iplatitude`, and `cf-iplongitude` require an Enterprise plan. Absent or
 /// unparseable values are absent. Coordinates are available only when both
 /// values parse. Country code `XX` is treated as absent.
+///
+/// `cf-region-code` comes with Cloudflare's "Add visitor location headers"
+/// managed transform, like `cf-ipcity`. It is the subdivision code without a
+/// country prefix (`CA`, `TX`). A value failing `EdgeZero`'s `SubdivisionCode`
+/// syntax check is absent, matching the Fastly adapter.
 struct CloudflareGeo {
     country: String,
+    region: Option<String>,
     city: Option<String>,
     continent: Option<String>,
     coordinates: Option<trusted_server_core::platform::GeoCoordinates>,
@@ -200,7 +206,7 @@ impl PlatformGeo for CloudflareGeo {
             continent: self.continent.clone(),
             coordinates: self.coordinates,
             metro_code: None,
-            region: None,
+            region: self.region.clone(),
             asn: None,
         }))
     }
@@ -214,6 +220,11 @@ fn build_geo(ctx: &edgezero_core::context::RequestContext) -> CloudflareGeo {
         .filter(|s| !s.is_empty() && *s != "XX")
         .unwrap_or("")
         .to_string();
+    let region = headers
+        .get("cf-region-code")
+        .and_then(|v| v.to_str().ok())
+        .filter(|region| edgezero_core::geo::SubdivisionCode::new(region).is_ok())
+        .map(str::to_string);
     let city = headers
         .get("cf-ipcity")
         .and_then(|v| v.to_str().ok())
@@ -240,6 +251,7 @@ fn build_geo(ctx: &edgezero_core::context::RequestContext) -> CloudflareGeo {
     });
     CloudflareGeo {
         country,
+        region,
         city,
         continent,
         coordinates,
@@ -603,6 +615,66 @@ mod tests {
             actual, expected,
             "should retain baseline jurisdiction, auction admission and EC creation policy for Cloudflare countries"
         );
+    }
+
+    #[test]
+    fn build_geo_reads_region_code_with_edgezero_subdivision_syntax() {
+        for (region_code, expected) in [
+            (Some("CA"), Some("CA")),
+            (Some("tx"), Some("tx")),
+            (Some("75"), Some("75")),
+            (Some(""), None),
+            (Some("CAL1"), None),
+            (Some("US-CA"), None),
+            (None, None),
+        ] {
+            let mut builder = request_builder()
+                .uri("https://example.com/")
+                .header("cf-ipcountry", "US");
+            if let Some(value) = region_code {
+                builder = builder.header("cf-region-code", value);
+            }
+            let request = builder
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build request");
+            let ctx = RequestContext::new(request, PathParams::default());
+            let info = build_geo(&ctx)
+                .lookup(None)
+                .expect("should look up geo")
+                .expect("should have country");
+            assert_eq!(
+                info,
+                GeoInfo::country_region("US", expected.map(str::to_owned)),
+                "should project cf-region-code {region_code:?} as region {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_geo_region_selects_us_state_consent_policy() {
+        let config = ConsentConfig::default();
+        for (region_code, expected) in [
+            (Some("CA"), Jurisdiction::UsState("CA".to_owned())),
+            (Some("WY"), Jurisdiction::NonRegulated),
+            (None, Jurisdiction::UsState("US".to_owned())),
+        ] {
+            let mut builder = request_builder()
+                .uri("https://example.com/")
+                .header("cf-ipcountry", "US");
+            if let Some(value) = region_code {
+                builder = builder.header("cf-region-code", value);
+            }
+            let request = builder
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build request");
+            let ctx = RequestContext::new(request, PathParams::default());
+            let geo = build_geo(&ctx).lookup(None).expect("should look up geo");
+            assert_eq!(
+                detect_jurisdiction(geo.as_ref(), &config),
+                expected,
+                "should select the US jurisdiction for cf-region-code {region_code:?}"
+            );
+        }
     }
 
     #[test]

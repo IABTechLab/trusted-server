@@ -78,6 +78,16 @@ A successful `ts config push` alone does not configure this runtime: startup
 reads only the `TRUSTED_SERVER_CONFIG` variable, never a KV namespace. The
 local smoke's isolated namespace is removed when it exits.
 
+## Reader location
+
+The Worker reads the reader's location from Cloudflare's request headers.
+`cf-ipcountry` comes with Cloudflare's IP geolocation setting. The region
+(`cf-region-code`, for example `CA`), city, continent and coordinates come with
+the zone's **Add visitor location headers** managed transform. Turn it on so US
+readers get state-level consent rules. Without a region, Trusted Server applies
+the strict US rules to every US reader, and Sourcepoint gets no `geoOverride`
+for them. A region that isn't one to three letters or digits is ignored.
+
 ## Runtime stores
 
 - **Generic runtime KV is unavailable.** The Worker opens no KV namespace, so
