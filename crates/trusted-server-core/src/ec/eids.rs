@@ -274,6 +274,7 @@ mod tests {
     use super::*;
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue, UnixSeconds};
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid};
+    use crate::ec::registry::pull_sync_provider_id;
     use crate::redacted::Redacted;
     use crate::settings::EcPartner;
     use crate::test_support::tests::consent_granting_vendors;
@@ -725,6 +726,92 @@ mod tests {
                 0,
                 "should retain all applicable vendor gates in either config order"
             );
+        }
+    }
+
+    /// A partner on `source_domain` whose pull sync is `enabled` and calls
+    /// `url`.
+    fn pull_sync_partner(source_domain: &str, enabled: bool, url: Option<&str>) -> EcPartner {
+        EcPartner {
+            pull_sync_enabled: enabled,
+            pull_sync_url: url.map(str::to_owned),
+            pull_sync_allowed_domains: vec!["sync.example.com".to_owned()],
+            ts_pull_token: Some(Redacted::new(
+                "pull-token-32-bytes-minimum-value".to_owned(),
+            )),
+            ..make_test_partner(source_domain)
+        }
+    }
+
+    #[test]
+    fn pull_sync_owner_stays_configured_while_its_partner_keeps_a_pull_sync_url() {
+        let url = Some("https://sync.example.com/pull");
+        for spelling in ["IDS.Example.com", "ids.example.com"] {
+            for (label, partner, configured) in [
+                ("pull sync on", pull_sync_partner(spelling, true, url), true),
+                (
+                    "pull sync off with its URL kept",
+                    pull_sync_partner(spelling, false, url),
+                    true,
+                ),
+                (
+                    "its URL removed",
+                    pull_sync_partner(spelling, false, None),
+                    false,
+                ),
+                (
+                    "its partner removed",
+                    make_test_partner("other.example.com"),
+                    false,
+                ),
+            ] {
+                // Arrange: pull sync writes as its partner's configured spelling.
+                let ec = crate::settings::Ec {
+                    partners: vec![partner],
+                    ..crate::settings::Ec::default()
+                };
+                let registry = PartnerRegistry::from_ec(&ec).expect("should build registry");
+                let uid = KvUid::new(
+                    UidValue::try_from("pulled-uid").expect("should build UID"),
+                    AgentType::try_from(1).expect("should build atype"),
+                    None,
+                    Some(ProviderId::new(&pull_sync_provider_id(spelling))),
+                    Expiry::Never,
+                );
+                let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
+                entry.ids.insert(
+                    "ids.example.com".to_owned(),
+                    KvPartnerId::from_eids(
+                        vec![KvEid::new(EidFields::default(), vec![uid])],
+                        UnixSeconds::new(1000),
+                    )
+                    .expect("should build the pulled record"),
+                );
+
+                // Act
+                let served = entry
+                    .live_eids(
+                        &registry,
+                        &ConsentContext::default(),
+                        UnixSeconds::new(1001),
+                    )
+                    .count();
+                entry.apply_provider_policy(&registry);
+
+                // Assert
+                assert_eq!(
+                    served,
+                    usize::from(configured),
+                    "should serve the `{spelling}` partner's pulled UID only while configured, \
+                     here with {label}"
+                );
+                assert_eq!(
+                    entry.ids.contains_key("ids.example.com"),
+                    configured,
+                    "should prune the `{spelling}` partner's pulled UID only once unconfigured, \
+                     here with {label}"
+                );
+            }
         }
     }
 }

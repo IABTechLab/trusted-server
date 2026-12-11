@@ -538,7 +538,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         })
     }
 
-    /// Whether the row holds a live provider-written UID for `source`.
+    /// Whether the row holds a live UID that `owner` wrote for `source`.
     fn holds_live_uid(
         entry: Option<&KvEntry>,
         source: &str,
@@ -553,10 +553,11 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         })
     }
 
-    /// Claimed sources lacking a live provider-written UID (a browser
-    /// fallback does not count; for pull sync, any live UID counts), in
-    /// source order, and the subset of them that needs a hashed email (spec
-    /// §8.7). A refresh-due source never needs one.
+    /// Claimed sources lacking a live UID this provider wrote (another
+    /// provider's UID or a browser fallback does not count; for pull sync,
+    /// any live UID counts), in source order, and the subset of them that
+    /// needs a hashed email (spec §8.7). A refresh-due source never needs
+    /// one.
     fn due_sources(
         registered: &Registered<P>,
         entry: Option<&KvEntry>,

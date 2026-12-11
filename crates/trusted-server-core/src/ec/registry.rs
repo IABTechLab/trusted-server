@@ -16,7 +16,7 @@ use crate::consent::{ConsentContext, tcf_vendor_consent_denied};
 use crate::ec::provider_defaults::KIND_DEFAULTS;
 use crate::error::TrustedServerError;
 use crate::redacted::Redacted;
-use crate::settings::{Ec, EcPartner, IdentityProviderConfig, UidLifetimeDays};
+use crate::settings::{Ec, EcPartner, UidLifetimeDays};
 
 use super::eid_types::{ProviderId, UnixSeconds};
 use super::kv_types::{KvEntry, KvUid};
@@ -150,13 +150,33 @@ struct ConfiguredOwner {
 }
 
 impl ConfiguredProviders {
-    fn new(providers: &[IdentityProviderConfig]) -> Self {
+    /// Builds the owners of `ec`: its identity providers, and the
+    /// generated pull-sync provider of every partner with a
+    /// `pull_sync_url`.
+    ///
+    /// A pull-sync owner stays configured while pull sync is turned off, as
+    /// a disabled provider does, so its stored UIDs are withheld and pruned
+    /// only once the partner or its URL is removed. Its ID keeps the
+    /// partner's configured spelling, which pull sync writes, while its
+    /// source is normalized like a row key.
+    fn for_ec(ec: &Ec) -> Self {
         let mut configured = Self::default();
-        for provider in providers {
+        for provider in &ec.identity_providers {
             configured.insert(
                 ProviderId::new(&provider.id),
                 provider.sources.iter().map(String::as_str),
                 provider.tcf_vendor_id,
+            );
+        }
+        for partner in ec
+            .partners
+            .iter()
+            .filter(|partner| partner.pull_sync_url.is_some())
+        {
+            configured.insert(
+                ProviderId::new(&pull_sync_provider_id(&partner.source_domain)),
+                [partner.source_domain.as_str()],
+                None,
             );
         }
         configured
@@ -191,14 +211,10 @@ impl ConfiguredProviders {
     }
 
     /// Whether `uid` may stay stored for `source`: it has no recorded owner,
-    /// or a configured instance of its owner still claims `source`. A
-    /// generated pull-sync owner is not in `[[ec.identity_providers]]`; it
-    /// owns only its own source.
+    /// or a configured instance of its owner still claims `source`.
     fn contains_uid(&self, source: &str, uid: &KvUid) -> bool {
-        uid.owner().is_none_or(|owner| {
-            Self::is_generated_pull_sync_owner(owner, source)
-                || self.claiming(owner, source).next().is_some()
-        })
+        uid.owner()
+            .is_none_or(|owner| self.claiming(owner, source).next().is_some())
     }
 
     /// Whether `uid` may leave the server for `source`: it may stay stored,
@@ -213,11 +229,6 @@ impl ConfiguredProviders {
                         .is_none_or(|vendor| !tcf_vendor_consent_denied(consent, vendor))
                 })
             })
-    }
-
-    /// Whether `owner` is the generated pull-sync provider of `source`.
-    fn is_generated_pull_sync_owner(owner: &ProviderId, source: &str) -> bool {
-        owner.as_str().strip_prefix(PULL_SYNC_PROVIDER_ID_PREFIX) == Some(source)
     }
 
     /// Whether `sources` claims `source`; either `SharedID` source claims both.
@@ -454,7 +465,7 @@ impl PartnerRegistry {
     /// Returns the same errors as [`Self::from_config`].
     pub fn from_ec(ec: &Ec) -> Result<Self, Report<TrustedServerError>> {
         let mut registry = Self::from_config(&ec.partners)?;
-        registry.providers = ConfiguredProviders::new(&ec.identity_providers);
+        registry.providers = ConfiguredProviders::for_ec(ec);
         registry.keep_default_vendor_gates();
         Ok(registry)
     }
