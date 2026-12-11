@@ -1128,7 +1128,8 @@ is unless consent, a vendor refusal or an opt-out expires it.
 
 A partner's pull sync owns its source while the `[[ec.partners]]` entry keeps a
 `pull_sync_url`, even with `pull_sync_enabled = false`: turning pull sync off
-behaves like disabling a provider. Removing the URL or the partner withholds
+behaves like disabling a provider, and the source keeps its 365-day stable
+lifetime, so what pull sync already stored is kept for it. Removing the URL or the partner withholds
 the UIDs pull sync stored and prunes them on the next write. Every provider UID
 expires. One whose provider states no expiry, such as a pulled UID, is kept for
 its source's UID lifetime, or 30 days without one, and then looked up again. A

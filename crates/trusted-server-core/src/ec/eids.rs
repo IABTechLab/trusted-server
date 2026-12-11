@@ -921,4 +921,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_pulled_uid_keeps_the_stable_lifetime_while_pull_sync_is_off() {
+        // Arrange: pull sync is off but the partner keeps its URL, and a UID
+        // it pulled before UIDs carried an expiry sits on a 40-day-old row.
+        const DAY: u64 = 24 * 60 * 60;
+        let url = Some("https://sync.example.com/pull");
+        let ec = crate::settings::Ec {
+            partners: vec![pull_sync_partner("ids.example.com", false, url)],
+            ..crate::settings::Ec::default()
+        };
+        let registry = PartnerRegistry::from_ec(&ec).expect("should build registry");
+        let uid = KvUid::new(
+            UidValue::try_from("pulled-uid").expect("should build UID"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new(&pull_sync_provider_id("ids.example.com"))),
+            Expiry::Never,
+        );
+        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(EidFields::default(), vec![uid])],
+                UnixSeconds::new(1000),
+            )
+            .expect("should build the pulled record"),
+        );
+
+        // Act: the identity graph applies the policy on read.
+        entry.apply_provider_policy(&registry);
+        let served = entry
+            .live_eids(
+                &registry,
+                &ConsentContext::default(),
+                UnixSeconds::new(1000 + 40 * DAY),
+            )
+            .count();
+
+        // Assert
+        assert_eq!(
+            served, 1,
+            "should keep the source's 365-day lifetime while the partner keeps its pull sync URL"
+        );
+    }
 }
