@@ -87,6 +87,16 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
         Vec::new()
     };
     let had_change = entry != pruned;
+    // A stored row is never trimmed to make room for retry memory alone, so
+    // a row already over the cap keeps every record it holds.
+    if expected.is_some() && entry.retry_after != pruned.retry_after {
+        let retry_after = std::mem::replace(&mut entry.retry_after, pruned.retry_after.clone());
+        let retry_only = entry == pruned;
+        entry.retry_after = retry_after;
+        if retry_only && serialized_len(&entry) > MAX_ENTRY_BYTES {
+            return None;
+        }
+    }
     enforce_size_cap(&mut entry, &pruned, &written, &ingested);
     // The cap may trim the only real change away; trimming alone never writes.
     let changed = had_change && entry != pruned;
@@ -407,9 +417,13 @@ mod tests {
     use crate::ec::coordinator::results::{DropCounts, LookupStatus, ProviderLookup, SkipReason};
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
     use crate::ec::kv::KvIdentityGraph;
-    use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
+    use crate::ec::kv_backend::test_support::InMemoryEcKv;
+    use crate::ec::kv_backend::{EcKvStore as _, EcKvWrite, EcKvWriteMode};
+    use crate::ec::kv_types::{KvEid, KvMetadata, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
     use crate::ec::page_load::AfterResponseWrite;
     use crate::settings::EcPartner;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     const EC_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123";
 
@@ -1020,6 +1034,67 @@ mod tests {
             snapshot.entry_for(EC_ID),
             Some(&original),
             "should preserve every stored record"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_only_result_never_trims_an_over_cap_row() {
+        // Arrange: a row written before the cap existed.
+        let registry = registry(&["ids.example.com"]);
+        let original = fill_to(provider_entry(&["p-1"]), MAX_ENTRY_BYTES + 400);
+        assert!(
+            serialized_len(&original) > MAX_ENTRY_BYTES,
+            "should start over the cap"
+        );
+        let snapshot = EcKvSnapshot::Present {
+            ec_id: EC_ID.to_owned(),
+            entry: Box::new(original.clone()),
+            generation: Some(1),
+        };
+        let lookups = failed_lookup(LookupStatus::NoMatch);
+        let store = Arc::new(InMemoryEcKv::new("over-cap-retry"));
+        let body = serde_json::to_string(&original).expect("should serialize the row");
+        let metadata = serde_json::to_string(&KvMetadata::from_entry(&original))
+            .expect("should serialize the metadata");
+        store
+            .insert(
+                EC_ID,
+                EcKvWrite {
+                    body: &body,
+                    metadata: &metadata,
+                    ttl: Duration::from_secs(60),
+                    mode: EcKvWriteMode::Overwrite,
+                },
+            )
+            .await
+            .expect("should seed the over-cap row");
+        let graph = KvIdentityGraph::shared_with_record_update(store);
+
+        // Act
+        let change = plan_write(&input(&snapshot, None, &[], &lookups, &registry));
+        let outcome = commit_after_response_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry,
+            EC_ID,
+            &lookups,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should not drop stored IDs to record retry memory"
+        );
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should skip a retry-only follow-up write on an over-cap row"
+        );
+        assert_eq!(
+            graph.load_snapshot(EC_ID).await.entry_for(EC_ID),
+            Some(&original),
+            "should keep every stored record"
         );
     }
 
