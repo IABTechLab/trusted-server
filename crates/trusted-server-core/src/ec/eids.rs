@@ -729,6 +729,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sharedid_alias_uid_needs_its_owners_vendor_consent() {
+        // Arrange: the owner claims `pubcid.org` behind vendor 9998 and its
+        // UID sits under the `sharedid.org` alias, whose source gate does not
+        // list that vendor.
+        let ec = crate::settings::Ec {
+            partners: vec![
+                make_test_partner("pubcid.org"),
+                make_test_partner("sharedid.org"),
+            ],
+            identity_providers: serde_json::from_value(serde_json::json!([{
+                "id": "sharedid",
+                "kind": "sharedid",
+                "sources": ["pubcid.org"],
+                "tcf_vendor_id": 9998
+            }]))
+            .expect("should build the owner config"),
+            ..crate::settings::Ec::default()
+        };
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        let uid = KvUid::new(
+            UidValue::try_from("alias-uid").expect("should build UID"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new("sharedid")),
+            Expiry::At(UnixSeconds::new(5000)),
+        );
+        let mut entry = KvEntry::minimal("other.example.com", "placeholder", 1000);
+        entry.ids.insert(
+            "sharedid.org".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(EidFields::default(), vec![uid])],
+                UnixSeconds::new(1000),
+            )
+            .expect("should build the alias record"),
+        );
+        let now = UnixSeconds::new(1001);
+
+        // Act
+        let denied: Vec<Eid> = entry
+            .live_eids(&registry, &consent_granting_vendors(vec![9999]), now)
+            .map(Eid::from)
+            .collect();
+        let granted: Vec<Eid> = entry
+            .live_eids(&registry, &consent_granting_vendors(vec![9998]), now)
+            .map(Eid::from)
+            .collect();
+
+        // Assert
+        assert!(
+            denied.is_empty(),
+            "should withhold the alias UID while its owner's vendor lacks consent"
+        );
+        assert_eq!(
+            granted.len(),
+            1,
+            "should serve the alias UID once its owner's vendor has consent"
+        );
+        assert_eq!(
+            granted[0].source, "pubcid.org",
+            "should serve the alias UID under the canonical SharedID source"
+        );
+    }
+
     /// A partner on `source_domain` whose pull sync is `enabled` and calls
     /// `url`.
     fn pull_sync_partner(source_domain: &str, enabled: bool, url: Option<&str>) -> EcPartner {
