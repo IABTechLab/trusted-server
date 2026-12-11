@@ -44,8 +44,8 @@ trusted-server-identity-providers = { workspace = true }
 [dev-dependencies]
 edgezero-store-celld = { workspace = true, features = ["records"] }
 # SDK use is fixture administration only. Production persistence is EdgeZero-owned.
-aws-config = { version = "=1.12.0", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
-aws-sdk-dynamodb = { version = "=1.120.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-config = { version = "=1.14.0", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-dynamodb = { version = "=1.143.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 axum = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }

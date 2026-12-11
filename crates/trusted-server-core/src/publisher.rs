@@ -10191,7 +10191,8 @@ mod tests {
             if let Some(cookie) = cookie {
                 request.headers_mut().insert(
                     header::COOKIE,
-                    HeaderValue::from_str(cookie).expect("should encode fictional cookie input"),
+                    HeaderValue::from_bytes(cookie.as_bytes())
+                        .expect("should encode fictional cookie input"),
                 );
             }
             request

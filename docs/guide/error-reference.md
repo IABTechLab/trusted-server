@@ -740,7 +740,7 @@ Warning: viceroy version mismatch
 **Solution:**
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked --force
+cargo install viceroy --version 0.23.0 --locked --force
 ```
 
 ---

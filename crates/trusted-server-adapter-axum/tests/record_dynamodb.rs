@@ -81,7 +81,7 @@ fn shared_record_ec_dynamodb_local_lifecycle() {
 }
 
 async fn run() {
-    let config = aws_config::defaults(aws_config::BehaviorVersion::v2026_01_12())
+    let config = aws_config::defaults(aws_config::BehaviorVersion::v2026_11_17())
         .region(Region::new("us-east-1"))
         .credentials_provider(Credentials::new(
             "DUMMYLOCAL",

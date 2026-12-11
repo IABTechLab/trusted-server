@@ -73,7 +73,7 @@ impl GeoInfo {
 }
 
 fn insert_geo_header(headers: &mut http::HeaderMap, name: http::header::HeaderName, value: &str) {
-    match HeaderValue::from_str(value) {
+    match HeaderValue::from_bytes(value.as_bytes()) {
         Ok(header_value) => {
             headers.insert(name, header_value);
         }

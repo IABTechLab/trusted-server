@@ -210,7 +210,7 @@ jobs:
         run: |
           spin_version=$(awk '$1 == "spin" { print $2; exit }' .tool-versions)
           case "$spin_version" in
-            4.1.0) spin_sha256=aeeb892f94cf861f5302546faa0bdaa82cc4be30539621299746a6dc011f3b5a ;;
+            4.3.1) spin_sha256=85b092600424a874d5ec2e603e56c8264e84ae2f4d8848a350c0dfe7dd0b850b ;;
             *) echo "::error::No verified Spin checksum for pin '$spin_version'; update the installer with .tool-versions"; exit 1 ;;
           esac
           trace_spin_dir="$RUNNER_TEMP/trace-spin"

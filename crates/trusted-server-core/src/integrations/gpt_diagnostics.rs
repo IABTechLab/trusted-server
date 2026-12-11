@@ -440,7 +440,7 @@ fn sanitize_console_cookie(request: &mut Request<EdgeBody>) {
 
     request.headers_mut().remove(header::COOKIE);
     if !retained.is_empty() {
-        let value = HeaderValue::from_str(&retained.join("; "))
+        let value = HeaderValue::from_bytes(retained.join("; ").as_bytes())
             .expect("should preserve already-valid cookie header values");
         request.headers_mut().insert(header::COOKIE, value);
     }

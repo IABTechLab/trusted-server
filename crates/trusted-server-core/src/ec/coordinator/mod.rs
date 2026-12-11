@@ -390,8 +390,8 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                         .map_err(|_| invalid_header(name))?;
                 let value = match value {
                     HashedEmailHeader::Value(value) => {
-                        let mut value =
-                            http::HeaderValue::from_str(value).map_err(|_| invalid_header(name))?;
+                        let mut value = http::HeaderValue::from_bytes(value.as_bytes())
+                            .map_err(|_| invalid_header(name))?;
                         value.set_sensitive(true);
                         StatusHeader::Value(value)
                     }
@@ -650,7 +650,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             log::debug!("Identity lookup: hashed email status skipped: no cookies");
             return None;
         }
-        let Ok(mut cookie) = http::HeaderValue::from_str(cookie_header) else {
+        let Ok(mut cookie) = http::HeaderValue::from_bytes(cookie_header.as_bytes()) else {
             log::debug!("Identity lookup: hashed email status skipped: invalid Cookie header");
             return None;
         };
@@ -678,7 +678,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                         );
                         return None;
                     };
-                    let Ok(mut found) = http::HeaderValue::from_str(found) else {
+                    let Ok(mut found) = http::HeaderValue::from_bytes(found.as_bytes()) else {
                         log::debug!(
                             "Identity lookup: hashed email status skipped: `{cookie_name}` cookie is not a valid header value"
                         );

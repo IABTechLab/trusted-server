@@ -84,10 +84,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bindgen"
           # Digests are published with the upstream GitHub release assets.
           # Update the digest alongside the pinned version.
-          test "${{ steps.versions.outputs.bindgen }}" = 0.2.126
+          test "${{ steps.versions.outputs.bindgen }}" = 0.2.130
           archive="$RUNNER_TEMP/wasm-bindgen.tar.gz"
           curl --fail --location --silent --show-error "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${{ steps.versions.outputs.bindgen }}/wasm-bindgen-${{ steps.versions.outputs.bindgen }}-x86_64-unknown-linux-musl.tar.gz" --output "$archive"
-          echo "064948d58e2d6c0a745216477a639ba696216d6309aaa902939d1b865b1d869d  $archive" | sha256sum --check
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $archive" | sha256sum --check
           tar -xz --strip-components=1 -C "$RUNNER_TEMP/bindgen" -f "$archive"
           echo "$RUNNER_TEMP/bindgen" >> "$GITHUB_PATH"
       - name: Install pinned Spin runtime
@@ -96,10 +96,10 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/spin"
           # Update the published upstream digest alongside the pinned version.
-          test "${{ steps.versions.outputs.spin }}" = 4.1.0
+          test "${{ steps.versions.outputs.spin }}" = 4.3.1
           archive="$RUNNER_TEMP/spin.tar.gz"
           curl --fail --location --silent --show-error "https://github.com/spinframework/spin/releases/download/v${{ steps.versions.outputs.spin }}/spin-v${{ steps.versions.outputs.spin }}-linux-amd64.tar.gz" --output "$archive"
-          echo "aeeb892f94cf861f5302546faa0bdaa82cc4be30539621299746a6dc011f3b5a  $archive" | sha256sum --check
+          echo "85b092600424a874d5ec2e603e56c8264e84ae2f4d8848a350c0dfe7dd0b850b  $archive" | sha256sum --check
           tar -xz -C "$RUNNER_TEMP/spin" -f "$archive"
           echo "$RUNNER_TEMP/spin" >> "$GITHUB_PATH"
       - name: Exercise delayed headers, trickling bodies, and slow publisher work

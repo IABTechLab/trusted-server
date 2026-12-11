@@ -102,7 +102,7 @@ complete runtime check.
 
 ## Creative proxy policy runtime checks
 
-The origin fixture runs with Node 24.20.0, the Rust WASM target, and
+The origin fixture runs with Node 26.15.0, the Rust WASM target, and
 the Viceroy version pinned in `.tool-versions`:
 
 ```bash
