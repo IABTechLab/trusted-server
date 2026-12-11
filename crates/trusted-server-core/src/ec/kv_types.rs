@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
+use super::coordinator::results::LookupStatus;
 use super::eid_types::{
     AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
     UnixSeconds, optional_exp,
@@ -71,6 +72,7 @@ pub fn opt_out_uid_hash(uid: &str) -> String {
 /// How long the row keeps the time of a provider's latest reported opt-out, in
 /// seconds (one day): far longer than any lookup stays in flight.
 pub const REVOCATION_MEMORY_SECONDS: u64 = 24 * 60 * 60;
+
 /// Retry interval after a provider failure (five minutes).
 ///
 /// Bounds repeated calls while allowing recovery from a transient outage.
@@ -761,6 +763,33 @@ impl KvEntry {
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
             retry_after: BTreeMap::new(),
+        }
+    }
+
+    /// Whether a stored retry deadline still suppresses `provider`.
+    pub(crate) fn retry_pending(&self, provider: &ProviderId, now: UnixSeconds) -> bool {
+        self.retry_after
+            .get(provider)
+            .is_some_and(|until| *until > now.get())
+    }
+
+    /// Forgets retry deadlines at or before `now`.
+    pub(crate) fn prune_retry_after(&mut self, now: UnixSeconds) {
+        self.retry_after.retain(|_, until| *until > now.get());
+    }
+
+    /// Records a fresh outcome without creating or renewing memory for skips.
+    pub(crate) fn record_lookup_outcome(
+        &mut self,
+        provider: &ProviderId,
+        status: LookupStatus,
+        now: UnixSeconds,
+    ) {
+        if let Some(seconds) = status.retry_delay_seconds() {
+            self.retry_after
+                .insert(provider.clone(), now.saturating_add_secs(seconds).get());
+        } else if matches!(status, LookupStatus::Found { .. } | LookupStatus::OptedOut) {
+            self.retry_after.remove(provider);
         }
     }
 

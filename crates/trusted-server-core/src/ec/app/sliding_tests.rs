@@ -13,7 +13,7 @@ use serde_json::json;
 use super::{IdentityApp, IdentityPlatform};
 use crate::cookies::template_cache_policy::{validate_cookie_names, validate_sharedid_key_cookie};
 use crate::ec::coordinator::results::{
-    DropCounts, LookupResults, LookupStatus, OptOutMemory, ProviderLookup, RetryAction,
+    DropCounts, LookupResults, LookupStatus, OptOutMemory, ProviderLookup,
 };
 use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
 use crate::ec::kv_backend::test_support::{FailingEcKv, InMemoryEcKv, WriteFailingEcKv};
@@ -423,7 +423,6 @@ fn add_lookup(context: &mut EcContext) {
                 kept: 1,
                 dropped: DropCounts::default(),
             },
-            retry: RetryAction::Clear,
             entries: vec![(
                 SourceDomain::try_from("provider.example.com").expect("should build source"),
                 vec![KvEid::new(EidFields::default(), vec![uid])],

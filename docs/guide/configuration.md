@@ -1161,28 +1161,30 @@ partner `403` without the EC. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
 a slower lookup dispatched before it cannot restore the source.
 
-A `NoMatch` result (including 404 in the core framework) records a
+A `NoMatch` result (including a 404 in the core framework) records a
 per-provider retry-after for one hour. A request-build, transport, HTTP or
 parse failure, or a timeout, records five minutes instead. Five minutes allows
 recovery from transient failures; an hour reduces repeated anonymous misses,
 at the cost of delaying discovery of a newly available ID. These intervals
 apply to both page and after-response collection. The lookup outcome itself
-does not clear stored IDs; existing expiry pruning and the row-size cap still
-apply. While the retry-after is live the provider is skipped, including refresh
+does not clear stored IDs. Retry memory is discarded before any IDs are
+trimmed to fit the row-size cap, so a full row may not retain backoff.
+Existing expiry pruning still applies. While the retry-after is live the provider is skipped, including refresh
 lookups. At its deadline the provider becomes eligible again. A successful
-lookup or generated result, or a fresh opt-out, clears that provider's
-retry-after. Cookie-only updates preserve the deadline; a cookie ID does not
-make another source's failed lookup successful. Ordinary skips never renew it.
+result or a fresh opt-out clears that provider's retry-after; ordinary skips
+never renew it.
 
-The first vendor implementation PR (#1488) is gated on the retry-after fix
-(#1547). The optional `rate_limit_per_hour` default remains unlimited; it is a
+The optional `rate_limit_per_hour` default remains unlimited; it is a
 separate traffic control, shared by ECs behind one IP.
 
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
-while the state is still held. A failing refresh is retried on later
-navigations after its persisted five-minute retry deadline, also subject to
-the optional `rate_limit_per_hour`.
+while the state is still held. A failing refresh or lookup, a timeout, a
+transport error or any non-`2xx` reply, `429` and `5xx` included, records the
+retry deadline described above, so later navigations skip the vendor for that
+EC until it passes. Trusted Server does not read `Retry-After`, and the deadline
+is kept per EC and provider, so it bounds repeat calls for one EC but not the
+total during a vendor-wide outage or quota breach.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; only `sharedid` then sets a cookie, by
