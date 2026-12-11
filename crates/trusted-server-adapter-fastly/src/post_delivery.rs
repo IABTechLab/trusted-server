@@ -377,7 +377,7 @@ mod tests {
             .status(StatusCode::OK)
             .body(edgezero_core::body::Body::empty())
             .expect("should build the page response");
-        // Run the same executor-free-runtime bridge as the Fastly response callback.
+        // Run the same runtime-free executor bridge as the Fastly response callback.
         futures::executor::block_on(ec_finalize_response(
             settings,
             &mut state.ec_state.ec_context,

@@ -1321,30 +1321,61 @@ analytics = ["atsAnalyticsAdapter"]
 
     #[test]
     fn bundle_config_loader_rejects_missing_or_invalid_modules() {
-        let mut cases = vec![
-            ("[publisher]\ndomain = \"example.com\"\n", "missing [integrations.prebid]"),
-
+        let mut cases = [
+            (
+                "[publisher]\ndomain = \"example.com\"\n",
+                &["missing [integrations.prebid]"][..],
+            ),
             (
                 "[integrations.prebid]\nenabled = true\n",
-                "missing [integrations.prebid.bundle]",
+                &["missing [integrations.prebid.bundle]"],
             ),
-            ("[integrations.prebid.bundle]\n", "missing field `modules`"),
+            (
+                "[integrations.prebid.bundle]\n",
+                &["missing field `modules`"],
+            ),
             (
                 "[integrations.prebid.bundle.modules]\nbidder = []\n",
-                "must contain at least one",
+                &["must contain at least one"],
             ),
             (
                 "[integrations.prebid.bundle.modules]\nbidder = [\"rubiconBidAdapter\", 123]\n",
-                "invalid type",
+                &["invalid type"],
             ),
             (
                 "[integrations.prebid.bundle.modules]\nbidder = \"rubiconBidAdapter\"\n",
-                "invalid type",
+                &["invalid type"],
             ),
-            ("[integrations.prebid.bundle.modules]\nbidder = [\"rubiconBidAdapter\", \"rubiconBidAdapter\"]\n", "repeats module stem"),
-            ("[integrations.prebid.bundle.modules]\nbidder = [\"exampleModule\"]\nanalytics = [\"exampleModule\"]\n", "repeats module stem"),
-            ("[integrations.prebid.bundle.modules]\nbidder = [\"rubiconBidAdapter\"]\nreal_time_data = [\"exampleRtdProvider\"]\n", "unknown field `real_time_data`"),
-        ].into_iter().map(|(contents, expected)| (contents.to_owned(), expected)).collect::<Vec<_>>();
+            (
+                r#"
+[integrations.prebid.bundle.modules]
+bidder = ["rubiconBidAdapter", "rubiconBidAdapter"]
+"#,
+                &["repeats module stem"],
+            ),
+            (
+                r#"
+[integrations.prebid.bundle.modules]
+bidder = ["exampleModule"]
+analytics = ["exampleModule"]
+"#,
+                &["repeats module stem"],
+            ),
+            (
+                r#"
+[integrations.prebid.bundle.modules]
+bidder = ["rubiconBidAdapter"]
+real_time_data = ["exampleRtdProvider"]
+"#,
+                &[
+                    "unknown field `real_time_data`",
+                    "integrations.prebid.bundle",
+                ],
+            ),
+        ]
+        .into_iter()
+        .map(|(contents, expected)| (contents.to_owned(), expected))
+        .collect::<Vec<_>>();
 
         for stem in [
             "",
@@ -1359,22 +1390,20 @@ analytics = ["atsAnalyticsAdapter"]
         ] {
             cases.push((
                 format!("[integrations.prebid.bundle.modules]\nbidder = [{stem:?}]\n"),
-                "invalid Prebid module stem",
+                &["invalid Prebid module stem"],
             ));
         }
         for (contents, expected) in cases {
             let (_temp, path) = write_config(&contents);
 
-            let error = load_bundle_config(&path).expect_err("should reject invalid module config");
+            let Err(error) = load_bundle_config(&path) else {
+                panic!("{contents:?}: should reject invalid module config");
+            };
 
-            assert!(
-                error.contains(expected),
-                "{contents:?}: should report {expected}, got {error}"
-            );
-            if expected == "unknown field `real_time_data`" {
+            for fragment in expected {
                 assert!(
-                    error.contains("integrations.prebid.bundle"),
-                    "{contents:?}: should locate the bad module kind"
+                    error.contains(fragment),
+                    "{contents:?}: should report {fragment}, got {error}"
                 );
             }
         }

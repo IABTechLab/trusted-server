@@ -744,9 +744,17 @@ mod tests {
 
     #[test]
     fn local_fastly_secret_store_is_exposed_under_its_logical_id() {
-        for (name, config) in [
-            ("fastly.toml", FASTLY_CONFIG),
-            ("Viceroy integration template", VICEROY_TEMPLATE),
+        for (name, config, starter_secret_keys) in [
+            (
+                "fastly.toml",
+                FASTLY_CONFIG,
+                &[
+                    "publisher_proxy_secret",
+                    "ec_passphrase",
+                    "handler_password",
+                ][..],
+            ),
+            ("Viceroy integration template", VICEROY_TEMPLATE, &[]),
         ] {
             let parsed: toml::Value =
                 toml::from_str(config).expect("should parse Fastly configuration");
@@ -766,22 +774,16 @@ mod tests {
                     .is_none(),
                 "{name} should not define the legacy runtime selector store"
             );
-            if name == "fastly.toml" {
-                let entries = local_server["secret_stores"][LOGICAL_SECRET_STORE_ID]
-                    .as_array()
-                    .expect("should find root Fastly secret values");
-                for key in [
-                    "publisher_proxy_secret",
-                    "ec_passphrase",
-                    "handler_password",
-                ] {
-                    assert!(
-                        entries
-                            .iter()
-                            .any(|entry| entry["key"].as_str() == Some(key)),
-                        "fastly.toml should define local value for starter secret `{key}`"
-                    );
-                }
+            let entries = local_server["secret_stores"][LOGICAL_SECRET_STORE_ID]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} should list the logical secret store values"));
+            for key in starter_secret_keys {
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| entry["key"].as_str() == Some(*key)),
+                    "{name} should define local value for starter secret `{key}`"
+                );
             }
         }
     }

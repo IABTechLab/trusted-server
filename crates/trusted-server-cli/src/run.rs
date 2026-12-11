@@ -810,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn config_ad_templates_check_parses_expected_slots() {
+    fn config_ad_templates_check_parses_slots_and_rejects_bad_expectations() {
         let args = parse(&[
             "ts",
             "config",

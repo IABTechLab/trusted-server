@@ -327,12 +327,17 @@ async fn canonical_method_not_allowed_carries_allow_and_x_ts_version() {
 }
 
 // ---------------------------------------------------------------------------
-// Middleware regression tests — verify FinalizeResponseMiddleware and
-// AuthMiddleware are wired so they cannot be removed silently.
+// Legacy admin aliases: denied locally, never proxied to the publisher
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_admin_aliases_denied_locally_not_proxied_to_publisher() {
+    // The production basic-auth regex `^/_ts/admin` does not match `/admin/keys/*`,
+    // so those aliases are not auth-gated. Any publisher-fallback method carrying an
+    // `Authorization` header must be denied locally with 404, never proxied to the
+    // publisher origin, which would leak the admin credentials and key body. The
+    // scripted origin records every request, so an empty log proves the local deny
+    // ran.
     let router = test_router();
     let origin = ScriptedHttpClient::forbidding();
 
@@ -653,6 +658,7 @@ async fn authenticated_admin_diagnostic_fallback_is_denied_locally() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protected_admin_routes_reject_missing_or_wrong_credentials() {
+    // Base64 of the example pair `admin:wrong-password`.
     let incorrect = "Basic YWRtaW46d3JvbmctcGFzc3dvcmQ=";
     let router = test_router();
     let origin = ScriptedHttpClient::forbidding();

@@ -364,13 +364,15 @@ mod tests {
     fn reuse_requires_complete_consistent_attribution() {
         let absent = || observation(None, None, None);
         let seen = |id, ordinal| observation(Some(id), Some(ordinal), Some(1));
-        for (case, observations, ending, state, details) in [
+        for (case, observations, ending, state, details, excluded) in [
             (
                 "no counters",
                 vec![absent(), absent()],
                 Ending::Completed,
                 "unverified",
                 &["no counters"][..],
+                // Counters are feature-independent, so the hint must not name the feature.
+                &["reusable-sandbox"][..],
             ),
             (
                 "unavailable instance",
@@ -378,6 +380,7 @@ mod tests {
                 Ending::Completed,
                 "unverified",
                 &["runtime reported no instance identity"],
+                &[],
             ),
             (
                 "repeated ordinal",
@@ -385,6 +388,7 @@ mod tests {
                 Ending::Completed,
                 "unverified",
                 &["repeated or decreasing"],
+                &[],
             ),
             (
                 "decreasing ordinal",
@@ -392,6 +396,7 @@ mod tests {
                 Ending::Completed,
                 "unverified",
                 &["repeated or decreasing"],
+                &[],
             ),
             (
                 "incomplete attribution",
@@ -399,6 +404,7 @@ mod tests {
                 Ending::Completed,
                 "unverified",
                 &["incomplete attribution"],
+                &[],
             ),
             (
                 "transport error",
@@ -406,6 +412,7 @@ mod tests {
                 Ending::TransportError("reset".to_owned()),
                 "unverified",
                 &["transport error: reset"],
+                &[],
             ),
             (
                 "distinct instances",
@@ -413,6 +420,7 @@ mod tests {
                 Ending::Completed,
                 "not observed",
                 &["distinct instances: 2"],
+                &[],
             ),
             (
                 "increasing ordinal",
@@ -420,6 +428,7 @@ mod tests {
                 Ending::Completed,
                 "observed",
                 &["max requests per instance: 3", "max builds per instance: 1"],
+                &[],
             ),
             (
                 "empty run",
@@ -427,6 +436,7 @@ mod tests {
                 Ending::Completed,
                 "unverified",
                 &["no responses"],
+                &[],
             ),
         ] {
             let output = report(&observations, &ending);
@@ -445,10 +455,10 @@ mod tests {
                     "{case}: should include {fragment:?}, got {output}"
                 );
             }
-            if case == "no counters" {
+            for fragment in excluded {
                 assert!(
-                    !output.contains("reusable-sandbox"),
-                    "{case}: should not tie counters to a feature"
+                    !output.contains(fragment),
+                    "{case}: should not include {fragment:?}, got {output}"
                 );
             }
         }

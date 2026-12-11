@@ -410,9 +410,13 @@ mod tests {
     #[test]
     fn sandbox_mode_requires_all_finite_nonzero_bounds() {
         for (case, raw) in [
+            // An unconfigured sandbox should behave as it does today.
             ("absent config", RawLimits::default()),
+            // 0 should mean one request, never the SDK's unlimited.
             ("zero requests", full(0)),
+            // A limit of 1 should not enter the serving loop.
             ("one request", full(1)),
+            // A missing bound should not fall back to the SDK's unbounded default.
             (
                 "missing lifetime",
                 RawLimits {
@@ -420,6 +424,7 @@ mod tests {
                     ..full(10)
                 },
             ),
+            // A zero lifetime should not mean unlimited.
             (
                 "zero lifetime",
                 RawLimits {
@@ -427,6 +432,7 @@ mod tests {
                     ..full(10)
                 },
             ),
+            // A zero wait timeout should not mean unlimited.
             (
                 "zero timeout",
                 RawLimits {
@@ -515,6 +521,8 @@ mod tests {
     #[test]
     fn failed_lookup_or_parse_refuses_reuse() {
         for (case, lookup_fails, reason) in [
+            // `ConfigStore::get` panics on a lookup error and runs before the health
+            // probe, so the fallible path must absorb the error.
             ("lookup failure", true, "lookup failed"),
             ("unparseable bound", false, "not a non-negative integer"),
         ] {

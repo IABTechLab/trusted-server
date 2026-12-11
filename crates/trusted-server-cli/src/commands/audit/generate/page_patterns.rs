@@ -67,6 +67,7 @@ mod tests {
             paths: &'static [&'static str],
             segment: usize,
             expected: &'static [&'static str],
+            matches_source: bool,
         }
         const ROOT_AND_SECTIONS: &[&str] = &["/", "/deals", "/deals/*", "/news", "/news/*"];
         for case in [
@@ -75,54 +76,63 @@ mod tests {
                 paths: &["/news/story-abc"],
                 segment: 0,
                 expected: &["/news", "/news/*"],
+                matches_source: false,
             },
             Case {
                 label: "root before sorted sections",
                 paths: &["/deals/x", "/", "/news/y"],
                 segment: 0,
                 expected: ROOT_AND_SECTIONS,
+                matches_source: false,
             },
             Case {
                 label: "landing and article deduplicated",
                 paths: &["/news", "/news/story-abc"],
                 segment: 0,
                 expected: &["/news", "/news/*"],
+                matches_source: false,
             },
             Case {
                 label: "locale prefix",
                 paths: &["/en/news/story", "/en/deals/x", "/en"],
                 segment: 1,
                 expected: &["/en", "/en/deals", "/en/deals/*", "/en/news", "/en/news/*"],
+                matches_source: false,
             },
             Case {
                 label: "literal glob metacharacters",
                 paths: &["/news[local]/story"],
                 segment: 0,
                 expected: &["/news[[]local[]]", "/news[[]local[]]/*"],
+                matches_source: true,
             },
             Case {
                 label: "original crawl order",
                 paths: &["/news/a", "/deals/b", "/"],
                 segment: 0,
                 expected: ROOT_AND_SECTIONS,
+                matches_source: false,
             },
             Case {
                 label: "reversed crawl order",
                 paths: &["/", "/deals/b", "/news/a"],
                 segment: 0,
                 expected: ROOT_AND_SECTIONS,
+                matches_source: false,
             },
             Case {
                 label: "hyphenated section",
                 paths: &["/", "/news/story", "/site-news/x"],
                 segment: 0,
                 expected: &["/", "/news", "/news/*", "/site-news", "/site-news/*"],
+                matches_source: false,
             },
             Case {
                 label: "no paths",
                 paths: &[],
                 segment: 0,
                 expected: &[],
+                matches_source: false,
             },
         ] {
             let patterns = patterns_for_paths(case.paths.iter().copied(), case.segment);
@@ -137,7 +147,7 @@ mod tests {
                         panic!("{}: should compile {pattern}: {error}", case.label)
                     });
             }
-            if case.label == "literal glob metacharacters" {
+            if case.matches_source {
                 assert!(
                     patterns.iter().any(|pattern| glob::Pattern::new(pattern)
                         .expect("should compile escaped glob")

@@ -1292,10 +1292,7 @@ async fn ineligible_or_rejected_follow_up_never_executes() {
                 "{case}: should consume the permit once"
             );
         }
-        assert!(
-            fixture.client.requests().is_empty(),
-            "{case}: should make no provider calls"
-        );
+        fixture.client.assert_no_requests();
         for marker in ["task-started", "probe", "lookup", "writing", "written"] {
             assert!(
                 !fixture.root.path().join(marker).exists(),

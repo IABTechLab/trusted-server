@@ -633,11 +633,17 @@ mod absolute_url_tests {
                 "https://github.com*unapproved.internal/path",
                 "github.com*unapproved.internal",
             ),
+            // `%65vil` is `evil`: the authority starts with a percent escape, so a
+            // first-character letter or digit requirement would miss it.
             (r#"const url = "https://%65vil.com/x";"#, "evil.com"),
+            // The pile-of-poo symbol is `So`, outside any host-ish letter class.
+            // Stopping there would report only the allowlisted prefix.
             (
                 "const url = \"https://github.com\u{1F4A9}.com/x\";",
                 "github.xn--com-md23b.com",
             ),
+            // A dotless i looks like the allowlisted name in many fonts, so the host
+            // must be reported as punycode.
             ("https://g\u{131}thub.com/x", "xn--gthub-n4a.com"),
         ] {
             assert_eq!(
@@ -844,7 +850,10 @@ mod protocol_relative_tests {
                 r#"{"src": "\/\/cdn.example.evil\/x"}"#,
                 &["cdn.example.evil"],
             ),
+            // The `//` follows `:`, which is not in the boundary class.
             ("http://foo.com/x", &[]),
+            // The trailing TLD-like constraint filters a comment divider: its text
+            // has no dotted suffix.
             ("// comment text", &[]),
         ];
         for &(input, expected) in cases {
@@ -1640,6 +1649,9 @@ mod staged_added_lines_tests {
                 write: &[("a.rs", "alpha\nNEW LINE\nbeta\ngamma\n")],
                 expected: &[("a.rs", 2, "NEW LINE")],
             },
+            // Regression for the rename bug: a pure rename (same blob OID, new path)
+            // must not report every line as added. The old map-walk implementation
+            // diffed the renamed path against an empty blob.
             Case {
                 label: "pure rename",
                 before: &[("old.rs", VIOLATION)],
@@ -2290,9 +2302,10 @@ mod policy_path_tests {
     /// they need no current directory, so these tests do not race the
     /// process-wide cwd that relative spellings depend on. The
     /// cwd-relative spellings are covered end-to-end in
-    /// `tests/lint_domains_cli.rs`.
+    /// `tests/lint_domains_cli.rs`. The table also pins slash separators and
+    /// path scope for paths outside a repo.
     #[test]
-    fn folds_dot_and_dotdot_to_the_same_path() {
+    fn folds_dot_segments_and_preserves_separators_and_scope() {
         let plain = policy_path(Path::new("/repo/crates/cli/src/domains.rs"));
         assert_eq!(
             policy_path(Path::new("/repo/crates/cli/./src/domains.rs")),

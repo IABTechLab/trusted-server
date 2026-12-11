@@ -229,8 +229,7 @@ fn edgezero_manifest_loads_and_resolves_spin_stores() {
 }
 
 // ---------------------------------------------------------------------------
-// Middleware regression tests — verify FinalizeResponseMiddleware and
-// AuthMiddleware are wired so they cannot be removed silently.
+// Authenticated admin routes and the health probe
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -958,6 +957,7 @@ async fn first_party_proxy_round_trip_through_spin_router() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protected_admin_routes_reject_missing_or_wrong_credentials() {
+    // Base64 of the example pair `admin:wrong-password`.
     let incorrect = "Basic YWRtaW46d3JvbmctcGFzc3dvcmQ=";
     let router = test_router();
     let origin = ScriptedHttpClient::forbidding();

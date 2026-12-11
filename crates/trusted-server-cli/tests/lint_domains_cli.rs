@@ -130,8 +130,10 @@ fn staged_multi_hunk_reports_both_added_violations() {
         ));
 }
 
-/// JSON output shape: `count`, `files_affected`, and each
-/// violation's `path`, `line_no`, `host`, `line` fields.
+/// One staged violation in every output format: the human report, the
+/// `--verbose` run (the same stdout, with progress on stderr), and the JSON
+/// shape: `count`, `files_affected`, and each violation's `path`, `line_no`,
+/// `host`, `line` fields.
 #[test]
 fn staged_violation_preserves_human_json_and_verbose_output() {
     let temp = repo_with_initial_commit();
@@ -480,7 +482,8 @@ cargo add clap  # see https://docs.rs/clap
         "doc.md:6: disallowed host test.com",    // multi (github.com allowed, test.com flagged)
         "doc.md:9: disallowed host test.com",    // fenced code block
         "doc.md:12: disallowed host test.com",   // reference list
-        "doc.md:14: disallowed host test.com",   // wrong-host marker
+        // wrong-host marker
+        "doc.md:14: disallowed host test.com",
     ] {
         assert!(
             stdout.contains(needle),
@@ -601,14 +604,23 @@ fn staged_reports_punctuation_and_idna_hosts() {
         concat!(
             "const a = \"https://example.com;unapproved.internal/\";\n",
             "const b = \"//service.xn--0zwm56d/path\";\n",
+            // A match that ran past its own closing quote used to consume the next
+            // URL's scheme, and `captures_iter` cannot revisit consumed input, so the
+            // disallowed host in a list of single-quoted URLs was never examined.
             "const urls = ['https://github.com','https://unapproved.internal'];\n",
         ),
     )
     .expect("should write bad.js");
+    // The mirror: trailing source punctuation must not be reported as part of a
+    // host, so an allowlisted URL in ordinary source stays clean.
     std::fs::write(
         temp.path().join("ok.js"),
-        "// see [docs](https://github.com) for details\nconst u = new URL('https://github.com').href;\n",
-    ).expect("should write allowed hosts with source punctuation");
+        concat!(
+            "// see [docs](https://github.com) for details\n",
+            "const u = new URL('https://github.com').href;\n",
+        ),
+    )
+    .expect("should write allowed hosts with source punctuation");
     common::stage_all(&repo);
 
     ts_in(&temp)
@@ -636,8 +648,6 @@ fn explicit_missing_path_exits_two() {
         .assert()
         .code(2);
 }
-
-// === Markdown ===
 
 // === Environment cases ===
 

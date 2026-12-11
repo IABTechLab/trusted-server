@@ -532,7 +532,7 @@ fn all_explicit_routes_are_registered() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_endpoint_is_routed() {
+async fn discovery_endpoint_is_routed_without_auth() {
     // Verifies the route exists — 5xx from missing signing keys is acceptable;
     // 404 is not (that would mean the route was not registered).
     let server = TestServer::with_test_settings().await;
@@ -553,7 +553,7 @@ async fn discovery_endpoint_is_routed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn verify_signature_endpoint_is_routed() {
+async fn verify_signature_endpoint_is_routed_and_finalized() {
     let server = TestServer::with_test_settings().await;
 
     let resp = send(
@@ -616,10 +616,6 @@ async fn tsjs_route_serves_only_the_matching_hash() {
         server.assert_no_outbound_requests();
     }
 }
-
-// ---------------------------------------------------------------------------
-// Middleware tests
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Basic-auth parity tests
@@ -971,6 +967,7 @@ async fn first_party_routes_reject_missing_inputs_locally() {
         }
         let response = send(request).await;
 
+        // 502 is the current `TrustedServerError::Proxy` status mapping.
         assert_eq!(
             response.status().as_u16(),
             502,
@@ -1021,14 +1018,9 @@ async fn first_party_sign_post_reads_and_validates_the_streamed_body() {
                 reqwest::Url::parse(data["href"].as_str().expect("should return the signed URL"))
                     .expect("should parse signed URL");
             assert_eq!(
-                href.scheme(),
-                "https",
-                "{case}: should use the public origin scheme"
-            );
-            assert_eq!(
-                href.host_str(),
-                Some("test-publisher.example.com"),
-                "{case}: should use the public origin host"
+                href.origin().ascii_serialization(),
+                "https://test-publisher.example.com",
+                "{case}: should use the public origin"
             );
             assert_eq!(
                 href.path(),

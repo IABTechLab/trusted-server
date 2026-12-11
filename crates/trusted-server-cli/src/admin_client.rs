@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn only_loopback_services_may_use_plaintext_http() {
+    fn service_base_url_allows_only_loopback_plaintext_and_bare_origins() {
         for service in [
             "http://127.0.0.1:8080",
             "http://[::1]:8080",

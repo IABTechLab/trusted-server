@@ -168,9 +168,8 @@ impl Middleware for NormalizeMiddleware {
 /// Applies standard Trusted Server response headers to the given response.
 ///
 /// Spin reports `X-Geo-Info-Available: false` because it has no geo headers.
-/// Operator-configured
-/// `settings.response_headers` are applied last (with the shared cookie
-/// cache-privacy hardening) and can override any managed header.
+/// Operator-configured `settings.response_headers` are applied last (with the
+/// shared cookie cache-privacy hardening) and can override any managed header.
 pub(crate) fn apply_finalize_headers(settings: &Settings, response: &mut Response) {
     // This adapter supplies no geo detail, so none from the origin may remain.
     remove_geo_detail_headers(response.headers_mut());

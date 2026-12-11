@@ -200,6 +200,10 @@ async fn send_with(
     response
 }
 
+/// Builds the test HTTP client.
+///
+/// No proxy and no redirect following: the tests assert on exactly what the
+/// listener sends.
 fn listener_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()

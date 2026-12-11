@@ -369,10 +369,7 @@ pub(crate) mod tests {
                 count > TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH,
                 "{case}: should reject only the oversized batch: {result:?}"
             );
-            assert!(
-                client.requests().is_empty(),
-                "{case}: should not send while queueing"
-            );
+            client.assert_no_requests();
             let bodies = queue.take();
             assert_eq!(
                 bodies.len(),

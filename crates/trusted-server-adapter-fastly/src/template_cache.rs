@@ -400,21 +400,29 @@ mod tests {
         }
     }
 
+    /// Corrupts one field of otherwise valid template metadata.
+    type CorruptMetadata = fn(&mut TemplateMetadata);
+
     #[test]
     fn invalid_insert_releases_the_reservation_obligation() {
         let cache = cache();
-        for (case, reason) in [
-            ("length-mismatch", "does not match"),
-            ("metadata-encoding", "encoding template metadata failed"),
-        ] {
+        let cases: [(&str, CorruptMetadata, &str); 2] = [
+            (
+                "length-mismatch",
+                |metadata| metadata.body_len += 1,
+                "does not match",
+            ),
+            (
+                "metadata-encoding",
+                |metadata| metadata.content_type = "text/html\ninjected".to_owned(),
+                "encoding template metadata failed",
+            ),
+        ];
+        for (case, corrupt_metadata, reason) in cases {
             let key = key(&format!("https://example.com/reservation-{case}"));
             let body = b"template".to_vec();
             let mut metadata = metadata_for(&body);
-            if case == "length-mismatch" {
-                metadata.body_len += 1;
-            } else {
-                metadata.content_type = "text/html\ninjected".to_owned();
-            }
+            corrupt_metadata(&mut metadata);
             let reservation = match run(cache.lookup_or_reserve(&key)).expect("should look up key")
             {
                 TemplateCacheLookup::Reserved(reservation) => reservation,
@@ -469,8 +477,12 @@ mod tests {
         ))
         .expect("should store original template");
 
+        // The assembly arms emit different bytes. If they shared an entry, one would
+        // serve the other's template.
         let mut inline = original.clone();
         inline.assembly_mode = AssemblyMode::Inline;
+        // A deploy that changes the transform bumps the schema constant. The old entry
+        // must not be assembled against.
         let mut bumped = original.clone();
         bumped.schema_version = TEMPLATE_SCHEMA_VERSION + 1;
         for (case, key) in [("inline mode", inline), ("new schema", bumped)] {

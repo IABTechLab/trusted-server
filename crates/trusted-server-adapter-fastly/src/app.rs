@@ -2030,10 +2030,7 @@ mod tests {
                 enabled,
                 "{case}: should select the expected sink"
             );
-            assert!(
-                client.requests().is_empty(),
-                "{case}: should not send while routing"
-            );
+            client.assert_no_requests();
             assert_eq!(
                 queue.take().len(),
                 usize::from(enabled),

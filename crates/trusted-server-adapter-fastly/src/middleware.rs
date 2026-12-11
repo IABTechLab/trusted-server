@@ -707,8 +707,11 @@ mod tests {
                 "{status}: should preserve response status"
             );
             assert_eq!(
-                response.headers()["x-geo-info-available"],
-                available,
+                response
+                    .headers()
+                    .get("x-geo-info-available")
+                    .and_then(|value| value.to_str().ok()),
+                Some(available),
                 "{status}: should report geo availability"
             );
             assert_eq!(
@@ -857,13 +860,19 @@ mod tests {
                 "{case}: should retain the handler status"
             );
             assert_eq!(
-                response.headers()["x-geo-info-available"],
-                "false",
+                response
+                    .headers()
+                    .get("x-geo-info-available")
+                    .and_then(|value| value.to_str().ok()),
+                Some("false"),
                 "{case}: should add geo availability"
             );
             assert_eq!(
-                response.headers()["x-ts-version"],
-                version,
+                response
+                    .headers()
+                    .get("x-ts-version")
+                    .and_then(|value| value.to_str().ok()),
+                Some(version),
                 "{case}: should add git version"
             );
             if status == StatusCode::INTERNAL_SERVER_ERROR {

@@ -494,30 +494,34 @@ fn code_of(source: &str) -> String {
 
 #[test]
 fn non_test_source_filters_test_only_code() {
-    for (case, source, kept, dropped) in [
+    for (case, source, kept, dropped, drops_test_field) in [
         (
             "test items",
             "fn live() { handle_identify(); }\n#[cfg(test)]\nmod tests {\n    fn t() {\n        dispatch_pull_sync();\n    }\n}\n#[cfg(test)]\nuse crate::ec_finalize_response;\nfn after() { handle_batch_sync(); }\n",
             &["handle_identify", "handle_batch_sync"][..],
             &["dispatch_pull_sync", "ec_finalize_response"][..],
+            false,
         ),
         (
             "test field",
             "fn build() -> State {\n    Ok(Arc::new(State {\n        identity,\n        #[cfg(test)]\n        services_override: None,\n    }))\n}\nfn next() { handle_identify(); }\n",
             &["handle_identify"],
             &["services_override"],
+            true,
         ),
         (
             "test statement",
             "fn run() {\n    #[cfg(test)]\n    if probe { dispatch_pull_sync(); } else { other(); }\n    handle_identify();\n}\n",
             &["handle_identify"],
             &["dispatch_pull_sync", "other"],
+            false,
         ),
         (
             "mixed cfg",
             "#[cfg(any(test, target_arch = \"wasm32\"))]\nfn shared() { handle_identify(); }\n#[cfg(not(test))]\nfn live() { handle_batch_sync(); }\n#[cfg(all(test, feature = \"x\"))]\nfn only_tests() { dispatch_pull_sync(); }\n",
             &["handle_identify", "handle_batch_sync"],
             &["dispatch_pull_sync"],
+            false,
         ),
     ] {
         let code = code_of(source);
@@ -534,7 +538,7 @@ fn non_test_source_filters_test_only_code() {
                 "{case}: should drop {symbol}"
             );
         }
-        if case == "test field" {
+        if drops_test_field {
             assert!(
                 !code.contains("services_override"),
                 "{case}: should drop the field text"
