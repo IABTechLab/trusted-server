@@ -150,6 +150,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430).
 - The Axum dev server reads its listener limits from `EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS` (default 256), `EDGEZERO__ADAPTER__INGRESS__MAX_RAW_HEAD_BYTES` (65536), `EDGEZERO__ADAPTER__INGRESS__MAX_HEADER_COUNT` (100), and `EDGEZERO__ADAPTER__INGRESS__HEAD_READ_TIMEOUT_MS` (10000) (#1506). An invalid value stops startup.
 - Add opt-in mobile ad-render tracing through `[integrations.gpt_diagnostics].trace_page_enabled` (default `false`, requiring GPT diagnostics). The same-tab `/_ts/trace` viewer presents bounded, redacted browser-local request, auction and GPT observations with copy, download, share and independent local/server cleanup controls. See the GPT diagnostics guide for deployment and rollout checks.
 - Add the opt-in `[trusted_forwarder]` section with required `auth_header` and secret-store `shared_secret` reference fields for authenticated public-origin forwarding.
