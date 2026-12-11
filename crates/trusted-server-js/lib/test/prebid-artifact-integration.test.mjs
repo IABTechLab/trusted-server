@@ -232,7 +232,7 @@ function expectNoUnexpectedNetworkActivity(stubs) {
 
 function installServerState(
   pageWindow,
-  { analytics = false, managedUserIds, auctionEnabled } = {}
+  { analytics = false, managedUserIds, auctionEnabled, relaySoftVendorException } = {}
 ) {
   pageWindow.eval('window.pbjs = { que: [], cmd: [] };');
   pageWindow.__tsjs_prebid = {
@@ -240,6 +240,7 @@ function installServerState(
     serverSideBidders: ['appnexus'],
     ...(managedUserIds ? { managedUserIds } : {}),
     ...(auctionEnabled === undefined ? {} : { auctionEnabled }),
+    ...(relaySoftVendorException === undefined ? {} : { relaySoftVendorException }),
   };
 
   if (analytics) {
@@ -407,15 +408,212 @@ function expectManifest(manifest, analytics) {
 }
 
 describe('tsjs-prebid production artifacts', () => {
+  it.each([
+    { relaySoftVendorException: undefined, purpose2: true, mapping: undefined, auctionRequests: 0 },
+    { relaySoftVendorException: false, purpose2: true, mapping: undefined, auctionRequests: 0 },
+    { relaySoftVendorException: true, purpose2: true, mapping: undefined, auctionRequests: 1 },
+    { relaySoftVendorException: true, purpose2: false, mapping: undefined, auctionRequests: 0 },
+    { relaySoftVendorException: true, purpose2: true, mapping: 1, auctionRequests: 0 },
+  ])(
+    'enforces actual TCF rules for relay consent: %j',
+    async ({ relaySoftVendorException, purpose2, mapping, auctionRequests }) => {
+      const dom = createPage();
+      try {
+        const pageWindow = dom.window;
+        const stubs = installNetworkAndConsoleStubs(pageWindow);
+        installServerState(pageWindow, { relaySoftVendorException });
+        pageWindow.eval(noAnalyticsArtifact.bundleCode);
+        pageWindow.eval(shimCode);
+        expect(pageWindow.pbjs.installedModules).toContain('tcfControl');
+
+        // Grant purposes but no vendor identities: the first-party relay must
+        // not inherit a third-party bidder's GVL identity or vendor exemption.
+        const gdpr = {
+          cmpApi: 'static',
+          consentData: {
+            gdprApplies: true,
+            tcString: 'example-consent',
+            purpose: { consents: { 1: true, 2: purpose2 }, legitimateInterests: {} },
+            vendor: { consents: {}, legitimateInterests: {} },
+          },
+        };
+        pageWindow.pbjs.setConfig({
+          ...(mapping === undefined ? {} : { gvlMapping: { trustedServer: mapping } }),
+          consentManagement: { gdpr },
+        });
+        const slot = pageWindow.document.createElement('div');
+        slot.id = 'consent-slot';
+        pageWindow.document.body.appendChild(slot);
+
+        await new Promise((resolve) => {
+          pageWindow.pbjs.requestBids({
+            adUnits: [
+              {
+                code: slot.id,
+                mediaTypes: { banner: { sizes: [[300, 250]] } },
+                bids: [
+                  { bidder: 'appnexus', params: { placementId: 1 } },
+                  { bidder: 'rubicon', params: { accountId: 1, siteId: 1, zoneId: 1 } },
+                ],
+              },
+            ],
+            timeout: 1000,
+            bidsBackHandler: resolve,
+          });
+        });
+
+        const requests = stubs.fetchSpy.mock.calls.filter(
+          ([resource]) => new URL(requestUrl(resource)).pathname === '/auction'
+        );
+        expect(requests).toHaveLength(auctionRequests);
+        if (relaySoftVendorException !== true) {
+          expect(pageWindow.pbjs.getConfig('consentManagement').gdpr).toEqual(gdpr);
+        }
+        const enforcement = pageWindow.pbjs
+          .getEvents()
+          .filter(({ eventType }) => eventType === 'tcf2Enforcement')
+          .at(-1).args;
+        expect(enforcement.biddersBlocked).toContain('rubicon');
+        expect(enforcement.biddersBlocked.includes('trustedServer')).toBe(auctionRequests === 0);
+        expectNoUnexpectedNetworkActivity(stubs);
+      } finally {
+        dom.window.close();
+      }
+    }
+  );
+
+  // Prebid 10.26's tcfControl falls back to each purpose's default rule when
+  // an explicit `gdpr.rules` array omits it. The relay guard relies on that:
+  // writing `rules: [basicAds]` must leave Purpose 1 enforcement in place, and
+  // adding `basicAds` to a publisher's storage-only rules must match the
+  // default Purpose 2 gate. These cases fail if a Prebid upgrade changes it.
+  async function runRelayRulesPage({ relaySoftVendorException, purpose1, rules }) {
+    const dom = createPage();
+    const pageWindow = dom.window;
+    const stubs = installNetworkAndConsoleStubs(pageWindow);
+    installServerState(pageWindow, { relaySoftVendorException });
+    pageWindow.eval(noAnalyticsArtifact.bundleCode);
+    pageWindow.eval(shimCode);
+
+    const gdpr = {
+      cmpApi: 'static',
+      consentData: {
+        gdprApplies: true,
+        tcString: 'example-consent',
+        purpose: { consents: { 1: purpose1, 2: true }, legitimateInterests: {} },
+        vendor: { consents: {}, legitimateInterests: {} },
+        // Prebid checks vendorless modules such as SharedID against publisher
+        // purpose consents.
+        publisher: { consents: { 1: purpose1 }, legitimateInterests: {} },
+      },
+      ...(rules === undefined ? {} : { rules }),
+    };
+    pageWindow.pbjs.setConfig({
+      consentManagement: { gdpr },
+      userSync: {
+        syncEnabled: false,
+        userIds: [{ name: 'sharedId', storage: { type: 'cookie', name: '_pubcid', expires: 1 } }],
+      },
+    });
+    const slot = pageWindow.document.createElement('div');
+    slot.id = 'relay-rules-slot';
+    pageWindow.document.body.appendChild(slot);
+
+    await new Promise((resolve) => {
+      pageWindow.pbjs.requestBids({
+        adUnits: [
+          {
+            code: slot.id,
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            bids: [
+              { bidder: 'appnexus', params: { placementId: 1 } },
+              { bidder: 'rubicon', params: { accountId: 1, siteId: 1, zoneId: 1 } },
+            ],
+          },
+        ],
+        timeout: 1000,
+        bidsBackHandler: resolve,
+      });
+    });
+
+    const enforcement = pageWindow.pbjs
+      .getEvents()
+      .filter(({ eventType }) => eventType === 'tcf2Enforcement')
+      .at(-1).args;
+    return {
+      dom,
+      stubs,
+      enforcement,
+      rules: pageWindow.pbjs.getConfig('consentManagement').gdpr.rules,
+    };
+  }
+
+  it.each([
+    { relaySoftVendorException: undefined, purpose1: false },
+    { relaySoftVendorException: true, purpose1: false },
+    { relaySoftVendorException: undefined, purpose1: true },
+    { relaySoftVendorException: true, purpose1: true },
+  ])(
+    'keeps default Purpose 1 storage enforcement when the relay writes basic-ads rules: %j',
+    async ({ relaySoftVendorException, purpose1 }) => {
+      const page = await runRelayRulesPage({ relaySoftVendorException, purpose1 });
+      try {
+        if (relaySoftVendorException) {
+          // The relay replaced the absent rule set with a basic-ads rule only.
+          expect(page.rules).toEqual([
+            expect.objectContaining({
+              purpose: 'basicAds',
+              softVendorExceptions: ['trustedServer'],
+            }),
+          ]);
+        } else {
+          expect(page.rules).toBeUndefined();
+        }
+        // SharedID is vendorless, so Purpose 1 alone decides its device access.
+        expect(page.enforcement.storageBlocked.includes('sharedId')).toBe(!purpose1);
+        expectNoUnexpectedNetworkActivity(page.stubs);
+      } finally {
+        page.dom.window.close();
+      }
+    }
+  );
+
+  it.each([undefined, true])(
+    'keeps the default basic-ads gate for publisher storage-only rules, relay exception %s',
+    async (relaySoftVendorException) => {
+      const storageRule = { purpose: 'storage', enforcePurpose: true, enforceVendor: true };
+      const page = await runRelayRulesPage({
+        relaySoftVendorException,
+        purpose1: true,
+        rules: [storageRule],
+      });
+      try {
+        expect(page.rules[0]).toEqual(storageRule);
+        // Without the relay rule, Prebid still applies its default basic-ads
+        // gate: the vendorless relay and rubicon are both blocked. The relay
+        // rule changes only the relay's outcome.
+        expect(page.enforcement.biddersBlocked).toContain('rubicon');
+        expect(page.enforcement.biddersBlocked.includes('trustedServer')).toBe(
+          relaySoftVendorException !== true
+        );
+        expectNoUnexpectedNetworkActivity(page.stubs);
+      } finally {
+        page.dom.window.close();
+      }
+    }
+  );
+
   it('keeps the served shim Prebid-free', () => {
     expect(analyticsArtifact.bundleCode).toContain(analyticsArtifact.manifest.prebidVersion);
     expect(analyticsArtifact.bundleCode).toContain('_pbjsGlobals');
     expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
-    // The shim includes the CMP reporter for the SharedID consent hash.
-    // Keep it below 72 KB to catch accidental imports of the separate runtime.
-    expect(shimCode.length).toBeLessThan(72_000);
+    // The shim includes the CMP reporter for the SharedID consent hash
+    // (71,886 characters on main). Relay consent handling, including its
+    // automatic-CMP ownership guard, brings it to 73,082. Keep it below 74 KB
+    // to catch accidental imports of the separate runtime.
+    expect(shimCode.length).toBeLessThan(74_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
