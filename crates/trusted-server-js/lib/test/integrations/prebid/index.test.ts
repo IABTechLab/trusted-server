@@ -2856,6 +2856,139 @@ describe('prebid/installPrebidNpm', () => {
       expect(result.url).toBe('/custom/auction');
     });
 
+    describe('price floors', () => {
+      function floorBid(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+        return {
+          adUnitCode: 'div-gpt-floor',
+          bidId: 'bid-floor',
+          bidder: 'trustedServer',
+          mediaTypes: {
+            banner: {
+              sizes: [
+                [300, 250],
+                [728, 90],
+              ],
+            },
+          },
+          params: {},
+          ...overrides,
+        };
+      }
+
+      function builtUnits(bids: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+        const spec = getAdapterSpec();
+        return JSON.parse(spec.buildRequests(bids).data as unknown as string).adUnits;
+      }
+
+      it('sends the priceFloors wildcard floor in USD', () => {
+        const getFloor = vi.fn(() => ({ currency: 'USD', floor: 1.25 }));
+
+        const [unit] = builtUnits([floorBid({ getFloor })]);
+
+        expect(unit).toMatchObject({ bidfloor: 1.25, bidfloorcur: 'USD' });
+        expect(getFloor).toHaveBeenCalledTimes(1);
+        expect(getFloor).toHaveBeenCalledWith({ currency: 'USD', mediaType: 'banner', size: '*' });
+      });
+
+      it('sends the lowest per-size floor when the wildcard has none and every size has one', () => {
+        const getFloor = vi.fn(({ size }: { size: unknown }) => {
+          if (size === '*') return {};
+          const [width] = size as number[];
+          return { currency: 'USD', floor: width === 300 ? 0.8 : 0.5 };
+        });
+
+        const [unit] = builtUnits([floorBid({ getFloor })]);
+
+        expect(unit).toMatchObject({ bidfloor: 0.5, bidfloorcur: 'USD' });
+        expect(getFloor.mock.calls.map(([params]) => params.size)).toEqual([
+          '*',
+          [300, 250],
+          [728, 90],
+        ]);
+      });
+
+      it.each([
+        ['no rule', {}],
+        ['a null result', null],
+        ['a non-USD currency', { currency: 'EUR', floor: 0.3 }],
+        ['a NaN floor', { currency: 'USD', floor: Number.NaN }],
+      ])('sends no floor when one size has %s', (_label, unfloored) => {
+        const getFloor = vi.fn(({ size }: { size: unknown }) => {
+          if (size === '*') return {};
+          const [width] = size as number[];
+          return width === 300 ? { currency: 'USD', floor: 0.8 } : unfloored;
+        });
+
+        const [unit] = builtUnits([floorBid({ getFloor })]);
+
+        expect(getFloor).toHaveBeenCalledTimes(3);
+        expect(unit).not.toHaveProperty('bidfloor');
+        expect(unit).not.toHaveProperty('bidfloorcur');
+      });
+
+      it.each([
+        ['a non-USD currency', { currency: 'EUR', floor: 1 }],
+        ['a NaN floor', { currency: 'USD', floor: Number.NaN }],
+        ['a negative floor', { currency: 'USD', floor: -1 }],
+        ['an infinite floor', { currency: 'USD', floor: Number.POSITIVE_INFINITY }],
+      ])('sends no floor for %s', (_label, result) => {
+        const [unit] = builtUnits([floorBid({ getFloor: () => result })]);
+
+        expect(unit).not.toHaveProperty('bidfloor');
+        expect(unit).not.toHaveProperty('bidfloorcur');
+      });
+
+      it('sends no floor and still builds the request when getFloor throws', () => {
+        const debugSpy = vi.spyOn(log, 'debug').mockImplementation(() => {});
+        const getFloor = () => {
+          throw new Error('floor lookup failed');
+        };
+
+        const [unit] = builtUnits([floorBid({ getFloor, ortb2Imp: { bidfloor: 2 } })]);
+
+        expect(unit.code).toBe('div-gpt-floor');
+        expect(unit).not.toHaveProperty('bidfloor');
+        expect(debugSpy).toHaveBeenCalledWith(
+          '[tsjs-prebid] getFloor failed; sending no floor',
+          expect.any(Error)
+        );
+      });
+
+      it.each([
+        ['no currency', { bidfloor: 0.3 }, 0.3],
+        ['USD', { bidfloor: 0.4, bidfloorcur: 'USD' }, 0.4],
+        ['a non-USD currency', { bidfloor: 0.4, bidfloorcur: 'EUR' }, undefined],
+      ])(
+        'falls back to ortb2Imp.bidfloor with %s when getFloor is missing',
+        (_label, ortb2Imp, expected) => {
+          const [unit] = builtUnits([floorBid({ ortb2Imp })]);
+
+          if (expected === undefined) {
+            expect(unit).not.toHaveProperty('bidfloor');
+          } else {
+            expect(unit).toMatchObject({ bidfloor: expected, bidfloorcur: 'USD' });
+          }
+        }
+      );
+
+      it('sends no floor field when neither getFloor nor ortb2Imp.bidfloor exists', () => {
+        const [unit] = builtUnits([floorBid()]);
+
+        expect(unit).not.toHaveProperty('bidfloor');
+        expect(unit).not.toHaveProperty('bidfloorcur');
+      });
+
+      it('uses the first trustedServer bid floor for a repeated ad unit code', () => {
+        const units = builtUnits([
+          floorBid({ getFloor: () => ({ currency: 'USD', floor: 0.7 }) }),
+          floorBid({ bidId: 'bid-floor-2', getFloor: () => ({ currency: 'USD', floor: 0.2 }) }),
+        ]);
+
+        expect(units).toHaveLength(1);
+        expect(units[0]).toMatchObject({ bidfloor: 0.7, bidfloorcur: 'USD' });
+      });
+    });
+
     it('interpretResponse parses seatbid and returns Prebid bids', () => {
       const spec = getAdapterSpec();
 
@@ -8503,6 +8636,15 @@ describe('Prebid registered trace transport hooks', () => {
     expect(window.tsjs!.traceEvidence!.snapshot().value?.serverAuctions).toHaveLength(1);
     expect(window.tsjs!.traceEvidence!.snapshot().value?.slotCorrelations).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+  it('keeps unit floors on traced requests', () => {
+    const spec = setup();
+    const request = spec.buildRequests([
+      { ...original('first'), getFloor: () => ({ currency: 'USD', floor: 0.6 }) },
+    ]);
+    const [unit] = JSON.parse(request.data as unknown as string).adUnits;
+    expect(unit.ext.trusted_server.trace_slot_ref).toBe(SLOT_TOKEN);
+    expect(unit).toMatchObject({ bidfloor: 0.6, bidfloorcur: 'USD' });
   });
   it('isolates concurrent request IDs and consumes timeout/error only once before callbacks', () => {
     const spec = setup();

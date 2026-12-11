@@ -180,6 +180,26 @@ describe('auction/buildAdRequest', () => {
     expect(result.adUnits[0].bids[0].bidder).toBe('a');
     expect(result.adUnits[0].bids[1].bidder).toBe('b');
   });
+
+  it('sets USD floors only on units whose code has one', () => {
+    const units = [
+      { adUnitCode: 'slot-floored', bidder: 'trustedServer', params: {} },
+      { adUnitCode: 'slot-unfloored', bidder: 'trustedServer', params: {} },
+    ];
+
+    const result = buildAdRequest(units, { floors: new Map([['slot-floored', 0.75]]) });
+
+    expect(result.adUnits[0]).toMatchObject({ bidfloor: 0.75, bidfloorcur: 'USD' });
+    expect(result.adUnits[1]).not.toHaveProperty('bidfloor');
+    expect(result.adUnits[1]).not.toHaveProperty('bidfloorcur');
+  });
+
+  it('sends no floors without a floors map', () => {
+    const result = buildAdRequest([{ code: 'slot-1', bids: [{ bidder: 'a' }] }]);
+
+    expect(result.adUnits[0]).not.toHaveProperty('bidfloor');
+    expect(result.adUnits[0]).not.toHaveProperty('bidfloorcur');
+  });
 });
 
 describe('auction/parseAuctionResponse', () => {

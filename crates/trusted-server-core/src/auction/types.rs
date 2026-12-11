@@ -14,6 +14,15 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+/// Returns whether `floor_price` can serve as an [`AdSlot::floor_price`].
+///
+/// A negative floor silently disables minimum-price enforcement, and a
+/// non-finite floor (NaN or infinity) makes every floor comparison pass or
+/// fail and is not a valid `OpenRTB` `bidfloor`.
+pub(crate) fn is_valid_floor_price(floor_price: f64) -> bool {
+    floor_price.is_finite() && floor_price >= 0.0
+}
+
 /// Represents a unified auction request across all providers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuctionRequest {
@@ -40,7 +49,9 @@ pub struct AdSlot {
     pub id: String,
     /// Media types and formats supported
     pub formats: Vec<AdFormat>,
-    /// Floor price if any
+    /// Floor price in CPM (USD), if any.
+    ///
+    /// Must satisfy [`is_valid_floor_price`].
     pub floor_price: Option<f64>,
     /// Slot-specific targeting
     pub targeting: HashMap<String, serde_json::Value>,
@@ -437,6 +448,16 @@ mod tests {
     use crate::consent::ConsentContext;
     use crate::test_support::tests::{purpose_one_and_four_consent, purpose_one_only_consent};
     use serde_json::json;
+
+    #[test]
+    fn is_valid_floor_price_accepts_only_finite_nonnegative_values() {
+        for floor in [0.0, 0.01, 1.0, 1_000.0] {
+            assert!(is_valid_floor_price(floor), "should accept floor {floor}");
+        }
+        for floor in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!is_valid_floor_price(floor), "should reject floor {floor}");
+        }
+    }
 
     #[test]
     fn auction_user_carries_ec_only_when_eid_consent_allows_it() {
