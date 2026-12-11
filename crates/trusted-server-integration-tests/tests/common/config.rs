@@ -2,6 +2,8 @@ use edgezero_core::blob_envelope::BlobEnvelope;
 use error_stack::Report;
 use trusted_server_core::config::TrustedServerAppConfig;
 use trusted_server_core::config_payload::{CONFIG_BLOB_KEY, DEFAULT_CONFIG_STORE_ID};
+use trusted_server_core::redacted::Redacted;
+use trusted_server_core::settings::{Settings, TrustedForwarderConfig};
 
 use crate::common::runtime::{TestError, TestResult};
 
@@ -334,32 +336,33 @@ pub fn navigation_auction_app_config_envelope(
 /// Returns a fixture-generation error when the envelope is invalid or has no
 /// `[request_signing]` section.
 pub fn envelope_with_request_signing(envelope_json: &str) -> TestResult<String> {
-    let envelope: BlobEnvelope = serde_json::from_str(envelope_json)
-        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))?;
-    envelope
-        .verify()
-        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))?;
-    let app_config: TrustedServerAppConfig = serde_json::from_value(envelope.data)
-        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))?;
-    let mut settings = app_config.into_settings();
-    settings
-        .request_signing
-        .as_mut()
-        .ok_or_else(|| {
-            Report::new(TestError::ConfigGeneration)
-                .attach("fixture should configure [request_signing]")
-        })?
-        .enabled = true;
-    let app_config = TrustedServerAppConfig::new(settings)
-        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(format!("{error:?}")))?;
-    let data = serde_json::to_value(app_config)
-        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))?;
-    serde_json::to_string(&BlobEnvelope::new(data, envelope.generated_at))
-        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))
+    envelope_with_settings(envelope_json, |settings| {
+        settings
+            .request_signing
+            .as_mut()
+            .ok_or_else(|| {
+                Report::new(TestError::ConfigGeneration)
+                    .attach("fixture should configure [request_signing]")
+            })?
+            .enabled = true;
+        Ok(())
+    })
 }
 
 /// Retargets an existing fixture without changing its policies or secret references.
 pub fn envelope_with_public_origin(envelope_json: &str, public_origin: &str) -> TestResult<String> {
+    envelope_with_settings(envelope_json, |settings| {
+        settings.publisher.public_origin = Some(public_origin.to_owned());
+        Ok(())
+    })
+}
+
+/// Verifies an app-config envelope, applies `edit` to its settings, and
+/// rebuilds the envelope with the original generation time.
+fn envelope_with_settings(
+    envelope_json: &str,
+    edit: impl FnOnce(&mut Settings) -> TestResult<()>,
+) -> TestResult<String> {
     let envelope: BlobEnvelope = serde_json::from_str(envelope_json)
         .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))?;
     envelope
@@ -368,7 +371,7 @@ pub fn envelope_with_public_origin(envelope_json: &str, public_origin: &str) -> 
     let app_config: TrustedServerAppConfig = serde_json::from_value(envelope.data)
         .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))?;
     let mut settings = app_config.into_settings();
-    settings.publisher.public_origin = Some(public_origin.to_owned());
+    edit(&mut settings)?;
     let app_config = TrustedServerAppConfig::new(settings)
         .map_err(|error| Report::new(TestError::ConfigGeneration).attach(format!("{error:?}")))?;
     let data = serde_json::to_value(app_config)
@@ -392,8 +395,83 @@ pub fn cloudflare_config_with_public_origin(
 }
 
 pub fn viceroy_config_with_public_origin(config: &str, public_origin: &str) -> TestResult<String> {
-    let mut config: toml::Value = toml::from_str(config)
-        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))?;
+    let mut config = parse_viceroy_config(config)?;
+    rewrite_viceroy_app_config(&mut config, |envelope| {
+        envelope_with_public_origin(envelope, public_origin)
+    })?;
+    viceroy_config_toml(&config)
+}
+
+/// A synthetic `[trusted_forwarder]` credential for a generated runtime config.
+pub struct FixtureForwarder<'a> {
+    /// Header that carries the credential.
+    pub auth_header: &'a str,
+    /// Key of the credential in the `trusted_server_secrets` store.
+    pub secret_key: &'a str,
+    /// Synthetic credential value stored under `secret_key`.
+    pub secret_value: &'a str,
+}
+
+/// Enables `[trusted_forwarder]` in a generated Viceroy config and stores its
+/// synthetic credential in the local `trusted_server_secrets` store.
+///
+/// Requests that do not carry the credential behave exactly as before.
+///
+/// # Errors
+///
+/// Returns a fixture-generation error when the config, its app-config blob or
+/// its `trusted_server_secrets` store is missing or invalid.
+pub fn viceroy_config_with_trusted_forwarder(
+    config: &str,
+    forwarder: &FixtureForwarder<'_>,
+) -> TestResult<String> {
+    let mut config = parse_viceroy_config(config)?;
+    rewrite_viceroy_app_config(&mut config, |envelope| {
+        envelope_with_settings(envelope, |settings| {
+            settings.trusted_forwarder = Some(TrustedForwarderConfig {
+                auth_header: forwarder.auth_header.to_owned(),
+                shared_secret: Redacted::new(forwarder.secret_key.to_owned()),
+            });
+            Ok(())
+        })
+    })?;
+    let secrets = config
+        .get_mut("local_server")
+        .and_then(|value| value.get_mut("secret_stores"))
+        .and_then(|value| value.get_mut("trusted_server_secrets"))
+        .and_then(toml::Value::as_array_mut)
+        .ok_or_else(|| {
+            Report::new(TestError::ConfigGeneration)
+                .attach("missing Viceroy trusted_server_secrets store")
+        })?;
+    let mut secret = toml::Table::new();
+    secret.insert(
+        "key".to_owned(),
+        toml::Value::String(forwarder.secret_key.to_owned()),
+    );
+    secret.insert(
+        "data".to_owned(),
+        toml::Value::String(forwarder.secret_value.to_owned()),
+    );
+    secrets.push(toml::Value::Table(secret));
+    viceroy_config_toml(&config)
+}
+
+fn parse_viceroy_config(config: &str) -> TestResult<toml::Value> {
+    toml::from_str(config)
+        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))
+}
+
+fn viceroy_config_toml(config: &toml::Value) -> TestResult<String> {
+    toml::to_string(config)
+        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))
+}
+
+/// Replaces the app-config blob in a Viceroy config with `rewrite`'s output.
+fn rewrite_viceroy_app_config(
+    config: &mut toml::Value,
+    rewrite: impl FnOnce(&str) -> TestResult<String>,
+) -> TestResult<()> {
     let contents = config
         .get_mut("local_server")
         .and_then(|value| value.get_mut("config_stores"))
@@ -409,10 +487,8 @@ pub fn viceroy_config_with_public_origin(config: &str, public_origin: &str) -> T
         .ok_or_else(|| {
             Report::new(TestError::ConfigGeneration).attach("missing Viceroy app-config blob")
         })?;
-    contents[CONFIG_BLOB_KEY] =
-        toml::Value::String(envelope_with_public_origin(envelope, public_origin)?);
-    toml::to_string(&config)
-        .map_err(|error| Report::new(TestError::ConfigGeneration).attach(error.to_string()))
+    contents[CONFIG_BLOB_KEY] = toml::Value::String(rewrite(envelope)?);
+    Ok(())
 }
 
 fn table_mut<'a>(table: &'a mut toml::Table, key: &str) -> TestResult<&'a mut toml::Table> {

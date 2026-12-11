@@ -471,7 +471,9 @@ store = "trusted_server_kv"
 # auth_header = "x-ts-client-ip-auth"
 # shared_secret = "trusted_client_ip_shared_secret"
 
-# Opt-in browser-facing origin forwarding for a trusted development proxy.
+# Opt-in browser-facing origin forwarding for a trusted fronting service or
+# development proxy. A fronting Fastly service needs it so same-origin consent
+# updates match the page; see docs/guide/fastly.md (CDN-fronted public origin).
 # Forwarded host/proto need a matching secret and stay publisher-domain bounded.
 # shared_secret is a key in trusted_server_secrets, not the credential itself.
 # Configure the forwarder to send the actual secret in auth_header.

@@ -10,7 +10,7 @@ use url::Url;
 
 use super::kv::KvIdentityGraph;
 use crate::error::IntoHttpResponse as _;
-use crate::http_util::{RequestInfo, read_request_body};
+use crate::http_util::{RequestInfo, RequestOriginSource, read_request_body};
 use crate::platform::RuntimeServices;
 use crate::response_privacy::enforce_terminal_private_cache_privacy;
 
@@ -66,16 +66,84 @@ pub(crate) fn mark_reconciliation_failed(response: &mut Response<EdgeBody>) {
     }
 }
 
-pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -> bool {
-    let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
+/// Why a request failed the same-origin check, as a fixed log tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, derive_more::Display)]
+enum OriginRejectionReason {
+    #[display("missing_origin")]
+    MissingOrigin,
+    #[display("invalid_origin")]
+    InvalidOrigin,
+    #[display("non_origin_url")]
+    NonOriginUrl,
+    #[display("unresolved_request_origin")]
+    UnresolvedRequestOrigin,
+    #[display("scheme_mismatch")]
+    SchemeMismatch,
+    #[display("authority_mismatch")]
+    AuthorityMismatch,
+}
+
+/// A same-origin rejection with the server-side facts that explain it.
+///
+/// It holds only values the server resolved from trusted inputs. The received
+/// `Origin` stays out, so a caller cannot choose what the log line says.
+struct OriginRejection {
+    reason: OriginRejectionReason,
+    /// The resolved request origin and the input that supplied it.
+    expected: Option<(Url, RequestOriginSource)>,
+    /// Scheme and authority comparison, present only for a mismatch.
+    comparison: Option<(bool, bool)>,
+}
+
+impl core::fmt::Display for OriginRejection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "reason={}", self.reason)?;
+        match &self.expected {
+            Some((expected, source)) => write!(
+                f,
+                " source={source} expected={}",
+                expected.origin().ascii_serialization()
+            )?,
+            None => f.write_str(" source=- expected=-")?,
+        }
+        match self.comparison {
+            Some((scheme, authority)) => {
+                write!(f, " scheme_match={scheme} authority_match={authority}")
+            }
+            None => f.write_str(" scheme_match=- authority_match=-"),
+        }
+    }
+}
+
+/// Resolve the request origin as a URL, with the input that supplied it.
+fn resolved_request_origin(
+    services: &RuntimeServices,
+    req: &Request<EdgeBody>,
+) -> Option<(Url, RequestOriginSource)> {
+    let (info, source) = RequestInfo::from_request_with_source(req, services.client_info()).ok()?;
+    let expected = Url::parse(&format!("{}://{}", info.scheme, info.host)).ok()?;
+    Some((expected, source))
+}
+
+fn check_same_origin(
+    services: &RuntimeServices,
+    req: &Request<EdgeBody>,
+) -> Result<(), OriginRejection> {
+    let expected = resolved_request_origin(services, req);
+    let reject = |reason, comparison| OriginRejection {
+        reason,
+        expected: expected.clone(),
+        comparison,
     };
-    let Ok(origin) = Url::parse(origin) else {
-        return false;
+    let Some(origin) = req.headers().get(header::ORIGIN) else {
+        return Err(reject(OriginRejectionReason::MissingOrigin, None));
+    };
+    let Some(origin) = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| Url::parse(origin).ok())
+    else {
+        return Err(reject(OriginRejectionReason::InvalidOrigin, None));
     };
     if !origin.username().is_empty()
         || origin.password().is_some()
@@ -83,17 +151,46 @@ pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -
         || origin.query().is_some()
         || origin.fragment().is_some()
     {
-        return false;
+        return Err(reject(OriginRejectionReason::NonOriginUrl, None));
     }
-    let Ok(info) = RequestInfo::from_request(req, services.client_info()) else {
-        return false;
-    };
-    let Ok(expected) = Url::parse(&format!("{}://{}", info.scheme, info.host)) else {
-        return false;
+    let Some((expected_origin, _)) = &expected else {
+        return Err(reject(OriginRejectionReason::UnresolvedRequestOrigin, None));
     };
     // The serving origin may be a reviewed demo origin; use normalized trusted
     // ingress, not a hard-coded publisher origin or a viewer-selected header.
-    origin.origin() == expected.origin()
+    if origin.origin() == expected_origin.origin() {
+        return Ok(());
+    }
+    let scheme_match = origin.scheme() == expected_origin.scheme();
+    // Compare the written authority. A scheme's default port is omitted from
+    // both, so a scheme-only difference keeps the authority match.
+    let authority_match =
+        origin.host() == expected_origin.host() && origin.port() == expected_origin.port();
+    let reason = if scheme_match {
+        OriginRejectionReason::AuthorityMismatch
+    } else {
+        OriginRejectionReason::SchemeMismatch
+    };
+    Err(reject(reason, Some((scheme_match, authority_match))))
+}
+
+/// Returns whether the browser `Origin` equals the request's trusted origin.
+///
+/// A rejection logs one `info` line with the reason, the source and value of
+/// the resolved origin, and which parts differed. It never logs the received
+/// `Origin`, cookies, body or credentials.
+pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -> bool {
+    match check_same_origin(services, req) {
+        Ok(()) => true,
+        Err(rejection) => {
+            log::info!(
+                target: "trusted_server::same_origin",
+                "same-origin check rejects request path={} {rejection}",
+                req.uri().path()
+            );
+            false
+        }
+    }
 }
 
 /// Reads one bounded CMP snapshot before adapters construct the EC context.
@@ -216,7 +313,10 @@ mod tests {
     use crate::platform::test_support::noop_services;
     use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::tests::create_test_settings;
-    use edgezero_core::ingress::{InboundOrigin, OriginSource};
+    use edgezero_core::ingress::{
+        CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
+        TargetUnavailable,
+    };
 
     const GPP: &str = "DBABLA~BVQqAAAAAgA.QA";
     const UNDECODABLE_SECTION_GPP: &str = "DBABLA~not-a-valid-usnat-section";
@@ -397,6 +497,196 @@ mod tests {
                 "should forbid origin {origin:?}"
             );
         }
+    }
+
+    fn rejection_log(records: &[crate::test_support::logging::CapturedRecord]) -> &str {
+        let lines: Vec<&str> = records
+            .iter()
+            .filter(|record| {
+                record
+                    .message
+                    .starts_with("same-origin check rejects request")
+            })
+            .map(|record| record.message.as_str())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "should log exactly one rejection line, got {lines:?}"
+        );
+        assert!(
+            records.iter().any(|record| record.level == log::Level::Info
+                && record
+                    .message
+                    .starts_with("same-origin check rejects request")),
+            "should log the rejection at info"
+        );
+        lines[0]
+    }
+
+    #[tokio::test]
+    async fn rejection_names_the_reason_source_and_resolved_origin() {
+        for (origin, expected_line) in [
+            (
+                None,
+                "same-origin check rejects request path=/_ts/consent reason=missing_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+            ),
+            (
+                Some("null"),
+                "same-origin check rejects request path=/_ts/consent reason=invalid_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+            ),
+            (
+                Some("https://publisher.example/path"),
+                "same-origin check rejects request path=/_ts/consent reason=non_origin_url source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+            ),
+            (
+                Some("http://publisher.example"),
+                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=true",
+            ),
+            (
+                Some("https://edge.publisher.example"),
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false",
+            ),
+            (
+                Some("http://edge.publisher.example"),
+                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=false",
+            ),
+        ] {
+            let capture = crate::test_support::logging::RecordCapture::start();
+            let response =
+                prepare_consent_update(&noop_services(), request(Method::POST, origin, snapshot()))
+                    .await
+                    .expect_err("should reject the origin");
+            let records = capture.take();
+
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "should keep the 403 for {origin:?}"
+            );
+            assert_eq!(
+                rejection_log(&records),
+                expected_line,
+                "should explain the rejection of {origin:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejection_reports_an_unresolvable_request_origin() {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/_ts/consent")
+            .header(header::HOST, "bad host!")
+            .header(header::ORIGIN, "https://publisher.example")
+            .body(EdgeBody::from(snapshot().to_string()))
+            .expect("should construct the consent fixture request");
+        let capture = crate::test_support::logging::RecordCapture::start();
+
+        let response = prepare_consent_update(&noop_services(), req)
+            .await
+            .expect_err("should reject an unresolvable request origin");
+        let records = capture.take();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "should keep 403");
+        assert_eq!(
+            rejection_log(&records),
+            "same-origin check rejects request path=/_ts/consent reason=unresolved_request_origin source=- expected=- scheme_match=- authority_match=-",
+            "should report that no request origin was resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejection_reports_ingress_and_forwarder_sources() {
+        let mut settings = create_test_settings();
+        settings.publisher.domain = "www.publisher.example".to_owned();
+        settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+            auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+            shared_secret: crate::redacted::Redacted::new(
+                "fictional-forwarder-secret-0123456789".to_owned(),
+            ),
+        });
+        for (forwarded, expected_line) in [
+            (
+                false,
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false",
+            ),
+            (
+                true,
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=forwarder expected=https://www.publisher.example scheme_match=true authority_match=false",
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/_ts/consent")
+                .header(header::HOST, "edge.publisher.example")
+                .header(header::ORIGIN, "https://cross-site.example")
+                .header("x-forwarded-host", "www.publisher.example")
+                .header("x-forwarded-proto", "https")
+                .body(EdgeBody::from(snapshot().to_string()))
+                .expect("should construct the consent fixture request");
+            if forwarded {
+                req.headers_mut().insert(
+                    crate::forwarder::FORWARDER_AUTH_HEADER,
+                    HeaderValue::from_static("fictional-forwarder-secret-0123456789"),
+                );
+            }
+            req.extensions_mut().insert(RequestIngress::new(
+                CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+                Some(
+                    InboundOrigin::parse(
+                        "https",
+                        "edge.publisher.example",
+                        OriginSource::RuntimeUri,
+                    )
+                    .expect("should establish the fixture ingress origin"),
+                ),
+                HeaderFidelity::default(),
+            ));
+            crate::test_support::tests::with_request_parts(&mut req, |parts| {
+                crate::forwarder::prepare_trusted_forwarder(parts, &settings);
+            });
+            let capture = crate::test_support::logging::RecordCapture::start();
+
+            let response = prepare_consent_update(&noop_services(), req)
+                .await
+                .expect_err("should reject the cross-site origin");
+            let records = capture.take();
+
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "should keep 403");
+            assert_eq!(
+                rejection_log(&records),
+                expected_line,
+                "should name the source that supplied the expected origin"
+            );
+            assert!(
+                records
+                    .iter()
+                    .all(|record| !record.message.contains("cross-site.example")
+                        && !record.message.contains("fictional-forwarder-secret")),
+                "should never log the received Origin or the forwarder credential"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_origins_log_nothing() {
+        let capture = crate::test_support::logging::RecordCapture::start();
+
+        prepare_consent_update(
+            &noop_services(),
+            request(Method::POST, Some("https://publisher.example"), snapshot()),
+        )
+        .await
+        .expect("should accept the same-origin snapshot");
+
+        assert!(
+            capture
+                .take()
+                .iter()
+                .all(|record| !record.message.starts_with("same-origin check")),
+            "should log only rejections"
+        );
     }
 
     #[tokio::test]
