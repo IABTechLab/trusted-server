@@ -100,7 +100,9 @@ mod tests {
             ("1NYN", (PrivacyFlag::No, PrivacyFlag::Yes, PrivacyFlag::No)),
             ("1ynn", (PrivacyFlag::Yes, PrivacyFlag::No, PrivacyFlag::No)),
         ] {
-            let result = decode_us_privacy(input).expect("should decode valid US Privacy string");
+            let result = decode_us_privacy(input).unwrap_or_else(|error| {
+                panic!("{input}: should decode valid US Privacy string: {error:?}")
+            });
             assert_eq!(result.version, 1, "{input}: should decode version");
             assert_eq!(
                 (
@@ -117,7 +119,8 @@ mod tests {
     #[test]
     fn roundtrips_through_display() {
         for input in ["1YNN", "1YN-"] {
-            let result = decode_us_privacy(input).expect("should decode");
+            let result = decode_us_privacy(input)
+                .unwrap_or_else(|error| panic!("{input}: should decode: {error:?}"));
             assert_eq!(
                 result.to_string(),
                 input,
@@ -146,8 +149,9 @@ mod tests {
             ("unsupported version", "2YNN"),
             ("invalid flag", "1XNN"),
         ] {
-            let error =
-                decode_us_privacy(input).expect_err("should reject invalid US Privacy string");
+            let Err(error) = decode_us_privacy(input) else {
+                panic!("{case}: should reject invalid US Privacy string");
+            };
             assert!(
                 matches!(
                     error.current_context(),

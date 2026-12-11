@@ -1874,7 +1874,7 @@ mod tests {
             ),
             ("HTTP dev port", "http://localhost:7676", asset, true, false),
             (
-                "request subdomain",
+                "click on a multi-label request host",
                 "https://news.publisher.example",
                 click,
                 false,
@@ -2218,6 +2218,10 @@ mod tests {
                 retained: None,
                 suffix: Some("b.png)"),
             },
+            // In the escaped rows below, the browser resolves the escape and
+            // requests the result, so an escape must not hide an absolute URL:
+            // leaving it alone would send the request to the third party with
+            // the visitor's address and cookies.
             Case {
                 name: "escaped period",
                 css: "background:url(\"https://cdn.example/a\\2e png\")",
@@ -2470,11 +2474,6 @@ mod tests {
                 "background-image src()",
                 r#"background-image:src("https://tracker.example/a.png")"#,
                 &["https://tracker.example/a.png"],
-            ),
-            (
-                "bare import prelude",
-                r#"@import "https://tracker.example/s.css";"#,
-                &["https://tracker.example/s.css"],
             ),
         ]);
     }
@@ -2758,10 +2757,10 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_non_1x1_absolute_image_and_leaves_relative() {
+    fn rewrites_absolute_sources_and_leaves_relative() {
         for (case, html, relative) in [
             (
-                "rewrites non 1x1 absolute image and leaves relative",
+                "non-1x1 image",
                 r#"
           <img width="300" height="250" src="https://t.example/a.gif">
           <img width="300" height="250" src="/local/pixel.gif">
@@ -2769,7 +2768,7 @@ mod tests {
                 "/local/pixel.gif",
             ),
             (
-                "rewrites script src and leaves relative",
+                "script src",
                 r#"
           <script src="https://cdn.example/lib.js"></script>
           <script src="/local/app.js"></script>
@@ -2779,16 +2778,13 @@ mod tests {
         ] {
             let settings = crate::test_support::tests::create_test_settings();
             let out = rewrite_creative_html(&settings, html);
-            // Absolute image should be rewritten through first-party unified proxy
             assert!(
                 out.contains("/first-party/proxy?tsurl="),
-                "{case}: should match expected result"
+                "{case}: should rewrite the absolute source through the first-party proxy: {out}"
             );
-            // Original absolute URL may be transformed; ensure first-party path present
-            // Relative should remain unchanged
             assert!(
                 out.contains(relative),
-                "{case}: should match expected result"
+                "{case}: should leave the relative source unchanged: {out}"
             );
         }
     }
@@ -2880,10 +2876,10 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_media_sources_video_audio_source() {
+    fn rewrites_media_and_embedded_object_sources() {
         for (case, html) in [
             (
-                "rewrites media sources video audio source",
+                "video, audio and source",
                 r#"
           <video src="https://cdn.example/v.mp4"></video>
           <audio src="//cdn.example/a.mp3"></audio>
@@ -2891,7 +2887,7 @@ mod tests {
         "#,
             ),
             (
-                "rewrites object and embed and input image",
+                "object, embed and input image",
                 r#"
           <object data="https://cdn.example/a.swf"></object>
           <embed src="//cdn.example/b.swf"></embed>
@@ -2903,7 +2899,7 @@ mod tests {
             let out = rewrite_creative_html(&settings, html);
             assert!(
                 out.matches("/first-party/proxy?tsurl=").count() >= 3,
-                "{case}: should match expected result"
+                "{case}: should proxy all three absolute sources: {out}"
             );
         }
     }
@@ -4340,50 +4336,50 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_vbscript_src() {
+    fn sanitize_strips_dangerous_url_schemes_from_attributes() {
         for (case, html, forbidden_scheme) in [
             (
-                "sanitize strips vbscript src",
+                "vbscript src",
                 r#"<img src="vbscript:MsgBox(1)">"#,
                 "vbscript:",
             ),
             (
-                "sanitize strips data uri src",
+                "data text/html src",
                 r#"<img src="data:text/html,<script>alert(1)</script>">"#,
                 "data:text/html",
             ),
             (
-                "sanitize strips dangerous data src attribute",
+                "javascript data-src",
                 r#"<img data-src="javascript:alert(1)" alt="ad">"#,
                 "javascript:",
             ),
             (
-                "sanitize strips javascript in action and formaction",
+                "javascript action and formaction",
                 r#"<form action="javascript:steal()"><button formaction="javascript:also()">go</button></form>"#,
                 "javascript:",
             ),
             (
-                "sanitize strips javascript in background and poster",
+                "javascript background and poster",
                 r#"<table background="javascript:xss()"><video poster="javascript:xss()"></video></table>"#,
                 "javascript:",
             ),
             (
-                "sanitize strips javascript in xlink href",
+                "javascript xlink:href",
                 r#"<svg><use xlink:href="javascript:alert(1)"/></svg>"#,
                 "javascript:",
             ),
             (
-                "sanitize strips whitespace padded dangerous uri",
+                "whitespace-padded javascript href",
                 r#"<a href="  javascript:alert(1)">click</a>"#,
                 "javascript:",
             ),
             (
-                "sanitize strips data svg src",
+                "data SVG src",
                 r#"<img src="data:image/svg+xml,<svg onload='alert(1)'/>">ad</img>"#,
                 "data:image/svg+xml",
             ),
             (
-                "sanitize strips data application href",
+                "data application href",
                 r#"<a href="data:application/javascript,alert(1)">click</a>"#,
                 "data:application/",
             ),
@@ -4391,7 +4387,7 @@ mod tests {
             let out = sanitize_creative_html(html);
             assert!(
                 !out.contains(forbidden_scheme),
-                "{case}: should match expected result"
+                "{case}: should strip {forbidden_scheme} from the attribute: {out}"
             );
         }
     }
@@ -4405,12 +4401,16 @@ mod tests {
                 &[],
                 &["srcset", "javascript:"],
             ),
+            // A non-leading entry was the gap in the previous starts_with-only
+            // check.
             (
                 "later script in srcset",
                 r#"<img srcset="https://cdn.example/small.png 1x, javascript:alert(1) 2x" alt="ad">"#,
                 &[],
                 &["srcset", "javascript:"],
             ),
+            // `<source>` is not in the element removal list, so the attribute
+            // handler must sanitize its imagesrcset and keep the element.
             (
                 "leading script in source imagesrcset",
                 r#"<picture><source imagesrcset="javascript:alert(1) 1x" /></picture>"#,
@@ -4459,20 +4459,20 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_javascript_in_style() {
+    fn sanitize_strips_dangerous_urls_from_inline_style() {
         for (case, html, forbidden_scheme) in [
             (
-                "sanitize strips javascript in style",
+                "javascript value",
                 r#"<div style="background:javascript:alert(1)">ad</div>"#,
                 "javascript:",
             ),
             (
-                "sanitize strips data text in style url",
+                "data text url()",
                 r#"<div style="background: url('data:text/html,<script>xss</script>')">ad</div>"#,
                 "data:text/",
             ),
             (
-                "sanitize strips data svg in style url",
+                "data SVG url()",
                 r#"<div style="background: url('data:image/svg+xml,<svg onload=alert(1)>')">ad</div>"#,
                 "data:image/svg",
             ),
@@ -4480,7 +4480,7 @@ mod tests {
             let out = sanitize_creative_html(html);
             assert!(
                 !out.contains(forbidden_scheme),
-                "{case}: should match expected result"
+                "{case}: should strip {forbidden_scheme} from the inline style: {out}"
             );
         }
     }

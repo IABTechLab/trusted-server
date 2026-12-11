@@ -1364,6 +1364,9 @@ mod tests {
                         cap,
                         "{case}: should decode the whole payload"
                     );
+                    // Regression for the ~2x allocation: `decompress_vec` doubled the
+                    // output `Vec` before the cap check ran, so a 16 MiB limit peaked
+                    // at 32 MiB.
                     assert!(
                         decoded.capacity() <= cap + STREAM_CHUNK_SIZE,
                         "{case}: should bound accumulator capacity at cap plus one scratch"
@@ -1459,7 +1462,7 @@ mod tests {
 
     #[test]
     fn bounded_decode_sink_caps_buffer_capacity_at_decoded_limit() {
-        // Companion to `deflate_decode_caps_buffer_capacity_at_decoded_limit`
+        // Companion to `deflate_decoder_never_expands_past_the_cumulative_cap`
         // for the sink the gzip and brotli decoders write through. It charged
         // the budget correctly but appended with a plain `extend_from_slice`, so
         // `Vec` doubling could commit ~2× the ceiling of Wasm heap while the
@@ -1560,6 +1563,9 @@ mod tests {
                 );
             }
             // Small pages must reach the client before the origin reaches EOF.
+            // `flate2::write::GzDecoder` held them in a 32 KiB buffer until
+            // `finish`: after origin EOF and, on the publisher hold path, after
+            // auction collection.
             if immediate {
                 assert_eq!(
                     decoded, expected,
@@ -1591,6 +1597,7 @@ mod tests {
             tail: &'static [u8],
             chunk_size: usize,
             truncate: bool,
+            released_before_finish: Option<&'static [u8]>,
             expected: Result<&'static [u8], &'static str>,
         }
         let cases = [
@@ -1600,6 +1607,7 @@ mod tests {
                 tail: b"junk",
                 chunk_size: usize::MAX,
                 truncate: false,
+                released_before_finish: None,
                 expected: Ok(b"gzip payload"),
             },
             Case {
@@ -1608,22 +1616,30 @@ mod tests {
                 tail: b"trailing garbage",
                 chunk_size: 3,
                 truncate: false,
+                released_before_finish: None,
                 expected: Ok(b"first member second member"),
             },
+            // A lone 0x1f after the final member could start another member;
+            // at end of input it is garbage, not an error.
             Case {
                 name: "trailing magic prefix byte",
                 members: &[b"gzip payload"],
                 tail: &[0x1f],
                 chunk_size: usize::MAX,
                 truncate: false,
+                released_before_finish: Some(b"gzip payload"),
                 expected: Ok(b"gzip payload"),
             },
+            // Bytes that start with the gzip magic number decode as a member, so
+            // a corrupt one still fails: tolerance never accepts data that claims
+            // to be a member.
             Case {
                 name: "corrupt pseudo-member",
                 members: &[b"gzip payload"],
                 tail: &[0x1f, 0x8b, b'j', b'u', b'n', b'k'],
                 chunk_size: usize::MAX,
                 truncate: false,
+                released_before_finish: None,
                 expected: Err("gzip"),
             },
             Case {
@@ -1632,6 +1648,7 @@ mod tests {
                 tail: &[],
                 chunk_size: usize::MAX,
                 truncate: true,
+                released_before_finish: None,
                 expected: Err("finalize gzip"),
             },
         ];
@@ -1659,9 +1676,9 @@ mod tests {
                     "{name}: should decode partial input without failing until finalization"
                 );
             }
-            if case.tail == [0x1f] {
+            if let Some(released) = case.released_before_finish {
                 assert_eq!(
-                    decoded, b"gzip payload",
+                    decoded, released,
                     "{name}: should emit the payload while holding the possible magic prefix"
                 );
             }

@@ -787,9 +787,9 @@ mod tests {
                     body: &body,
                     context,
                 })
-                .expect("should parse response");
+                .unwrap_or_else(|error| panic!("{case}: should parse response: {error:?}"));
             let LookupOutcome::Found(eids) = outcome else {
-                panic!("should find EIDs");
+                panic!("{case}: should find EIDs");
             };
 
             assert_eq!(
@@ -805,7 +805,8 @@ mod tests {
             assert_eq!(eids[0].uids[0].atype, Some(3), "{case}: should set atype 3");
             assert!(
                 matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == ttl),
-                "{case}: should use Expires relative to Date"
+                "{case}: should expire after {ttl:?} (Expires minus Date, the default TTL without Expires, the minimum TTL for a past Expires), got {:?}",
+                eids[0].uids[0].expiry
             );
             assert!(
                 eids[0].uids[0].ext.is_none(),

@@ -219,8 +219,8 @@ mod tests {
             ),
         ] {
             let fields: Vec<_> = field.into_iter().collect();
-            let jar =
-                handle_request_cookies(&build_request(&fields)).expect("should read Cookie header");
+            let jar = handle_request_cookies(&build_request(&fields))
+                .unwrap_or_else(|error| panic!("{case}: should read Cookie header: {error:?}"));
             if let Some(expected) = expected {
                 let jar = jar.unwrap_or_else(|| panic!("{case}: should return a jar"));
                 assert_cookies(case, &jar, expected);

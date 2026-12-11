@@ -494,23 +494,23 @@ mod tests {
         }
     }
 
+    /// Reads the depth of one lexical stack.
+    type StackDepth = fn(&ScriptLexer) -> usize;
+
     #[test]
     fn bounds_lexical_stacks() {
-        for (case, prefix) in [
-            ("braces", "{"),
-            ("classes", "class extends ("),
-            ("templates", "`${"),
-        ] {
+        let cases: [(&str, &str, StackDepth); 3] = [
+            ("braces", "{", |lexer| lexer.braces.len()),
+            ("classes", "class extends (", |lexer| lexer.classes.len()),
+            ("templates", "`${", |lexer| lexer.template_braces.len()),
+        ];
+        for (case, prefix, stack_depth) in cases {
             let mut lexer = ScriptLexer::default();
             lexer.mask(&prefix.repeat(MAX_LEXICAL_DEPTH + 1));
             assert!(lexer.is_opaque(), "{case}: should refuse excessive nesting");
-            let depth = match case {
-                "braces" => lexer.braces.len(),
-                "classes" => lexer.classes.len(),
-                _ => lexer.template_braces.len(),
-            };
             assert_eq!(
-                depth, MAX_LEXICAL_DEPTH,
+                stack_depth(&lexer),
+                MAX_LEXICAL_DEPTH,
                 "{case}: should bound the corresponding stack"
             );
             assert!(

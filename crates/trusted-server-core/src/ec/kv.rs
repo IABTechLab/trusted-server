@@ -1959,6 +1959,8 @@ mod tests {
                 ConflictInjectingEcKv::new(2),
                 true,
             ),
+            // More conflicts than MAX_CAS_RETRIES, so only the concurrent-revive
+            // short-circuit on re-read can succeed.
             (
                 "another writer already revived",
                 ConflictInjectingEcKv::racing(MAX_CAS_RETRIES + 1, |entry| *entry = live_entry()),
@@ -1978,7 +1980,7 @@ mod tests {
             assert_eq!(
                 outcome.is_ok(),
                 revived,
-                "{case}: should report success only for revival"
+                "{case}: should report success only for revival: {outcome:?}"
             );
             if let Err(error) = outcome {
                 assert!(
@@ -2778,6 +2780,8 @@ mod tests {
                 false,
                 false,
             ),
+            // The identity itself was never issued, so a check that matched by
+            // prefix would report it as held and tombstone it.
             (
                 "longer key with same prefix",
                 Some(longer.as_str()),
@@ -3226,7 +3230,7 @@ mod tests {
             assert_eq!(
                 result.is_ok(),
                 removed,
-                "{case}: should accept only a confirmed removal"
+                "{case}: should accept only a confirmed removal: {result:?}"
             );
             assert_eq!(
                 kv.withdrawal_marker_exists(&ec_id, checked_current_timestamp())
@@ -3487,6 +3491,8 @@ mod tests {
         let ec_id = snapshot_ec_id();
         for (case, conflicts, has_generation, disappears, live_after) in [
             ("retry succeeds", 1, true, false, Some(false)),
+            // A generation-unavailable snapshot refreshes once before its CAS. The
+            // refresh must not spend an attempt, so the fifth write still lands.
             (
                 "refresh does not consume a write attempt",
                 4,
@@ -3494,6 +3500,8 @@ mod tests {
                 false,
                 Some(false),
             ),
+            // Every CAS attempt loses, so the row stays live after the cookie is
+            // cleared and the caller must see a failure it can report.
             (
                 "retry limit exhausted",
                 MAX_CAS_RETRIES,
@@ -4066,6 +4074,7 @@ mod tests {
                 "{case}: should start with a point-read miss"
             );
 
+            // None is the checked clock's failure result, not Unix epoch zero.
             let outcome = graph
                 .tombstone_unproven_missing(&ec_id, missing, None)
                 .await;

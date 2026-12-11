@@ -5926,8 +5926,15 @@ mod tests {
                             .iter()
                             .filter(|record| record.message.starts_with("dropping"))
                             .collect::<Vec<_>>();
+                        let expected_warning = format!(
+                            "dropping the POST request body on a {status} redirect to `redirect.example.com`"
+                        );
                         assert!(
-                            matches!(dropped.as_slice(), [record] if record.level == log::Level::Warn && record.message == format!("dropping the POST request body on a {status} redirect to \x60redirect.example.com\x60")),
+                            matches!(
+                                dropped.as_slice(),
+                                [record] if record.level == log::Level::Warn
+                                    && record.message == expected_warning
+                            ),
                             "{case}: should warn once, naming only the host"
                         );
                         assert!(
@@ -6645,25 +6652,27 @@ mod tests {
     }
 
     #[test]
-    fn asset_origin_host_header_omits_standard_port() {
+    fn asset_origin_host_header_keeps_only_non_default_ports() {
         for (case, origin, expected) in [
             (
-                "asset origin host header omits standard port",
+                "default HTTPS port omitted",
                 "https://assets.example.com/.images/foo.jpg",
                 "assets.example.com",
             ),
             (
-                "asset origin host header includes non standard port",
+                "non-default port kept",
                 "https://assets.example.com:8443/.images/foo.jpg",
                 "assets.example.com:8443",
             ),
         ] {
-            let target_url = url::Url::parse(origin).expect("should parse URL");
-            let host = asset_origin_host_header(&target_url).expect("should compute Host header");
+            let target_url = url::Url::parse(origin)
+                .unwrap_or_else(|error| panic!("{case}: should parse URL: {error:?}"));
+            let host = asset_origin_host_header(&target_url)
+                .unwrap_or_else(|error| panic!("{case}: should compute Host header: {error:?}"));
             assert_eq!(
-                host.to_str().expect("should serialize Host header"),
-                expected,
-                "{case}: should match expected result"
+                host.to_str().ok(),
+                Some(expected),
+                "{case}: should emit the Host header with only a non-default port"
             );
         }
     }

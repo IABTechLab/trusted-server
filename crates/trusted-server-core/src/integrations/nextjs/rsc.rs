@@ -1202,8 +1202,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_or_unreasonable_tchunk_length_skips_rewriting() {
-        for (case, payload) in [
+    fn unreasonable_or_incomplete_tchunk_skips_rewriting() {
+        for (case, content) in [
             (
                 "invalid or unreasonable tchunk length skips rewriting",
                 r#"1a:T10000000,{"url":"https://origin.example.com/path"}"#,
@@ -1213,7 +1213,6 @@ mod tests {
                 r#"1a:Tff,{"url":"https://origin.example.com/path"}"#,
             ),
         ] {
-            let content = payload;
             let rewriter = RscUrlRewriter::new();
             let result = rewrite_rsc_tchunks_with_rewriter(
                 content,
@@ -1223,7 +1222,10 @@ mod tests {
                 "https",
             );
 
-            assert_eq!(result, content, "{case}: should match expected result");
+            assert_eq!(
+                result, content,
+                "{case}: should leave the T-chunk payload unchanged"
+            );
         }
     }
 }

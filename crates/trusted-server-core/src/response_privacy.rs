@@ -631,11 +631,16 @@ mod tests {
 
     #[test]
     fn cookie_responses_preserve_real_privacy_and_remove_shared_caching() {
+        enum EntryPoint {
+            SetCookiePrivacy,
+            OperatorHeaders(&'static [(&'static str, &'static str)]),
+        }
         struct Case {
             name: &'static str,
             origin_cache_control: Option<&'static str>,
             generated_inactive_policy: bool,
-            operator_headers: Option<&'static [(&'static str, &'static str)]>,
+            entry_point: EntryPoint,
+            operator_adds_cookie: bool,
             expected_cache_control: &'static str,
             expected_cookie: &'static str,
         }
@@ -644,7 +649,8 @@ mod tests {
                 name: "generated inactive policy",
                 origin_cache_control: None,
                 generated_inactive_policy: true,
-                operator_headers: None,
+                entry_point: EntryPoint::SetCookiePrivacy,
+                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "id=abc",
             },
@@ -652,7 +658,8 @@ mod tests {
                 name: "origin private policy",
                 origin_cache_control: Some("private, max-age=60"),
                 generated_inactive_policy: false,
-                operator_headers: None,
+                entry_point: EntryPoint::SetCookiePrivacy,
+                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=60",
                 expected_cookie: "id=abc",
             },
@@ -660,21 +667,28 @@ mod tests {
                 name: "operator public policy with origin cookie",
                 origin_cache_control: None,
                 generated_inactive_policy: false,
-                operator_headers: Some(&[("cache-control", "public, max-age=600")]),
+                entry_point: EntryPoint::OperatorHeaders(&[(
+                    "cache-control",
+                    "public, max-age=600",
+                )]),
+                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "id=abc",
             },
+            // Operator headers that add Set-Cookie plus shared-cache directives to
+            // a cookieless response must be re-downgraded after they are applied.
             Case {
                 name: "operator adds cookie and shared caching",
                 origin_cache_control: None,
                 generated_inactive_policy: false,
-                operator_headers: Some(&[
+                entry_point: EntryPoint::OperatorHeaders(&[
                     ("set-cookie", "operator=abc"),
                     ("cache-control", "public, max-age=600"),
                     ("surrogate-control", "max-age=600"),
                     ("cdn-cache-control", "max-age=600"),
                     ("cloudflare-cdn-cache-control", "max-age=600"),
                 ]),
+                operator_adds_cookie: true,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "operator=abc",
             },
@@ -682,7 +696,8 @@ mod tests {
                 name: "pseudo directives",
                 origin_cache_control: Some("public, max-age=600, no-storey, not-private"),
                 generated_inactive_policy: false,
-                operator_headers: Some(&[]),
+                entry_point: EntryPoint::OperatorHeaders(&[]),
+                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "id=abc",
             },
@@ -690,7 +705,8 @@ mod tests {
                 name: "quoted extension",
                 origin_cache_control: Some(r#"public, max-age=600, ext="a,no-store,b""#),
                 generated_inactive_policy: false,
-                operator_headers: Some(&[]),
+                entry_point: EntryPoint::OperatorHeaders(&[]),
+                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "id=abc",
             },
@@ -701,10 +717,7 @@ mod tests {
             if let Some(policy) = case.origin_cache_control {
                 builder = builder.header(header::CACHE_CONTROL, policy);
             }
-            let operator_adds_cookie = case
-                .operator_headers
-                .is_some_and(|headers| headers.iter().any(|(name, _)| *name == "set-cookie"));
-            if !operator_adds_cookie {
+            if !case.operator_adds_cookie {
                 for name in EDGE_CACHE_HEADER_NAMES {
                     builder = builder.header(*name, "max-age=600");
                 }
@@ -715,18 +728,19 @@ mod tests {
             if case.generated_inactive_policy {
                 apply_inactive_ad_stack_browser_cache_policy(&mut response);
             }
-            if !operator_adds_cookie {
+            if !case.operator_adds_cookie {
                 response
                     .headers_mut()
                     .insert(header::SET_COOKIE, HeaderValue::from_static("id=abc"));
             }
-            if let Some(headers) = case.operator_headers {
-                apply_response_headers_with_cache_privacy(
-                    &settings_with_response_headers(headers),
-                    &mut response,
-                );
-            } else {
-                enforce_set_cookie_cache_privacy(&mut response);
+            match case.entry_point {
+                EntryPoint::SetCookiePrivacy => enforce_set_cookie_cache_privacy(&mut response),
+                EntryPoint::OperatorHeaders(headers) => {
+                    apply_response_headers_with_cache_privacy(
+                        &settings_with_response_headers(headers),
+                        &mut response,
+                    );
+                }
             }
 
             assert_eq!(

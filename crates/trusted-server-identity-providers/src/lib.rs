@@ -1030,7 +1030,9 @@ mod tests {
             };
             settings.ec.identity_providers.push(
                 toml::from_str(&format!("id = {id:?}\nkind = \"missing\"\nendpoint = \"https://ids.example.com/\"\nsources = [{source:?}]"))
-                    .expect("should parse unregistered provider"),
+                    .unwrap_or_else(|error| {
+                        panic!("{case}: should parse unregistered provider: {error:?}")
+                    }),
             );
 
             let result = if deploy {
@@ -1038,7 +1040,9 @@ mod tests {
             } else {
                 build_coordinator(&settings).map(|_| ())
             };
-            let error = result.expect_err("should reject enabled provider whose kind is missing");
+            let Err(error) = result else {
+                panic!("{case}: should reject enabled provider whose kind is missing");
+            };
 
             assert!(
                 matches!(error.current_context(), ProviderConfigError::Invalid),
@@ -1234,8 +1238,9 @@ mod tests {
                     settings.ec.hashed_email = None;
                 }
 
-                let error =
-                    validate_providers(&settings).expect_err("should reject incomplete provider");
+                let Err(error) = validate_providers(&settings) else {
+                    panic!("{phase}/{case}: should reject incomplete provider");
+                };
                 assert!(
                     matches!(error.current_context(), ProviderConfigError::Invalid),
                     "{phase}/{case}: should report invalid provider config"
@@ -1376,9 +1381,12 @@ mod tests {
                 true,
             ),
         ] {
-            let page_result = build_coordinator(&settings).expect("should build page coordinator");
+            let page_result = build_coordinator(&settings)
+                .unwrap_or_else(|error| panic!("{case}: should build page coordinator: {error:?}"));
             let after_result = build_after_response_coordinator(&settings, partners_for(&settings))
-                .expect("should build after-response coordinator");
+                .unwrap_or_else(|error| {
+                    panic!("{case}: should build after-response coordinator: {error:?}")
+                });
             assert_eq!(
                 page_result.is_some(),
                 page,
@@ -1434,13 +1442,13 @@ mod tests {
                     toml::from_str(&format!(
                         "name = {source:?}\nsource_domain = {source:?}\nbidstream_enabled = true"
                     ))
-                    .expect("should parse partner"),
+                    .unwrap_or_else(|error| panic!("{case}: should parse partner: {error:?}")),
                 );
             }
             if standalone {
                 settings.ec.identity_providers.push(toml::from_str(
                     "id = \"uid2\"\nkind = \"uid2\"\nenabled = false\nsources = [\"uidapi.com\"]",
-                ).expect("should parse UID2"));
+                ).unwrap_or_else(|error| panic!("{case}: should parse UID2: {error:?}")));
             }
             let sources = if standalone {
                 format!("[\"liveintent.example.com\", {uid2_source:?}]")
@@ -1449,9 +1457,10 @@ mod tests {
             };
             settings.ec.identity_providers.push(toml::from_str(&format!(
                 "id = \"liveintent\"\nkind = \"liveintent\"\nenabled = false\nsources = {sources}",
-            )).expect("should parse LiveIntent"));
+            )).unwrap_or_else(|error| panic!("{case}: should parse LiveIntent: {error:?}")));
 
-            let registry = partner_registry(&settings.ec).expect("should build partner registry");
+            let registry = partner_registry(&settings.ec)
+                .unwrap_or_else(|error| panic!("{case}: should build partner registry: {error:?}"));
 
             for (source, excluded) in [
                 ("uidapi.com", true),
@@ -1461,7 +1470,9 @@ mod tests {
                 assert_eq!(
                     registry
                         .get(source)
-                        .expect("should have configured partner")
+                        .unwrap_or_else(|| panic!(
+                            "{case}: should have configured partner {source}"
+                        ))
                         .excluded_where_gdpr_applies,
                     excluded,
                     "{case}: should apply GDPR exclusion only to UID2 source {source}"
@@ -1483,16 +1494,19 @@ mod tests {
             if override_lifetime {
                 settings.ec.partners[0] = toml::from_str(
                     "name = \"pubcid.org\"\nsource_domain = \"pubcid.org\"\nbidstream_enabled = true\nuid_lifetime_days = 30",
-                ).expect("should parse partner lifetime override");
+                ).unwrap_or_else(|error| {
+                    panic!("{case}: should parse partner lifetime override: {error:?}")
+                });
             }
 
-            let registry = partner_registry(&settings.ec).expect("should build partner registry");
+            let registry = partner_registry(&settings.ec)
+                .unwrap_or_else(|error| panic!("{case}: should build partner registry: {error:?}"));
 
             let expected = days.map(|days| Duration::from_secs(days * 24 * 60 * 60));
             assert_eq!(
                 registry
                     .get(source)
-                    .expect("should register partner")
+                    .unwrap_or_else(|| panic!("{case}: should register partner {source}"))
                     .uid_lifetime(),
                 expected,
                 "{case}: should choose the expected lifetime override"

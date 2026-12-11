@@ -802,14 +802,18 @@ mod tests {
             ),
             ("no hashed email", None, None, None),
         ] {
-            let input = input
-                .map(|value| HashedEmail::new(value).expect("should accept hashed email fixture"));
+            let input = input.map(|value| {
+                HashedEmail::new(value)
+                    .unwrap_or_else(|| panic!("{case}: should accept hashed email fixture"))
+            });
             let body = fetch_body(&*provider, input.as_ref());
             if let Some(decoded) = decoded {
-                let pd = body["pd"].as_str().expect("should send pd");
-                let bytes = URL_SAFE
-                    .decode(pd)
-                    .expect("should be padded URL-safe base64");
+                let pd = body["pd"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{case}: should send pd: {body}"));
+                let bytes = URL_SAFE.decode(pd).unwrap_or_else(|error| {
+                    panic!("{case}: should be padded URL-safe base64: {error:?}")
+                });
                 assert_eq!(
                     bytes,
                     decoded.as_bytes(),
@@ -890,7 +894,10 @@ mod tests {
                 ec_id: "ec-example",
                 consent,
                 client: ClientSignals {
-                    ip: ip.map(|ip| ip.parse().expect("should parse IP")),
+                    ip: ip.map(|ip| {
+                        ip.parse::<IpAddr>()
+                            .unwrap_or_else(|error| panic!("{case}: should parse IP: {error:?}"))
+                    }),
                     user_agent: metadata.then_some("ExampleBrowser/1.0"),
                     referer: metadata.then_some("https://search.example.org/results?q=news#top"),
                     accept_language: metadata.then_some("de-DE,de;q=0.9,en;q=0.8"),
@@ -905,9 +912,9 @@ mod tests {
 
             let request = provider
                 .build_request(&lookup)
-                .expect("should build request");
-            let body: serde_json::Value =
-                serde_json::from_slice(&request.body).expect("should send JSON");
+                .unwrap_or_else(|error| panic!("{case}: should build request: {error:?}"));
+            let body: serde_json::Value = serde_json::from_slice(&request.body)
+                .unwrap_or_else(|error| panic!("{case}: should send JSON: {error:?}"));
 
             assert_eq!(request.method, Method::POST, "{case}: should post");
             assert_eq!(
@@ -951,8 +958,12 @@ mod tests {
                     "{case}: should not send `{legacy}`"
                 );
             }
-            let ts = body["ts"].as_str().expect("should send a ts string");
-            DateTime::parse_from_rfc3339(ts).expect("should send ts as an RFC 3339 timestamp");
+            let ts = body["ts"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{case}: should send a ts string: {body}"));
+            DateTime::parse_from_rfc3339(ts).unwrap_or_else(|error| {
+                panic!("{case}: should send ts as an RFC 3339 timestamp: {error:?}")
+            });
 
             let check = |key, value| {
                 assert_eq!(
@@ -1215,7 +1226,8 @@ mod tests {
                 crate::common::DEFAULT_TTL,
             ),
         ] {
-            let uids = read(provider, &cookie).expect("should read the ID5 cookie");
+            let uids = read(provider, &cookie)
+                .unwrap_or_else(|| panic!("{case}: should read the ID5 cookie"));
             assert_eq!(
                 uids,
                 vec![(

@@ -126,7 +126,8 @@ mod tests {
             if let Some(max_age) = max_age {
                 settings.tester_cookie.max_age_seconds = max_age;
             }
-            let response = handle_set_tester(&settings).expect("should build tester response");
+            let response = handle_set_tester(&settings)
+                .unwrap_or_else(|error| panic!("{label}: should build tester response: {error:?}"));
 
             assert_eq!(
                 response.status(),
@@ -144,9 +145,11 @@ mod tests {
             let set_cookie = response
                 .headers()
                 .get(header::SET_COOKIE)
-                .expect("should set tester cookie")
+                .unwrap_or_else(|| panic!("{label}: should set tester cookie"))
                 .to_str()
-                .expect("should render set-cookie as utf-8");
+                .unwrap_or_else(|error| {
+                    panic!("{label}: should render set-cookie as utf-8: {error:?}")
+                });
             assert_eq!(
                 set_cookie,
                 format!(
@@ -164,7 +167,9 @@ mod tests {
             ("set", handle_set_tester(&settings)),
             ("clear", handle_clear_tester(&settings)),
         ] {
-            let response = response.expect("should build disabled tester route response");
+            let response = response.unwrap_or_else(|error| {
+                panic!("{label}: should build disabled tester route response: {error:?}")
+            });
             assert_eq!(
                 response.status(),
                 StatusCode::NOT_FOUND,

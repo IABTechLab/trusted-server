@@ -2330,7 +2330,7 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn validate_rejects_origin_url_with_userinfo() {
+    fn origin_url_with_userinfo_is_rejected_at_deploy_and_warned_at_runtime() {
         for origin_url in [
             "https://example-user@origin.test-publisher.example.com",
             "https://example-user:example-pass@origin.test-publisher.example.com",
@@ -3031,7 +3031,7 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn deploy_validation_rejects_unknown_integration_id() {
+    fn unknown_integration_id_is_rejected_at_deploy_and_warned_at_runtime() {
         let mut settings = valid_settings();
         settings
             .integrations

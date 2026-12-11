@@ -6404,7 +6404,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_client_ip_rejects_unsafe_header_names() {
+    fn trusted_client_ip_rejects_unsafe_and_control_byte_header_names() {
         const SECRET: &str = "fictional-shared-secret-0123456789";
         for (ip_header, auth_header, expected_code) in [
             (

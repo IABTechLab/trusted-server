@@ -1464,25 +1464,25 @@ mod tests {
     }
 
     #[test]
-    fn glob_matches_article_path() {
+    fn slot_page_patterns_match_glob_and_exact_paths() {
         for (case, slot_id, pattern, matched_path, unmatched_path) in [
             (
-                "glob matches article path",
+                "glob article path",
                 "atf",
                 "/20**",
                 "/2024/01/my-article/",
                 "/",
             ),
-            ("exact match homepage", "home", "/", "/", "/about"),
+            ("exact homepage", "home", "/", "/", "/about"),
         ] {
             let slot = make_slot(slot_id, vec![pattern]);
             assert!(
                 slot.matches_path(matched_path),
-                "{case}: should match expected result"
+                "{case}: should match {matched_path} against {pattern}"
             );
             assert!(
                 !slot.matches_path(unmatched_path),
-                "{case}: should match expected result"
+                "{case}: should not match {unmatched_path} against {pattern}"
             );
         }
     }
@@ -1588,6 +1588,9 @@ mod tests {
                 0,
                 "homepage",
             ),
+            // The no-decode contract: only '%' is disallowed, so it collapses
+            // to '_'. Decoding first would turn %20 into a space and yield
+            // "new_s".
             (
                 "percent encoding is not decoded",
                 "/new%20s",
@@ -1787,6 +1790,9 @@ mod tests {
                 Some(long_static.as_str()),
             ),
         ] {
+            // A raw slot never ran `compile_unit_templates` and must still
+            // render its explicit path: dropping to `/<network>/<id>` would
+            // bid the wrong inventory.
             for (cache, compile) in [("compiled", true), ("raw", false)] {
                 let mut slot: CreativeOpportunitySlot = serde_json::from_value(serde_json::json!({
                     "id": "x", "gam_unit_path": template, "page_patterns": ["/news/*"],
@@ -1859,6 +1865,8 @@ mod tests {
                 true,
                 &["ad-header-0", "100"],
             ),
+            // `template_uses_section` must read the raw template, otherwise an
+            // uncompiled config silently skips the section_root requirement.
             ("raw without a root", None, None, false, &["section_root"]),
         ];
         for (case, root, template, compile, error_parts) in cases {

@@ -397,7 +397,9 @@ mod tests {
             let bytes = build_minimal_tc_bytes(1, 1, language, 1, purposes, vendors);
             let encoded = format!("{}{suffix}", URL_SAFE_NO_PAD.encode(bytes));
 
-            let result = decode_tc_string(&encoded).expect("should decode valid TC core segment");
+            let result = decode_tc_string(&encoded).unwrap_or_else(|error| {
+                panic!("{case}: should decode valid TC core segment: {error:?}")
+            });
             assert_eq!(result.version, 2, "{case}: should decode version");
             assert_eq!(result.cmp_id, 1, "{case}: should decode CMP ID");
             assert_eq!(result.cmp_version, 1, "{case}: should decode CMP version");
@@ -488,7 +490,8 @@ mod tests {
             writer.write(259, 16, end);
 
             let encoded = URL_SAFE_NO_PAD.encode(&buf);
-            let result = decode_tc_string(&encoded).expect("should decode vendor range");
+            let result = decode_tc_string(&encoded)
+                .unwrap_or_else(|error| panic!("{case}: should decode vendor range: {error:?}"));
 
             assert_eq!(
                 result.vendor_consents, expected,

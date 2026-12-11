@@ -722,7 +722,11 @@ mod tests {
             );
             let records = capture.take_all();
             assert!(
-                matches!(records.as_slice(), [record] if record.level == log::Level::Error && record.message.starts_with("Key rotation failed: ")),
+                matches!(
+                    records.as_slice(),
+                    [record] if record.level == log::Level::Error
+                        && record.message.starts_with("Key rotation failed: ")
+                ),
                 "{label}: should log the failure once, at error"
             );
             let response: RotateKeyResponse = serde_json::from_str(&response_body_string(response))
@@ -737,17 +741,31 @@ mod tests {
 
     #[tokio::test]
     async fn key_management_rejects_invalid_json() {
+        enum KeyEndpoint {
+            Rotate,
+            Deactivate,
+        }
+
         let settings = crate::test_support::tests::create_test_settings();
         let services = noop_services();
-        for (label, uri) in [
-            ("rotate", "https://example.com/admin/keys/rotate"),
-            ("deactivate", "https://example.com/admin/keys/deactivate"),
+        for (label, endpoint, uri) in [
+            (
+                "rotate",
+                KeyEndpoint::Rotate,
+                "https://example.com/admin/keys/rotate",
+            ),
+            (
+                "deactivate",
+                KeyEndpoint::Deactivate,
+                "https://example.com/admin/keys/deactivate",
+            ),
         ] {
             let request = build_request(Method::POST, uri, Some("invalid json"));
-            let result = if label == "rotate" {
-                handle_rotate_key(&settings, &services, request).await
-            } else {
-                handle_deactivate_key(&settings, &services, request).await
+            let result = match endpoint {
+                KeyEndpoint::Rotate => handle_rotate_key(&settings, &services, request).await,
+                KeyEndpoint::Deactivate => {
+                    handle_deactivate_key(&settings, &services, request).await
+                }
             };
             assert!(result.is_err(), "{label}: should reject invalid JSON");
         }
@@ -830,7 +848,11 @@ mod tests {
             );
             let records = capture.take_all();
             assert!(
-                matches!(records.as_slice(), [record] if record.level == log::Level::Error && record.message.starts_with(operation)),
+                matches!(
+                    records.as_slice(),
+                    [record] if record.level == log::Level::Error
+                        && record.message.starts_with(operation)
+                ),
                 "{label}: should log the failure once, at error"
             );
             let response: DeactivateKeyResponse =
@@ -1123,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_trusted_server_discovery_returns_jwks_document() {
+    fn trusted_server_discovery_returns_jwks_document_or_propagates_store_errors() {
         let settings = crate::test_support::tests::create_test_settings();
         let request = || {
             build_request(
@@ -1154,6 +1176,7 @@ mod tests {
             "should include the active key ID"
         );
         assert_eq!(keys[0]["crv"], "Ed25519", "should be an Ed25519 key");
+
         // noop_services() config store always returns Err, so the discovery
         // handler propagates the error rather than absorbing it into a 500.
         let result = handle_trusted_server_discovery(&settings, &noop_services(), request());

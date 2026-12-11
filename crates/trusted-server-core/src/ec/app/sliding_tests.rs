@@ -309,8 +309,11 @@ fn assert_same_ec_renewed(response: &Response, case: &str) {
         "{case}: should not expose a generated identity header"
     );
     assert_eq!(
-        response.headers()[header::CACHE_CONTROL],
-        "private, max-age=0",
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=0"),
         "{case}: should guard renewed identity against public caching"
     );
     assert!(
@@ -346,23 +349,26 @@ fn known_live(context: &mut EcContext) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn renewal_uses_known_snapshot_without_record_io() {
-    for (case, fixture, update, renew) in [
+    for (case, fixture, update, renew, live_snapshot) in [
         (
             "unread with failing store",
             Fixture::with_store(true, Some(Arc::new(FailingEcKv::new("unread-store")))),
             (|_: &mut EcContext| {}) as fn(&mut EcContext),
             true,
+            false,
         ),
         (
             "unread without store",
             Fixture::new(true, false),
             |_| {},
             true,
+            false,
         ),
         (
             "known absent",
             Fixture::new(true, true),
             known_missing,
+            false,
             false,
         ),
         (
@@ -370,20 +376,28 @@ async fn renewal_uses_known_snapshot_without_record_io() {
             Fixture::new(true, true),
             known_revoked,
             false,
+            false,
         ),
         (
             "known failed",
             Fixture::new(true, true),
             known_failed,
             false,
+            false,
         ),
-        ("known live", Fixture::new(true, true), known_live, true),
+        (
+            "known live",
+            Fixture::new(true, true),
+            known_live,
+            true,
+            true,
+        ),
     ] {
         let (response, snapshot) = fixture.visit(Case::default(), update).await;
 
         if renew {
             assert_same_ec_renewed(&response, case);
-            if case == "known live" {
+            if live_snapshot {
                 assert!(
                     snapshot.entry_for(EC).is_some_and(|entry| entry.consent.ok),
                     "{case}: should preserve live snapshot"

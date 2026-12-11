@@ -1282,15 +1282,13 @@ mod tests {
             }
         }
 
-        {
-            for request in [get, post] {
-                let response = integration
-                    .handle(&settings, &services, request)
-                    .await
-                    .expect("should proxy the Sourcepoint request");
-                assert_eq!(response.status(), StatusCode::OK, "should relay the status");
-            }
-        };
+        for request in [get, post] {
+            let response = integration
+                .handle(&settings, &services, request)
+                .await
+                .expect("should proxy the Sourcepoint request");
+            assert_eq!(response.status(), StatusCode::OK, "should relay the status");
+        }
 
         let requests = cdn.requests();
         assert_eq!(requests.len(), 2, "should send the GET and the POST");
@@ -2580,7 +2578,7 @@ mod tests {
             };
             assert!(
                 cfg.validate().is_err(),
-                "{case}: should match expected result"
+                "{case}: should reject CDN origin {origin}"
             );
         }
     }
@@ -2600,7 +2598,7 @@ mod tests {
             };
             assert!(
                 cfg.validate().is_ok(),
-                "{case}: should match expected result"
+                "{case}: should accept CDN origin {origin}"
             );
         }
     }

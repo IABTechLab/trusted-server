@@ -926,16 +926,24 @@ mod tests {
                         "{case}/{method} {path}: should deny only reserved paths locally"
                     );
                     if headers_checked {
-                        let response = response.expect("should deny admin fallback");
+                        let response = response.unwrap_or_else(|| {
+                            panic!("{case}/{method} {path}: should deny admin fallback")
+                        });
                         assert_eq!(
-                            response.headers()[header::CACHE_CONTROL],
-                            "no-store",
+                            response
+                                .headers()
+                                .get(header::CACHE_CONTROL)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("no-store"),
                             "{case}/{method} {path}: should not cache"
                         );
                         if expected == Some(StatusCode::METHOD_NOT_ALLOWED) {
                             assert_eq!(
-                                response.headers()[header::ALLOW],
-                                "GET",
+                                response
+                                    .headers()
+                                    .get(header::ALLOW)
+                                    .and_then(|v| v.to_str().ok()),
+                                Some("GET"),
                                 "{case}/{method} {path}: should advertise GET"
                             );
                         }
@@ -1353,7 +1361,7 @@ mod tests {
                 |cookie| get_request_with_cookie("/_ts/admin/eids", &format!("ts-eids={cookie}")),
             );
             let response = handle_admin_eids_lookup(&registry, Some(LEGACY_SHAREDID_COOKIE), &req)
-                .expect("should handle EID lookup");
+                .unwrap_or_else(|error| panic!("{case}: should handle EID lookup: {error:?}"));
 
             assert_eq!(
                 response.status(),
@@ -1361,8 +1369,11 @@ mod tests {
                 "{case}: should return diagnostics"
             );
             assert_eq!(
-                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
-                "nosniff",
+                response
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
                 "{case}: should prevent content sniffing"
             );
             let json = response_json(response);

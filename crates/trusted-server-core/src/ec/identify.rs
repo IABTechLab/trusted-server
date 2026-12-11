@@ -515,8 +515,11 @@ mod tests {
                 "{case}: should classify the lookup"
             );
             assert_eq!(
-                response.headers()[header::CACHE_CONTROL],
-                "no-store",
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
                 "{case}: should not cache identity responses"
             );
             assert_eq!(
@@ -666,8 +669,11 @@ mod tests {
                 "{case}: should return 401"
             );
             assert_eq!(
-                response.headers()[header::CACHE_CONTROL],
-                "no-store",
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
                 "{case}: should not cache"
             );
             assert!(
@@ -693,7 +699,16 @@ mod tests {
     async fn identify_withholding_classifies_consent_and_store_failures() {
         let tombstone = KvEntry::tombstone(1000);
         let live = live_entry();
-        for (case, consent, carries_ec, seed, failing, status) in [
+        for (
+            case,
+            consent,
+            grants_purpose_one,
+            carries_ec,
+            seed,
+            check_unchanged,
+            failing,
+            status,
+        ) in [
             (
                 "unknown jurisdiction",
                 ConsentContext {
@@ -702,7 +717,9 @@ mod tests {
                     ..ConsentContext::default()
                 },
                 false,
+                false,
                 None,
+                false,
                 true,
                 StatusCode::FORBIDDEN,
             ),
@@ -710,7 +727,9 @@ mod tests {
                 "Purpose 4 refusal",
                 purpose_one_only_consent(),
                 true,
+                true,
                 Some(&live),
+                false,
                 false,
                 StatusCode::FORBIDDEN,
             ),
@@ -718,7 +737,9 @@ mod tests {
                 "withdrawn identity",
                 full_consent(),
                 true,
+                true,
                 Some(&tombstone),
+                true,
                 false,
                 StatusCode::FORBIDDEN,
             ),
@@ -726,7 +747,9 @@ mod tests {
                 "missing row",
                 full_consent(),
                 true,
+                true,
                 None,
+                false,
                 false,
                 StatusCode::FORBIDDEN,
             ),
@@ -734,7 +757,9 @@ mod tests {
                 "store unavailable",
                 full_consent(),
                 true,
+                true,
                 None,
+                false,
                 true,
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
@@ -747,31 +772,38 @@ mod tests {
             if let Some(entry) = seed {
                 kv.create(VALID_SYNTHETIC_ID, entry)
                     .await
-                    .expect("should seed row");
+                    .unwrap_or_else(|error| panic!("{case}: should seed row: {error:?}"));
             }
-            let before = if case == "withdrawn identity" {
-                kv.get(VALID_SYNTHETIC_ID)
+            let before = if check_unchanged {
+                let before = kv
+                    .get(VALID_SYNTHETIC_ID)
                     .await
-                    .expect("should read tombstone")
+                    .unwrap_or_else(|error| panic!("{case}: should read seeded row: {error:?}"));
+                assert!(
+                    before.is_some(),
+                    "{case}: should snapshot the seeded row before the lookup"
+                );
+                before
             } else {
                 None
             };
-            if case == "Purpose 4 refusal" {
-                assert!(
-                    ec_consent_granted(&consent),
-                    "{case}: should grant Purpose 1"
-                );
-            }
+            assert_eq!(
+                ec_consent_granted(&consent),
+                grants_purpose_one,
+                "{case}: should decide Purpose 1 storage consent"
+            );
 
             let response =
                 identify_for_ec(&kv, consent, carries_ec.then_some(VALID_SYNTHETIC_ID)).await;
 
             assert_withheld_for(case, response, status);
-            if before.is_some() {
+            if check_unchanged {
                 assert_eq!(
                     kv.get(VALID_SYNTHETIC_ID)
                         .await
-                        .expect("should read tombstone"),
+                        .unwrap_or_else(|error| panic!(
+                            "{case}: should read unchanged row: {error:?}"
+                        )),
                     before,
                     "{case}: should not refresh the tombstone or evaluate its cluster"
                 );
@@ -867,8 +899,11 @@ mod tests {
             "{case}: should return withholding status"
         );
         assert_eq!(
-            response.headers()[header::CACHE_CONTROL],
-            "no-store",
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
             "{case}: should not cache"
         );
         assert!(
@@ -978,8 +1013,11 @@ mod tests {
                 "{case}: should apply origin policy"
             );
             assert_eq!(
-                response.headers()[header::CACHE_CONTROL],
-                "no-store",
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
                 "{case}: should not cache"
             );
             assert_eq!(
@@ -992,8 +1030,11 @@ mod tests {
             );
             if reflected.is_some() {
                 assert_eq!(
-                    response.headers()[header::VARY],
-                    "Origin, Authorization",
+                    response
+                        .headers()
+                        .get(header::VARY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Origin, Authorization"),
                     "{case}: should vary on both request inputs"
                 );
             }
@@ -1017,14 +1058,20 @@ mod tests {
                 "{origin}: should apply origin policy to preflight"
             );
             assert_eq!(
-                response.headers()[header::CACHE_CONTROL],
-                "no-store",
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
                 "{origin}: should not cache"
             );
             if status == StatusCode::OK {
                 assert_eq!(
-                    response.headers()[header::VARY],
-                    "Origin, Authorization",
+                    response
+                        .headers()
+                        .get(header::VARY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Origin, Authorization"),
                     "{origin}: should vary on both request inputs"
                 );
             }

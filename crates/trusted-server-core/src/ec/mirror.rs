@@ -452,6 +452,7 @@ mod tests {
 
     #[test]
     fn mirror_expiry_uses_source_limits_rounded_to_the_utc_day() {
+        // A partner that keeps its UIDs for 365 days.
         let partner = serde_json::from_value(json!({
             "name": "ids", "source_domain": "ids.example.com",
             "bidstream_enabled": true, "mirror_enabled": true,
@@ -464,6 +465,8 @@ mod tests {
         let day_start = 1_767_225_600;
         let now = UnixSeconds::new(day_start + 13 * 60 * 60);
         for (case, registry, lifetime_secs, far, near) in [
+            // A stated expiry 40 days out, past the 30-day cap, and one 10 days
+            // out, within it.
             (
                 "default cap",
                 &default_registry,
@@ -471,6 +474,8 @@ mod tests {
                 40,
                 10,
             ),
+            // One stated expiry past the 365-day lifetime and one within it but
+            // past 30 days.
             ("configured cap", &registry, 365 * SECONDS_PER_DAY, 400, 200),
         ] {
             let far = now.saturating_add_secs(far * SECONDS_PER_DAY);
@@ -679,6 +684,8 @@ mod tests {
             }))
             .expect("should build partner"),
         ];
+        // Enabled provider `new` (vendor 7) owns the source that disabled
+        // provider `old` (vendor 42) claimed, so both vendors gate it.
         ec.identity_providers = vec![
             toml::from_str(
                 "id = \"new\"\nkind = \"k\"\ntcf_vendor_id = 7\nendpoint = \"https://ids.example.com/\"\nsources = [\"ids.example.com\"]",

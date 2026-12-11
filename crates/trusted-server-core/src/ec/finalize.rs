@@ -2087,7 +2087,7 @@ mod tests {
             assert_eq!(
                 cookies.len(),
                 usize::from(writes_id),
-                "{case}: should write only when the ID needs reconciliation"
+                "{case}: should write only when the ID needs reconciliation: {cookies:?}"
             );
             if writes_id {
                 assert_eq!(
@@ -2144,11 +2144,11 @@ mod tests {
             assert_eq!(
                 cookies.len(),
                 count,
-                "{case}: should expire both cookies or leave them alone"
+                "{case}: should expire both cookies or leave them alone: {cookies:?}"
             );
             assert!(
                 cookies.iter().all(|cookie| cookie.ends_with("Max-Age=0")),
-                "{case}: any emitted cookies should be expired"
+                "{case}: any emitted cookies should be expired: {cookies:?}"
             );
         }
     }
@@ -2183,7 +2183,7 @@ mod tests {
             let (cookies, _) = run_write_back(input).await;
             assert!(
                 cookies.is_empty(),
-                "{case}: should not emit SharedID cookies"
+                "{case}: should not emit SharedID cookies: {cookies:?}"
             );
         }
     }
@@ -3842,11 +3842,11 @@ mod tests {
             assert_eq!(
                 cookies.len(),
                 usize::from(mirror.is_some()),
-                "{case}: should expire only a carried mirror"
+                "{case}: should expire only a carried mirror: {cookies:?}"
             );
             assert!(
                 cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
-                "{case}: should expire the mirror"
+                "{case}: should expire the mirror: {cookies:?}"
             );
         }
     }
@@ -4054,11 +4054,11 @@ mod tests {
             assert_eq!(
                 cookies.len(),
                 usize::from(expire),
-                "{case}: should emit only the required expiry"
+                "{case}: should emit only the required expiry: {cookies:?}"
             );
             assert!(
                 cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
-                "{case}: should clear the disallowed mirror"
+                "{case}: should clear the disallowed mirror: {cookies:?}"
             );
         }
     }
@@ -4236,11 +4236,11 @@ mod tests {
             assert_eq!(
                 cookies.len(),
                 usize::from(expires),
-                "{case}: should only emit an expiry for a stale mirror"
+                "{case}: should only emit an expiry for a stale mirror: {cookies:?}"
             );
             assert!(
                 cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
-                "{case}: should expire the mirror"
+                "{case}: should expire the mirror: {cookies:?}"
             );
         }
     }
@@ -4986,6 +4986,13 @@ mod tests {
                     published,
                     "{case}: should persist a row only when publishing the generated EC"
                 );
+                if !published {
+                    assert!(
+                        get_header(&response, "set-cookie").is_none(),
+                        "{case}: should not set any cookie: {:?}",
+                        get_header(&response, "set-cookie")
+                    );
+                }
             } else {
                 assert!(
                     get_header(&response, "x-ts-ec").is_none(),

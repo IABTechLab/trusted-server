@@ -1041,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn vary_with_accept_encoding_preserves_wildcard() {
+    fn vary_with_accept_encoding_preserves_wildcard_or_appends_accept_encoding() {
         for (case, existing, expected) in [
             ("vary with accept encoding preserves wildcard", "*", "*"),
             (
@@ -1052,7 +1052,10 @@ mod tests {
         ] {
             let vary = GptIntegration::vary_with_accept_encoding(Some(existing));
 
-            assert_eq!(vary, expected, "{case}: should match expected result");
+            assert_eq!(
+                vary, expected,
+                "{case}: should produce the expected Vary value"
+            );
         }
     }
 

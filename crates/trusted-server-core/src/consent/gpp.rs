@@ -900,6 +900,7 @@ pub(crate) mod tests {
     }
 
     fn us_test_context(
+        case: &str,
         section_id: u16,
         version: u8,
         refusal: Option<&str>,
@@ -907,14 +908,15 @@ pub(crate) mod tests {
     ) -> ConsentContext {
         let section = us_test_section(section_id, version, refusal, non_refusal_bits);
         let raw = gpp_with_sections(&[(section_id, &section)]);
-        let parsed = iab_gpp::v1::GPPString::parse_str(&raw).expect("should parse generated GPP");
+        let parsed = iab_gpp::v1::GPPString::parse_str(&raw)
+            .unwrap_or_else(|error| panic!("{case}: should parse generated GPP: {error:?}"));
         let id = *parsed
             .section_ids()
             .next()
-            .expect("should contain US section");
-        let decoded = parsed
-            .decode_section(id)
-            .expect("should decode generated US section");
+            .unwrap_or_else(|| panic!("{case}: should contain US section"));
+        let decoded = parsed.decode_section(id).unwrap_or_else(|error| {
+            panic!("{case}: should decode generated US section: {error:?}")
+        });
         // Check the selected named field in the dependency's decoded data, so
         // a bit-offset mistake cannot silently test a different refusal.
         if let Some(field) = refusal {
@@ -932,7 +934,9 @@ pub(crate) mod tests {
         }
         ConsentContext {
             jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-            gpp: Some(decode_gpp_string(&raw).expect("should decode generated GPP context")),
+            gpp: Some(decode_gpp_string(&raw).unwrap_or_else(|error| {
+                panic!("{case}: should decode generated GPP context: {error:?}")
+            })),
             ..ConsentContext::default()
         }
     }
@@ -988,8 +992,8 @@ pub(crate) mod tests {
         }
 
         for (section, version, refusal, bits, mint, withdraw) in cases {
-            let context = us_test_context(section, version, refusal, bits);
             let case = format!("section {section} v{version}, refusal {refusal:?}, bits {bits}");
+            let context = us_test_context(&case, section, version, refusal, bits);
             assert_eq!(
                 allows_ec_creation(&context),
                 mint,

@@ -1259,6 +1259,7 @@ mod tests {
             .map(|i| format!("{i:03}{}", "x".repeat(500)))
             .collect();
         let ids: Vec<&str> = big.iter().map(String::as_str).collect();
+        // A stored provider record plus fillers, just under the cap.
         let mut near_full = provider_entry(&ids);
         let mut filler = 0;
         loop {
@@ -1306,6 +1307,7 @@ mod tests {
                 Some(("ids.example.com", "p-1")),
                 None,
             ),
+            // Room for either new UID alone, not both.
             (
                 "provider wins shared space",
                 &owned,
@@ -1315,6 +1317,7 @@ mod tests {
                 Some(("ids.example.com", large_provider.as_str())),
                 Some("browser.example.com"),
             ),
+            // The stored provider UID fits; its larger refresh does not.
             (
                 "oversized refresh leaves existing record",
                 &owned,
@@ -1393,6 +1396,8 @@ mod tests {
         server_opt_out
             .opt_outs
             .insert(provider.clone(), 2000 + OPT_OUT_MEMORY_SECONDS);
+        // A cookie opt-out removed the source at 1990, after the stale lookup was
+        // dispatched against a row without that revocation.
         let mut cookie_opt_out = live_entry();
         cookie_opt_out.revocations.insert(provider.clone(), 1990);
         let fresh = found("ids.example.com", &["new-id"])

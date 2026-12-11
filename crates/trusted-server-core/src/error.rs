@@ -574,6 +574,7 @@ mod tests {
                 "internal",
                 StatusCode::INTERNAL_SERVER_ERROR,
                 None,
+                Some("fictional missing setting"),
             ),
             (
                 "store outage",
@@ -584,6 +585,7 @@ mod tests {
                 "service_unavailable",
                 StatusCode::SERVICE_UNAVAILABLE,
                 Some("An internal error occurred"),
+                None,
             ),
             (
                 "upstream failure",
@@ -593,6 +595,7 @@ mod tests {
                 "bad_gateway",
                 StatusCode::BAD_GATEWAY,
                 Some("An internal error occurred"),
+                None,
             ),
             (
                 "bad input",
@@ -602,6 +605,7 @@ mod tests {
                 "bad_request",
                 StatusCode::BAD_REQUEST,
                 Some("Bad request: fictional startup input"),
+                None,
             ),
             (
                 "forbidden fallback",
@@ -610,6 +614,7 @@ mod tests {
                 },
                 "internal",
                 StatusCode::INTERNAL_SERVER_ERROR,
+                None,
                 None,
             ),
             (
@@ -620,6 +625,7 @@ mod tests {
                 "internal",
                 StatusCode::INTERNAL_SERVER_ERROR,
                 None,
+                None,
             ),
             (
                 "too large fallback",
@@ -629,9 +635,10 @@ mod tests {
                 "internal",
                 StatusCode::INTERNAL_SERVER_ERROR,
                 None,
+                None,
             ),
         ];
-        for (label, error, kind, status, message) in cases {
+        for (label, error, kind, status, message, hidden_detail) in cases {
             let edge_error = startup_error(&Report::new(error));
             assert_eq!(
                 edge_error.kind(),
@@ -650,9 +657,9 @@ mod tests {
                     "{label}: should expose only the safe message"
                 );
             }
-            if label == "configuration" {
+            if let Some(hidden_detail) = hidden_detail {
                 assert!(
-                    !edge_error.message().contains("fictional missing setting"),
+                    !edge_error.message().contains(hidden_detail),
                     "{label}: should hide the configuration detail"
                 );
             }

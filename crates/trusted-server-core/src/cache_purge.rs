@@ -324,23 +324,33 @@ mod tests {
             );
         }
 
-        for body in [
-            serde_json::json!({"scope":"everything"}),
-            serde_json::json!({"scope":"url"}),
-            serde_json::json!({"scope":"url","url":"   "}),
-            serde_json::json!({"scope":"url","url":"/article"}),
-            serde_json::json!({"scope":"url","url":"example.com/article"}),
-            serde_json::json!({"scope":"url","url":"ftp://example.com/article"}),
-            serde_json::json!({"scope":"all","url":"https://example.com/a"}),
-            serde_json::json!({}),
-            serde_json::json!({"scope":"ALL"}),
-            serde_json::json!({"scope":"all","extra":1}),
+        for (body, expected_diagnostic) in [
+            (serde_json::json!({"scope":"everything"}), None),
+            (serde_json::json!({"scope":"url"}), None),
+            (serde_json::json!({"scope":"url","url":"   "}), None),
+            (serde_json::json!({"scope":"url","url":"/article"}), None),
+            (
+                serde_json::json!({"scope":"url","url":"example.com/article"}),
+                None,
+            ),
+            (
+                serde_json::json!({"scope":"url","url":"ftp://example.com/article"}),
+                None,
+            ),
+            (
+                serde_json::json!({"scope":"all","url":"https://example.com/a"}),
+                Some("takes no url"),
+            ),
+            (serde_json::json!({}), None),
+            (serde_json::json!({"scope":"ALL"}), None),
+            (serde_json::json!({"scope":"all","extra":1}), None),
         ] {
-            let error = PurgeRequest::parse(body.to_string().as_bytes())
-                .expect_err("should reject malformed scope");
-            if body["scope"] == "all" && body.get("url").is_some() {
+            let Err(error) = PurgeRequest::parse(body.to_string().as_bytes()) else {
+                panic!("{body}: should reject malformed scope");
+            };
+            if let Some(expected_diagnostic) = expected_diagnostic {
                 assert!(
-                    error.contains("takes no url"),
+                    error.contains(expected_diagnostic),
                     "{body}: should diagnose the contradictory target: {error}"
                 );
             }

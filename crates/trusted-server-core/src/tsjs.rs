@@ -112,11 +112,11 @@ mod tests {
             .expect("should contain cache-busting hash query")
     }
 
-    fn assert_sha256_hex_hash(value: &str) {
-        assert_eq!(value.len(), 64, "should be a SHA-256 hex digest");
+    fn assert_sha256_hex_hash(case: &str, value: &str) {
+        assert_eq!(value.len(), 64, "{case}: should be a SHA-256 hex digest");
         assert!(
             value.chars().all(|ch| ch.is_ascii_hexdigit()),
-            "should contain only ASCII hex digits"
+            "{case}: should contain only ASCII hex digits"
         );
     }
 
@@ -142,12 +142,7 @@ mod tests {
                 src.starts_with("/static/tsjs=tsjs-unified.min.js?v="),
                 "{case}: should use unified static bundle path"
             );
-            let hash = hash_query_value(&src);
-            assert_eq!(hash.len(), 64, "{case}: should be a SHA-256 hex digest");
-            assert!(
-                hash.chars().all(|ch| ch.is_ascii_hexdigit()),
-                "{case}: should contain only ASCII hex digits"
-            );
+            assert_sha256_hex_hash(case, hash_query_value(&src));
             assert_eq!(
                 src,
                 tsjs_script_src(equivalent),
@@ -309,7 +304,7 @@ mod tests {
             src.starts_with("/static/tsjs=tsjs-creative.min.js?v="),
             "should use per-module static bundle path"
         );
-        assert_sha256_hex_hash(hash_query_value(&src));
+        assert_sha256_hex_hash("creative module", hash_query_value(&src));
     }
 
     #[test]
@@ -319,7 +314,7 @@ mod tests {
             prebid_src.starts_with("/static/tsjs=tsjs-prebid.min.js?v="),
             "prebid shim should be served from the deferred tsjs route"
         );
-        assert_sha256_hex_hash(hash_query_value(&prebid_src));
+        assert_sha256_hex_hash("prebid shim", hash_query_value(&prebid_src));
         assert_eq!(
             tsjs_deferred_script_src("unknown-module"),
             "/static/tsjs=tsjs-unknown-module.min.js?v=",

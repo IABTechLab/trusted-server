@@ -535,7 +535,8 @@ mod tests {
                 None,
             ),
         ] {
-            let (actual, expiry) = read(provider, &header).expect("should read token");
+            let (actual, expiry) =
+                read(provider, &header).unwrap_or_else(|| panic!("{case}: should read token"));
             assert_eq!(actual, token, "{case}: should store only the token");
             match (expiry, absolute_expiry) {
                 (ProviderExpiry::At(at), Some(expected)) => {
@@ -734,7 +735,8 @@ mod tests {
                 "{case}: should keep only usable refresh state"
             );
             if let Some((state, from)) = state {
-                let state: RefreshState = serde_json::from_str(&state).expect("should parse state");
+                let state: RefreshState = serde_json::from_str(&state)
+                    .unwrap_or_else(|error| panic!("{case}: should parse state: {error:?}"));
                 assert_eq!(
                     state.token, "example-refresh-token",
                     "{case}: should keep the refresh token"
@@ -894,7 +896,8 @@ mod tests {
                 );
                 continue;
             }
-            let outcome = result.expect("should parse refresh reply");
+            let outcome = result
+                .unwrap_or_else(|error| panic!("{case}: should parse refresh reply: {error:?}"));
             if !success {
                 assert!(
                     matches!(outcome, LookupOutcome::OptedOut),
@@ -918,9 +921,9 @@ mod tests {
             let refresh = uid
                 .refresh
                 .as_ref()
-                .expect("should keep the next refresh state");
-            let state: RefreshState =
-                serde_json::from_str(&refresh.state).expect("should parse the state");
+                .unwrap_or_else(|| panic!("{case}: should keep the next refresh state"));
+            let state: RefreshState = serde_json::from_str(&refresh.state)
+                .unwrap_or_else(|error| panic!("{case}: should parse the state: {error:?}"));
             assert_eq!(
                 state.token, "next-refresh-token",
                 "{case}: should keep the next refresh token"

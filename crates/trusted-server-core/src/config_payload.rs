@@ -698,11 +698,11 @@ mod tests {
                 };
                 assert!(
                     message.contains(&format!("{field}.shared_secret")),
-                    "{field} (missing): should name the unresolved field"
+                    "{field} (missing): should name the unresolved field: {message}"
                 );
                 assert!(
                     !message.contains(reference),
-                    "{field} (missing): should not expose the key name"
+                    "{field} (missing): should not expose the key name: {message}"
                 );
             }
         }

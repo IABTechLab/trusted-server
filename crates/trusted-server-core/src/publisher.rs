@@ -22349,13 +22349,13 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 "",
                 css.to_vec(),
                 <[u8]>::to_vec as fn(&[u8]) -> Vec<u8>,
-                b"body{background:url('https://origin.example.com/".len(),
+                Some(b"body{background:url('https://origin.example.com/".len()),
             ),
-            ("gzip", gzip_encode(css), gzip_decode, 0),
-            ("deflate", deflate_encode(css), deflate_decode, 0),
-            ("br", brotli_encode(css), brotli_decode, 0),
+            ("gzip", gzip_encode(css), gzip_decode, None),
+            ("deflate", deflate_encode(css), deflate_decode, None),
+            ("br", brotli_encode(css), brotli_decode, None),
         ] {
-            let split = if split == 0 { encoded.len() / 2 } else { split };
+            let split = split.unwrap_or(encoded.len() / 2);
             let body = EdgeBody::stream(futures::stream::iter([
                 bytes::Bytes::copy_from_slice(&encoded[..split]),
                 bytes::Bytes::copy_from_slice(&encoded[split..]),
@@ -28635,17 +28635,24 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
 
         #[tokio::test]
         async fn page_bids_does_not_emit_slots_or_bids_when_a_gate_denies() {
+            // Rows that test a switch allow consent so each isolates its own gate.
             for (label, settings, consent_allowed) in [
+                // `[auction].enabled = false` is a kill switch for the whole ad stack:
+                // returning slots would let the SPA hook call `adInit()` and create GPT slots.
                 (
                     "auction disabled",
                     settings_with_co_auction_disabled(),
                     true,
                 ),
+                // The dedicated template switch suppresses page-bids delivery
+                // without using the global auction switch.
                 (
                     "server ad templates disabled",
                     settings_with_co_templates_disabled(),
                     true,
                 ),
+                // Without `consent_allowed`, the default EC context resolves to
+                // `Jurisdiction::Unknown`, which fails the consent gate closed.
                 ("unknown jurisdiction", settings_with_co(), false),
             ] {
                 let orchestrator = crate::auction::build_orchestrator(&settings)
@@ -28673,17 +28680,19 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
 
     #[test]
     fn bounded_writer_preserves_bytes_at_the_limit_and_after_rejection() {
-        for (label, capacity, extra, expected) in [
+        for (label, capacity, extra, rejects, expected) in [
             (
                 "exact boundary",
                 10,
                 b"67890".as_slice(),
+                false,
                 b"1234567890".as_slice(),
             ),
             (
                 "one past the limit",
                 8,
                 b"6789".as_slice(),
+                true,
                 b"12345".as_slice(),
             ),
         ] {
@@ -28692,14 +28701,18 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 .write_all(b"12345")
                 .expect("should accept the first write");
             let result = writer.write_all(extra);
-            if 5 + extra.len() > capacity {
-                let error = result.expect_err("should reject oversized write");
+            if rejects {
+                let Err(error) = result else {
+                    panic!("{label}: should reject the oversized write");
+                };
                 assert!(
                     error.to_string().contains("maximum buffered size"),
                     "{label}: should explain the cap"
                 );
             } else {
-                result.expect("should accept write at exact cap");
+                result.unwrap_or_else(|error| {
+                    panic!("{label}: should accept the write at the cap: {error:?}")
+                });
             }
             assert_eq!(
                 writer.into_inner(),

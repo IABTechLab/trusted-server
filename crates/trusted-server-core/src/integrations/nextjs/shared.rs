@@ -294,7 +294,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_double_quoted_payload() {
+    fn finds_payload_in_quoted_and_assignment_push_forms() {
         for (case, script, expected) in [
             (
                 "finds double quoted payload",
@@ -312,17 +312,18 @@ mod tests {
                 "payload",
             ),
         ] {
-            let (start, end) = find_rsc_push_payload_range(script).expect("should find payload");
+            let (start, end) = find_rsc_push_payload_range(script)
+                .unwrap_or_else(|| panic!("{case}: should find payload"));
             assert_eq!(
                 &script[start..end],
                 expected,
-                "{case}: should match expected result"
+                "{case}: should return the payload string contents"
             );
         }
     }
 
     #[test]
-    fn returns_none_for_trailing_backslash() {
+    fn returns_none_for_unterminated_payload_strings() {
         for (case, script) in [
             (
                 "returns none for trailing backslash",
@@ -335,7 +336,7 @@ mod tests {
         ] {
             assert!(
                 find_rsc_push_payload_range(script).is_none(),
-                "{case}: should match expected result"
+                "{case}: should not find a payload without a closing quote"
             );
         }
     }
@@ -343,7 +344,7 @@ mod tests {
     // RscUrlRewriter tests
 
     #[test]
-    fn rsc_url_rewriter_rewrites_https_url() {
+    fn rsc_url_rewriter_rewrites_only_exact_origin_host_in_each_url_form() {
         for (case, input, origin, scheme, expected) in [
             (
                 "rsc url rewriter rewrites https url",
@@ -404,7 +405,10 @@ mod tests {
         ] {
             let rewriter = RscUrlRewriter::new();
             let result = rewriter.rewrite(input, origin, "proxy.example.com", scheme);
-            assert_eq!(result, expected, "{case}: should match expected result");
+            assert_eq!(
+                result, expected,
+                "{case}: should rewrite exactly the origin host occurrences"
+            );
         }
     }
 
