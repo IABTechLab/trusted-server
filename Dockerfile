@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Adapted from the pinned EdgeZero RC's hardened native recipe. Build at workspace root.
-FROM node:24.20.0-bookworm-slim@sha256:ba849c60be29959425b8734d57b8b4b7d56f98edd9504c9af091d5281095a71e AS node
-FROM rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS builder
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS node
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 COPY --from=node /usr/local/ /usr/local/
 WORKDIR /src
 COPY . .
@@ -11,12 +11,12 @@ ARG NATIVE_FEATURES=""
 ARG TRUSTED_SERVER__GIT_VERSION=""
 RUN <<'SH'
 set -eu
-export RUSTUP_TOOLCHAIN=1.98.1 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0
-test "$(rustc --version | awk '{print $2}')" = 1.98.1
-test "$(node --version)" = v24.20.0
-test "$(awk '$1 == "nodejs" {print $2}' .tool-versions)" = 24.20.0
-test "$(awk '$1 == "rust" {print $2}' .tool-versions)" = 1.98.1
-grep -Eq '^channel = "1.98.1"$' rust-toolchain.toml
+export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0
+test "$(rustc --version | awk '{print $2}')" = 1.100.1
+test "$(node --version)" = v26.15.0
+test "$(awk '$1 == "nodejs" {print $2}' .tool-versions)" = 26.15.0
+test "$(awk '$1 == "rust" {print $2}' .tool-versions)" = 1.100.1
+grep -Eq '^channel = "1.100.1"$' rust-toolchain.toml
 feature_ifs=$IFS
 IFS=,
 for feature in $NATIVE_FEATURES; do

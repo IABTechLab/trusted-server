@@ -629,7 +629,7 @@ pub(crate) mod test_support {
         /// Takes one conflict to inject, if any remain.
         fn take_conflict(&self) -> bool {
             self.conflicts_remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .inspect(|_| self.conflicted.store(true, Ordering::Relaxed))

@@ -27,6 +27,9 @@ export default defineConfig({
     // Explicitly use thread pool (no forks) when workers are enabled.
     // Kept for clarity if threads are re-enabled later.
     pool: 'threads',
+    // Node 25+ defines a global `localStorage` that shadows jsdom's, and it is
+    // undefined without `--localstorage-file`. Turn it off so tests get jsdom's.
+    execArgv: ['--no-experimental-webstorage'],
     setupFiles: [],
     // The GPT diagnostics export contract is expressed as `expectTypeOf`
     // assertions, which `vitest run` alone never evaluates. Scope the type

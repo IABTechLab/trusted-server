@@ -255,7 +255,8 @@ impl ScriptedReply {
     pub fn header(mut self, name: &str, value: &str) -> Self {
         let name =
             HeaderName::from_bytes(name.as_bytes()).expect("should parse the scripted header name");
-        let value = HeaderValue::from_str(value).expect("should parse the scripted header value");
+        let value = HeaderValue::from_bytes(value.as_bytes())
+            .expect("should parse the scripted header value");
         self.headers.append(name, value);
         self
     }

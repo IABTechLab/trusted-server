@@ -1196,7 +1196,9 @@ impl HashedEmailSource {
                 return Some(format!("header `{name}` is set by Trusted Server"));
             }
             match value {
-                HashedEmailHeader::Value(value) if http::HeaderValue::from_str(value).is_err() => {
+                HashedEmailHeader::Value(value)
+                    if http::HeaderValue::from_bytes(value.as_bytes()).is_err() =>
+                {
                     return Some(format!("header `{name}` has an invalid value"));
                 }
                 HashedEmailHeader::Cookie { cookie } if cookie.trim().is_empty() => {
@@ -4311,7 +4313,7 @@ impl Settings {
                     message: format!("Invalid response header name: {name}"),
                 })
             })?;
-            http::header::HeaderValue::from_str(value).map_err(|_| {
+            http::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
                 Report::new(TrustedServerError::Configuration {
                     message: format!("Invalid response header value for {name}"),
                 })

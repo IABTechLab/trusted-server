@@ -32,18 +32,18 @@ Supporting files: `edgezero.toml`, `fastly.toml`,
 
 ## Toolchain
 
-| Tool        | Version / Target                         |
-| ----------- | ---------------------------------------- |
-| Rust        | 1.98.1 (pinned in `rust-toolchain.toml`) |
-| WASM target | `wasm32-wasip1`                          |
-| Node        | 24.20.0 (from `.tool-versions`)          |
-| Fastly CLI  | 16.0.0 (from `.tool-versions`)           |
-| Viceroy     | 0.22.0 (from `.tool-versions`)           |
-| Wasmtime    | 48.0.1 (from `.tool-versions`)           |
-| Spin        | 4.1.0 (from `.tool-versions`)            |
-| Wrangler    | 4.83.0 (from `.tool-versions`)           |
-| AWS CLI     | 2.36.45 (from `.tool-versions`)          |
-| Terraform   | 1.16.2 (from `.tool-versions`)           |
+| Tool        | Version / Target                          |
+| ----------- | ----------------------------------------- |
+| Rust        | 1.100.1 (pinned in `rust-toolchain.toml`) |
+| WASM target | `wasm32-wasip1`                           |
+| Node        | 26.15.0 (from `.tool-versions`)           |
+| Fastly CLI  | 17.3.0 (from `.tool-versions`)            |
+| Viceroy     | 0.23.0 (from `.tool-versions`)            |
+| Wasmtime    | 48.0.1 (from `.tool-versions`)            |
+| Spin        | 4.3.1 (from `.tool-versions`)             |
+| Wrangler    | 4.172.1 (from `.tool-versions`)           |
+| AWS CLI     | 2.36.45 (from `.tool-versions`)           |
+| Terraform   | 1.16.2 (from `.tool-versions`)            |
 
 ---
 
@@ -162,7 +162,7 @@ cd crates/trusted-server-js/lib && node build-all.mjs
 ### Install prerequisites
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked --force
+cargo install viceroy --version 0.23.0 --locked --force
 ```
 
 ---
@@ -357,7 +357,7 @@ IntegrationRegistration::builder(ID)
 | `fastly.toml`                 | Fastly service configuration and build settings                                                   |
 | `trusted-server.example.toml` | Source-controlled Trusted Server app-config template                                              |
 | `trusted-server.toml`         | Operator-owned app config; gitignored; `ts config push` publishes it as an EdgeZero blob envelope |
-| `rust-toolchain.toml`         | Pins Rust version to 1.98.1                                                                       |
+| `rust-toolchain.toml`         | Pins Rust version to 1.100.1                                                                      |
 | `.env.dev`                    | Local development environment variables                                                           |
 
 ---

@@ -379,7 +379,8 @@ fn operator_response_header(
     }
     let name =
         HeaderName::from_bytes(key.as_bytes()).map_err(|_| SkippedOperatorHeader::InvalidName)?;
-    let value = HeaderValue::from_str(value).map_err(|_| SkippedOperatorHeader::InvalidValue)?;
+    let value = HeaderValue::from_bytes(value.as_bytes())
+        .map_err(|_| SkippedOperatorHeader::InvalidValue)?;
     Ok((name, value))
 }
 

@@ -2738,8 +2738,10 @@ mod trace_parity {
                 *request.method_mut() = Method::GET;
                 request.headers_mut().insert(
                     header::COOKIE,
-                    http::HeaderValue::from_str("__Host-ts-console=1; unrelated=\u{fffd}")
-                        .expect("should supply runtime-visible cookie marker"),
+                    http::HeaderValue::from_bytes(
+                        "__Host-ts-console=1; unrelated=\u{fffd}".as_bytes(),
+                    )
+                    .expect("should supply runtime-visible cookie marker"),
                 );
                 request.extensions_mut().insert(RequestIngress::new(
                     CapturedTarget::Unavailable(TargetUnavailable::NotExposed),

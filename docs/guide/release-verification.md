@@ -184,7 +184,7 @@ establish equality with this release, and Phase 1 adds no `ts deploy --release`
 command. Use a prebuilt package route for the verified bytes.
 
 For a manual deployment to an **existing** Fastly service, use the Fastly CLI
-16.0.0 pinned in the release tag's `.tool-versions`. Prepare a fresh private
+17.3.0 pinned in the release tag's `.tool-versions`. Prepare a fresh private
 packaging directory containing only the verified wasm and a minimal manifest:
 
 ```toml
