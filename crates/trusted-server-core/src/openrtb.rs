@@ -1,7 +1,7 @@
 use auctioneer_openrtb::ext::imp::ImpExt as SharedImpExt;
 use auctioneer_openrtb::ext::misc::{RegsExt as SharedRegsExt, UserExt as SharedUserExt};
 use auctioneer_openrtb::types::bid_request::BidRequestExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
@@ -11,13 +11,17 @@ pub type OpenRtbRequest = auctioneer_openrtb::types::bid_request::BidRequest;
 // Response encoding waits for Auctioneer #270 to preserve omitted currency.
 pub type OpenRtbResponse = trusted_server_openrtb::BidResponse;
 pub type OpenRtbBid = trusted_server_openrtb::Bid;
+/// `OpenRTB` 2.6 `user.eids` entry.
+pub type OpenRtbEid = auctioneer_openrtb::types::user::Eid;
+/// An identifier in the shared `OpenRTB` EID wire model.
+pub type OpenRtbUid = auctioneer_openrtb::types::user::EidUid;
 
 pub use auctioneer_openrtb::types::bid_request::{Banner, Format, Imp};
 pub use auctioneer_openrtb::types::device::{Device, Geo};
 pub use auctioneer_openrtb::types::field::JsonField;
 pub use auctioneer_openrtb::types::inventory::{Publisher, Site};
 pub use auctioneer_openrtb::types::regs::Regs;
-pub use auctioneer_openrtb::types::user::{Eid, EidUid as Uid, User};
+pub use auctioneer_openrtb::types::user::User;
 pub use trusted_server_openrtb::{Bid, BidResponse, SeatBid, ToExt};
 
 /// Preserve already-selected request extensions without engine interpretation.
@@ -86,14 +90,27 @@ pub struct UserExt {
         skip_serializing_if = "Option::is_none"
     )]
     pub consented_providers_settings: Option<ConsentedProvidersSettings>,
-    /// Extended User IDs from identity providers.
-    ///
-    /// Gated by TCF Purpose 1 (storage) and Purpose 4 (personalized ads).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub eids: Option<Vec<Eid>>,
 }
 
 impl ToExt for UserExt {}
+
+/// `user.ext` for APS requests.
+///
+/// The Prebid.js APS adapter that these requests mirror sends EIDs in
+/// `user.ext.eids`, the field Prebid's User ID module fills. APS requests
+/// therefore repeat `user.eids` there. No other request writes
+/// `user.ext.eids`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ApsUserExt {
+    /// TCF v2 consent string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) consent: Option<String>,
+    /// Copy of `user.eids`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) eids: Vec<OpenRtbEid>,
+}
+
+impl ToExt for ApsUserExt {}
 
 /// Google Additional Consent (AC) string container.
 ///
@@ -108,6 +125,111 @@ pub struct ConsentedProvidersSettings {
     /// The AC string value (e.g. `"2~2628.2316.3119~dv."`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consented_providers: Option<String>,
+}
+
+/// An Extended User ID entry from an identity provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Eid {
+    /// Identity provider domain (e.g. `"id5-sync.com"`).
+    pub source: String,
+    /// `OpenRTB` `inserter`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inserter: Option<String>,
+    /// `OpenRTB` `matcher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// `OpenRTB` `mm` (match method).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm: Option<i32>,
+    /// EID-level extension data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<Value>,
+    /// One or more user IDs from this provider.
+    pub uids: Vec<Uid>,
+}
+
+impl Eid {
+    /// Builds an entry with no EID-level fields.
+    #[must_use]
+    pub fn new(source: impl Into<String>, uids: Vec<Uid>) -> Self {
+        Self {
+            source: source.into(),
+            inserter: None,
+            matcher: None,
+            mm: None,
+            ext: None,
+            uids,
+        }
+    }
+}
+
+/// A single user identifier within an [`Eid`] entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Uid {
+    /// The identifier value.
+    pub id: String,
+    /// `OpenRTB` agent type, including vendor-specific values such as PAIR's `571187`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub atype: Option<i32>,
+    /// Provider-specific extension data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ext: Option<Value>,
+}
+
+/// Converts an [`Eid`] to its `OpenRTB` 2.6 wire form.
+///
+/// `OpenRTB` requires every `ext` to be an object, so a non-object EID or UID
+/// extension is dropped.
+impl From<&Eid> for OpenRtbEid {
+    fn from(eid: &Eid) -> Self {
+        let mut other = Map::new();
+        if let Some(inserter) = &eid.inserter {
+            other.insert("inserter".to_owned(), Value::String(inserter.clone()));
+        }
+        if let Some(matcher) = &eid.matcher {
+            other.insert("matcher".to_owned(), Value::String(matcher.clone()));
+        }
+        if let Some(method) = eid.mm {
+            other.insert("mm".to_owned(), Value::from(method));
+        }
+        if let Some(extension) = eid.ext.as_ref().and_then(Value::as_object) {
+            other.insert("ext".to_owned(), Value::Object(extension.clone()));
+        }
+        Self {
+            source: Some(eid.source.clone()),
+            uids: (!eid.uids.is_empty()).then(|| eid.uids.iter().map(OpenRtbUid::from).collect()),
+            other,
+        }
+    }
+}
+
+impl From<&Uid> for OpenRtbUid {
+    fn from(uid: &Uid) -> Self {
+        Self {
+            id: uid.id.clone(),
+            atype: uid.atype,
+            ext: uid
+                .ext
+                .as_ref()
+                .filter(|value| value.is_object())
+                .and_then(uid_extension),
+            ..Default::default()
+        }
+    }
+}
+
+/// Builds the `OpenRTB` 2.6 `user.eids` list from resolved EIDs.
+///
+/// EIDs go in `user.eids`. Only APS also gets the pre-2.6 `user.ext.eids`
+/// placement, through [`ApsUserExt`].
+#[must_use]
+pub(crate) fn to_openrtb_user_eids(eids: Option<&[Eid]>) -> Vec<OpenRtbEid> {
+    eids.unwrap_or_default()
+        .iter()
+        .map(OpenRtbEid::from)
+        .collect()
 }
 
 /// Prebid-compatible `regs.ext` consent fields.
@@ -128,7 +250,7 @@ pub struct RegsExt {
     pub gpp: Option<String>,
     /// GPP section ID list (mirrors `regs.gpp_sid`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpp_sid: Option<Vec<u16>>,
+    pub gpp_sid: Option<Vec<i32>>,
 }
 
 impl ToExt for RegsExt {}
@@ -244,12 +366,12 @@ mod tests {
     #[test]
     fn openrtb_shared_types_identity_entities_have_upstream_type_identity() {
         assert_eq!(
-            TypeId::of::<Eid>(),
+            TypeId::of::<OpenRtbEid>(),
             TypeId::of::<auctioneer_openrtb::types::user::Eid>(),
             "should use the shared EID type"
         );
         assert_eq!(
-            TypeId::of::<Uid>(),
+            TypeId::of::<OpenRtbUid>(),
             TypeId::of::<auctioneer_openrtb::types::user::EidUid>(),
             "should use the shared UID type"
         );
@@ -340,10 +462,7 @@ mod tests {
             gdpr: Some(1),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext
-                .gpp_sid
-                .as_ref()
-                .map(|ids| ids.iter().map(|&id| i32::from(id)).collect()),
+            gpp_sid: ext.gpp_sid.clone(),
             ext: ext.to_ext().map(regs_extension),
             ..Default::default()
         };
@@ -383,6 +502,36 @@ mod tests {
     }
 
     #[test]
+    fn regs_serializes_not_applicable_gpp_sid_sentinel() {
+        let ext = RegsExt {
+            gpp: Some("DBACNY~CPXxRfA".to_owned()),
+            gpp_sid: Some(vec![-1]),
+            ..Default::default()
+        };
+        let regs = Regs {
+            coppa: None,
+            gdpr: None,
+            us_privacy: None,
+            gpp: ext.gpp.clone(),
+            gpp_sid: ext.gpp_sid.clone(),
+            ext: ext.to_ext().map(regs_extension),
+            ..Default::default()
+        };
+
+        let serialized = serde_json::to_value(&regs).expect("should serialize");
+        assert_eq!(
+            serialized["gpp_sid"],
+            serde_json::json!([-1]),
+            "should serialize -1 sentinel in top-level regs.gpp_sid"
+        );
+        assert_eq!(
+            serialized["ext"]["gpp_sid"],
+            serde_json::json!([-1]),
+            "should mirror -1 sentinel in regs.ext.gpp_sid"
+        );
+    }
+
+    #[test]
     fn regs_omits_none_fields() {
         let regs = Regs::default();
         let serialized = serde_json::to_value(&regs).expect("should serialize");
@@ -414,7 +563,6 @@ mod tests {
                 consented_providers_settings: Some(ConsentedProvidersSettings {
                     consented_providers: Some("2~2628.2316~dv.".to_owned()),
                 }),
-                eids: None,
             }
             .to_ext()
             .map(user_extension),
@@ -454,17 +602,94 @@ mod tests {
     }
 
     #[test]
-    fn eid_serializes_correctly() {
+    fn eid_serializes_eid_level_fields_only_when_present() {
+        let plain = Eid::new("ids.example.com", vec![]);
+        assert_eq!(
+            serde_json::to_value(&plain).expect("should serialize"),
+            serde_json::json!({ "source": "ids.example.com", "uids": [] }),
+            "should omit absent EID-level fields"
+        );
+        let full = Eid {
+            inserter: Some("inserter.example.com".to_owned()),
+            matcher: Some("matcher.example.com".to_owned()),
+            mm: Some(3),
+            ext: Some(serde_json::json!({ "k": 1 })),
+            ..Eid::new("ids.example.com", vec![])
+        };
+        let value = serde_json::to_value(&full).expect("should serialize");
+        assert_eq!(
+            value["inserter"],
+            serde_json::json!("inserter.example.com"),
+            "should write inserter"
+        );
+        assert_eq!(value["mm"], serde_json::json!(3), "should write mm");
+        let back: Eid = serde_json::from_value(value).expect("should accept EID-level fields");
+        assert_eq!(
+            back.matcher.as_deref(),
+            Some("matcher.example.com"),
+            "should read matcher"
+        );
+    }
+
+    #[test]
+    fn eid_converts_to_openrtb_26_eid() {
         let eid = Eid {
-            source: Some("id5-sync.com".to_owned()),
-            uids: Some(vec![Uid {
+            inserter: Some("inserter.example.com".to_owned()),
+            matcher: Some("matcher.example.com".to_owned()),
+            mm: Some(3),
+            ext: Some(serde_json::json!({ "k": 1 })),
+            ..Eid::new(
+                "ids.example.com",
+                vec![Uid {
+                    id: "fictional-uid".to_owned(),
+                    atype: Some(571_187),
+                    ext: Some(serde_json::json!({ "stype": "ppuid" })),
+                }],
+            )
+        };
+
+        let converted = OpenRtbEid::from(&eid);
+
+        assert_eq!(
+            serde_json::to_value(&converted).expect("should serialize converted EID"),
+            serde_json::to_value(&eid).expect("should serialize EID"),
+            "should carry every EID and UID field unchanged"
+        );
+    }
+
+    #[test]
+    fn eid_conversion_drops_non_object_extensions() {
+        let eid = Eid {
+            ext: Some(serde_json::json!("not-an-object")),
+            ..Eid::new(
+                "ids.example.com",
+                vec![Uid {
+                    id: "fictional-uid".to_owned(),
+                    atype: None,
+                    ext: Some(serde_json::json!([1, 2])),
+                }],
+            )
+        };
+
+        let converted = OpenRtbEid::from(&eid);
+
+        assert_eq!(
+            serde_json::to_value(&converted).expect("should serialize converted EID"),
+            serde_json::json!({ "source": "ids.example.com", "uids": [{ "id": "fictional-uid" }] }),
+            "should drop extensions OpenRTB requires to be objects"
+        );
+    }
+
+    #[test]
+    fn eid_serializes_correctly() {
+        let eid = Eid::new(
+            "id5-sync.com".to_owned(),
+            vec![Uid {
                 id: "ID5-abc123".to_owned(),
                 atype: Some(1),
                 ext: None,
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
+            }],
+        );
 
         let serialized = serde_json::to_value(&eid).expect("should serialize");
         assert_eq!(serialized["source"], "id5-sync.com", "source should match");
@@ -481,16 +706,14 @@ mod tests {
 
     #[test]
     fn eid_serializes_vendor_specific_atype() {
-        let eid = Eid {
-            source: Some("google.com".to_owned()),
-            uids: Some(vec![Uid {
+        let eid = Eid::new(
+            "google.com".to_owned(),
+            vec![Uid {
                 id: "pair-id".to_owned(),
                 atype: Some(571187),
                 ext: None,
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
+            }],
+        );
 
         let serialized = serde_json::to_value(&eid).expect("should serialize");
 

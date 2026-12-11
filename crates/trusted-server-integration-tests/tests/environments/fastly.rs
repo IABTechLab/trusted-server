@@ -123,9 +123,7 @@ impl FastlyViceroy {
             _runtime_config: runtime_config,
         };
 
-        // Fastly exposes a dedicated `/health` route, so root fallback only
-        // adds redundant requests while the runtime is still starting up.
-        super::wait_for_ready(&base_url, self.health_check_path(), false)?;
+        super::wait_for_ready(&base_url)?;
 
         Ok((
             RuntimeProcess {

@@ -43,8 +43,9 @@ use crate::integrations::{
 use crate::openrtb::ToExt;
 #[cfg(test)]
 use crate::openrtb::{
-    Banner, Device, Format, Geo, Imp, JsonField, OpenRtbRequest, Publisher, Regs, RegsExt, Site,
-    User, UserExt, regs_extension, request_extension, to_openrtb_i32, user_extension,
+    ApsUserExt, Banner, Device, Format, Geo, Imp, JsonField, OpenRtbRequest, Publisher, Regs,
+    RegsExt, Site, User, regs_extension, request_extension, to_openrtb_i32, to_openrtb_user_eids,
+    user_extension,
 };
 #[cfg(test)]
 use crate::outbound::{DEFAULT_BUFFERED_RESPONSE_BYTES, buffered, outbound_request};
@@ -1025,11 +1026,7 @@ impl ApsAuctionProvider {
             gdpr: Some(i32::from(consent.gdpr_applies)),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext
-                .gpp_sid
-                .as_ref()
-                .map(|ids| ids.iter().map(|id| i32::from(*id)).collect::<Vec<_>>())
-                .filter(|ids| !ids.is_empty()),
+            gpp_sid: ext.gpp_sid.clone().filter(|ids| !ids.is_empty()),
             ext: ext.to_ext().map(regs_extension),
             ..Default::default()
         })
@@ -1142,16 +1139,17 @@ impl ApsAuctionProvider {
 
         let consent = request.user.consent.as_ref();
         let raw_tc = consent.and_then(|value| value.raw_tc_string.clone());
+        let eids = to_openrtb_user_eids(request.user.eids.as_deref());
         let user = Some(User {
             id: request.user.id.clone(),
             consent: raw_tc.clone(),
-            ext: UserExt {
+            ext: ApsUserExt {
                 consent: raw_tc,
-                consented_providers_settings: None,
-                eids: request.user.eids.clone(),
+                eids: eids.clone(),
             }
             .to_ext()
             .map(user_extension),
+            eids,
             ..Default::default()
         });
 
@@ -1166,16 +1164,24 @@ impl ApsAuctionProvider {
                 geo: device.geo.as_ref().map(|geo| Geo {
                     country: Some(geo.country.clone()),
                     other: [
-                        ("type", Some(Json::from(2))),
-                        ("city", Some(Json::String(geo.city.clone()))),
-                        ("region", geo.region.clone().map(Json::String)),
+                        ("type", Some(serde_json::json!(2))),
+                        (
+                            "city",
+                            geo.city.as_ref().map(|city| serde_json::json!(city)),
+                        ),
+                        (
+                            "region",
+                            geo.region.as_ref().map(|region| serde_json::json!(region)),
+                        ),
                         (
                             "metro",
-                            (geo.metro_code > 0).then(|| Json::String(geo.metro_code.to_string())),
+                            geo.metro_code
+                                .filter(|code| *code > 0)
+                                .map(|code| serde_json::json!(code.to_string())),
                         ),
                     ]
                     .into_iter()
-                    .filter_map(|(key, value)| value.map(|value| (key.to_string(), value)))
+                    .filter_map(|(name, value)| value.map(|value| (name.to_owned(), value)))
                     .collect(),
                     ..Default::default()
                 }),
@@ -1954,6 +1960,8 @@ pub fn register(
             providers: BTreeMap::from([(
                 "aps".parse().expect("should parse APS provider ID"),
                 ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "aps".to_string(),
                     endpoint: default_endpoint(),
@@ -1996,7 +2004,9 @@ pub fn register_providers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auction::test_support::canonical_parity_auction_request;
+    use crate::auction::test_support::{
+        aps_user_eids, assert_no_user_eids, canonical_parity_auction_request,
+    };
     use crate::auction::types::{
         AdFormat, AdSlot, AuctionContext, AuctionRequest, BidStatus, PublisherInfo, UserInfo,
     };
@@ -2401,7 +2411,7 @@ mod tests {
         assert_eq!(serialized["user"]["consent"], "fictional-tcf");
         assert_eq!(serialized["user"]["ext"]["consent"], "fictional-tcf");
         assert_eq!(
-            serialized["user"]["ext"]["eids"][0]["source"],
+            aps_user_eids(&serialized, "aps")[0]["source"],
             "identity.example"
         );
         assert_eq!(serialized["regs"]["gdpr"], 1);
@@ -2422,9 +2432,69 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(&openrtb).expect("should serialize APS request"),
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}],"w":300,"h":250,"topframe":0},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"account":"example-account-id","sdk":{"source":"prebid","version":"2.2.0"}}}"#.parse::<Json>().expect("should parse pinned APS fixture"),
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}],"w":300,"h":250,"topframe":0},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"account":"example-account-id","sdk":{"source":"prebid","version":"2.2.0"}}}"#.parse::<serde_json::Value>().expect("should parse current complete request fixture"),
             "should preserve the complete APS wire shape without a signing extension"
         );
+    }
+
+    #[test]
+    fn builds_aps_partial_geo_without_missing_detail() {
+        let provider = ApsAuctionProvider::new(config());
+        let mut auction_request = canonical_parity_auction_request();
+        auction_request
+            .device
+            .as_mut()
+            .expect("should have device")
+            .geo = Some(crate::platform::GeoInfo::country_region(
+            "US",
+            Some("CA".to_owned()),
+        ));
+        let settings = create_test_settings();
+        let services = noop_services();
+        let downstream = http::Request::builder()
+            .uri("https://publisher.example/auction")
+            .body(EdgeBody::empty())
+            .expect("should build request");
+        let context = AuctionContext {
+            settings: &settings,
+            request: &downstream,
+            timeout_ms: 321,
+            provider_responses: None,
+            services: &services,
+        };
+        let serialized =
+            serde_json::to_value(provider.build_openrtb_request(&auction_request, &context))
+                .expect("should serialize APS request");
+        assert_eq!(
+            serialized["device"]["geo"],
+            json!({"country": "US", "region": "CA", "type": 2}),
+            "should export only the supplied US country and CA region to APS without inventing Geo detail"
+        );
+    }
+
+    #[test]
+    fn aps_request_omits_eids_when_none() {
+        let provider = ApsAuctionProvider::new(config());
+        let mut auction_request = canonical_parity_auction_request();
+        auction_request.user.eids = None;
+        let settings = create_test_settings();
+        let services = noop_services();
+        let downstream = http::Request::builder()
+            .uri("https://publisher.example/auction")
+            .body(EdgeBody::empty())
+            .expect("should build downstream request");
+        let context = AuctionContext {
+            settings: &settings,
+            request: &downstream,
+            timeout_ms: 321,
+            provider_responses: None,
+            services: &services,
+        };
+
+        let openrtb = provider.build_openrtb_request(&auction_request, &context);
+
+        let serialized = serde_json::to_value(&openrtb).expect("should serialize request");
+        assert_no_user_eids(&serialized, "aps without EIDs");
     }
 
     #[test]
@@ -3219,6 +3289,8 @@ mod tests {
             providers: BTreeMap::from([(
                 "aps".parse().expect("should parse APS provider ID"),
                 ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "aps".to_string(),
                     endpoint: default_endpoint(),

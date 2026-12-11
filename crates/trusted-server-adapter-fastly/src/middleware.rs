@@ -27,7 +27,7 @@ use trusted_server_core::constants::{
 };
 use trusted_server_core::edge_app::synthesized_response_headers;
 use trusted_server_core::error::{handler_error_response, http_error};
-use trusted_server_core::geo::GeoInfo;
+use trusted_server_core::geo::{GeoInfo, remove_geo_detail_headers};
 use trusted_server_core::response_privacy::{
     apply_response_headers_with_cache_privacy, warn_skipped_operator_response_headers,
 };
@@ -80,6 +80,11 @@ impl FinalizeResponseMiddleware {
 #[async_trait(?Send)]
 impl Middleware for FinalizeResponseMiddleware {
     async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        let creative_error_privacy =
+            trusted_server_core::response_privacy::CreativeProxyErrorPrivacy::for_request(
+                ctx.method(),
+                ctx.uri(),
+            );
         let request_geo = ctx.extensions().get::<RequestGeo>().cloned();
 
         let mut response = match next.run(ctx).await {
@@ -87,6 +92,7 @@ impl Middleware for FinalizeResponseMiddleware {
             Err(error) => handler_error_response(error)?,
         };
 
+        creative_error_privacy.apply(&mut response);
         let geo =
             resolve_geo_for_response(&response, request_geo.as_ref().and_then(RequestGeo::geo));
         apply_finalize_headers(&self.settings, geo, &mut response);
@@ -201,6 +207,7 @@ pub(crate) fn apply_finalize_headers(
     if let Some(geo) = geo_info {
         geo.set_response_headers(response);
     } else {
+        remove_geo_detail_headers(response.headers_mut());
         response.headers_mut().insert(
             HEADER_X_GEO_INFO_AVAILABLE,
             HeaderValue::from_static("false"),
@@ -210,11 +217,13 @@ pub(crate) fn apply_finalize_headers(
     apply_git_version_header(response);
 
     apply_fastly_version_header(
-        std::env::var(ENV_FASTLY_SERVICE_VERSION).ok().as_deref(),
+        trusted_server_core::runtime_env!(ENV_FASTLY_SERVICE_VERSION)
+            .ok()
+            .as_deref(),
         response,
     );
 
-    if std::env::var(ENV_FASTLY_IS_STAGING).as_deref() == Ok("1") {
+    if trusted_server_core::runtime_env!(ENV_FASTLY_IS_STAGING).as_deref() == Ok("1") {
         response
             .headers_mut()
             .insert(HEADER_X_TS_ENV, HeaderValue::from_static("staging"));
@@ -304,7 +313,7 @@ pub(crate) fn per_request_synthesized_headers(
 
     SynthesizedResponseHeaders::new(fields).unwrap_or_else(|error| {
         log::warn!("Keeping only the version headers in the synthesized response headers: {error}");
-        let service_version = std::env::var(ENV_FASTLY_SERVICE_VERSION).ok();
+        let service_version = trusted_server_core::runtime_env!(ENV_FASTLY_SERVICE_VERSION).ok();
         SynthesizedResponseHeaders::new(version_synthesized_headers(service_version.as_deref()))
             .unwrap_or_else(|error| {
                 log::warn!("Synthesizing no response headers: {error}");
@@ -479,6 +488,21 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("false"),
             "should set X-Geo-Info-Available: false when no geo info is available"
+        );
+    }
+
+    #[test]
+    fn strips_origin_geo_detail_when_no_geo_info() {
+        let settings = settings_with_response_headers(vec![]);
+        let mut response =
+            response_with_headers(&[("x-geo-country", "FR"), ("x-geo-city", "Example City")]);
+
+        apply_finalize_headers(&settings, None, &mut response);
+
+        assert!(
+            response.headers().get("x-geo-country").is_none()
+                && response.headers().get("x-geo-city").is_none(),
+            "should not keep the origin's location when the request has no geo"
         );
     }
 
@@ -981,12 +1005,14 @@ mod tests {
 
     fn sample_geo(city: &str) -> GeoInfo {
         GeoInfo {
-            city: city.to_owned(),
+            city: Some(city.to_owned()),
             country: "US".to_owned(),
-            continent: "NorthAmerica".to_owned(),
-            latitude: 37.7749,
-            longitude: -122.4194,
-            metro_code: 807,
+            continent: Some("NorthAmerica".to_owned()),
+            coordinates: Some(trusted_server_core::platform::GeoCoordinates {
+                latitude: 37.7749,
+                longitude: -122.4194,
+            }),
+            metro_code: Some(807),
             region: Some("CA".to_owned()),
             asn: None,
         }

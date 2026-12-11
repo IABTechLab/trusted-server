@@ -41,9 +41,13 @@
 //!   handling runs when either is on, as does TSJS injection on the
 //!   `POST /auction` path. With both off the
 //!   rewrite pass is skipped.
-//! - HTML fetched through `/first-party/proxy` always rewrites asset URLs and
-//!   wraps links unless `rewrite_clicks` is explicitly `false`
-//!   ([`AuctionConfig::rewrites_proxied_clicks`]).
+//! - HTML fetched through `/first-party/proxy` rewrites asset URLs and wraps
+//!   links unless `rewrite_clicks` is explicitly `false`
+//!   ([`AuctionConfig::rewrites_proxied_clicks`]). The pass runs only while
+//!   [`AuctionConfig::rewrite_creatives`] is on, which is also when that route
+//!   answers. Other proxy callers that do not stream, such as the Google Tag
+//!   Manager integration, follow the same switch and pass HTML and CSS through
+//!   unchanged while it is off.
 //! - The public [`rewrite_creative_html`] and [`rewrite_inline_creative_html`]
 //!   wrappers rewrite assets and links unconditionally.
 //!
@@ -1160,7 +1164,8 @@ pub fn rewrite_creative_html(settings: &Settings, markup: &str) -> String {
     )
 }
 
-/// Rewrite an HTML document proxied through `/first-party/proxy`.
+/// Rewrite an HTML document fetched by a non-streaming proxy request, such as
+/// `/first-party/proxy`.
 ///
 /// Same rewrite pass as [`rewrite_creative_html`], but bounded by the proxy's
 /// own [`MAX_REWRITABLE_BODY_SIZE`] rather than the per-creative auction cap:
@@ -1168,9 +1173,13 @@ pub fn rewrite_creative_html(settings: &Settings, markup: &str) -> String {
 /// 1 MiB. The creative runtime is always injected; its click guard acts only
 /// on links wrapped by this pass.
 ///
-/// Asset rewriting here is unconditional. Click wrapping follows an explicit
-/// `[auction] rewrite_clicks`; when that is unset, links keep being wrapped
-/// regardless of `rewrite_creatives`.
+/// Proxy finalization runs this pass only while
+/// `[auction] rewrite_creatives = true`, for `/first-party/proxy` and for other
+/// proxy callers that do not stream, such as the Google Tag Manager
+/// integration. Within the pass, asset rewriting is unconditional and click
+/// wrapping follows [`AuctionConfig::rewrites_proxied_clicks`].
+///
+/// [`AuctionConfig::rewrites_proxied_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_proxied_clicks
 #[must_use]
 pub fn rewrite_proxied_html(settings: &Settings, markup: &str) -> String {
     rewrite_creative_html_impl(
@@ -1580,13 +1589,16 @@ fn rewrite_creative_html_impl(
     rewritten
 }
 
-/// Stream processor for HTML fetched through `/first-party/proxy` that rewrites
-/// asset and click-through URLs to first-party endpoints.
+/// Buffering processor for HTML that a proxy request without streaming fetches,
+/// such as `/first-party/proxy`, that rewrites asset and click-through URLs to
+/// first-party endpoints.
 ///
 /// This processor buffers input chunks and processes the complete HTML document
 /// when the stream ends, using [`rewrite_proxied_html`] internally. Asset URLs are
 /// always proxied; links are wrapped unless `[auction] rewrite_clicks` is
-/// explicitly `false`.
+/// explicitly `false`. Proxy finalization runs this processor only while
+/// `[auction] rewrite_creatives = true`, for `/first-party/proxy` and for other
+/// callers, such as the Google Tag Manager integration.
 pub struct CreativeHtmlProcessor<'a> {
     settings: &'a Settings,
     buffer: Vec<u8>,
@@ -1631,7 +1643,10 @@ impl StreamProcessor for CreativeHtmlProcessor<'_> {
 /// Stream processor for CSS that rewrites `url()` references to first-party proxy.
 ///
 /// This processor buffers input chunks and processes the complete CSS
-/// when the stream ends, using `rewrite_css_body` internally.
+/// when the stream ends, using `rewrite_css_body` internally. Proxy
+/// finalization runs it only while `[auction] rewrite_creatives = true`, for
+/// `/first-party/proxy` and for other callers that do not stream, such as the
+/// Google Tag Manager integration.
 pub struct CreativeCssProcessor<'a> {
     settings: &'a Settings,
     buffer: Vec<u8>,
