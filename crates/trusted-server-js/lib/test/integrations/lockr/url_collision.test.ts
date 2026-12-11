@@ -40,30 +40,6 @@ interface UrlCase {
 
 const corpus: UrlCase[] = fixture;
 
-// Rejected URLs that distinguish DOM normalization or give a pass-through control.
-// The raw classifier table also covers the other rejected URLs.
-const rejectedDomCases = new Set([
-  'Lockr SDK prefix host',
-  'Lockr identity lookalike',
-  'Permutive prefix host',
-  'already proxied GPT',
-  'relative SDK path',
-  'empty input',
-  'malformed URL',
-  'unrelated script',
-  'Lockr normalized userinfo lookalike',
-  'Permutive normalized lookalike',
-  'Lockr normalized host in path',
-  'Permutive normalized host in query',
-  'Lockr internal C0 control',
-  'Permutive internal C0 control',
-]);
-for (const name of rejectedDomCases) {
-  if (!corpus.some((row) => row.name === name)) {
-    throw new Error(`Missing SDK ownership fixture: ${name}`);
-  }
-}
-
 // Links are normalized apart from scripts, so keep every unowned, Lockr and Permutive row.
 const linkCases = corpus.filter(
   ({ owner }) => owner === null || owner === 'lockr' || owner === 'permutive'
@@ -137,8 +113,8 @@ describe.each(['normal order', 'Lockr first'])('SDK URL ownership with %s', (ord
   it.each(['property', 'native setAttribute'] as const)(
     'leaves scripts assigned through %s to their owners',
     (assignment) => {
+      // Every row: insertion normalizes the URL, and the raw table above skips that step.
       for (const row of corpus) {
-        if (!row.owner && !row.insertionOwner && !rejectedDomCases.has(row.name)) continue;
         const script = insertSdkElement('script', row.url, { assignment });
         expect(script.getAttribute('src'), `${assignment}: ${row.name}`).toBe(expectedSrc(row));
       }
