@@ -2256,12 +2256,11 @@ mod tests {
                 !consent_allows_server_side_auction(&ctx),
                 "{case}: should fail closed for auction"
             );
-            if gdpr {
-                assert!(
-                    !allows_eid_persistence(&ctx),
-                    "{case}: should fail closed for EIDs"
-                );
-            }
+            assert_eq!(
+                allows_eid_persistence(&ctx),
+                !gdpr,
+                "{case}: should gate EIDs only where the applicable sections mark GDPR"
+            );
             assert!(
                 !allows_ec_creation(&ctx),
                 "{case}: should fail closed for minting"

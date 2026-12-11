@@ -635,23 +635,24 @@ mod tests {
     async fn identify_rejects_missing_and_invalid_bearer_tokens() {
         let settings = create_test_settings();
         let kv = KvIdentityGraph::failing("missing_store");
-        let empty = PartnerRegistry::empty();
         let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
                 .expect("should build registry");
         let ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
 
-        for (case, token, registry) in [
-            ("missing", None, &empty),
-            ("invalid", Some("Bearer wrong-token"), &registry),
-        ] {
+        for (case, token) in [("missing", None), ("invalid", Some("Bearer wrong-token"))] {
             let mut req = local_identify_request("GET", None);
-            if let Some(token) = token {
-                req.headers_mut()
-                    .insert(header::AUTHORIZATION, HeaderValue::from_static(token));
+            match token {
+                Some(token) => {
+                    req.headers_mut()
+                        .insert(header::AUTHORIZATION, HeaderValue::from_static(token));
+                }
+                None => {
+                    req.headers_mut().remove(header::AUTHORIZATION);
+                }
             }
 
-            let response = handle_identify(&settings, &kv, registry, &req, &ec_context)
+            let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
                 .await
                 .expect("should construct unauthorized response");
 

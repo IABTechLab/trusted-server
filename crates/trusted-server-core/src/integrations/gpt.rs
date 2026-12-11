@@ -1183,7 +1183,7 @@ mod tests {
             let inserts = integration.head_inserts(&ctx);
             assert_eq!(
                 IntegrationHeadInjector::integration_id(integration.as_ref()),
-                GPT_INTEGRATION_ID,
+                "gpt",
                 "{case}: should advertise GPT as the head injector's registration ID"
             );
             assert_eq!(

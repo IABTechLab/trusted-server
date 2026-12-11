@@ -3832,8 +3832,8 @@ mod tests {
             let response = run_mirror_request_with_owner(
                 provider_found("ids.example.com"),
                 mirror,
-                navigation,
                 read_failed,
+                navigation,
                 gate,
             )
             .await;

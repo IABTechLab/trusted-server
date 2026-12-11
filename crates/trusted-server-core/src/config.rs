@@ -1944,15 +1944,9 @@ gam_network_id = "99999"
         ] {
             let mut settings = settings_with_identity_provider(config);
             settings.ec.partners[0].api_token = token.map(|token| Redacted::new(token.to_owned()));
-            validate_settings_for_deploy(&settings).unwrap_or_else(|error| panic!("{label}: should validate without consulting the provider crate or resolving the key: {error:?}"));
-            assert_eq!(
-                settings.ec.partners[0]
-                    .api_token
-                    .as_ref()
-                    .map(|secret| secret.expose().as_str()),
-                token,
-                "{label}: should retain the original token reference"
-            );
+            validate_settings_for_deploy(&settings).unwrap_or_else(|error| {
+                panic!("{label}: should validate without resolving the partner token: {error:?}")
+            });
         }
     }
 

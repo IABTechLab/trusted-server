@@ -2007,9 +2007,9 @@ mod tests {
             let mut settings = test_settings();
             let mut request = empty_request(Method::GET, "/article");
             let queue = TelemetryQueue::default();
+            request.extensions_mut().insert(queue.clone());
             if enabled {
                 settings.tinybird = crate::tinybird::tests::enabled_config();
-                request.extensions_mut().insert(queue.clone());
             }
             let state = build_state_from_settings(settings).expect("should build test state");
             let client = ScriptedHttpClient::forbidding();

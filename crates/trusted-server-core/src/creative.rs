@@ -2306,7 +2306,7 @@ mod tests {
             ("mismatched quotes", "background:url('/local/a.png\")"),
             (
                 "malformed token cannot fuse with the following declaration",
-                "a{background:url(\"https://cdn.example/a.png;b{background:url(\"https://cdn.example/c.png\")}",
+                "a{background:url(\"https://cdn.example/a.png);b{background:url(\"https://cdn.example/c.png\")}",
             ),
         ] {
             let out = rewrite_style_urls(&settings, css, &origin);
