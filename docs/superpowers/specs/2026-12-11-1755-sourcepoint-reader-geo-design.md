@@ -145,8 +145,8 @@ For dynamic requests, the handler builds the upstream query this way.
      gets no override, because `US-XX` turns off Sourcepoint's US rules
      entirely, while the US edge address still gets national `usnat`. That
      case logs at `debug` with reason `missing_region` or `invalid_region`,
-     since the Cloudflare adapter supplies no region and it would otherwise
-     warn on every US request.
+     since a Cloudflare zone without the visitor-location managed transform
+     supplies no region and it would otherwise warn on every US request.
 3. With a country, append `geoOverride=<CC>-<RR>` to the original query with
    `Url::query_pairs_mut`. The original pairs keep their order and encoding.
 4. With no country, or a failed lookup, append nothing and log
@@ -163,11 +163,21 @@ which is worse than today's answer from the POP address.
 
 **US readers without a region.** Sourcepoint returns `usnat` `applies: false`
 for `US-XX`, while TS treats that reader under strict US-state rules (#1705).
-The Cloudflare adapter never supplies a region, so this would hit every US
-reader there. TS therefore sends no override for a US reader without a usable
-region. Sourcepoint then applies the rules for the edge server's state, which
-may not be the reader's, but national `usnat` still applies. Reading
-Cloudflare's region into `GeoInfo` is a separate follow-up.
+TS therefore sends no override for a US reader without a usable region.
+Sourcepoint then applies the rules for the edge server's state, which may not
+be the reader's, but national `usnat` still applies.
+
+**Cloudflare region.** The Cloudflare adapter used to hard-code
+`region: None`, so every US reader there would have hit this case. It now
+reads `cf-region-code`, which Cloudflare adds with the zone's "Add visitor
+location headers" managed transform, the same source as the adapter's
+existing `cf-ipcity` and `cf-ipcontinent`. A value failing EdgeZero's
+`SubdivisionCode` syntax check is dropped, as on Fastly. This also gives TS's
+own US-state consent rules a region on Cloudflare: a reader in a listed state
+gets that state's rules, and a reader in an unlisted state is `NonRegulated`
+unless `all_states` is set, matching Fastly. Reading geo from EdgeZero's
+`ctx.geo()` (`cf.regionCode`) instead would need the Cloudflare app to bake
+the manifest and declare `direct_ingress = true`, which is out of scope.
 
 ### Cache policy
 

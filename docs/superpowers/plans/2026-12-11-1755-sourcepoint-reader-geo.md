@@ -170,8 +170,10 @@ rewritten_static_js: bool)` used at all three points, so the rule lives
     to `platform::test_support`.
   - Handler tests drop rows that no longer change the outcome.
 - Review follow-up: a US reader without a usable region gets no `geoOverride`
-  instead of `US-XX`, because `US-XX` turns off Sourcepoint's US rules and the
-  Cloudflare adapter never supplies a region. That case logs at `debug`. The
+  instead of `US-XX`, because `US-XX` turns off Sourcepoint's US rules. That
+  case logs at `debug`. The Cloudflare adapter now reads `cf-region-code`
+  into `GeoInfo.region`, so Cloudflare readers get a region when the zone's
+  visitor-location managed transform is on. The
   guide and spec now limit the `no-store, private` promise to responses
   relayed from Sourcepoint, and say TS never _adds_ `geoOverride` to static
   requests. The new test fixtures build JSON with `json!`.
@@ -226,6 +228,5 @@ configured for `docs/`.
 - Confirming with Sourcepoint that `geoOverride` is supported for proxied
   production traffic. This is tracked separately and doesn't block the PR.
 - Removing `X-Forwarded-For`.
-- Reading Cloudflare's region code into `GeoInfo`. The Cloudflare adapter
-  still reads only the `cf-ip*` headers, although EdgeZero's `ctx.geo()`
-  carries `cf.regionCode`.
+- Switching the Cloudflare adapter to EdgeZero's `ctx.geo()`. It needs the
+  baked manifest and a `direct_ingress = true` declaration.
