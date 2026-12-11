@@ -13,6 +13,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use edgezero_core::body::Body as EdgeBody;
 use edgezero_core::router::RouterService;
+use futures::executor::block_on;
 use http::{Request, StatusCode};
 use support_origin::{FixtureRequest, FixtureResponse, FixtureServer};
 use trusted_server_cli::commands::ec::{EcCommand, EidsArgs, ShowArgs, run};
@@ -404,8 +405,8 @@ fn both_commands_refuse_plaintext_remote_services() {
     }
 }
 
-#[tokio::test]
-async fn eids_renders_real_handler_cookies_and_escapes_terminal_controls() {
+#[test]
+fn eids_renders_real_handler_cookies_and_escapes_terminal_controls() {
     let encoded_fixture = base64::engine::general_purpose::STANDARD.encode(
         serde_json::json!([{
             "source": "example.com\u{1b}[2J\nsource",
@@ -428,7 +429,6 @@ async fn eids_renders_real_handler_cookies_and_escapes_terminal_controls() {
             r"example.com\u{001B}[2J\u{000A}source: uid\u{001B}[H\u{000A}forged (atype 1)",
         ),
     ] {
-        let runtime = tokio::runtime::Handle::current();
         let server = FixtureServer::start(move |request| {
             let mut settings = Settings::default();
             if let Some(name) = custom_name {
@@ -458,9 +458,7 @@ async fn eids_renders_real_handler_cookies_and_escapes_terminal_controls() {
             let router = app.mount(RouterService::builder()).build();
 
             // The fixture serves synchronously on its own loopback thread.
-            let response = runtime
-                .block_on(router.oneshot(request))
-                .expect("should dispatch admin EIDs");
+            let response = block_on(router.oneshot(request)).expect("should dispatch admin EIDs");
             assert_eq!(
                 response.status(),
                 StatusCode::OK,
@@ -482,11 +480,7 @@ async fn eids_renders_real_handler_cookies_and_escapes_terminal_controls() {
             args.shared_id_cookie = name.to_owned();
         }
 
-        // The synchronous CLI creates its own runtime when talking to the service.
-        let (outcome, rendered) =
-            tokio::task::spawn_blocking(move || run_to_string(EcCommand::Eids(args)))
-                .await
-                .expect("should finish the CLI operation");
+        let (outcome, rendered) = run_to_string(EcCommand::Eids(args));
 
         outcome
             .unwrap_or_else(|error| panic!("{case}: should inspect the fixture cookie: {error}"));
