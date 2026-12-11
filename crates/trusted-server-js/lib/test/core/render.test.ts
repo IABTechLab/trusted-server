@@ -154,4 +154,17 @@ describe('render', () => {
       })
     );
   });
+
+  it('finds a slot through the attribute fallback when its ID contains a backslash and a quote', async () => {
+    const { findSlot } = await import('../../src/core/render');
+    const id = 'slot\\"x';
+    const div = document.createElement('div');
+    div.id = id;
+    document.body.appendChild(div);
+    // Force the attribute-selector fallback, which runs when getElementById misses.
+    const byId = vi.spyOn(document, 'getElementById').mockReturnValue(null);
+
+    expect(findSlot(id)).toBe(div);
+    byId.mockRestore();
+  });
 });
