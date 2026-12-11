@@ -392,6 +392,168 @@ describe('GPP API capture', () => {
     expect(onConsent).toHaveBeenLastCalledWith(state);
   });
 
+  it('passes the CMP parsed sections through with a ready 1.1 reading', () => {
+    const parsedSections = {
+      usnat: [{ SaleOptOut: 1 }, { SubsectionType: 1, Gpc: false }],
+    };
+    const vendor = cmp({ ...ready('synthetic-gpp-opt-out'), parsedSections });
+    target.__gpp = vendor.api;
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-opt-out',
+      applicableSections: [7],
+      parsedSections,
+    });
+  });
+
+  it.each([
+    ['an array', [{ SaleOptOut: 1 }]],
+    ['a string', 'usnat'],
+    ['null', null],
+  ])('omits parsed sections that are %s', (_name, parsedSections) => {
+    const vendor = cmp({ ...ready(), parsedSections });
+    target.__gpp = vendor.api;
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-allow',
+      applicableSections: [7],
+    });
+  });
+
+  it('reports the string when reading parsed sections throws', () => {
+    const state = Object.defineProperty({ ...ready('synthetic-gpp-string') }, 'parsedSections', {
+      enumerable: true,
+      get() {
+        throw new Error('synthetic decoding failure');
+      },
+    });
+    target.__gpp = cmp(state).api;
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-string',
+      applicableSections: [7],
+    });
+  });
+
+  it('drops a reading superseded while its parsed sections are read', () => {
+    let listener: Callback | undefined;
+    let state: Record<string, unknown> = ready('synthetic-gpp-refused');
+    let nested = false;
+    const allowed = Object.defineProperty({ ...ready('synthetic-gpp-allowed') }, 'parsedSections', {
+      enumerable: true,
+      get() {
+        // The CMP records a newer choice while the older reading is read.
+        if (!nested) {
+          nested = true;
+          state = ready('synthetic-gpp-refused');
+          listener!({ eventName: 'sectionChange', listenerId: 1 }, true);
+        }
+        return {};
+      },
+    });
+    target.__gpp = (command, callback) => {
+      if (command === 'ping') callback(state, true);
+      else if (command === 'addEventListener') {
+        listener = callback;
+        callback({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+      }
+    };
+    capture.start();
+    state = allowed;
+    listener!({ eventName: 'sectionChange', listenerId: 1 }, true);
+
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-refused',
+      applicableSections: [7],
+    });
+    expect(onConsent.mock.calls.map(([consent]) => consent.gppString)).not.toContain(
+      'synthetic-gpp-allowed'
+    );
+  });
+
+  it('reads an existing accessor once at start when it will not be wrapped', () => {
+    const vendor = cmp(ready('synthetic-gpp-once'));
+    let reads = 0;
+    Object.defineProperty(target, '__gpp', {
+      configurable: true,
+      get() {
+        reads++;
+        return vendor.api;
+      },
+    });
+    capture.start();
+    expect(reads).toBe(1);
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-once',
+      applicableSections: [7],
+    });
+  });
+
+  it('reports the string when parsed sections fail validation', () => {
+    const revocable = Proxy.revocable([], {});
+    revocable.revoke();
+    target.__gpp = cmp({ ...ready('synthetic-gpp-string'), parsedSections: revocable.proxy }).api;
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-gpp-string',
+      applicableSections: [7],
+    });
+  });
+
+  it('starts without changing an inherited __gpp accessor that throws', () => {
+    const prototype = Object.getPrototypeOf(target) as object;
+    const inherited = Object.getOwnPropertyDescriptor(prototype, '__gpp');
+    Object.defineProperty(prototype, '__gpp', {
+      configurable: true,
+      get() {
+        throw new Error('synthetic unreadable inherited accessor');
+      },
+    });
+    try {
+      expect(() => capture.start()).not.toThrow();
+      expect(Object.getOwnPropertyDescriptor(target, '__gpp')).toBeUndefined();
+      expect(onUnavailable).not.toHaveBeenCalled();
+    } finally {
+      if (inherited) Object.defineProperty(prototype, '__gpp', inherited);
+      else delete (prototype as { __gpp?: unknown }).__gpp;
+    }
+  });
+
+  it('treats an unreadable __gpp accessor as no change, including on lifecycle events', () => {
+    target.__gpp = cmp(ready('synthetic-gpp-before')).api;
+    capture.start();
+    Object.defineProperty(target, '__gpp', {
+      configurable: true,
+      get() {
+        throw new Error('synthetic unreadable accessor');
+      },
+    });
+    expect(() => capture.discover(true)).not.toThrow();
+    expect(() => capture.refresh()).not.toThrow();
+    expect(() => document.dispatchEvent(new Event('DOMContentLoaded'))).not.toThrow();
+    expect(onUnavailable).not.toHaveBeenCalled();
+    expect(onConsent).toHaveBeenCalledOnce();
+  });
+
+  it('passes the CMP parsed sections through from API 1.0 getGPPData', () => {
+    const parsedSections = { usca: { SaleOptOut: 1 } };
+    target.__gpp = (command, callback) => {
+      if (command === 'ping') return { gppVersion: '1.0', cmpStatus: 'loaded' };
+      if (command === 'getGPPData') {
+        return { gppString: 'synthetic-legacy-gpp', applicableSections: [8], parsedSections };
+      }
+      if (command === 'addEventListener') {
+        callback({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+      }
+    };
+    capture.start();
+    expect(onConsent).toHaveBeenLastCalledWith({
+      gppString: 'synthetic-legacy-gpp',
+      applicableSections: [8],
+      parsedSections,
+    });
+  });
+
   it('discards an older ping callback after a newer decision event', () => {
     const pending: Callback[] = [];
     let listener: Callback | undefined;

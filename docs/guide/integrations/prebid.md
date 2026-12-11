@@ -148,6 +148,46 @@ and route IDs. The copy runs at load, on visibility changes, before each route
 report and, in auction mode, before each `requestBids`; in identity mode it
 also runs once per second.
 
+### GPP US opt-out
+
+TSJS reads the publisher's GPP CMP through one listener, which the EC route
+client also uses when an EC route is configured. A ready reading refuses
+identifiers when a governing US section (IDs 7 to 23) has `SaleOptOut`,
+`SharingOptOut` or `TargetedAdvertisingOptOut` set to opted out, a known-child
+consent entry set to no consent (`KnownChildSensitiveDataConsents`, or
+Tennessee's singular `KnownChildSensitiveDataConsent`), or an asserted GPC
+subsection. Governing sections are the positive `applicableSections` IDs.
+`[-1]` names none. An empty list, `[0]` or `[-1, 0]` checks every US section
+the CMP parsed. TSJS reads the CMP's `parsedSections` because it does not
+decode GPP strings, and decides when the ready reading arrives, so later edits
+to that object do not change the decision.
+
+After a refusal, `/auction` requests still run but carry no `eids`, and TSJS
+deletes the `ts-eids` cookie and stops writing it in both modes. The deletion
+happens when the CMP reports the refusal, not at the next auction.
+
+A later reading without a refusal lifts only the GPP block; `_pbjs_id_optout`
+still withholds EIDs. Otherwise the next auction sends any EIDs Prebid has, and
+TSJS writes the cookie again when that auction's bids come back or, in identity
+mode, on the next capture tick.
+
+If the CMP API disappears after a refusal, TSJS keeps that refusal until a GPP
+CMP reports a new ready reading.
+
+Without a GPP API or before the CMP's first ready reading, TSJS sends EIDs as
+before. Missing or malformed parsed data for a governing US section does not
+withhold EIDs by itself, but a refusal in any other governing section still
+does. The server still applies its own consent checks to everything it
+receives. This does not change what Prebid.js sends to client-side bidders.
+
+One case is not covered. If another script, such as the Sourcepoint
+integration, installed its `window.__gpp` accessor first, and the CMP then
+replaces its API without a page load event and without carrying over existing
+listeners, TSJS keeps the previous reading. It checks for a replacement at the
+next resource `load` or `DOMContentLoaded` event. With an EC route it also
+checks on visibility changes, when the page is restored from the back-forward
+cache, and, in identity mode, once per second while the page is visible.
+
 ## Configuration
 
 Prebid configuration has two independent owners:
@@ -1199,7 +1239,7 @@ not passed by this implementation.
 
 Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions:
 
-1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body.
+1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body, unless `_pbjs_id_optout` or a [GPP US opt-out](#gpp-us-opt-out) withholds them.
 2. **Server-side EIDs from the EC/KV identity graph** are resolved on the edge from the current EC ID.
 3. Trusted Server **merges and deduplicates** both sets before calling Prebid Server.
 4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request.
@@ -1219,7 +1259,7 @@ sequenceDiagram
     participant P as Prebid Server
 
     B->>B: User ID modules resolve EIDs
-    B->>T: POST /auction\n(adUnits + current-request eids)
+    B->>T: POST /auction\n(adUnits + current-request eids,\nomitted after a GPP US refusal)
     T->>K: Resolve EC-backed source-domain IDs
     K-->>T: KV-derived EIDs
     T->>T: Merge + dedupe client + KV EIDs

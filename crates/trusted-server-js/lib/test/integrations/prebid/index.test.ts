@@ -366,6 +366,8 @@ import {
   reservePublisherFirstImpressionFallback,
 } from '../../../src/core/first_impression';
 import { log } from '../../../src/core/log';
+import type { GppApi, GppWindow } from '../../../src/shared/gpp_capture';
+import { cmp, ready } from '../../helpers/gpp_cmp';
 import type { TsjsApi } from '../../../src/core/types';
 import { GptDiagnosticsObserver } from '../../../src/integrations/gpt_diagnostics/observer';
 import { GptDiagnosticsStore } from '../../../src/integrations/gpt_diagnostics/store';
@@ -2991,6 +2993,203 @@ describe('prebid/installPrebidNpm', () => {
 
       expect(bidsA[0].requestId).toBe('bid-a');
       expect(bidsB[0].requestId).toBe('bid-b');
+    });
+  });
+
+  describe('GPP US refusal', () => {
+    const gppWindow = window as GppWindow;
+    const syntheticEid = {
+      source: 'sharedid.org',
+      uids: [{ id: 'synthetic-shared-id', atype: 1 }],
+    };
+    const bidRequest = {
+      adUnitCode: 'div-gpt-1',
+      bidder: 'trustedServer',
+      mediaTypes: { banner: { sizes: [[300, 250]] } },
+      params: {},
+    };
+    const usnat = (overrides: Record<string, unknown> = {}) => [
+      {
+        Version: 2,
+        SaleOptOut: 2,
+        SharingOptOut: 2,
+        TargetedAdvertisingOptOut: 2,
+        KnownChildSensitiveDataConsents: [0, 0, 0],
+        ...overrides,
+      },
+      { SubsectionType: 1, Gpc: false },
+    ];
+    const refused = {
+      usnat: usnat({ SaleOptOut: 1, SharingOptOut: 1, TargetedAdvertisingOptOut: 1 }),
+    };
+    const gppReading = (
+      parsedSections: Record<string, unknown>,
+      applicableSections = [7],
+      gppString = 'synthetic-gpp'
+    ) => ({ ...ready(gppString, applicableSections), parsedSections });
+
+    function hasEidsCookie(): boolean {
+      return document.cookie.split('; ').some((part) => part.startsWith('ts-eids='));
+    }
+
+    function install(): { pbjs: ReturnType<typeof installPrebidNpm>; spec: TestAdapterSpec } {
+      const pbjs = installPrebidNpm();
+      return { pbjs, spec: mockRegisterBidAdapter.mock.calls[0][2] as TestAdapterSpec };
+    }
+
+    function build(spec: TestAdapterSpec) {
+      const request = spec.buildRequests([bidRequest]);
+      return { request, payload: JSON.parse(request.data as unknown as string) };
+    }
+
+    beforeEach(() => {
+      delete gppWindow.__gpp;
+      mockGetUserIdsAsEids.mockReturnValue([syntheticEid]);
+    });
+
+    afterEach(() => {
+      delete gppWindow.__gpp;
+      document.cookie = 'ts-eids=; Path=/; Max-Age=0';
+    });
+
+    it('runs the auction without EIDs and drops ts-eids after an applicable refusal', () => {
+      document.cookie = 'ts-eids=synthetic-stale; Path=/';
+      gppWindow.__gpp = cmp(gppReading(refused)).api;
+      const { spec } = install();
+
+      const { request, payload } = build(spec);
+
+      expect(request.method).toBe('POST');
+      expect(request.url).toBe('/auction');
+      expect(payload.adUnits.map((unit: { code: string }) => unit.code)).toEqual(['div-gpt-1']);
+      expect(payload).not.toHaveProperty('eids');
+      expect(hasEidsCookie()).toBe(false);
+    });
+
+    it('sends EIDs when the applicable section has no refusal', () => {
+      gppWindow.__gpp = cmp(gppReading({ usnat: usnat() })).api;
+      const { spec } = install();
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+    });
+
+    it('follows a refusal saved on the page before the next auction', () => {
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      const vendor = cmp(gppReading({ usnat: usnat() }));
+      gppWindow.__gpp = vendor.api;
+      const { pbjs, spec } = install();
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie()).toBe(true);
+
+      vendor.change(gppReading(refused, [7], 'synthetic-gpp-refused'));
+      expect(hasEidsCookie(), 'the refusal withdraws ts-eids before any auction').toBe(false);
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie(), 'bidsBackHandler does not rewrite ts-eids').toBe(false);
+    });
+
+    it('sends EIDs and rewrites ts-eids after a later reading without a refusal', () => {
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      const vendor = cmp(gppReading(refused));
+      gppWindow.__gpp = vendor.api;
+      const { pbjs, spec } = install();
+      expect(build(spec).payload).not.toHaveProperty('eids');
+
+      vendor.change(gppReading({ usnat: usnat() }, [7], 'synthetic-gpp-allowed'));
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie()).toBe(true);
+    });
+
+    it('keeps a ready refusal while the CMP edits its parsed sections', () => {
+      const parsedSections = { usnat: usnat({ SaleOptOut: 1 }) };
+      const vendor = cmp({ ...ready('synthetic-gpp'), parsedSections });
+      gppWindow.__gpp = vendor.api;
+      const { spec } = install();
+      expect(build(spec).payload).not.toHaveProperty('eids');
+
+      // A draft in the CMP UI reuses the handed-over object before it is ready.
+      (parsedSections.usnat[0] as Record<string, unknown>).SaleOptOut = 2;
+      vendor.change({ ...ready('synthetic-gpp'), signalStatus: 'not ready', parsedSections });
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+    });
+
+    it('installs and builds when a third-party __gpp accessor throws from the start', () => {
+      Object.defineProperty(gppWindow, '__gpp', {
+        configurable: true,
+        get() {
+          throw new Error('synthetic unreadable accessor');
+        },
+      });
+
+      const { spec } = install();
+
+      expect(spec).toBeDefined();
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+    });
+
+    it('keeps the last reading when a third-party __gpp accessor throws', () => {
+      gppWindow.__gpp = cmp(gppReading(refused)).api;
+      const { spec } = install();
+      Object.defineProperty(gppWindow, '__gpp', {
+        configurable: true,
+        get() {
+          throw new Error('synthetic unreadable accessor');
+        },
+      });
+
+      const { request, payload } = build(spec);
+
+      expect(request.url).toBe('/auction');
+      expect(payload).not.toHaveProperty('eids');
+    });
+
+    it('decides a synchronous first refusal before the CMP edits its parsed sections', () => {
+      document.cookie = 'ts-eids=synthetic-stale; Path=/';
+      const parsedSections = { usnat: usnat({ SaleOptOut: 1 }) };
+      const vendor = cmp({ ...ready('synthetic-gpp'), parsedSections });
+      gppWindow.__gpp = ((command, callback, parameter) => {
+        const result = vendor.api(command, callback, parameter);
+        // The CMP reuses the handed-over object for a draft once ping returns.
+        if (command === 'ping') (parsedSections.usnat[0] as Record<string, unknown>).SaleOptOut = 2;
+        return result;
+      }) as GppApi;
+      const { spec } = install();
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+      expect(hasEidsCookie()).toBe(false);
+    });
+
+    it('refuses through an applicable state section', () => {
+      gppWindow.__gpp = cmp(gppReading({ usca: { SaleOptOut: 2, SharingOptOut: 1 } }, [8])).api;
+      const { spec } = install();
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+    });
+
+    it.each([
+      ['a refusal in a section that does not apply', () => cmp(gppReading(refused, [8])).api],
+      ['[-1]', () => cmp(gppReading(refused, [-1])).api],
+      ['a CMP without parsed sections', () => cmp(ready('synthetic-gpp', [7])).api],
+      [
+        'a CMP that is not ready',
+        () => cmp({ ...gppReading(refused), signalStatus: 'not ready' }).api,
+      ],
+      ['no GPP API', () => undefined],
+    ])('keeps sending EIDs with %s', (_name, api) => {
+      const value = api();
+      if (value) gppWindow.__gpp = value;
+      const { spec } = install();
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
     });
   });
 

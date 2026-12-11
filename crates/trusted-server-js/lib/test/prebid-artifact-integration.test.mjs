@@ -413,9 +413,10 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
-    // The shim includes the CMP reporter for the SharedID consent hash.
-    // Keep it below 72 KB to catch accidental imports of the separate runtime.
-    expect(shimCode.length).toBeLessThan(72_000);
+    // The shim includes the CMP reporter for the SharedID consent hash and the
+    // GPP US refusal rule. Keep it below 74 KB to catch accidental imports of
+    // the separate runtime.
+    expect(shimCode.length).toBeLessThan(74_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
@@ -963,6 +964,104 @@ describe('active trace through real Prebid 10.26 registered adapters', () => {
     },
     10000
   );
+});
+
+describe('GPP US refusal through the production artifacts', () => {
+  const nativeEid = { source: 'pubcid.org', uids: [{ id: 'synthetic-pubcid', atype: 1 }] };
+
+  // A synthetic GPP 1.1 CMP holding one ready usnat reading. The publisher does
+  // not configure Prebid's GPP consent management, so only the shim reads it.
+  function installGppCmp(pageWindow, refused) {
+    const optOut = refused ? 1 : 2;
+    const state = {
+      gppVersion: '1.1',
+      cmpStatus: 'loaded',
+      signalStatus: 'ready',
+      gppString: 'DBABLA~synthetic',
+      applicableSections: [7],
+      parsedSections: {
+        usnat: [
+          {
+            Version: 2,
+            SaleOptOut: optOut,
+            SharingOptOut: optOut,
+            TargetedAdvertisingOptOut: optOut,
+            KnownChildSensitiveDataConsents: [0, 0, 0],
+          },
+          { SubsectionType: 1, Gpc: false },
+        ],
+      },
+    };
+    pageWindow.eval(`
+      (function () {
+        const state = ${JSON.stringify(state)};
+        window.__gpp = function (command, callback) {
+          if (command === 'ping') callback(state, true);
+          else if (command === 'addEventListener') {
+            callback({ eventName: 'listenerRegistered', listenerId: 1, data: true, pingData: state }, true);
+          } else callback(undefined, false);
+        };
+      })();
+    `);
+  }
+
+  async function auctionWithGpp(refused) {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      installGppCmp(pageWindow, refused);
+      pageWindow.pbjs.setConfig({
+        userSync: {
+          auctionDelay: 0,
+          syncEnabled: false,
+          userIds: [{ name: 'sharedId', value: { pubcid: 'synthetic-pubcid' } }],
+        },
+      });
+      pageWindow.eval(shimCode);
+      await requestBidsAndWait(pageWindow, {
+        adUnits: [
+          {
+            code: 'ad-slot-1',
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            bids: [{ bidder: 'trustedServer', params: {} }],
+          },
+        ],
+      });
+
+      const posted = auctionRequests(stubs);
+      expect(posted).toHaveLength(1);
+      const { resource, init, body } = posted[0];
+      const text =
+        init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
+      expect(pageWindow.pbjs.getUserIdsAsEids()).toEqual([nativeEid]);
+      expectNoUnexpectedNetworkActivity(stubs);
+      return {
+        payload: JSON.parse(text),
+        eidsCookie: pageWindow.document.cookie
+          .split('; ')
+          .some((part) => part.startsWith('ts-eids=')),
+      };
+    } finally {
+      dom.window.close();
+    }
+  }
+
+  it('posts /auction without EIDs or ts-eids after an applicable refusal', async () => {
+    const { payload, eidsCookie } = await auctionWithGpp(true);
+    expect(payload.adUnits.map((unit) => unit.code)).toEqual(['ad-slot-1']);
+    expect(payload).not.toHaveProperty('eids');
+    expect(eidsCookie).toBe(false);
+  }, 60_000);
+
+  it('posts /auction with the native EID when the applicable section allows it', async () => {
+    const { payload, eidsCookie } = await auctionWithGpp(false);
+    expect(payload.adUnits.map((unit) => unit.code)).toEqual(['ad-slot-1']);
+    expect(payload.eids).toEqual([nativeEid]);
+    expect(eidsCookie).toBe(true);
+  }, 60_000);
 });
 
 describe('identity-only mode through the production Prebid bidder consumer', () => {

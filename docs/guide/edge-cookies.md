@@ -173,6 +173,8 @@ Explicit `eids` in an `/auction` body also conditionally fill missing partner UI
 
 These Prebid EID writes follow the same consent rule as bidstream EID forwarding: when a TCF signal is present, Purpose 1 (store/access device) and Purpose 4 (personalized ads) must both be consented, and when GDPR applies without a TCF signal the writes are withheld. A user who consents to Purpose 1 but not Purpose 4 keeps their EC, but no EIDs from the request are persisted.
 
+After a GPP US opt-out, the browser also withholds Prebid EIDs from two places: the `ts-eids` cookie and the `/auction` request body. When the publisher's GPP CMP reports a sale, sharing or targeted-advertising opt-out in an applicable US section, TSJS deletes `ts-eids`, stops writing it, and sends `/auction` requests without `eids`. It does not delete the SharedID cookie. See [GPP US opt-out](./integrations/prebid.md#gpp-us-opt-out) for the exact rule.
+
 ```mermaid
 sequenceDiagram
     participant Prebid as Prebid.js
@@ -183,10 +185,14 @@ sequenceDiagram
 
     Prebid->>Prebid: Auction completes
     Prebid->>TSJS: bidsBackHandler fires
-    TSJS->>Prebid: getUserIdsAsEids()
-    Prebid-->>TSJS: [{source, uids: [{id, atype}]}]
-    TSJS->>TSJS: Base64 encode full OpenRTB-style EID array<br/>[{source, uids:[{id, atype, ext?}]}]
-    TSJS->>B: document.cookie = "ts-eids=..."
+    alt _pbjs_id_optout or a GPP US refusal
+        TSJS->>B: Delete ts-eids, skip EID collection
+    else EIDs allowed
+        TSJS->>Prebid: getUserIdsAsEids()
+        Prebid-->>TSJS: [{source, uids: [{id, atype}]}]
+        TSJS->>TSJS: Base64 encode full OpenRTB-style EID array<br/>[{source, uids:[{id, atype, ext?}]}]
+        TSJS->>B: document.cookie = "ts-eids=..."
+    end
 
     Note over B,TS: Next page load
     B->>TS: Top-level document navigation
@@ -238,14 +244,14 @@ sequenceDiagram
     else Prebid sync seeds browser EIDs
         B->>B: Prebid User ID modules resolve IDs
         B->>TSJS: getUserIdsAsEids()
-        TSJS->>B: Write ts-eids cookie<br/>Base64 OpenRTB-style EIDs (size-capped)
+        TSJS->>B: Write ts-eids cookie<br/>Base64 OpenRTB-style EIDs (size-capped)<br/>skipped after a GPP US refusal
         B->>TS: Next eligible request with ts-eids
         TS->>KV: Add missing matched partner UIDs<br/>defer different stored values
     end
 
     Note over B,TS: Prebid-routed auction
     B->>B: getUserIdsAsEids() for current auction
-    B->>TS: POST /auction<br/>adUnits + eids[] + ts-ec cookie
+    B->>TS: POST /auction<br/>adUnits + eids[] + ts-ec cookie<br/>eids[] omitted after a GPP US refusal
     TS->>KV: Resolve EC-backed source-domain IDs
     KV-->>TS: Stored partner UIDs
     TS->>KV: Conditionally save explicit request eids[] to the live record<br/>TCF Purpose 1 + 4 under GDPR; no cookie-only persistence

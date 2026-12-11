@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import contract from '../../fixtures/ec-route-contract.json';
+import { cmp as gppCmp, ready } from '../../helpers/gpp_cmp';
+import { GppConsentCapture, type GppWindow } from '../../../src/shared/gpp_capture';
 
 const page = window as unknown as Record<string, unknown>;
 const mirrorName = '__Host-ts-eids-mirror';
@@ -615,5 +617,117 @@ describe('SharedID opt-out through the Prebid integration', () => {
     localStorage.setItem('_pubcid_optout', '1');
     wrapped.requestBids({});
     expect(lastAuctionEids()).toEqual([routeId]);
+  });
+});
+
+describe('GPP US refusal through the Prebid integration', () => {
+  const nativeId = { source: 'sharedid.org', uids: [{ id: 'synthetic-native-id', atype: 1 }] };
+  const usnat = (refused: boolean) => [
+    {
+      Version: 2,
+      SaleOptOut: refused ? 1 : 2,
+      SharingOptOut: refused ? 1 : 2,
+      TargetedAdvertisingOptOut: refused ? 1 : 2,
+      KnownChildSensitiveDataConsents: [0, 0, 0],
+    },
+    { SubsectionType: 1, Gpc: false },
+  ];
+  const reading = (gppString: string, refused: boolean) => ({
+    ...ready(gppString),
+    parsedSections: { usnat: usnat(refused) },
+  });
+
+  it('shares one late CMP reading between the EC route report and the auction', async () => {
+    prebid.getUserIdsAsEids.mockReturnValue([nativeId] as never);
+    await install({ mode: 'auction', ecRoute: '/_ts/api/v1/ec' });
+    const spec = prebid.registerBidAdapter.mock.calls[0][2] as {
+      buildRequests: (bids: unknown[]) => { data: string };
+    };
+    const build = () => JSON.parse(spec.buildRequests([{ adUnitCode: 'slot', bidder: 'x' }]).data);
+    expect(build().eids).toEqual([nativeId]);
+
+    page.__gpp = gppCmp(reading('synthetic-late-refusal', true)).api;
+
+    expect(calls.map((call) => JSON.parse(call.body).gppString)).toEqual([
+      'synthetic-late-refusal',
+    ]);
+    expect(build()).not.toHaveProperty('eids');
+  });
+
+  it.each([
+    [false, true],
+    [true, false],
+  ])('writes identity-mode ts-eids only without a refusal (refused: %s)', async (refused, kept) => {
+    prebid.getUserIdsAsEids.mockReturnValue([nativeId] as never);
+    document.cookie = 'ts-eids=synthetic-stale; Path=/; Secure';
+    page.__gpp = gppCmp(reading('synthetic-gpp', refused)).api;
+    await install({ mode: 'identity' });
+    vi.advanceTimersByTime(1000);
+
+    const value = cookieValue('ts-eids');
+    if (kept) expect(JSON.parse(atob(value!))).toEqual([nativeId]);
+    else expect(value).toBeUndefined();
+  });
+
+  it('reports every synchronous startup reading to the EC route in order', async () => {
+    let state = reading('synthetic-gpp-first', false);
+    page.__gpp = ((command: string, callback: (data: unknown, success?: boolean) => void) => {
+      if (command === 'ping') callback(state, true);
+      else if (command === 'addEventListener') {
+        callback({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
+        state = reading('synthetic-gpp-second', true);
+        callback({ eventName: 'sectionChange', listenerId: 1 }, true);
+      }
+    }) as unknown;
+    await install({ mode: 'auction', ecRoute: '/_ts/api/v1/ec' });
+
+    const posted: string[] = [];
+    for (let i = 0; i < 5 && calls.length > 0; i++) {
+      for (const call of calls.splice(0)) {
+        posted.push(JSON.parse(call.body).gppString);
+        call.resolve(Response.json({ v: 1, eids: [] }));
+      }
+      await settle();
+    }
+    expect(posted).toEqual(['synthetic-gpp-first', 'synthetic-gpp-second']);
+  });
+
+  it('keeps TCF-first reporting when both CMPs are replaced behind another capture', async () => {
+    // A TCF API that answers its subscription at once, as a loaded CMP does.
+    const tcfAnswering = (data: Record<string, unknown>) =>
+      vi.fn((command: string, _version: number, callback: TcfCallback) => {
+        if (command === 'addEventListener') callback({ ...data, listenerId: 1 }, true);
+      });
+    const withdrawn = {
+      ...granted,
+      tcString: 'CPw.AA',
+      purpose: { consents: { 1: false, 4: false } },
+    };
+    page.__tcfapi = tcfAnswering(granted);
+    page.__gpp = gppCmp(reading('synthetic-gpp-first', false)).api;
+    const foreign = new GppConsentCapture(window as GppWindow, vi.fn(), vi.fn());
+    foreign.start();
+    try {
+      await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });
+      for (let i = 0; i < 5 && calls.length > 0; i++) {
+        for (const call of calls.splice(0)) call.resolve(Response.json({ v: 1, eids: [] }));
+        await settle();
+      }
+
+      page.__tcfapi = tcfAnswering(withdrawn);
+      page.__gpp = gppCmp(reading('synthetic-gpp-second', false)).api;
+      vi.advanceTimersByTime(1000);
+
+      const posted = calls.map((call) => JSON.parse(call.body));
+      expect(posted.length).toBeGreaterThan(0);
+      expect(posted[0].tcString).toBe('CPw.AA');
+      expect(
+        posted.some(
+          (body) => body.gppString === 'synthetic-gpp-second' && body.tcString === 'CPa.AA'
+        )
+      ).toBe(false);
+    } finally {
+      foreign.stop();
+    }
   });
 });
