@@ -14,6 +14,7 @@ describe('core/index', () => {
 
   afterEach(() => {
     global.fetch = ORIGINAL_FETCH;
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for('trusted-server.logLevel')];
   });
 
   it('initializes the publisher API on a page without edge-injected state', async () => {
@@ -23,6 +24,11 @@ describe('core/index', () => {
 
     expect(api.version).toEqual(expect.any(String));
     expect(Array.isArray(api.que)).toBe(true);
+    // With nothing queued before load, a push must still run at once.
+    const immediate = vi.fn();
+    api.que.push(immediate);
+    expect(immediate).toHaveBeenCalledTimes(1);
+    expect(immediate.mock.instances[0]).toBe(api);
     expect(api.adSlots).toEqual([]);
     expect(api.bids).toEqual({});
     expect(api.requestAds).toBe(requestAds);

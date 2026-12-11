@@ -58,6 +58,16 @@ const rejectedDomCases = new Set([
   'Lockr internal C0 control',
   'Permutive internal C0 control',
 ]);
+for (const name of rejectedDomCases) {
+  if (!corpus.some((row) => row.name === name)) {
+    throw new Error(`Missing SDK ownership fixture: ${name}`);
+  }
+}
+
+// Links are normalized apart from scripts, so keep every unowned, Lockr and Permutive row.
+const linkCases = corpus.filter(
+  ({ owner }) => owner === null || owner === 'lockr' || owner === 'permutive'
+);
 
 function resetGuards(): void {
   resetGptGuard();
@@ -136,20 +146,10 @@ describe.each(['normal order', 'Lockr first'])('SDK URL ownership with %s', (ord
   );
 
   it('preserves owners when inserting script preload and prefetch links', async () => {
-    const representatives = [
-      'Lockr aim SDK',
-      'Lockr identity SDK',
-      'Permutive CDN SDK',
-      'Lockr shorthand scheme',
-      'Lockr leading NUL differs in HTML and URL properties',
-      'Lockr SDK prefix host',
-      'unrelated script',
-    ];
     const observed: { link: HTMLLinkElement; label: string; expected: string }[] = [];
     try {
-      for (const name of representatives) {
-        const row = corpus.find((candidate) => candidate.name === name);
-        if (!row) throw new Error(`Missing SDK ownership fixture: ${name}`);
+      for (const row of linkCases) {
+        const { name } = row;
         for (const rel of ['preload', 'prefetch']) {
           for (const method of ['appendChild', 'insertBefore null'] as const) {
             const link = insertSdkElement('link', row.url, {
