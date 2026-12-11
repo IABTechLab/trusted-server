@@ -1352,19 +1352,23 @@ For each provider with a `Found` outcome and each source in its response:
 - `NoMatch` records one hour of per-provider retry memory in `retry_after`;
   failures (request-build, transport, HTTP and parse errors) and timeouts
   record five minutes. This includes an empty validated result classified as
-  `NoMatch`. Five minutes allows recovery from transient failures, while an
-  hour reduces repeated anonymous misses at the cost of slower discovery of
-  a newly available ID. Both collection phases persist this state. These
-  outcomes do not clear stored IDs themselves. Retry memory, including stored
-  deadlines, is discarded before any UIDs are trimmed under the row-size cap;
-  a full row may therefore lose backoff. Existing expiry pruning still applies.
-  A live deadline suppresses every source of that
-  provider, refreshes included; the provider becomes due again at expiry.
-  `Found` and fresh `OptedOut` clear its retry state. Skips neither create nor
-  renew it. Rows without the field default to empty state; older readers
-  ignore the field and discard it on rewrite, losing suppression on rollback.
-  #1488 is gated on #1547; the optional hourly rate limit remains unlimited
-  by default.
+  `NoMatch`, and a lookup whose IDs are all for sources GDPR excludes. Five
+  minutes allows recovery from transient failures, while an hour reduces
+  repeated anonymous misses at the cost of slower discovery of a newly
+  available ID. Both collection phases persist this state. These outcomes do
+  not clear stored IDs themselves. Retry memory, including stored deadlines,
+  is discarded before any UIDs are trimmed under the row-size cap; a full row
+  may therefore lose backoff, and a row already over the cap is not rewritten
+  for retry memory alone. Existing expiry pruning still applies. A live
+  deadline suppresses every source of that provider, refreshes included; the
+  provider becomes due again at expiry. A successful lookup or generated
+  result and a fresh `OptedOut` clear its retry state. Cookie-only updates
+  preserve the deadline. When cookie IDs are kept alongside another source's
+  failed lookup, its miss or failure interval is still recorded, even if
+  those cookie IDs are later excluded. Skips neither create nor renew it.
+  Rows without the field default to empty state; older readers ignore the
+  field and discard it on rewrite, losing suppression on rollback. The
+  optional hourly rate limit remains unlimited by default.
 - `OptedOut` (a cookie or a vendor server's reply) clears every source the
   provider claims. Only an opt-out a vendor server reports (outcome
   `opted_out`) is recorded in the row's `opt_outs` map for 30 days: a cookie
