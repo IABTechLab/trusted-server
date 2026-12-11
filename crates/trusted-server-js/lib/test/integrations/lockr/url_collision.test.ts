@@ -29,6 +29,7 @@ import {
   resetDomInsertionDispatcherForTests,
 } from '../../../src/shared/dom_insertion_dispatcher';
 import fixture from '../../fixtures/sdk-url-ownership.json';
+import { insertSdkElement } from '../../helpers/sdk_insertion';
 
 interface UrlCase {
   name: string;
@@ -38,7 +39,11 @@ interface UrlCase {
 }
 
 const corpus: UrlCase[] = fixture;
-const nativeSetAttribute = Element.prototype.setAttribute;
+
+// Links are normalized apart from scripts, so keep every unowned, Lockr and Permutive row.
+const linkCases = corpus.filter(
+  ({ owner }) => owner === null || owner === 'lockr' || owner === 'permutive'
+);
 
 function resetGuards(): void {
   resetGptGuard();
@@ -91,59 +96,58 @@ describe.each(['normal order', 'Lockr first'])('SDK URL ownership with %s', (ord
 
   afterEach(resetGuards);
 
-  it('installs all six guards', () => {
-    expect(
-      dispatcherState()
-        .orderedHandlers.map(({ id }) => id)
-        .sort()
-    ).toEqual(['datadome', 'google_tag_manager', 'gpt', 'lockr', 'permutive', 'sourcepoint']);
+  it('finds only the expected raw claimant for each URL', () => {
+    for (const { name, url, owner } of corpus) {
+      const claimants = dispatcherState()
+        .orderedHandlers.filter((handler) => {
+          // Do not set src: GPT's assignment patch would hide its raw ownership.
+          const element = document.createElement('script');
+          return handler.handle({ element, kind: 'script', url });
+        })
+        .map(({ id }) => id);
+
+      expect(claimants, name).toEqual(owner ? [owner] : []);
+    }
   });
 
-  it.each(corpus)('$name has only its expected raw claimant', ({ url, owner }) => {
-    const claimants = dispatcherState()
-      .orderedHandlers.filter((handler) => {
-        // Do not set src: GPT's assignment patch would hide its raw ownership.
-        const element = document.createElement('script');
-        return handler.handle({ element, kind: 'script', url });
-      })
-      .map(({ id }) => id);
-
-    expect(claimants).toEqual(owner ? [owner] : []);
-  });
-
-  describe.each(['script.src', 'native setAttribute'])('insertion through %s', (mode) => {
-    it.each(corpus)('leaves $name to its owner', (row) => {
-      const script = document.createElement('script');
-      if (mode === 'script.src') {
-        script.src = row.url;
-      } else {
-        nativeSetAttribute.call(script, 'src', row.url);
+  it.each(['property', 'native setAttribute'] as const)(
+    'leaves scripts assigned through %s to their owners',
+    (assignment) => {
+      // Every row: insertion normalizes the URL, and the raw table above skips that step.
+      for (const row of corpus) {
+        const script = insertSdkElement('script', row.url, { assignment });
+        expect(script.getAttribute('src'), `${assignment}: ${row.name}`).toBe(expectedSrc(row));
       }
-      document.head.appendChild(script);
-      expect(script.getAttribute('src')).toBe(expectedSrc(row));
-      script.remove();
-    });
-  });
+    }
+  );
 
-  describe.each(['preload', 'prefetch'])('%s script links', (rel) => {
-    describe.each(['appendChild', 'insertBefore'])('through %s', (method) => {
-      const affectedCases = corpus.filter(
-        ({ owner }) => owner === null || owner === 'lockr' || owner === 'permutive'
-      );
-
-      it.each(affectedCases)('leaves $name to its owner', (row) => {
-        const link = document.createElement('link');
-        link.setAttribute('rel', rel);
-        link.setAttribute('as', 'script');
-        link.href = row.url;
-        if (method === 'appendChild') {
-          document.head.appendChild(link);
-        } else {
-          document.head.insertBefore(link, null);
+  it('preserves owners when inserting script preload and prefetch links', async () => {
+    const observed: { link: HTMLLinkElement; label: string; expected: string }[] = [];
+    try {
+      for (const row of linkCases) {
+        const { name } = row;
+        for (const rel of ['preload', 'prefetch']) {
+          for (const method of ['appendChild', 'insertBefore null'] as const) {
+            const link = insertSdkElement('link', row.url, {
+              parent: document.head,
+              attributes: { rel, as: 'script' },
+              method,
+            });
+            const label = `${rel} / ${method}: ${name}`;
+            const expected = expectedSrc(row);
+            observed.push({ link, label, expected });
+            expect(link.getAttribute('href'), label).toBe(expected);
+          }
         }
-        expect(link.getAttribute('href')).toBe(expectedSrc(row));
-        link.remove();
-      });
-    });
+      }
+
+      // Let GPT's document observer see the attached links as well as the wrapper.
+      await Promise.resolve();
+      for (const { link, label, expected } of observed) {
+        expect(link.getAttribute('href'), `after observer: ${label}`).toBe(expected);
+      }
+    } finally {
+      for (const { link } of observed) link.remove();
+    }
   });
 });
