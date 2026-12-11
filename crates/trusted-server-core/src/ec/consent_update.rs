@@ -250,8 +250,8 @@ mod tests {
         serde_json::json!({ "gppString": GPP, "applicableSections": [7] })
     }
 
-    #[test]
-    fn consent_body_read_failures_preserve_the_shared_status_classification() {
+    #[tokio::test]
+    async fn consent_body_read_failures_preserve_the_shared_status_classification() {
         for case in body_read_failure_cases(MAX_CONSENT_UPDATE_BODY_BYTES) {
             let builder = Request::builder()
                 .method(Method::POST)
@@ -263,9 +263,9 @@ mod tests {
                 InboundOrigin::parse("https", "publisher.example", OriginSource::RuntimeUri)
                     .expect("should establish the fixture runtime origin"),
             ));
-            let response =
-                futures::executor::block_on(prepare_consent_update(&noop_services(), req))
-                    .expect_err("should reject the failing consent body before reconciliation");
+            let response = prepare_consent_update(&noop_services(), req)
+                .await
+                .expect_err("should reject the failing consent body before reconciliation");
             assert_eq!(
                 response.status(),
                 expectation.expected(),
@@ -426,26 +426,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_malformed_or_inconsistent_snapshots() {
-        for body in [
-            serde_json::json!({}),
-            serde_json::json!({"gppString": "invalid", "applicableSections": [7]}),
-            serde_json::json!({"gppString": null, "applicableSections": [7]}),
-            serde_json::json!({"gppString": GPP, "applicableSections": [-2]}),
-            serde_json::json!({"gppString": GPP, "applicableSections": [70000]}),
-            serde_json::json!({"gppString": GPP, "applicableSections": [7], "identity": "not-accepted"}),
+    async fn validates_snapshot_payload_and_section_count() {
+        for (case, body, allowed) in [
+            ("empty", serde_json::json!({}), false),
+            (
+                "malformed GPP",
+                serde_json::json!({"gppString": "invalid", "applicableSections": [7]}),
+                false,
+            ),
+            (
+                "sections without GPP",
+                serde_json::json!({"gppString": null, "applicableSections": [7]}),
+                false,
+            ),
+            (
+                "negative section ID",
+                serde_json::json!({"gppString": GPP, "applicableSections": [-2]}),
+                false,
+            ),
+            (
+                "section ID too large",
+                serde_json::json!({"gppString": GPP, "applicableSections": [70000]}),
+                false,
+            ),
+            (
+                "unknown field",
+                serde_json::json!({"gppString": GPP, "applicableSections": [7], "identity": "not-accepted"}),
+                false,
+            ),
+            (
+                "undecodable section",
+                serde_json::json!({"gppString": UNDECODABLE_SECTION_GPP, "applicableSections": [7]}),
+                false,
+            ),
+            (
+                "33 sections",
+                serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 33]}),
+                false,
+            ),
+            (
+                "32 sections",
+                serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 32]}),
+                true,
+            ),
         ] {
-            let response = prepare_consent_update(
+            let result = prepare_consent_update(
                 &noop_services(),
                 request(Method::POST, Some("https://publisher.example"), body),
             )
-            .await
-            .expect_err("should reject the snapshot");
-            assert_eq!(
-                response.status(),
-                StatusCode::BAD_REQUEST,
-                "should reject a malformed or inconsistent snapshot"
-            );
+            .await;
+            if allowed {
+                assert!(result.is_ok(), "{case}: should accept the snapshot");
+            } else {
+                let Err(error) = result else {
+                    panic!("{case}: should reject the snapshot");
+                };
+                assert_eq!(
+                    error.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{case}: should reject the snapshot"
+                );
+            }
         }
     }
 
@@ -708,55 +749,5 @@ mod tests {
                     .to_str()
                     .is_ok_and(|value| value.starts_with("ts-ec=") && value.contains("Max-Age=0")))
         );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn consent_update_rejects_a_gpp_string_whose_section_does_not_decode() {
-        // Arrange: the EC route rejects this exact snapshot.
-        let body =
-            serde_json::json!({"gppString": UNDECODABLE_SECTION_GPP, "applicableSections": [7]});
-
-        // Act
-        let result = prepare_consent_update(
-            &noop_services(),
-            request(Method::POST, Some("https://publisher.example"), body),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            result
-                .expect_err("should reject an undecodable section")
-                .status(),
-            StatusCode::BAD_REQUEST,
-            "should apply the EC route's every-section rule"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn consent_update_rejects_more_than_32_sections() {
-        // Arrange
-        let too_many = serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 33]});
-        let at_cap = serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 32]});
-
-        // Act
-        let rejected = prepare_consent_update(
-            &noop_services(),
-            request(Method::POST, Some("https://publisher.example"), too_many),
-        )
-        .await;
-        let accepted = prepare_consent_update(
-            &noop_services(),
-            request(Method::POST, Some("https://publisher.example"), at_cap),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            rejected.expect_err("should reject 33 sections").status(),
-            StatusCode::BAD_REQUEST,
-            "should apply the EC route's 32-section cap"
-        );
-        assert!(accepted.is_ok(), "should accept exactly 32 sections");
     }
 }

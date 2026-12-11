@@ -88,9 +88,9 @@ pub fn get_active_jwks(services: &RuntimeServices) -> Result<String, Report<Trus
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use ed25519_dalek::{Signer as _, Verifier as _};
     use error_stack::Report;
-    use jose_jwk::Key;
 
     use crate::platform::{
         PlatformConfigStore, PlatformError, StoreId, StoreName,
@@ -158,42 +158,38 @@ mod tests {
     }
 
     #[test]
-    fn key_pair_generates_valid_signing_key() {
+    fn published_jwk_matches_the_generated_signing_key() {
         let keypair = Keypair::generate();
+        let jwk = keypair.get_jwk("test-kid".to_owned());
+        let published = serde_json::to_value(jwk).expect("should serialize public JWK");
 
+        assert_eq!(
+            published["kid"], "test-kid",
+            "should publish the requested kid"
+        );
+        assert_eq!(published["alg"], "EdDSA", "should publish the algorithm");
+        assert_eq!(published["kty"], "OKP", "should publish an OKP key");
+        assert_eq!(
+            published["crv"], "Ed25519",
+            "should publish the Ed25519 curve"
+        );
+        assert!(
+            published.get("d").is_none(),
+            "should omit the private key component"
+        );
+
+        let public_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(published["x"].as_str().expect("should publish x as text"))
+            .expect("should decode the public key")
+            .try_into()
+            .expect("should publish a 32-byte Ed25519 public key");
+        let verifying_key =
+            VerifyingKey::from_bytes(&public_bytes).expect("should publish a valid Ed25519 key");
         let message = b"test message";
         let signature = keypair.signing_key.sign(message);
-
         assert!(
-            keypair.verifying_key.verify(message, &signature).is_ok(),
-            "should verify signature produced by generated key"
+            verifying_key.verify(message, &signature).is_ok(),
+            "should verify a signature made by the corresponding generated private key"
         );
-    }
-
-    #[test]
-    fn get_jwk_produces_correct_structure() {
-        let jwk = Keypair::generate().get_jwk("test-kid".to_owned());
-
-        assert_eq!(
-            jwk.prm.kid,
-            Some("test-kid".to_owned()),
-            "should set kid parameter"
-        );
-        assert_eq!(
-            jwk.prm.alg,
-            Some(jose_jwk::jose_jwa::Algorithm::Signing(
-                jose_jwk::jose_jwa::Signing::EdDsa
-            )),
-            "should set EdDSA algorithm"
-        );
-
-        match jwk.key {
-            Key::Okp(okp) => {
-                assert_eq!(okp.crv, OkpCurves::Ed25519, "should use Ed25519 curve");
-                assert_eq!(okp.x.len(), 32, "should be 32-byte Ed25519 public key");
-                assert!(okp.d.is_none(), "should have no private key component");
-            }
-            _ => panic!("should be OKP key type"),
-        }
     }
 }

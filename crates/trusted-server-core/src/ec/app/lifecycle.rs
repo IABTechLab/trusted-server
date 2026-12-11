@@ -504,7 +504,6 @@ mod tests {
     use crate::test_support::tests::create_test_settings;
     use edgezero_core::http::{HeaderValue, Request, header};
     use edgezero_core::ja4::{CapturedJa4, Ja4Source, Ja4Unavailable};
-    use futures::executor::block_on;
     use std::sync::Arc;
 
     #[test]
@@ -542,8 +541,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn core_expiries_cannot_keep_shared_cache_headers() {
+    #[tokio::test]
+    async fn core_expiries_cannot_keep_shared_cache_headers() {
         let mut settings = create_test_settings();
         crate::test_support::identity_conformance::configure_http_fixture(&mut settings);
         let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
@@ -580,13 +579,14 @@ mod tests {
                 value.parse().expect("should seed origin cache metadata"),
             );
         }
-        block_on(app.finalize(
+        app.finalize(
             &mut identity.context,
             None,
             &identity.sharedid,
             false,
             &mut response,
-        ));
+        )
+        .await;
         assert!(
             response.headers().contains_key(header::SET_COOKIE),
             "should emit a core mirror expiry"
@@ -623,8 +623,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ineligible_response_rejects_origin_identity_cookies_including_expiries() {
+    #[tokio::test]
+    async fn ineligible_response_rejects_origin_identity_cookies_including_expiries() {
         let mut settings = create_test_settings();
         crate::test_support::identity_conformance::configure_http_fixture(&mut settings);
         let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
@@ -658,13 +658,14 @@ mod tests {
                 .parse()
                 .expect("should build unrelated cookie"),
         );
-        block_on(app.finalize(
+        app.finalize(
             &mut EcContext::default(),
             None,
             &crate::ec::sharedid::SharedIdRequest::default(),
             false,
             &mut response,
-        ));
+        )
+        .await;
         let cookies: Vec<_> = response
             .headers()
             .get_all(header::SET_COOKIE)
@@ -677,8 +678,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn post_to_asset_path_retains_publisher_navigation() {
+    #[tokio::test]
+    async fn post_to_asset_path_retains_publisher_navigation() {
         let mut settings = create_test_settings();
         settings.proxy.asset_routes.push(ProxyAssetRoute::new(
             "/assets/",
@@ -698,7 +699,7 @@ mod tests {
                 .body(edgezero_core::body::Body::empty())
                 .expect("should build publisher request");
             let mut context = EcContext::default();
-            block_on(app.prepare_navigation(&mut context, &request, true));
+            app.prepare_navigation(&mut context, &request, true).await;
             assert_eq!(
                 context.has_navigation_permit(),
                 method == edgezero_core::http::Method::POST,
@@ -756,95 +757,64 @@ mod tests {
     }
 
     #[test]
-    fn read_request_refuses_a_trusted_ja4_that_contradicts_the_user_agent() {
-        for (user_agent, ja4) in [
-            (CHROME_USER_AGENT, PYTHON_JA4),
-            (FIREFOX_USER_AGENT, PYTHON_JA4),
-            (SAFARI_USER_AGENT, PYTHON_JA4),
-            (FIREFOX_USER_AGENT, CHROMIUM_JA4),
-            (SAFARI_USER_AGENT, CHROMIUM_JA4),
+    fn read_request_applies_ja4_to_both_browser_gates() {
+        let off = Ja4ContradictionExempt::Off;
+        let services = noop_services();
+        for (ua, ja4, allowed) in [
+            (CHROME_USER_AGENT, PYTHON_JA4, false),
+            (FIREFOX_USER_AGENT, PYTHON_JA4, false),
+            (SAFARI_USER_AGENT, PYTHON_JA4, false),
+            (FIREFOX_USER_AGENT, CHROMIUM_JA4, false),
+            (SAFARI_USER_AGENT, CHROMIUM_JA4, false),
+            (CHROME_USER_AGENT, CHROMIUM_JA4, true),
+            (FIREFOX_USER_AGENT, FIREFOX_JA4, true),
+            (SAFARI_USER_AGENT, SAFARI_JA4, true),
+            (CHROME_USER_AGENT, UNLISTED_JA4, true),
         ] {
             for gate in [BrowserGate::Lenient, BrowserGate::Strict] {
-                assert!(
-                    !creation_allowed(
-                        gate,
-                        Ja4ContradictionExempt::Off,
-                        &noop_services(),
-                        user_agent,
-                        captured(ja4),
-                    ),
-                    "should refuse {user_agent:?} with a contradicting JA4 under {gate:?}"
+                assert_eq!(
+                    creation_allowed(gate, off, &services, ua, captured(ja4)),
+                    allowed,
+                    "UA {ua:?}, JA4 {ja4:?}, gate {gate:?}: should apply browser family check"
                 );
             }
         }
-    }
 
-    #[test]
-    fn read_request_honours_ja4_contradiction_exempt() {
-        for (exempt, non_browser_allowed, engine_mismatch_allowed) in [
-            (Ja4ContradictionExempt::Off, false, false),
+        for (exempt, non_browser, engine_mismatch) in [
+            (off, false, false),
             (Ja4ContradictionExempt::NonBrowser, true, false),
             (Ja4ContradictionExempt::All, true, true),
         ] {
-            for (user_agent, ja4, allowed) in [
-                (CHROME_USER_AGENT, PYTHON_JA4, non_browser_allowed),
-                (FIREFOX_USER_AGENT, CHROMIUM_JA4, engine_mismatch_allowed),
+            for (ua, ja4, allowed) in [
+                (CHROME_USER_AGENT, PYTHON_JA4, non_browser),
+                (FIREFOX_USER_AGENT, CHROMIUM_JA4, engine_mismatch),
             ] {
                 assert_eq!(
-                    creation_allowed(
-                        BrowserGate::Lenient,
-                        exempt,
-                        &noop_services(),
-                        user_agent,
-                        captured(ja4),
-                    ),
+                    creation_allowed(BrowserGate::Lenient, exempt, &services, ua, captured(ja4)),
                     allowed,
-                    "should apply {exempt:?} to {user_agent:?} with {ja4:?}"
+                    "UA {ua:?}, JA4 {ja4:?}, exempt {exempt:?}: should apply only the selected exemption"
                 );
             }
         }
-    }
 
-    #[test]
-    fn read_request_creates_for_current_browser_ja4s() {
-        for (user_agent, ja4) in [
-            (CHROME_USER_AGENT, CHROMIUM_JA4),
-            (FIREFOX_USER_AGENT, FIREFOX_JA4),
-            (SAFARI_USER_AGENT, SAFARI_JA4),
-            (CHROME_USER_AGENT, UNLISTED_JA4),
-        ] {
-            for gate in [BrowserGate::Lenient, BrowserGate::Strict] {
-                assert!(
-                    creation_allowed(
-                        gate,
-                        Ja4ContradictionExempt::Off,
-                        &noop_services(),
-                        user_agent,
-                        captured(ja4),
-                    ),
-                    "should allow {user_agent:?} with JA4 {ja4:?} under {gate:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn read_request_does_not_refuse_a_request_without_trusted_ja4() {
-        for ja4 in [
-            None,
-            Some(CapturedJa4::Unavailable(Ja4Unavailable::NotExposed)),
-            Some(CapturedJa4::Unavailable(Ja4Unavailable::Missing)),
-            Some(CapturedJa4::Unavailable(Ja4Unavailable::Malformed)),
+        for (case, ja4) in [
+            ("absent", None),
+            (
+                "not exposed",
+                Some(CapturedJa4::Unavailable(Ja4Unavailable::NotExposed)),
+            ),
+            (
+                "missing",
+                Some(CapturedJa4::Unavailable(Ja4Unavailable::Missing)),
+            ),
+            (
+                "malformed",
+                Some(CapturedJa4::Unavailable(Ja4Unavailable::Malformed)),
+            ),
         ] {
             assert!(
-                creation_allowed(
-                    BrowserGate::Lenient,
-                    Ja4ContradictionExempt::Off,
-                    &noop_services(),
-                    CHROME_USER_AGENT,
-                    ja4,
-                ),
-                "should not refuse a browser for lacking trusted JA4"
+                creation_allowed(BrowserGate::Lenient, off, &services, CHROME_USER_AGENT, ja4),
+                "{case}: should not reject a browser for lacking trusted JA4"
             );
         }
     }
@@ -959,8 +929,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn refused_creation_gets_no_navigation_write_authority() {
+    #[tokio::test]
+    async fn refused_creation_gets_no_navigation_write_authority() {
         let app = IdentityApp::build(
             Arc::new(create_test_settings()),
             IdentityPlatform::default(),
@@ -975,7 +945,8 @@ mod tests {
                 .body(edgezero_core::body::Body::empty())
                 .expect("should build publisher navigation");
             let mut context = EcContext::default();
-            block_on(app.prepare_navigation(&mut context, &request, allowed));
+            app.prepare_navigation(&mut context, &request, allowed)
+                .await;
             assert_eq!(
                 context.has_navigation_permit(),
                 allowed,

@@ -239,6 +239,7 @@ impl AxumAdapter {
                 captured_ja4(ja4, Ja4Source::TrustedProxyHeader),
             );
         }
+        // Contract fixtures expose a synchronous adapter API.
         let response = block_on(router.oneshot(request)).expect("should dispatch the real router");
         let cache_control = response
             .headers()
@@ -472,6 +473,7 @@ impl ProviderFixture {
     }
 
     fn record(&self, identity: &str) -> trusted_server_core::ec::kv_types::KvEntry {
+        // Read the record without adding a Tokio runtime to TestClock fixtures.
         block_on(KvIdentityGraph::new(self.store.clone()).get(&normalize_ec_id_for_kv(identity)))
             .expect("should read the identity record")
             .expect("should retain the identity record")
@@ -940,8 +942,8 @@ fn redirect_cancels_delayed_hashed_email_status_without_waiting() {
     );
 }
 
-#[test]
-fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
+#[tokio::test]
+async fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
     for (cookie, retained) in [
         ("ts-ec=operator; Path=/", false),
         ("ordinary=operator; Path=/", true),
@@ -990,7 +992,9 @@ fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
                 .expect("should establish the trusted public origin"),
         ));
 
-        let response = block_on(router.oneshot(request))
+        let response = router
+            .oneshot(request)
+            .await
             .expect("should run identity and adapter response finalization");
 
         assert_eq!(
@@ -1036,8 +1040,8 @@ fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
     }
 }
 
-#[test]
-fn ec_route_claims_every_unsupported_standard_method_locally() {
+#[tokio::test]
+async fn ec_route_claims_every_unsupported_standard_method_locally() {
     let clock = TestClock::new();
     let origin = ScriptedHttpClient::new(&clock);
     let configured = settings();
@@ -1068,8 +1072,10 @@ fn ec_route_claims_every_unsupported_standard_method_locally() {
             .uri("https://publisher.example.com/_ts/api/v1/ec")
             .body(Body::empty())
             .expect("should build an unsupported EC method request");
-        let response =
-            block_on(router.oneshot(request)).expect("should dispatch through the actual router");
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("should dispatch through the actual router");
         assert_eq!(
             response.status(),
             StatusCode::METHOD_NOT_ALLOWED,

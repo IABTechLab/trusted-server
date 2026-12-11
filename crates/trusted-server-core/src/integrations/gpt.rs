@@ -601,26 +601,26 @@ mod tests {
     }
 
     #[test]
-    fn gam_attribution_defaults_to_disabled() {
-        let config: GptConfig =
-            serde_json::from_value(serde_json::json!({})).expect("should parse defaults");
-
-        assert!(!config.gam_attribution_enabled);
-    }
-
-    #[test]
-    fn gam_attribution_deserializes_explicit_values() {
-        let disabled: GptConfig = serde_json::from_value(serde_json::json!({
-            "gam_attribution_enabled": false
-        }))
-        .expect("should parse explicit false");
-        let enabled: GptConfig = serde_json::from_value(serde_json::json!({
-            "gam_attribution_enabled": true
-        }))
-        .expect("should parse explicit true");
-
-        assert!(!disabled.gam_attribution_enabled);
-        assert!(enabled.gam_attribution_enabled);
+    fn gam_attribution_requires_explicit_opt_in() {
+        for (case, input, expected) in [
+            ("omitted", serde_json::json!({}), false),
+            (
+                "explicit false",
+                serde_json::json!({"gam_attribution_enabled": false}),
+                false,
+            ),
+            (
+                "explicit true",
+                serde_json::json!({"gam_attribution_enabled": true}),
+                true,
+            ),
+        ] {
+            let config: GptConfig = serde_json::from_value(input).expect("should parse GPT config");
+            assert_eq!(
+                config.gam_attribution_enabled, expected,
+                "{case}: should enable attribution only if requested"
+            );
+        }
     }
 
     // -- URL detection --
@@ -676,93 +676,63 @@ mod tests {
     // -- Attribute rewriter --
 
     #[test]
-    fn attribute_rewriter_rewrites_gpt_urls() {
-        let integration = GptIntegration::new(test_config());
+    fn attribute_hook_only_rewrites_owned_gpt_script_urls_when_enabled() {
         let ctx = test_context();
-
-        let result = integration.rewrite(
-            "src",
-            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
-            &ctx,
-        );
-
-        match result {
-            AttributeRewriteAction::Replace(url) => {
+        let gpt = "https://securepubads.g.doubleclick.net/tag/js/gpt.js";
+        for (case, rewrite_script, attribute, url, handles, expected) in [
+            (
+                "GPT src",
+                true,
+                "src",
+                gpt,
+                true,
+                Some("/integrations/gpt/script"),
+            ),
+            (
+                "unrelated src",
+                true,
+                "src",
+                "https://cdn.example.com/analytics.js",
+                true,
+                None,
+            ),
+            ("disabled GPT src", false, "src", gpt, false, None),
+            (
+                "enabled href",
+                true,
+                "href",
+                gpt,
+                true,
+                Some("/integrations/gpt/script"),
+            ),
+            ("enabled action", true, "action", gpt, false, None),
+        ] {
+            let integration = GptIntegration::new(GptConfig {
+                rewrite_script,
+                ..test_config()
+            });
+            assert_eq!(
+                integration.handles_attribute(attribute),
+                handles,
+                "{case}: should advertise only supported attributes"
+            );
+            if handles || attribute == "src" {
+                let expected = expected.map_or(AttributeRewriteAction::Keep, |url| {
+                    AttributeRewriteAction::Replace(url.to_string())
+                });
                 assert_eq!(
-                    url, "/integrations/gpt/script",
-                    "should rewrite to root-relative first-party script endpoint"
+                    integration.rewrite(attribute, url, &ctx),
+                    expected,
+                    "{case}: should apply the correct attribute action"
                 );
             }
-            other => panic!("Expected Replace action, got {:?}", other),
         }
-    }
-
-    #[test]
-    fn attribute_rewriter_keeps_non_gpt_urls() {
-        let integration = GptIntegration::new(test_config());
-        let ctx = test_context();
-
-        let result = integration.rewrite("src", "https://cdn.example.com/analytics.js", &ctx);
-
-        assert_eq!(
-            result,
-            AttributeRewriteAction::Keep,
-            "should keep non-GPT URLs unchanged"
-        );
-    }
-
-    #[test]
-    fn attribute_rewriter_noop_when_disabled() {
-        let config = GptConfig {
-            rewrite_script: false,
-            ..test_config()
-        };
-        let integration = GptIntegration::new(config);
-        let ctx = test_context();
-
-        let result = integration.rewrite(
-            "src",
-            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
-            &ctx,
-        );
-
-        assert_eq!(
-            result,
-            AttributeRewriteAction::Keep,
-            "should keep GPT URLs when rewrite_script is disabled"
-        );
-    }
-
-    #[test]
-    fn handles_attribute_respects_config() {
-        let enabled = GptIntegration::new(test_config());
-        assert!(
-            enabled.handles_attribute("src"),
-            "should handle src when rewrite_script is true"
-        );
-        assert!(
-            enabled.handles_attribute("href"),
-            "should handle href when rewrite_script is true"
-        );
-        assert!(
-            !enabled.handles_attribute("action"),
-            "should not handle action attribute"
-        );
-
-        let disabled = GptIntegration::new(GptConfig {
-            rewrite_script: false,
-            ..test_config()
-        });
-        assert!(
-            !disabled.handles_attribute("src"),
-            "should not handle src when rewrite_script is false"
-        );
     }
 
     // -- GPT proxy configuration --
 
-    #[test]
-    fn gpt_script_request_readback() {
+    #[tokio::test]
+    async fn gpt_script_request_readback() {
         let clock = TestClock::new();
         let upstream = ScriptedHttpClient::new(&clock);
         upstream.respond_to(
@@ -789,12 +759,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build the GPT script request");
 
-        let response = futures::executor::block_on(integration.handle(
-            &create_test_settings(),
-            &services,
-            req,
-        ))
-        .expect("should serve the GPT script");
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
+            .expect("should serve the GPT script");
 
         assert_eq!(
             response
@@ -1073,20 +1041,22 @@ mod tests {
     }
 
     #[test]
-    fn vary_with_accept_encoding_preserves_wildcard() {
-        let vary = GptIntegration::vary_with_accept_encoding(Some("*"));
+    fn vary_with_accept_encoding_preserves_wildcard_or_appends_accept_encoding() {
+        for (case, existing, expected) in [
+            ("vary with accept encoding preserves wildcard", "*", "*"),
+            (
+                "vary with accept encoding adds accept encoding when missing",
+                "Origin",
+                "Origin, Accept-Encoding",
+            ),
+        ] {
+            let vary = GptIntegration::vary_with_accept_encoding(Some(existing));
 
-        assert_eq!(vary, "*", "should preserve wildcard Vary values");
-    }
-
-    #[test]
-    fn vary_with_accept_encoding_adds_accept_encoding_when_missing() {
-        let vary = GptIntegration::vary_with_accept_encoding(Some("Origin"));
-
-        assert_eq!(
-            vary, "Origin, Accept-Encoding",
-            "should explicitly vary encoded GPT assets on Accept-Encoding"
-        );
+            assert_eq!(
+                vary, expected,
+                "{case}: should produce the expected Vary value"
+            );
+        }
     }
 
     // -- Route registration --
@@ -1121,128 +1091,86 @@ mod tests {
     // -- Build / register --
 
     #[test]
-    fn build_requires_config() {
-        let settings = create_test_settings();
-        assert!(
-            build(&settings)
-                .expect("should evaluate integration build")
-                .is_none(),
-            "should not build without integration config"
-        );
-    }
-
-    #[test]
-    fn build_with_valid_config() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config(
-                GPT_INTEGRATION_ID,
-                &serde_json::json!({
-                    "enabled": true,
-                    "script_url": "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
-                    "cache_ttl_seconds": 3600,
-                    "rewrite_script": true
-                }),
-            )
-            .expect("should insert GPT config");
-
-        assert!(
-            build(&settings)
-                .expect("should evaluate integration build")
-                .is_some(),
-            "should build with valid integration config"
-        );
-    }
-
-    #[test]
-    fn build_disabled_returns_none() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config(
-                GPT_INTEGRATION_ID,
-                &serde_json::json!({
-                    "enabled": false
-                }),
-            )
-            .expect("should insert GPT config");
-
-        assert!(
-            build(&settings)
-                .expect("should evaluate integration build")
-                .is_none(),
-            "should not build when integration is disabled"
-        );
+    fn builds_gpt_only_with_enabled_configuration() {
+        for (case, block, enabled) in [
+            ("absent", None, false),
+            (
+                "enabled",
+                Some(
+                    serde_json::json!({"enabled": true, "script_url": "https://securepubads.g.doubleclick.net/tag/js/gpt.js", "cache_ttl_seconds": 3600, "rewrite_script": true}),
+                ),
+                true,
+            ),
+            (
+                "disabled",
+                Some(serde_json::json!({"enabled": false})),
+                false,
+            ),
+        ] {
+            let mut settings = create_test_settings();
+            if let Some(block) = block {
+                settings
+                    .integrations
+                    .insert_config(GPT_INTEGRATION_ID, &block)
+                    .expect("should insert GPT config");
+            }
+            let built = build(&settings).expect("should evaluate integration build");
+            assert_eq!(
+                built.is_some(),
+                enabled,
+                "{case}: should build only when enabled"
+            );
+        }
     }
 
     // -- Upstream URL building --
 
     #[test]
-    fn build_upstream_url_strips_prefix_and_preserves_path() {
-        let url = GptIntegration::build_upstream_url(
-            "/integrations/gpt/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
-            None,
-        );
-        assert_eq!(
-            url.as_deref(),
-            Some(
-                "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js"
+    fn upstream_url_preserves_the_path_and_query_after_the_route_prefix() {
+        let managed = "/integrations/gpt/pagead/managed/js/gpt/m202603020101/pubads_impl.js";
+        for (case, path, query, expected) in [
+            (
+                "managed without a query",
+                managed,
+                None,
+                Some(
+                    "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
+                ),
             ),
-            "should strip the integration prefix and build the upstream URL"
-        );
-    }
-
-    #[test]
-    fn build_upstream_url_preserves_query_string() {
-        let url = GptIntegration::build_upstream_url(
-            "/integrations/gpt/pagead/managed/js/gpt/m202603020101/pubads_impl.js",
-            Some("cb=123&foo=bar"),
-        );
-        assert_eq!(
-            url.as_deref(),
-            Some(
-                "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js?cb=123&foo=bar"
+            (
+                "managed with query",
+                managed,
+                Some("cb=123&foo=bar"),
+                Some(
+                    "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js?cb=123&foo=bar",
+                ),
             ),
-            "should preserve the query string in the upstream URL"
-        );
-    }
-
-    #[test]
-    fn build_upstream_url_handles_tag_routes() {
-        let url =
-            GptIntegration::build_upstream_url("/integrations/gpt/tag/js/gpt.js", Some("v=2"));
-        assert_eq!(
-            url.as_deref(),
-            Some("https://securepubads.g.doubleclick.net/tag/js/gpt.js?v=2"),
-            "should handle /tag/* routes correctly"
-        );
-    }
-
-    #[test]
-    fn build_upstream_url_returns_none_for_invalid_prefix() {
-        let url = GptIntegration::build_upstream_url("/some/other/path", None);
-        assert!(
-            url.is_none(),
-            "should return None when path does not start with the integration prefix"
-        );
-    }
-
-    #[test]
-    fn build_upstream_url_handles_empty_path_after_prefix() {
-        let url = GptIntegration::build_upstream_url("/integrations/gpt", None);
-        assert_eq!(
-            url.as_deref(),
-            Some("https://securepubads.g.doubleclick.net"),
-            "should handle path that is exactly the prefix"
-        );
+            (
+                "tag script with query",
+                "/integrations/gpt/tag/js/gpt.js",
+                Some("v=2"),
+                Some("https://securepubads.g.doubleclick.net/tag/js/gpt.js?v=2"),
+            ),
+            (
+                "empty suffix",
+                "/integrations/gpt",
+                None,
+                Some("https://securepubads.g.doubleclick.net"),
+            ),
+            ("unrelated prefix", "/some/other/path", None, None),
+        ] {
+            assert_eq!(
+                GptIntegration::build_upstream_url(path, query).as_deref(),
+                expected,
+                "{case}: should preserve the upstream target exactly"
+            );
+        }
     }
 
     // -- Head injector --
 
     #[test]
-    fn head_injector_emits_enable_flag() {
-        let integration = GptIntegration::new(test_config());
+    fn head_injector_emits_attribution_signals_only_when_enabled() {
         let doc_state = IntegrationDocumentState::default();
         let ctx = IntegrationHtmlContext {
             request_host: "edge.example.com",
@@ -1250,47 +1178,44 @@ mod tests {
             origin_host: "example.com",
             document_state: &doc_state,
         };
-
-        let inserts = integration.head_inserts(&ctx);
-
-        assert_eq!(inserts.len(), 2, "should emit exactly two head inserts");
-        assert_eq!(
-            inserts[0],
-            "<script>window.__tsjs_gpt_enabled=true;window.__tsjs_installGptShim&&window.__tsjs_installGptShim();</script>",
-            "should set the enable flag and call the GPT shim activation function"
-        );
-        assert!(
-            integration.tsjs_script_tag_attributes().is_empty(),
-            "should not authorize GAM attribution metadata by default"
-        );
-    }
-
-    #[test]
-    fn gam_attribution_true_adds_both_activation_signals_without_a_new_insert() {
-        let integration = GptIntegration::new(GptConfig {
-            gam_attribution_enabled: true,
-            ..test_config()
-        });
-        let document_state = IntegrationDocumentState::default();
-        let context = IntegrationHtmlContext {
-            request_host: "edge.example.com",
-            request_scheme: "https",
-            origin_host: "origin.example.com",
-            document_state: &document_state,
-        };
-
-        let inserts = integration.head_inserts(&context);
-
-        assert_eq!(inserts.len(), 2, "should not add another head insert");
-        assert!(
-            inserts[0].contains("window.__tsjs_gam_attribution_enabled=true;"),
-            "should activate the early bootstrap marker"
-        );
-        assert_eq!(
-            integration.tsjs_script_tag_attributes(),
-            vec![("data-ts-gam-attribution", "true")],
-            "should authorize the bundle fallback on the publisher tag"
-        );
+        for (case, enabled) in [("disabled", false), ("enabled", true)] {
+            let integration = GptIntegration::new(GptConfig {
+                gam_attribution_enabled: enabled,
+                ..test_config()
+            });
+            let inserts = integration.head_inserts(&ctx);
+            assert_eq!(
+                IntegrationHeadInjector::integration_id(integration.as_ref()),
+                "gpt",
+                "{case}: should advertise GPT as the head injector's registration ID"
+            );
+            assert_eq!(
+                inserts.len(),
+                2,
+                "{case}: should emit exactly two head inserts"
+            );
+            if enabled {
+                assert!(
+                    inserts[0].contains("window.__tsjs_gam_attribution_enabled=true;"),
+                    "{case}: should activate the early bootstrap marker"
+                );
+                assert_eq!(
+                    integration.tsjs_script_tag_attributes(),
+                    [("data-ts-gam-attribution", "true")],
+                    "{case}: should authorize attribution on the bundle tag"
+                );
+            } else {
+                assert_eq!(
+                    inserts[0],
+                    "<script>window.__tsjs_gpt_enabled=true;window.__tsjs_installGptShim&&window.__tsjs_installGptShim();</script>",
+                    "{case}: should activate GPT without attribution"
+                );
+                assert!(
+                    integration.tsjs_script_tag_attributes().is_empty(),
+                    "{case}: should not authorize attribution metadata"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1531,21 +1456,7 @@ mod tests {
     }
 
     #[test]
-    fn head_injector_integration_id() {
-        let integration = GptIntegration::new(test_config());
-        assert_eq!(
-            IntegrationHeadInjector::integration_id(integration.as_ref()),
-            "gpt"
-        );
-    }
-
-    #[test]
-    fn head_inserts_emits_slim_prebid_url_when_configured() {
-        let config = GptConfig {
-            slim_prebid_url: Some("https://cdn.example.com/tsjs-prebid.min.js".to_string()),
-            ..test_config()
-        };
-        let integration = GptIntegration::new(config);
+    fn head_injector_emits_slim_prebid_url_as_a_safe_json_assignment() {
         let doc_state = IntegrationDocumentState::default();
         let ctx = IntegrationHtmlContext {
             request_host: "edge.example.com",
@@ -1553,82 +1464,56 @@ mod tests {
             origin_host: "example.com",
             document_state: &doc_state,
         };
-
-        let inserts = integration.head_inserts(&ctx);
-
-        assert_eq!(
-            inserts.len(),
-            3,
-            "should emit three head inserts when slim_prebid_url is set"
-        );
-        assert_eq!(
-            inserts[2],
-            r#"<script>window.__tsjs_slim_prebid_url="https://cdn.example.com/tsjs-prebid.min.js";</script>"#,
-            "should emit the slim-Prebid URL as a JSON-encoded string assignment"
-        );
-    }
-
-    #[test]
-    fn head_inserts_escapes_script_terminator_in_slim_prebid_url() {
-        // A configured URL containing `</script>` must not close the inline tag.
-        let config = GptConfig {
-            slim_prebid_url: Some("https://cdn.example.com/x</script><img src=x>".to_string()),
-            ..test_config()
-        };
-        let integration = GptIntegration::new(config);
-        let doc_state = IntegrationDocumentState::default();
-        let ctx = IntegrationHtmlContext {
-            request_host: "edge.example.com",
-            request_scheme: "https",
-            origin_host: "example.com",
-            document_state: &doc_state,
-        };
-
-        let inserts = integration.head_inserts(&ctx);
-
-        // The injected `</script><img ...>` must be neutralised: the only
-        // `</script>` left is the tag's own legitimate closer.
-        assert!(
-            !inserts[2].contains("</script><img"),
-            "should escape the injected </script> terminator, got: {}",
-            inserts[2]
-        );
-        assert_eq!(
-            inserts[2].matches("</script>").count(),
-            1,
-            "only the tag's own closing </script> should remain, got: {}",
-            inserts[2]
-        );
-        assert!(
-            inserts[2].contains("<\\/script>"),
-            "should emit the escaped terminator, got: {}",
-            inserts[2]
-        );
-    }
-
-    #[test]
-    fn head_inserts_omits_slim_prebid_url_when_not_configured() {
-        let integration = GptIntegration::new(test_config());
-        let doc_state = IntegrationDocumentState::default();
-        let ctx = IntegrationHtmlContext {
-            request_host: "edge.example.com",
-            request_scheme: "https",
-            origin_host: "example.com",
-            document_state: &doc_state,
-        };
-
-        let inserts = integration.head_inserts(&ctx);
-
-        assert_eq!(
-            inserts.len(),
-            2,
-            "should emit exactly two head inserts when slim_prebid_url is absent"
-        );
-        assert!(
-            inserts
-                .iter()
-                .all(|s| !s.contains("__tsjs_slim_prebid_url")),
-            "should not emit slim-Prebid URL tag when not configured"
-        );
+        for (case, url, expected) in [
+            ("unset", None, None),
+            (
+                "ordinary URL",
+                Some("https://cdn.example.com/tsjs-prebid.min.js"),
+                Some(
+                    r#"<script>window.__tsjs_slim_prebid_url="https://cdn.example.com/tsjs-prebid.min.js";</script>"#,
+                ),
+            ),
+            (
+                "literal terminator",
+                Some("https://cdn.example.com/x</script><img src=x>"),
+                Some(
+                    r#"<script>window.__tsjs_slim_prebid_url="https://cdn.example.com/x<\/script><img src=x>";</script>"#,
+                ),
+            ),
+        ] {
+            let integration = GptIntegration::new(GptConfig {
+                slim_prebid_url: url.map(str::to_string),
+                ..test_config()
+            });
+            let inserts = integration.head_inserts(&ctx);
+            assert_eq!(
+                inserts.len(),
+                2 + usize::from(url.is_some()),
+                "{case}: should emit an extra tag only with a configured URL"
+            );
+            assert_eq!(
+                inserts.get(2).map(String::as_str),
+                expected,
+                "{case}: should encode the exact safe URL assignment"
+            );
+            if let Some(tag) = inserts.get(2) {
+                assert_eq!(
+                    tag.matches("</script>").count(),
+                    1,
+                    "{case}: should contain only the legitimate closer"
+                );
+                assert!(
+                    !tag.contains("</script><img"),
+                    "{case}: should not allow literal termination"
+                );
+            } else {
+                assert!(
+                    inserts
+                        .iter()
+                        .all(|s| !s.contains("__tsjs_slim_prebid_url")),
+                    "{case}: should not emit a slim Prebid URL assignment"
+                );
+            }
+        }
     }
 }

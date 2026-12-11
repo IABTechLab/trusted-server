@@ -351,34 +351,6 @@ impl KvIdentityGraph {
         Ok(entry)
     }
 
-    /// Reads only the metadata for an EC ID key.
-    ///
-    /// Returns `Ok(None)` when the key does not exist or has no metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TrustedServerError::KvStore`] on store open or read failure.
-    pub async fn get_metadata(
-        &self,
-        ec_id: &str,
-    ) -> Result<Option<KvMetadata>, Report<TrustedServerError>> {
-        let Some(lookup) = self.store.lookup(ec_id).await? else {
-            return Ok(None);
-        };
-
-        let Some(meta_bytes) = lookup.metadata else {
-            return Ok(None);
-        };
-
-        let meta: KvMetadata =
-            serde_json::from_slice(&meta_bytes).change_context(TrustedServerError::KvStore {
-                store_name: self.store_name().to_owned(),
-                message: format!("Failed to deserialize metadata for key '{}'", log_id(ec_id)),
-            })?;
-
-        Ok(Some(meta))
-    }
-
     /// Creates a new entry. Fails if the key already exists.
     ///
     /// Uses [`EcKvWriteMode::Add`] so concurrent creates for the same EC ID
@@ -1843,32 +1815,29 @@ mod tests {
     }
 
     #[test]
-    fn constants_have_expected_values() {
-        assert_eq!(MAX_CAS_RETRIES, 5);
-        assert_eq!(ENTRY_TTL, Duration::from_secs(31_536_000));
-        assert_eq!(TOMBSTONE_TTL, Duration::from_secs(86_400));
-        assert_eq!(CLUSTER_LIST_LIMIT, 100);
+    fn retention_ttls_keep_rows_one_year_and_tombstones_one_day() {
+        assert_eq!(
+            ENTRY_TTL,
+            Duration::from_secs(365 * 24 * 60 * 60),
+            "should keep live identity rows for one year"
+        );
+        assert_eq!(
+            TOMBSTONE_TTL,
+            Duration::from_secs(24 * 60 * 60),
+            "should keep withdrawal tombstones for one day"
+        );
     }
 
     #[test]
-    fn current_timestamp_is_nonzero() {
-        let ts = current_timestamp();
-        assert!(ts > 0, "should return a nonzero timestamp");
-    }
-
-    #[test]
-    fn serialize_entry_produces_valid_json() {
-        let entry = KvEntry::tombstone(1000);
-        let (body, meta) =
-            KvIdentityGraph::serialize_entry(&entry, "test-store").expect("should serialize entry");
-
-        // Verify body is valid JSON.
-        let _: KvEntry =
-            serde_json::from_str(&body).expect("should deserialize body back to KvEntry");
-
-        // Verify metadata is valid JSON.
-        let _: KvMetadata =
-            serde_json::from_str(&meta).expect("should deserialize metadata back to KvMetadata");
+    fn write_retries_and_cluster_listing_keep_their_limits() {
+        assert_eq!(
+            MAX_CAS_RETRIES, 5,
+            "should attempt a conflicting write five times"
+        );
+        assert_eq!(
+            CLUSTER_LIST_LIMIT, 100,
+            "should list at most 100 keys when sizing a cluster"
+        );
     }
 
     #[test]
@@ -1904,9 +1873,8 @@ mod tests {
 
         let err = KvIdentityGraph::deserialize_entry("test-store", "ec-id", &body)
             .expect_err("should reject unsupported schema versions");
-        let err_text = format!("{err}");
         assert!(
-            err_text.contains("unsupported KV entry schema version"),
+            matches!(err.current_context(), TrustedServerError::KvStore { message, .. } if message.contains("unsupported KV entry schema version")),
             "should surface schema version validation failures on load"
         );
     }
@@ -1923,9 +1891,8 @@ mod tests {
 
         let err = KvIdentityGraph::serialize_entry(&entry, "test-store")
             .expect_err("should reject invalid entries before writing");
-        let err_text = format!("{err}");
         assert!(
-            err_text.contains("Refusing to serialize invalid KV entry"),
+            matches!(err.current_context(), TrustedServerError::KvStore { message, .. } if message.contains("Refusing to serialize invalid KV entry")),
             "should fail closed before serializing invalid KV writes"
         );
     }
@@ -1964,7 +1931,7 @@ mod tests {
             .expect_err("should refuse oversized entry");
 
         assert!(
-            format!("{err}").contains("Refusing to write KV entry"),
+            matches!(err.current_context(), TrustedServerError::KvStore { message, .. } if message.contains("Refusing to write KV entry")),
             "should report the size limit"
         );
         assert!(
@@ -1997,113 +1964,113 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test(flavor = "current_thread")]
-    async fn create_or_revive_retries_cas_conflict_and_succeeds() {
-        let store = ConflictInjectingEcKv::new(2);
-        store.seed("ec-1", &KvEntry::tombstone(1000)).await;
-        let graph = KvIdentityGraph::new(store);
+    async fn create_or_revive_handles_conflicts_and_concurrent_revival() {
+        for (case, store, revived) in [
+            (
+                "two conflicts then success",
+                ConflictInjectingEcKv::new(2),
+                true,
+            ),
+            // More conflicts than MAX_CAS_RETRIES, so only the concurrent-revive
+            // short-circuit on re-read can succeed.
+            (
+                "another writer already revived",
+                ConflictInjectingEcKv::racing(MAX_CAS_RETRIES + 1, |entry| *entry = live_entry()),
+                true,
+            ),
+            (
+                "conflicts exhaust attempts",
+                ConflictInjectingEcKv::new(MAX_CAS_RETRIES + 1),
+                false,
+            ),
+        ] {
+            store.seed("ec-1", &KvEntry::tombstone(1000)).await;
+            let graph = KvIdentityGraph::new(store);
 
-        graph
-            .create_or_revive("ec-1", &live_entry())
-            .await
-            .expect("should revive after re-reading a fresh generation");
+            let outcome = graph.create_or_revive("ec-1", &live_entry()).await;
 
-        let (entry, _) = graph
-            .get("ec-1")
-            .await
-            .expect("should read entry")
-            .expect("entry should exist");
-        assert!(
-            entry.consent.ok,
-            "tombstone should be revived after CAS retries"
-        );
+            assert_eq!(
+                outcome.is_ok(),
+                revived,
+                "{case}: should report success only for revival: {outcome:?}"
+            );
+            if let Err(error) = outcome {
+                assert!(
+                    matches!(error.current_context(), TrustedServerError::KvStore { message, .. }
+                    if message.contains("CAS conflict after")),
+                    "{case}: should report exhausted CAS retries"
+                );
+            }
+            let (entry, _) = graph
+                .get("ec-1")
+                .await
+                .expect("should read original key")
+                .expect("should keep key");
+            assert_eq!(
+                entry.consent.ok, revived,
+                "{case}: should persist the correct consent state"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn create_or_revive_short_circuits_on_concurrent_revive() {
-        // Inject more conflicts than MAX_CAS_RETRIES so the only way the call
-        // can succeed is the concurrent-revive short-circuit on re-read.
-        let store =
-            ConflictInjectingEcKv::racing(MAX_CAS_RETRIES + 1, |entry| *entry = live_entry());
-        store.seed("ec-2", &KvEntry::tombstone(1000)).await;
-        let graph = KvIdentityGraph::new(store);
-
-        graph
-            .create_or_revive("ec-2", &live_entry())
-            .await
-            .expect("should return Ok when a concurrent writer already revived the entry");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn create_or_revive_errors_after_cas_exhaustion() {
-        let store = ConflictInjectingEcKv::new(MAX_CAS_RETRIES + 1);
-        store.seed("ec-3", &KvEntry::tombstone(1000)).await;
-        let graph = KvIdentityGraph::new(store);
-
-        let err = graph
-            .create_or_revive("ec-3", &live_entry())
-            .await
-            .expect_err("should fail after exhausting CAS retries");
-        assert!(
-            format!("{err}").contains("CAS conflict after"),
-            "should report CAS exhaustion as the terminal error"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn evaluate_cluster_returns_stored_value_without_store_io() {
-        let kv = KvIdentityGraph::failing("nonexistent_store_for_cluster_cache_test");
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let mut entry = live_entry();
-        entry.network = Some(KvNetwork {
+    async fn evaluate_cluster_skips_store_for_cached_value_or_tombstone() {
+        let graph = KvIdentityGraph::failing("unavailable-store");
+        let key = snapshot_ec_id();
+        let mut live = live_entry();
+        live.network = Some(KvNetwork {
             cluster_size: Some(5),
         });
-
-        let cluster_size = kv
-            .evaluate_cluster(&ec_id, &entry, 0)
-            .await
-            .expect("should not touch store when cluster_size is already known");
-
-        assert_eq!(
-            cluster_size,
-            Some(5),
-            "should return stored cluster_size without re-listing keys"
-        );
+        for (case, entry, expected) in [
+            ("known cluster size", live, Some(5)),
+            ("tombstone", KvEntry::tombstone(1000), None),
+        ] {
+            let cluster = graph
+                .evaluate_cluster(&key, &entry, 0)
+                .await
+                .expect("should not touch store");
+            assert_eq!(
+                cluster, expected,
+                "{case}: should answer without a store call"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn evaluate_cluster_skips_tombstone_without_store_io() {
-        let kv = KvIdentityGraph::failing("nonexistent_store_for_tombstone_cluster_test");
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let entry = KvEntry::tombstone(1000);
+    async fn create_then_get_roundtrips_body_and_metadata() {
+        for (case, entry) in [
+            ("live", live_entry()),
+            ("tombstone", KvEntry::tombstone(1000)),
+        ] {
+            let graph = KvIdentityGraph::in_memory("test_store");
+            let key = snapshot_ec_id();
 
-        let cluster_size = kv
-            .evaluate_cluster(&ec_id, &entry, 0)
-            .await
-            .expect("should not touch store for tombstone entries");
+            graph
+                .create(&key, &entry)
+                .await
+                .expect("should write entry");
+            let (loaded, generation) = graph
+                .get(&key)
+                .await
+                .expect("should read entry")
+                .expect("should have entry");
+            let raw = graph
+                .lookup_raw(&key)
+                .await
+                .expect("should read stored metadata")
+                .expect("should have raw entry");
+            let metadata = raw.metadata.expect("should store metadata");
+            let meta: KvMetadata =
+                serde_json::from_slice(&metadata).expect("should decode stored metadata");
 
-        assert_eq!(
-            cluster_size, None,
-            "should not evaluate or write cluster_size for tombstones"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn create_then_get_roundtrips_entry() {
-        let kv = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let entry = live_entry();
-
-        kv.create(&ec_id, &entry)
-            .await
-            .expect("should create new entry");
-        let (loaded, generation) = kv
-            .get(&ec_id)
-            .await
-            .expect("should read entry back")
-            .expect("should find created entry");
-
-        assert!(loaded.consent.ok, "should preserve consent state");
-        assert!(generation > 0, "should expose a generation marker");
+            assert_eq!(loaded, entry, "{case}: should preserve stored entry body");
+            assert!(generation > 0, "{case}: should expose a generation");
+            assert_eq!(
+                meta,
+                KvMetadata::from_entry(&entry),
+                "{case}: should preserve stored metadata"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2120,7 +2087,7 @@ mod tests {
             .await
             .expect_err("should reject duplicate create");
         assert!(
-            format!("{err}").contains("already exists"),
+            matches!(err.current_context(), TrustedServerError::KvStore { message, .. } if message.contains("already exists")),
             "should report duplicate key"
         );
     }
@@ -2366,137 +2333,110 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn upsert_partner_id_if_exists_reports_missing_key() {
-        let kv = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-
-        let result = kv
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1")
-            .await
-            .expect("should not error on missing key");
-        assert_eq!(
-            result,
-            UpsertResult::NotFound,
-            "should reject a partner upsert for an EC ID the store does not hold"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn upsert_partner_id_if_exists_reports_a_full_row_without_writing() {
-        let kv = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let mut entry = live_entry();
+    async fn partner_upsert_preserves_row_boundaries_and_retries_conflict() {
+        let mut full = live_entry();
         let uid = "u".repeat(500);
         let mut partner = 0;
-        while serde_json::to_string(&entry)
-            .expect("should serialize entry")
+        while serde_json::to_string(&full)
+            .expect("should serialize full")
             .len()
             < MAX_ENTRY_BYTES - 600
         {
-            entry.ids.insert(
+            full.ids.insert(
                 format!("ssp{partner}.example.com"),
                 crate::ec::kv_types::KvPartnerId::single(uid.clone()),
             );
             partner += 1;
         }
-        kv.create(&ec_id, &entry)
-            .await
-            .expect("should create a near-full row");
 
-        let result = kv
-            .upsert_partner_id_if_exists(&ec_id, "full.example.com", &uid)
-            .await
-            .expect("should report a full row as a result, not an error");
+        let ec_id = snapshot_ec_id();
+        for (case, entry, conflict, source, uid, expected) in [
+            (
+                "live",
+                Some(live_entry()),
+                false,
+                "ssp_x",
+                "uid-1",
+                UpsertResult::Written,
+            ),
+            (
+                "retry one conflict",
+                Some(live_entry()),
+                true,
+                "ssp_x",
+                "uid-1",
+                UpsertResult::Written,
+            ),
+            (
+                "absent row",
+                None,
+                false,
+                "ssp_x",
+                "uid-1",
+                UpsertResult::NotFound,
+            ),
+            (
+                "withdrawn row",
+                Some(KvEntry::tombstone(1000)),
+                false,
+                "ssp_x",
+                "uid-1",
+                UpsertResult::ConsentWithdrawn,
+            ),
+            (
+                "full row",
+                Some(full),
+                false,
+                "full.example.com",
+                uid.as_str(),
+                UpsertResult::RowFull,
+            ),
+        ] {
+            let graph = if conflict {
+                KvIdentityGraph::new(ConflictInjectingEcKv::new(1))
+            } else {
+                KvIdentityGraph::in_memory("test_store")
+            };
+            if let Some(entry) = &entry {
+                graph.create(&ec_id, entry).await.expect("should seed row");
+            }
 
-        assert_eq!(
-            result,
-            UpsertResult::RowFull,
-            "should refuse a partner ID that would overflow the row"
-        );
-        let (stored, _) = kv
-            .get(&ec_id)
-            .await
-            .expect("should read the row")
-            .expect("should keep the row");
-        assert!(
-            !stored.ids.contains_key("full.example.com"),
-            "should not write the refused partner ID"
-        );
-    }
+            let result = graph
+                .upsert_partner_id_if_exists(&ec_id, source, uid)
+                .await
+                .expect("should report outcome");
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn upsert_partner_id_if_exists_writes_and_detects_unchanged() {
-        let kv = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        kv.create(&ec_id, &live_entry())
-            .await
-            .expect("should create");
-
-        let first = kv
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1")
-            .await
-            .expect("should write partner id");
-        assert_eq!(
-            first,
-            UpsertResult::Written,
-            "should report the first partner upsert as written"
-        );
-
-        let second = kv
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1")
-            .await
-            .expect("should detect unchanged uid");
-        assert_eq!(
-            second,
-            UpsertResult::Unchanged,
-            "should report an identical partner upsert as unchanged"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn upsert_partner_id_if_exists_retries_cas_conflict() {
-        let graph = KvIdentityGraph::new(ConflictInjectingEcKv::new(1));
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed live entry");
-
-        let result = graph
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1")
-            .await
-            .expect("should retry and write after one generation conflict");
-
-        assert_eq!(result, UpsertResult::Written);
-        let (entry, _) = graph
-            .get(&ec_id)
-            .await
-            .expect("should read persisted entry")
-            .expect("should retain entry after conflict");
-        assert_eq!(
-            entry.ids.get("ssp_x").map(|id| id.uid.as_str()),
-            Some("uid-1"),
-            "should persist requested UID after retry"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn upsert_partner_id_if_exists_rejects_tombstone() {
-        let kv = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        kv.create(&ec_id, &KvEntry::tombstone(1000))
-            .await
-            .expect("should create tombstone");
-
-        let result = kv
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1")
-            .await
-            .expect("should not error on tombstone");
-        assert_eq!(
-            result,
-            UpsertResult::ConsentWithdrawn,
-            "should reject a partner upsert for a withdrawn identity"
-        );
+            assert_eq!(result, expected, "{case}: should report upsert result");
+            let persisted = graph
+                .get(&ec_id)
+                .await
+                .expect("should read store")
+                .map(|(entry, _)| entry);
+            if expected == UpsertResult::Written {
+                assert_eq!(
+                    persisted
+                        .as_ref()
+                        .and_then(|entry| entry.ids.get(source))
+                        .map(|record| record.uid.as_str()),
+                    Some(uid),
+                    "{case}: should persist requested UID"
+                );
+                let again = graph
+                    .upsert_partner_id_if_exists(&ec_id, source, uid)
+                    .await
+                    .expect("should detect identical UID");
+                assert_eq!(
+                    again,
+                    UpsertResult::Unchanged,
+                    "{case}: should not write identical UID"
+                );
+            } else {
+                assert_eq!(
+                    persisted, entry,
+                    "{case}: should not create or change the row"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2825,38 +2765,92 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn key_exists_confirmed_distinguishes_absence_from_a_stale_point_read() {
-        let graph = KvIdentityGraph::stale_lookup("stale-store", 1);
+    async fn confirmed_existence_distinguishes_exact_keys_from_lag_and_prefix_matches() {
         let ec_id = snapshot_ec_id();
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed live");
+        let sibling = format!("{}.ZZZ999", "a".repeat(64));
+        let longer = format!("{ec_id}trailing");
+        for (case, seed, stale, held, withdraw) in [
+            (
+                "first point read misses a live row",
+                Some(ec_id.as_str()),
+                true,
+                true,
+                false,
+            ),
+            (
+                "normal exact match",
+                Some(ec_id.as_str()),
+                false,
+                true,
+                false,
+            ),
+            ("empty store", None, false, false, false),
+            (
+                "different suffix under same hash",
+                Some(sibling.as_str()),
+                false,
+                false,
+                false,
+            ),
+            // The identity itself was never issued, so a check that matched by
+            // prefix would report it as held and tombstone it.
+            (
+                "longer key with same prefix",
+                Some(longer.as_str()),
+                false,
+                false,
+                true,
+            ),
+        ] {
+            let graph = if stale {
+                KvIdentityGraph::stale_lookup("stale-store", 1)
+            } else {
+                KvIdentityGraph::in_memory("test_store")
+            };
+            if let Some(key) = seed {
+                graph
+                    .create(key, &live_entry())
+                    .await
+                    .expect("should seed live key");
+            }
+            if stale {
+                assert!(
+                    graph
+                        .get(&ec_id)
+                        .await
+                        .expect("should read store")
+                        .is_none(),
+                    "{case}: should model an initial stale miss"
+                );
+            }
 
-        assert!(
-            graph
-                .get(&ec_id)
-                .await
-                .expect("should read store")
-                .is_none(),
-            "the first point read is stale by construction"
-        );
-        assert!(
-            graph
-                .key_exists_confirmed(&ec_id)
-                .await
-                .expect("should list the store"),
-            "the list API must still see a row the point read missed"
-        );
-
-        let absent = KvIdentityGraph::in_memory("empty-store");
-        assert!(
-            !absent
-                .key_exists_confirmed(&ec_id)
-                .await
-                .expect("should list the store"),
-            "an empty store must prove absence"
-        );
+            assert_eq!(
+                graph
+                    .key_exists_confirmed(&ec_id)
+                    .await
+                    .expect("should list store"),
+                held,
+                "{case}: should confirm only exact keys"
+            );
+            if withdraw {
+                assert_eq!(
+                    graph
+                        .write_withdrawal_tombstone(&ec_id, drop)
+                        .await
+                        .expect("should resolve withdrawal"),
+                    TombstoneOutcome::UnknownIdentity,
+                    "{case}: should not tombstone an unheld ID"
+                );
+                assert!(
+                    graph
+                        .get(&ec_id)
+                        .await
+                        .expect("should read store")
+                        .is_none(),
+                    "{case}: should not create a row via a prefix match"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2956,24 +2950,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn write_withdrawal_tombstone_ignores_an_identity_the_store_does_not_hold() {
-        let kv = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.ABC123", "b".repeat(64));
-
-        assert_eq!(
-            kv.write_withdrawal_tombstone(&ec_id, drop)
-                .await
-                .expect("should resolve the withdrawal"),
-            TombstoneOutcome::UnknownIdentity,
-            "an identity that was never issued has nothing to withdraw"
-        );
-        assert!(
-            kv.get(&ec_id).await.expect("should read back").is_none(),
-            "should not create a row for an identity the store never held"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn withdrawing_many_unheld_identities_creates_no_rows() {
         let kv = KvIdentityGraph::in_memory("test_store");
         let hash = "c".repeat(64);
@@ -2987,6 +2963,13 @@ mod tests {
                     .expect("should resolve the withdrawal"),
                 TombstoneOutcome::UnknownIdentity,
                 "suffix `{suffix}` was never issued"
+            );
+            assert!(
+                kv.get(&format!("{hash}.{suffix}"))
+                    .await
+                    .expect("should read back")
+                    .is_none(),
+                "{suffix}: should not create an unheld identity"
             );
         }
 
@@ -3196,54 +3179,6 @@ mod tests {
         assert!(reported, "a failed check must reach an error-only caller");
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_longer_key_does_not_answer_for_the_identity_it_starts_with() {
-        let kv = KvIdentityGraph::in_memory("test_store");
-        let ec_id = format!("{}.ABC123", "7".repeat(64));
-        // Only a longer key exists. The identity itself was never issued, so a
-        // check that matched by prefix would report it as held and tombstone it.
-        kv.create(&format!("{ec_id}trailing"), &live_entry())
-            .await
-            .expect("should create");
-
-        assert!(
-            !kv.key_exists_confirmed(&ec_id).await.expect("should check"),
-            "a longer key is a different identity"
-        );
-        assert_eq!(
-            kv.write_withdrawal_tombstone(&ec_id, drop)
-                .await
-                .expect("should resolve the withdrawal"),
-            TombstoneOutcome::UnknownIdentity,
-            "should not tombstone an identity the store never held"
-        );
-        assert!(
-            kv.get(&ec_id).await.expect("should read back").is_none(),
-            "should not create a row via a prefix match"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn key_exists_confirmed_distinguishes_held_identities() {
-        let kv = KvIdentityGraph::in_memory("test_store");
-        let held = format!("{}.ABC123", "d".repeat(64));
-        let sibling = format!("{}.ZZZ999", "d".repeat(64));
-        kv.create(&held, &live_entry())
-            .await
-            .expect("should create");
-
-        assert!(
-            kv.key_exists_confirmed(&held).await.expect("should check"),
-            "should confirm a held identity"
-        );
-        assert!(
-            !kv.key_exists_confirmed(&sibling)
-                .await
-                .expect("should check"),
-            "a different suffix under the same hash is a different identity"
-        );
-    }
-
     async fn tombstone_via_page_load(kv: &KvIdentityGraph, ec_id: &str) {
         let outcome = kv
             .tombstone_existing_from_snapshot(ec_id, EcKvSnapshot::NotRead)
@@ -3290,47 +3225,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn clear_withdrawal_marker_accepts_concurrent_removal_after_delete_error() {
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let operations = Arc::new(RecordedEcKvOperations::default());
-        let kv = KvIdentityGraph::new(RecordingEcKv::with_marker_delete_failure(operations, true));
-        kv.create(&ec_id, &live_entry())
-            .await
-            .expect("should create live entry");
-        tombstone_via_page_load(&kv, &ec_id).await;
-
-        kv.clear_withdrawal_marker(&ec_id)
-            .await
-            .expect("should accept a marker removed by another request");
-
-        assert!(
-            !kv.withdrawal_marker_exists(&ec_id, checked_current_timestamp())
+    async fn marker_delete_failure_requires_confirmed_removal() {
+        let ec_id = snapshot_ec_id();
+        for (case, removed) in [("concurrent removal", true), ("marker remains", false)] {
+            let operations = Arc::new(RecordedEcKvOperations::default());
+            let kv = KvIdentityGraph::new(RecordingEcKv::with_marker_delete_failure(
+                operations, removed,
+            ));
+            kv.create(&ec_id, &live_entry())
                 .await
-                .expect("should confirm marker removal"),
-            "completion marker should remain absent"
-        );
-    }
+                .expect("should seed row");
+            tombstone_via_page_load(&kv, &ec_id).await;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn clear_withdrawal_marker_preserves_delete_error_when_marker_remains() {
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let operations = Arc::new(RecordedEcKvOperations::default());
-        let kv = KvIdentityGraph::new(RecordingEcKv::with_marker_delete_failure(operations, false));
-        kv.create(&ec_id, &live_entry())
-            .await
-            .expect("should create live entry");
-        tombstone_via_page_load(&kv, &ec_id).await;
+            let result = kv.clear_withdrawal_marker(&ec_id).await;
 
-        assert!(
-            kv.clear_withdrawal_marker(&ec_id).await.is_err(),
-            "a marker that remains after delete failure should block revival"
-        );
-        assert!(
-            kv.withdrawal_marker_exists(&ec_id, checked_current_timestamp())
-                .await
-                .expect("should confirm marker remains"),
-            "completion marker should remain present"
-        );
+            assert_eq!(
+                result.is_ok(),
+                removed,
+                "{case}: should accept only a confirmed removal: {result:?}"
+            );
+            assert_eq!(
+                kv.withdrawal_marker_exists(&ec_id, checked_current_timestamp())
+                    .await
+                    .expect("should check marker"),
+                !removed,
+                "{case}: should report final marker state"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3578,86 +3499,82 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn tombstone_existing_from_snapshot_retries_cas_conflict() {
-        let graph = KvIdentityGraph::new(ConflictInjectingEcKv::new(1));
+    async fn tombstone_retry_classifies_conflict_success_exhaustion_and_disappearance() {
         let ec_id = snapshot_ec_id();
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed");
-        let snapshot = graph.load_snapshot(&ec_id).await;
+        for (case, conflicts, has_generation, disappears, live_after) in [
+            ("retry succeeds", 1, true, false, Some(false)),
+            // A generation-unavailable snapshot refreshes once before its CAS. The
+            // refresh must not spend an attempt, so the fifth write still lands.
+            (
+                "refresh does not consume a write attempt",
+                4,
+                false,
+                false,
+                Some(false),
+            ),
+            // Every CAS attempt loses, so the row stays live after the cookie is
+            // cleared and the caller must see a failure it can report.
+            (
+                "retry limit exhausted",
+                MAX_CAS_RETRIES,
+                true,
+                false,
+                Some(true),
+            ),
+            ("row disappears during retry", 1, true, true, None),
+        ] {
+            let graph = if disappears {
+                let store = DisappearOnConflictEcKv::new(conflicts);
+                store.seed_live(&ec_id).await;
+                KvIdentityGraph::new(store)
+            } else {
+                let graph = KvIdentityGraph::new(ConflictInjectingEcKv::new(conflicts));
+                graph
+                    .create(&ec_id, &live_entry())
+                    .await
+                    .expect("should seed row");
+                graph
+            };
+            let snapshot = if has_generation {
+                graph.load_snapshot(&ec_id).await
+            } else {
+                EcKvSnapshot::Present {
+                    ec_id: ec_id.clone(),
+                    entry: Box::new(live_entry()),
+                    generation: None,
+                }
+            };
 
-        let outcome = graph
-            .tombstone_existing_from_snapshot(&ec_id, snapshot)
-            .await;
+            let outcome = graph
+                .tombstone_existing_from_snapshot(&ec_id, snapshot)
+                .await;
 
-        assert!(
-            outcome
-                .entry_for(&ec_id)
-                .is_some_and(|entry| !entry.consent.ok),
-            "should retry the conflict and persist the tombstone"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn tombstone_gen_unavailable_survives_four_conflicts_then_writes() {
-        // A generation-unavailable snapshot refreshes once before its CAS. That
-        // refresh must not spend a CAS attempt, so a withdrawal tombstone still
-        // persists after four conflicts and a successful fifth write.
-        let graph = KvIdentityGraph::new(ConflictInjectingEcKv::new(4));
-        let ec_id = snapshot_ec_id();
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed");
-        let snapshot = EcKvSnapshot::Present {
-            ec_id: ec_id.clone(),
-            entry: Box::new(live_entry()),
-            generation: None,
-        };
-
-        let outcome = graph
-            .tombstone_existing_from_snapshot(&ec_id, snapshot)
-            .await;
-
-        assert!(
-            outcome
-                .entry_for(&ec_id)
-                .is_some_and(|entry| !entry.consent.ok),
-            "the fifth CAS attempt must persist the tombstone after a refresh and four conflicts"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn tombstone_existing_from_snapshot_returns_failed_after_cas_exhaustion() {
-        // Every CAS attempt loses its race, so the row stays live with consent
-        // granted while the browser cookie is already cleared. The caller must
-        // see a failure it can report rather than a silent no-op.
-        let graph = KvIdentityGraph::new(ConflictInjectingEcKv::new(MAX_CAS_RETRIES));
-        let ec_id = snapshot_ec_id();
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed");
-        let snapshot = graph.load_snapshot(&ec_id).await;
-
-        let outcome = graph
-            .tombstone_existing_from_snapshot(&ec_id, snapshot)
-            .await;
-
-        assert!(
-            matches!(outcome, EcKvSnapshot::Failed { .. }),
-            "CAS exhaustion must report a failed withdrawal"
-        );
-        let (stored, _) = graph
-            .get(&ec_id)
-            .await
-            .expect("should read store")
-            .expect("row should remain");
-        assert!(
-            stored.consent.ok,
-            "the row is still live, which is exactly why the failure must be reported"
-        );
+            match live_after {
+                Some(false) => assert!(
+                    outcome
+                        .entry_for(&ec_id)
+                        .is_some_and(|entry| !entry.consent.ok),
+                    "{case}: should return persisted tombstone"
+                ),
+                Some(true) => assert!(
+                    matches!(outcome, EcKvSnapshot::Failed { .. }),
+                    "{case}: should report failure"
+                ),
+                None => assert!(
+                    matches!(outcome, EcKvSnapshot::Missing { .. }),
+                    "{case}: should return missing"
+                ),
+            }
+            assert_eq!(
+                graph
+                    .get(&ec_id)
+                    .await
+                    .expect("should read store")
+                    .map(|(entry, _)| entry.consent.ok),
+                live_after,
+                "{case}: should persist only a confirmed withdrawal"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3677,32 +3594,6 @@ mod tests {
         assert!(
             matches!(outcome, EcKvSnapshot::Failed { .. }),
             "a failed tombstone write should return failed snapshot state"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn tombstone_existing_from_snapshot_noop_when_row_disappears_on_retry() {
-        let store = DisappearOnConflictEcKv::new(1);
-        store.seed_live(&snapshot_ec_id()).await;
-        let graph = KvIdentityGraph::new(store);
-        let ec_id = snapshot_ec_id();
-        let snapshot = graph.load_snapshot(&ec_id).await;
-
-        let outcome = graph
-            .tombstone_existing_from_snapshot(&ec_id, snapshot)
-            .await;
-
-        assert!(
-            matches!(outcome, EcKvSnapshot::Missing { .. }),
-            "a row that disappears during retry becomes a no-op"
-        );
-        assert!(
-            graph
-                .get(&ec_id)
-                .await
-                .expect("should read store")
-                .is_none(),
-            "must not recreate the disappeared key"
         );
     }
 
@@ -4083,26 +3974,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn tombstone_existing_from_snapshot_succeeds_without_backend_for_tombstone() {
-        let graph = KvIdentityGraph::failing("unavailable-store");
-        let ec_id = snapshot_ec_id();
-        let snapshot = EcKvSnapshot::Present {
-            ec_id: ec_id.clone(),
-            entry: Box::new(KvEntry::tombstone(1_000)),
-            generation: Some(3),
-        };
-
-        let outcome = graph
-            .tombstone_existing_from_snapshot(&ec_id, snapshot.clone())
-            .await;
-
-        assert_eq!(
-            outcome, snapshot,
-            "authoritative tombstone should not touch unavailable backend"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn tombstone_existing_from_snapshot_uses_existing_generation() {
         let kv = KvIdentityGraph::in_memory("test_store");
         let ec_id = format!("{}.ABC123", "a".repeat(64));
@@ -4186,113 +4057,103 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn withdrawal_failed_clock_does_not_create_absent_root() {
-        let operations = Arc::new(RecordedEcKvOperations::default());
-        let graph = KvIdentityGraph::new(RecordingEcKv::new(Arc::clone(&operations)));
+    async fn withdrawal_with_failed_clock_confirms_missing_or_held_root() {
         let ec_id = snapshot_ec_id();
-        graph
-            .write_withdrawal_marker(&ec_id, 1000)
-            .await
-            .expect("should seed a marker without a root");
-        operations.reset();
-        let missing = graph.load_snapshot(&ec_id).await;
-
-        let outcome = graph
-            .tombstone_unproven_missing(&ec_id, missing, None)
-            .await;
-
-        assert!(
-            matches!(outcome, EcKvSnapshot::Missing { .. }),
-            "absent root should remain missing"
-        );
-        assert!(
+        for (case, held) in [("absent root", false), ("live root with stale miss", true)] {
+            let operations = Arc::new(RecordedEcKvOperations::default());
+            let graph = if held {
+                KvIdentityGraph::new(RecordingEcKv::with_stale_lookups(
+                    Arc::clone(&operations),
+                    1,
+                ))
+            } else {
+                KvIdentityGraph::new(RecordingEcKv::new(Arc::clone(&operations)))
+            };
+            if held {
+                graph
+                    .create(&ec_id, &concurrent_live_entry())
+                    .await
+                    .expect("should seed live row with partner IDs");
+            }
             graph
-                .get(&ec_id)
+                .write_withdrawal_marker(&ec_id, 1000)
                 .await
-                .expect("should read absent root")
-                .is_none(),
-            "clock failure must not mint an unknown root"
-        );
-        assert_eq!(
-            operations.exact_check_count(),
-            1,
-            "should prove root absence despite the marker"
-        );
-        assert!(
-            operations.inserts().is_empty(),
-            "absent identity should cause no writes"
-        );
-    }
+                .expect("should seed a completion marker");
+            operations.reset();
+            let missing = graph.load_snapshot(&ec_id).await;
+            assert!(
+                matches!(missing, EcKvSnapshot::Missing { .. }),
+                "{case}: should start with a point-read miss"
+            );
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn withdrawal_failed_clock_stale_miss_tombstones_live_root() {
-        let operations = Arc::new(RecordedEcKvOperations::default());
-        let graph = KvIdentityGraph::new(RecordingEcKv::with_stale_lookups(
-            Arc::clone(&operations),
-            1,
-        ));
-        let ec_id = snapshot_ec_id();
-        graph
-            .create(&ec_id, &concurrent_live_entry())
-            .await
-            .expect("should seed a live row with partner IDs");
-        graph
-            .write_withdrawal_marker(&ec_id, 1000)
-            .await
-            .expect("should seed a completion marker left after root recreation");
-        operations.reset();
-        let missing = graph.load_snapshot(&ec_id).await;
-        assert!(
-            matches!(missing, EcKvSnapshot::Missing { .. }),
-            "should reproduce a stale point-read miss for the live row"
-        );
+            // None is the checked clock's failure result, not Unix epoch zero.
+            let outcome = graph
+                .tombstone_unproven_missing(&ec_id, missing, None)
+                .await;
 
-        // None is the checked clock's failure result, not Unix epoch zero.
-        let outcome = graph
-            .tombstone_unproven_missing(&ec_id, missing, None)
-            .await;
-
-        let (stored, generation) = graph
-            .get(&ec_id)
-            .await
-            .expect("should read back persisted withdrawal")
-            .expect("should retain the root");
-        assert!(
-            !stored.consent.ok,
-            "an unusable clock must not let a marker suppress withdrawal"
-        );
-        assert!(
-            stored.ids.is_empty(),
-            "withdrawal should clear stored partner IDs"
-        );
-        assert_eq!(
-            generation, 2,
-            "withdrawal should write the existing root once"
-        );
-        assert!(
-            outcome
-                .entry_for(&ec_id)
-                .is_some_and(|entry| !entry.consent.ok),
-            "clock failure should not fail a strongly confirmed withdrawal"
-        );
-        assert_eq!(
-            operations.exact_check_count(),
-            1,
-            "should strongly check the root"
-        );
-        assert_eq!(
-            operations.inserts(),
-            vec![
-                RecordedEcKvInsert {
-                    mode: EcKvWriteMode::Overwrite,
-                    ttl: TOMBSTONE_TTL
-                },
-                RecordedEcKvInsert {
-                    mode: EcKvWriteMode::Add,
-                    ttl: TOMBSTONE_TTL
-                },
-            ],
-            "should write only the root tombstone and its completion marker"
-        );
+            if held {
+                let (stored, generation) = graph
+                    .get(&ec_id)
+                    .await
+                    .expect("should read back persisted withdrawal")
+                    .expect("should retain the root");
+                assert!(
+                    !stored.consent.ok,
+                    "{case}: an unusable clock must not let a marker suppress withdrawal"
+                );
+                assert!(
+                    stored.ids.is_empty(),
+                    "{case}: withdrawal should clear stored partner IDs"
+                );
+                assert_eq!(
+                    generation, 2,
+                    "{case}: withdrawal should write the existing root once"
+                );
+                assert!(
+                    outcome
+                        .entry_for(&ec_id)
+                        .is_some_and(|entry| !entry.consent.ok),
+                    "{case}: clock failure should not fail a strongly confirmed withdrawal"
+                );
+                assert_eq!(
+                    operations.exact_check_count(),
+                    1,
+                    "{case}: should strongly check the root"
+                );
+                assert_eq!(
+                    operations.inserts(),
+                    vec![
+                        RecordedEcKvInsert {
+                            mode: EcKvWriteMode::Overwrite,
+                            ttl: TOMBSTONE_TTL
+                        },
+                        RecordedEcKvInsert {
+                            mode: EcKvWriteMode::Add,
+                            ttl: TOMBSTONE_TTL
+                        },
+                    ],
+                    "{case}: should write only the root tombstone and its completion marker"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, EcKvSnapshot::Missing { .. }),
+                    "{case}: should remain missing"
+                );
+                assert!(
+                    graph
+                        .get(&ec_id)
+                        .await
+                        .expect("should read store")
+                        .is_none(),
+                    "{case}: should not mint a root"
+                );
+                assert_eq!(
+                    operations.exact_check_count(),
+                    1,
+                    "{case}: should prove absence despite marker"
+                );
+                assert!(operations.inserts().is_empty(), "{case}: should not write");
+            }
+        }
     }
 }

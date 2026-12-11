@@ -482,34 +482,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_rejects_cookie_delimiters_in_posted_strings() {
-        let tcf = "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA";
-        let body = json!({"tcString": format!("{tcf}.; ts-ec=injected")});
-        assert_eq!(
-            snapshot(body)
-                .await
-                .expect_err("should reject cookie injection")
-                .status(),
-            StatusCode::BAD_REQUEST,
-            "should validate the complete posted string before cookie serialization"
-        );
-    }
-
-    #[tokio::test]
     async fn snapshot_rejects_unknown_fields_and_invalid_sections() {
-        for body in [
-            json!({"tcfString": "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA"}),
-            json!({"tcString": "invalid"}),
-            json!({"gppString": "DBABLA~A"}),
-            json!({"gppString": "DBABLA~not-a-valid-usnat-section"}),
-            json!({"unknown": true}),
-            json!({"tcString": null}),
-            json!({"gppString": null}),
-            json!({"applicableSections": null}),
-            json!({"applicableSections": [65536]}),
-            json!({"applicableSections": [-2]}),
-            json!({"applicableSections": [1.5]}),
-            json!({"applicableSections": vec![7; 33]}),
+        let tcf = "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA";
+        for (case, body) in [
+            (
+                "misspelled TCF field",
+                json!({"tcfString": "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA"}),
+            ),
+            ("malformed TCF", json!({"tcString": "invalid"})),
+            ("truncated GPP", json!({"gppString": "DBABLA~A"})),
+            (
+                "undecodable US section",
+                json!({"gppString": "DBABLA~not-a-valid-usnat-section"}),
+            ),
+            ("unknown key", json!({"unknown": true})),
+            ("null TCF", json!({"tcString": null})),
+            ("null GPP", json!({"gppString": null})),
+            ("null sections", json!({"applicableSections": null})),
+            ("section too large", json!({"applicableSections": [65536]})),
+            ("invalid sentinel", json!({"applicableSections": [-2]})),
+            ("fractional section", json!({"applicableSections": [1.5]})),
+            ("33 sections", json!({"applicableSections": vec![7; 33]})),
+            (
+                "delimiter in posted TCF string",
+                json!({"tcString": format!("{tcf}.; ts-ec=injected")}),
+            ),
         ] {
             assert_eq!(
                 snapshot(body)
@@ -517,7 +514,7 @@ mod tests {
                     .expect_err("should reject invalid contract")
                     .status(),
                 StatusCode::BAD_REQUEST,
-                "should validate every posted section and reject unknown fields"
+                "{case}: should reject invalid snapshot"
             );
         }
         assert!(

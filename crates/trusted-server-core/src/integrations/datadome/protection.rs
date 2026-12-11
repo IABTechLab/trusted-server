@@ -864,8 +864,8 @@ mod tests {
         (client, services)
     }
 
-    #[test]
-    fn protection_api_request_readback() {
+    #[tokio::test]
+    async fn protection_api_request_readback() {
         let (client, services) = services_with_allowing_protection_api();
         let config = DataDomeConfig {
             timeout_ms: 750,
@@ -880,15 +880,15 @@ mod tests {
             edgezero_core::http::HeaderValue::from_static("client-123"),
         );
 
-        let decision = futures::executor::block_on(integration.filter_protection_request(
-            RequestFilterInput {
+        let decision = integration
+            .filter_protection_request(RequestFilterInput {
                 settings: &settings,
                 services: &services,
                 request: &mut request,
                 geo_info: None,
                 is_integration_route: false,
-            },
-        ));
+            })
+            .await;
 
         assert!(
             matches!(decision, RequestFilterDecision::Continue(_)),
@@ -938,37 +938,46 @@ mod tests {
         settings: &Settings,
         services: &RuntimeServices,
         request: &mut Request<EdgeBody>,
+        staging: bool,
     ) -> RequestFilterDecision {
         let _guard = FASTLY_IS_STAGING_ENV_LOCK
             .lock()
             .expect("should lock staging environment test guard");
-        temp_env::with_var(crate::constants::ENV_FASTLY_IS_STAGING, Some("1"), || {
-            futures::executor::block_on(integration.filter_protection_request(RequestFilterInput {
-                settings,
-                services,
-                request,
-                geo_info: None,
-                is_integration_route: false,
-            }))
-        })
+        temp_env::with_var(
+            crate::constants::ENV_FASTLY_IS_STAGING,
+            staging.then_some("1"),
+            || {
+                // Poll here so the staging override stays in scope until the request finishes.
+                futures::executor::block_on(integration.filter_protection_request(
+                    RequestFilterInput {
+                        settings,
+                        services,
+                        request,
+                        geo_info: None,
+                        is_integration_route: false,
+                    },
+                ))
+            },
+        )
     }
 
-    fn filter_marks_request(
+    async fn filter_marks_request(
         config: DataDomeConfig,
         services: &RuntimeServices,
     ) -> Request<EdgeBody> {
-        filter_marks_request_with_geo(config, services, None)
+        filter_marks_request_with_geo(config, services, None).await
     }
 
-    fn filter_marks_request_with_geo(
+    async fn filter_marks_request_with_geo(
         config: DataDomeConfig,
         services: &RuntimeServices,
         geo_info: Option<&GeoInfo>,
     ) -> Request<EdgeBody> {
         filter_marks_request_for_uri(config, services, geo_info, "https://publisher.example/page")
+            .await
     }
 
-    fn filter_marks_request_for_uri(
+    async fn filter_marks_request_for_uri(
         config: DataDomeConfig,
         services: &RuntimeServices,
         geo_info: Option<&GeoInfo>,
@@ -982,15 +991,15 @@ mod tests {
             .uri(uri)
             .body(EdgeBody::empty())
             .expect("should build filter request");
-        let decision = futures::executor::block_on(integration.filter_protection_request(
-            RequestFilterInput {
+        let decision = integration
+            .filter_protection_request(RequestFilterInput {
                 settings: &settings,
                 services,
                 request: &mut request,
                 geo_info,
                 is_integration_route: false,
-            },
-        ));
+            })
+            .await;
         assert!(
             matches!(decision, RequestFilterDecision::Continue(_)),
             "an excluded request should continue without a Protection API response"
@@ -1218,302 +1227,152 @@ mod tests {
     }
 
     #[test]
-    fn protection_test_bypass_skips_api_suppresses_tag_and_strips_header() {
-        let config = DataDomeConfig {
-            enabled: true,
-            enable_protection: true,
-            protection_test_bypass: Some(ProtectionTestBypassConfig {
-                enabled: true,
-                credential_secret_store: None,
-                credential_secret_name: Some(Redacted::new(
-                    "temporary-test-credential-32-bytes!".to_string(),
-                )),
-            }),
-            ..protection_config()
-        };
-        let integration = DataDomeIntegration::try_new(config).expect("should create integration");
-        let (client, services) = services_without_protection_api();
-        let settings = Settings::default();
-        let mut request = request_for_filter();
-        request.headers_mut().insert(
-            super::super::HEADER_DATADOME_TEST_BYPASS,
-            edgezero_core::http::HeaderValue::from_static("temporary-test-credential-32-bytes!"),
-        );
-
-        let decision = filter_with_staging(&integration, &settings, &services, &mut request);
-
-        assert!(
-            matches!(decision, RequestFilterDecision::Continue(_)),
-            "a matching test credential should continue without a challenge"
-        );
-        assert!(
-            has_client_tag_suppression_marker(&request),
-            "the bypass should suppress the automatic DataDome client tag"
-        );
-        assert!(
-            request
-                .headers()
-                .get(super::super::HEADER_DATADOME_TEST_BYPASS)
-                .is_none(),
-            "the bypass credential must not reach the publisher origin"
-        );
-        assert!(
-            client.requests().is_empty(),
-            "a matching test credential must not call the Protection API"
-        );
-    }
-
-    #[test]
-    fn protection_test_bypass_header_is_stripped_when_unconfigured_or_disabled() {
-        for protection_test_bypass in [
-            None,
-            Some(ProtectionTestBypassConfig {
-                enabled: false,
-                credential_secret_store: None,
-                credential_secret_name: Some(Redacted::new(
-                    "temporary-test-credential-32-bytes!".to_string(),
-                )),
-            }),
-        ] {
-            let config = DataDomeConfig {
-                enabled: true,
-                enable_protection: true,
-                protection_test_bypass,
+    fn staging_bypass_strips_credentials_and_only_suppresses_for_valid_input() {
+        struct Case {
+            name: &'static str,
+            staging: bool,
+            enabled: Option<bool>,
+            supplied: &'static [&'static str],
+            exclude_page: bool,
+            suppress_tag: bool,
+            api_calls: usize,
+        }
+        const VALID: &str = "temporary-test-credential-32-bytes!";
+        let cases = [
+            Case {
+                name: "valid credential",
+                staging: true,
+                enabled: Some(true),
+                supplied: &[VALID],
+                exclude_page: false,
+                suppress_tag: true,
+                api_calls: 0,
+            },
+            Case {
+                name: "unconfigured",
+                staging: true,
+                enabled: None,
+                supplied: &["stale-test-credential"],
+                exclude_page: false,
+                suppress_tag: false,
+                api_calls: 1,
+            },
+            Case {
+                name: "disabled",
+                staging: true,
+                enabled: Some(false),
+                supplied: &["stale-test-credential"],
+                exclude_page: false,
+                suppress_tag: false,
+                api_calls: 1,
+            },
+            Case {
+                name: "outside staging",
+                staging: false,
+                enabled: Some(true),
+                supplied: &[VALID],
+                exclude_page: false,
+                suppress_tag: false,
+                api_calls: 1,
+            },
+            Case {
+                name: "valid on excluded page",
+                staging: true,
+                enabled: Some(true),
+                supplied: &[VALID],
+                exclude_page: true,
+                suppress_tag: true,
+                api_calls: 0,
+            },
+            Case {
+                name: "wrong credential",
+                staging: true,
+                enabled: Some(true),
+                supplied: &["wrong-credential"],
+                exclude_page: false,
+                suppress_tag: false,
+                api_calls: 1,
+            },
+            Case {
+                name: "duplicate credentials",
+                staging: true,
+                enabled: Some(true),
+                supplied: &[VALID, VALID],
+                exclude_page: false,
+                suppress_tag: false,
+                api_calls: 1,
+            },
+        ];
+        for case in cases {
+            let label = case.name;
+            let mut config = DataDomeConfig {
+                protection_test_bypass: case.enabled.map(|enabled| ProtectionTestBypassConfig {
+                    enabled,
+                    credential_secret_store: None,
+                    credential_secret_name: Some(Redacted::new(VALID.to_string())),
+                }),
                 ..protection_config()
             };
-            let integration =
-                DataDomeIntegration::try_new(config).expect("should create integration");
-            let (client, services) = services_with_allowing_protection_api();
+            if case.exclude_page {
+                config
+                    .protection_exclusion_rules
+                    .push(ProtectionExclusionRuleConfig {
+                        id: "staging-page-exclusion".to_string(),
+                        enabled: true,
+                        methods: Vec::new(),
+                        matcher: ProtectionMatcherConfig::PathExact {
+                            paths: vec!["/page".to_string()],
+                        },
+                    });
+            }
+            let integration = DataDomeIntegration::try_new(config)
+                .unwrap_or_else(|error| panic!("{label}: should create integration: {error:?}"));
+            let (client, services) = if case.api_calls == 0 {
+                services_without_protection_api()
+            } else {
+                services_with_allowing_protection_api()
+            };
             let settings = Settings::default();
             let mut request = request_for_filter();
-            request.headers_mut().insert(
-                super::super::HEADER_DATADOME_TEST_BYPASS,
-                edgezero_core::http::HeaderValue::from_static("stale-test-credential"),
-            );
+            for value in case.supplied {
+                request.headers_mut().append(
+                    super::super::HEADER_DATADOME_TEST_BYPASS,
+                    edgezero_core::http::HeaderValue::from_static(value),
+                );
+            }
 
-            let decision = filter_with_staging(&integration, &settings, &services, &mut request);
+            let decision = filter_with_staging(
+                &integration,
+                &settings,
+                &services,
+                &mut request,
+                case.staging,
+            );
 
             assert!(
                 matches!(decision, RequestFilterDecision::Continue(_)),
-                "an allowed Protection API response should continue"
+                "{label}: should continue"
             );
             assert!(
                 request
                     .headers()
-                    .get(super::super::HEADER_DATADOME_TEST_BYPASS)
+                    .get_all(super::super::HEADER_DATADOME_TEST_BYPASS)
+                    .iter()
+                    .next()
                     .is_none(),
-                "the bypass header must be stripped when the bypass is unconfigured or disabled"
+                "{label}: should strip all bypass credentials"
             );
-            assert!(
-                !has_client_tag_suppression_marker(&request),
-                "an inactive bypass must not suppress the DataDome client tag"
+            assert_eq!(
+                has_client_tag_suppression_marker(&request),
+                case.suppress_tag,
+                "{label}: should set the tag suppression marker only for a valid staging bypass"
             );
             assert_eq!(
                 client.requests().len(),
-                1,
-                "an inactive bypass must still call the Protection API"
+                case.api_calls,
+                "{label}: should call the Protection API for inactive bypasses"
             );
         }
-    }
-
-    #[test]
-    fn protection_test_bypass_is_inactive_outside_staging() {
-        let config = DataDomeConfig {
-            enabled: true,
-            enable_protection: true,
-            protection_test_bypass: Some(ProtectionTestBypassConfig {
-                enabled: true,
-                credential_secret_store: None,
-                credential_secret_name: Some(Redacted::new(
-                    "temporary-test-credential-32-bytes!".to_string(),
-                )),
-            }),
-            ..protection_config()
-        };
-        let integration = DataDomeIntegration::try_new(config).expect("should create integration");
-        let (client, services) = services_with_allowing_protection_api();
-        let settings = Settings::default();
-        let mut request = request_for_filter();
-        request.headers_mut().insert(
-            super::super::HEADER_DATADOME_TEST_BYPASS,
-            edgezero_core::http::HeaderValue::from_static("temporary-test-credential-32-bytes!"),
-        );
-
-        let _guard = FASTLY_IS_STAGING_ENV_LOCK
-            .lock()
-            .expect("should lock staging environment test guard");
-        let decision = temp_env::with_var(
-            crate::constants::ENV_FASTLY_IS_STAGING,
-            None::<&str>,
-            || {
-                futures::executor::block_on(integration.filter_protection_request(
-                    RequestFilterInput {
-                        settings: &settings,
-                        services: &services,
-                        request: &mut request,
-                        geo_info: None,
-                        is_integration_route: false,
-                    },
-                ))
-            },
-        );
-
-        assert!(
-            matches!(decision, RequestFilterDecision::Continue(_)),
-            "an allowed Protection API response should continue"
-        );
-        assert!(
-            request
-                .headers()
-                .get(super::super::HEADER_DATADOME_TEST_BYPASS)
-                .is_none(),
-            "the bypass credential must be stripped outside staging"
-        );
-        assert!(
-            !has_client_tag_suppression_marker(&request),
-            "the bypass must not suppress the DataDome client tag outside staging"
-        );
-        assert_eq!(
-            client.requests().len(),
-            1,
-            "the bypass must still call the Protection API outside staging"
-        );
-    }
-
-    #[test]
-    fn protection_test_bypass_wins_over_other_exclusions() {
-        let config = DataDomeConfig {
-            enabled: true,
-            enable_protection: true,
-            protection_exclusion_rules: vec![ProtectionExclusionRuleConfig {
-                id: "staging-page-exclusion".to_string(),
-                enabled: true,
-                methods: Vec::new(),
-                matcher: ProtectionMatcherConfig::PathExact {
-                    paths: vec!["/page".to_string()],
-                },
-            }],
-            protection_test_bypass: Some(ProtectionTestBypassConfig {
-                enabled: true,
-                credential_secret_store: None,
-                credential_secret_name: Some(Redacted::new(
-                    "temporary-test-credential-32-bytes!".to_string(),
-                )),
-            }),
-            ..protection_config()
-        };
-        let integration = DataDomeIntegration::try_new(config).expect("should create integration");
-        let (client, services) = services_without_protection_api();
-        let settings = Settings::default();
-        let mut request = request_for_filter();
-        request.headers_mut().insert(
-            super::super::HEADER_DATADOME_TEST_BYPASS,
-            edgezero_core::http::HeaderValue::from_static("temporary-test-credential-32-bytes!"),
-        );
-
-        let decision = filter_with_staging(&integration, &settings, &services, &mut request);
-
-        assert!(
-            matches!(decision, RequestFilterDecision::Continue(_)),
-            "a matching test credential should continue"
-        );
-        assert!(
-            has_client_tag_suppression_marker(&request),
-            "a matching test credential should suppress the tag even on an excluded path"
-        );
-        assert!(
-            client.requests().is_empty(),
-            "a matching test credential must not call the Protection API"
-        );
-    }
-
-    #[test]
-    fn protection_test_bypass_strips_invalid_credential_without_bypassing() {
-        let config = DataDomeConfig {
-            enabled: true,
-            enable_protection: true,
-            protection_test_bypass: Some(ProtectionTestBypassConfig {
-                enabled: true,
-                credential_secret_store: None,
-                credential_secret_name: Some(Redacted::new(
-                    "temporary-test-credential-32-bytes!".to_string(),
-                )),
-            }),
-            ..protection_config()
-        };
-        let integration = DataDomeIntegration::try_new(config).expect("should create integration");
-        let (client, services) = services_with_allowing_protection_api();
-        let settings = Settings::default();
-        let mut request = request_for_filter();
-        request.headers_mut().insert(
-            super::super::HEADER_DATADOME_TEST_BYPASS,
-            edgezero_core::http::HeaderValue::from_static("wrong-credential"),
-        );
-
-        let decision = filter_with_staging(&integration, &settings, &services, &mut request);
-
-        assert!(
-            matches!(decision, RequestFilterDecision::Continue(_)),
-            "an allowed Protection API response should continue"
-        );
-        assert!(
-            !has_client_tag_suppression_marker(&request),
-            "a non-matching credential must not suppress the DataDome client tag"
-        );
-        assert!(
-            request
-                .headers()
-                .get(super::super::HEADER_DATADOME_TEST_BYPASS)
-                .is_none(),
-            "an invalid bypass credential must not reach the publisher origin"
-        );
-        assert_eq!(
-            client.requests().len(),
-            1,
-            "a non-matching credential must still call the Protection API"
-        );
-    }
-
-    #[test]
-    fn duplicate_test_bypass_headers_fail_closed_and_are_all_stripped() {
-        let config = DataDomeConfig {
-            enabled: true,
-            enable_protection: true,
-            protection_test_bypass: Some(ProtectionTestBypassConfig {
-                enabled: true,
-                credential_secret_store: None,
-                credential_secret_name: Some(Redacted::new(
-                    "temporary-test-credential-32-bytes!".to_string(),
-                )),
-            }),
-            ..protection_config()
-        };
-        let integration = DataDomeIntegration::try_new(config).expect("should create integration");
-        let (client, services) = services_with_allowing_protection_api();
-        let settings = Settings::default();
-        let mut request = request_for_filter();
-        for value in [
-            "temporary-test-credential-32-bytes!",
-            "temporary-test-credential-32-bytes!",
-        ] {
-            request.headers_mut().append(
-                super::super::HEADER_DATADOME_TEST_BYPASS,
-                edgezero_core::http::HeaderValue::from_static(value),
-            );
-        }
-
-        let decision = filter_with_staging(&integration, &settings, &services, &mut request);
-
-        assert!(matches!(decision, RequestFilterDecision::Continue(_)));
-        assert!(
-            request
-                .headers()
-                .get(super::super::HEADER_DATADOME_TEST_BYPASS)
-                .is_none(),
-            "all duplicate bypass values should be stripped"
-        );
-        assert!(!has_client_tag_suppression_marker(&request));
-        assert_eq!(client.requests().len(), 1);
     }
 
     #[test]
@@ -1536,7 +1395,7 @@ mod tests {
             edgezero_core::http::HeaderValue::from_static("short"),
         );
 
-        let decision = filter_with_staging(&integration, &settings, &services, &mut request);
+        let decision = filter_with_staging(&integration, &settings, &services, &mut request, true);
 
         assert!(matches!(decision, RequestFilterDecision::Continue(_)));
         assert!(
@@ -1584,8 +1443,8 @@ mod tests {
         assert_eq!(suppression_skip_log_level(true, false), log::Level::Debug);
     }
 
-    #[test]
-    fn ip_exclusions_mark_requests_for_client_tag_suppression() {
+    #[tokio::test]
+    async fn ip_exclusions_mark_requests_for_client_tag_suppression() {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
         let mut inline = DataDomeConfig {
             enabled: true,
@@ -1594,7 +1453,7 @@ mod tests {
             ..protection_config()
         };
         let inline_request =
-            filter_marks_request(inline.clone(), &noop_services_with_client_ip(ip));
+            filter_marks_request(inline.clone(), &noop_services_with_client_ip(ip)).await;
         assert!(
             has_client_tag_suppression_marker(&inline_request),
             "inline IP exclusions should mark the request"
@@ -1613,7 +1472,7 @@ mod tests {
             NoopSecretStore,
             ip,
         );
-        let source_request = filter_marks_request(inline, &source_services);
+        let source_request = filter_marks_request(inline, &source_services).await;
         assert!(
             has_client_tag_suppression_marker(&source_request),
             "Config Store IP exclusions should mark the request"
@@ -1633,7 +1492,7 @@ mod tests {
             ..protection_config()
         };
         let structured_request =
-            filter_marks_request(structured_ip, &noop_services_with_client_ip(ip));
+            filter_marks_request(structured_ip, &noop_services_with_client_ip(ip)).await;
         assert!(
             has_client_tag_suppression_marker(&structured_request),
             "structured IP exclusions should mark the request"
@@ -1661,15 +1520,15 @@ mod tests {
             ip,
         );
         let structured_source_request =
-            filter_marks_request(structured_source, &structured_services);
+            filter_marks_request(structured_source, &structured_services).await;
         assert!(
             has_client_tag_suppression_marker(&structured_source_request),
             "structured Config Store IP exclusions should mark the request"
         );
     }
 
-    #[test]
-    fn non_ip_exclusions_do_not_mark_requests_for_client_tag_suppression() {
+    #[tokio::test]
+    async fn non_ip_exclusions_do_not_mark_requests_for_client_tag_suppression() {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
         let cases = [
             (
@@ -1711,7 +1570,8 @@ mod tests {
                 ..protection_config()
             };
             let request =
-                filter_marks_request_for_uri(config, &noop_services_with_client_ip(ip), None, uri);
+                filter_marks_request_for_uri(config, &noop_services_with_client_ip(ip), None, uri)
+                    .await;
             assert!(
                 !has_client_tag_suppression_marker(&request),
                 "matching non-IP exclusion should not mark {uri}"
@@ -1719,8 +1579,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn overlapping_path_and_ip_exclusions_still_mark_request() {
+    #[tokio::test]
+    async fn overlapping_path_and_ip_exclusions_still_mark_request() {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
         let config = DataDomeConfig {
             enabled: true,
@@ -1746,7 +1606,7 @@ mod tests {
             ..protection_config()
         };
 
-        let request = filter_marks_request(config, &noop_services_with_client_ip(ip));
+        let request = filter_marks_request(config, &noop_services_with_client_ip(ip)).await;
 
         assert!(
             has_client_tag_suppression_marker(&request),
@@ -1754,8 +1614,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn asn_exclusions_do_not_mark_requests_for_client_tag_suppression() {
+    #[tokio::test]
+    async fn asn_exclusions_do_not_mark_requests_for_client_tag_suppression() {
         let config = DataDomeConfig {
             enabled: true,
             enable_protection: true,
@@ -1778,15 +1638,16 @@ mod tests {
             config,
             &noop_services_with_client_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
             Some(&geo_info),
-        );
+        )
+        .await;
         assert!(
             !has_client_tag_suppression_marker(&request),
             "ASN exclusions should not mark the request"
         );
     }
 
-    #[test]
-    fn non_matching_ip_does_not_mark_request_for_client_tag_suppression() {
+    #[tokio::test]
+    async fn non_matching_ip_does_not_mark_request_for_client_tag_suppression() {
         let config = DataDomeConfig {
             enabled: true,
             enable_protection: true,
@@ -1796,7 +1657,8 @@ mod tests {
         let request = filter_marks_request(
             config,
             &noop_services_with_client_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))),
-        );
+        )
+        .await;
         assert!(
             !has_client_tag_suppression_marker(&request),
             "a non-matching IP should not mark the request"
@@ -1865,8 +1727,8 @@ mod tests {
         assert_eq!(truncate_utf8("ééé", -4), "éé");
     }
 
-    #[test]
-    fn protection_skips_options_preflight_to_preserve_cors() {
+    #[tokio::test]
+    async fn protection_skips_options_preflight_to_preserve_cors() {
         // CORS preflight guard: OPTIONS requests pass through the integration
         // request-filter pipeline before `cors_preflight_identify`. DataDome must
         // not challenge a preflight — browsers do not follow a challenge response
@@ -1882,15 +1744,15 @@ mod tests {
             .expect("should build OPTIONS preflight request");
         let integration = protection_integration();
 
-        let decision = futures::executor::block_on(integration.filter_protection_request(
-            RequestFilterInput {
+        let decision = integration
+            .filter_protection_request(RequestFilterInput {
                 settings: &settings,
                 services: &services,
                 request: &mut request,
                 geo_info: None,
                 is_integration_route: false,
-            },
-        ));
+            })
+            .await;
 
         assert!(
             matches!(decision, RequestFilterDecision::Continue(_)),
@@ -1898,8 +1760,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn get_challenge_passes_the_verdict_body_through() {
+    #[tokio::test]
+    async fn get_challenge_passes_the_verdict_body_through() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         client.respond_to(
@@ -1915,15 +1777,15 @@ mod tests {
         let settings = Settings::default();
         let mut request = request_for_filter();
 
-        let decision = futures::executor::block_on(integration.filter_protection_request(
-            RequestFilterInput {
+        let decision = integration
+            .filter_protection_request(RequestFilterInput {
                 settings: &settings,
                 services: &services,
                 request: &mut request,
                 geo_info: None,
                 is_integration_route: false,
-            },
-        ));
+            })
+            .await;
 
         let RequestFilterDecision::Respond { response, .. } = decision else {
             panic!("should challenge the GET on a DataDome 403 verdict");

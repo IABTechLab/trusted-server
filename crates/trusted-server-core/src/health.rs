@@ -200,60 +200,64 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn failed_router_uses_adapter_methods_and_shared_terminal_policy() {
-        futures::executor::block_on(async {
-            let router = startup_unavailable_router(&[Method::GET, Method::HEAD]);
-            for (method, path, status, body) in [
-                (Method::GET, "/health?check=1", 200, "ok"),
-                (Method::GET, "/ready", 503, "Service Unavailable\n"),
-                (Method::GET, "/", 503, "Service Unavailable\n"),
-                (Method::GET, "/nested/path", 503, "Service Unavailable\n"),
-                (Method::HEAD, "/ready", 503, ""),
-                (Method::HEAD, "/nested/path", 503, ""),
-                (Method::POST, "/nested/path", 405, ""),
-            ] {
-                let response = router
-                    .oneshot(
-                        request_builder()
-                            .method(method.clone())
-                            .uri(path)
-                            .body(Body::empty())
-                            .expect("should build failed-router request"),
-                    )
-                    .await
-                    .expect("should serve failed-router response");
-                assert_eq!(
-                    response.status().as_u16(),
-                    status,
-                    "should preserve method policy for {method} {path}"
+    #[tokio::test]
+    async fn failed_router_uses_adapter_methods_and_shared_terminal_policy() {
+        let router = startup_unavailable_router(&[Method::GET, Method::HEAD]);
+        for (method, path, status, body) in [
+            (Method::GET, "/health?check=1", 200, "ok"),
+            (Method::GET, "/ready", 503, "Service Unavailable\n"),
+            (Method::GET, "/", 503, "Service Unavailable\n"),
+            (Method::GET, "/nested/path", 503, "Service Unavailable\n"),
+            (Method::HEAD, "/ready", 503, ""),
+            (Method::HEAD, "/nested/path", 503, ""),
+            (Method::POST, "/nested/path", 405, ""),
+        ] {
+            let response = router
+                .oneshot(
+                    request_builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "{method} {path}: should build failed-router request, got {err:?}"
+                            )
+                        }),
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("{method} {path}: should serve failed-router response, got {err:?}")
+                });
+            assert_eq!(
+                response.status().as_u16(),
+                status,
+                "{method} {path}: should preserve method policy"
+            );
+            if status != 405 {
+                assert!(
+                    response.extensions().get::<OperationalResponse>().is_some(),
+                    "{method} {path}: should mark fixed response terminal"
                 );
-                if status != 405 {
-                    assert!(
-                        response.extensions().get::<OperationalResponse>().is_some(),
-                        "should mark fixed response terminal"
-                    );
-                    assert_eq!(
-                        response.headers()[header::CACHE_CONTROL],
-                        "no-store",
-                        "should prevent caching"
-                    );
-                    assert!(
-                        !response.headers().contains_key(header::SET_COOKIE),
-                        "should omit cookies"
-                    );
-                    assert_eq!(
-                        response
-                            .into_body()
-                            .into_bytes()
-                            .expect("should read fixed body")
-                            .as_ref(),
-                        body.as_bytes(),
-                        "should preserve exact body"
-                    );
-                }
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "no-store",
+                    "{method} {path}: should prevent caching"
+                );
+                assert!(
+                    !response.headers().contains_key(header::SET_COOKIE),
+                    "{method} {path}: should omit cookies"
+                );
+                assert_eq!(
+                    response
+                        .into_body()
+                        .into_bytes()
+                        .unwrap_or_else(|| panic!("{method} {path}: should read fixed body"))
+                        .as_ref(),
+                    body.as_bytes(),
+                    "{method} {path}: should preserve exact body"
+                );
             }
-        });
+        }
     }
 
     struct Delegate(Arc<AtomicUsize>);
@@ -301,93 +305,96 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hook_short_circuits_probes_and_preserves_ordinary_delegation() {
-        futures::executor::block_on(async {
-            let calls = Arc::new(AtomicUsize::new(0));
-            for state in [StartupState::Ready, StartupState::Unavailable] {
-                for method in [Method::GET, Method::HEAD] {
-                    for (path, live) in [("/health?probe=1", true), ("/ready?probe=1", false)] {
-                        let hook = ProbePreDispatchHook::new(
-                            state,
-                            Some(Arc::new(Delegate(Arc::clone(&calls)))),
-                        );
-                        let request = request_builder()
-                            .method(method.clone())
-                            .uri(path)
-                            .body(Body::empty())
-                            .expect("should build request");
-                        let Err(response) = run_pre_dispatch_hook(hook, request).await else {
-                            panic!("should intercept probe");
-                        };
-                        let ready = live || state == StartupState::Ready;
-                        assert_eq!(
-                            response.status().as_u16(),
-                            if ready { 200 } else { 503 },
-                            "should report startup outcome"
-                        );
-                        assert_eq!(
-                            response.headers()[header::CACHE_CONTROL],
-                            "no-store",
-                            "should disable caching"
-                        );
-                        assert!(
-                            response.extensions().get::<OperationalResponse>().is_some(),
-                            "should mark terminal response"
-                        );
-                        let body = response.into_body().into_bytes().expect("should read body");
-                        let expected = if method == Method::HEAD {
-                            ""
-                        } else if live {
-                            "ok"
-                        } else if ready {
-                            "ready"
-                        } else {
-                            "Service Unavailable\n"
-                        };
-                        assert_eq!(
-                            body.as_ref(),
-                            expected.as_bytes(),
-                            "should serve exact body"
-                        );
-                    }
+    #[tokio::test]
+    async fn hook_short_circuits_probes_and_preserves_ordinary_delegation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        for state in [StartupState::Ready, StartupState::Unavailable] {
+            for method in [Method::GET, Method::HEAD] {
+                for (path, live) in [("/health?probe=1", true), ("/ready?probe=1", false)] {
+                    let hook = ProbePreDispatchHook::new(
+                        state,
+                        Some(Arc::new(Delegate(Arc::clone(&calls)))),
+                    );
+                    let request = request_builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap_or_else(|err| {
+                            panic!("{state:?}, {method} {path}: should build request, got {err:?}")
+                        });
+                    let Err(response) = run_pre_dispatch_hook(hook, request).await else {
+                        panic!("{state:?}, {method} {path}: should intercept probe");
+                    };
+                    let ready = live || state == StartupState::Ready;
+                    assert_eq!(
+                        response.status().as_u16(),
+                        if ready { 200 } else { 503 },
+                        "{state:?}, {method} {path}: should report startup outcome"
+                    );
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "no-store",
+                        "{state:?}, {method} {path}: should disable caching"
+                    );
+                    assert!(
+                        response.extensions().get::<OperationalResponse>().is_some(),
+                        "{state:?}, {method} {path}: should mark terminal response"
+                    );
+                    let body = response
+                        .into_body()
+                        .into_bytes()
+                        .unwrap_or_else(|| panic!("{state:?}, {method} {path}: should read body"));
+                    let expected = if method == Method::HEAD {
+                        ""
+                    } else if live {
+                        "ok"
+                    } else if ready {
+                        "ready"
+                    } else {
+                        "Service Unavailable\n"
+                    };
+                    assert_eq!(
+                        body.as_ref(),
+                        expected.as_bytes(),
+                        "{state:?}, {method} {path}: should serve exact body"
+                    );
                 }
             }
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                0,
-                "should skip delegate for probes"
-            );
-            let hook = ProbePreDispatchHook::new(
-                StartupState::Ready,
-                Some(Arc::new(Delegate(Arc::clone(&calls)))),
-            );
-            let request = request_builder()
-                .uri("/ordinary?query=1")
-                .body(Body::empty())
-                .expect("should build ordinary request");
-            let Err(response) = run_pre_dispatch_hook(hook, request).await else {
-                panic!("should return delegate response");
-            };
-            assert_eq!(
-                response.status(),
-                StatusCode::ACCEPTED,
-                "should preserve delegate response"
-            );
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                1,
-                "should delegate exactly once"
-            );
-            let hook = ProbePreDispatchHook::new(StartupState::Unavailable, None);
-            let request = request_builder()
-                .uri("/ordinary?query=1")
-                .body(Body::empty())
-                .expect("should build ordinary request");
-            let continued = run_pre_dispatch_hook(hook, request)
-                .await
-                .expect("should continue without a delegate");
-            assert_eq!(continued.uri(), "/ordinary?query=1", "should preserve URI");
-        });
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "should skip delegate for probes"
+        );
+        let hook = ProbePreDispatchHook::new(
+            StartupState::Ready,
+            Some(Arc::new(Delegate(Arc::clone(&calls)))),
+        );
+        let request = request_builder()
+            .uri("/ordinary?query=1")
+            .body(Body::empty())
+            .expect("should build ordinary request");
+        let Err(response) = run_pre_dispatch_hook(hook, request).await else {
+            panic!("should return delegate response");
+        };
+        assert_eq!(
+            response.status(),
+            StatusCode::ACCEPTED,
+            "should preserve delegate response"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "should delegate exactly once"
+        );
+        let hook = ProbePreDispatchHook::new(StartupState::Unavailable, None);
+        let request = request_builder()
+            .uri("/ordinary?query=1")
+            .body(Body::empty())
+            .expect("should build ordinary request");
+        let continued = run_pre_dispatch_hook(hook, request)
+            .await
+            .expect("should continue without a delegate");
+        assert_eq!(continued.uri(), "/ordinary?query=1", "should preserve URI");
     }
 }

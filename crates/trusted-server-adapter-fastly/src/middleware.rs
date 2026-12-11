@@ -477,7 +477,8 @@ mod tests {
     #[test]
     fn sets_geo_unavailable_header_when_no_geo_info() {
         let settings = settings_with_response_headers(vec![]);
-        let mut response = empty_response();
+        let mut response =
+            response_with_headers(&[("x-geo-country", "FR"), ("x-geo-city", "Example City")]);
 
         apply_finalize_headers(&settings, None, &mut response);
 
@@ -489,16 +490,6 @@ mod tests {
             Some("false"),
             "should set X-Geo-Info-Available: false when no geo info is available"
         );
-    }
-
-    #[test]
-    fn strips_origin_geo_detail_when_no_geo_info() {
-        let settings = settings_with_response_headers(vec![]);
-        let mut response =
-            response_with_headers(&[("x-geo-country", "FR"), ("x-geo-city", "Example City")]);
-
-        apply_finalize_headers(&settings, None, &mut response);
-
         assert!(
             response.headers().get("x-geo-country").is_none()
                 && response.headers().get("x-geo-city").is_none(),
@@ -686,40 +677,56 @@ mod tests {
     // ---------------------------------------------------------------------------
 
     #[test]
-    fn finalize_handle_reports_the_request_geo() {
+    fn finalize_handle_reports_request_geo_except_for_401() {
         let reader_ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7));
         let settings = settings_with_response_headers(vec![]);
         let middleware = FinalizeResponseMiddleware::new(Arc::new(settings));
-        let mut ctx = empty_ctx();
-        ctx.extensions_mut().insert(RequestGeo::new(
-            Some(reader_ip),
-            Some(sample_geo("Springfield")),
-        ));
-        let handler =
-            Arc::new(
-                |_ctx: RequestContext| async move { Ok::<Response, EdgeError>(empty_response()) },
-            );
 
-        let response =
-            block_on(middleware.handle(ctx, Next::new(&[], &*handler))).expect("should succeed");
-
-        for (name, value) in [
-            ("x-geo-city", "Springfield"),
-            ("x-geo-info-available", "true"),
+        for (status, available, city) in [
+            (StatusCode::OK, "true", Some("Springfield")),
+            (StatusCode::UNAUTHORIZED, "false", None),
         ] {
+            let mut ctx = empty_ctx();
+            ctx.extensions_mut().insert(RequestGeo::new(
+                Some(reader_ip),
+                Some(sample_geo("Springfield")),
+            ));
+            let handler = move |_ctx: RequestContext| async move {
+                let mut response = empty_response();
+                *response.status_mut() = status;
+                Ok::<Response, EdgeError>(response)
+            };
+
+            // Finalize a real request context under Fastly's runtime-free executor.
+            let response = block_on(middleware.handle(ctx, Next::new(&[], &handler)))
+                .expect("should finalize response");
+
+            assert_eq!(
+                response.status(),
+                status,
+                "{status}: should preserve response status"
+            );
             assert_eq!(
                 response
                     .headers()
-                    .get(name)
+                    .get("x-geo-info-available")
                     .and_then(|value| value.to_str().ok()),
-                Some(value),
-                "should report {name} from the entry point's geo"
+                Some(available),
+                "{status}: should report geo availability"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-geo-city")
+                    .and_then(|value| value.to_str().ok()),
+                city,
+                "{status}: should withhold location detail only for 401"
             );
         }
     }
 
-    #[test]
-    fn finalize_handle_injects_geo_unavailable_on_ok_response() {
+    #[tokio::test]
+    async fn finalize_handle_injects_geo_unavailable_on_ok_response() {
         let settings = settings_with_response_headers(vec![]);
         let middleware = FinalizeResponseMiddleware::new(Arc::new(settings));
         let handler =
@@ -727,7 +734,9 @@ mod tests {
                 |_ctx: RequestContext| async move { Ok::<Response, EdgeError>(empty_response()) },
             );
 
-        let response = block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
+        let response = middleware
+            .handle(empty_ctx(), Next::new(&[], &*handler))
+            .await
             .expect("should succeed");
 
         assert_eq!(
@@ -738,20 +747,6 @@ mod tests {
             Some("false"),
             "should set X-Geo-Info-Available: false when geo returns None"
         );
-    }
-
-    #[test]
-    fn finalize_handle_marks_response_as_finalized() {
-        let settings = settings_with_response_headers(vec![]);
-        let middleware = FinalizeResponseMiddleware::new(Arc::new(settings));
-        let handler =
-            Arc::new(
-                |_ctx: RequestContext| async move { Ok::<Response, EdgeError>(empty_response()) },
-            );
-
-        let response = block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
-            .expect("should succeed");
-
         assert_eq!(
             response
                 .headers()
@@ -762,70 +757,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finalize_handle_absorbs_handler_error_and_injects_headers() {
-        let settings = settings_with_response_headers(vec![]);
-        let middleware = FinalizeResponseMiddleware::new(Arc::new(settings));
-        let handler = Arc::new(|_ctx: RequestContext| async move {
-            Err::<Response, EdgeError>(EdgeError::service_unavailable("test error"))
-        });
-
-        let response = block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
-            .expect("should absorb handler error into a response");
-
-        assert!(
-            response.status().is_server_error(),
-            "should produce a server-error status for absorbed handler error"
-        );
-        assert!(
-            response.headers().get("x-geo-info-available").is_some(),
-            "absorbed error response should still carry geo header"
-        );
-    }
-
-    #[test]
-    fn finalize_handle_withholds_geo_for_401() {
-        let settings = settings_with_response_headers(vec![]);
-        let middleware = FinalizeResponseMiddleware::new(Arc::new(settings));
-        let mut ctx = empty_ctx();
-        ctx.extensions_mut().insert(RequestGeo::new(
-            Some(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7))),
-            Some(sample_geo("Springfield")),
-        ));
-        let handler = Arc::new(|_ctx: RequestContext| async move {
-            let mut resp = empty_response();
-            *resp.status_mut() = StatusCode::UNAUTHORIZED;
-            Ok::<Response, EdgeError>(resp)
-        });
-
-        let response =
-            block_on(middleware.handle(ctx, Next::new(&[], &*handler))).expect("should succeed");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "should preserve 401 status"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("x-geo-info-available")
-                .and_then(|v| v.to_str().ok()),
-            Some("false"),
-            "should withhold the request geo from a 401"
-        );
-        assert!(
-            response.headers().get("x-geo-city").is_none(),
-            "should leave out the geo city on a 401"
-        );
-    }
-
     // ---------------------------------------------------------------------------
     // AuthMiddleware::handle tests
     // ---------------------------------------------------------------------------
 
-    #[test]
-    fn finalize_handle_preserves_duplicate_set_cookie_headers() {
+    #[tokio::test]
+    async fn finalize_handle_preserves_duplicate_set_cookie_headers() {
         // Regression guard: FinalizeResponseMiddleware must not drop duplicate
         // Set-Cookie headers. The old dispatch_with_config_handle path silently
         // collapsed them because fastly::Response uses set_header (last-wins).
@@ -841,7 +778,9 @@ mod tests {
             Ok::<Response, EdgeError>(resp)
         });
 
-        let response = block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
+        let response = middleware
+            .handle(empty_ctx(), Next::new(&[], &*handler))
+            .await
             .expect("should succeed");
 
         let cookie_count = response.headers().get_all("set-cookie").iter().count();
@@ -851,8 +790,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auth_handle_logs_a_configuration_error_once() {
+    #[tokio::test]
+    async fn auth_handle_logs_a_configuration_error_once() {
         let mut settings = settings_with_response_headers(vec![]);
         settings.handlers.clear();
         let middleware = AuthMiddleware::new(Arc::new(settings));
@@ -868,7 +807,9 @@ mod tests {
         let ctx = RequestContext::new(request, PathParams::new(HashMap::new()));
         let capture = LogCapture::start();
 
-        let response = block_on(middleware.handle(ctx, Next::new(&[], &*handler)))
+        let response = middleware
+            .handle(ctx, Next::new(&[], &*handler))
+            .await
             .expect("should answer the configuration error");
 
         assert_eq!(
@@ -888,48 +829,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finalize_handle_adds_version_header_to_a_handler_error() {
+    #[tokio::test]
+    async fn finalize_handle_adds_headers_to_handler_errors() {
         let version = trusted_server_core::constants::TS_GIT_VERSION
             .expect("should compile a git version into the test build");
         let middleware =
             FinalizeResponseMiddleware::new(Arc::new(settings_with_response_headers(vec![])));
-        let handler = Arc::new(|_ctx: RequestContext| async move {
-            Err::<Response, EdgeError>(EdgeError::internal(std::io::Error::other(
-                "example handler failure",
-            )))
-        });
-        let capture = LogCapture::start();
 
-        let response = block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
-            .expect("should render the handler error as a response");
+        for (case, status) in [
+            ("internal handler error", StatusCode::INTERNAL_SERVER_ERROR),
+            ("unavailable handler", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let handler = move |_ctx: RequestContext| async move {
+                Err::<Response, EdgeError>(if status == StatusCode::INTERNAL_SERVER_ERROR {
+                    EdgeError::internal(std::io::Error::other("example handler failure"))
+                } else {
+                    EdgeError::service_unavailable("test error")
+                })
+            };
+            let capture = LogCapture::start();
 
-        assert_eq!(
-            response.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "should answer the handler error with its status"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("x-ts-version")
-                .and_then(|value| value.to_str().ok()),
-            Some(version),
-            "should add x-ts-version to the handler error response"
-        );
-        let records = capture.take_all();
-        assert!(
-            matches!(
-                records.as_slice(),
-                [record] if record.level == log::Level::Error
-                    && !record.message.contains("example handler failure")
-            ),
-            "should log the handler error once, without its message"
-        );
+            let response = middleware
+                .handle(empty_ctx(), Next::new(&[], &handler))
+                .await
+                .expect("should render handler error as a response");
+
+            assert_eq!(
+                response.status(),
+                status,
+                "{case}: should retain the handler status"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-geo-info-available")
+                    .and_then(|value| value.to_str().ok()),
+                Some("false"),
+                "{case}: should add geo availability"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-ts-version")
+                    .and_then(|value| value.to_str().ok()),
+                Some(version),
+                "{case}: should add git version"
+            );
+            if status == StatusCode::INTERNAL_SERVER_ERROR {
+                let records = capture.take_all();
+                assert!(
+                    matches!(records.as_slice(), [record] if record.level == log::Level::Error
+                        && !record.message.contains("example handler failure")),
+                    "{case}: should log one error without disclosing its message"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn auth_handle_passes_through_when_auth_not_configured() {
+    #[tokio::test]
+    async fn auth_handle_passes_through_when_auth_not_configured() {
         let settings = test_settings();
         let middleware = AuthMiddleware::new(Arc::new(settings));
         let handler =
@@ -937,7 +895,9 @@ mod tests {
                 |_ctx: RequestContext| async move { Ok::<Response, EdgeError>(empty_response()) },
             );
 
-        let response = block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
+        let response = middleware
+            .handle(empty_ctx(), Next::new(&[], &*handler))
+            .await
             .expect("should pass through when auth is not configured");
 
         assert_eq!(
@@ -1019,85 +979,76 @@ mod tests {
     }
 
     #[test]
-    fn version_synthesized_headers_skip_a_service_version_with_surrounding_space() {
-        for service_version in [" 42", "42 ", "\t42"] {
-            let fields = version_synthesized_headers(Some(service_version));
-
-            assert!(
-                fields.get(HEADER_X_TS_FASTLY_VERSION).is_none(),
-                "should leave out the unportable service version {service_version:?}"
+    fn version_synthesized_headers_only_add_portable_service_versions() {
+        for (case, version, expected) in [
+            ("portable", Some("42"), Some("42")),
+            ("absent", None, None),
+            ("leading space", Some(" 42"), None),
+            ("trailing space", Some("42 "), None),
+            ("leading tab", Some("\t42"), None),
+        ] {
+            let fields = version_synthesized_headers(version);
+            assert_eq!(
+                fields
+                    .get(HEADER_X_TS_FASTLY_VERSION)
+                    .and_then(|value| value.to_str().ok()),
+                expected,
+                "{case}: should omit unavailable or unportable runtime versions"
             );
             assert_eq!(
                 fields.get(trusted_server_core::constants::HEADER_X_TS_VERSION),
                 synthesized_response_headers()
                     .get(trusted_server_core::constants::HEADER_X_TS_VERSION),
-                "should keep the base set for {service_version:?}"
+                "{case}: should retain the base git version"
             );
-            SynthesizedResponseHeaders::new(fields).expect("should keep a set EdgeZero installs");
+            SynthesizedResponseHeaders::new(fields).unwrap_or_else(|error| {
+                panic!("{case}: should keep a set EdgeZero installs: {error}")
+            });
         }
     }
 
     #[test]
-    fn version_synthesized_headers_add_a_portable_service_version() {
-        let fields = version_synthesized_headers(Some("42"));
-
-        assert_eq!(
-            fields
-                .get(HEADER_X_TS_FASTLY_VERSION)
-                .and_then(|value| value.to_str().ok()),
-            Some("42"),
-            "should add the service version to the base set"
-        );
-        assert!(
-            version_synthesized_headers(None)
-                .get(HEADER_X_TS_FASTLY_VERSION)
-                .is_none(),
-            "should add nothing when the service version is unset"
-        );
-    }
-
-    #[test]
-    fn per_request_synthesized_headers_carry_geo_version_and_operator_headers() {
-        let settings = settings_with_response_headers(vec![("x-operator", "kept")]);
-
-        let fields = synthesized_fields(&per_request_synthesized_headers(
-            &settings,
-            Some(&sample_geo("San Francisco")),
-        ));
-
-        for (name, value) in [
-            ("x-geo-city", "San Francisco"),
-            ("x-geo-country", "US"),
-            ("x-geo-info-available", "true"),
-            ("x-operator", "kept"),
+    fn per_request_synthesized_headers_project_geo_and_operator_headers() {
+        for (case, geo, operator, availability) in [
+            (
+                "resolved request",
+                Some(sample_geo("San Francisco")),
+                vec![("x-operator", "kept")],
+                "true",
+            ),
+            ("unresolved request", None, vec![], "false"),
         ] {
+            let settings = settings_with_response_headers(operator);
+            let fields =
+                synthesized_fields(&per_request_synthesized_headers(&settings, geo.as_ref()));
+
             assert_eq!(
-                fields.get(name).and_then(|value| value.to_str().ok()),
-                Some(value),
-                "should synthesize {name}"
+                fields
+                    .get(HEADER_X_GEO_INFO_AVAILABLE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(availability),
+                "{case}: should synthesize availability"
+            );
+            if geo.is_some() {
+                for (name, value) in [
+                    ("x-geo-city", "San Francisco"),
+                    ("x-geo-country", "US"),
+                    ("x-operator", "kept"),
+                ] {
+                    assert_eq!(
+                        fields.get(name).and_then(|value| value.to_str().ok()),
+                        Some(value),
+                        "{case}: should synthesize {name}"
+                    );
+                }
+            }
+            assert_eq!(
+                fields.get(trusted_server_core::constants::HEADER_X_TS_VERSION),
+                synthesized_response_headers()
+                    .get(trusted_server_core::constants::HEADER_X_TS_VERSION),
+                "{case}: should synthesize the git version"
             );
         }
-        assert_eq!(
-            fields.get(trusted_server_core::constants::HEADER_X_TS_VERSION),
-            synthesized_response_headers().get(trusted_server_core::constants::HEADER_X_TS_VERSION),
-            "should synthesize the git version"
-        );
-    }
-
-    #[test]
-    fn per_request_synthesized_headers_report_unavailable_geo() {
-        let fields = synthesized_fields(&per_request_synthesized_headers(
-            &settings_with_response_headers(vec![]),
-            None,
-        ));
-
-        assert_eq!(
-            fields
-                .get(HEADER_X_GEO_INFO_AVAILABLE)
-                .and_then(|value| value.to_str().ok()),
-            Some("false"),
-            "should synthesize x-geo-info-available: false without geo"
-        );
     }
 
     #[test]

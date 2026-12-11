@@ -1128,35 +1128,40 @@ mod tests {
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
 
     #[test]
-    fn container_id_validation_matches_gtm_pattern() {
-        use validator::Validate as _;
-
-        let config = |id: &str| -> GoogleTagManagerConfig {
-            serde_json::from_value(serde_json::json!({ "container_id": id }))
-                .expect("should deserialize GTM config")
-        };
-
-        // Well-formed container ids pass.
-        for good in ["GTM-ABCD", "GTM-ABCD1234", "GTM-A1B2C3D4E5"] {
-            config(good)
-                .validate()
-                .unwrap_or_else(|err| panic!("valid container id {good:?} should pass: {err:?}"));
-        }
-
-        // Malformed ids are rejected: wrong prefix, too short, lowercase, bad
-        // chars, empty.
-        for bad in [
-            "ABCD1234",
-            "GTM-abc",
-            "gtm-ABCD",
-            "GTM-AB",
-            "GTM_ABCD",
-            "GTM-ABCD!",
-            "",
+    fn validates_container_id_prefix_character_set_and_length() {
+        let long = format!("GTM-{}", "X".repeat(50));
+        for (case, id, valid) in [
+            ("minimum length", "GTM-ABCD", true),
+            ("letters and digits", "GTM-ABCD1234", true),
+            ("mixed alphanumeric", "GTM-A1B2C3D4E5", true),
+            ("alternate eight-character ID", "GTM-TEST1234", true),
+            ("alternate alphanumeric ID", "GTM-ABC123XYZ", true),
+            ("maximum length", "GTM-12345678901234567890", true),
+            ("mixed digits and letters", "GTM-MIXEDCASE123", true),
+            ("bare ID", "ABCD1234", false),
+            ("unprefixed word", "INVALID", false),
+            ("lowercase ID", "GTM-abc", false),
+            ("lowercase prefix", "gtm-ABCD", false),
+            ("too short", "GTM-AB", false),
+            ("just below minimum", "GTM-ABC", false),
+            ("empty suffix", "GTM-", false),
+            ("missing hyphen", "GTM_ABCD", false),
+            ("exclamation", "GTM-ABCD!", false),
+            ("at sign", "GTM-AB@CD", false),
+            ("space", "GTM-AB CD", false),
+            ("lowercase with digits", "GTM-abc123", false),
+            ("empty", "", false),
+            ("just above maximum", "GTM-123456789012345678901", false),
+            ("far above maximum", long.as_str(), false),
         ] {
-            config(bad)
-                .validate()
-                .expect_err(&format!("invalid container id {bad:?} should be rejected"));
+            let config: GoogleTagManagerConfig =
+                serde_json::from_value(serde_json::json!({"container_id": id}))
+                    .expect("should deserialize GTM config");
+            assert_eq!(
+                config.validate().is_ok(),
+                valid,
+                "{case}: should validate container ID {id:?}"
+            );
         }
     }
 
@@ -1174,78 +1179,87 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_gtm_urls() {
-        // All URL patterns should be rewritten via the shared regex
-        let input = r#"
-            var a = "https://www.googletagmanager.com/gtm.js";
-            var b = "//www.googletagmanager.com/gtm.js";
-            var c = "https://www.google-analytics.com/collect";
-            var d = "//www.google-analytics.com/g/collect";
-            var e = "http://www.googletagmanager.com/gtm.js";
-            var f = "https://analytics.google.com/g/collect";
-            var g = "//analytics.google.com/collect";
-        "#;
+    fn rewrites_only_routed_google_urls() {
+        for (case, input, expected) in [
+            (
+                "HTTPS container",
+                "https://www.googletagmanager.com/gtm.js",
+                "/integrations/google_tag_manager/gtm.js",
+            ),
+            (
+                "protocol-relative container",
+                "//www.googletagmanager.com/gtm.js",
+                "/integrations/google_tag_manager/gtm.js",
+            ),
+            (
+                "HTTPS analytics",
+                "https://www.google-analytics.com/collect",
+                "/integrations/google_tag_manager/collect",
+            ),
+            (
+                "protocol-relative analytics",
+                "//www.google-analytics.com/g/collect",
+                "/integrations/google_tag_manager/g/collect",
+            ),
+            (
+                "HTTP container",
+                "http://www.googletagmanager.com/gtm.js",
+                "/integrations/google_tag_manager/gtm.js",
+            ),
+            (
+                "HTTPS analytics alias",
+                "https://analytics.google.com/g/collect",
+                "/integrations/google_tag_manager/g/collect",
+            ),
+            (
+                "protocol-relative analytics alias",
+                "//analytics.google.com/collect",
+                "/integrations/google_tag_manager/collect",
+            ),
+            (
+                "unrelated host",
+                "https://example.com/script.js",
+                "https://example.com/script.js",
+            ),
+            (
+                "spoofed subdomain",
+                "https://www.googletagmanager.com.evil.example/collect",
+                "https://www.googletagmanager.com.evil.example/collect",
+            ),
+            (
+                "bare container hostname",
+                "www.googletagmanager.com",
+                "www.googletagmanager.com",
+            ),
+            (
+                "bare analytics hostname",
+                "www.google-analytics.com",
+                "www.google-analytics.com",
+            ),
+        ] {
+            // Bare domains may be concatenated into complete URLs by the script itself.
+            let input = format!("var x = \"{input}\";");
+            let expected = format!("var x = \"{expected}\";");
+            assert_eq!(
+                GoogleTagManagerIntegration::rewrite_gtm_urls(&input),
+                expected,
+                "{case}: should rewrite only the routed URL"
+            );
+        }
 
-        let result = GoogleTagManagerIntegration::rewrite_gtm_urls(input);
-
-        assert!(result.contains("/integrations/google_tag_manager/gtm.js"));
-        assert!(result.contains("/integrations/google_tag_manager/collect"));
-        assert!(result.contains("/integrations/google_tag_manager/g/collect"));
-        assert!(!result.contains("www.googletagmanager.com"));
-        assert!(!result.contains("www.google-analytics.com"));
-        assert!(
-            !result.contains("analytics.google.com"),
-            "analytics.google.com should be rewritten"
+        let script = concat!(
+            r#"var a = "https://www.googletagmanager.com/gtm.js";"#,
+            r#"var b = "//www.google-analytics.com/g/collect";"#,
+            r#"var c = "https://analytics.google.com/collect";"#,
         );
-    }
-
-    #[test]
-    fn test_rewrite_analytics_google_com_full_urls() {
-        // Full analytics.google.com URLs (with // prefix) SHOULD be rewritten
-        // for HTML attributes where we see the complete URL.
-        let input = r#"var f = "https://analytics.google.com/g/collect";"#;
-        let result = GoogleTagManagerIntegration::rewrite_gtm_urls(input);
-        assert!(
-            result.contains("/integrations/google_tag_manager/g/collect"),
-            "Full analytics.google.com URLs should be rewritten"
-        );
-        assert!(
-            !result.contains("analytics.google.com"),
-            "analytics.google.com should be replaced"
-        );
-    }
-
-    #[test]
-    fn test_rewrite_preserves_non_gtm_urls() {
-        let input = r#"var x = "https://example.com/script.js";"#;
-        let result = GoogleTagManagerIntegration::rewrite_gtm_urls(input);
-        assert_eq!(input, result);
-    }
-
-    #[test]
-    fn test_rewrite_rejects_subdomain_spoofing() {
-        // Should NOT rewrite URLs where the GTM domain is a subdomain of another domain
-        let input = r#"var x = "https://www.googletagmanager.com.evil.com/collect";"#;
-        let result = GoogleTagManagerIntegration::rewrite_gtm_urls(input);
-        assert_eq!(input, result, "should not rewrite spoofed subdomain URLs");
-    }
-
-    #[test]
-    fn test_rewrite_does_not_touch_bare_domain_strings() {
-        // Bare domain strings (without // prefix) must NOT be rewritten.
-        // gtag.js stores domains as bare strings and constructs URLs dynamically:
-        //   "https://" + domain + "/g/collect"
-        // Rewriting the bare domain produces broken URLs like:
-        //   https://integrations/google_tag_manager/g/collect
-        let input = r#"var d = "www.googletagmanager.com";"#;
-        let result = GoogleTagManagerIntegration::rewrite_gtm_urls(input);
-        assert_eq!(input, result, "bare domain strings should not be rewritten");
-
-        let input2 = r#"var d = "www.google-analytics.com";"#;
-        let result2 = GoogleTagManagerIntegration::rewrite_gtm_urls(input2);
         assert_eq!(
-            input2, result2,
-            "bare google-analytics domain should not be rewritten"
+            GoogleTagManagerIntegration::rewrite_gtm_urls(script),
+            concat!(
+                r#"var a = "/integrations/google_tag_manager/gtm.js";"#,
+                r#"var b = "/integrations/google_tag_manager/g/collect";"#,
+                r#"var c = "/integrations/google_tag_manager/collect";"#,
+            ),
+            "should rewrite every routed URL in one script, not only the first"
         );
     }
 
@@ -1277,142 +1291,152 @@ mod tests {
     }
 
     #[test]
-    fn gtm_js_answers_with_the_configured_container_whatever_is_asked_for() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtm.js?id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtm.js target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy(
-                "https://www.googletagmanager.com/gtm.js?id=GTM-CONFIGURED".to_string()
+    fn gtm_js_pins_its_container_and_preserves_environment_parameters() {
+        let second = ["GTM-SECOND1"];
+        let cases: [(_, _, _, &[&str], _); 5] = [
+            (
+                "unconfigured ID",
+                "?id=GTM-ATTACKER",
+                "GTM-CONFIGURED",
+                &[],
+                "id=GTM-CONFIGURED",
             ),
-            "the container this origin serves is the configured one, not a requested one"
-        );
-    }
-
-    #[test]
-    fn gtm_js_is_not_widened_by_allowed_tag_ids() {
-        // `allowed_tag_ids` is documented for `gtag/js`. Honouring it here too
-        // would extend it silently, and would make `container_id` mean
-        // "whichever configured container the client asked for".
-        let integration =
-            GoogleTagManagerIntegration::new(tag_config("GTM-FIRST01", &["GTM-SECOND1"]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtm.js?id=GTM-SECOND1",
-        )
-        .expect("should resolve a gtm.js target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy("https://www.googletagmanager.com/gtm.js?id=GTM-FIRST01".to_string()),
-            "an allowed tag id must not select the container gtm.js serves"
-        );
-    }
-
-    #[test]
-    fn gtm_js_keeps_environment_parameters_alongside_the_configured_id() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtm.js\
-?id=GTM-CONFIGURED&l=dataLayer2&gtm_auth=abc&gtm_preview=env-3",
-        )
-        .expect("should resolve a gtm.js target");
-
-        assert_eq!(
-            into_proxy_url(target),
-            "https://www.googletagmanager.com/gtm.js\
-?l=dataLayer2&gtm_auth=abc&gtm_preview=env-3&id=GTM-CONFIGURED",
-            "should preserve environment parameters"
-        );
-    }
-
-    #[test]
-    fn gtm_js_without_a_query_uses_the_configured_id() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtm.js",
-        )
-        .expect("should resolve a gtm.js target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy(
-                "https://www.googletagmanager.com/gtm.js?id=GTM-CONFIGURED".to_string()
+            ("omitted ID", "", "GTM-CONFIGURED", &[], "id=GTM-CONFIGURED"),
+            (
+                "mixed-case duplicate IDs",
+                "?ID=GTM-ATTACKER&Id=GTM-OTHER",
+                "GTM-CONFIGURED",
+                &[],
+                "id=GTM-CONFIGURED",
             ),
-            "should fall back to the configured container"
-        );
-    }
-
-    #[test]
-    fn gtag_js_redirects_a_tag_id_the_publisher_has_not_configured() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js?id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Redirect(
-                "https://www.googletagmanager.com/gtag/js?id=GTM-ATTACKER".to_string()
+            (
+                "ID only allowed for gtag",
+                "?id=GTM-SECOND1",
+                "GTM-FIRST01",
+                &second,
+                "id=GTM-FIRST01",
             ),
-            "should never serve an unconfigured tag from the publisher origin"
-        );
-    }
-
-    #[test]
-    fn gtag_js_proxies_the_configured_container_and_allowed_tag_ids() {
-        let integration =
-            GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &["G-MEASURE1"]));
-
-        for id in ["GTM-CONFIGURED", "G-MEASURE1"] {
-            let target = resolve_target(
+            (
+                "environment parameters",
+                "?id=GTM-CONFIGURED&l=dataLayer2&gtm_auth=abc&gtm_preview=env-3",
+                "GTM-CONFIGURED",
+                &[],
+                "l=dataLayer2&gtm_auth=abc&gtm_preview=env-3&id=GTM-CONFIGURED",
+            ),
+        ];
+        for (case, query, configured, allowed, expected) in cases {
+            let integration = GoogleTagManagerIntegration::new(tag_config(configured, allowed));
+            let actual = resolve_target(
                 &integration,
-                &format!(
-                    "https://edge.example.com/integrations/google_tag_manager/gtag/js?id={id}"
-                ),
+                &format!("https://edge.example.com/integrations/google_tag_manager/gtm.js{query}"),
             )
-            .expect("should resolve a gtag target");
-
+            .expect("should resolve container route");
             assert_eq!(
-                target,
-                GtmTarget::Proxy(format!("https://www.googletagmanager.com/gtag/js?id={id}")),
-                "should proxy the allowed tag id `{id}` unchanged"
+                actual,
+                GtmTarget::Proxy(format!(
+                    "https://www.googletagmanager.com/gtm.js?{expected}"
+                )),
+                "{case}: should pin the configured container and preserve unrelated safe parameters"
             );
         }
     }
 
     #[test]
-    fn a_script_request_naming_no_tag_falls_back_to_the_configured_container() {
-        // Upstream answers 200 for anything, so a request naming no tag cannot
-        // be forwarded as-is. Pinning it to the configured container keeps the
-        // tag working without letting the request choose what is served.
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        for path in ["/gtag/js", "/gtm.js"] {
-            let target = resolve_target(
+    fn gtag_js_proxies_only_the_configured_tag_or_exact_allowlist_matches() {
+        let measured = ["G-MEASURE1"];
+        let merchant = ["MC-ABCD1234"];
+        let cases: [(_, _, _, &[&str], _, _); 10] = [
+            (
+                "configured container",
+                "/gtag/js",
+                "?id=GTM-CONFIGURED",
+                &measured,
+                false,
+                "id=GTM-CONFIGURED",
+            ),
+            (
+                "allowed measurement tag",
+                "/gtag/js",
+                "?id=G-MEASURE1",
+                &measured,
+                false,
+                "id=G-MEASURE1",
+            ),
+            (
+                "unconfigured tag",
+                "/gtag/js",
+                "?id=GTM-ATTACKER",
+                &[],
+                true,
+                "id=GTM-ATTACKER",
+            ),
+            (
+                "no gtag ID",
+                "/gtag/js",
+                "",
+                &[],
+                false,
+                "id=GTM-CONFIGURED",
+            ),
+            ("no gtm ID", "/gtm.js", "", &[], false, "id=GTM-CONFIGURED"),
+            (
+                "allowed merchant tag",
+                "/gtag/js",
+                "?id=MC-ABCD1234",
+                &merchant,
+                false,
+                "id=MC-ABCD1234",
+            ),
+            (
+                "mixed-case duplicate ID",
+                "/gtag/js",
+                "?ID=GTM-CONFIGURED&id=GTM-ATTACKER",
+                &[],
+                false,
+                "id=GTM-CONFIGURED",
+            ),
+            (
+                "duplicate ID",
+                "/gtag/js",
+                "?id=GTM-CONFIGURED&id=GTM-ATTACKER",
+                &[],
+                false,
+                "id=GTM-CONFIGURED",
+            ),
+            (
+                "semicolon in environment value",
+                "/gtag/js",
+                "?l=x;id=GTM-ATTACKER",
+                &[],
+                false,
+                "l=x%3Bid%3DGTM-ATTACKER&id=GTM-CONFIGURED",
+            ),
+            (
+                "case-changed measurement tag",
+                "/gtag/js",
+                "?id=g-measure1",
+                &measured,
+                true,
+                "id=g-measure1",
+            ),
+        ];
+        for (case, path, query, allowed, redirect, expected_query) in cases {
+            let integration =
+                GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", allowed));
+            let actual = resolve_target(
                 &integration,
-                &format!("https://edge.example.com/integrations/google_tag_manager{path}"),
+                &format!("https://edge.example.com/integrations/google_tag_manager{path}{query}"),
             )
-            .expect("should resolve a target");
-
-            let url = into_proxy_url(target);
-            assert!(
-                url.ends_with("?id=GTM-CONFIGURED"),
-                "should pin `{path}` to the configured container: {url}"
+            .expect("should resolve script route");
+            let url = format!("https://www.googletagmanager.com{path}?{expected_query}");
+            let expected = if redirect {
+                GtmTarget::Redirect(url)
+            } else {
+                GtmTarget::Proxy(url)
+            };
+            assert_eq!(
+                actual, expected,
+                "{case}: should choose exactly one authorized tag and preserve safe query pairs"
             );
         }
     }
@@ -1461,17 +1485,42 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_a_plaintext_upstream() {
-        let config = tag_config("GTM-CONFIGURED", &[]);
-        let insecure = GoogleTagManagerConfig {
-            upstream_url: "http://www.googletagmanager.com".to_string(),
-            ..config
-        };
-
-        assert!(
-            insecure.validate().is_err(),
-            "should reject a non-https upstream"
-        );
+    fn config_requires_a_concrete_https_origin() {
+        for (case, upstream, valid) in [
+            ("plaintext", "http://www.googletagmanager.com", false),
+            ("uppercase HTTPS", "HTTPS://www.googletagmanager.com", true),
+            (
+                "custom origin with trailing slash",
+                "https://tags.example.com/",
+                true,
+            ),
+            ("wildcard custom host", "https://*.attacker.example", false),
+            (
+                "wildcard vendor host",
+                "https://*.googletagmanager.com", // allow-domain: googletagmanager.com
+                false,
+            ),
+            ("password", "https://user:password@tags.example.com", false),
+            ("username", "https://user@tags.example.com", false),
+            ("fragment", "https://tags.example.com#f", false),
+            ("query", "https://tags.example.com?x=1", false),
+            ("path", "https://tags.example.com/sub", false),
+            (
+                "path with trailing slash",
+                "https://tags.example.com/sub/",
+                false,
+            ),
+        ] {
+            let config = GoogleTagManagerConfig {
+                upstream_url: upstream.to_string(),
+                ..tag_config("GTM-CONFIGURED", &[])
+            };
+            assert_eq!(
+                config.validate().is_ok(),
+                valid,
+                "{case}: should accept only a concrete credential-free HTTPS origin"
+            );
+        }
     }
 
     #[test]
@@ -1503,129 +1552,6 @@ mod tests {
         assert!(
             config.validate().is_ok(),
             "should accept the tag id prefixes Google serves"
-        );
-    }
-
-    #[test]
-    fn gtag_js_serves_an_allowlisted_merchant_center_tag_first_party() {
-        // Merchant Center tags are served from `/gtag/js` even though `MC-` is
-        // absent from Google's published prefix tables. Rejecting the prefix in
-        // config would leave this request redirected off-origin, where a
-        // `script-src 'self'` refuses it and the tag never runs.
-        let integration =
-            GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &["MC-ABCD1234"]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js?id=MC-ABCD1234",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy("https://www.googletagmanager.com/gtag/js?id=MC-ABCD1234".to_string()),
-            "an allowlisted Merchant Center tag should be served from this origin"
-        );
-    }
-
-    #[test]
-    fn gtag_js_does_not_forward_a_second_cased_id_parameter() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        // The upstream honors only an exact-case `id`, so forwarding the raw
-        // query would let `ID=` pass validation while `id=` selects the tag.
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js\
-?ID=GTM-CONFIGURED&id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtag target");
-
-        let target_url = into_proxy_url(target);
-        assert!(
-            !target_url.contains("GTM-ATTACKER"),
-            "should not forward a second tag id: {target_url}"
-        );
-        assert_eq!(
-            target_url, "https://www.googletagmanager.com/gtag/js?id=GTM-CONFIGURED",
-            "should send exactly the validated tag id"
-        );
-    }
-
-    #[test]
-    fn gtag_js_collapses_duplicate_id_parameters() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js\
-?id=GTM-CONFIGURED&id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy(
-                "https://www.googletagmanager.com/gtag/js?id=GTM-CONFIGURED".to_string()
-            ),
-            "should keep only the validated tag id"
-        );
-    }
-
-    #[test]
-    fn a_smuggled_separator_cannot_choose_the_tag() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        // No `id` key is visible to this parser, so the request names no tag and
-        // the configured container is pinned; the smuggled text is re-encoded so
-        // the upstream cannot split it back out.
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js\
-?l=x;id=GTM-ATTACKER",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            into_proxy_url(target),
-            "https://www.googletagmanager.com/gtag/js\
-?l=x%3Bid%3DGTM-ATTACKER&id=GTM-CONFIGURED",
-            "should pin the configured container and neutralise the separator"
-        );
-    }
-
-    #[test]
-    fn gtm_js_does_not_forward_a_second_cased_id_parameter() {
-        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-
-        // Google honours only an exact-case `id`, so these are inert to it.
-        // Neither value may reach the upstream request this origin makes.
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtm.js\
-?ID=GTM-ATTACKER&Id=GTM-OTHER",
-        )
-        .expect("should resolve a gtm.js target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Proxy(
-                "https://www.googletagmanager.com/gtm.js?id=GTM-CONFIGURED".to_string()
-            ),
-            "should drop both cased keys and pin the configured container"
-        );
-    }
-
-    #[test]
-    fn config_accepts_an_uppercase_https_scheme() {
-        let config = GoogleTagManagerConfig {
-            upstream_url: "HTTPS://www.googletagmanager.com".to_string(),
-            ..tag_config("GTM-CONFIGURED", &[])
-        };
-
-        assert!(
-            config.validate().is_ok(),
-            "should accept the scheme spelling the proxy accepts"
         );
     }
 
@@ -1680,70 +1606,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gtag_js_redirects_a_case_variant_of_an_allowed_tag_id() {
-        let integration =
-            GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &["G-MEASURE1"]));
-
-        // Whether the upstream folds case is its own business; serving a
-        // spelling the operator did not configure would widen the allowlist.
-        let target = resolve_target(
-            &integration,
-            "https://edge.example.com/integrations/google_tag_manager/gtag/js?id=g-measure1",
-        )
-        .expect("should resolve a gtag target");
-
-        assert_eq!(
-            target,
-            GtmTarget::Redirect(
-                "https://www.googletagmanager.com/gtag/js?id=g-measure1".to_string()
-            ),
-            "should not serve a tag id spelled differently from the configured one"
+    #[tokio::test]
+    async fn proxy_config_pins_the_hosts_the_upstream_fetch_may_reach() {
+        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
+        let mut req = build_http_request(
+            Method::GET,
+            "https://edge.example.com/integrations/google_tag_manager/gtm.js",
+            EdgeBody::empty(),
         );
-    }
+        let path = req.uri().path().to_string();
+        let target_url = into_proxy_url(
+            integration
+                .build_target_url(&req, &path)
+                .expect("should resolve a gtm.js target"),
+        );
 
-    #[test]
-    fn proxy_config_pins_the_hosts_the_upstream_fetch_may_reach() {
-        futures::executor::block_on(async {
-            let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-            let mut req = build_http_request(
-                Method::GET,
-                "https://edge.example.com/integrations/google_tag_manager/gtm.js",
-                EdgeBody::empty(),
-            );
-            let path = req.uri().path().to_string();
-            let target_url = into_proxy_url(
-                integration
-                    .build_target_url(&req, &path)
-                    .expect("should resolve a gtm.js target"),
-            );
+        let proxy_config = integration
+            .build_proxy_config(&path, &mut req, &target_url)
+            .await
+            .expect("should build proxy config");
 
-            let proxy_config = integration
-                .build_proxy_config(&path, &mut req, &target_url)
-                .await
-                .expect("should build proxy config");
-
+        assert!(
+            proxy_config.require_https,
+            "the upstream fetch must not be downgradable"
+        );
+        assert!(
+            !proxy_config.allowed_domains.is_empty(),
+            "an empty allowlist would permit a redirect to any host"
+        );
+        // Every host the rewriter can point at must be reachable, or a
+        // redirect to it fails the allowlist and the beacon breaks.
+        for required in ["www.googletagmanager.com", GA_COLLECT_HOST, ANALYTICS_HOST] {
             assert!(
-                proxy_config.require_https,
-                "the upstream fetch must not be downgradable"
+                proxy_config
+                    .allowed_domains
+                    .iter()
+                    .any(|domain| domain == required),
+                "should permit {required}: {:?}",
+                proxy_config.allowed_domains
             );
-            assert!(
-                !proxy_config.allowed_domains.is_empty(),
-                "an empty allowlist would permit a redirect to any host"
-            );
-            // Every host the rewriter can point at must be reachable, or a
-            // redirect to it fails the allowlist and the beacon breaks.
-            for required in ["www.googletagmanager.com", GA_COLLECT_HOST, ANALYTICS_HOST] {
-                assert!(
-                    proxy_config
-                        .allowed_domains
-                        .iter()
-                        .any(|domain| domain == required),
-                    "should permit {required}: {:?}",
-                    proxy_config.allowed_domains
-                );
-            }
-        });
+        }
     }
 
     /// A scripted upstream that answers the URL `integration` proxies `req` to with `reply`.
@@ -1767,7 +1669,7 @@ mod tests {
     }
 
     /// Drives `handle` against a scripted upstream that returns `headers`.
-    fn handle_with_upstream_headers(
+    async fn handle_with_upstream_headers(
         path_and_query: &str,
         status: u16,
         headers: Vec<(&'static str, &'static str)>,
@@ -1786,12 +1688,14 @@ mod tests {
         );
         let (_clock, _client, services) = scripted_gtm_upstream(&integration, &req, reply);
 
-        futures::executor::block_on(integration.handle(&settings, &services, req))
+        integration
+            .handle(&settings, &services, req)
+            .await
             .expect("should handle the GTM request")
     }
 
-    #[test]
-    fn gtm_script_request_readback() {
+    #[tokio::test]
+    async fn gtm_script_request_readback() {
         let settings = create_test_settings();
         let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
         let req = http::Request::builder()
@@ -1819,7 +1723,9 @@ mod tests {
                 .body("var gtm = true;"),
         );
 
-        let response = futures::executor::block_on(integration.handle(&settings, &services, req))
+        let response = integration
+            .handle(&settings, &services, req)
+            .await
             .expect("should serve the GTM script");
 
         assert_eq!(response.status(), StatusCode::OK, "should serve the script");
@@ -1854,8 +1760,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_strips_first_party_headers_from_a_beacon_response() {
+    #[tokio::test]
+    async fn handle_strips_first_party_headers_from_a_beacon_response() {
         let response = handle_with_upstream_headers(
             "/integrations/google_tag_manager/g/collect?v=2",
             200,
@@ -1864,7 +1770,8 @@ mod tests {
                 ("clear-site-data", "\"cookies\""),
                 ("strict-transport-security", "max-age=63072000"),
             ],
-        );
+        )
+        .await;
 
         for stripped in FIRST_PARTY_PASSTHROUGH_STRIP_HEADERS {
             assert!(
@@ -1874,15 +1781,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn handle_strips_first_party_headers_when_a_script_fetch_fails() {
+    #[tokio::test]
+    async fn handle_strips_first_party_headers_when_a_script_fetch_fails() {
         // The script branch returns the upstream response as-is on a non-success
         // status, so the strip has to happen before that early return.
         let response = handle_with_upstream_headers(
             "/integrations/google_tag_manager/gtm.js",
             502,
             vec![("set-cookie", "_ga=upstream; Path=/")],
-        );
+        )
+        .await;
 
         assert_eq!(
             response.status(),
@@ -1964,78 +1872,74 @@ mod tests {
             .map(|config| config.body)
     }
 
-    #[test]
-    fn post_body_is_bounded_by_a_valid_declared_length_and_by_the_read() {
-        futures::executor::block_on(async {
-            let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-            let max = default_max_beacon_body_size();
-            let payload = b"v=2&tid=G-TEST".to_vec();
+    #[tokio::test]
+    async fn post_body_is_bounded_by_a_valid_declared_length_and_by_the_read() {
+        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
+        let max = default_max_beacon_body_size();
+        let payload = b"v=2&tid=G-TEST".to_vec();
 
-            // A malformed declaration is not trusted in either direction, so
-            // the bounded read decides, as it does with no declaration at all.
-            for (declared, expected) in [
-                (None, None),
-                (Some(max.to_string()), None),
-                (
-                    Some((max + 1).to_string()),
-                    Some(StatusCode::PAYLOAD_TOO_LARGE),
-                ),
-                (Some("not-a-number".to_string()), None),
-            ] {
-                let mut req = build_http_request(
-                    Method::POST,
-                    "https://edge.example.com/integrations/google_tag_manager/collect",
-                    EdgeBody::from(payload.clone()),
+        // A malformed declaration is not trusted in either direction, so
+        // the bounded read decides, as it does with no declaration at all.
+        for (declared, expected) in [
+            (None, None),
+            (Some(max.to_string()), None),
+            (
+                Some((max + 1).to_string()),
+                Some(StatusCode::PAYLOAD_TOO_LARGE),
+            ),
+            (Some("not-a-number".to_string()), None),
+        ] {
+            let mut req = build_http_request(
+                Method::POST,
+                "https://edge.example.com/integrations/google_tag_manager/collect",
+                EdgeBody::from(payload.clone()),
+            );
+            if let Some(declared) = &declared {
+                req.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    http::HeaderValue::from_str(declared).expect("should build header"),
                 );
-                if let Some(declared) = &declared {
-                    req.headers_mut().insert(
-                        header::CONTENT_LENGTH,
-                        http::HeaderValue::from_str(declared).expect("should build header"),
-                    );
-                }
+            }
 
-                match (proxy_config_result(&integration, req).await, expected) {
-                    (Ok(body), None) => assert_eq!(
-                        body.as_deref(),
-                        Some(payload.as_slice()),
-                        "Content-Length {declared:?} should forward the payload"
-                    ),
-                    (Err(report), Some(status)) => assert_eq!(
-                        report.current_context().status_code(),
-                        status,
-                        "Content-Length {declared:?} should map to {status}"
-                    ),
-                    (Ok(_), Some(status)) => {
-                        panic!("Content-Length {declared:?} should answer {status}")
-                    }
-                    (Err(report), None) => {
-                        panic!("Content-Length {declared:?} should proceed: {report:?}")
-                    }
+            match (proxy_config_result(&integration, req).await, expected) {
+                (Ok(body), None) => assert_eq!(
+                    body.as_deref(),
+                    Some(payload.as_slice()),
+                    "Content-Length {declared:?} should forward the payload"
+                ),
+                (Err(report), Some(status)) => assert_eq!(
+                    report.current_context().status_code(),
+                    status,
+                    "Content-Length {declared:?} should map to {status}"
+                ),
+                (Ok(_), Some(status)) => {
+                    panic!("Content-Length {declared:?} should answer {status}")
+                }
+                (Err(report), None) => {
+                    panic!("Content-Length {declared:?} should proceed: {report:?}")
                 }
             }
-        });
+        }
     }
 
-    #[test]
-    fn get_requests_are_not_subject_to_the_body_size_check() {
-        futures::executor::block_on(async {
-            let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
-            let mut req = build_http_request(
-                Method::GET,
-                "https://edge.example.com/integrations/google_tag_manager/gtm.js",
-                EdgeBody::empty(),
-            );
-            req.headers_mut().insert(
-                header::CONTENT_LENGTH,
-                http::HeaderValue::from_static("999999999"),
-            );
+    #[tokio::test]
+    async fn get_requests_are_not_subject_to_the_body_size_check() {
+        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-CONFIGURED", &[]));
+        let mut req = build_http_request(
+            Method::GET,
+            "https://edge.example.com/integrations/google_tag_manager/gtm.js",
+            EdgeBody::empty(),
+        );
+        req.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            http::HeaderValue::from_static("999999999"),
+        );
 
-            let body = proxy_config_result(&integration, req)
-                .await
-                .expect("the beacon body cap applies to POST only");
+        let body = proxy_config_result(&integration, req)
+            .await
+            .expect("the beacon body cap applies to POST only");
 
-            assert_eq!(body, None, "should not read or forward a GET body");
-        });
+        assert_eq!(body, None, "should not read or forward a GET body");
     }
 
     #[test]
@@ -2088,26 +1992,6 @@ mod tests {
         );
 
         assert_eq!(result, "/integrations/google_tag_manager/gtm.js?id=X");
-    }
-
-    #[test]
-    fn config_rejects_an_upstream_host_that_would_widen_the_proxy_allowlist() {
-        // The host becomes an allowlist entry, where `*.example` matches every
-        // subdomain, so a wildcard must not survive config load.
-        for upstream in [
-            "https://*.attacker.example",
-            "https://*.googletagmanager.com", // allow-domain: googletagmanager.com
-        ] {
-            let config = GoogleTagManagerConfig {
-                upstream_url: upstream.to_string(),
-                ..tag_config("GTM-CONFIGURED", &[])
-            };
-
-            assert!(
-                config.validate().is_err(),
-                "should reject the wildcard upstream `{upstream}`"
-            );
-        }
     }
 
     #[test]
@@ -2196,7 +2080,7 @@ mod tests {
     }
 
     /// Drives `handle` with a scripted upstream body and the given config.
-    fn handle_with_upstream_body(
+    async fn handle_with_upstream_body(
         config: GoogleTagManagerConfig,
         path_and_query: &str,
         status: u16,
@@ -2214,12 +2098,14 @@ mod tests {
                 .body(body.to_vec());
         let (_clock, _client, services) = scripted_gtm_upstream(&integration, &req, reply);
 
-        futures::executor::block_on(integration.handle(&settings, &services, req))
+        integration
+            .handle(&settings, &services, req)
+            .await
             .expect("should handle the GTM request")
     }
 
-    #[test]
-    fn handle_redirects_an_unconfigured_tag_instead_of_serving_it() {
+    #[tokio::test]
+    async fn handle_redirects_an_unconfigured_tag_instead_of_serving_it() {
         // Covers the wiring between the target decision and the redirect
         // response, which the unit tests exercise only separately.
         let response = handle_with_upstream_body(
@@ -2227,7 +2113,8 @@ mod tests {
             "/integrations/google_tag_manager/gtag/js?id=GTM-ATTACKER",
             200,
             b"should never be served",
-        );
+        )
+        .await;
 
         assert_eq!(
             response.status(),
@@ -2244,14 +2131,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_serves_a_rewritten_script_with_first_party_urls() {
+    #[tokio::test]
+    async fn handle_serves_a_rewritten_script_with_first_party_urls() {
         let response = handle_with_upstream_body(
             tag_config("GTM-CONFIGURED", &[]),
             "/integrations/google_tag_manager/gtm.js",
             200,
             br#"var beacon = "https://www.google-analytics.com/g/collect";"#,
-        );
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::OK, "should serve the script");
         assert_eq!(
@@ -2280,26 +2168,6 @@ mod tests {
             r#"var beacon = "/integrations/google_tag_manager/g/collect";"#,
             "should route the beacon back through this origin"
         );
-    }
-
-    #[test]
-    fn config_rejects_an_upstream_url_carrying_credentials() {
-        // The upstream is echoed to the browser in the redirect for an
-        // unconfigured tag, so anything embedded in it becomes visible.
-        for upstream in [
-            "https://user:password@tags.example.com",
-            "https://user@tags.example.com",
-        ] {
-            let config = GoogleTagManagerConfig {
-                upstream_url: upstream.to_string(),
-                ..tag_config("GTM-CONFIGURED", &[])
-            };
-
-            assert!(
-                config.validate().is_err(),
-                "should reject an upstream carrying credentials: {upstream}"
-            );
-        }
     }
 
     #[test]
@@ -2381,28 +2249,6 @@ mod tests {
         );
 
         assert_eq!(result, "/integrations/google_tag_manager/gtm.js#bootstrap");
-    }
-
-    #[test]
-    fn config_rejects_an_upstream_that_is_more_than_an_origin() {
-        // Targets are built by appending to this value, so a path, query or
-        // fragment silently redirects them somewhere else.
-        for upstream in [
-            "https://tags.example.com#f",
-            "https://tags.example.com?x=1",
-            "https://tags.example.com/sub",
-            "https://tags.example.com/sub/",
-        ] {
-            let config = GoogleTagManagerConfig {
-                upstream_url: upstream.to_string(),
-                ..tag_config("GTM-CONFIGURED", &[])
-            };
-
-            assert!(
-                config.validate().is_err(),
-                "should reject `{upstream}` as an upstream"
-            );
-        }
     }
 
     #[test]
@@ -2759,436 +2605,404 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
         );
     }
 
-    #[test]
-    fn test_post_collect_proxy_config_includes_payload() {
-        futures::executor::block_on(async {
-            let config = tag_config("GTM-TEST1234", &[]);
-            let integration = GoogleTagManagerIntegration::new(config);
+    #[tokio::test]
+    async fn test_post_collect_proxy_config_includes_payload() {
+        let config = tag_config("GTM-TEST1234", &[]);
+        let integration = GoogleTagManagerIntegration::new(config);
 
-            let payload = b"v=2&tid=G-TEST&cid=123&en=page_view".to_vec();
-            let mut req = build_http_request(
-                Method::POST,
-                "https://edge.example.com/integrations/google_tag_manager/g/collect?v=2&tid=G-TEST",
-                EdgeBody::from(payload.clone()),
-            );
+        let payload = b"v=2&tid=G-TEST&cid=123&en=page_view".to_vec();
+        let mut req = build_http_request(
+            Method::POST,
+            "https://edge.example.com/integrations/google_tag_manager/g/collect?v=2&tid=G-TEST",
+            EdgeBody::from(payload.clone()),
+        );
 
-            let path = req.uri().path().to_string();
-            let target_url = into_proxy_url(
-                integration
-                    .build_target_url(&req, &path)
-                    .expect("should resolve collect target URL"),
-            );
-            let proxy_config = integration
-                .build_proxy_config(&path, &mut req, &target_url)
-                .await
-                .expect("should build proxy config");
+        let path = req.uri().path().to_string();
+        let target_url = into_proxy_url(
+            integration
+                .build_target_url(&req, &path)
+                .expect("should resolve collect target URL"),
+        );
+        let proxy_config = integration
+            .build_proxy_config(&path, &mut req, &target_url)
+            .await
+            .expect("should build proxy config");
 
-            assert_eq!(
-                proxy_config.body.as_deref(),
-                Some(payload.as_slice()),
-                "collect POST should forward payload body"
-            );
-        });
+        assert_eq!(
+            proxy_config.body.as_deref(),
+            Some(payload.as_slice()),
+            "collect POST should forward payload body"
+        );
     }
 
-    #[test]
-    fn test_oversized_post_body_rejected() {
-        futures::executor::block_on(async {
-            let max_size = default_max_beacon_body_size();
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: "GTM-TEST1234".to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: max_size,
-                allowed_tag_ids: Vec::new(),
-            };
-            let integration = GoogleTagManagerIntegration::new(config);
+    #[tokio::test]
+    async fn test_oversized_post_body_rejected() {
+        let max_size = default_max_beacon_body_size();
+        let config = GoogleTagManagerConfig {
+            enabled: true,
+            container_id: "GTM-TEST1234".to_string(),
+            upstream_url: default_upstream(),
+            cache_max_age: default_cache_max_age(),
+            max_beacon_body_size: max_size,
+            allowed_tag_ids: Vec::new(),
+        };
+        let integration = GoogleTagManagerIntegration::new(config);
 
-            // Create a payload larger than the configured max size (64KB by default)
-            let oversized_payload = vec![b'X'; max_size + 1];
-            let mut req = build_http_request(
-                Method::POST,
-                "https://edge.example.com/integrations/google_tag_manager/collect",
-                EdgeBody::from(oversized_payload),
-            );
+        // Create a payload larger than the configured max size (64KB by default)
+        let oversized_payload = vec![b'X'; max_size + 1];
+        let mut req = build_http_request(
+            Method::POST,
+            "https://edge.example.com/integrations/google_tag_manager/collect",
+            EdgeBody::from(oversized_payload),
+        );
 
-            let path = req.uri().path().to_string();
-            let target_url = into_proxy_url(
-                integration
-                    .build_target_url(&req, &path)
-                    .expect("should resolve collect target URL"),
-            );
+        let path = req.uri().path().to_string();
+        let target_url = into_proxy_url(
+            integration
+                .build_target_url(&req, &path)
+                .expect("should resolve collect target URL"),
+        );
 
-            // Attempt to build proxy config should fail due to oversized body
-            let result = integration
-                .build_proxy_config(&path, &mut req, &target_url)
-                .await;
+        // Attempt to build proxy config should fail due to oversized body
+        let result = integration
+            .build_proxy_config(&path, &mut req, &target_url)
+            .await;
 
-            let Err(report) = result else {
-                panic!("should reject the oversized POST body");
-            };
-            assert!(
-                matches!(
-                    report.current_context(),
-                    TrustedServerError::RequestTooLarge { .. }
-                ),
-                "should report the overflow as RequestTooLarge"
-            );
-            assert_eq!(
-                report.current_context().status_code(),
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "should answer 413 for the oversized POST body"
-            );
-        });
+        let Err(report) = result else {
+            panic!("should reject the oversized POST body");
+        };
+        assert!(
+            matches!(
+                report.current_context(),
+                TrustedServerError::RequestTooLarge { .. }
+            ),
+            "should report the overflow as RequestTooLarge"
+        );
+        assert_eq!(
+            report.current_context().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "should answer 413 for the oversized POST body"
+        );
     }
 
-    #[test]
-    fn test_custom_max_beacon_body_size() {
-        futures::executor::block_on(async {
-            // Test with a custom smaller limit
-            let custom_max_size = 1024; // 1KB
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: "GTM-TEST1234".to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: custom_max_size,
-                allowed_tag_ids: Vec::new(),
-            };
-            let integration = GoogleTagManagerIntegration::new(config);
+    #[tokio::test]
+    async fn test_custom_max_beacon_body_size() {
+        // Test with a custom smaller limit
+        let custom_max_size = 1024; // 1KB
+        let config = GoogleTagManagerConfig {
+            enabled: true,
+            container_id: "GTM-TEST1234".to_string(),
+            upstream_url: default_upstream(),
+            cache_max_age: default_cache_max_age(),
+            max_beacon_body_size: custom_max_size,
+            allowed_tag_ids: Vec::new(),
+        };
+        let integration = GoogleTagManagerIntegration::new(config);
 
-            // Payload just under the custom limit should succeed
-            let acceptable_payload = vec![b'X'; custom_max_size - 1];
-            let mut req1 = build_http_request(
-                Method::POST,
-                "https://edge.example.com/integrations/google_tag_manager/collect",
-                EdgeBody::from(acceptable_payload.clone()),
-            );
+        // Payload just under the custom limit should succeed
+        let acceptable_payload = vec![b'X'; custom_max_size - 1];
+        let mut req1 = build_http_request(
+            Method::POST,
+            "https://edge.example.com/integrations/google_tag_manager/collect",
+            EdgeBody::from(acceptable_payload.clone()),
+        );
 
-            let path = req1.uri().path().to_string();
-            let target_url = into_proxy_url(
-                integration
-                    .build_target_url(&req1, &path)
-                    .expect("should resolve collect target URL"),
-            );
+        let path = req1.uri().path().to_string();
+        let target_url = into_proxy_url(
+            integration
+                .build_target_url(&req1, &path)
+                .expect("should resolve collect target URL"),
+        );
 
-            let result = integration
-                .build_proxy_config(&path, &mut req1, &target_url)
-                .await;
-            assert!(result.is_ok(), "Payload under custom limit should succeed");
+        let result = integration
+            .build_proxy_config(&path, &mut req1, &target_url)
+            .await;
+        assert!(result.is_ok(), "Payload under custom limit should succeed");
 
-            // Payload over the custom limit should fail
-            let oversized_payload = vec![b'X'; custom_max_size + 1];
-            let mut req2 = build_http_request(
-                Method::POST,
-                "https://edge.example.com/integrations/google_tag_manager/collect",
-                EdgeBody::from(oversized_payload),
-            );
+        // Payload over the custom limit should fail
+        let oversized_payload = vec![b'X'; custom_max_size + 1];
+        let mut req2 = build_http_request(
+            Method::POST,
+            "https://edge.example.com/integrations/google_tag_manager/collect",
+            EdgeBody::from(oversized_payload),
+        );
 
-            let target_url2 = into_proxy_url(
-                integration
-                    .build_target_url(&req2, &path)
-                    .expect("should resolve collect target URL"),
-            );
+        let target_url2 = into_proxy_url(
+            integration
+                .build_target_url(&req2, &path)
+                .expect("should resolve collect target URL"),
+        );
 
-            let result2 = integration
-                .build_proxy_config(&path, &mut req2, &target_url2)
-                .await;
-            assert!(
-                result2.is_err(),
-                "Payload over custom limit should be rejected"
-            );
-        });
+        let result2 = integration
+            .build_proxy_config(&path, &mut req2, &target_url2)
+            .await;
+        assert!(
+            result2.is_err(),
+            "Payload over custom limit should be rejected"
+        );
     }
 
-    #[test]
-    fn test_incorrect_content_length_returns_413() {
-        futures::executor::block_on(async {
-            // Verify that when Content-Length is incorrect (smaller than actual body),
-            // we still catch it and return 413 (not 502)
-            let max_size = default_max_beacon_body_size();
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: "GTM-TEST1234".to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: max_size,
-                allowed_tag_ids: Vec::new(),
-            };
-            let integration = GoogleTagManagerIntegration::new(config);
+    #[tokio::test]
+    async fn test_incorrect_content_length_returns_413() {
+        // Verify that when Content-Length is incorrect (smaller than actual body),
+        // we still catch it and return 413 (not 502)
+        let max_size = default_max_beacon_body_size();
+        let config = GoogleTagManagerConfig {
+            enabled: true,
+            container_id: "GTM-TEST1234".to_string(),
+            upstream_url: default_upstream(),
+            cache_max_age: default_cache_max_age(),
+            max_beacon_body_size: max_size,
+            allowed_tag_ids: Vec::new(),
+        };
+        let integration = GoogleTagManagerIntegration::new(config);
 
-            // Create oversized payload but with incorrect (small) Content-Length
-            let oversized_payload = vec![b'X'; max_size + 1];
-            let mut req = build_http_request(
-                Method::POST,
-                "https://edge.example.com/integrations/google_tag_manager/collect",
-                EdgeBody::from(oversized_payload),
-            );
-            // Set Content-Length to a small value (incorrect)
-            req.headers_mut().insert(
-                http::header::CONTENT_LENGTH,
-                http::HeaderValue::from_str(&(max_size / 2).to_string())
-                    .expect("should build Content-Length header"),
-            );
+        // Create oversized payload but with incorrect (small) Content-Length
+        let oversized_payload = vec![b'X'; max_size + 1];
+        let mut req = build_http_request(
+            Method::POST,
+            "https://edge.example.com/integrations/google_tag_manager/collect",
+            EdgeBody::from(oversized_payload),
+        );
+        // Set Content-Length to a small value (incorrect)
+        req.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_str(&(max_size / 2).to_string())
+                .expect("should build Content-Length header"),
+        );
 
-            let path = req.uri().path().to_string();
-            let target_url = into_proxy_url(
-                integration
-                    .build_target_url(&req, &path)
-                    .expect("should resolve collect target URL"),
-            );
+        let path = req.uri().path().to_string();
+        let target_url = into_proxy_url(
+            integration
+                .build_target_url(&req, &path)
+                .expect("should resolve collect target URL"),
+        );
 
-            // build_proxy_config should detect the mismatch and return RequestTooLarge
-            let result = integration
-                .build_proxy_config(&path, &mut req, &target_url)
-                .await;
+        // build_proxy_config should detect the mismatch and return RequestTooLarge
+        let result = integration
+            .build_proxy_config(&path, &mut req, &target_url)
+            .await;
 
-            let Err(report) = result else {
-                panic!("should reject the oversized POST body");
-            };
-            assert!(
-                matches!(
-                    report.current_context(),
-                    TrustedServerError::RequestTooLarge { .. }
-                ),
-                "should report the overflow as RequestTooLarge"
-            );
-            assert_eq!(
-                report.current_context().status_code(),
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "should answer 413 for the oversized POST body"
-            );
-        });
+        let Err(report) = result else {
+            panic!("should reject the oversized POST body");
+        };
+        assert!(
+            matches!(
+                report.current_context(),
+                TrustedServerError::RequestTooLarge { .. }
+            ),
+            "should report the overflow as RequestTooLarge"
+        );
+        assert_eq!(
+            report.current_context().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "should answer 413 for the oversized POST body"
+        );
     }
 
-    #[test]
-    fn test_handle_returns_413_for_oversized_post() {
-        futures::executor::block_on(async {
-            // Verify that handle() actually returns 413 status code for oversized POST
-            let max_size = 1024; // Use small size for testing
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: "GTM-TEST1234".to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: max_size,
-                allowed_tag_ids: Vec::new(),
-            };
-            let integration = GoogleTagManagerIntegration::new(config);
+    #[tokio::test]
+    async fn test_handle_returns_413_for_oversized_post() {
+        // Verify that handle() actually returns 413 status code for oversized POST
+        let max_size = 1024; // Use small size for testing
+        let config = GoogleTagManagerConfig {
+            enabled: true,
+            container_id: "GTM-TEST1234".to_string(),
+            upstream_url: default_upstream(),
+            cache_max_age: default_cache_max_age(),
+            max_beacon_body_size: max_size,
+            allowed_tag_ids: Vec::new(),
+        };
+        let integration = GoogleTagManagerIntegration::new(config);
 
-            // Create oversized payload with correct Content-Length
-            let oversized_payload = vec![b'X'; max_size + 1];
-            let mut req = http::Request::builder()
-                .method(Method::POST)
-                .uri("https://edge.example.com/integrations/google_tag_manager/collect")
-                .body(EdgeBody::from(oversized_payload.clone()))
-                .expect("should build oversized request");
-            req.headers_mut().insert(
-                http::header::CONTENT_LENGTH,
-                http::HeaderValue::from_str(&oversized_payload.len().to_string())
-                    .expect("should build Content-Length header"),
-            );
+        // Create oversized payload with correct Content-Length
+        let oversized_payload = vec![b'X'; max_size + 1];
+        let mut req = http::Request::builder()
+            .method(Method::POST)
+            .uri("https://edge.example.com/integrations/google_tag_manager/collect")
+            .body(EdgeBody::from(oversized_payload.clone()))
+            .expect("should build oversized request");
+        req.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_str(&oversized_payload.len().to_string())
+                .expect("should build Content-Length header"),
+        );
 
-            let settings = make_settings();
-            let response = integration
-                .handle(&settings, &noop_services(), req)
-                .await
-                .expect("handle should not return error");
+        let settings = make_settings();
+        let response = integration
+            .handle(&settings, &noop_services(), req)
+            .await
+            .expect("handle should not return error");
 
-            // Verify we get 413 Payload Too Large, not 502 Bad Gateway
-            assert_eq!(
-                response.status(),
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Should return 413 for oversized POST body"
-            );
-        });
+        // Verify we get 413 Payload Too Large, not 502 Bad Gateway
+        assert_eq!(
+            response.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Should return 413 for oversized POST body"
+        );
     }
 
-    #[test]
-    fn test_handle_forwards_post_with_malformed_content_length() {
-        futures::executor::block_on(async {
-            // A malformed Content-Length no longer answers 400 before the read:
-            // the bounded read governs, and a body under the cap is forwarded.
-            let integration = GoogleTagManagerIntegration::new(tag_config("GTM-TEST1234", &[]));
-            let payload = b"v=2&tid=G-TEST&cid=123".to_vec();
-            let mut req = build_http_request(
-                Method::POST,
-                "https://edge.example.com/integrations/google_tag_manager/collect",
-                EdgeBody::from(payload.clone()),
-            );
-            req.headers_mut().insert(
-                http::header::CONTENT_LENGTH,
-                http::HeaderValue::from_static("not-a-number"),
-            );
-            let (_clock, upstream, services) = scripted_gtm_upstream(
-                &integration,
-                &req,
-                ScriptedReply::status(StatusCode::NO_CONTENT),
-            );
+    #[tokio::test]
+    async fn test_handle_forwards_post_with_malformed_content_length() {
+        // A malformed Content-Length no longer answers 400 before the read:
+        // the bounded read governs, and a body under the cap is forwarded.
+        let integration = GoogleTagManagerIntegration::new(tag_config("GTM-TEST1234", &[]));
+        let payload = b"v=2&tid=G-TEST&cid=123".to_vec();
+        let mut req = build_http_request(
+            Method::POST,
+            "https://edge.example.com/integrations/google_tag_manager/collect",
+            EdgeBody::from(payload.clone()),
+        );
+        req.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_static("not-a-number"),
+        );
+        let (_clock, upstream, services) = scripted_gtm_upstream(
+            &integration,
+            &req,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        );
 
-            let response = integration
-                .handle(&make_settings(), &services, req)
-                .await
-                .expect("should proxy the beacon");
+        let response = integration
+            .handle(&make_settings(), &services, req)
+            .await
+            .expect("should proxy the beacon");
 
-            assert_eq!(
-                response.status(),
-                StatusCode::NO_CONTENT,
-                "should return the upstream answer"
-            );
-            assert_eq!(
-                upstream
-                    .requests()
-                    .iter()
-                    .map(|request| request.body.to_vec())
-                    .collect::<Vec<_>>(),
-                vec![payload],
-                "should forward the beacon body read under the cap"
-            );
-        });
-    }
-
-    #[test]
-    fn test_handle_accepts_post_without_content_length() {
-        futures::executor::block_on(async {
-            // Verify that POST without Content-Length is accepted (for HTTP/2 compatibility)
-            // but still checked against max size after read
-            let max_size = default_max_beacon_body_size();
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: "GTM-TEST1234".to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: max_size,
-                allowed_tag_ids: Vec::new(),
-            };
-            let integration = GoogleTagManagerIntegration::new(config);
-
-            // Create small POST request without Content-Length header
-            let small_payload = b"v=2&tid=G-TEST&cid=123".to_vec();
-            let mut req = build_http_request(
-                Method::POST,
-                "https://edge.example.com/integrations/google_tag_manager/collect",
-                EdgeBody::from(small_payload),
-            );
-            // Intentionally NOT setting Content-Length header (HTTP/2 scenario)
-
-            let path = req.uri().path().to_string();
-            let target_url = into_proxy_url(
-                integration
-                    .build_target_url(&req, &path)
-                    .expect("should resolve collect target URL"),
-            );
-
-            // build_proxy_config should accept small payloads even without Content-Length
-            let result = integration
-                .build_proxy_config(&path, &mut req, &target_url)
-                .await;
-
-            assert!(
-                result.is_ok(),
-                "Should accept small POST without Content-Length (HTTP/2 compat)"
-            );
-        });
-    }
-
-    #[test]
-    fn test_collect_proxy_config_strips_client_ip_forwarding() {
-        futures::executor::block_on(async {
-            let config = tag_config("GTM-TEST1234", &[]);
-            let integration = GoogleTagManagerIntegration::new(config);
-
-            let mut req = build_http_request(
-                Method::GET,
-                "https://edge.example.com/integrations/google_tag_manager/collect?v=2",
-                EdgeBody::empty(),
-            );
-            req.headers_mut().insert(
-                crate::constants::HEADER_X_FORWARDED_FOR,
-                http::HeaderValue::from_static("198.51.100.42"),
-            );
-
-            let path = req.uri().path().to_string();
-            let target_url = into_proxy_url(
-                integration
-                    .build_target_url(&req, &path)
-                    .expect("should resolve collect target URL"),
-            );
-            let proxy_config = integration
-                .build_proxy_config(&path, &mut req, &target_url)
-                .await
-                .expect("should build proxy config");
-
-            // We check if X-Forwarded-For is explicitly overridden with an empty string,
-            // which effectively strips it during proxy forwarding due to header override logic.
-            let has_header_override = proxy_config.headers.iter().any(|(name, value)| {
-                name.as_str()
-                    .eq_ignore_ascii_case(crate::constants::HEADER_X_FORWARDED_FOR.as_str())
-                    && value.is_empty()
-            });
-
-            assert!(
-                has_header_override,
-                "collect routes should strip client IP by overriding X-Forwarded-For with empty string"
-            );
-        });
-    }
-
-    #[test]
-    fn test_gtag_proxy_config_requests_identity_encoding() {
-        futures::executor::block_on(async {
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: "GT-123".to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: default_max_beacon_body_size(),
-                allowed_tag_ids: vec!["G-123".to_string()],
-            };
-            let integration = GoogleTagManagerIntegration::new(config);
-
-            let mut req = build_http_request(
-                Method::GET,
-                "https://edge.example.com/integrations/google_tag_manager/gtag/js?id=G-123",
-                EdgeBody::empty(),
-            );
-
-            let path = req.uri().path().to_string();
-            let target_url = into_proxy_url(
-                integration
-                    .build_target_url(&req, &path)
-                    .expect("should resolve gtag target URL"),
-            );
-            let proxy_config = integration
-                .build_proxy_config(&path, &mut req, &target_url)
-                .await
-                .expect("should build proxy config");
-
-            let has_identity = proxy_config
-                .headers
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "should return the upstream answer"
+        );
+        assert_eq!(
+            upstream
+                .requests()
                 .iter()
-                .any(|(name, value)| name == http::header::ACCEPT_ENCODING && value == "identity");
-
-            assert!(
-                has_identity,
-                "gtag/js requests should force Accept-Encoding: identity for rewriting"
-            );
-        });
+                .map(|request| request.body.to_vec())
+                .collect::<Vec<_>>(),
+            vec![payload],
+            "should forward the beacon body read under the cap"
+        );
     }
 
-    #[test]
-    fn test_handle_response_rewriting() {
-        let original_body = r#"
-            var x = "https://www.google-analytics.com/collect";
-            var y = "https://www.googletagmanager.com/gtm.js";
-        "#;
+    #[tokio::test]
+    async fn test_handle_accepts_post_without_content_length() {
+        // Verify that POST without Content-Length is accepted (for HTTP/2 compatibility)
+        // but still checked against max size after read
+        let max_size = default_max_beacon_body_size();
+        let config = GoogleTagManagerConfig {
+            enabled: true,
+            container_id: "GTM-TEST1234".to_string(),
+            upstream_url: default_upstream(),
+            cache_max_age: default_cache_max_age(),
+            max_beacon_body_size: max_size,
+            allowed_tag_ids: Vec::new(),
+        };
+        let integration = GoogleTagManagerIntegration::new(config);
 
-        let rewritten = GoogleTagManagerIntegration::rewrite_gtm_urls(original_body);
+        // Create small POST request without Content-Length header
+        let small_payload = b"v=2&tid=G-TEST&cid=123".to_vec();
+        let mut req = build_http_request(
+            Method::POST,
+            "https://edge.example.com/integrations/google_tag_manager/collect",
+            EdgeBody::from(small_payload),
+        );
+        // Intentionally NOT setting Content-Length header (HTTP/2 scenario)
 
-        assert!(rewritten.contains("/integrations/google_tag_manager/collect"));
-        assert!(rewritten.contains("/integrations/google_tag_manager/gtm.js"));
-        assert!(!rewritten.contains("https://www.google-analytics.com"));
+        let path = req.uri().path().to_string();
+        let target_url = into_proxy_url(
+            integration
+                .build_target_url(&req, &path)
+                .expect("should resolve collect target URL"),
+        );
+
+        // build_proxy_config should accept small payloads even without Content-Length
+        let result = integration
+            .build_proxy_config(&path, &mut req, &target_url)
+            .await;
+
+        assert!(
+            result.is_ok(),
+            "Should accept small POST without Content-Length (HTTP/2 compat)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_collect_proxy_config_strips_client_ip_forwarding() {
+        let config = tag_config("GTM-TEST1234", &[]);
+        let integration = GoogleTagManagerIntegration::new(config);
+
+        let mut req = build_http_request(
+            Method::GET,
+            "https://edge.example.com/integrations/google_tag_manager/collect?v=2",
+            EdgeBody::empty(),
+        );
+        req.headers_mut().insert(
+            crate::constants::HEADER_X_FORWARDED_FOR,
+            http::HeaderValue::from_static("198.51.100.42"),
+        );
+
+        let path = req.uri().path().to_string();
+        let target_url = into_proxy_url(
+            integration
+                .build_target_url(&req, &path)
+                .expect("should resolve collect target URL"),
+        );
+        let proxy_config = integration
+            .build_proxy_config(&path, &mut req, &target_url)
+            .await
+            .expect("should build proxy config");
+
+        // We check if X-Forwarded-For is explicitly overridden with an empty string,
+        // which effectively strips it during proxy forwarding due to header override logic.
+        let has_header_override = proxy_config.headers.iter().any(|(name, value)| {
+            name.as_str()
+                .eq_ignore_ascii_case(crate::constants::HEADER_X_FORWARDED_FOR.as_str())
+                && value.is_empty()
+        });
+
+        assert!(
+            has_header_override,
+            "collect routes should strip client IP by overriding X-Forwarded-For with empty string"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_gtag_proxy_config_requests_identity_encoding() {
+        let config = GoogleTagManagerConfig {
+            enabled: true,
+            container_id: "GT-123".to_string(),
+            upstream_url: default_upstream(),
+            cache_max_age: default_cache_max_age(),
+            max_beacon_body_size: default_max_beacon_body_size(),
+            allowed_tag_ids: vec!["G-123".to_string()],
+        };
+        let integration = GoogleTagManagerIntegration::new(config);
+
+        let mut req = build_http_request(
+            Method::GET,
+            "https://edge.example.com/integrations/google_tag_manager/gtag/js?id=G-123",
+            EdgeBody::empty(),
+        );
+
+        let path = req.uri().path().to_string();
+        let target_url = into_proxy_url(
+            integration
+                .build_target_url(&req, &path)
+                .expect("should resolve gtag target URL"),
+        );
+        let proxy_config = integration
+            .build_proxy_config(&path, &mut req, &target_url)
+            .await
+            .expect("should build proxy config");
+
+        let has_identity = proxy_config
+            .headers
+            .iter()
+            .any(|(name, value)| name == http::header::ACCEPT_ENCODING && value == "identity");
+
+        assert!(
+            has_identity,
+            "gtag/js requests should force Accept-Encoding: identity for rewriting"
+        );
     }
 
     fn make_settings() -> Settings {
@@ -3466,102 +3280,19 @@ container_id = "GTM-DEFAULT"
     }
 
     #[test]
-    fn test_container_id_validation_accepts_valid_ids() {
-        // Valid container IDs with different lengths
-        let valid_ids = vec![
-            "GTM-ABCD",                 // Minimum length (4 chars)
-            "GTM-TEST1234",             // 8 chars
-            "GTM-ABC123XYZ",            // 10 chars
-            "GTM-12345678901234567890", // Maximum length (20 chars)
-            "GTM-MIXEDCASE123",         // Mixed alphanumeric
-        ];
-
-        for container_id in valid_ids {
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: container_id.to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: default_max_beacon_body_size(),
-                allowed_tag_ids: Vec::new(),
-            };
-
-            assert!(
-                config.validate().is_ok(),
-                "Container ID '{}' should be valid",
-                container_id
-            );
-        }
-    }
-
-    #[test]
-    fn test_container_id_validation_rejects_invalid_ids() {
-        // Invalid container IDs
-        let invalid_ids = vec![
-            ("GTM-ABC", "too short (3 chars)"),
-            ("GTM-123456789012345678901", "too long (21 chars)"),
-            ("INVALID", "missing GTM- prefix"),
-            ("GTM-", "empty after prefix"),
-            ("gtm-ABCD", "lowercase prefix"),
-            ("GTM-abc123", "lowercase chars"),
-            ("GTM-AB@CD", "special characters"),
-            ("GTM-AB CD", "spaces"),
-            ("", "empty string"),
-        ];
-
-        for (container_id, reason) in invalid_ids {
-            let config = GoogleTagManagerConfig {
-                enabled: true,
-                container_id: container_id.to_string(),
-                upstream_url: default_upstream(),
-                cache_max_age: default_cache_max_age(),
-                max_beacon_body_size: default_max_beacon_body_size(),
-                allowed_tag_ids: Vec::new(),
-            };
-
-            assert!(
-                config.validate().is_err(),
-                "Container ID '{}' should be invalid ({})",
-                container_id,
-                reason
-            );
-        }
-    }
-
-    #[test]
-    fn test_container_id_validation_max_length() {
-        // Test that max length constraint is enforced
-        let too_long = "GTM-".to_string() + &"X".repeat(50); // 54 chars total
-
-        let config = GoogleTagManagerConfig {
-            enabled: true,
-            container_id: too_long.clone(),
-            upstream_url: default_upstream(),
-            cache_max_age: default_cache_max_age(),
-            max_beacon_body_size: default_max_beacon_body_size(),
-            allowed_tag_ids: Vec::new(),
+    fn error_names_the_integration() {
+        let TrustedServerError::Integration {
+            integration,
+            message,
+        } = GoogleTagManagerIntegration::error("test failure")
+        else {
+            panic!("should build an integration error");
         };
-
-        assert!(
-            config.validate().is_err(),
-            "Container ID with {} chars should be rejected (max 50)",
-            too_long.len()
+        assert_eq!(
+            integration, "google_tag_manager",
+            "should name the GTM integration"
         );
-    }
-
-    #[test]
-    fn test_error_helper() {
-        let err = GoogleTagManagerIntegration::error("test failure");
-        match err {
-            TrustedServerError::Integration {
-                integration,
-                message,
-            } => {
-                assert_eq!(integration, "google_tag_manager");
-                assert_eq!(message, "test failure");
-            }
-            other => panic!("Expected Integration error, got {:?}", other),
-        }
+        assert_eq!(message, "test failure", "should keep the message");
     }
 
     #[test]
@@ -4375,8 +4106,8 @@ container_id = "GTM-DEFAULT"
         }
     }
 
-    #[test]
-    fn gtm_beacon_body_read_failures_map_to_statuses() {
+    #[tokio::test]
+    async fn gtm_beacon_body_read_failures_map_to_statuses() {
         let settings = make_settings();
         let integration = GoogleTagManagerIntegration::new(tag_config("GTM-TEST1234", &[]));
         for case in body_read_failure_cases(default_max_beacon_body_size()) {
@@ -4389,8 +4120,7 @@ container_id = "GTM-DEFAULT"
             );
 
             let capture = LogCapture::start();
-            let outcome =
-                futures::executor::block_on(integration.handle(&settings, &services, req));
+            let outcome = integration.handle(&settings, &services, req).await;
 
             expectation.assert_outcome("GTM beacon", &outcome);
             upstream.assert_no_requests();

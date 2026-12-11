@@ -1145,124 +1145,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn finalize_withdrawal_does_not_create_a_row_for_an_unheld_identity() {
+    async fn finalize_enforces_withdrawal_for_held_missing_and_unavailable_rows() {
         let settings = create_test_settings();
-        // The cookie value is chosen by the client, so a withdrawal naming an
-        // identity this deployment never issued must not put a row in the
-        // identity graph.
-        let ec_id = sample_ec_id("zz9999");
-        let consent = ConsentContext {
-            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-            gpc: true,
-            source: ConsentSource::Cookie,
-            ..Default::default()
-        };
-        let mut ec_context =
-            make_context_with_consent(Some(&ec_id), Some(&ec_id), true, false, consent);
-        let kv = KvIdentityGraph::in_memory("test-store");
-        ec_context.set_navigation_permit(NavigationPermit::for_test());
-        let mut response = empty_response();
-        let registry = PartnerRegistry::from_config(&[]).expect("should build registry");
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&kv),
-            &registry,
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            kv.get(&ec_id).await.expect("should read back").is_none(),
-            "should not write a tombstone for an identity that was never issued"
-        );
-        assert!(
-            matches!(ec_context.kv_snapshot(), EcKvSnapshot::Missing { .. }),
-            "should record the confirmed missing identity"
-        );
-        let set_cookie = get_header_str(&response, "set-cookie").unwrap_or_default();
-        assert!(
-            set_cookie.contains("Max-Age=0"),
-            "should still expire the browser cookie, which is the primary enforcement"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_withdrawal_tombstones_a_held_identity() {
-        let settings = create_test_settings();
+        let registry = PartnerRegistry::empty();
         let ec_id = sample_ec_id("held01");
-        let consent = ConsentContext {
+        let gpc = || ConsentContext {
             jurisdiction: Jurisdiction::UsState("CA".to_owned()),
             gpc: true,
             source: ConsentSource::Cookie,
             ..Default::default()
         };
-        let mut ec_context =
-            make_context_with_consent(Some(&ec_id), Some(&ec_id), true, false, consent);
-        let kv = KvIdentityGraph::stale_lookup("test-store", 1);
-        kv.create(
-            &ec_id,
-            &crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1),
-        )
-        .await
-        .expect("should seed the identity");
-        ec_context.set_kv_snapshot(kv.load_snapshot(&ec_id).await);
-        ec_context.set_eid_sync_source(EidSyncSource::Auction);
-        assert!(matches!(
-            ec_context.kv_snapshot(),
-            EcKvSnapshot::Missing { .. }
-        ));
-        ec_context.set_navigation_permit(NavigationPermit::for_test());
-        let mut response = empty_response();
-        let registry = PartnerRegistry::from_config(&[]).expect("should build registry");
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&kv),
-            &registry,
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        let (entry, _) = kv
-            .get(&ec_id)
-            .await
-            .expect("should read back")
-            .expect("should still hold the identity");
-        assert!(
-            !entry.consent.ok,
-            "a genuine withdrawal must still tombstone the identity"
-        );
-        let snapshot_entry = ec_context
-            .kv_snapshot()
-            .entry_for(&ec_id)
-            .expect("should replace the stale miss with a tombstone snapshot");
-        assert!(!snapshot_entry.consent.ok && snapshot_entry.ids.is_empty());
-        assert_eq!(ec_context.kv_snapshot().generation_for(&ec_id), None);
-        assert!(
-            ec_context.take_after_response_permit().is_none(),
-            "should not allow after-response lookups after a withdrawal"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn non_regulated_tc_refusal_expires_and_tombstones_existing_ec() {
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("deny01");
-        assert!(is_valid_ec_id(&ec_id), "should seed a valid held EC");
-        let consent = ConsentContext {
+        let refusal = ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
             tcf: Some(
                 crate::consent::tcf::decode_tc_string(
@@ -1272,101 +1165,129 @@ mod tests {
             ),
             ..Default::default()
         };
-        let mut context =
-            make_context_with_consent(Some(&ec_id), Some(&ec_id), true, false, consent);
-        let kv = KvIdentityGraph::in_memory("test-store");
-        kv.create(
-            &ec_id,
-            &crate::ec::kv_types::KvEntry::minimal("publisher.example.com", "uid", 1),
-        )
-        .await
-        .expect("should seed held EC");
-        let registry = PartnerRegistry::from_config(&[]).expect("should build registry");
-        let mut response = empty_response();
+        for (case, consent, seed, stale, unavailable) in [
+            ("unissued identity", gpc(), false, false, false),
+            ("held identity with stale miss", gpc(), true, true, false),
+            ("non-regulated TCF refusal", refusal, true, false, false),
+            (
+                "unavailable graph with present snapshot",
+                gpc(),
+                false,
+                false,
+                true,
+            ),
+        ] {
+            assert!(is_valid_ec_id(&ec_id), "{case}: should use a valid EC");
+            assert!(
+                !crate::consent::allows_ec_creation(&consent),
+                "{case}: should deny minting"
+            );
+            assert!(
+                crate::consent::has_explicit_ec_withdrawal(&consent),
+                "{case}: should explicitly withdraw"
+            );
+            let kv = if stale {
+                KvIdentityGraph::stale_lookup("test-store", 1)
+            } else if unavailable {
+                KvIdentityGraph::failing("test-store")
+            } else {
+                KvIdentityGraph::in_memory("test-store")
+            };
+            if seed {
+                kv.create(&ec_id, &KvEntry::minimal("publisher.example.com", "uid", 1))
+                    .await
+                    .expect("should seed held EC");
+            }
+            let mut context =
+                make_context_with_consent(Some(&ec_id), Some(&ec_id), true, false, consent);
+            let mut response = empty_response();
+            if stale {
+                context.set_kv_snapshot(kv.load_snapshot(&ec_id).await);
+                context.set_eid_sync_source(EidSyncSource::Auction);
+                assert!(
+                    matches!(context.kv_snapshot(), EcKvSnapshot::Missing { .. }),
+                    "{case}: should reproduce stale miss"
+                );
+            }
+            if stale || !seed && !unavailable {
+                context.set_navigation_permit(NavigationPermit::for_test());
+            }
+            if unavailable {
+                context.set_kv_snapshot(EcKvSnapshot::Present {
+                    ec_id: ec_id.clone(),
+                    entry: Box::new(live_entry()),
+                    generation: Some(1),
+                });
+                set_header(&mut response, "x-ts-ec", "stale");
+            }
 
-        ec_finalize_response(
-            &settings,
-            &mut context,
-            Some(&kv),
-            &registry,
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
+            ec_finalize_response(
+                &settings,
+                &mut context,
+                Some(&kv),
+                &registry,
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
 
-        assert!(
-            get_header_str(&response, "set-cookie")
-                .expect("should expire held EC")
-                .contains("Max-Age=0"),
-            "should delete browser EC"
-        );
-        let (entry, _) = kv
-            .get(&ec_id)
-            .await
-            .expect("should read identity")
-            .expect("should retain tombstone");
-        assert!(
-            !entry.consent.ok && entry.ids.is_empty(),
-            "should tombstone held identity after refusal"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn withdrawal_still_expires_the_cookie_when_the_store_is_unavailable() {
-        // Cookie expiry is the primary enforcement, so it has to survive a
-        // store that cannot answer at all — the case where the identity-graph
-        // marker is exactly what goes missing.
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("dead01");
-        let consent = ConsentContext {
-            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-            gpc: true,
-            source: ConsentSource::Cookie,
-            ..Default::default()
-        };
-        let mut ec_context =
-            make_context_with_consent(Some(&ec_id), Some(&ec_id), true, false, consent);
-        ec_context.set_kv_snapshot(EcKvSnapshot::Present {
-            ec_id: ec_id.clone(),
-            entry: Box::new(live_entry()),
-            generation: Some(1),
-        });
-        let kv = KvIdentityGraph::failing("test-store");
-        let mut response = empty_response();
-        set_header(&mut response, "x-ts-ec", "stale");
-        let registry = PartnerRegistry::from_config(&[]).expect("should build registry");
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&kv),
-            &registry,
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        let set_cookie = get_header_str(&response, "set-cookie").unwrap_or_default();
-        assert!(
-            set_cookie.contains("Max-Age=0"),
-            "should expire the EC cookie even when the store is unavailable: {set_cookie}"
-        );
-        assert!(
-            get_header(&response, "x-ts-ec").is_none(),
-            "should still strip EC response headers"
-        );
-        assert!(
-            matches!(ec_context.kv_snapshot(), EcKvSnapshot::Failed { .. }),
-            "should invalidate the live snapshot when withdrawal cannot be confirmed"
-        );
+            assert!(
+                get_header_str(&response, "set-cookie")
+                    .is_some_and(|cookie| cookie.contains("Max-Age=0")),
+                "{case}: should expire the carried EC"
+            );
+            if unavailable {
+                assert!(
+                    get_header(&response, "x-ts-ec").is_none(),
+                    "{case}: should strip stale identity header"
+                );
+                assert!(
+                    matches!(context.kv_snapshot(), EcKvSnapshot::Failed { .. }),
+                    "{case}: should invalidate the live snapshot"
+                );
+            } else if seed {
+                let (entry, _) = kv
+                    .get(&ec_id)
+                    .await
+                    .expect("should read store")
+                    .expect("should retain tombstone");
+                assert!(
+                    !entry.consent.ok && entry.ids.is_empty(),
+                    "{case}: should persist a tombstone with no UIDs"
+                );
+                if stale {
+                    let snapshot = context.kv_snapshot();
+                    assert!(
+                        snapshot
+                            .entry_for(&ec_id)
+                            .is_some_and(|entry| !entry.consent.ok && entry.ids.is_empty()),
+                        "{case}: should replace stale miss with tombstone"
+                    );
+                    assert_eq!(
+                        snapshot.generation_for(&ec_id),
+                        None,
+                        "{case}: should not claim a generation"
+                    );
+                    assert!(
+                        context.take_after_response_permit().is_none(),
+                        "{case}: should not allow after-response lookups"
+                    );
+                }
+            } else {
+                assert!(
+                    kv.get(&ec_id).await.expect("should read store").is_none(),
+                    "{case}: should not create a tombstone"
+                );
+                assert!(
+                    matches!(context.kv_snapshot(), EcKvSnapshot::Missing { .. }),
+                    "{case}: should keep confirmed absence"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1432,118 +1353,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn finalize_returning_user_with_cookie_mismatch_sets_no_header_or_cookie() {
-        let settings = create_test_settings();
-        let active_ec = sample_ec_id("activ1");
-        let cookie_ec = sample_ec_id("cook1e");
-        let mut ec_context = make_context(
-            Some(&active_ec),
-            Some(&cookie_ec),
-            true,
-            false,
-            Jurisdiction::NonRegulated,
-        );
-        let mut response = empty_response();
-
-        let test_registry = PartnerRegistry::empty();
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            None,
-            &test_registry,
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            get_header(&response, "x-ts-ec").is_none(),
-            "returning user should not set x-ts-ec"
-        );
-        assert!(
-            get_header(&response, "set-cookie").is_none(),
-            "returning user should not refresh or repair cookie"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn finalize_returning_user_sets_no_header_or_cookie() {
         let settings = create_test_settings();
         let ec_id = sample_ec_id("mtch01");
-        let mut ec_context = make_context(
-            Some(&ec_id),
-            Some(&ec_id),
-            true,
-            false,
-            Jurisdiction::NonRegulated,
-        );
-        let mut response = empty_response();
+        let mismatch = sample_ec_id("cook1e");
+        for (case, cookie_id) in [
+            ("matching cookie", &ec_id),
+            ("mismatched cookie", &mismatch),
+        ] {
+            let mut ec_context = make_context(
+                Some(&ec_id),
+                Some(cookie_id),
+                true,
+                false,
+                Jurisdiction::NonRegulated,
+            );
+            let mut response = empty_response();
 
-        let test_registry = PartnerRegistry::empty();
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            None,
-            &test_registry,
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
+            let test_registry = PartnerRegistry::empty();
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                None,
+                &test_registry,
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
 
-        assert!(
-            get_header(&response, "x-ts-ec").is_none(),
-            "returning user should not set x-ts-ec"
-        );
-        assert!(
-            get_header(&response, "set-cookie").is_none(),
-            "returning user should not refresh cookie"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_generated_ec_without_kv_skips_cookie_and_header() {
-        let settings = create_test_settings();
-        let generated_ec = sample_ec_id("gen123");
-        let mut ec_context = make_context(
-            Some(&generated_ec),
-            None,
-            false,
-            true,
-            Jurisdiction::NonRegulated,
-        );
-        let mut response = empty_response();
-
-        let test_registry = PartnerRegistry::empty();
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            None,
-            &test_registry,
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            get_header(&response, "x-ts-ec").is_none(),
-            "generated EC without KV should not set response header"
-        );
-        assert!(
-            get_header(&response, "set-cookie").is_none(),
-            "generated EC without KV should not set cookie"
-        );
+            assert!(
+                get_header(&response, "x-ts-ec").is_none(),
+                "{case}: should not set x-ts-ec"
+            );
+            assert!(
+                get_header(&response, "set-cookie").is_none(),
+                "{case}: should not refresh cookie"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1669,68 +1519,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn finalize_returning_user_subresource_does_not_persist_eid_updates() {
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("subeid");
-        let graph = KvIdentityGraph::in_memory("test_store");
-        let live = KvEntry::new(
-            &granting_consent(),
-            None,
-            NOW_SECS,
-            &settings.publisher.domain,
-        );
-        graph
-            .create(&ec_id, &live)
-            .await
-            .expect("should seed the live row");
-        let mut ec_context =
-            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, false);
-        let partners = vec![make_partner("sharedid.org")];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &registry,
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::with_value_for_test("shared-cookie-id"),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        let (stored, _) = graph
-            .get(&ec_id)
-            .await
-            .expect("should read store")
-            .expect("should keep the row");
-        assert!(
-            !stored.ids.contains_key("sharedid.org"),
-            "a subresource response must not persist request EID cookies"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn finalize_persists_returning_user_eid_updates_only_on_navigation() {
         // `/_ts/page-bids` belongs to a page load whose navigation already
         // made the write, so it never receives a permit (spec D1).
         for (source, suffix, cookie_id, permit) in [
             (
-                EidSyncSource::Navigation,
+                Some(EidSyncSource::Navigation),
                 "naveid",
                 "navigation-cookie-id",
                 true,
             ),
             (
-                EidSyncSource::PageBids,
+                Some(EidSyncSource::PageBids),
                 "spaeid",
                 "page-bids-cookie-id",
                 false,
             ),
+            (None, "subeid", "shared-cookie-id", false),
         ] {
             let settings = create_test_settings();
             let ec_id = sample_ec_id(suffix);
@@ -1748,7 +1553,9 @@ mod tests {
             // A recovery-eligible context is a navigation and carries a permit.
             let mut ec_context =
                 returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, permit);
-            ec_context.set_eid_sync_source(source);
+            if let Some(source) = source {
+                ec_context.set_eid_sync_source(source);
+            }
             let partners = vec![make_partner("sharedid.org")];
             let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
             let mut response = empty_response();
@@ -1775,7 +1582,7 @@ mod tests {
             assert_eq!(
                 stored.ids.get("sharedid.org").map(|id| id.uid.as_str()),
                 permit.then_some(cookie_id),
-                "{source} should persist the returning-user EID cookie only with a permit"
+                "{source:?}: should persist the returning-user EID cookie only with a permit"
             );
         }
     }
@@ -2247,157 +2054,138 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_record_present_and_cookie_absent_sets_id_before_cmp_reports() {
+    async fn sharedid_write_back_reconciles_carried_id_and_cmp_companion() {
         let settings = create_test_settings();
         let domain = settings.publisher.ec_cookie_domain();
 
-        let (cookies, _) = run_write_back(navigation_case(Some(STORED_SHAREDID), "other=1")).await;
-
-        assert_eq!(
-            cookies.len(),
-            1,
-            "should defer the companion until the CMP reports: {cookies:?}"
-        );
-        assert_eq!(
-            cookies[0],
-            format!(
-                "_pubcid={STORED_SHAREDID}; Domain={domain}; Path=/; Secure; SameSite=Lax; Max-Age=31536000"
+        for (case, header, writes_id) in [
+            ("no SharedID cookie", "other=1".to_owned(), true),
+            (
+                "matching cookie and companion",
+                format!("_pubcid={STORED_SHAREDID}; _pubcid_cst=znv0HA%3D%3D"),
+                false,
             ),
-            "should set the stored SharedID, readable by Prebid, for a year"
-        );
+            (
+                "matching cookie without companion",
+                format!("_pubcid={STORED_SHAREDID}"),
+                false,
+            ),
+            (
+                "different carried ID",
+                format!("_pubcid={OTHER_SHAREDID}"),
+                true,
+            ),
+        ] {
+            let (cookies, stored) =
+                run_write_back(navigation_case(Some(STORED_SHAREDID), &header)).await;
+
+            assert_eq!(
+                stored.as_deref(),
+                Some(STORED_SHAREDID),
+                "{case}: should keep the stored SharedID"
+            );
+            assert_eq!(
+                cookies.len(),
+                usize::from(writes_id),
+                "{case}: should write only when the ID needs reconciliation: {cookies:?}"
+            );
+            if writes_id {
+                assert_eq!(
+                    cookies[0],
+                    format!(
+                        "_pubcid={STORED_SHAREDID}; Domain={domain}; Path=/; Secure; SameSite=Lax; Max-Age=31536000"
+                    ),
+                    "{case}: should set the readable stored ID for a year without writing a companion"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_unchanged_returning_reader_gets_no_set_cookie() {
-        let (cookies, _) = run_write_back(navigation_case(
-            Some(STORED_SHAREDID),
-            &format!("_pubcid={STORED_SHAREDID}; _pubcid_cst=znv0HA%3D%3D"),
-        ))
-        .await;
-
-        assert!(
-            cookies.is_empty(),
-            "should set no cookie for unchanged cookies: {cookies:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_equal_cookie_without_a_companion_waits_for_the_cmp() {
-        let (cookies, _) = run_write_back(navigation_case(
-            Some(STORED_SHAREDID),
-            &format!("_pubcid={STORED_SHAREDID}"),
-        ))
-        .await;
-
-        assert!(
-            cookies.is_empty(),
-            "should defer the ambiguous first write: {cookies:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_stored_value_wins_over_a_different_cookie() {
-        let (cookies, stored) = run_write_back(navigation_case(
-            Some(STORED_SHAREDID),
-            &format!("_pubcid={OTHER_SHAREDID}"),
-        ))
-        .await;
-
-        assert_eq!(
-            stored.as_deref(),
-            Some(STORED_SHAREDID),
-            "should keep the stored SharedID"
-        );
-        assert!(
-            cookies[0].starts_with(&format!("_pubcid={STORED_SHAREDID};")),
-            "should restore the stored value in the cookie: {cookies:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_opt_out_expires_both_cookies() {
-        let (cookies, _) = run_write_back(navigation_case(
-            Some(STORED_SHAREDID),
-            &format!("_pubcid={STORED_SHAREDID}; _pubcid_optout=1"),
-        ))
-        .await;
-
-        assert_eq!(cookies.len(), 2, "should expire both cookies: {cookies:?}");
-        assert!(
-            cookies.iter().all(|cookie| cookie.ends_with("Max-Age=0")),
-            "should expire both cookies: {cookies:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_denied_ec_consent_expires_both_cookies() {
+    async fn sharedid_cookie_expiry_distinguishes_storage_from_personalization() {
         let denied = ConsentContext {
             jurisdiction: Jurisdiction::Gdpr,
             gdpr_applies: true,
             ..ConsentContext::default()
         };
-
-        let (cookies, _) = run_write_back(WriteBackCase {
-            consent: denied,
-            ..navigation_case(Some(STORED_SHAREDID), &format!("_pubcid={STORED_SHAREDID}"))
-        })
-        .await;
-
-        assert_eq!(cookies.len(), 2, "should expire both cookies: {cookies:?}");
-        assert!(
-            cookies.iter().all(|cookie| cookie.ends_with("Max-Age=0")),
-            "should expire both cookies: {cookies:?}"
+        let opt_out = navigation_case(
+            Some(STORED_SHAREDID),
+            &format!("_pubcid={STORED_SHAREDID}; _pubcid_optout=1"),
         );
-    }
+        for (case, input, count) in [
+            ("SharedID opt-out", opt_out, 2),
+            (
+                "EC storage consent denied",
+                WriteBackCase {
+                    consent: denied,
+                    ..navigation_case(Some(STORED_SHAREDID), &format!("_pubcid={STORED_SHAREDID}"))
+                },
+                2,
+            ),
+            (
+                "Purpose 4 denied without cookie",
+                WriteBackCase {
+                    consent: purpose_one_only_consent(),
+                    ..navigation_case(Some(STORED_SHAREDID), "other=1")
+                },
+                0,
+            ),
+            (
+                "Purpose 4 denied with cookie",
+                WriteBackCase {
+                    consent: purpose_one_only_consent(),
+                    ..navigation_case(Some(STORED_SHAREDID), &format!("_pubcid={OTHER_SHAREDID}"))
+                },
+                0,
+            ),
+        ] {
+            let (cookies, _) = run_write_back(input).await;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_purpose_four_denied_leaves_the_cookie_alone() {
-        for cookies in ["other=1".to_owned(), format!("_pubcid={OTHER_SHAREDID}")] {
-            let (set, _) = run_write_back(WriteBackCase {
-                consent: purpose_one_only_consent(),
-                ..navigation_case(Some(STORED_SHAREDID), &cookies)
-            })
-            .await;
-
+            assert_eq!(
+                cookies.len(),
+                count,
+                "{case}: should expire both cookies or leave them alone: {cookies:?}"
+            );
             assert!(
-                set.is_empty(),
-                "Purpose 4 denied should set no SharedID cookie for `{cookies}`: {set:?}"
+                cookies.iter().all(|cookie| cookie.ends_with("Max-Age=0")),
+                "{case}: any emitted cookies should be expired: {cookies:?}"
             );
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_is_not_written_on_a_subresource_response() {
-        let (cookies, _) = run_write_back(WriteBackCase {
-            navigation: false,
-            ..navigation_case(Some(STORED_SHAREDID), "other=1")
-        })
-        .await;
-
-        assert!(
-            cookies.is_empty(),
-            "should not write back without a navigation"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sharedid_is_not_written_without_cookie_storage() {
+    async fn sharedid_write_back_requires_navigation_and_cookie_storage() {
         let req = http::Request::builder()
             .uri("https://example.com/")
             .header(http::header::COOKIE, "other=1")
             .body(())
             .expect("should build request");
 
-        let (cookies, _) = run_write_back(WriteBackCase {
-            sharedid: SharedIdRequest::for_write_back(&SharedIdStorage::LocalStorageOnly, &req),
-            ..navigation_case(Some(STORED_SHAREDID), "other=1")
-        })
-        .await;
-
-        assert!(
-            cookies.is_empty(),
-            "should not write a cookie Prebid keeps in local storage"
-        );
+        for (case, input) in [
+            (
+                "subresource",
+                WriteBackCase {
+                    navigation: false,
+                    ..navigation_case(Some(STORED_SHAREDID), "other=1")
+                },
+            ),
+            (
+                "local storage only",
+                WriteBackCase {
+                    sharedid: SharedIdRequest::for_write_back(
+                        &SharedIdStorage::LocalStorageOnly,
+                        &req,
+                    ),
+                    ..navigation_case(Some(STORED_SHAREDID), "other=1")
+                },
+            ),
+        ] {
+            let (cookies, _) = run_write_back(input).await;
+            assert!(
+                cookies.is_empty(),
+                "{case}: should not emit SharedID cookies: {cookies:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2470,49 +2258,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn finalize_stores_the_sharedid_cookie_under_pubcid() {
-        let stored = stored_sharedid_after_navigation(
-            granting_consent(),
-            &SharedIdRequest::with_value_for_test("cookie-shared"),
-            Vec::new(),
-        )
-        .await;
+    async fn finalize_stores_sharedid_only_when_eid_consent_allows_it() {
+        for (case, consent, request, body_eids, expected) in [
+            (
+                "consented cookie",
+                granting_consent(),
+                SharedIdRequest::with_value_for_test("cookie-shared"),
+                Vec::new(),
+                Some("cookie-shared"),
+            ),
+            (
+                "SharedID opted out",
+                granting_consent(),
+                SharedIdRequest::opted_out_for_test("cookie-shared"),
+                vec![sharedid_body_eid("body-shared")],
+                None,
+            ),
+            (
+                "Purpose 4 refused",
+                purpose_one_only_consent(),
+                SharedIdRequest::with_value_for_test("cookie-shared"),
+                vec![sharedid_body_eid("body-shared")],
+                None,
+            ),
+        ] {
+            let stored = stored_sharedid_after_navigation(consent, &request, body_eids).await;
 
-        assert_eq!(
-            stored.as_deref(),
-            Some("cookie-shared"),
-            "should store the SharedID cookie under pubcid.org"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_stores_no_sharedid_for_an_opted_out_reader() {
-        let stored = stored_sharedid_after_navigation(
-            granting_consent(),
-            &SharedIdRequest::opted_out_for_test("cookie-shared"),
-            vec![sharedid_body_eid("body-shared")],
-        )
-        .await;
-
-        assert_eq!(
-            stored, None,
-            "should store no SharedID from the cookie or the request EIDs after an opt-out"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_stores_no_sharedid_when_purpose_four_is_denied() {
-        let stored = stored_sharedid_after_navigation(
-            purpose_one_only_consent(),
-            &SharedIdRequest::with_value_for_test("cookie-shared"),
-            vec![sharedid_body_eid("body-shared")],
-        )
-        .await;
-
-        assert_eq!(
-            stored, None,
-            "should store no SharedID with Purpose 1 granted and Purpose 4 denied"
-        );
+            assert_eq!(
+                stored.as_deref(),
+                expected,
+                "{case}: should store only a permitted SharedID under pubcid.org"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2969,44 +2746,6 @@ mod tests {
         .await;
 
         assert_did_not_rotate(&ec_context, &orphan, &response);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_generated_ec_does_not_emit_cookie_for_authoritative_missing_row() {
-        let settings = create_test_settings();
-        let generated_ec = sample_ec_id("genmis");
-        let mut ec_context = make_context(
-            Some(&generated_ec),
-            None,
-            false,
-            true,
-            Jurisdiction::NonRegulated,
-        );
-        ec_context.set_kv_snapshot(EcKvSnapshot::Missing {
-            ec_id: generated_ec,
-        });
-        let graph = KvIdentityGraph::in_memory("test_store");
-        ec_context.set_navigation_permit(NavigationPermit::for_test());
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            !ec_cookie_emitted(&response),
-            "must not emit a cookie without an authoritative backing row"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4052,41 +3791,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn vendor_withdrawal_expires_the_mirror_on_a_non_navigation() {
-        let response = run_mirror_request_with_owner(
-            provider_found("ids.example.com"),
-            Some("stale"),
-            false,
-            false,
-            MirrorGate::VendorDenied,
-        )
-        .await;
+    async fn mirror_expires_on_vendor_region_or_cookie_denial_only_if_carried() {
+        for (case, mirror, navigation, read_failed, gate) in [
+            (
+                "vendor withdrawal",
+                Some("stale"),
+                false,
+                false,
+                MirrorGate::VendorDenied,
+            ),
+            (
+                "vendor withdrawal with unavailable row",
+                Some("stale"),
+                true,
+                true,
+                MirrorGate::VendorDenied,
+            ),
+            (
+                "regional exclusion",
+                Some("stale"),
+                false,
+                false,
+                MirrorGate::RegionExcluded,
+            ),
+            (
+                "provider cookie opt-out",
+                Some("stale"),
+                false,
+                false,
+                MirrorGate::CookieOptedOut,
+            ),
+            (
+                "no carried mirror",
+                None,
+                false,
+                false,
+                MirrorGate::VendorDenied,
+            ),
+        ] {
+            let response = run_mirror_request_with_owner(
+                provider_found("ids.example.com"),
+                mirror,
+                read_failed,
+                navigation,
+                gate,
+            )
+            .await;
 
-        let cookies = mirror_cookies(&response);
-        assert_eq!(cookies.len(), 1, "should emit one mirror cookie");
-        assert!(
-            cookies[0].contains("Max-Age=0"),
-            "should expire a mirror whose owning vendor lost consent"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn vendor_withdrawal_expires_the_mirror_when_the_row_is_unavailable() {
-        let response = run_mirror_request_with_owner(
-            provider_found("ids.example.com"),
-            Some("stale"),
-            true,
-            true,
-            MirrorGate::VendorDenied,
-        )
-        .await;
-
-        let cookies = mirror_cookies(&response);
-        assert_eq!(cookies.len(), 1, "should emit one mirror cookie");
-        assert!(
-            cookies[0].contains("Max-Age=0"),
-            "should expire the mirror without a readable row"
-        );
+            let cookies = mirror_cookies(&response);
+            assert_eq!(
+                cookies.len(),
+                usize::from(mirror.is_some()),
+                "{case}: should expire only a carried mirror: {cookies:?}"
+            );
+            assert!(
+                cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
+                "{case}: should expire the mirror: {cookies:?}"
+            );
+        }
     }
 
     /// Runs a mirror request with two mirrored partners: `a.example.com`,
@@ -4181,35 +3943,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn partial_vendor_denial_keeps_a_mirror_without_the_denied_vendor() {
-        // Arrange
-        let navigation = run_split_vendor_mirror_request(None, true).await;
-        let set = mirror_cookies(&navigation);
-        assert_eq!(set.len(), 1, "should set the mirror on navigation");
-        let value = mirror_value(&set[0]).to_owned();
-        let sources = mirror_sources(&value).expect("should decode the mirror");
-        assert_eq!(
-            sources,
-            vec!["a.example.com".to_owned()],
-            "should mirror only the granted vendor's partner"
-        );
-
-        // Act
-        let non_navigation = run_split_vendor_mirror_request(Some(&value), false).await;
-        let next_navigation = run_split_vendor_mirror_request(Some(&value), true).await;
-
-        // Assert
-        assert!(
-            mirror_cookies(&non_navigation).is_empty(),
-            "should keep a mirror that holds no denied vendor's UIDs"
-        );
-        assert!(
-            mirror_cookies(&next_navigation).is_empty(),
-            "should not re-set an unchanged mirror on the next navigation"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn no_expiry_mirror_is_kept_until_its_exp_is_within_seven_days() {
         // Arrange: the first navigation sets `exp` to day 0 plus 30 days.
         const DAY: u64 = 86_400;
@@ -4274,8 +4007,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn partial_vendor_denial_expires_a_mirror_holding_the_denied_vendor() {
-        // Arrange
+    async fn partial_vendor_denial_expires_only_mirrors_disclosing_denied_uids() {
+        let navigation = run_split_vendor_mirror_request(None, true).await;
+        let set = mirror_cookies(&navigation);
+        assert_eq!(set.len(), 1, "should set the mirror on navigation");
+        let value = mirror_value(&set[0]).to_owned();
+        let sources = mirror_sources(&value).expect("should decode the mirror");
+        assert_eq!(
+            sources,
+            vec!["a.example.com".to_owned()],
+            "should mirror only the granted vendor's partner"
+        );
+
         let json = serde_json::json!({
             "v": 1,
             "eids": [
@@ -4283,73 +4026,41 @@ mod tests {
                 {"source": "b.example.com", "uids": [{"id": "provider-uid", "atype": 1}]},
             ],
         });
-        let value = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.to_string());
+        let both = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.to_string());
 
-        // Act
-        let response = run_split_vendor_mirror_request(Some(&value), false).await;
+        for (case, carried, navigation, expire) in [
+            (
+                "denied vendor in carried mirror",
+                both.as_str(),
+                false,
+                true,
+            ),
+            (
+                "only permitted vendor on subresource",
+                value.as_str(),
+                false,
+                false,
+            ),
+            (
+                "unchanged permitted mirror on next navigation",
+                value.as_str(),
+                true,
+                false,
+            ),
+        ] {
+            let response = run_split_vendor_mirror_request(Some(carried), navigation).await;
 
-        // Assert
-        let cookies = mirror_cookies(&response);
-        assert_eq!(cookies.len(), 1, "should emit one mirror cookie");
-        assert!(
-            cookies[0].contains("Max-Age=0"),
-            "should expire a mirror holding a denied vendor's UIDs"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn region_exclusion_expires_the_mirror_on_a_non_navigation() {
-        let response = run_mirror_request_with_owner(
-            provider_found("ids.example.com"),
-            Some("stale"),
-            false,
-            false,
-            MirrorGate::RegionExcluded,
-        )
-        .await;
-
-        let cookies = mirror_cookies(&response);
-        assert_eq!(cookies.len(), 1, "should emit one mirror cookie");
-        assert!(
-            cookies[0].contains("Max-Age=0"),
-            "should expire a mirror holding a source excluded where GDPR applies"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn cookie_opt_out_expires_the_mirror_on_a_non_navigation() {
-        let response = run_mirror_request_with_owner(
-            provider_found("ids.example.com"),
-            Some("stale"),
-            false,
-            false,
-            MirrorGate::CookieOptedOut,
-        )
-        .await;
-
-        let cookies = mirror_cookies(&response);
-        assert_eq!(cookies.len(), 1, "should emit one mirror cookie");
-        assert!(
-            cookies[0].contains("Max-Age=0"),
-            "should expire a mirror holding a source opted out in provider cookies"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn vendor_withdrawal_without_a_mirror_cookie_emits_nothing() {
-        let response = run_mirror_request_with_owner(
-            provider_found("ids.example.com"),
-            None,
-            false,
-            false,
-            MirrorGate::VendorDenied,
-        )
-        .await;
-
-        assert!(
-            mirror_cookies(&response).is_empty(),
-            "should not expire a mirror the request did not carry"
-        );
+            let cookies = mirror_cookies(&response);
+            assert_eq!(
+                cookies.len(),
+                usize::from(expire),
+                "{case}: should emit only the required expiry: {cookies:?}"
+            );
+            assert!(
+                cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
+                "{case}: should clear the disallowed mirror: {cookies:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4495,103 +4206,84 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn navigation_without_provider_uids_expires_mirror() {
-        let response = run_mirror_navigation(LookupResults::default(), Some("stale"), false).await;
+    async fn navigation_expires_carried_mirror_only_for_known_empty_row() {
+        for (case, results, mirror, read_failed, expires) in [
+            (
+                "known empty row with mirror",
+                LookupResults::default(),
+                Some("stale"),
+                false,
+                true,
+            ),
+            (
+                "known empty row without mirror",
+                LookupResults::default(),
+                None,
+                false,
+                false,
+            ),
+            (
+                "row read failure",
+                provider_found("ids.example.com"),
+                Some("stale"),
+                true,
+                false,
+            ),
+        ] {
+            let response = run_mirror_navigation(results, mirror, read_failed).await;
 
-        let cookies = mirror_cookies(&response);
-        assert_eq!(cookies.len(), 1, "should emit one mirror cookie");
-        assert!(
-            cookies[0].contains("Max-Age=0"),
-            "should expire the mirror when no provider UID qualifies"
-        );
+            let cookies = mirror_cookies(&response);
+            assert_eq!(
+                cookies.len(),
+                usize::from(expires),
+                "{case}: should only emit an expiry for a stale mirror: {cookies:?}"
+            );
+            assert!(
+                cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
+                "{case}: should expire the mirror: {cookies:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn navigation_without_mirror_cookie_emits_no_expiry() {
-        let response = run_mirror_navigation(LookupResults::default(), None, false).await;
+    async fn withdrawn_consent_expires_only_a_carried_mirror() {
+        for (case, mirror, count) in [("carried", Some("stale"), 1), ("absent", None, 0)] {
+            let settings = create_test_settings();
+            let consent = ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpc: true,
+                source: ConsentSource::Cookie,
+                ..Default::default()
+            };
+            let mut ec_context = make_context_with_consent(None, None, false, false, consent);
+            ec_context.set_mirror_cookie_for_test(mirror);
+            let mut response = empty_response();
 
-        assert!(
-            mirror_cookies(&response).is_empty(),
-            "should not expire a mirror the request did not carry"
-        );
-    }
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                None,
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn kv_read_failure_leaves_mirror_untouched() {
-        let response =
-            run_mirror_navigation(provider_found("ids.example.com"), Some("stale"), true).await;
-
-        assert!(
-            mirror_cookies(&response).is_empty(),
-            "should leave the mirror untouched when the row could not be read"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn withdrawn_consent_without_mirror_cookie_emits_nothing() {
-        let settings = create_test_settings();
-        let consent = ConsentContext {
-            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-            gpc: true,
-            source: ConsentSource::Cookie,
-            ..Default::default()
-        };
-        let mut ec_context = make_context_with_consent(None, None, false, false, consent);
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            None,
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            mirror_cookies(&response).is_empty(),
-            "should not expire a mirror the request did not carry"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn withdrawn_consent_expires_mirror_on_any_response() {
-        let settings = create_test_settings();
-        let consent = ConsentContext {
-            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-            gpc: true,
-            source: ConsentSource::Cookie,
-            ..Default::default()
-        };
-        let mut ec_context = make_context_with_consent(None, None, false, false, consent);
-        ec_context.set_mirror_cookie_for_test(Some("stale"));
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            None,
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        let cookies = mirror_cookies(&response);
-        assert_eq!(cookies.len(), 1, "should emit one mirror cookie");
-        assert!(
-            cookies[0].contains("Max-Age=0"),
-            "should expire the mirror without a navigation"
-        );
+            let cookies = mirror_cookies(&response);
+            assert_eq!(
+                cookies.len(),
+                count,
+                "{case}: should expire only a carried mirror"
+            );
+            assert!(
+                cookies.iter().all(|cookie| cookie.contains("Max-Age=0")),
+                "{case}: should expire the mirror without a navigation"
+            );
+        }
     }
 
     fn granting_consent() -> ConsentContext {
@@ -4647,129 +4339,76 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn finalize_not_read_snapshot_does_not_rotate() {
+    async fn finalize_never_rotates_without_an_eligible_confirmed_miss() {
         let settings = create_test_settings();
         let orphan = sample_ec_id("notrd1");
-        let mut ec_context = returning_user_context(&orphan, EcKvSnapshot::NotRead, true);
-        let graph = KvIdentityGraph::in_memory("test_store");
-        let mut response = empty_response();
+        for (case, snapshot, navigation) in [
+            ("not read", EcKvSnapshot::NotRead, true),
+            (
+                "read failed",
+                EcKvSnapshot::Failed {
+                    ec_id: orphan.clone(),
+                },
+                true,
+            ),
+            (
+                "tombstone",
+                EcKvSnapshot::Present {
+                    ec_id: orphan.clone(),
+                    entry: Box::new(KvEntry::tombstone(NOW_SECS)),
+                    generation: Some(1),
+                },
+                true,
+            ),
+            (
+                "non-navigation miss",
+                EcKvSnapshot::Missing {
+                    ec_id: orphan.clone(),
+                },
+                false,
+            ),
+        ] {
+            let mut ec_context = returning_user_context(&orphan, snapshot, navigation);
+            let graph = KvIdentityGraph::in_memory("test_store");
+            let mut response = empty_response();
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
 
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert_did_not_rotate(&ec_context, &orphan, &response);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_failed_snapshot_does_not_rotate() {
-        let settings = create_test_settings();
-        let orphan = sample_ec_id("faild1");
-        let mut ec_context = returning_user_context(
-            &orphan,
-            EcKvSnapshot::Failed {
-                ec_id: orphan.clone(),
-            },
-            true,
-        );
-        let graph = KvIdentityGraph::in_memory("test_store");
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert_did_not_rotate(&ec_context, &orphan, &response);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_tombstone_snapshot_does_not_rotate() {
-        let settings = create_test_settings();
-        let orphan = sample_ec_id("tomb01");
-        let tombstone = EcKvSnapshot::Present {
-            ec_id: orphan.clone(),
-            entry: Box::new(KvEntry::tombstone(NOW_SECS)),
-            generation: Some(1),
-        };
-        let mut ec_context = returning_user_context(&orphan, tombstone, true);
-        let graph = KvIdentityGraph::in_memory("test_store");
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert_did_not_rotate(&ec_context, &orphan, &response);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_subresource_missing_row_does_not_rotate() {
-        let settings = create_test_settings();
-        let orphan = sample_ec_id("subrs1");
-        // Missing row, but the request is not a recovery-eligible browser navigation.
-        let mut ec_context = returning_user_context(
-            &orphan,
-            EcKvSnapshot::Missing {
-                ec_id: orphan.clone(),
-            },
-            false,
-        );
-        let graph = KvIdentityGraph::in_memory("test_store");
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert_did_not_rotate(&ec_context, &orphan, &response);
-        assert!(
-            graph
-                .get(&orphan)
-                .await
-                .expect("should read store")
-                .is_none(),
-            "a non-eligible request must not create the missing root"
-        );
+            assert_eq!(
+                ec_context.ec_value(),
+                Some(orphan.as_str()),
+                "{case}: should retain carried identity"
+            );
+            assert!(
+                !ec_context.ec_generated(),
+                "{case}: should not generate a replacement"
+            );
+            assert!(
+                !ec_cookie_emitted(&response),
+                "{case}: should not set an EC cookie"
+            );
+            if !navigation {
+                assert!(
+                    graph
+                        .get(&orphan)
+                        .await
+                        .expect("should read store")
+                        .is_none(),
+                    "{case}: should not create the missing root"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4938,9 +4577,7 @@ mod tests {
 
     #[test]
     fn finalize_completes_under_futures_block_on() {
-        // Fastly's `finalize_response` hook drives finalization with
-        // `futures::executor::block_on`, which panics if an awaited step nests
-        // a second blocking executor. Tokio tests tolerate that nesting.
+        // Keep Fastly's executor to catch nested block_on or Tokio runtime assumptions.
         futures::executor::block_on(async {
             let settings = create_test_settings();
 
@@ -5127,80 +4764,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn explicit_withdrawal_without_marker_or_ec_cookie_does_not_set_cookie() {
-        let settings = create_test_settings();
-        let consent = ConsentContext {
-            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-            gpc: true,
-            source: ConsentSource::Cookie,
-            ..Default::default()
-        };
-        let mut ec_context = make_context_with_consent(None, None, false, false, consent);
-        let mut response = empty_response();
+    async fn explicit_withdrawal_manages_only_a_carried_marker_without_ec_cookie() {
+        for (case, carried) in [("marker carried", true), ("no carried state", false)] {
+            let settings = create_test_settings();
+            let consent = ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpc: true,
+                source: ConsentSource::Cookie,
+                ..Default::default()
+            };
+            let mut ec_context = make_context_with_consent(None, None, false, false, consent);
+            ec_context.set_pull_marker_present_for_test(carried);
+            let mut response = empty_response();
 
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            None,
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                None,
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
 
-        assert!(
-            response.headers().get(http::header::SET_COOKIE).is_none(),
-            "withdrawal without browser identity state should not add a cookie"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn explicit_withdrawal_expires_marker_without_ec_cookie() {
-        let settings = create_test_settings();
-        let consent = ConsentContext {
-            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-            gpc: true,
-            source: ConsentSource::Cookie,
-            ..Default::default()
-        };
-        let mut ec_context = make_context_with_consent(None, None, false, false, consent);
-        ec_context.set_pull_marker_present_for_test(true);
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            None,
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        let cookies = response
-            .headers()
-            .get_all(http::header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect::<Vec<_>>();
-        assert!(
-            cookies.iter().any(|cookie| {
-                cookie.starts_with("ts-ec-pull-complete=;") && cookie.contains("Max-Age=0")
-            }),
-            "withdrawal should expire the marker independently of EC cookie state"
-        );
-        assert!(
-            cookies.iter().all(|cookie| !cookie.starts_with("ts-ec=;")),
-            "missing EC cookie should not add an EC-cookie expiry"
-        );
+            if !carried {
+                assert!(
+                    response.headers().get(http::header::SET_COOKIE).is_none(),
+                    "{case}: withdrawal should not add a cookie"
+                );
+                continue;
+            }
+            let cookies = response
+                .headers()
+                .get_all(http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect::<Vec<_>>();
+            assert!(
+                cookies.iter().any(|cookie| {
+                    cookie.starts_with("ts-ec-pull-complete=;") && cookie.contains("Max-Age=0")
+                }),
+                "{case}: withdrawal should expire the marker independently of EC cookie state"
+            );
+            assert!(
+                cookies.iter().all(|cookie| !cookie.starts_with("ts-ec=;")),
+                "{case}: missing EC cookie should not add an EC-cookie expiry"
+            );
+        }
     }
 
     fn registry_for(source: &str) -> PartnerRegistry {
@@ -5215,252 +4829,181 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn auction_request_never_writes_cookie_eids() {
+    async fn browser_eid_cookie_writes_require_a_successful_navigation() {
         let settings = create_test_settings();
-        let ec_id = sample_ec_id("auc001");
-        let graph = KvIdentityGraph::in_memory("finalize");
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed row");
-        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), granting_consent());
-        ec_context.set_eid_sync_source(EidSyncSource::Auction);
-        ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
-        let cookie = eids_cookie("partner.example.com", "u-1");
-        let mut response = empty_response();
+        for (case, suffix, source, status, writable) in [
+            (
+                "permitted navigation",
+                "nav001",
+                EidSyncSource::Navigation,
+                http::StatusCode::OK,
+                true,
+            ),
+            (
+                "non-navigation auction",
+                "auc001",
+                EidSyncSource::Auction,
+                http::StatusCode::OK,
+                false,
+            ),
+            (
+                "redirect on a permitted navigation",
+                "red001",
+                EidSyncSource::Navigation,
+                http::StatusCode::FOUND,
+                false,
+            ),
+        ] {
+            let ec_id = sample_ec_id(suffix);
+            let graph = KvIdentityGraph::in_memory("finalize");
+            graph
+                .create(&ec_id, &live_entry())
+                .await
+                .expect("should seed row");
+            let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), granting_consent());
 
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &registry_for("partner.example.com"),
-            &FinalizeRequest {
-                eids_cookie: Some(&cookie),
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
+            ec_context.set_eid_sync_source(source);
+            ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
+            if source == EidSyncSource::Navigation {
+                ec_context.set_navigation_permit(NavigationPermit::for_test());
+            }
+            let cookie = eids_cookie("partner.example.com", "u-1");
+            let mut response = empty_response();
+            *response.status_mut() = status;
 
-        let (entry, _) = graph
-            .get(&ec_id)
-            .await
-            .expect("should read")
-            .expect("should exist");
-        assert!(
-            entry.ids.is_empty(),
-            "should not write cookie EIDs from a non-navigation request"
-        );
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &registry_for("partner.example.com"),
+                &FinalizeRequest {
+                    eids_cookie: Some(&cookie),
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
+
+            let (entry, _) = graph
+                .get(&ec_id)
+                .await
+                .expect("should read")
+                .expect("should exist");
+
+            if writable {
+                assert_eq!(
+                    entry.ids["partner.example.com"].uid, "u-1",
+                    "{case}: should store browser UID"
+                );
+                assert!(
+                    ec_context.take_navigation_permit().is_none(),
+                    "{case}: should spend permit"
+                );
+            } else {
+                assert!(entry.ids.is_empty(), "{case}: should not write cookie EIDs");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn navigation_writes_browser_eids_once() {
+    async fn generated_ec_cookie_requires_confirmed_backing_row() {
         let settings = create_test_settings();
-        let ec_id = sample_ec_id("nav001");
-        let graph = KvIdentityGraph::in_memory("finalize");
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed row");
-        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), granting_consent());
-        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
-        ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
-        ec_context.set_navigation_permit(NavigationPermit::for_test());
-        let cookie = eids_cookie("partner.example.com", "u-1");
-        let mut response = empty_response();
+        let registry = PartnerRegistry::empty();
+        for (case, candidate, has_graph, permit, now, published) in [
+            ("backed mint", None, true, true, NOW, true),
+            ("without navigation permit", None, true, false, NOW, false),
+            ("without usable clock", None, true, true, None, false),
+            (
+                "pre-set ID without graph",
+                Some("gen123"),
+                false,
+                false,
+                NOW,
+                false,
+            ),
+            (
+                "pre-set ID with confirmed missing row",
+                Some("genmis"),
+                true,
+                true,
+                NOW,
+                false,
+            ),
+        ] {
+            let graph = KvIdentityGraph::in_memory("finalize");
+            let mut context = if let Some(suffix) = candidate {
+                let id = sample_ec_id(suffix);
+                let mut context =
+                    make_context(Some(&id), None, false, true, Jurisdiction::NonRegulated);
+                if has_graph {
+                    context.set_kv_snapshot(EcKvSnapshot::Missing { ec_id: id });
+                }
+                context
+            } else {
+                let mut context = EcContext::new_for_test_with_ip(
+                    None,
+                    granting_consent(),
+                    Some("192.0.2.10".to_owned()),
+                );
+                context
+                    .generate_if_needed(&settings, Some(&graph))
+                    .await
+                    .expect("should mint candidate EC");
+                context
+            };
+            if permit {
+                context.set_navigation_permit(NavigationPermit::for_test());
+            }
+            let id = context
+                .ec_value()
+                .expect("should have candidate EC")
+                .to_owned();
+            let mut response = empty_response();
 
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &registry_for("partner.example.com"),
-            &FinalizeRequest {
-                eids_cookie: Some(&cookie),
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
+            ec_finalize_response(
+                &settings,
+                &mut context,
+                has_graph.then_some(&graph),
+                &registry,
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now,
+                },
+                &mut response,
+            )
+            .await;
 
-        let (entry, _) = graph
-            .get(&ec_id)
-            .await
-            .expect("should read")
-            .expect("should exist");
-        assert_eq!(
-            entry.ids["partner.example.com"].uid, "u-1",
-            "should persist browser uid"
-        );
-        assert!(
-            ec_context.take_navigation_permit().is_none(),
-            "should spend the permit"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn redirect_navigation_does_not_write() {
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("red001");
-        let graph = KvIdentityGraph::in_memory("finalize");
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed row");
-        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), granting_consent());
-        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
-        ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
-        ec_context.set_navigation_permit(NavigationPermit::for_test());
-        let cookie = eids_cookie("partner.example.com", "u-1");
-        let mut response = empty_response();
-        *response.status_mut() = http::StatusCode::FOUND;
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &registry_for("partner.example.com"),
-            &FinalizeRequest {
-                eids_cookie: Some(&cookie),
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        let (entry, _) = graph
-            .get(&ec_id)
-            .await
-            .expect("should read")
-            .expect("should exist");
-        assert!(entry.ids.is_empty(), "should not write on a redirect");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn generated_ec_without_permit_gets_no_cookie_or_row() {
-        let settings = create_test_settings();
-        let graph = KvIdentityGraph::in_memory("finalize");
-        let mut ec_context = EcContext::new_for_test_with_ip(
-            None,
-            granting_consent(),
-            Some("192.0.2.10".to_owned()),
-        );
-        ec_context
-            .generate_if_needed(&settings, Some(&graph))
-            .await
-            .expect("should mint");
-        let ec_id = ec_context.ec_value().expect("should mint").to_owned();
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            graph.get(&ec_id).await.expect("should read").is_none(),
-            "should not create without a permit"
-        );
-        assert!(
-            get_header(&response, "set-cookie").is_none(),
-            "should not issue the EC"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn generated_ec_with_permit_creates_row_and_sets_cookie() {
-        let settings = create_test_settings();
-        let graph = KvIdentityGraph::in_memory("finalize");
-        let mut ec_context = EcContext::new_for_test_with_ip(
-            None,
-            granting_consent(),
-            Some("192.0.2.10".to_owned()),
-        );
-        ec_context
-            .generate_if_needed(&settings, Some(&graph))
-            .await
-            .expect("should mint");
-        ec_context.set_navigation_permit(NavigationPermit::for_test());
-        let ec_id = ec_context.ec_value().expect("should mint").to_owned();
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            graph.get(&ec_id).await.expect("should read").is_some(),
-            "should create the row"
-        );
-        assert!(
-            get_header(&response, "set-cookie").is_some(),
-            "should issue the EC"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn generated_ec_without_a_clock_gets_no_cookie_or_row() {
-        // Arrange
-        let settings = create_test_settings();
-        let graph = KvIdentityGraph::in_memory("finalize");
-        let mut ec_context = EcContext::new_for_test_with_ip(
-            None,
-            granting_consent(),
-            Some("192.0.2.10".to_owned()),
-        );
-        ec_context
-            .generate_if_needed(&settings, Some(&graph))
-            .await
-            .expect("should mint");
-        ec_context.set_navigation_permit(NavigationPermit::for_test());
-        let ec_id = ec_context.ec_value().expect("should mint").to_owned();
-        let mut response = empty_response();
-
-        // Act
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: None,
-            },
-            &mut response,
-        )
-        .await;
-
-        // Assert
-        assert!(
-            graph.get(&ec_id).await.expect("should read").is_none(),
-            "should not write a row without the request time"
-        );
-        assert!(
-            !ec_cookie_emitted(&response),
-            "should not issue an EC without a row"
-        );
+            assert_eq!(
+                ec_cookie_emitted(&response),
+                published,
+                "{case}: should issue cookie only for a backed mint"
+            );
+            if has_graph {
+                assert_eq!(
+                    graph.get(&id).await.expect("should read graph").is_some(),
+                    published,
+                    "{case}: should persist a row only when publishing the generated EC"
+                );
+                if !published {
+                    assert!(
+                        get_header(&response, "set-cookie").is_none(),
+                        "{case}: should not set any cookie: {:?}",
+                        get_header(&response, "set-cookie")
+                    );
+                }
+            } else {
+                assert!(
+                    get_header(&response, "x-ts-ec").is_none(),
+                    "{case}: should not expose unbacked EC header"
+                );
+                assert!(
+                    get_header(&response, "set-cookie").is_none(),
+                    "{case}: should not set a cookie"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5663,46 +5206,53 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn generate_if_needed_retries_id_collision_then_persists() {
+    async fn minted_navigation_publishes_ec_only_within_collision_budget() {
         let settings = create_test_settings();
-        let (graph, store) = colliding_graph(2);
+        for (case, collisions, attempts, ip, published) in [
+            (
+                "two collisions before a successful write",
+                2,
+                3,
+                "192.0.2.5",
+                true,
+            ),
+            (
+                "every attempt collides",
+                u32::MAX,
+                MAX_CREATE_ATTEMPTS,
+                "192.0.2.6",
+                false,
+            ),
+        ] {
+            let (graph, store) = colliding_graph(collisions);
 
-        let (ec, response) = finalize_minted_navigation(&settings, &graph, "192.0.2.5").await;
+            let (context, response) = finalize_minted_navigation(&settings, &graph, ip).await;
 
-        assert!(ec.ec_value().is_some(), "should allocate a fresh EC ID");
-        assert!(ec.ec_generated(), "should mark the EC as generated");
-        assert!(
-            matches!(ec.kv_snapshot(), EcKvSnapshot::Present { .. }),
-            "generation should seed a present snapshot"
-        );
-        assert_eq!(
-            add_attempts(&store),
-            3,
-            "should make one Add per collision plus the one that lands"
-        );
-        assert!(
-            ec_cookie_emitted(&response),
-            "should issue the EC once its row is persisted"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn generate_if_needed_errors_after_collision_exhaustion() {
-        let settings = create_test_settings();
-        // Collide on every attempt so the bounded retry is exhausted.
-        let (graph, store) = colliding_graph(u32::MAX);
-
-        let (_ec, response) = finalize_minted_navigation(&settings, &graph, "192.0.2.6").await;
-
-        assert_eq!(
-            add_attempts(&store),
-            MAX_CREATE_ATTEMPTS,
-            "should stop after the bounded number of attempts"
-        );
-        assert!(
-            !ec_cookie_emitted(&response),
-            "must not issue an EC ID it could not persist"
-        );
+            assert_eq!(
+                add_attempts(&store),
+                attempts,
+                "{case}: should count all bounded Add attempts"
+            );
+            assert_eq!(
+                ec_cookie_emitted(&response),
+                published,
+                "{case}: should issue cookie only when persisted"
+            );
+            if published {
+                assert!(
+                    context.ec_value().is_some(),
+                    "{case}: should allocate fresh EC"
+                );
+                assert!(
+                    context.ec_generated(),
+                    "{case}: should mark EC as generated"
+                );
+                assert!(
+                    matches!(context.kv_snapshot(), EcKvSnapshot::Present { .. }),
+                    "{case}: should seed present snapshot"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5913,69 +5463,60 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn withdrawal_without_permit_tombstones_row_and_expires_cookie() {
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("wd0001");
-        let graph = KvIdentityGraph::in_memory("finalize");
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed row");
-        let mut ec_context = withdrawing_context(&ec_id);
-        let mut response = empty_response();
-        set_header(&mut response, "x-ts-ec", "stale");
+    async fn withdrawal_tombstones_even_when_normal_writes_are_not_permitted() {
+        for (case, redirect) in [
+            ("no navigation permit", false),
+            ("redirect with permit", true),
+        ] {
+            let settings = create_test_settings();
+            let ec_id = sample_ec_id("wd0001");
+            let graph = KvIdentityGraph::in_memory("finalize");
+            graph
+                .create(&ec_id, &live_entry())
+                .await
+                .expect("should seed row");
+            let mut ec_context = withdrawing_context(&ec_id);
+            let mut response = empty_response();
+            if redirect {
+                ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
+                ec_context.set_navigation_permit(NavigationPermit::for_test());
+                *response.status_mut() = http::StatusCode::FOUND;
+            }
+            set_header(&mut response, "x-ts-ec", "stale");
 
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
+            ec_finalize_response(
+                &settings,
+                &mut ec_context,
+                Some(&graph),
+                &PartnerRegistry::empty(),
+                &FinalizeRequest {
+                    eids_cookie: None,
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
+            )
+            .await;
 
-        assert_withdrawn(&graph, &ec_id, &response).await;
-        assert!(
-            get_header(&response, "x-ts-ec").is_none(),
-            "should still strip EC response headers"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn withdrawal_on_a_redirect_tombstones_row_and_expires_cookie() {
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("wd0002");
-        let graph = KvIdentityGraph::in_memory("finalize");
-        graph
-            .create(&ec_id, &live_entry())
-            .await
-            .expect("should seed row");
-        let mut ec_context = withdrawing_context(&ec_id);
-        ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
-        ec_context.set_navigation_permit(NavigationPermit::for_test());
-        let mut response = empty_response();
-        *response.status_mut() = http::StatusCode::FOUND;
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert_withdrawn(&graph, &ec_id, &response).await;
+            let (entry, _) = graph
+                .get(&ec_id)
+                .await
+                .expect("should read row")
+                .expect("should retain a tombstone");
+            assert!(
+                !entry.consent.ok,
+                "{case}: should withdraw existing consent"
+            );
+            assert!(
+                get_header_str(&response, "set-cookie")
+                    .is_some_and(|cookie| cookie.contains("Max-Age=0")),
+                "{case}: should expire the EC cookie"
+            );
+            assert!(
+                get_header(&response, "x-ts-ec").is_none(),
+                "{case}: should strip EC response headers"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -6019,151 +5560,74 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn finalize_withholds_after_response_lookups_when_the_confirmed_write_fails() {
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("after3");
-        let graph = KvIdentityGraph::write_failing_with(
-            &ec_id,
-            &crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1),
-        )
-        .await;
-        // The preload missed a row the confirmation read then finds, and the
-        // navigation's write against it fails.
-        let mut ec_context = returning_user_context(
-            &ec_id,
-            EcKvSnapshot::Missing {
-                ec_id: ec_id.clone(),
-            },
-            true,
-        );
-        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
-        let cookie = eids_cookie("partner.example.com", "u-1");
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &registry_for("partner.example.com"),
-            &FinalizeRequest {
-                eids_cookie: Some(&cookie),
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            ec_context.take_after_response_permit().is_none(),
-            "should not allow a follow-up write after the page-load write failed"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_allows_after_response_lookups_on_a_live_row() {
+    async fn after_response_permit_requires_live_row_and_successful_page_phase() {
         let settings = create_test_settings();
         let ec_id = sample_ec_id("after1");
-        let graph = KvIdentityGraph::in_memory("test_store");
-        graph
-            .create(
-                &ec_id,
-                &crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1),
+        let live = KvEntry::minimal("p.example", "uid", 1);
+        let cookie = eids_cookie("partner.example.com", "u-1");
+        let registry = registry_for("partner.example.com");
+
+        for (case, failed_read, failed_write, withdrawn, allowed) in [
+            ("live row, no change needed", false, false, false, true),
+            ("failed preload", true, false, false, false),
+            ("confirmed row write fails", false, true, false, false),
+            ("withdrawn row", false, false, true, false),
+        ] {
+            let graph = if failed_write {
+                KvIdentityGraph::write_failing_with(&ec_id, &live).await
+            } else {
+                let graph = KvIdentityGraph::in_memory("test_store");
+                if !failed_read {
+                    let tombstone = KvEntry::tombstone(1000);
+                    graph
+                        .create(&ec_id, if withdrawn { &tombstone } else { &live })
+                        .await
+                        .expect("should seed the selected row");
+                }
+                graph
+            };
+            let snapshot = if failed_read {
+                EcKvSnapshot::Failed {
+                    ec_id: ec_id.clone(),
+                }
+            } else if failed_write {
+                EcKvSnapshot::Missing {
+                    ec_id: ec_id.clone(),
+                }
+            } else {
+                graph.load_snapshot(&ec_id).await
+            };
+            let mut context = returning_user_context(&ec_id, snapshot, true);
+            let empty_registry = PartnerRegistry::empty();
+            let mut response = empty_response();
+            if failed_write {
+                context.set_eid_sync_source(EidSyncSource::Navigation);
+            }
+
+            ec_finalize_response(
+                &settings,
+                &mut context,
+                Some(&graph),
+                if failed_write {
+                    &registry
+                } else {
+                    &empty_registry
+                },
+                &FinalizeRequest {
+                    eids_cookie: failed_write.then_some(cookie.as_str()),
+                    sharedid: &SharedIdRequest::default(),
+                    now: NOW,
+                },
+                &mut response,
             )
-            .await
-            .expect("should seed the identity");
-        let mut ec_context =
-            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
-        let mut response = empty_response();
+            .await;
 
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            ec_context.take_after_response_permit().is_some(),
-            "should allow after-response lookups when the page write had nothing to change"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_withholds_after_response_lookups_when_the_row_read_failed() {
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("after2");
-        let graph = KvIdentityGraph::in_memory("test_store");
-        let mut ec_context = returning_user_context(
-            &ec_id,
-            EcKvSnapshot::Failed {
-                ec_id: ec_id.clone(),
-            },
-            true,
-        );
-        let mut response = empty_response();
-
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        assert!(
-            ec_context.take_after_response_permit().is_none(),
-            "should not allow after-response lookups when the page phase failed"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finalize_withholds_after_response_lookups_on_a_tombstoned_row() {
-        // Arrange: a consented navigation reads a withdrawn row.
-        let settings = create_test_settings();
-        let ec_id = sample_ec_id("after4");
-        let graph = KvIdentityGraph::in_memory("test_store");
-        graph
-            .create(&ec_id, &KvEntry::tombstone(1000))
-            .await
-            .expect("should seed the tombstone");
-        let mut ec_context =
-            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
-        let mut response = empty_response();
-
-        // Act
-        ec_finalize_response(
-            &settings,
-            &mut ec_context,
-            Some(&graph),
-            &PartnerRegistry::empty(),
-            &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
-                now: NOW,
-            },
-            &mut response,
-        )
-        .await;
-
-        // Assert
-        assert!(
-            ec_context.take_after_response_permit().is_none(),
-            "should not allow after-response lookups for a withdrawn row"
-        );
+            assert_eq!(
+                context.take_after_response_permit().is_some(),
+                allowed,
+                "{case}: should issue a permit only after a successful phase on a live row"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

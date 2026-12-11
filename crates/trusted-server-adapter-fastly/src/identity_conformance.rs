@@ -429,6 +429,7 @@ impl FastlyAdapter {
                         attempt.begin_writing(),
                         "should start releasing the response"
                     );
+                    // Drain the document under the same runtime-free executor as Fastly egress.
                     let body = block_on(response.into_body().into_bytes_bounded(1024 * 1024))
                         .expect("should consume the complete document");
                     assert!(

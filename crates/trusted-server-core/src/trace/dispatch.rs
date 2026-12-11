@@ -255,7 +255,6 @@ mod tests {
     use edgezero_core::context::RequestContext;
     use edgezero_core::middleware::{Middleware, Next};
     use edgezero_core::router::RouterService;
-    use futures::executor::block_on;
     use http::{HeaderValue, Method, Request, StatusCode, header};
     use serde_json::json;
 
@@ -375,8 +374,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn forwarded_client_ip_omits_geo_for_a_different_runtime_address() {
+    #[tokio::test]
+    async fn forwarded_client_ip_omits_geo_for_a_different_runtime_address() {
         for runtime_ip in ["192.0.2.99", "198.51.100.7"] {
             let mut hook = hook(true, Arc::new(AtomicUsize::new(0)));
             Arc::get_mut(&mut hook.settings)
@@ -397,8 +396,9 @@ mod tests {
                 .body(Body::empty())
                 .expect("should build setup request");
             let (hook, headers) = observed(hook, Utc::now());
-            let response =
-                block_on(run_pre_dispatch_hook(hook, request)).expect_err("should intercept setup");
+            let response = run_pre_dispatch_hook(hook, request)
+                .await
+                .expect_err("should intercept setup");
             let bytes = response
                 .into_body()
                 .into_bytes()
@@ -420,8 +420,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn forwarding_credentials_are_removed_before_every_preflight_outcome() {
+    #[tokio::test]
+    async fn forwarding_credentials_are_removed_before_every_preflight_outcome() {
         let calls = Arc::new(AtomicUsize::new(0));
         for path in [
             "/_ts/trace/enable",
@@ -438,7 +438,7 @@ mod tests {
                 .body(Body::empty())
                 .expect("should construct a preflight request");
             let (hook, headers) = observed(hook(false, Arc::clone(&calls)), Utc::now());
-            let outcome = block_on(run_pre_dispatch_hook(hook, request));
+            let outcome = run_pre_dispatch_hook(hook, request).await;
             if let Ok(continued) = &outcome {
                 assert!(
                     !continued.headers().contains_key("x-ts-forwarder-auth"),
@@ -452,8 +452,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trace_shell_head_matches_get_status_with_unrepresentable_clock() {
+    #[tokio::test]
+    async fn trace_shell_head_matches_get_status_with_unrepresentable_clock() {
         let calls = Arc::new(AtomicUsize::new(0));
         let clock = Utc
             .with_ymd_and_hms(10_000, 1, 1, 0, 0, 0)
@@ -469,7 +469,8 @@ mod tests {
                 .body(Body::empty())
                 .expect("should construct a shell request");
             let (hook, _headers) = observed(hook(true, Arc::clone(&calls)), clock);
-            let response = block_on(run_pre_dispatch_hook(hook, request))
+            let response = run_pre_dispatch_hook(hook, request)
+                .await
                 .expect_err("should intercept the shell");
             assert_eq!(
                 response.status(),
@@ -496,58 +497,95 @@ mod tests {
         );
     }
 
-    #[test]
-    fn trace_dispatch_terminal_routes_only_project_get_shell_metadata() {
+    #[tokio::test]
+    async fn trace_dispatch_terminal_routes_only_project_get_shell_metadata() {
         let calls = Arc::new(AtomicUsize::new(0));
-        for (method, path, status, projected) in [
-            (Method::GET, "/_ts/trace", StatusCode::OK, 1),
-            (Method::HEAD, "/_ts/trace", StatusCode::OK, 0),
-            (Method::GET, "/_ts/trace/state", StatusCode::OK, 0),
-            (Method::GET, "/_ts/trace/assets/v1.js", StatusCode::OK, 0),
-            (Method::GET, "/_ts/trace/assets/v1.css", StatusCode::OK, 0),
-            (Method::POST, "/_ts/trace/enable", StatusCode::FORBIDDEN, 0),
-            (Method::POST, "/_ts/trace/end", StatusCode::FORBIDDEN, 0),
+        for (enabled, method, path, status, projected) in [
+            (true, Method::GET, "/_ts/trace", StatusCode::OK, 1),
+            (true, Method::HEAD, "/_ts/trace", StatusCode::OK, 0),
+            (true, Method::GET, "/_ts/trace/state", StatusCode::OK, 0),
             (
+                true,
+                Method::GET,
+                "/_ts/trace/assets/v1.js",
+                StatusCode::OK,
+                0,
+            ),
+            (
+                true,
+                Method::GET,
+                "/_ts/trace/assets/v1.css",
+                StatusCode::OK,
+                0,
+            ),
+            (
+                true,
+                Method::POST,
+                "/_ts/trace/enable",
+                StatusCode::FORBIDDEN,
+                0,
+            ),
+            (
+                true,
+                Method::POST,
+                "/_ts/trace/end",
+                StatusCode::FORBIDDEN,
+                0,
+            ),
+            (
+                true,
                 Method::PATCH,
                 "/_ts/trace",
                 StatusCode::METHOD_NOT_ALLOWED,
                 0,
             ),
-            (Method::GET, "/_ts/trace/extra", StatusCode::NOT_FOUND, 0),
-            (Method::GET, "/%5Fts/trace", StatusCode::BAD_REQUEST, 0),
+            (
+                true,
+                Method::GET,
+                "/_ts/trace/extra",
+                StatusCode::NOT_FOUND,
+                0,
+            ),
+            (
+                true,
+                Method::GET,
+                "/%5Fts/trace",
+                StatusCode::BAD_REQUEST,
+                0,
+            ),
+            (false, Method::GET, "/_ts/trace", StatusCode::NOT_FOUND, 0),
         ] {
             calls.store(0, Ordering::SeqCst);
             let is_head = method == Method::HEAD;
+            let label = format!("{method} {path}, trace enabled={enabled}");
             let request = Request::builder()
                 .method(method)
                 .uri(path)
                 .body(Body::empty())
                 .expect("should build trace request");
-            let response = block_on(run_pre_dispatch_hook(
-                hook(true, Arc::clone(&calls)),
-                request,
-            ))
-            .expect_err("should intercept namespace before lookup");
+            let response = run_pre_dispatch_hook(hook(enabled, Arc::clone(&calls)), request)
+                .await
+                .expect_err("should intercept namespace before lookup");
             assert_eq!(
                 response.status(),
                 status,
-                "should dispatch the exact trace route"
+                "{label}: should dispatch the exact trace route"
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 projected,
-                "should lazily project metadata only for GET shell"
+                "{label}: should project metadata only for an enabled GET shell"
             );
             assert!(
                 response
                     .extensions()
                     .get::<TraceTerminalResponse>()
                     .is_some(),
-                "should bypass ordinary finalization"
+                "{label}: should bypass ordinary finalization"
             );
             assert!(
                 !response.headers().contains_key(header::SET_COOKIE),
-                "should not mutate cookies on read or rejected action"
+                "{label}: should not mutate cookies on read or rejected action"
             );
             if is_head {
                 assert_eq!(
@@ -557,36 +595,14 @@ mod tests {
                         .expect("should buffer shell HEAD")
                         .len(),
                     0,
-                    "should remove the HEAD body"
+                    "{label}: should remove the HEAD body"
                 );
             }
         }
     }
 
-    #[test]
-    fn trace_dispatch_disabled_namespace_avoids_metadata() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let hook = hook(false, Arc::clone(&calls));
-        let request = Request::builder()
-            .uri("/_ts/trace")
-            .body(Body::empty())
-            .expect("should build disabled request");
-        let response = block_on(run_pre_dispatch_hook(hook, request))
-            .expect_err("should reserve disabled namespace");
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "should hide disabled trace routes"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "should never fetch disabled metadata"
-        );
-    }
-
-    #[test]
-    fn trace_dispatch_freezes_ordinary_cookie_gate_before_preparation() {
+    #[tokio::test]
+    async fn trace_dispatch_freezes_ordinary_cookie_gate_before_preparation() {
         for (enabled, cookie, expected) in [
             (true, "__Host-ts-console=1", Some(true)),
             (true, "__Host-ts-console=1, unrelated=value", Some(false)),
@@ -605,7 +621,8 @@ mod tests {
                 .header(header::COOKIE, cookie)
                 .body(Body::empty())
                 .expect("should build ordinary request");
-            let mut request = block_on(run_pre_dispatch_hook(hook, request))
+            let mut request = run_pre_dispatch_hook(hook, request)
+                .await
                 .expect("should continue ordinary requests");
             let gate = request.extensions().get::<TraceCaptureGate>().copied();
             assert_eq!(
@@ -641,8 +658,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trace_dispatch_router_hook_bypasses_all_ordinary_middleware_and_handlers() {
+    #[tokio::test]
+    async fn trace_dispatch_router_hook_bypasses_all_ordinary_middleware_and_handlers() {
         let ordinary = Arc::new(AtomicUsize::new(0));
         let metadata = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&ordinary);
@@ -667,8 +684,10 @@ mod tests {
                 .uri(path)
                 .body(Body::empty())
                 .expect("should build trace route");
-            let response =
-                block_on(router.oneshot(request)).expect("should serve local trace response");
+            let response = router
+                .oneshot(request)
+                .await
+                .expect("should serve local trace response");
             assert!(
                 response
                     .extensions()
@@ -691,7 +710,10 @@ mod tests {
             .uri("/article")
             .body(Body::empty())
             .expect("should build ordinary route");
-        let _ = block_on(router.oneshot(request)).expect("should preserve ordinary lifecycle");
+        let _ = router
+            .oneshot(request)
+            .await
+            .expect("should preserve ordinary lifecycle");
         assert_eq!(
             ordinary.load(Ordering::SeqCst),
             2,
@@ -699,8 +721,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn trace_dispatch_document_gate_combines_incoming_session_and_effective_decision() {
+    #[tokio::test]
+    async fn trace_dispatch_document_gate_combines_incoming_session_and_effective_decision() {
         for (cookie, query, expected_base, expected_document) in [
             (None, "?ts_console=1", false, false),
             (Some("__Host-ts-console=1"), "", true, true),
@@ -725,7 +747,8 @@ mod tests {
                     http::HeaderValue::from_str(cookie).expect("should parse example cookie"),
                 );
             }
-            let mut request = block_on(run_pre_dispatch_hook(hook, request))
+            let mut request = run_pre_dispatch_hook(hook, request)
+                .await
                 .expect("should continue ordinary navigation");
             let gate = *request
                 .extensions()

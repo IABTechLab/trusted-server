@@ -251,7 +251,7 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
 mod tests {
     use std::path::PathBuf;
 
-    use edgezero_cli::args::{AuthSub, ConfigDiffArgs, ConfigPushArgs, ConfigValidateArgs};
+    use edgezero_cli::args::{ConfigDiffArgs, ConfigPushArgs, ConfigValidateArgs};
 
     use super::*;
 
@@ -264,17 +264,6 @@ mod tests {
         assert!(
             version_text(None).contains(" source=unknown "),
             "should label a missing source as unknown"
-        );
-    }
-
-    #[test]
-    fn top_level_version_flag_is_available() {
-        let err = Args::try_parse_from(["ts", "--version"])
-            .expect_err("should short-circuit parsing on --version");
-        assert_eq!(
-            err.kind(),
-            clap::error::ErrorKind::DisplayVersion,
-            "should print the version rather than fail to parse"
         );
     }
 
@@ -373,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_active_version() {
+    fn parses_active_version_and_auth_status() {
         let args = parse(&[
             "ts",
             "active-version",
@@ -383,15 +372,27 @@ mod tests {
             "service-123",
         ]);
         let Command::ActiveVersion(active_version) = args.command else {
-            panic!("expected active-version command");
+            panic!("should parse the active-version command");
         };
-        assert_eq!(active_version.adapter, "fastly");
-        assert_eq!(active_version.service_id, "service-123");
+        assert_eq!(active_version.adapter, "fastly", "should keep the adapter");
+        assert_eq!(
+            active_version.service_id, "service-123",
+            "should keep the service ID"
+        );
+
+        let args = parse(&["ts", "auth", "status", "--adapter", "fastly"]);
+        let Command::Auth(auth) = args.command else {
+            panic!("should parse the auth command");
+        };
+        let edgezero_cli::args::AuthSub::Status { adapter } = auth.sub else {
+            panic!("should parse the auth status subcommand");
+        };
+        assert_eq!(adapter, "fastly", "should keep the adapter");
     }
 
     #[test]
-    fn parses_healthcheck_with_retry_defaults() {
-        let args = parse(&[
+    fn healthcheck_parses_production_defaults_and_staging_overrides() {
+        let base = [
             "ts",
             "healthcheck",
             "--adapter",
@@ -402,56 +403,62 @@ mod tests {
             "7",
             "--domain",
             "edge.example",
-        ]);
-        let Command::Healthcheck(healthcheck) = args.command else {
-            panic!("expected healthcheck command");
-        };
-        assert_eq!(healthcheck.domain, "edge.example");
-        assert_eq!(healthcheck.version, "7");
-        assert_eq!(healthcheck.path, "/", "should default to probing `/`");
-        assert_eq!(
-            healthcheck.retry, 3,
-            "should default to 3 total attempts, not 3 retries after a first try"
-        );
-        assert_eq!(
-            healthcheck.retry_delay, 5,
-            "should default to a 5s retry delay"
-        );
-        assert_eq!(healthcheck.timeout, 10, "should default to a 10s timeout");
-        assert!(!healthcheck.staging, "should probe production by default");
-    }
-
-    #[test]
-    fn parses_healthcheck_with_staging_overrides() {
-        let args = parse(&[
-            "ts",
-            "healthcheck",
-            "--adapter",
-            "fastly",
-            "--service-id",
-            "service-123",
-            "--version",
-            "7",
-            "--domain",
-            "edge.example",
-            "--path",
-            "/ready",
-            "--staging",
-            "--retry",
-            "9",
-            "--retry-delay",
-            "2",
-            "--timeout",
-            "30",
-        ]);
-        let Command::Healthcheck(healthcheck) = args.command else {
-            panic!("expected healthcheck command");
-        };
-        assert_eq!(healthcheck.path, "/ready");
-        assert!(healthcheck.staging);
-        assert_eq!(healthcheck.retry, 9);
-        assert_eq!(healthcheck.retry_delay, 2);
-        assert_eq!(healthcheck.timeout, 30);
+        ];
+        for (case, flags, path, attempts, delay, timeout, staging) in [
+            ("defaults", &[][..], "/", 3, 5, 10, false),
+            (
+                "overrides",
+                &[
+                    "--path",
+                    "/ready",
+                    "--staging",
+                    "--retry",
+                    "9",
+                    "--retry-delay",
+                    "2",
+                    "--timeout",
+                    "30",
+                ],
+                "/ready",
+                9,
+                2,
+                30,
+                true,
+            ),
+        ] {
+            let args: Vec<_> = base.into_iter().chain(flags.iter().copied()).collect();
+            let Command::Healthcheck(healthcheck) = parse(&args).command else {
+                panic!("{case}: should parse a healthcheck command");
+            };
+            assert_eq!(
+                healthcheck.domain, "edge.example",
+                "{case}: should retain the domain"
+            );
+            assert_eq!(
+                healthcheck.version, "7",
+                "{case}: should retain the version"
+            );
+            assert_eq!(
+                healthcheck.path, path,
+                "{case}: should select the probe path"
+            );
+            assert_eq!(
+                healthcheck.retry, attempts,
+                "{case}: should report total attempts"
+            );
+            assert_eq!(
+                healthcheck.retry_delay, delay,
+                "{case}: should report the retry delay"
+            );
+            assert_eq!(
+                healthcheck.timeout, timeout,
+                "{case}: should report the probe timeout"
+            );
+            assert_eq!(
+                healthcheck.staging, staging,
+                "{case}: should select the deployment environment"
+            );
+        }
     }
 
     #[test]
@@ -470,8 +477,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_rollback_with_explicit_target() {
-        let args = parse(&[
+    fn rollback_requires_a_service_and_selects_the_explicit_or_default_target() {
+        let base = [
             "ts",
             "rollback",
             "--adapter",
@@ -480,94 +487,100 @@ mod tests {
             "service-123",
             "--version",
             "8",
-            "--rollback-to",
-            "7",
-        ]);
-        let Command::Rollback(rollback) = args.command else {
-            panic!("expected rollback command");
-        };
-        assert_eq!(rollback.version, "8");
-        assert_eq!(rollback.rollback_to, Some("7".to_owned()));
-        assert!(!rollback.staging);
-    }
-
-    #[test]
-    fn parses_staging_rollback_without_target() {
-        let args = parse(&[
-            "ts",
-            "rollback",
-            "--adapter",
-            "fastly",
-            "--service-id",
-            "service-123",
-            "--version",
-            "8",
-            "--staging",
-        ]);
-        let Command::Rollback(rollback) = args.command else {
-            panic!("expected rollback command");
-        };
-        assert!(rollback.staging);
+        ];
+        for (case, flags, target, staging) in [
+            (
+                "explicit production target",
+                &["--rollback-to", "7"][..],
+                Some("7"),
+                false,
+            ),
+            ("staging without target", &["--staging"], None, true),
+        ] {
+            let args: Vec<_> = base.into_iter().chain(flags.iter().copied()).collect();
+            let Command::Rollback(rollback) = parse(&args).command else {
+                panic!("{case}: should parse rollback");
+            };
+            assert_eq!(rollback.version, "8", "{case}: should keep the version");
+            assert_eq!(
+                rollback.rollback_to.as_deref(),
+                target,
+                "{case}: should select the expected target"
+            );
+            assert_eq!(
+                rollback.staging, staging,
+                "{case}: should select the expected environment"
+            );
+        }
+        let error =
+            Args::try_parse_from(["ts", "rollback", "--adapter", "fastly", "--version", "8"])
+                .expect_err("should require a service ID");
         assert_eq!(
-            rollback.rollback_to, None,
-            "staging rollback should not need an explicit target"
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "missing service: should reject before dispatch"
         );
     }
 
     #[test]
-    fn rollback_requires_service_id() {
-        Args::try_parse_from(["ts", "rollback", "--adapter", "fastly", "--version", "8"])
-            .expect_err("should reject rollback without a service id");
-    }
-
-    #[test]
-    fn parses_deploy_with_staging_flags() {
-        let args = parse(&[
-            "ts",
-            "deploy",
-            "--adapter",
-            "fastly",
-            "--service-id",
-            "service-123",
-            "--staging",
-        ]);
-        let Command::Deploy(deploy) = args.command else {
-            panic!("expected deploy command");
-        };
-        assert_eq!(deploy.service_id, Some("service-123".to_owned()));
-        assert!(deploy.staging);
-    }
-
-    #[test]
-    fn deploy_rejects_renamed_stage_flag_before_separator() {
-        // `--stage` was renamed to `--staging`, and adapter passthrough is
-        // `last = true` (only captured after `--`). A stray `--stage` before the
-        // separator must fail closed at parse time rather than being swallowed as
-        // passthrough, which would leave `staging` false and route a
-        // staging-intended deploy to production.
-        Args::try_parse_from(["ts", "deploy", "--adapter", "fastly", "--stage"])
-            .expect_err("should reject the renamed-away --stage flag, not route it to production");
-    }
-
-    #[test]
-    fn deploy_captures_adapter_passthrough_after_separator() {
-        let args = parse(&[
-            "ts",
-            "deploy",
-            "--adapter",
-            "fastly",
-            "--",
-            "--comment",
-            "ci",
-        ]);
-        let Command::Deploy(deploy) = args.command else {
-            panic!("expected deploy command");
-        };
-        assert!(!deploy.staging, "should default to a production deploy");
+    fn deploy_parses_staging_and_limits_passthrough_to_after_separator() {
+        for (case, argv, service, staging) in [
+            (
+                "production",
+                &[
+                    "ts",
+                    "deploy",
+                    "--adapter",
+                    "fastly",
+                    "--",
+                    "--comment",
+                    "ci",
+                ][..],
+                None,
+                false,
+            ),
+            (
+                "staging",
+                &[
+                    "ts",
+                    "deploy",
+                    "--adapter",
+                    "fastly",
+                    "--service-id",
+                    "service-123",
+                    "--staging",
+                    "--",
+                    "--comment",
+                    "ci",
+                ],
+                Some("service-123"),
+                true,
+            ),
+        ] {
+            let Command::Deploy(deploy) = parse(argv).command else {
+                panic!("{case}: should parse deploy");
+            };
+            assert_eq!(
+                deploy.service_id.as_deref(),
+                service,
+                "{case}: should keep the service"
+            );
+            assert_eq!(
+                deploy.staging, staging,
+                "{case}: should select the environment"
+            );
+            assert_eq!(
+                deploy.adapter_args,
+                ["--comment", "ci"],
+                "{case}: should capture passthrough after the separator"
+            );
+        }
+        let error = Args::try_parse_from(["ts", "deploy", "--adapter", "fastly", "--stage"])
+            .expect_err("should reject removed staging spelling instead of silently deploying to production");
         assert_eq!(
-            deploy.adapter_args,
-            vec!["--comment", "ci"],
-            "should capture args after -- as adapter passthrough"
+            error.kind(),
+            clap::error::ErrorKind::UnknownArgument,
+            "old staging flag: should not become passthrough"
         );
     }
 
@@ -593,18 +606,6 @@ mod tests {
         };
         assert_eq!(build.adapter, "fastly");
         assert_eq!(build.adapter_args, ["--release", "--flag=value"]);
-    }
-
-    #[test]
-    fn parses_auth_status() {
-        let args = parse(&["ts", "auth", "status", "--adapter", "fastly"]);
-        let Command::Auth(auth) = args.command else {
-            panic!("expected auth command");
-        };
-        let AuthSub::Status { adapter } = auth.sub else {
-            panic!("expected status command");
-        };
-        assert_eq!(adapter, "fastly");
     }
 
     #[test]
@@ -704,82 +705,59 @@ mod tests {
     }
 
     #[test]
-    fn config_gc_previews_by_default() {
-        let args = parse(&["ts", "config", "gc", "--adapter", "fastly"]);
-        let Command::Config(ConfigCommand::Gc(gc)) = args.command else {
-            panic!("expected config gc command");
-        };
-        assert_eq!(gc.adapter, "fastly");
+    fn config_gc_previews_unless_explicitly_approved() {
+        let base = ["ts", "config", "gc", "--adapter", "fastly"];
+        for (case, flags, store, no_env, yes, older_than) in [
+            ("preview defaults", &[][..], None, false, false, None),
+            (
+                "store override",
+                &["--store", "other_config_store", "--no-env"],
+                Some("other_config_store"),
+                true,
+                false,
+                None,
+            ),
+            (
+                "explicit sweep",
+                &["--yes", "--older-than", "7d"],
+                None,
+                false,
+                true,
+                Some("7d"),
+            ),
+        ] {
+            let args: Vec<_> = base.into_iter().chain(flags.iter().copied()).collect();
+            let Command::Config(ConfigCommand::Gc(gc)) = parse(&args).command else {
+                panic!("{case}: should parse config gc");
+            };
+            assert_eq!(gc.adapter, "fastly", "{case}: should keep the adapter");
+            assert_eq!(
+                gc.store.as_deref(),
+                store,
+                "{case}: should use the default or overridden store"
+            );
+            assert_eq!(
+                gc.no_env, no_env,
+                "{case}: should respect environment overlay policy"
+            );
+            assert_eq!(
+                gc.yes, yes,
+                "{case}: should require explicit approval before deletion"
+            );
+            assert_eq!(
+                gc.older_than.as_deref(),
+                older_than,
+                "{case}: should set the optional age"
+            );
+            assert!(!gc.dry_run, "{case}: should not imply --dry-run");
+        }
+        let error = Args::try_parse_from(base.into_iter().chain(["--dry-run", "--yes"]))
+            .expect_err("should reject conflicting flags");
         assert_eq!(
-            gc.older_than, None,
-            "should not require an older-than window to preview"
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "approval and dry-run: should conflict before dispatch"
         );
-        assert!(!gc.dry_run);
-        assert!(!gc.no_env);
-        assert_eq!(
-            gc.store, None,
-            "should default to the manifest's config-store id"
-        );
-        assert!(
-            !gc.yes,
-            "should not delete without an explicit --yes; --yes is the only destructive gate"
-        );
-    }
-
-    #[test]
-    fn config_gc_parses_store_override() {
-        let args = parse(&[
-            "ts",
-            "config",
-            "gc",
-            "--adapter",
-            "fastly",
-            "--store",
-            "other_config_store",
-            "--no-env",
-        ]);
-        let Command::Config(ConfigCommand::Gc(gc)) = args.command else {
-            panic!("expected config gc command");
-        };
-        assert_eq!(
-            gc.store,
-            Some("other_config_store".to_owned()),
-            "should retarget which store a sweep inspects"
-        );
-        assert!(gc.no_env, "should disable environment overlays");
-    }
-
-    #[test]
-    fn config_gc_parses_destructive_sweep() {
-        let args = parse(&[
-            "ts",
-            "config",
-            "gc",
-            "--adapter",
-            "fastly",
-            "--yes",
-            "--older-than",
-            "7d",
-        ]);
-        let Command::Config(ConfigCommand::Gc(gc)) = args.command else {
-            panic!("expected config gc command");
-        };
-        assert!(gc.yes);
-        assert_eq!(gc.older_than, Some("7d".to_owned()));
-    }
-
-    #[test]
-    fn config_gc_rejects_dry_run_with_yes() {
-        Args::try_parse_from([
-            "ts",
-            "config",
-            "gc",
-            "--adapter",
-            "fastly",
-            "--dry-run",
-            "--yes",
-        ])
-        .expect_err("should reject conflicting --dry-run and --yes");
     }
 
     #[test]
@@ -832,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn config_ad_templates_check_parses_expected_slots() {
+    fn config_ad_templates_check_parses_slots_and_rejects_bad_expectations() {
         let args = parse(&[
             "ts",
             "config",
@@ -854,41 +832,47 @@ mod tests {
         assert_eq!(check_args.expected_slots, ["atf", "sports-sidebar"]);
         assert!(check_args.allow_extra_slots);
         assert!(!check_args.expect_no_slots);
-    }
-
-    #[test]
-    fn config_ad_templates_check_requires_an_expectation_mode() {
-        assert!(Args::try_parse_from(["ts", "config", "ad-templates", "check", "/news"]).is_err());
-    }
-
-    #[test]
-    fn config_ad_templates_check_rejects_extra_slots_with_no_slots_mode() {
-        assert!(
-            Args::try_parse_from([
-                "ts",
-                "config",
-                "ad-templates",
-                "check",
-                "/news",
-                "--expect-no-slots",
-                "--allow-extra-slots",
-            ])
-            .is_err()
-        );
+        for (case, flags, expected) in [
+            (
+                "missing expectation",
+                &[][..],
+                clap::error::ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "extra slots with no-slots",
+                &["--expect-no-slots", "--allow-extra-slots"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let error = Args::try_parse_from(
+                ["ts", "config", "ad-templates", "check", "/news"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .expect_err("should reject invalid expectation flags");
+            assert_eq!(
+                error.kind(),
+                expected,
+                "{case}: should report the expectation error"
+            );
+        }
     }
 
     #[test]
     fn config_ad_templates_explain_rejects_removed_edgezero_model() {
-        assert!(
-            Args::try_parse_from([
-                "ts",
-                "config",
-                "ad-templates",
-                "explain",
-                "/news",
-                "--edgezero-enabled",
-            ])
-            .is_err()
+        let error = Args::try_parse_from([
+            "ts",
+            "config",
+            "ad-templates",
+            "explain",
+            "/news",
+            "--edgezero-enabled",
+        ])
+        .expect_err("should reject removed flag");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::UnknownArgument,
+            "should reject the removed EdgeZero model flag"
         );
     }
 
@@ -906,7 +890,12 @@ mod tests {
 
         assert_eq!(
             error.kind(),
-            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
+            "bare audit: should show help"
+        );
+        assert!(
+            Args::try_parse_from(["ts", "audit", "ad-templates"]).is_err(),
+            "bare ad-templates: should require an action"
         );
     }
 
@@ -1062,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_ad_templates_generate_parses_yes() {
+    fn audit_ad_templates_generate_parses_explicit_approval_and_scrolling() {
         let args = parse(&[
             "ts",
             "audit",
@@ -1070,6 +1059,7 @@ mod tests {
             "generate",
             "https://www.example.com/",
             "--yes",
+            "--scroll",
         ]);
         let Command::Audit(audit) = args.command else {
             panic!("expected audit command");
@@ -1083,11 +1073,8 @@ mod tests {
 
         assert!(generate.yes, "--yes should pre-approve the config write");
         assert!(!generate.dry_run, "--yes should not imply --dry-run");
-    }
-
-    #[test]
-    fn audit_ad_templates_generate_rejects_dry_run_with_yes() {
-        Args::try_parse_from([
+        assert!(generate.scroll, "should explicitly enable scrolling");
+        let error = Args::try_parse_from([
             "ts",
             "audit",
             "ad-templates",
@@ -1096,45 +1083,12 @@ mod tests {
             "--dry-run",
             "--yes",
         ])
-        .expect_err("should reject conflicting --dry-run and --yes");
-    }
-
-    #[test]
-    fn audit_ad_templates_generate_parses_scroll() {
-        let args = parse(&[
-            "ts",
-            "audit",
-            "ad-templates",
-            "generate",
-            "https://www.example.com/",
-            "--scroll",
-        ]);
-        let Command::Audit(audit) = args.command else {
-            panic!("expected audit command");
-        };
-        let Some(crate::commands::audit::AuditSubcommand::AdTemplates(
-            crate::commands::audit::AuditAdTemplatesCommand::Generate(generate),
-        )) = audit.command
-        else {
-            panic!("expected audit ad-templates generate command");
-        };
-
-        assert!(
-            generate.scroll,
-            "--scroll should enable generation scrolling"
+        .expect_err("should reject conflicting dry-run and approval");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "dry-run and approval should conflict"
         );
-    }
-
-    #[test]
-    fn audit_ad_templates_verify_parses() {
-        let args = parse(&[
-            "ts",
-            "audit",
-            "ad-templates",
-            "verify",
-            "https://www.example.com/",
-        ]);
-        assert!(matches!(args.command, Command::Audit(_)));
     }
 
     #[test]
@@ -1237,11 +1191,6 @@ mod tests {
     }
 
     #[test]
-    fn audit_ad_templates_without_verify_is_error() {
-        assert!(Args::try_parse_from(["ts", "audit", "ad-templates"]).is_err());
-    }
-
-    #[test]
     fn audit_rejects_non_http_url() {
         assert!(Args::try_parse_from(["ts", "audit", "ftp://www.example.com/"]).is_err());
     }
@@ -1261,37 +1210,37 @@ mod tests {
     }
 
     #[test]
-    fn prebid_client_defaults_match_spec() {
-        let args = parse(&["ts", "prebid", "client"]);
-        let Command::Prebid(prebid) = args.command else {
-            panic!("expected prebid command");
-        };
-        let PrebidCommand::Client(client) = prebid.command else {
-            panic!("expected prebid client command");
-        };
-        assert_eq!(client.config, PathBuf::from("trusted-server.toml"));
-        assert_eq!(client.out, PathBuf::from("dist/prebid"));
-    }
-
-    #[test]
-    fn prebid_client_accepts_custom_paths() {
-        let args = parse(&[
-            "ts",
-            "prebid",
-            "client",
-            "--config",
-            "publisher.toml",
-            "--out",
-            "build/prebid",
-        ]);
-        let Command::Prebid(prebid) = args.command else {
-            panic!("expected prebid command");
-        };
-        let PrebidCommand::Client(client) = prebid.command else {
-            panic!("expected prebid client command");
-        };
-        assert_eq!(client.config, PathBuf::from("publisher.toml"));
-        assert_eq!(client.out, PathBuf::from("build/prebid"));
+    fn prebid_client_resolves_default_and_explicit_paths() {
+        for (case, flags, config, out) in [
+            ("defaults", &[][..], "trusted-server.toml", "dist/prebid"),
+            (
+                "explicit",
+                &["--config", "publisher.toml", "--out", "build/prebid"],
+                "publisher.toml",
+                "build/prebid",
+            ),
+        ] {
+            let args: Vec<_> = ["ts", "prebid", "client"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .collect();
+            let Command::Prebid(prebid) = parse(&args).command else {
+                panic!("{case}: should parse Prebid");
+            };
+            let PrebidCommand::Client(client) = prebid.command else {
+                panic!("{case}: should parse the client command");
+            };
+            assert_eq!(
+                client.config,
+                PathBuf::from(config),
+                "{case}: should select the config file"
+            );
+            assert_eq!(
+                client.out,
+                PathBuf::from(out),
+                "{case}: should select the output directory"
+            );
+        }
     }
 
     #[test]

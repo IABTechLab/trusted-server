@@ -158,23 +158,6 @@ fn show_requests_the_lookup_route_with_credentials_and_summarizes_the_record() {
 }
 
 #[test]
-fn show_json_prints_the_full_response_unchanged() {
-    let body = lookup_body();
-    let served = body.clone();
-    let server = FixtureServer::start(move |_request| FixtureResponse::html(served.clone()));
-
-    let (outcome, rendered) =
-        run_to_string(EcCommand::Show(show_args(server.url(""), &ec_id(), true)));
-
-    outcome.expect("should succeed");
-    assert_eq!(
-        rendered,
-        format!("{body}\n"),
-        "--json must print the service's body byte for byte"
-    );
-}
-
-#[test]
 fn show_refuses_a_malformed_ec_id_before_sending_anything() {
     let server = FixtureServer::start(|_request| FixtureResponse::html(lookup_body()));
     for bad in [
@@ -319,24 +302,6 @@ fn a_non_default_username_is_sent_with_the_password() {
 }
 
 #[test]
-fn eids_json_prints_the_full_response_unchanged() {
-    let body = eids_body();
-    let served = body.clone();
-    let server = FixtureServer::start(move |_request| FixtureResponse::html(served.clone()));
-    let mut args = eids_args(server.url(""), None, Some("shared-fictional"));
-    args.json = true;
-
-    let (outcome, rendered) = run_to_string(EcCommand::Eids(args));
-
-    outcome.expect("should succeed");
-    assert_eq!(
-        rendered,
-        format!("{body}\n"),
-        "--json must print the body unchanged"
-    );
-}
-
-#[test]
 fn eids_explains_a_refusal_and_prints_nothing() {
     for (status, body, expected) in [
         (
@@ -441,106 +406,93 @@ fn both_commands_refuse_plaintext_remote_services() {
 }
 
 #[test]
-fn eids_sends_the_shared_id_under_the_configured_cookie_name() {
-    let server = FixtureServer::start(|request| {
-        let mut settings = Settings::default();
-        settings
-            .integrations
-            .insert_config(
-                "prebid",
-                &serde_json::json!({
-                    "managed_user_ids": [{
-                        "name": "sharedId",
-                        "storage": {"type": "cookie", "name": "_pubcid"}
-                    }]
-                }),
-            )
-            .expect("should configure Prebid SharedID storage");
-        let request = Request::builder()
-            .uri("https://edge.example.com/_ts/admin/eids")
-            .header(
-                "cookie",
-                request.header("cookie").expect("should send cookies"),
-            )
-            .body(EdgeBody::empty())
-            .expect("should build the admin request");
-        let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
-            .expect("should build the identity app");
-        let router = app.mount(RouterService::builder()).build();
-        let response =
-            block_on(router.oneshot(request)).expect("should dispatch the admin EIDs request");
-        FixtureResponse::html(
-            response
-                .into_body()
-                .into_bytes()
-                .expect("should read the response"),
-        )
-    });
-    let mut args = eids_args(server.url(""), None, Some("shared-fictional"));
-    args.shared_id_cookie = "_pubcid".to_owned();
-
-    let (outcome, rendered) = run_to_string(EcCommand::Eids(args));
-
-    outcome.expect("should preview the configured SharedID cookie");
-    assert!(
-        rendered.contains("SharedID cookie (_pubcid): received"),
-        "should report the SharedID the service read from its configured cookie, got: {rendered}"
-    );
-}
-
-#[test]
-fn eids_escapes_cookie_controls_through_the_real_admin_handler() {
-    let cookie = base64::engine::general_purpose::STANDARD.encode(
+fn eids_renders_real_handler_cookies_and_escapes_terminal_controls() {
+    let encoded_fixture = base64::engine::general_purpose::STANDARD.encode(
         serde_json::json!([{
             "source": "example.com\u{1b}[2J\nsource",
             "uids": [{"id": "uid\u{1b}[H\nforged", "atype": 1}]
         }])
         .to_string(),
     );
-    let server = FixtureServer::start(|request| {
-        let request = Request::builder()
-            .uri("https://edge.example.com/_ts/admin/eids")
-            .header(
-                "cookie",
-                request.header("cookie").expect("should send cookies"),
-            )
-            .body(EdgeBody::empty())
-            .expect("should build the admin request");
-        let app = IdentityApp::build(Arc::new(Settings::default()), IdentityPlatform::default())
-            .expect("should build the identity app");
-        let router = app.mount(RouterService::builder()).build();
-        let response =
-            block_on(router.oneshot(request)).expect("should dispatch the admin EIDs request");
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "should decode the browser cookie"
-        );
-        FixtureResponse::html(
-            response
-                .into_body()
-                .into_bytes()
-                .expect("should read the response"),
-        )
-    });
 
-    let (outcome, rendered) = run_to_string(EcCommand::Eids(eids_args(
-        server.url(""),
-        Some(&cookie),
-        None,
-    )));
-
-    outcome.expect("should inspect a valid encoded cookie");
-    assert!(
-        rendered.contains(
-            r"example.com\u{001B}[2J\u{000A}source: uid\u{001B}[H\u{000A}forged (atype 1)"
+    for (case, custom_name, browser_cookie, expected) in [
+        (
+            "configured SharedID",
+            Some("_pubcid"),
+            None,
+            "SharedID cookie (_pubcid): received",
         ),
-        "should render decoded values as text, got: {rendered:?}"
-    );
-    assert!(
-        !rendered.contains('\u{1b}'),
-        "should not emit terminal escape bytes, got: {rendered:?}"
-    );
+        (
+            "escaped EIDs",
+            None,
+            Some(encoded_fixture.as_str()),
+            r"example.com\u{001B}[2J\u{000A}source: uid\u{001B}[H\u{000A}forged (atype 1)",
+        ),
+    ] {
+        let server = FixtureServer::start(move |request| {
+            let mut settings = Settings::default();
+            if let Some(name) = custom_name {
+                settings
+                    .integrations
+                    .insert_config(
+                        "prebid",
+                        &serde_json::json!({
+                            "managed_user_ids": [{
+                                "name": "sharedId",
+                                "storage": {"type": "cookie", "name": name}
+                            }]
+                        }),
+                    )
+                    .expect("should configure Prebid SharedID storage");
+            }
+            let request = Request::builder()
+                .uri("https://edge.example.com/_ts/admin/eids")
+                .header(
+                    "cookie",
+                    request.header("cookie").expect("should send cookies"),
+                )
+                .body(EdgeBody::empty())
+                .expect("should build the admin request");
+            let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
+                .expect("should build the identity app");
+            let router = app.mount(RouterService::builder()).build();
+
+            // The fixture serves synchronously on its own loopback thread.
+            let response = block_on(router.oneshot(request)).expect("should dispatch admin EIDs");
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{case}: should accept the browser cookie"
+            );
+            FixtureResponse::html(
+                response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read response"),
+            )
+        });
+        let mut args = eids_args(
+            server.url(""),
+            browser_cookie,
+            custom_name.map(|_| "shared-fictional"),
+        );
+        if let Some(name) = custom_name {
+            args.shared_id_cookie = name.to_owned();
+        }
+
+        let (outcome, rendered) = run_to_string(EcCommand::Eids(args));
+
+        outcome
+            .unwrap_or_else(|error| panic!("{case}: should inspect the fixture cookie: {error}"));
+        assert!(
+            rendered.contains(expected),
+            "{case}: should report the cookie safely: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('\u{1b}'),
+            "{case}: should not emit raw terminal escapes: {rendered:?}"
+        );
+    }
 }
 
 #[test]

@@ -493,87 +493,62 @@ fn code_of(source: &str) -> String {
 }
 
 #[test]
-fn non_test_source_drops_test_modules_and_items() {
-    let source = "fn live() { handle_identify(); }\n#[cfg(test)]\nmod tests {\n    fn t() {\n        dispatch_pull_sync();\n    }\n}\n#[cfg(test)]\nuse crate::ec_finalize_response;\nfn after() { handle_batch_sync(); }\n";
+fn non_test_source_filters_test_only_code() {
+    for (case, source, kept, dropped, drops_test_field) in [
+        (
+            "test items",
+            "fn live() { handle_identify(); }\n#[cfg(test)]\nmod tests {\n    fn t() {\n        dispatch_pull_sync();\n    }\n}\n#[cfg(test)]\nuse crate::ec_finalize_response;\nfn after() { handle_batch_sync(); }\n",
+            &["handle_identify", "handle_batch_sync"][..],
+            &["dispatch_pull_sync", "ec_finalize_response"][..],
+            false,
+        ),
+        (
+            "test field",
+            "fn build() -> State {\n    Ok(Arc::new(State {\n        identity,\n        #[cfg(test)]\n        services_override: None,\n    }))\n}\nfn next() { handle_identify(); }\n",
+            &["handle_identify"],
+            &["services_override"],
+            true,
+        ),
+        (
+            "test statement",
+            "fn run() {\n    #[cfg(test)]\n    if probe { dispatch_pull_sync(); } else { other(); }\n    handle_identify();\n}\n",
+            &["handle_identify"],
+            &["dispatch_pull_sync", "other"],
+            false,
+        ),
+        (
+            "mixed cfg",
+            "#[cfg(any(test, target_arch = \"wasm32\"))]\nfn shared() { handle_identify(); }\n#[cfg(not(test))]\nfn live() { handle_batch_sync(); }\n#[cfg(all(test, feature = \"x\"))]\nfn only_tests() { dispatch_pull_sync(); }\n",
+            &["handle_identify", "handle_batch_sync"],
+            &["dispatch_pull_sync"],
+            false,
+        ),
+    ] {
+        let code = code_of(source);
 
-    let code = code_of(source);
-
-    assert!(
-        contains_symbol(&code, "handle_identify"),
-        "should keep live code"
-    );
-    assert!(
-        !contains_symbol(&code, "dispatch_pull_sync"),
-        "should drop test modules"
-    );
-    assert!(
-        !contains_symbol(&code, "ec_finalize_response"),
-        "should drop test-only use items"
-    );
-    assert!(
-        contains_symbol(&code, "handle_batch_sync"),
-        "should keep code after test items"
-    );
-}
-
-#[test]
-fn non_test_source_drops_only_a_test_only_field() {
-    let source = "fn build() -> State {\n    Ok(Arc::new(State {\n        identity,\n        #[cfg(test)]\n        services_override: None,\n    }))\n}\nfn next() { handle_identify(); }\n";
-
-    let code = code_of(source);
-
-    assert!(
-        !code.contains("services_override"),
-        "should drop the test-only field"
-    );
-    assert!(
-        code.contains("}))"),
-        "should keep the lines that close the field's container"
-    );
-    assert!(
-        contains_symbol(&code, "handle_identify"),
-        "should keep code after the container"
-    );
-}
-
-#[test]
-fn non_test_source_drops_only_a_test_only_statement() {
-    let source = "fn run() {\n    #[cfg(test)]\n    if probe { dispatch_pull_sync(); } else { other(); }\n    handle_identify();\n}\n";
-
-    let code = code_of(source);
-
-    assert!(
-        !contains_symbol(&code, "dispatch_pull_sync"),
-        "should drop the test-only statement"
-    );
-    assert!(
-        !contains_symbol(&code, "other"),
-        "should drop its else branch"
-    );
-    assert!(
-        contains_symbol(&code, "handle_identify"),
-        "should keep the next statement"
-    );
-}
-
-#[test]
-fn non_test_source_scans_code_that_also_compiles_outside_tests() {
-    let source = "#[cfg(any(test, target_arch = \"wasm32\"))]\nfn shared() { handle_identify(); }\n#[cfg(not(test))]\nfn live() { handle_batch_sync(); }\n#[cfg(all(test, feature = \"x\"))]\nfn only_tests() { dispatch_pull_sync(); }\n";
-
-    let code = code_of(source);
-
-    assert!(
-        contains_symbol(&code, "handle_identify"),
-        "should scan cfg(any(test, ..)) code"
-    );
-    assert!(
-        contains_symbol(&code, "handle_batch_sync"),
-        "should scan cfg(not(test)) code"
-    );
-    assert!(
-        !contains_symbol(&code, "dispatch_pull_sync"),
-        "should drop cfg(all(test, ..)) code"
-    );
+        for symbol in kept {
+            assert!(
+                contains_symbol(&code, symbol),
+                "{case}: should keep {symbol}"
+            );
+        }
+        for symbol in dropped {
+            assert!(
+                !contains_symbol(&code, symbol),
+                "{case}: should drop {symbol}"
+            );
+        }
+        if drops_test_field {
+            assert!(
+                !code.contains("services_override"),
+                "{case}: should drop the field text"
+            );
+            assert!(
+                code.contains("}))"),
+                "{case}: should keep the container's closing tokens"
+            );
+        }
+    }
 }
 
 #[test]
@@ -610,6 +585,17 @@ fn non_test_source_drops_comments_but_not_code_after_strings() {
         contains_symbol(&code, "answer_batch_sync_locally"),
         "should treat lifetimes as code"
     );
+
+    for literal in [r##"br#"a"b"#"##, r##"cr#"a"b"#"##, r#"br"a""#] {
+        let source = format!("fn f() {{ let b = {literal}; }}\nfn g() {{ handle_identify(); }}\n");
+
+        let code = code_of(&source);
+
+        assert!(
+            contains_symbol(&code, "handle_identify"),
+            "should keep code after the raw literal {literal}"
+        );
+    }
 }
 
 #[test]
@@ -664,20 +650,6 @@ fn identity_entry_points_cover_the_partner_registry_constructors() {
                 .iter()
                 .any(|symbol| contains_symbol(&code, symbol)),
             "should flag a partner registry built outside the core app in {source:?}"
-        );
-    }
-}
-
-#[test]
-fn non_test_source_skips_raw_byte_and_c_string_contents() {
-    for literal in [r##"br#"a"b"#"##, r##"cr#"a"b"#"##, r#"br"a""#] {
-        let source = format!("fn f() {{ let b = {literal}; }}\nfn g() {{ handle_identify(); }}\n");
-
-        let code = code_of(&source);
-
-        assert!(
-            contains_symbol(&code, "handle_identify"),
-            "should keep code after the raw literal {literal}"
         );
     }
 }

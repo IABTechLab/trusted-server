@@ -83,47 +83,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_active_kids_splits_comma_separated_kids() {
-        let result = parse_active_kids("kid-a,kid-b,kid-c");
-        assert_eq!(result, vec!["kid-a", "kid-b", "kid-c"]);
-    }
-
-    #[test]
-    fn parse_active_kids_trims_whitespace_around_each_kid() {
-        let result = parse_active_kids(" kid-a , kid-b ");
-        assert_eq!(result, vec!["kid-a", "kid-b"]);
-    }
-
-    #[test]
-    fn parse_active_kids_skips_empty_segments() {
-        let result = parse_active_kids("kid-a,,kid-b");
-        assert_eq!(result, vec!["kid-a", "kid-b"]);
-    }
-
-    #[test]
-    fn parse_active_kids_skips_whitespace_only_segments() {
-        let result = parse_active_kids(" kid-a , , kid-b ");
-        assert_eq!(result, vec!["kid-a", "kid-b"]);
-    }
-
-    #[test]
-    fn parse_active_kids_returns_empty_for_empty_string() {
-        let result = parse_active_kids("");
-        assert!(result.is_empty(), "should return no kids for empty input");
-    }
-
-    #[test]
-    fn parse_active_kids_returns_empty_for_only_commas() {
-        let result = parse_active_kids(",,,");
-        assert!(
-            result.is_empty(),
-            "should return no kids when input is only commas"
-        );
-    }
-
-    #[test]
-    fn parse_active_kids_handles_single_kid() {
-        let result = parse_active_kids("only-kid");
-        assert_eq!(result, vec!["only-kid"]);
+    fn parse_active_kids_trims_and_skips_empty_entries() {
+        for (label, input, expected) in [
+            (
+                "comma separated",
+                "kid-a,kid-b,kid-c",
+                &["kid-a", "kid-b", "kid-c"][..],
+            ),
+            (
+                "surrounding whitespace",
+                " kid-a , kid-b ",
+                &["kid-a", "kid-b"][..],
+            ),
+            ("empty segment", "kid-a,,kid-b", &["kid-a", "kid-b"][..]),
+            (
+                "whitespace-only segment",
+                " kid-a , , kid-b ",
+                &["kid-a", "kid-b"][..],
+            ),
+            ("empty input", "", &[][..]),
+            ("only delimiters", ",,,", &[][..]),
+            ("one key", "only-kid", &["only-kid"][..]),
+        ] {
+            assert_eq!(
+                parse_active_kids(input),
+                expected,
+                "{label}: should return the expected key IDs"
+            );
+        }
     }
 }

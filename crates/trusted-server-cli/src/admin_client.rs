@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn only_loopback_services_may_use_plaintext_http() {
+    fn service_base_url_allows_only_loopback_plaintext_and_bare_origins() {
         for service in [
             "http://127.0.0.1:8080",
             "http://[::1]:8080",
@@ -221,10 +221,6 @@ mod tests {
                 "should refuse remote plaintext transport: {service}"
             );
         }
-    }
-
-    #[test]
-    fn service_urls_cannot_redirect_the_admin_path_or_embed_credentials() {
         for service in [
             "not a URL",
             "https://example.com/path",

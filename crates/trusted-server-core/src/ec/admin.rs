@@ -800,14 +800,9 @@ mod tests {
     }
 
     #[test]
-    fn admin_diagnostic_fallback_rejects_wrong_methods_locally() {
+    fn admin_fallback_reserves_only_admin_diagnostic_paths() {
         let ec_id = test_ec_id();
-        let paths = [
-            "/_ts/admin/ec".to_owned(),
-            format!("/_ts/admin/ec/{ec_id}"),
-            "/_ts/admin/eids".to_owned(),
-        ];
-        let methods = [
+        let wrong_methods = [
             http::Method::POST,
             http::Method::HEAD,
             http::Method::OPTIONS,
@@ -815,32 +810,14 @@ mod tests {
             http::Method::PATCH,
             http::Method::DELETE,
         ];
-
-        for path in paths {
-            for method in &methods {
-                let request = request_with_method(method.clone(), &path);
-                let response = deny_admin_diagnostic_fallback(&request)
-                    .unwrap_or_else(|| panic!("should deny {method} {path} locally"));
-
-                assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-                assert_eq!(
-                    response.headers().get(header::ALLOW),
-                    Some(&http::HeaderValue::from_static("GET")),
-                    "should advertise GET for {path}"
-                );
-                assert_eq!(
-                    response.headers().get(header::CACHE_CONTROL),
-                    Some(&http::HeaderValue::from_static("no-store")),
-                    "should prevent caching for {path}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn admin_diagnostic_fallback_rejects_malformed_paths_locally() {
-        let ec_id = test_ec_id();
-        let paths = [
+        let any_method = [http::Method::GET, http::Method::POST];
+        let post = [http::Method::POST];
+        let wrong_method_paths = [
+            "/_ts/admin/ec".to_owned(),
+            format!("/_ts/admin/ec/{ec_id}"),
+            "/_ts/admin/eids".to_owned(),
+        ];
+        let malformed = [
             "/_ts/admin/ec/".to_owned(),
             format!("/_ts/admin/ec/{ec_id}/extra"),
             "/_ts/admin/eids/".to_owned(),
@@ -850,139 +827,129 @@ mod tests {
             format!("/_ts/admin/ec%2F{ec_id}"),
             "/_ts/admin/unknown".to_owned(),
         ];
-
-        for path in paths {
-            for method in [http::Method::GET, http::Method::POST] {
-                let request = request_with_method(method.clone(), &path);
-                let response = deny_admin_diagnostic_fallback(&request)
-                    .unwrap_or_else(|| panic!("should deny {method} {path} locally"));
-
-                assert_eq!(response.status(), StatusCode::NOT_FOUND);
-                assert_eq!(
-                    response.headers().get(header::CACHE_CONTROL),
-                    Some(&http::HeaderValue::from_static("no-store")),
-                    "should prevent caching for {path}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn admin_diagnostic_fallback_reserves_encoded_admin_separators() {
-        // `/_ts/admin%2Fec` matches the documented `^/_ts/admin` basic-auth
-        // handler, so it is authenticated, but a literal-slash namespace check
-        // misses it. Reaching publisher fallback would forward the caller's
-        // `Authorization` header and body to the origin.
-        let paths = [
-            "/_ts/admin%2Fec",
-            "/_ts/admin%2fec",
-            "/_ts/admin%2Fkeys/rotate",
-            "/_ts/admin%252Fec",
-            "/_ts/admin%5Cec",
-            "/_ts/adminec",
-            "/%5Fts/admin/ec",
-        ];
-
-        for path in paths {
-            for method in [http::Method::GET, http::Method::POST] {
-                let request = request_with_method(method.clone(), path);
-                let response = deny_admin_diagnostic_fallback(&request)
-                    .unwrap_or_else(|| panic!("should deny {method} {path} locally"));
-
-                assert_eq!(
-                    response.status(),
-                    StatusCode::NOT_FOUND,
-                    "should deny {path} before publisher fallback"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn admin_diagnostic_fallback_reserves_retired_admin_keys_namespace() {
-        // The retired non-`/_ts` aliases are not covered by the `^/_ts/admin`
-        // basic-auth handler. Only the two exact paths are routed to a local
-        // deny, so trailing, descendant, and encoded-separator forms must be
-        // denied at the shared fallback boundary instead.
-        let paths = [
-            "/admin/keys",
-            "/admin/keys/",
-            "/admin/keys/rotate/",
-            "/admin/keys/rotate/extra",
-            "/admin/keys%2Frotate",
-            "/admin/keys%2frotate",
-            "/admin%2Fkeys/rotate",
-            "/admin%2fkeys%2Frotate",
-            "//admin/keys/rotate",
-            "/x/../admin/keys/rotate",
-        ];
-
-        for path in paths {
-            for method in [http::Method::GET, http::Method::POST] {
-                let request = request_with_method(method.clone(), path);
-                let response = deny_admin_diagnostic_fallback(&request)
-                    .unwrap_or_else(|| panic!("should deny {method} {path} locally"));
-
-                assert_eq!(
-                    response.status(),
-                    StatusCode::NOT_FOUND,
-                    "should deny {path} before publisher fallback"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn admin_diagnostic_fallback_reserves_multi_encoded_separators() {
-        // A single decode leaves `/admin%252Fkeys/rotate` as
-        // `/admin%2Fkeys/rotate`, which no literal check matches. Decoding to a
-        // fixed point keeps the reservation closed against a proxy or origin
-        // that decodes the path more than once.
-        let paths = [
-            "/admin%252Fkeys/rotate",
-            "/admin/keys%252Frotate",
-            "/admin%25252Fkeys/rotate",
-            "/_ts%252Fadmin/ec",
-            "/_ts%2Fadmin/ec%FF",
-            "//_ts/admin/ec",
-            "/x/../_ts/admin/ec",
-            "/x/%2e%2e/_ts/admin/ec",
-        ];
-
-        for path in paths {
-            for method in [http::Method::GET, http::Method::POST] {
-                let request = request_with_method(method.clone(), path);
-                let response = deny_admin_diagnostic_fallback(&request)
-                    .unwrap_or_else(|| panic!("should deny {method} {path} locally"));
-
-                assert_eq!(
-                    response.status(),
-                    StatusCode::NOT_FOUND,
-                    "should deny {path} before publisher fallback"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn admin_diagnostic_fallback_ignores_unrelated_publisher_paths() {
-        for path in [
-            "/articles/example",
-            "/admin",
-            "/admin/login",
-            "/admin/keyboards",
-            "/admin/keystore",
-            "/admin/keys%25store",
-            "/articles/100%25-organic",
-            "//articles/example",
-            "/admin/../articles/keys",
+        for (case, paths, methods, expected, headers_checked) in [
+            (
+                "unsupported method",
+                wrong_method_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                wrong_methods.as_slice(),
+                Some(StatusCode::METHOD_NOT_ALLOWED),
+                true,
+            ),
+            (
+                "malformed admin path",
+                malformed.iter().map(String::as_str).collect(),
+                any_method.as_slice(),
+                Some(StatusCode::NOT_FOUND),
+                true,
+            ),
+            (
+                "encoded admin separators",
+                [
+                    "/_ts/admin%2Fec",
+                    "/_ts/admin%2fec",
+                    "/_ts/admin%2Fkeys/rotate",
+                    "/_ts/admin%252Fec",
+                    "/_ts/admin%5Cec",
+                    "/_ts/adminec",
+                    "/%5Fts/admin/ec",
+                ]
+                .to_vec(),
+                any_method.as_slice(),
+                Some(StatusCode::NOT_FOUND),
+                false,
+            ),
+            (
+                "retired admin keys namespace",
+                [
+                    "/admin/keys",
+                    "/admin/keys/",
+                    "/admin/keys/rotate/",
+                    "/admin/keys/rotate/extra",
+                    "/admin/keys%2Frotate",
+                    "/admin/keys%2frotate",
+                    "/admin%2Fkeys/rotate",
+                    "/admin%2fkeys%2Frotate",
+                    "//admin/keys/rotate",
+                    "/x/../admin/keys/rotate",
+                ]
+                .to_vec(),
+                any_method.as_slice(),
+                Some(StatusCode::NOT_FOUND),
+                false,
+            ),
+            (
+                "multi-encoded and normalized admin paths",
+                [
+                    "/admin%252Fkeys/rotate",
+                    "/admin/keys%252Frotate",
+                    "/admin%25252Fkeys/rotate",
+                    "/_ts%252Fadmin/ec",
+                    "/_ts%2Fadmin/ec%FF",
+                    "//_ts/admin/ec",
+                    "/x/../_ts/admin/ec",
+                    "/x/%2e%2e/_ts/admin/ec",
+                ]
+                .to_vec(),
+                any_method.as_slice(),
+                Some(StatusCode::NOT_FOUND),
+                false,
+            ),
+            (
+                "unrelated publisher paths",
+                [
+                    "/articles/example",
+                    "/admin",
+                    "/admin/login",
+                    "/admin/keyboards",
+                    "/admin/keystore",
+                    "/admin/keys%25store",
+                    "/articles/100%25-organic",
+                    "//articles/example",
+                    "/admin/../articles/keys",
+                ]
+                .to_vec(),
+                post.as_slice(),
+                None,
+                false,
+            ),
         ] {
-            let request = request_with_method(http::Method::POST, path);
-
-            assert!(
-                deny_admin_diagnostic_fallback(&request).is_none(),
-                "should leave unrelated publisher fallback unchanged for {path}"
-            );
+            for path in paths {
+                for method in methods {
+                    let request = request_with_method(method.clone(), path);
+                    let response = deny_admin_diagnostic_fallback(&request);
+                    assert_eq!(
+                        response.as_ref().map(http::Response::status),
+                        expected,
+                        "{case}/{method} {path}: should deny only reserved paths locally"
+                    );
+                    if headers_checked {
+                        let response = response.unwrap_or_else(|| {
+                            panic!("{case}/{method} {path}: should deny admin fallback")
+                        });
+                        assert_eq!(
+                            response
+                                .headers()
+                                .get(header::CACHE_CONTROL)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("no-store"),
+                            "{case}/{method} {path}: should not cache"
+                        );
+                        if expected == Some(StatusCode::METHOD_NOT_ALLOWED) {
+                            assert_eq!(
+                                response
+                                    .headers()
+                                    .get(header::ALLOW)
+                                    .and_then(|v| v.to_str().ok()),
+                                Some("GET"),
+                                "{case}/{method} {path}: should advertise GET"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1051,11 +1018,7 @@ mod tests {
             ),
             "should report the unregistered partner"
         );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn preserves_raw_entry_and_metadata_shapes() {
-        let ec_id = test_ec_id();
+        // A legacy row keeps raw fields that the auction projection does not use.
         let body = serde_json::json!({
             "v": 1,
             "created": 1_741_824_000_u64,
@@ -1087,13 +1050,11 @@ mod tests {
         })
         .to_string();
         let kv = kv_with_raw_body_and_metadata(&ec_id, &body, &metadata).await;
-        let req = get_request(&format!("/_ts/admin/ec/{ec_id}"));
 
         let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
             .await
-            .expect("should handle lookup");
+            .expect("should handle raw lookup");
         let json = response_json(response);
-
         assert_eq!(json["entry"]["future_top_level"]["enabled"], true);
         assert_eq!(json["entry"]["consent"]["future_consent"], "preserve-me");
         assert_eq!(json["entry"]["ids"]["bidstream.example"]["synced"], 1100);
@@ -1111,26 +1072,77 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn valid_json_with_invalid_entry_schema_remains_visible() {
+    async fn invalid_rows_remain_visible_without_auction_view() {
         let ec_id = test_ec_id();
-        let body = serde_json::json!({ "future": "value" }).to_string();
-        let kv = kv_with_raw_body(&ec_id, &body).await;
         let req = get_request(&format!("/_ts/admin/ec/{ec_id}"));
+        for (case, body, reason, entry) in [
+            (
+                "parse error",
+                "not json at all".to_owned(),
+                "failed to parse entry JSON",
+                None,
+            ),
+            (
+                "schema error",
+                serde_json::json!({"future": "value"}).to_string(),
+                "failed to deserialize entry schema",
+                Some(("future", serde_json::json!("value"))),
+            ),
+            (
+                "unsupported version",
+                serde_json::json!({"v": 99, "created": 1000,
+                "consent": {"ok": true, "updated": 1000}, "geo": {"country": "US"}})
+                .to_string(),
+                "failed validation",
+                Some(("v", serde_json::json!(99))),
+            ),
+        ] {
+            let kv = kv_with_raw_body(&ec_id, &body).await;
 
-        let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
-            .await
-            .expect("should handle lookup");
-        let json = response_json(response);
+            let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
+                .await
+                .expect("should handle lookup");
 
-        assert_eq!(json["entry"]["future"], "value");
-        assert!(
-            json["entry_error"]
-                .as_str()
-                .expect("should have entry_error")
-                .contains("failed to deserialize entry schema")
-        );
-        assert!(json.get("raw_body").is_none());
-        assert!(json.get("auction").is_none());
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{case}: should let operators inspect the row"
+            );
+            let json = response_json(response);
+            assert!(
+                json["entry_error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(reason)),
+                "{case}: should report the specific error"
+            );
+            assert!(
+                json.get("auction").is_none(),
+                "{case}: should omit the auction view"
+            );
+            if let Some((key, value)) = entry {
+                assert_eq!(
+                    json["entry"][key], value,
+                    "{case}: should preserve parsed fields"
+                );
+                assert!(
+                    json.get("raw_body").is_none(),
+                    "{case}: should show the entry instead of raw body"
+                );
+            } else {
+                assert_eq!(
+                    json["raw_body"], body,
+                    "{case}: should preserve unparsed text"
+                );
+                assert!(
+                    json.get("entry").is_none(),
+                    "{case}: should omit unparsed entry"
+                );
+                assert_eq!(
+                    json["metadata"]["country"], "US",
+                    "{case}: should still parse stored metadata"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1193,136 +1205,53 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn corrupt_entry_returns_parse_error_and_raw_body() {
-        let ec_id = test_ec_id();
-        let kv = kv_with_raw_body(&ec_id, "not json at all").await;
-        let req = get_request(&format!("/_ts/admin/ec/{ec_id}"));
+    async fn bare_route_resolves_last_ec_cookie_or_reports_absence() {
+        let live = test_ec_id();
+        let stale = format!("{}.stale1", "b".repeat(64));
+        let kv = kv_with_entry(&live, &sample_entry()).await;
+        for (case, cookie, expected) in [
+            (
+                "single EC",
+                Some(format!("other=1; ts-ec={live}; x=2")),
+                StatusCode::OK,
+            ),
+            (
+                "duplicate EC",
+                Some(format!("ts-ec={stale}; ts-ec={live}")),
+                StatusCode::OK,
+            ),
+            ("no cookie", None, StatusCode::NOT_FOUND),
+        ] {
+            let request = cookie.as_deref().map_or_else(
+                || get_request("/_ts/admin/ec"),
+                |cookie| get_request_with_cookie("/_ts/admin/ec", cookie),
+            );
 
-        let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
-            .await
-            .expect("should handle lookup");
+            let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &request)
+                .await
+                .expect("should handle lookup");
 
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "corrupt entries should be inspectable, not opaque errors"
-        );
-        let json = response_json(response);
-        assert!(
-            json["entry_error"]
-                .as_str()
-                .expect("should have entry_error")
-                .contains("failed to parse entry JSON"),
-            "should describe the parse failure"
-        );
-        assert_eq!(json["raw_body"], "not json at all");
-        assert!(json.get("entry").is_none(), "should omit unparsed entry");
-        assert!(
-            json.get("auction").is_none(),
-            "should omit auction view for unparseable entries"
-        );
-        assert_eq!(
-            json["metadata"]["country"], "US",
-            "should still parse the stored metadata"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn invalid_schema_version_reports_validation_error() {
-        let ec_id = test_ec_id();
-        let body = serde_json::json!({
-            "v": 99,
-            "created": 1000,
-            "consent": { "ok": true, "updated": 1000 },
-            "geo": { "country": "US" }
-        })
-        .to_string();
-        let kv = kv_with_raw_body(&ec_id, &body).await;
-        let req = get_request(&format!("/_ts/admin/ec/{ec_id}"));
-
-        let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
-            .await
-            .expect("should handle lookup");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let json = response_json(response);
-        assert!(
-            json["entry_error"]
-                .as_str()
-                .expect("should have entry_error")
-                .contains("failed validation"),
-            "should describe the validation failure"
-        );
-        assert_eq!(json["entry"]["v"], 99, "should still show the parsed entry");
-        assert!(
-            json.get("auction").is_none(),
-            "should omit auction view when the auction read would fail closed"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn bare_route_uses_ts_ec_cookie() {
-        let ec_id = test_ec_id();
-        let kv = kv_with_entry(&ec_id, &sample_entry()).await;
-        let req = get_request_with_cookie("/_ts/admin/ec", &format!("other=1; ts-ec={ec_id}; x=2"));
-
-        let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
-            .await
-            .expect("should handle lookup");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let json = response_json(response);
-        assert_eq!(
-            json["ec_id"],
-            ec_id.as_str(),
-            "should resolve the EC ID from the ts-ec cookie"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn bare_route_uses_last_duplicate_ts_ec_cookie() {
-        // `CookieJar` — the parser the live EC lifecycle uses — keeps the last
-        // duplicate pair. The diagnostic must inspect that same record, not the
-        // first one a header scan would find.
-        let stale_ec_id = format!("{}.stale1", "b".repeat(64));
-        let live_ec_id = test_ec_id();
-        let kv = kv_with_entry(&live_ec_id, &sample_entry()).await;
-        let req = get_request_with_cookie(
-            "/_ts/admin/ec",
-            &format!("ts-ec={stale_ec_id}; ts-ec={live_ec_id}"),
-        );
-
-        let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
-            .await
-            .expect("should handle lookup");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let json = response_json(response);
-        assert_eq!(
-            json["ec_id"],
-            live_ec_id.as_str(),
-            "should resolve the same duplicate ts-ec cookie the EC lifecycle reads"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn bare_route_without_cookie_returns_404() {
-        let kv = KvIdentityGraph::in_memory("test-store");
-        let req = get_request("/_ts/admin/ec");
-
-        let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
-            .await
-            .expect("should handle lookup");
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let json = response_json(response);
-        assert!(
-            json["error"]
-                .as_str()
-                .expect("should have error message")
-                .contains("ts-ec cookie"),
-            "should explain the missing cookie"
-        );
+            assert_eq!(
+                response.status(),
+                expected,
+                "{case}: should report lookup status"
+            );
+            let json = response_json(response);
+            if cookie.is_some() {
+                assert_eq!(
+                    json["ec_id"],
+                    live.as_str(),
+                    "{case}: should inspect the EC the lifecycle reads"
+                );
+            } else {
+                assert!(
+                    json["error"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("ts-ec cookie")),
+                    "{case}: should explain the missing cookie"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1332,13 +1261,6 @@ mod tests {
         let response = handle_admin_ec_lookup(None, &test_registry(), &req)
             .await
             .expect("should handle lookup");
-
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-    }
-
-    #[test]
-    fn unsupported_ec_lookup_response_is_json_and_no_store() {
-        let response = admin_ec_lookup_not_supported();
 
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(
@@ -1375,248 +1297,230 @@ mod tests {
     }
 
     #[test]
-    fn eids_lookup_without_cookies_returns_empty_payload() {
-        let req = get_request("/_ts/admin/eids");
-
-        let response =
-            handle_admin_eids_lookup(&test_registry(), Some(LEGACY_SHAREDID_COOKIE), &req)
-                .expect("should handle eids lookup");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::X_CONTENT_TYPE_OPTIONS),
-            Some(&HeaderValue::from_static("nosniff"))
-        );
-        let json = response_json(response);
-        assert_eq!(json["cookie_present"], false);
-        assert_eq!(json["sharedid_present"], false);
-        assert_eq!(json["partners_configured"], 2);
-        assert!(
-            json["ingest"]["matched"]
-                .as_array()
-                .expect("should have matched list")
-                .is_empty(),
-            "should preview no matches without cookies"
-        );
-    }
-
-    #[test]
-    fn eids_lookup_parses_cookie_and_previews_ingestion() {
-        let cookie = eids_cookie_for(&serde_json::json!([
-            {
-                "source": "bidstream.example",
-                "uids": [{ "id": "uid-configured", "atype": 1 }]
-            },
-            {
-                "source": "unknown.example",
-                "uids": [{ "id": "uid-unknown", "atype": 1 }]
-            }
-        ]));
-        let req = get_request_with_cookie("/_ts/admin/eids", &format!("ts-eids={cookie}"));
-
-        let response =
-            handle_admin_eids_lookup(&test_registry(), Some(LEGACY_SHAREDID_COOKIE), &req)
-                .expect("should handle eids lookup");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let json = response_json(response);
-        assert_eq!(json["cookie_present"], true);
-        assert_eq!(
-            json["eids"]
-                .as_array()
-                .expect("should have parsed eids")
-                .len(),
-            2,
-            "should echo both parsed EID sources"
-        );
-
-        let matched = json["ingest"]["matched"]
-            .as_array()
-            .expect("should have matched list");
-        assert_eq!(matched.len(), 1, "should match only the configured partner");
-        assert_eq!(matched[0]["source_domain"], "bidstream.example");
-        assert_eq!(matched[0]["uid"], "uid-configured");
-
-        let unmatched = json["ingest"]["unmatched"]
-            .as_array()
-            .expect("should have unmatched list");
-        assert_eq!(unmatched.len(), 1, "should report the unregistered source");
-        assert_eq!(unmatched[0]["source"], "unknown.example");
-        assert_eq!(unmatched[0]["reason"], "no_partner");
-    }
-
-    #[test]
-    fn eids_lookup_reports_configured_source_without_valid_uid() {
+    fn eids_lookup_classifies_parsed_sources_and_malformed_cookies() {
         let oversized_uid = "x".repeat(crate::ec::kv_types::MAX_STORED_UID_LENGTH + 1);
-        let cookie = eids_cookie_for(&serde_json::json!([{
-            "source": "bidstream.example",
-            "uids": [
-                { "id": "", "atype": 1 },
-                { "id": "   ", "atype": 1 },
-                { "id": oversized_uid, "atype": 1 }
-            ]
-        }]));
-        let req = get_request_with_cookie("/_ts/admin/eids", &format!("ts-eids={cookie}"));
+        let registry = test_registry();
+        for (case, cookie, matched, unmatched, malformed) in [
+            ("no cookie", None, None, None, false),
+            (
+                "configured and unknown",
+                Some(eids_cookie_for(&serde_json::json!([
+                    {
+                        "source": "bidstream.example",
+                        "uids": [{ "id": "uid-configured", "atype": 1 }]
+                    },
+                    {
+                        "source": "unknown.example",
+                        "uids": [{ "id": "uid-unknown", "atype": 1 }]
+                    }
+                ]))),
+                Some(("bidstream.example", "uid-configured")),
+                Some(("unknown.example", "no_partner")),
+                false,
+            ),
+            (
+                "invalid UIDs",
+                Some(eids_cookie_for(&serde_json::json!([{
+                    "source": "bidstream.example",
+                    "uids": [
+                        { "id": "", "atype": 1 },
+                        { "id": "   ", "atype": 1 },
+                        { "id": oversized_uid, "atype": 1 }
+                    ]
+                }]))),
+                None,
+                Some(("bidstream.example", "no_valid_uid")),
+                false,
+            ),
+            (
+                "valid duplicate",
+                Some(eids_cookie_for(&serde_json::json!([
+                    {
+                        "source": "bidstream.example",
+                        "uids": [{ "id": "   ", "atype": 1 }]
+                    },
+                    {
+                        "source": "bidstream.example",
+                        "uids": [{ "id": "uid-valid", "atype": 1 }]
+                    }
+                ]))),
+                Some(("bidstream.example", "uid-valid")),
+                None,
+                false,
+            ),
+            (
+                "invalid encoding",
+                Some("!!!not-base64!!!".to_owned()),
+                None,
+                None,
+                true,
+            ),
+        ] {
+            let req = cookie.as_deref().map_or_else(
+                || get_request("/_ts/admin/eids"),
+                |cookie| get_request_with_cookie("/_ts/admin/eids", &format!("ts-eids={cookie}")),
+            );
+            let response = handle_admin_eids_lookup(&registry, Some(LEGACY_SHAREDID_COOKIE), &req)
+                .unwrap_or_else(|error| panic!("{case}: should handle EID lookup: {error:?}"));
 
-        let response =
-            handle_admin_eids_lookup(&test_registry(), Some(LEGACY_SHAREDID_COOKIE), &req)
-                .expect("should handle eids lookup");
-        let json = response_json(response);
-
-        assert!(
-            json["ingest"]["matched"]
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{case}: should return diagnostics"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "{case}: should prevent content sniffing"
+            );
+            let json = response_json(response);
+            assert_eq!(
+                json["cookie_present"],
+                cookie.is_some(),
+                "{case}: should detect cookie"
+            );
+            assert_eq!(
+                json["sharedid_present"], false,
+                "{case}: should report no SharedID"
+            );
+            assert_eq!(
+                json["partners_configured"], 2,
+                "{case}: should count partners"
+            );
+            let list = json["ingest"]["matched"]
                 .as_array()
-                .expect("should have matched list")
-                .is_empty(),
-            "invalid UIDs should not be matched"
-        );
-        let unmatched = json["ingest"]["unmatched"]
-            .as_array()
-            .expect("should have unmatched list");
-        assert_eq!(unmatched.len(), 1, "should report one dropped source");
-        assert_eq!(unmatched[0]["source"], "bidstream.example");
-        assert_eq!(unmatched[0]["reason"], "no_valid_uid");
-    }
-
-    #[test]
-    fn eids_lookup_does_not_drop_duplicate_source_with_valid_uid() {
-        let cookie = eids_cookie_for(&serde_json::json!([
-            {
-                "source": "bidstream.example",
-                "uids": [{ "id": "   ", "atype": 1 }]
-            },
-            {
-                "source": "bidstream.example",
-                "uids": [{ "id": "uid-valid", "atype": 1 }]
+                .expect("should have matched list");
+            assert_eq!(
+                list.len(),
+                usize::from(matched.is_some()),
+                "{case}: should report matched count"
+            );
+            if let Some((source, uid)) = matched {
+                assert_eq!(
+                    list[0]["source_domain"], source,
+                    "{case}: should report matched source"
+                );
+                assert_eq!(list[0]["uid"], uid, "{case}: should report usable UID");
             }
-        ]));
-        let req = get_request_with_cookie("/_ts/admin/eids", &format!("ts-eids={cookie}"));
-
-        let response =
-            handle_admin_eids_lookup(&test_registry(), Some(LEGACY_SHAREDID_COOKIE), &req)
-                .expect("should handle eids lookup");
-        let json = response_json(response);
-
-        let matched = json["ingest"]["matched"]
-            .as_array()
-            .expect("should have matched list");
-        assert_eq!(matched.len(), 1, "should match the valid duplicate source");
-        assert_eq!(matched[0]["uid"], "uid-valid");
-        assert!(
-            json["ingest"]["unmatched"]
-                .as_array()
-                .expect("should have unmatched list")
-                .is_empty(),
-            "a valid duplicate should suppress no_valid_uid"
-        );
+            if cookie.is_some() && !malformed {
+                let list = json["ingest"]["unmatched"]
+                    .as_array()
+                    .expect("should have unmatched list");
+                assert_eq!(
+                    list.len(),
+                    usize::from(unmatched.is_some()),
+                    "{case}: should report unmatched count"
+                );
+                if let Some((source, reason)) = unmatched {
+                    assert_eq!(
+                        list[0]["source"], source,
+                        "{case}: should report rejected source"
+                    );
+                    assert_eq!(
+                        list[0]["reason"], reason,
+                        "{case}: should report rejection class"
+                    );
+                }
+            }
+            if unmatched.is_some_and(|(_, reason)| reason == "no_partner") {
+                assert_eq!(
+                    json["eids"].as_array().map(Vec::len),
+                    Some(2),
+                    "{case}: should echo both EID sources"
+                );
+            }
+            if malformed {
+                assert!(
+                    json.get("eids").is_none(),
+                    "{case}: should omit unparsed EIDs"
+                );
+                assert!(
+                    json["parse_error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("ts-eids")),
+                    "{case}: should describe parse failure"
+                );
+            }
+        }
     }
 
     #[test]
-    fn eids_lookup_reports_parse_error() {
-        let req = get_request_with_cookie("/_ts/admin/eids", "ts-eids=!!!not-base64!!!");
-
-        let response =
-            handle_admin_eids_lookup(&test_registry(), Some(LEGACY_SHAREDID_COOKIE), &req)
-                .expect("should handle eids lookup");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "malformed cookies should be reported, not errored"
-        );
-        let json = response_json(response);
-        assert_eq!(json["cookie_present"], true);
-        assert!(
-            json["parse_error"]
-                .as_str()
-                .expect("should have parse_error")
-                .contains("ts-eids"),
-            "should describe the parse failure"
-        );
-        assert!(json.get("eids").is_none(), "should omit unparsed eids");
-        assert!(
-            json["ingest"]["matched"]
-                .as_array()
-                .expect("should have matched list")
-                .is_empty(),
-            "unparseable cookie should preview no matches"
-        );
-    }
-
-    #[test]
-    fn eids_lookup_includes_sharedid_match() {
-        let registry = PartnerRegistry::from_config(&[
+    fn eids_lookup_previews_only_the_configured_permitted_sharedid() {
+        let legacy = PartnerRegistry::from_config(&[
             make_test_partner("bidstream.example", true),
             make_test_partner("sharedid.org", true),
         ])
-        .expect("should build sharedid test registry");
-        let req = get_request_with_cookie("/_ts/admin/eids", "sharedId=shared-uid-123");
+        .expect("should build legacy registry");
+        let pubcid = PartnerRegistry::from_config(&[make_test_partner("pubcid.org", true)])
+            .expect("should build pubcid registry");
+        for (case, registry, name, header, source_uid) in [
+            (
+                "legacy cookie",
+                &legacy,
+                LEGACY_SHAREDID_COOKIE,
+                "sharedId=shared-uid-123",
+                Some(("sharedid.org", "shared-uid-123")),
+            ),
+            (
+                "configured cookie",
+                &pubcid,
+                "_pubcid",
+                "sharedId=legacy-uid; _pubcid=configured-uid",
+                Some(("pubcid.org", "configured-uid")),
+            ),
+            (
+                "opt-out",
+                &pubcid,
+                "_pubcid",
+                "_pubcid=configured-uid; _pubcid_optout=1",
+                None,
+            ),
+        ] {
+            let req = get_request_with_cookie("/_ts/admin/eids", header);
+            let response = handle_admin_eids_lookup(registry, Some(name), &req)
+                .expect("should handle EID lookup");
 
-        let response = handle_admin_eids_lookup(&registry, Some(LEGACY_SHAREDID_COOKIE), &req)
-            .expect("should handle eids lookup");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let json = response_json(response);
-        assert_eq!(json["cookie_present"], false);
-        assert_eq!(json["sharedid_present"], true);
-
-        let matched = json["ingest"]["matched"]
-            .as_array()
-            .expect("should have matched list");
-        assert_eq!(matched.len(), 1, "should match the sharedid partner");
-        assert_eq!(matched[0]["source_domain"], "sharedid.org");
-        assert_eq!(matched[0]["uid"], "shared-uid-123");
-    }
-
-    #[test]
-    fn eids_lookup_reads_the_configured_sharedid_cookie_under_pubcid() {
-        let registry = PartnerRegistry::from_config(&[make_test_partner("pubcid.org", true)])
-            .expect("should build pubcid test registry");
-        let req = get_request_with_cookie(
-            "/_ts/admin/eids",
-            "sharedId=legacy-uid; _pubcid=configured-uid",
-        );
-
-        let response = handle_admin_eids_lookup(&registry, Some("_pubcid"), &req)
-            .expect("should handle eids lookup");
-
-        let json = response_json(response);
-        assert_eq!(
-            json["sharedid_present"], true,
-            "should see the configured cookie"
-        );
-        let matched = json["ingest"]["matched"]
-            .as_array()
-            .expect("should have matched list");
-        assert_eq!(matched.len(), 1, "should match only the configured cookie");
-        assert_eq!(matched[0]["source_domain"], "pubcid.org");
-        assert_eq!(matched[0]["uid"], "configured-uid");
-    }
-
-    #[test]
-    fn eids_lookup_previews_no_sharedid_after_an_opt_out() {
-        let registry = PartnerRegistry::from_config(&[make_test_partner("pubcid.org", true)])
-            .expect("should build pubcid test registry");
-        let req = get_request_with_cookie(
-            "/_ts/admin/eids",
-            "_pubcid=configured-uid; _pubcid_optout=1",
-        );
-
-        let response = handle_admin_eids_lookup(&registry, Some("_pubcid"), &req)
-            .expect("should handle eids lookup");
-
-        let json = response_json(response);
-        assert_eq!(
-            json["sharedid_opted_out"], true,
-            "should report the opt-out"
-        );
-        assert!(
-            json["ingest"]["matched"]
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{case}: should return diagnostics"
+            );
+            let json = response_json(response);
+            assert_eq!(
+                json["cookie_present"], false,
+                "{case}: should report no EID cookie"
+            );
+            assert_eq!(
+                json["sharedid_opted_out"],
+                source_uid.is_none(),
+                "{case}: should report opt-out"
+            );
+            let matched = json["ingest"]["matched"]
                 .as_array()
-                .expect("should have matched list")
-                .is_empty(),
-            "should preview no SharedID after an opt-out"
-        );
+                .expect("should have matched list");
+            assert_eq!(
+                matched.len(),
+                usize::from(source_uid.is_some()),
+                "{case}: should match only usable SharedID"
+            );
+            if let Some((source, uid)) = source_uid {
+                assert_eq!(
+                    json["sharedid_present"], true,
+                    "{case}: should see configured cookie"
+                );
+                assert_eq!(
+                    matched[0]["source_domain"], source,
+                    "{case}: should match configured source"
+                );
+                assert_eq!(
+                    matched[0]["uid"], uid,
+                    "{case}: should preview expected UID"
+                );
+            }
+        }
     }
 
     #[test]

@@ -215,71 +215,72 @@ mod tests {
     }
 
     #[test]
-    fn parses_uid_and_treats_null_as_no_match() {
+    fn parses_pull_sync_uid_with_the_legacy_limit() {
         let provider = provider();
         let headers = http::HeaderMap::new();
-        let respond = |body: &'static [u8]| ProviderResponse {
-            status: http::StatusCode::OK,
-            headers: &headers,
-            body,
-            context: None,
-        };
+        let at_limit = "a".repeat(MAX_UID_LENGTH);
+        for (case, body, expected_uid) in [
+            (
+                "valid",
+                serde_json::json!({ "uid": "u-1" }).to_string(),
+                Some("u-1"),
+            ),
+            ("null", serde_json::json!({ "uid": null }).to_string(), None),
+            (
+                "blank",
+                serde_json::json!({ "uid": "  " }).to_string(),
+                None,
+            ),
+            (
+                "at limit",
+                serde_json::json!({ "uid": at_limit }).to_string(),
+                Some(at_limit.as_str()),
+            ),
+            (
+                "over limit",
+                serde_json::json!({ "uid": "a".repeat(MAX_UID_LENGTH + 1) }).to_string(),
+                None,
+            ),
+        ] {
+            let outcome = provider
+                .parse_response(ProviderResponse {
+                    status: http::StatusCode::OK,
+                    headers: &headers,
+                    body: body.as_bytes(),
+                    context: None,
+                })
+                .expect("should parse pull-sync JSON");
 
-        let found = provider
-            .parse_response(respond(b"{\"uid\":\"u-1\"}"))
-            .expect("should parse");
-        let none = provider
-            .parse_response(respond(b"{\"uid\":null}"))
-            .expect("should parse");
-        let empty = provider
-            .parse_response(respond(b"{\"uid\":\"  \"}"))
-            .expect("should parse");
-        let invalid = provider.parse_response(respond(b"not json"));
+            if let Some(uid) = expected_uid {
+                let LookupOutcome::Found(eids) = outcome else {
+                    panic!("{case}: should find UID");
+                };
+                assert_eq!(
+                    eids[0].source, "partner.example.com",
+                    "{case}: should use partner source"
+                );
+                assert_eq!(
+                    eids[0].uids[0].id, uid,
+                    "{case}: should return the expected UID"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, LookupOutcome::NoMatch),
+                    "{case}: should not match a usable UID"
+                );
+            }
+        }
 
-        let LookupOutcome::Found(eids) = found else {
-            panic!("should find a UID")
-        };
-        assert_eq!(
-            eids[0].source, "partner.example.com",
-            "should use the partner source"
-        );
-        assert_eq!(eids[0].uids[0].id, "u-1", "should borrow the UID");
         assert!(
-            matches!(none, LookupOutcome::NoMatch),
-            "should treat null as no match"
-        );
-        assert!(
-            matches!(empty, LookupOutcome::NoMatch),
-            "should treat an empty UID as no match"
-        );
-        assert!(invalid.is_err(), "should reject invalid JSON");
-    }
-
-    #[test]
-    fn ignores_a_uid_over_the_legacy_limit() {
-        let provider = provider();
-        let headers = http::HeaderMap::new();
-        let at_limit = serde_json::json!({ "uid": "a".repeat(MAX_UID_LENGTH) }).to_string();
-        let over_limit = serde_json::json!({ "uid": "a".repeat(MAX_UID_LENGTH + 1) }).to_string();
-        let respond = |body: &[u8]| {
             provider
                 .parse_response(ProviderResponse {
                     status: http::StatusCode::OK,
                     headers: &headers,
-                    body,
+                    body: b"not json",
                     context: None,
                 })
-                .map(|outcome| matches!(outcome, LookupOutcome::Found(_)))
-                .expect("should parse")
-        };
-
-        assert!(
-            respond(at_limit.as_bytes()),
-            "should keep a UID at the legacy limit"
-        );
-        assert!(
-            !respond(over_limit.as_bytes()),
-            "should ignore a UID an older build could not load"
+                .is_err(),
+            "invalid JSON: should reject the body"
         );
     }
 }

@@ -71,79 +71,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dense_below_3_increments_by_0_01() {
-        assert_eq!(price_bucket(0.0, PriceGranularity::Dense), "0.00");
-        assert_eq!(price_bucket(0.01, PriceGranularity::Dense), "0.01");
-        assert_eq!(price_bucket(0.015, PriceGranularity::Dense), "0.01");
-        assert_eq!(price_bucket(1.23, PriceGranularity::Dense), "1.23");
-        assert_eq!(price_bucket(2.99, PriceGranularity::Dense), "2.99");
-    }
+    fn price_granularity_selects_the_expected_bucket() {
+        for (granularity, cpm, expected) in [
+            (PriceGranularity::Dense, 0.0, "0.00"),
+            (PriceGranularity::Dense, 0.01, "0.01"),
+            (PriceGranularity::Dense, 0.015, "0.01"),
+            (PriceGranularity::Dense, 1.23, "1.23"),
+            (PriceGranularity::Dense, 2.99, "2.99"),
+            (PriceGranularity::Dense, 3.00, "3.00"),
+            (PriceGranularity::Dense, 3.03, "3.00"),
+            (PriceGranularity::Dense, 3.05, "3.05"),
+            (PriceGranularity::Dense, 7.99, "7.95"),
+            (PriceGranularity::Dense, 8.00, "8.00"),
+            (PriceGranularity::Dense, 8.49, "8.00"),
+            (PriceGranularity::Dense, 8.50, "8.50"),
+            (PriceGranularity::Dense, 19.99, "19.50"),
+            (PriceGranularity::Dense, 20.00, "20.00"),
+            (PriceGranularity::Dense, 50.00, "20.00"),
+            (PriceGranularity::Low, 0.49, "0.00"),
+            (PriceGranularity::Low, 0.50, "0.50"),
+            (PriceGranularity::Low, 5.01, "5.00"),
+            (PriceGranularity::Medium, 1.05, "1.00"),
+            (PriceGranularity::Medium, 1.10, "1.10"),
+            (PriceGranularity::Medium, 20.5, "20.00"),
+            (PriceGranularity::High, 1.234, "1.23"),
+            (PriceGranularity::High, 20.5, "20.00"),
+            (PriceGranularity::Dense, 0.29, "0.29"),
+            (PriceGranularity::Dense, 1.15, "1.15"),
+            (PriceGranularity::High, 0.29, "0.29"),
+            (PriceGranularity::High, 1.15, "1.15"),
+            (PriceGranularity::High, 0.289, "0.28"),
+        ] {
+            assert_eq!(
+                price_bucket(cpm, granularity),
+                expected,
+                "{granularity:?} at {cpm} CPM: should use the expected bucket"
+            );
+        }
 
-    #[test]
-    fn dense_3_to_8_increments_by_0_05() {
-        assert_eq!(price_bucket(3.00, PriceGranularity::Dense), "3.00");
-        assert_eq!(price_bucket(3.03, PriceGranularity::Dense), "3.00");
-        assert_eq!(price_bucket(3.05, PriceGranularity::Dense), "3.05");
-        assert_eq!(price_bucket(7.99, PriceGranularity::Dense), "7.95");
-    }
-
-    #[test]
-    fn dense_8_to_20_increments_by_0_50() {
-        assert_eq!(price_bucket(8.00, PriceGranularity::Dense), "8.00");
-        assert_eq!(price_bucket(8.49, PriceGranularity::Dense), "8.00");
-        assert_eq!(price_bucket(8.50, PriceGranularity::Dense), "8.50");
-        assert_eq!(price_bucket(19.99, PriceGranularity::Dense), "19.50");
-    }
-
-    #[test]
-    fn dense_above_20_caps_at_20() {
-        assert_eq!(price_bucket(20.00, PriceGranularity::Dense), "20.00");
-        assert_eq!(price_bucket(50.00, PriceGranularity::Dense), "20.00");
-    }
-
-    #[test]
-    fn low_increments_by_0_50_capped_at_5() {
-        assert_eq!(price_bucket(0.49, PriceGranularity::Low), "0.00");
-        assert_eq!(price_bucket(0.50, PriceGranularity::Low), "0.50");
-        assert_eq!(price_bucket(5.01, PriceGranularity::Low), "5.00");
-    }
-
-    #[test]
-    fn medium_increments_by_0_10_capped_at_20() {
-        assert_eq!(price_bucket(1.05, PriceGranularity::Medium), "1.00");
-        assert_eq!(price_bucket(1.10, PriceGranularity::Medium), "1.10");
-        assert_eq!(price_bucket(20.5, PriceGranularity::Medium), "20.00");
-    }
-
-    #[test]
-    fn high_increments_by_0_01_capped_at_20() {
-        assert_eq!(price_bucket(1.234, PriceGranularity::High), "1.23");
-        assert_eq!(price_bucket(20.5, PriceGranularity::High), "20.00");
-    }
-
-    #[test]
-    fn auto_routes_through_dense() {
         assert_eq!(
             price_bucket(2.53, PriceGranularity::Auto),
-            price_bucket(2.53, PriceGranularity::Dense)
+            price_bucket(2.53, PriceGranularity::Dense),
+            "Auto: should use Dense bucketing"
         );
-    }
-
-    #[test]
-    fn float_boundary_cpms_are_not_under_bucketed() {
-        // These two-decimal CPMs are not exactly representable in binary float
-        // (`0.29 * 100.0 == 28.999…`); a naive floor truncates them a cent low.
-        assert_eq!(price_bucket(0.29, PriceGranularity::Dense), "0.29");
-        assert_eq!(price_bucket(1.15, PriceGranularity::Dense), "1.15");
-        assert_eq!(price_bucket(0.29, PriceGranularity::High), "0.29");
-        assert_eq!(price_bucket(1.15, PriceGranularity::High), "1.15");
-        // Genuinely sub-cent values must still floor, not round up.
-        assert_eq!(price_bucket(0.289, PriceGranularity::High), "0.28");
-        assert_eq!(price_bucket(0.015, PriceGranularity::Dense), "0.01");
-    }
-
-    #[test]
-    fn non_finite_cpm_returns_zero_bucket() {
         for granularity in [
             PriceGranularity::Dense,
             PriceGranularity::Low,
@@ -151,21 +121,13 @@ mod tests {
             PriceGranularity::High,
             PriceGranularity::Auto,
         ] {
-            assert_eq!(
-                price_bucket(f64::NAN, granularity),
-                "0.00",
-                "NaN cpm should bucket to 0.00 for granularity {granularity:?}"
-            );
-            assert_eq!(
-                price_bucket(f64::INFINITY, granularity),
-                "0.00",
-                "+Inf cpm should bucket to 0.00 for granularity {granularity:?}"
-            );
-            assert_eq!(
-                price_bucket(f64::NEG_INFINITY, granularity),
-                "0.00",
-                "-Inf cpm should bucket to 0.00 for granularity {granularity:?}"
-            );
+            for cpm in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(
+                    price_bucket(cpm, granularity),
+                    "0.00",
+                    "{granularity:?} at {cpm} CPM: should use the zero bucket"
+                );
+            }
         }
     }
 }

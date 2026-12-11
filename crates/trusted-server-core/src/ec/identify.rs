@@ -490,48 +490,60 @@ mod tests {
     }
 
     #[test]
-    fn identify_not_supported_reflects_allowed_origin_on_501() {
+    fn identify_without_store_preserves_origin_policy() {
         let settings = local_identify_settings();
-        let req = local_identify_request("GET", Some("https://www.publisher.example.com"));
-
-        let response = identify_not_supported(&settings, &req);
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_IMPLEMENTED,
-            "should answer 501 to an allowed browser origin"
-        );
-        assert_no_store(&response);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            Some("https://www.publisher.example.com"),
-            "should reflect the allowed origin so the browser can read the 501"
-        );
-    }
-
-    #[test]
-    fn identify_not_supported_denies_mismatched_origin() {
-        let settings = local_identify_settings();
-        let req = local_identify_request("GET", Some("https://evil.example"));
-
-        let response = identify_not_supported(&settings, &req);
-
-        assert_eq!(
-            response.status(),
-            StatusCode::FORBIDDEN,
-            "should apply the identify origin policy before the 501"
-        );
-        assert_no_store(&response);
-        assert!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none(),
-            "should not reflect a denied origin"
-        );
+        for (case, origin, status, reflected) in [
+            (
+                "publisher subdomain",
+                Some("https://www.publisher.example.com"),
+                StatusCode::NOT_IMPLEMENTED,
+                Some("https://www.publisher.example.com"),
+            ),
+            (
+                "mismatched origin",
+                Some("https://evil.example"),
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+            ("no origin", None, StatusCode::NOT_IMPLEMENTED, None),
+        ] {
+            let response =
+                identify_not_supported(&settings, &local_identify_request("GET", origin));
+            assert_eq!(
+                response.status(),
+                status,
+                "{case}: should classify the lookup"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{case}: should not cache identity responses"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                reflected,
+                "{case}: should reflect only an allowed origin"
+            );
+            if status == StatusCode::NOT_IMPLEMENTED {
+                let bytes = response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should buffer response");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("should decode JSON");
+                assert_eq!(
+                    body,
+                    serde_json::json!({"error": "ec_store_not_configured"}),
+                    "{case}: should name the missing store"
+                );
+            }
+        }
     }
 
     #[test]
@@ -566,31 +578,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn identify_not_supported_returns_uncached_501() {
-        let settings = local_identify_settings();
-        let response = identify_not_supported(&settings, &local_identify_request("GET", None));
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_IMPLEMENTED,
-            "should answer 501 without a record store"
-        );
-        assert_no_store(&response);
-        let body: serde_json::Value = serde_json::from_slice(
-            &response
-                .into_body()
-                .into_bytes()
-                .expect("should buffer body"),
-        )
-        .expect("should return a JSON body");
-        assert_eq!(
-            body,
-            serde_json::json!({ "error": "ec_store_not_configured" }),
-            "should name the missing record store"
-        );
-    }
-
     fn make_ec_context(jurisdiction: Jurisdiction, ec_value: Option<&str>) -> EcContext {
         let consent = ConsentContext {
             jurisdiction,
@@ -620,189 +607,208 @@ mod tests {
     }
 
     #[test]
-    fn classify_origin_accepts_publisher_subdomain() {
-        let settings = create_test_settings();
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("origin", "https://www.test-publisher.com")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        let decision = classify_origin(&req, &settings);
-        assert!(
-            matches!(decision, CorsDecision::Allowed(_)),
-            "should allow publisher subdomain origin"
-        );
-    }
-
-    #[test]
-    fn classify_origin_rejects_mismatch() {
-        let settings = create_test_settings();
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("origin", "https://evil.com")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        let decision = classify_origin(&req, &settings);
-        assert!(
-            matches!(decision, CorsDecision::Denied),
-            "should deny mismatched origin"
-        );
-    }
-
-    #[test]
-    fn classify_origin_rejects_mixed_case_publisher_host() {
-        let settings = create_test_settings();
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("origin", "https://Foo.test-publisher.com")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        let decision = classify_origin(&req, &settings);
-        assert!(
-            matches!(decision, CorsDecision::Denied),
-            "should deny mixed-case origin hosts instead of reflecting a value browsers reject"
-        );
-    }
-
-    #[test]
-    fn classify_origin_rejects_http_scheme() {
-        let settings = create_test_settings();
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("origin", "http://www.test-publisher.com")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        let decision = classify_origin(&req, &settings);
-        assert!(
-            matches!(decision, CorsDecision::Denied),
-            "should deny non-https publisher origin"
-        );
-    }
-
-    #[test]
-    fn classify_origin_allows_absent_origin_header() {
-        let settings = create_test_settings();
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        let decision = classify_origin(&req, &settings);
-        assert!(
-            matches!(decision, CorsDecision::NoOrigin),
-            "should allow no-origin requests"
-        );
+    fn classify_origin_allows_only_publisher_https_or_absent_origin() {
+        let settings = local_identify_settings();
+        for (case, origin, expected) in [
+            (
+                "publisher subdomain",
+                Some("https://www.publisher.example.com"),
+                "allowed",
+            ),
+            ("different host", Some("https://evil.example"), "denied"),
+            (
+                "mixed case",
+                Some("https://Foo.publisher.example.com"),
+                "denied",
+            ),
+            (
+                "non-HTTPS",
+                Some("http://www.publisher.example.com"),
+                "denied",
+            ),
+            ("no origin", None, "absent"),
+        ] {
+            let request = local_identify_request("GET", origin);
+            let actual = match classify_origin(&request, &settings) {
+                CorsDecision::Allowed(_) => "allowed",
+                CorsDecision::Denied => "denied",
+                CorsDecision::NoOrigin => "absent",
+            };
+            assert_eq!(actual, expected, "{case}: should apply the origin policy");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_rejects_missing_bearer_token() {
+    async fn identify_rejects_missing_and_invalid_bearer_tokens() {
         let settings = create_test_settings();
         let kv = KvIdentityGraph::failing("missing_store");
-        let registry = PartnerRegistry::empty();
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
+        let registry =
+            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
+                .expect("should build registry");
         let ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
 
-        let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
-            .await
-            .expect("should construct unauthorized response");
+        for (case, token) in [("missing", None), ("invalid", Some("Bearer wrong-token"))] {
+            let mut req = local_identify_request("GET", None);
+            match token {
+                Some(token) => {
+                    req.headers_mut()
+                        .insert(header::AUTHORIZATION, HeaderValue::from_static(token));
+                }
+                None => {
+                    req.headers_mut().remove(header::AUTHORIZATION);
+                }
+            }
 
-        assert_eq!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            None,
-            "should omit CORS headers when Origin is absent"
-        );
+            let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
+                .await
+                .expect("should construct unauthorized response");
 
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "should return 401 without Bearer token"
-        );
-        assert_no_store(&response);
-        let body = serde_json::from_slice::<serde_json::Value>(
-            &response.into_body().into_bytes().unwrap_or_default(),
-        )
-        .expect("should decode JSON body");
-        assert_eq!(
-            body["error"], "invalid_token",
-            "should return invalid_token error"
-        );
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{case}: should return 401"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{case}: should not cache"
+            );
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                "{case}: should omit CORS without Origin"
+            );
+            let bytes = response
+                .into_body()
+                .into_bytes()
+                .expect("should buffer response");
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("should decode JSON");
+            assert_eq!(
+                body["error"], "invalid_token",
+                "{case}: should report invalid_token"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_rejects_invalid_bearer_token() {
-        let settings = create_test_settings();
-        let kv = KvIdentityGraph::failing("missing_store");
-        let partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("authorization", "Bearer wrong-token")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-        let ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+    async fn identify_withholding_classifies_consent_and_store_failures() {
+        let tombstone = KvEntry::tombstone(1000);
+        let live = live_entry();
+        for (
+            case,
+            consent,
+            grants_purpose_one,
+            carries_ec,
+            seed,
+            check_unchanged,
+            failing,
+            status,
+        ) in [
+            (
+                "unknown jurisdiction",
+                ConsentContext {
+                    jurisdiction: Jurisdiction::Unknown,
+                    source: ConsentSource::Cookie,
+                    ..ConsentContext::default()
+                },
+                false,
+                false,
+                None,
+                false,
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "Purpose 4 refusal",
+                purpose_one_only_consent(),
+                true,
+                true,
+                Some(&live),
+                false,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "withdrawn identity",
+                full_consent(),
+                true,
+                true,
+                Some(&tombstone),
+                true,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "missing row",
+                full_consent(),
+                true,
+                true,
+                None,
+                false,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "store unavailable",
+                full_consent(),
+                true,
+                true,
+                None,
+                false,
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let kv = if failing {
+                KvIdentityGraph::failing("unavailable_store")
+            } else {
+                KvIdentityGraph::in_memory("identify_store")
+            };
+            if let Some(entry) = seed {
+                kv.create(VALID_SYNTHETIC_ID, entry)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: should seed row: {error:?}"));
+            }
+            let before = if check_unchanged {
+                let before = kv
+                    .get(VALID_SYNTHETIC_ID)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: should read seeded row: {error:?}"));
+                assert!(
+                    before.is_some(),
+                    "{case}: should snapshot the seeded row before the lookup"
+                );
+                before
+            } else {
+                None
+            };
+            assert_eq!(
+                ec_consent_granted(&consent),
+                grants_purpose_one,
+                "{case}: should decide Purpose 1 storage consent"
+            );
 
-        let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
-            .await
-            .expect("should construct unauthorized response");
+            let response =
+                identify_for_ec(&kv, consent, carries_ec.then_some(VALID_SYNTHETIC_ID)).await;
 
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "should return 401 for invalid Bearer token"
-        );
-        assert_no_store(&response);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_denied_consent_returns_403() {
-        let settings = create_test_settings();
-        let kv = KvIdentityGraph::failing("missing_store");
-        let partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("authorization", format!("Bearer {VALID_API_TOKEN}"))
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-        let ec_context = make_ec_context(Jurisdiction::Unknown, None);
-
-        let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
-            .await
-            .expect("should construct denied response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::FORBIDDEN,
-            "should return 403 when consent denies EC"
-        );
-        assert_no_store(&response);
-        let body = serde_json::from_slice::<serde_json::Value>(
-            &response.into_body().into_bytes().unwrap_or_default(),
-        )
-        .expect("should decode JSON body");
-        assert_eq!(
-            body,
-            serde_json::json!({ "consent": "denied" }),
-            "should return denied consent payload"
-        );
+            assert_withheld_for(case, response, status);
+            if check_unchanged {
+                assert_eq!(
+                    kv.get(VALID_SYNTHETIC_ID)
+                        .await
+                        .unwrap_or_else(|error| panic!(
+                            "{case}: should read unchanged row: {error:?}"
+                        )),
+                    before,
+                    "{case}: should not refresh the tombstone or evaluate its cluster"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -845,6 +851,14 @@ mod tests {
         kv: &KvIdentityGraph,
         consent: ConsentContext,
     ) -> Response<EdgeBody> {
+        identify_for_ec(kv, consent, Some(VALID_SYNTHETIC_ID)).await
+    }
+
+    async fn identify_for_ec(
+        kv: &KvIdentityGraph,
+        consent: ConsentContext,
+        carried_ec: Option<&str>,
+    ) -> Response<EdgeBody> {
         let settings = create_test_settings();
         let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
@@ -855,7 +869,7 @@ mod tests {
             .header("authorization", format!("Bearer {VALID_API_TOKEN}"))
             .body(EdgeBody::empty())
             .expect("should build identify request");
-        let ec_context = EcContext::new_for_test(Some(VALID_SYNTHETIC_ID.to_owned()), consent);
+        let ec_context = EcContext::new_for_test(carried_ec.map(str::to_owned), consent);
         handle_identify(&settings, kv, &registry, &req, &ec_context)
             .await
             .expect("should construct identify response")
@@ -875,15 +889,26 @@ mod tests {
     }
 
     fn assert_withheld(response: Response<EdgeBody>, expected_status: StatusCode) {
+        assert_withheld_for("withheld identity", response, expected_status);
+    }
+
+    fn assert_withheld_for(case: &str, response: Response<EdgeBody>, expected_status: StatusCode) {
         assert_eq!(
             response.status(),
             expected_status,
-            "should return withholding status"
+            "{case}: should return withholding status"
         );
-        assert_no_store(&response);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "{case}: should not cache"
+        );
         assert!(
             response.headers().get("x-ts-ec").is_none(),
-            "should omit EC header"
+            "{case}: should omit EC header"
         );
         let body: serde_json::Value = serde_json::from_slice(
             &response
@@ -892,81 +917,22 @@ mod tests {
                 .expect("should read response body"),
         )
         .expect("should decode identify response");
-        assert!(body.get("ec").is_none(), "should omit EC key");
-        assert!(body.get("uid").is_none(), "should omit partner UID");
-        assert!(body.get("eid").is_none(), "should omit EID");
+        assert!(body.get("ec").is_none(), "{case}: should omit EC key");
+        assert!(body.get("uid").is_none(), "{case}: should omit partner UID");
+        assert!(body.get("eid").is_none(), "{case}: should omit EID");
         if expected_status == StatusCode::FORBIDDEN {
             assert_eq!(
                 body,
                 serde_json::json!({ "consent": "denied" }),
-                "should deny consent"
+                "{case}: should deny consent"
             );
         } else {
             assert_eq!(
                 body,
                 serde_json::json!({ "error": "kv_unavailable" }),
-                "should identify the unavailable KV store"
+                "{case}: should identify the unavailable KV store"
             );
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_purpose_four_refusal_returns_403_without_ec() {
-        let kv = KvIdentityGraph::in_memory("identify_store");
-        kv.create(VALID_SYNTHETIC_ID, &live_entry())
-            .await
-            .expect("should seed live entry");
-        let consent = purpose_one_only_consent();
-        assert!(
-            ec_consent_granted(&consent),
-            "should grant Purpose 1 for this refusal"
-        );
-
-        let response = identify_with_consent(&kv, consent).await;
-
-        assert_withheld(response, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_tombstone_returns_403_without_ec() {
-        let kv = KvIdentityGraph::in_memory("identify_store");
-        let entry = KvEntry::tombstone(1000);
-        kv.create(VALID_SYNTHETIC_ID, &entry)
-            .await
-            .expect("should seed tombstone");
-        let before = kv
-            .get(VALID_SYNTHETIC_ID)
-            .await
-            .expect("should read tombstone");
-
-        let response = identify_with_consent(&kv, full_consent()).await;
-
-        assert_withheld(response, StatusCode::FORBIDDEN);
-        assert_eq!(
-            kv.get(VALID_SYNTHETIC_ID)
-                .await
-                .expect("should read unchanged tombstone"),
-            before,
-            "should not refresh tombstone or evaluate its cluster"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_missing_record_returns_403_without_ec() {
-        let kv = KvIdentityGraph::in_memory("identify_store");
-
-        let response = identify_with_consent(&kv, full_consent()).await;
-
-        assert_withheld(response, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_kv_failure_returns_503_without_ec() {
-        let kv = KvIdentityGraph::failing("unavailable_store");
-
-        let response = identify_with_consent(&kv, full_consent()).await;
-
-        assert_withheld(response, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1009,123 +975,107 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_denies_mismatched_browser_origin() {
-        let settings = create_test_settings();
+    async fn identify_get_reflects_only_permitted_browser_origins() {
+        let settings = local_identify_settings();
         let kv = KvIdentityGraph::failing("missing_store");
-        let partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("authorization", format!("Bearer {VALID_API_TOKEN}"))
-            .header("origin", "https://evil.example")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
+        let registry =
+            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
+                .expect("should build registry");
         let ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+        let bearer = HeaderValue::from_str(&format!("Bearer {VALID_API_TOKEN}"))
+            .expect("should encode bearer");
 
-        let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
-            .await
-            .expect("should construct forbidden response");
+        for (case, origin, status, reflected) in [
+            (
+                "publisher subdomain",
+                "https://www.publisher.example.com",
+                StatusCode::NO_CONTENT,
+                Some("https://www.publisher.example.com"),
+            ),
+            (
+                "mismatched origin",
+                "https://evil.example",
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+        ] {
+            let mut req = local_identify_request("GET", Some(origin));
+            req.headers_mut()
+                .insert(header::AUTHORIZATION, bearer.clone());
 
-        assert_eq!(
-            response.status(),
-            StatusCode::FORBIDDEN,
-            "should reject GET from non-publisher origin"
-        );
-        assert_no_store(&response);
-    }
+            let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
+                .await
+                .expect("should construct identify response");
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_allows_browser_origin_and_reflects_cors_headers() {
-        let settings = create_test_settings();
-        let kv = KvIdentityGraph::failing("missing_store");
-        let partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("authorization", format!("Bearer {VALID_API_TOKEN}"))
-            .header("origin", "https://www.test-publisher.com")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-        let ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-
-        let response = handle_identify(&settings, &kv, &registry, &req, &ec_context)
-            .await
-            .expect("should construct no-content response with CORS headers");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NO_CONTENT,
-            "should preserve identify response status for allowed browser origin"
-        );
-        assert_no_store(&response);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            Some("https://www.test-publisher.com"),
-            "should reflect allowed browser origin on GET responses"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(header::VARY)
-                .and_then(|v| v.to_str().ok()),
-            Some("Origin, Authorization"),
-            "should vary on identity request inputs for browser-direct identify responses"
-        );
+            assert_eq!(
+                response.status(),
+                status,
+                "{case}: should apply origin policy"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{case}: should not cache"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                reflected,
+                "{case}: should reflect only a permitted origin"
+            );
+            if reflected.is_some() {
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::VARY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Origin, Authorization"),
+                    "{case}: should vary on both request inputs"
+                );
+            }
+        }
     }
 
     #[test]
-    fn identify_preflight_denies_mismatched_origin() {
-        let settings = create_test_settings();
-        let req = Request::builder()
-            .method("OPTIONS")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("origin", "https://evil.example")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
+    fn identify_preflight_requires_a_permitted_origin() {
+        let settings = local_identify_settings();
+        for (origin, status) in [
+            ("https://www.publisher.example.com", StatusCode::OK),
+            ("https://evil.example", StatusCode::FORBIDDEN),
+        ] {
+            let request = local_identify_request("OPTIONS", Some(origin));
+            let response =
+                cors_preflight_identify(&settings, &request).expect("should construct preflight");
 
-        let response =
-            cors_preflight_identify(&settings, &req).expect("should construct preflight response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::FORBIDDEN,
-            "should reject preflight from non-publisher origin"
-        );
-        assert_no_store(&response);
-    }
-
-    #[test]
-    fn identify_preflight_allows_publisher_origin() {
-        let settings = create_test_settings();
-        let req = Request::builder()
-            .method("OPTIONS")
-            .uri("https://edge.test-publisher.com/identify")
-            .header("origin", "https://www.test-publisher.com")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        let response =
-            cors_preflight_identify(&settings, &req).expect("should construct preflight response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "should allow preflight from publisher origin"
-        );
-        assert_no_store(&response);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::VARY)
-                .and_then(|v| v.to_str().ok()),
-            Some("Origin, Authorization"),
-            "should vary on identity request inputs for preflight"
-        );
+            assert_eq!(
+                response.status(),
+                status,
+                "{origin}: should apply origin policy to preflight"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{origin}: should not cache"
+            );
+            if status == StatusCode::OK {
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::VARY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Origin, Authorization"),
+                    "{origin}: should vary on both request inputs"
+                );
+            }
+        }
     }
 
     fn provider_record(id: &str, expiry: Expiry) -> KvPartnerId {
@@ -1190,17 +1140,6 @@ mod tests {
         .expect("should decode identify response JSON")
     }
 
-    async fn identify_record_response_with(
-        record: KvPartnerId,
-        registry: &PartnerRegistry,
-        consent: ConsentContext,
-        cookie_opted_out_sources: &[&str],
-    ) -> Response<EdgeBody> {
-        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1);
-        entry.ids.insert("ssp.example.com".to_owned(), record);
-        identify_entry_response_with(&entry, registry, consent, cookie_opted_out_sources).await
-    }
-
     async fn identify_entry_response_with(
         entry: &KvEntry,
         registry: &PartnerRegistry,
@@ -1233,138 +1172,180 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_withholds_legacy_records_and_denies_a_remembered_provider_opt_out() {
+    async fn identify_only_discloses_live_uids_permitted_by_source_policy() {
+        let partner = || make_test_partner("ssp.example.com", VALID_API_TOKEN);
+        let default_registry =
+            || PartnerRegistry::from_config(&[partner()]).expect("should build registry");
+        let ordinary = default_registry();
+        let mut vendor = default_registry();
+        assert!(
+            vendor.mark_provider_owned(
+                "ssp.example.com",
+                ProviderId::new("example-provider"),
+                NonZeroU16::new(9999)
+            ),
+            "vendor-ownership cases: should mark source owned"
+        );
+        let mut excluded = default_registry();
+        assert!(
+            excluded.exclude_where_gdpr_applies("ssp.example.com"),
+            "regional exclusion cases: should mark source excluded"
+        );
+
         let mut settings = create_test_settings();
-        settings.ec.partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
+        settings.ec.partners = vec![partner()];
         settings.ec.identity_providers =
             vec![toml::from_str(
             "id = \"example-provider\"\nkind = \"example\"\nsources = [\"ssp.example.com\"]",
         ).expect("should parse provider")];
-        let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+        let owned = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
             .expect("should build registry");
         let consent = || ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
             source: ConsentSource::Cookie,
             ..ConsentContext::default()
         };
+        let live = || provider_record("live", Expiry::Never);
 
-        let legacy = identify_body_with(KvPartnerId::single("legacy"), &registry, consent()).await;
-        assert!(
-            legacy.get("uid").is_none() && legacy.get("eid").is_none(),
-            "should withhold legacy records after provider ownership begins"
-        );
-
-        let live =
-            identify_body_with(provider_record("live", Expiry::Never), &registry, consent()).await;
-        assert_eq!(
-            live["uid"], "live",
-            "should preserve the live provider record"
-        );
-
-        let mut entry = KvEntry::minimal("ssp.example.com", "unused", 1);
-        entry.ids.insert(
-            "ssp.example.com".to_owned(),
-            provider_record("live", Expiry::Never),
-        );
-        entry
-            .opt_outs
-            .insert(ProviderId::new("example-provider"), u64::MAX);
-        let opted_out = identify_entry_response_with(&entry, &registry, consent(), &[]).await;
-        assert_withheld(opted_out, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_denies_a_partner_whose_owner_lacks_vendor_consent() {
-        let mut registry =
-            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
-                .expect("should build registry");
-        assert!(
-            registry.mark_provider_owned(
-                "ssp.example.com",
-                crate::ec::eid_types::ProviderId::new("example-provider"),
-                NonZeroU16::new(9999)
+        for (case, registry, consent, record, opted_out, remembered, status, uid) in [
+            (
+                "vendor denial",
+                &vendor,
+                consent_granting_vendors(vec![1]),
+                live(),
+                &[][..],
+                false,
+                StatusCode::FORBIDDEN,
+                None,
             ),
-            "should mark the source provider-owned"
-        );
-        let record = || provider_record("live", Expiry::Never);
+            (
+                "vendor grant",
+                &vendor,
+                consent_granting_vendors(vec![9999]),
+                live(),
+                &[],
+                false,
+                StatusCode::OK,
+                Some("live"),
+            ),
+            (
+                "older record under new ownership",
+                &owned,
+                consent(),
+                KvPartnerId::single("legacy"),
+                &[],
+                false,
+                StatusCode::OK,
+                None,
+            ),
+            (
+                "live record under new ownership",
+                &owned,
+                consent(),
+                live(),
+                &[],
+                false,
+                StatusCode::OK,
+                Some("live"),
+            ),
+            (
+                "remembered provider opt-out",
+                &owned,
+                consent(),
+                live(),
+                &[],
+                true,
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+            (
+                "excluded under GDPR",
+                &excluded,
+                consent_granting_vendors(vec![1]),
+                live(),
+                &[],
+                false,
+                StatusCode::OK,
+                None,
+            ),
+            (
+                "same source outside GDPR",
+                &excluded,
+                consent(),
+                live(),
+                &[],
+                false,
+                StatusCode::OK,
+                Some("live"),
+            ),
+            (
+                "requested source opted out",
+                &ordinary,
+                consent(),
+                provider_record("held-id", Expiry::Never),
+                &["ssp.example.com"],
+                false,
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+            (
+                "other source opted out",
+                &ordinary,
+                consent(),
+                provider_record("held-id", Expiry::Never),
+                &["other.example.com"],
+                false,
+                StatusCode::OK,
+                Some("held-id"),
+            ),
+            (
+                "expired UID",
+                &ordinary,
+                consent(),
+                provider_record("old", Expiry::At(UnixSeconds::new(1))),
+                &[],
+                false,
+                StatusCode::OK,
+                None,
+            ),
+        ] {
+            let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1);
+            entry.ids.insert("ssp.example.com".to_owned(), record);
+            if remembered {
+                entry
+                    .opt_outs
+                    .insert(ProviderId::new("example-provider"), u64::MAX);
+            }
 
-        let denied = identify_record_response_with(
-            record(),
-            &registry,
-            consent_granting_vendors(vec![1]),
-            &[],
-        )
-        .await;
-        let granted =
-            identify_body_with(record(), &registry, consent_granting_vendors(vec![9999])).await;
+            let response = identify_entry_response_with(&entry, registry, consent, opted_out).await;
 
-        assert_withheld(denied, StatusCode::FORBIDDEN);
-        assert_eq!(
-            granted["uid"], "live",
-            "should return the UID with the owner's vendor consent"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_withholds_a_source_excluded_where_gdpr_applies() {
-        let mut registry =
-            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
-                .expect("should build registry");
-        assert!(
-            registry.exclude_where_gdpr_applies("ssp.example.com"),
-            "should mark the source excluded where GDPR applies"
-        );
-        let record = || provider_record("live", Expiry::Never);
-        let non_regulated = ConsentContext {
-            jurisdiction: Jurisdiction::NonRegulated,
-            source: ConsentSource::Cookie,
-            ..ConsentContext::default()
-        };
-
-        let gdpr = identify_body_with(record(), &registry, consent_granting_vendors(vec![1])).await;
-        let elsewhere = identify_body_with(record(), &registry, non_regulated).await;
-
-        assert!(
-            gdpr.get("uid").is_none() && gdpr.get("eid").is_none(),
-            "should withhold the excluded source from a GDPR visitor"
-        );
-        assert_eq!(
-            elsewhere["uid"], "live",
-            "should return the source outside GDPR"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_denies_a_partner_whose_provider_cookies_opted_out() {
-        // Arrange
-        let registry =
-            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
-                .expect("should build registry");
-        let record = || provider_record("held-id", Expiry::Never);
-        let consent = || ConsentContext {
-            jurisdiction: Jurisdiction::NonRegulated,
-            source: ConsentSource::Cookie,
-            ..ConsentContext::default()
-        };
-
-        // Act
-        let opted_out =
-            identify_record_response_with(record(), &registry, consent(), &["ssp.example.com"])
-                .await;
-        let other_opted_out = identify_body_with_cookie_opt_outs(
-            record(),
-            &registry,
-            consent(),
-            &["other.example.com"],
-        )
-        .await;
-
-        // Assert
-        assert_withheld(opted_out, StatusCode::FORBIDDEN);
-        assert_eq!(
-            other_opted_out["uid"], "held-id",
-            "should return the source when another provider opted out"
-        );
+            if status == StatusCode::FORBIDDEN {
+                assert_withheld_for(case, response, status);
+                continue;
+            }
+            assert_eq!(
+                response.status(),
+                status,
+                "{case}: should return identity status"
+            );
+            let bytes = response
+                .into_body()
+                .into_bytes()
+                .expect("should buffer response");
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("should decode response");
+            assert_eq!(
+                body.get("uid").and_then(serde_json::Value::as_str),
+                uid,
+                "{case}: should disclose only an eligible UID"
+            );
+            if uid.is_none() {
+                assert!(
+                    body.get("uid").is_none() && body.get("eid").is_none(),
+                    "{case}: should omit both UID and EID"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1443,21 +1424,6 @@ mod tests {
             "should return the SharedID without an opt-out"
         );
         assert_withheld(opted_out, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_identify_omits_expired_provider_uid() {
-        let body =
-            identify_body_for_record(provider_record("old", Expiry::At(UnixSeconds::new(1)))).await;
-
-        assert!(
-            body.get("uid").is_none(),
-            "should omit expired provider uid"
-        );
-        assert!(
-            body.get("eid").is_none(),
-            "should omit eid without a live uid"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]

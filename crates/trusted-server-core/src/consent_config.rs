@@ -332,133 +332,117 @@ mod tests {
     }
 
     #[test]
-    fn default_all_states_config_remains_readable_by_legacy_readers() {
-        let config = UsStatesConfig::default();
-        let value = serde_json::to_value(&config).expect("should serialize US state policy");
+    fn us_all_states_wire_format_preserves_legacy_defaults() {
+        for (case, all_states) in [("disabled", false), ("enabled", true)] {
+            let config = UsStatesConfig {
+                all_states,
+                ..UsStatesConfig::default()
+            };
+            let value = serde_json::to_value(&config).expect("should serialize US state policy");
+            let legacy = serde_json::from_value::<LegacyUsStatesConfig>(value.clone());
 
-        assert!(
-            value.get("all_states").is_none(),
-            "should omit the disabled policy for strict legacy readers"
-        );
-        let legacy: LegacyUsStatesConfig =
-            serde_json::from_value(value).expect("should preserve the legacy US state schema");
-        assert_eq!(
-            legacy.privacy_states, config.privacy_states,
-            "should preserve the configured states"
-        );
+            if all_states {
+                assert_eq!(
+                    value["all_states"],
+                    serde_json::json!(true),
+                    "{case}: should serialize switch"
+                );
+                let error = legacy.expect_err("should require a new reader");
+                assert!(
+                    error.to_string().contains("all_states"),
+                    "{case}: should identify the unsupported key"
+                );
+            } else {
+                assert!(
+                    value.get("all_states").is_none(),
+                    "{case}: should omit switch for legacy readers"
+                );
+                assert_eq!(
+                    legacy.expect("should decode legacy schema").privacy_states,
+                    config.privacy_states,
+                    "{case}: should preserve configured states"
+                );
+            }
+            let decoded: UsStatesConfig =
+                serde_json::from_value(value).expect("should decode US state policy");
+            assert_eq!(
+                decoded.all_states, all_states,
+                "{case}: should preserve the switch"
+            );
+        }
     }
 
     #[test]
-    fn enabled_all_states_config_is_serialized_for_new_readers() {
-        let config = UsStatesConfig {
-            all_states: true,
-            ..UsStatesConfig::default()
-        };
-        let value = serde_json::to_value(config).expect("should serialize enabled policy");
+    fn empty_json_and_rust_defaults_share_a_policy() {
+        let empty_json: ConsentConfig =
+            serde_json::from_value(serde_json::json!({})).expect("should decode defaults");
+        for (case, config) in [
+            ("Default", ConsentConfig::default()),
+            ("empty JSON", empty_json),
+        ] {
+            assert_eq!(
+                config.mode,
+                ConsentMode::Interpreter,
+                "{case}: default mode should be interpreter"
+            );
 
-        assert_eq!(
-            value["all_states"],
-            serde_json::json!(true),
-            "should retain an explicitly enabled policy"
-        );
-        let error = serde_json::from_value::<LegacyUsStatesConfig>(value.clone())
-            .expect_err("should require a new reader for the enabled policy");
-        assert!(
-            error.to_string().contains("all_states"),
-            "should identify the unsupported policy key"
-        );
-        let decoded: UsStatesConfig =
-            serde_json::from_value(value).expect("should decode the enabled policy");
-        assert!(decoded.all_states, "should preserve the enabled policy");
-    }
+            assert!(
+                config.check_expiration,
+                "{case}: expiration checking should be enabled by default"
+            );
+            assert_eq!(
+                config.max_consent_age_days, 395,
+                "{case}: default max age should be 395 days"
+            );
 
-    #[test]
-    fn default_config_uses_interpreter_mode() {
-        let config = ConsentConfig::default();
-        assert_eq!(
-            config.mode,
-            ConsentMode::Interpreter,
-            "default mode should be interpreter"
-        );
-    }
+            let countries = &config.gdpr.applies_in;
+            assert!(
+                countries.contains(&"DE".to_owned()),
+                "{case}: should include Germany"
+            );
+            assert!(
+                countries.contains(&"NO".to_owned()),
+                "{case}: should include Norway (EEA)"
+            );
+            assert!(
+                countries.contains(&"GB".to_owned()),
+                "{case}: should include UK"
+            );
+            assert_eq!(
+                countries.len(),
+                31,
+                "{case}: should have 31 countries (27 EU + 3 EEA + 1 UK)"
+            );
 
-    #[test]
-    fn default_config_enables_expiration_checking() {
-        let config = ConsentConfig::default();
-        assert!(
-            config.check_expiration,
-            "expiration checking should be enabled by default"
-        );
-        assert_eq!(
-            config.max_consent_age_days, 395,
-            "default max age should be 395 days"
-        );
-    }
+            assert!(
+                config.us_states.privacy_states.contains(&"CA".to_owned()),
+                "{case}: should include California"
+            );
 
-    #[test]
-    fn default_gdpr_countries_includes_eu_eea_uk() {
-        let config = ConsentConfig::default();
-        let countries = &config.gdpr.applies_in;
-        assert!(
-            countries.contains(&"DE".to_owned()),
-            "should include Germany"
-        );
-        assert!(
-            countries.contains(&"NO".to_owned()),
-            "should include Norway (EEA)"
-        );
-        assert!(countries.contains(&"GB".to_owned()), "should include UK");
-        assert_eq!(
-            countries.len(),
-            31,
-            "should have 31 countries (27 EU + 3 EEA + 1 UK)"
-        );
-    }
+            let defaults = &config.us_privacy_defaults;
+            assert!(
+                defaults.notice_given,
+                "{case}: notice_given should default to true"
+            );
+            assert!(
+                !defaults.lspa_covered,
+                "{case}: lspa_covered should default to false"
+            );
+            assert!(
+                defaults.gpc_implies_optout,
+                "{case}: gpc_implies_optout should default to true"
+            );
 
-    #[test]
-    fn default_us_privacy_states_includes_california() {
-        let config = ConsentConfig::default();
-        assert!(
-            config.us_states.privacy_states.contains(&"CA".to_owned()),
-            "should include California"
-        );
-    }
-
-    #[test]
-    fn default_us_privacy_defaults_reflect_common_posture() {
-        let config = ConsentConfig::default();
-        let defaults = &config.us_privacy_defaults;
-        assert!(defaults.notice_given, "notice_given should default to true");
-        assert!(
-            !defaults.lspa_covered,
-            "lspa_covered should default to false"
-        );
-        assert!(
-            defaults.gpc_implies_optout,
-            "gpc_implies_optout should default to true"
-        );
-    }
-
-    #[test]
-    fn default_conflict_resolution_is_restrictive() {
-        let config = ConsentConfig::default();
-        assert_eq!(
-            config.conflict_resolution.mode,
-            ConflictMode::Restrictive,
-            "default conflict mode should be restrictive"
-        );
-        assert_eq!(
-            config.conflict_resolution.freshness_threshold_days, 30,
-            "default freshness threshold should be 30 days"
-        );
-    }
-
-    #[test]
-    fn deserializes_from_empty_json() {
-        let config: ConsentConfig =
-            serde_json::from_str("{}").expect("should deserialize empty JSON with defaults");
-        assert_eq!(config.mode, ConsentMode::Interpreter);
-        assert!(config.check_expiration);
+            assert_eq!(
+                config.conflict_resolution.mode,
+                ConflictMode::Restrictive,
+                "{case}: default conflict mode should be restrictive"
+            );
+            assert_eq!(
+                config.conflict_resolution.freshness_threshold_days, 30,
+                "{case}: default freshness threshold should be 30 days"
+            );
+        }
     }
 
     #[test]

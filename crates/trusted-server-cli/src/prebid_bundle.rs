@@ -846,7 +846,7 @@ user_id = [{user_id}]
     }
 
     #[test]
-    fn bundle_config_loader_reads_managed_user_id_names_in_order() {
+    fn bundle_config_loader_validates_managed_entries_and_keeps_order() {
         let (_temp, path) = write_config(&managed_config(
             "\n[[integrations.prebid.managed_user_ids]]\nname = \"identityLink\"\n\n[[integrations.prebid.managed_user_ids]]\nname = \"pubCommonId\"\n",
             "\"identityLinkIdSystem\", \"sharedIdSystem\"",
@@ -859,78 +859,60 @@ user_id = [{user_id}]
             ["identityLink", "pubCommonId"],
             "should preserve managed entry order"
         );
-    }
-
-    #[test]
-    fn bundle_config_loader_defaults_managed_user_id_names_to_empty() {
-        let (_temp, path) = write_config(&valid_config());
-
-        let config = load_bundle_config(&path).expect("should load bundle config");
-
-        assert!(
-            config.managed_user_id_names.is_empty(),
-            "should default to no managed entries"
-        );
-    }
-
-    #[test]
-    fn bundle_config_loader_rejects_non_array_managed_user_ids() {
-        for managed in ["\"identityLink\"", "{ name = \"identityLink\" }"] {
-            let (_temp, path) = write_config(&managed_config(
-                &format!("managed_user_ids = {managed}"),
-                "\"sharedIdSystem\"",
-            ));
-
-            let error = load_bundle_config(&path).expect_err("should require an array");
-
-            assert!(
-                error.contains("integrations.prebid.managed_user_ids must be an array of tables"),
-                "should identify the malformed managed list: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn bundle_config_loader_rejects_non_table_managed_entry() {
-        let (_temp, path) = write_config(&managed_config(
-            "managed_user_ids = [\"identityLink\"]",
-            "\"sharedIdSystem\"",
-        ));
-
-        let error = load_bundle_config(&path).expect_err("should require managed tables");
-
-        assert!(
-            error.contains("integrations.prebid.managed_user_ids[0] must be a table"),
-            "should identify the malformed managed entry: {error}"
-        );
-    }
-
-    #[test]
-    fn bundle_config_loader_rejects_managed_entry_without_string_name() {
-        for entry in [
-            "{ params = { pid = \"999\" } }",
-            "{ name = 123 }",
-            "{ name = \"\" }",
-            "{ name = \"   \" }",
+        for (case, managed, expected) in [
+            (
+                "string not array",
+                r#"managed_user_ids = "identityLink""#,
+                "integrations.prebid.managed_user_ids must be an array of tables",
+            ),
+            (
+                "table not array",
+                r#"managed_user_ids = { name = "identityLink" }"#,
+                "integrations.prebid.managed_user_ids must be an array of tables",
+            ),
+            (
+                "array of strings",
+                r#"managed_user_ids = ["identityLink"]"#,
+                "integrations.prebid.managed_user_ids[0] must be a table",
+            ),
+            (
+                "missing name",
+                r#"managed_user_ids = [{ params = { pid = "999" } }]"#,
+                "integrations.prebid.managed_user_ids[0].name",
+            ),
+            (
+                "integer name",
+                "managed_user_ids = [{ name = 123 }]",
+                "integrations.prebid.managed_user_ids[0].name",
+            ),
+            (
+                "empty name",
+                r#"managed_user_ids = [{ name = "" }]"#,
+                "integrations.prebid.managed_user_ids[0].name",
+            ),
+            (
+                "blank name",
+                r#"managed_user_ids = [{ name = "   " }]"#,
+                "integrations.prebid.managed_user_ids[0].name",
+            ),
         ] {
-            let (_temp, path) = write_config(&managed_config(
-                &format!("managed_user_ids = [{entry}]"),
-                "\"sharedIdSystem\"",
-            ));
+            let (_temp, path) = write_config(&managed_config(managed, "\"sharedIdSystem\""));
 
-            let error = load_bundle_config(&path).expect_err("should reject malformed name");
+            let error =
+                load_bundle_config(&path).expect_err("should reject malformed managed entries");
 
             assert!(
-                error.contains("integrations.prebid.managed_user_ids[0].name"),
-                "should identify the malformed managed name: {error}"
+                error.contains(expected),
+                "{case}: should report {expected}, got {error}"
             );
         }
     }
 
     #[test]
-    fn managed_name_resolves_an_alias_and_a_case_variant() {
+    fn managed_module_resolution_requires_a_unique_registration() {
         let registry = test_registry();
-        let registry_path = Path::new("user_id_modules.json");
+        // Keep a directory in the path so the diagnostics prove they name the full registry path.
+        let registry_path = Path::new("registry/user_id_modules.json");
 
         for name in ["pubCommonId", "PUBCOMMONID"] {
             let required =
@@ -946,50 +928,72 @@ user_id = [{user_id}]
                 "should resolve {name} to its registered module"
             );
         }
-    }
-
-    #[test]
-    fn managed_names_sharing_one_module_are_rejected() {
-        let registry = test_registry();
-
-        let error = resolve_managed_user_id_modules(
-            &["sharedId".to_string(), "pubCommonId".to_string()],
-            &registry,
-            Path::new("user_id_modules.json"),
-        )
-        .expect_err("should reject a module collision");
-
+        let required = resolve_managed_user_id_modules(&[], &registry, registry_path)
+            .expect("should resolve an empty list");
         assert!(
-            error.contains("sharedIdSystem"),
-            "should name the shared module: {error}"
+            required.is_empty(),
+            "empty input: should require no modules"
         );
-    }
 
-    #[test]
-    fn unknown_managed_name_identifies_name_and_registry() {
-        let error = resolve_managed_user_id_modules(
-            &["notARealId".to_string()],
-            &test_registry(),
-            Path::new("user_id_modules.json"),
-        )
-        .expect_err("should reject an unregistered name");
-
-        assert!(
-            error.contains("notARealId") && error.contains("user_id_modules.json"),
-            "should name the entry and the registry: {error}"
-        );
-    }
-
-    #[test]
-    fn empty_managed_names_require_no_modules() {
-        let required = resolve_managed_user_id_modules(
-            &[],
-            &test_registry(),
-            Path::new("user_id_modules.json"),
-        )
-        .expect("should resolve an empty list");
-
-        assert!(required.is_empty(), "should require no modules");
+        let ambiguous = PrebidUserIdModuleRegistry {
+            modules: vec![
+                PrebidUserIdModuleRegistryEntry {
+                    module_name: "zetaIdSystem".to_string(),
+                    config_names: vec!["ambiguousId".to_string()],
+                },
+                PrebidUserIdModuleRegistryEntry {
+                    module_name: "alphaIdSystem".to_string(),
+                    config_names: vec!["ambiguousId".to_string()],
+                },
+                PrebidUserIdModuleRegistryEntry {
+                    module_name: "zetaIdSystem".to_string(),
+                    config_names: vec!["ambiguousId".to_string()],
+                },
+            ],
+        };
+        for (case, names, registry, expected) in [
+            (
+                "aliases collide",
+                &["sharedId", "pubCommonId"][..],
+                &registry,
+                &["sharedIdSystem"][..],
+            ),
+            (
+                "case variants collide",
+                &["identityLink", "IdentityLink"],
+                &registry,
+                &["identityLinkIdSystem"],
+            ),
+            (
+                "unknown name",
+                &["notARealId"],
+                &registry,
+                &["notARealId", "registry/user_id_modules.json"],
+            ),
+            (
+                "ambiguous name",
+                &["ambiguousId"],
+                &ambiguous,
+                &[
+                    "ambiguousId",
+                    "alphaIdSystem, zetaIdSystem",
+                    "registry/user_id_modules.json",
+                ],
+            ),
+        ] {
+            let names = names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            let error = resolve_managed_user_id_modules(&names, registry, registry_path)
+                .expect_err("should reject invalid user ID names");
+            for expected in expected {
+                assert!(
+                    error.contains(expected),
+                    "{case}: should report {expected}, got {error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1049,59 +1053,6 @@ user_id = [{user_id}]
 
         run_bundle(&args, &mut generator, &mut Vec::new(), &mut Vec::new())
             .expect("should accept a bundle containing the managed module");
-    }
-
-    #[test]
-    fn managed_names_differing_only_by_case_are_rejected_as_a_module_collision() {
-        let error = resolve_managed_user_id_modules(
-            &["identityLink".to_string(), "IdentityLink".to_string()],
-            &test_registry(),
-            Path::new("registry/user_id_modules.json"),
-        )
-        .expect_err("should reject two spellings of one module");
-
-        assert!(
-            error.contains("identityLinkIdSystem"),
-            "should identify the shared module rather than report an unknown name: {error}"
-        );
-    }
-
-    #[test]
-    fn ambiguous_managed_name_lists_sorted_candidate_modules() {
-        let registry = PrebidUserIdModuleRegistry {
-            modules: vec![
-                PrebidUserIdModuleRegistryEntry {
-                    module_name: "zetaIdSystem".to_string(),
-                    config_names: vec!["ambiguousId".to_string()],
-                },
-                PrebidUserIdModuleRegistryEntry {
-                    module_name: "alphaIdSystem".to_string(),
-                    config_names: vec!["ambiguousId".to_string()],
-                },
-                PrebidUserIdModuleRegistryEntry {
-                    module_name: "zetaIdSystem".to_string(),
-                    config_names: vec!["ambiguousId".to_string()],
-                },
-            ],
-        };
-        let registry_path = Path::new("registry/user_id_modules.json");
-
-        let error =
-            resolve_managed_user_id_modules(&["ambiguousId".to_string()], &registry, registry_path)
-                .expect_err("should reject ambiguous name");
-
-        assert!(
-            error.contains("ambiguousId"),
-            "should identify the name: {error}"
-        );
-        assert!(
-            error.contains("alphaIdSystem, zetaIdSystem"),
-            "should list sorted unique candidates: {error}"
-        );
-        assert!(
-            error.contains(&registry_path.display().to_string()),
-            "should identify the registry: {error}"
-        );
     }
 
     #[test]
@@ -1340,90 +1291,93 @@ analytics = ["atsAnalyticsAdapter"]
             config.external_bundle_url.as_deref(),
             Some("https://assets.example.com/prebid/trusted-prebid-old.js")
         );
-    }
-
-    #[test]
-    fn bundle_config_loader_preserves_omitted_and_empty_optional_lists() {
-        let (_omitted_temp, omitted_path) = write_config(
-            r#"
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter"]
-"#,
-        );
-        let omitted = load_bundle_config(&omitted_path).expect("should load omitted lists");
-        assert_eq!(omitted.modules.user_id, None);
-        assert_eq!(omitted.modules.analytics, None);
-
-        let (_empty_temp, empty_path) = write_config(
-            r#"
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter"]
-user_id = []
-analytics = []
-"#,
-        );
-        let empty = load_bundle_config(&empty_path).expect("should load empty lists");
-        assert_eq!(empty.modules.user_id, Some(Vec::new()));
-        assert_eq!(empty.modules.analytics, Some(Vec::new()));
-    }
-
-    #[test]
-    fn bundle_config_loader_rejects_missing_prebid_block() {
-        let (_temp, path) = write_config("[publisher]\ndomain = \"example.com\"\n");
-
-        let error = load_bundle_config(&path).expect_err("should reject missing prebid block");
-
         assert!(
-            error.contains("missing [integrations.prebid]"),
-            "error should explain missing prebid block: {error:?}"
+            config.managed_user_id_names.is_empty(),
+            "should default to no managed entries"
         );
-    }
 
-    #[test]
-    fn bundle_config_loader_rejects_missing_bundle_or_modules() {
-        for (contents, expected) in [
+        for (case, optional, expected) in [
+            ("omitted optional lists", "", None),
             (
-                "[integrations.prebid]\nenabled = true\n",
-                "missing [integrations.prebid.bundle]",
+                "empty optional lists",
+                "user_id = []\nanalytics = []\n",
+                Some(Vec::new()),
             ),
-            ("[integrations.prebid.bundle]\n", "missing field `modules`"),
         ] {
-            let (_temp, path) = write_config(contents);
-            let error = load_bundle_config(&path).expect_err("should reject missing table");
-            assert!(
-                error.contains(expected),
-                "error should contain {expected:?}: {error:?}"
+            let contents = format!(
+                "[integrations.prebid.bundle.modules]\nbidder = [\"rubiconBidAdapter\"]\n{optional}"
+            );
+            let (_temp, path) = write_config(&contents);
+            let config = load_bundle_config(&path).expect("should load optional lists");
+            assert_eq!(
+                config.modules.user_id, expected,
+                "{case}: should preserve User ID list presence"
+            );
+            assert_eq!(
+                config.modules.analytics, expected,
+                "{case}: should preserve Analytics list presence"
             );
         }
     }
 
     #[test]
-    fn bundle_config_loader_rejects_empty_or_malformed_bidder_lists() {
-        for (contents, expected) in [
+    fn bundle_config_loader_rejects_missing_or_invalid_modules() {
+        let mut cases = [
+            (
+                "[publisher]\ndomain = \"example.com\"\n",
+                &["missing [integrations.prebid]"][..],
+            ),
+            (
+                "[integrations.prebid]\nenabled = true\n",
+                &["missing [integrations.prebid.bundle]"],
+            ),
+            (
+                "[integrations.prebid.bundle]\n",
+                &["missing field `modules`"],
+            ),
             (
                 "[integrations.prebid.bundle.modules]\nbidder = []\n",
-                "must contain at least one",
+                &["must contain at least one"],
             ),
             (
                 "[integrations.prebid.bundle.modules]\nbidder = [\"rubiconBidAdapter\", 123]\n",
-                "invalid type",
+                &["invalid type"],
             ),
             (
                 "[integrations.prebid.bundle.modules]\nbidder = \"rubiconBidAdapter\"\n",
-                "invalid type",
+                &["invalid type"],
             ),
-        ] {
-            let (_temp, path) = write_config(contents);
-            let error = load_bundle_config(&path).expect_err("should reject bidder list");
-            assert!(
-                error.contains(expected),
-                "error should contain {expected:?}: {error:?}"
-            );
-        }
-    }
+            (
+                r#"
+[integrations.prebid.bundle.modules]
+bidder = ["rubiconBidAdapter", "rubiconBidAdapter"]
+"#,
+                &["repeats module stem"],
+            ),
+            (
+                r#"
+[integrations.prebid.bundle.modules]
+bidder = ["exampleModule"]
+analytics = ["exampleModule"]
+"#,
+                &["repeats module stem"],
+            ),
+            (
+                r#"
+[integrations.prebid.bundle.modules]
+bidder = ["rubiconBidAdapter"]
+real_time_data = ["exampleRtdProvider"]
+"#,
+                &[
+                    "unknown field `real_time_data`",
+                    "integrations.prebid.bundle",
+                ],
+            ),
+        ]
+        .into_iter()
+        .map(|(contents, expected)| (contents.to_owned(), expected))
+        .collect::<Vec<_>>();
 
-    #[test]
-    fn bundle_config_loader_rejects_invalid_module_stems() {
         for stem in [
             "",
             " ",
@@ -1435,56 +1389,25 @@ analytics = []
             "rubiconBidAdapter'",
             "rubicon\nBidAdapter",
         ] {
-            let contents = format!("[integrations.prebid.bundle.modules]\nbidder = [{stem:?}]\n");
+            cases.push((
+                format!("[integrations.prebid.bundle.modules]\nbidder = [{stem:?}]\n"),
+                &["invalid Prebid module stem"],
+            ));
+        }
+        for (contents, expected) in cases {
             let (_temp, path) = write_config(&contents);
-            let error = load_bundle_config(&path).expect_err("should reject invalid stem");
-            assert!(
-                error.contains("invalid Prebid module stem"),
-                "error should reject {stem:?}: {error:?}"
-            );
+
+            let Err(error) = load_bundle_config(&path) else {
+                panic!("{contents:?}: should reject invalid module config");
+            };
+
+            for fragment in expected {
+                assert!(
+                    error.contains(fragment),
+                    "{contents:?}: should report {fragment}, got {error}"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn bundle_config_loader_rejects_duplicates_within_and_across_kinds() {
-        for contents in [
-            r#"
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter", "rubiconBidAdapter"]
-"#,
-            r#"
-[integrations.prebid.bundle.modules]
-bidder = ["exampleModule"]
-analytics = ["exampleModule"]
-"#,
-        ] {
-            let (_temp, path) = write_config(contents);
-            let error = load_bundle_config(&path).expect_err("should reject duplicate module");
-            assert!(
-                error.contains("repeats module stem"),
-                "error should identify duplicate: {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn bundle_config_loader_rejects_removed_fields_in_fixed_order() {
-        let (_temp, path) = write_config(
-            r#"
-[integrations.prebid.bundle]
-adapters = ["rubicon"]
-user_id_modules = ["sharedIdSystem"]
-analytics_adapters = ["atsAnalyticsAdapter"]
-
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter"]
-"#,
-        );
-
-        let error = load_bundle_config(&path).expect_err("should reject removed field");
-
-        assert!(error.contains("bundle.adapters is no longer supported"));
-        assert!(error.contains("bundle.modules.bidder"));
     }
 
     #[test]
@@ -1516,26 +1439,27 @@ bidder = ["rubiconBidAdapter"]
                 "error should name {replacement}: {error:?}"
             );
         }
-    }
 
-    #[test]
-    fn bundle_config_loader_rejects_unknown_module_kinds() {
         let (_temp, path) = write_config(
             r#"
+[integrations.prebid.bundle]
+adapters = ["rubicon"]
+user_id_modules = ["sharedIdSystem"]
+analytics_adapters = ["atsAnalyticsAdapter"]
+
 [integrations.prebid.bundle.modules]
 bidder = ["rubiconBidAdapter"]
-real_time_data = ["exampleRtdProvider"]
 "#,
         );
 
-        let error = load_bundle_config(&path).expect_err("should reject unknown kind");
+        let error = load_bundle_config(&path).expect_err("should reject removed field");
 
-        assert!(error.contains("unknown field `real_time_data`"));
-        assert!(error.contains("integrations.prebid.bundle"));
+        assert!(error.contains("bundle.adapters is no longer supported"));
+        assert!(error.contains("bundle.modules.bidder"));
     }
 
     #[test]
-    fn output_dir_validation_rejects_existing_file() {
+    fn output_dir_validation_requires_a_writable_directory() {
         let temp = tempfile::TempDir::new().expect("should create temp dir");
         let out_path = temp.path().join("prebid");
         fs::write(&out_path, "not a directory").expect("should write file");
@@ -1547,16 +1471,12 @@ real_time_data = ["exampleRtdProvider"]
             error.to_string().contains("not a directory"),
             "error should explain invalid output path: {error:?}"
         );
-    }
-
-    #[test]
-    fn output_dir_validation_creates_writable_directory() {
-        let temp = tempfile::TempDir::new().expect("should create temp dir");
-        let out_path = temp.path().join("dist/prebid");
-
-        ensure_output_dir_writable(&out_path).expect("should create output dir");
-
-        assert!(out_path.is_dir(), "should create output directory");
+        let nested = temp.path().join("dist/prebid");
+        ensure_output_dir_writable(&nested).expect("should create output directory");
+        assert!(
+            nested.is_dir(),
+            "nested path: should create the missing directory"
+        );
     }
 
     #[test]
@@ -1616,7 +1536,7 @@ real_time_data = ["exampleRtdProvider"]
 
     #[test]
     fn patch_config_metadata_writes_hash_and_sri() {
-        let (_temp, path) = write_config(&valid_config());
+        let (temp, path) = write_config(&valid_config());
         let sha256 = "a".repeat(64);
         let sri = "sha384-abc";
 
@@ -1648,6 +1568,16 @@ real_time_data = ["exampleRtdProvider"]
                 .and_then(toml::Value::as_str),
             Some(sri),
             "should write SRI"
+        );
+
+        let entries: Vec<_> = fs::read_dir(temp.path())
+            .expect("should list config directory")
+            .map(|entry| entry.expect("should read entry").file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("trusted-server.toml")],
+            "should leave only the config file behind"
         );
     }
 
@@ -1886,60 +1816,28 @@ real_time_data = ["exampleRtdProvider"]
         }
     }
 
-    // Success path only; the failed-rename cleanup is covered by
-    // `fs_util::tests::write_file_atomically_removes_temp_file_when_rename_fails`.
     #[test]
-    fn patch_config_metadata_leaves_only_config_on_success() {
-        let (temp, path) = write_config(&valid_config());
-
-        patch_config_metadata(&path, &"a".repeat(64), "sha384-abc")
-            .expect("should patch config metadata");
-
-        let entries: Vec<_> = fs::read_dir(temp.path())
-            .expect("should list config directory")
-            .map(|entry| entry.expect("should read entry").file_name())
-            .collect();
-        assert_eq!(
-            entries,
-            vec![std::ffi::OsString::from("trusted-server.toml")],
-            "should leave only the config file behind"
-        );
-    }
-
-    #[test]
-    fn load_bundle_config_parse_error_does_not_echo_config_source() {
+    fn bundle_config_parse_errors_report_position_without_echoing_source() {
         let (_temp, path) = write_config(
             "[publisher]\norigin_url = \"https://origin-private.example.com/internal\n",
         );
 
-        let error = load_bundle_config(&path).expect_err("should reject invalid TOML");
-
-        assert!(
-            !error.contains("origin-private.example.com"),
-            "should not echo config source text: {error}"
-        );
-        assert!(
-            error.contains("at line 2, column "),
-            "should report the error location: {error}"
-        );
-    }
-
-    #[test]
-    fn patch_config_metadata_parse_error_does_not_echo_config_source() {
-        let (_temp, path) = write_config(
-            "[publisher]\norigin_url = \"https://origin-private.example.com/internal\n",
-        );
-
-        let error = patch_config_metadata(&path, &"a".repeat(64), "sha384-abc")
-            .expect_err("should reject invalid TOML");
-
-        assert!(
-            !error.contains("origin-private.example.com"),
-            "should not echo config source text: {error}"
-        );
-        assert!(
-            error.contains("at line 2, column "),
-            "should report the error location: {error}"
-        );
+        for (case, result) in [
+            ("load config", load_bundle_config(&path).map(|_| ())),
+            (
+                "patch metadata",
+                patch_config_metadata(&path, &"a".repeat(64), "sha384-abc"),
+            ),
+        ] {
+            let error = result.expect_err("should reject invalid TOML");
+            assert!(
+                !error.contains("origin-private.example.com"),
+                "{case}: should redact source text: {error}"
+            );
+            assert!(
+                error.contains("at line 2, column "),
+                "{case}: should report error location: {error}"
+            );
+        }
     }
 }

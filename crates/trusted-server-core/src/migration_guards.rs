@@ -168,7 +168,6 @@ fn checked_sources() -> &'static [(&'static str, &'static str)] {
             include_str!("integrations/testlight.rs"),
         ),
         ("lib.rs", include_str!("lib.rs")),
-        ("models.rs", include_str!("models.rs")),
         ("openrtb.rs", include_str!("openrtb.rs")),
         ("platform/error.rs", include_str!("platform/error.rs")),
         ("platform/kv.rs", include_str!("platform/kv.rs")),

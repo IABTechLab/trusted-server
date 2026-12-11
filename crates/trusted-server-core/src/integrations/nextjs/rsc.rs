@@ -811,47 +811,40 @@ mod tests {
     }
 
     #[test]
-    fn tchunk_length_recalculation() {
-        let content = r#"1a:T29,{"url":"https://origin.example.com/path"}"#;
+    fn tchunk_lengths_follow_rewritten_content_in_every_record() {
         let rewriter = RscUrlRewriter::new();
-        let result = rewrite_rsc_tchunks_with_rewriter(
-            content,
-            &rewriter,
-            "origin.example.com",
-            "test.example.com",
-            "https",
-        );
-
-        assert!(
-            result.contains("test.example.com"),
-            "URL should be rewritten"
-        );
-        assert!(
-            result.starts_with("1a:T27,"),
-            "T-chunk length should be updated from 29 (41) to 27 (39). Got: {result}"
-        );
-    }
-
-    #[test]
-    fn tchunk_length_recalculation_with_length_increase() {
-        let content = r#"1a:T1c,{"url":"https://short.io/x"}"#;
-        let rewriter = RscUrlRewriter::new();
-        let result = rewrite_rsc_tchunks_with_rewriter(
-            content,
-            &rewriter,
-            "short.io",
-            "test.example.com",
-            "https",
-        );
-
-        assert!(
-            result.contains("test.example.com"),
-            "URL should be rewritten"
-        );
-        assert!(
-            result.starts_with("1a:T24,"),
-            "T-chunk length should be updated from 1c (28) to 24 (36). Got: {result}"
-        );
+        for (case, input, origin, expected) in [
+            (
+                "shorter URL",
+                r#"1a:T29,{"url":"https://origin.example.com/path"}"#,
+                "origin.example.com",
+                r#"1a:T27,{"url":"https://test.example.com/path"}"#,
+            ),
+            (
+                "longer URL",
+                r#"1a:T1c,{"url":"https://abc.test/x"}"#,
+                "abc.test",
+                r#"1a:T24,{"url":"https://test.example.com/x"}"#,
+            ),
+            (
+                "two complete T-chunks",
+                r#"1a:T1c,{"url":"https://abc.test/x"}\n1b:T1c,{"url":"https://abc.test/y"}"#,
+                "abc.test",
+                r#"1a:T24,{"url":"https://test.example.com/x"}\n1b:T24,{"url":"https://test.example.com/y"}"#,
+            ),
+        ] {
+            let actual = rewrite_rsc_tchunks_with_rewriter(
+                input,
+                &rewriter,
+                origin,
+                "test.example.com",
+                "https",
+            );
+            assert_eq!(
+                actual, expected,
+                "{case}: should recalculate the exact T-record lengths"
+            );
+        }
     }
 
     #[test]
@@ -975,26 +968,6 @@ mod tests {
     }
 
     #[test]
-    fn multiple_tchunks() {
-        let content = r#"1a:T1c,{"url":"https://short.io/x"}\n1b:T1c,{"url":"https://short.io/y"}"#;
-        let rewriter = RscUrlRewriter::new();
-        let result = rewrite_rsc_tchunks_with_rewriter(
-            content,
-            &rewriter,
-            "short.io",
-            "test.example.com",
-            "https",
-        );
-
-        assert!(
-            result.contains("test.example.com"),
-            "URLs should be rewritten"
-        );
-        let count = result.matches(":T24,").count();
-        assert_eq!(count, 2, "Both T-chunks should have updated lengths");
-    }
-
-    #[test]
     fn cross_script_tchunk_rewriting() {
         let script0 = r"other:data\n1a:T3e,partial content";
         let script1 = " with https://origin.example.com/page goes here";
@@ -1056,58 +1029,36 @@ mod tests {
     }
 
     #[test]
-    fn preserves_protocol_relative_urls() {
-        let input = r#"{"url":"//origin.example.com/path"}"#;
+    fn rsc_payloads_rewrite_owned_authorities_at_valid_boundaries() {
         let rewriter = RscUrlRewriter::new();
-        let rewritten =
-            rewriter.rewrite_to_string(input, "origin.example.com", "proxy.example.com", "https");
-
-        assert!(
-            rewritten.contains(r#""url":"//proxy.example.com/path""#),
-            "Protocol-relative URL should remain protocol-relative. Got: {rewritten}",
-        );
-    }
-
-    #[test]
-    fn rewrites_bare_host_occurrences() {
-        let input = r#"{"siteProductionDomain":"origin.example.com"}"#;
-        let rewriter = RscUrlRewriter::new();
-        let rewritten =
-            rewriter.rewrite_to_string(input, "origin.example.com", "proxy.example.com", "https");
-
-        assert!(
-            rewritten.contains(r#""siteProductionDomain":"proxy.example.com""#),
-            "Bare host should be rewritten inside RSC payload. Got: {rewritten}"
-        );
-    }
-
-    #[test]
-    fn bare_host_rewrite_respects_hostname_boundaries() {
-        let input = r#"{"sub":"cdn.origin.example.com","prefix":"notorigin.example.com","suffix":"origin.example.com.uk","path":"origin.example.com/news","exact":"origin.example.com"}"#;
-        let rewriter = RscUrlRewriter::new();
-        let rewritten =
-            rewriter.rewrite_to_string(input, "origin.example.com", "proxy.example.com", "https");
-
-        assert!(
-            rewritten.contains(r#""sub":"cdn.origin.example.com""#),
-            "Subdomain should not be rewritten. Got: {rewritten}"
-        );
-        assert!(
-            rewritten.contains(r#""prefix":"notorigin.example.com""#),
-            "Prefix substring should not be rewritten. Got: {rewritten}"
-        );
-        assert!(
-            rewritten.contains(r#""suffix":"origin.example.com.uk""#),
-            "Suffix domain should not be rewritten. Got: {rewritten}"
-        );
-        assert!(
-            rewritten.contains(r#""path":"proxy.example.com/news""#),
-            "Bare host with path should be rewritten. Got: {rewritten}"
-        );
-        assert!(
-            rewritten.contains(r#""exact":"proxy.example.com""#),
-            "Exact bare host should be rewritten. Got: {rewritten}"
-        );
+        for (case, input, expected) in [
+            (
+                "protocol relative",
+                r#"{"url":"//origin.example.com/path"}"#,
+                r#"{"url":"//proxy.example.com/path"}"#,
+            ),
+            (
+                "bare host",
+                r#"{"siteProductionDomain":"origin.example.com"}"#,
+                r#"{"siteProductionDomain":"proxy.example.com"}"#,
+            ),
+            (
+                "host boundaries",
+                r#"{"sub":"cdn.origin.example.com","prefix":"notorigin.example.com","suffix":"origin.example.com.uk","path":"origin.example.com/news","exact":"origin.example.com"}"#,
+                r#"{"sub":"cdn.origin.example.com","prefix":"notorigin.example.com","suffix":"origin.example.com.uk","path":"proxy.example.com/news","exact":"proxy.example.com"}"#,
+            ),
+        ] {
+            assert_eq!(
+                rewriter.rewrite_to_string(
+                    input,
+                    "origin.example.com",
+                    "proxy.example.com",
+                    "https"
+                ),
+                expected,
+                "{case}: should replace only matching authorities"
+            );
+        }
     }
 
     #[test]
@@ -1251,38 +1202,30 @@ mod tests {
     }
 
     #[test]
-    fn invalid_or_unreasonable_tchunk_length_skips_rewriting() {
-        let content = r#"1a:T10000000,{"url":"https://origin.example.com/path"}"#;
-        let rewriter = RscUrlRewriter::new();
-        let result = rewrite_rsc_tchunks_with_rewriter(
-            content,
-            &rewriter,
-            "origin.example.com",
-            "test.example.com",
-            "https",
-        );
+    fn unreasonable_or_incomplete_tchunk_skips_rewriting() {
+        for (case, content) in [
+            (
+                "invalid or unreasonable tchunk length skips rewriting",
+                r#"1a:T10000000,{"url":"https://origin.example.com/path"}"#,
+            ),
+            (
+                "incomplete tchunk skips rewriting",
+                r#"1a:Tff,{"url":"https://origin.example.com/path"}"#,
+            ),
+        ] {
+            let rewriter = RscUrlRewriter::new();
+            let result = rewrite_rsc_tchunks_with_rewriter(
+                content,
+                &rewriter,
+                "origin.example.com",
+                "test.example.com",
+                "https",
+            );
 
-        assert_eq!(
-            result, content,
-            "Should skip rewriting when T-chunk length is unreasonable"
-        );
-    }
-
-    #[test]
-    fn incomplete_tchunk_skips_rewriting() {
-        let content = r#"1a:Tff,{"url":"https://origin.example.com/path"}"#;
-        let rewriter = RscUrlRewriter::new();
-        let result = rewrite_rsc_tchunks_with_rewriter(
-            content,
-            &rewriter,
-            "origin.example.com",
-            "test.example.com",
-            "https",
-        );
-
-        assert_eq!(
-            result, content,
-            "Should skip rewriting when T-chunk content is incomplete"
-        );
+            assert_eq!(
+                result, content,
+                "{case}: should leave the T-chunk payload unchanged"
+            );
+        }
     }
 }

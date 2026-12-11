@@ -1197,11 +1197,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_adapter_without_a_template_cache_refuses_a_surrogate_purge() {
-        let outcome = futures::executor::block_on(
-            UnavailableTemplateCache.purge_url_surrogate_key("ts-template-readerurl-abc"),
-        );
+    #[tokio::test]
+    async fn an_adapter_without_a_template_cache_refuses_a_surrogate_purge() {
+        let outcome = UnavailableTemplateCache
+            .purge_url_surrogate_key("ts-template-readerurl-abc")
+            .await;
 
         assert!(
             matches!(outcome, Err(TemplateCacheError::Unsupported)),

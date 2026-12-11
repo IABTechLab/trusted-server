@@ -185,60 +185,9 @@ mod tests {
     ];
 
     #[test]
-    fn a_browser_user_agent_with_a_non_browser_ja4_contradicts() {
-        for ua in BROWSER_USER_AGENTS {
-            assert!(
-                contradicts_user_agent(ua, PYTHON_JA4, Ja4ContradictionExempt::Off),
-                "should refuse a non-browser TLS stack behind {ua:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_browser_engine_mismatch_contradicts() {
-        for (ua, ja4) in ENGINE_MISMATCHES {
-            assert!(
-                contradicts_user_agent(ua, ja4, Ja4ContradictionExempt::Off),
-                "should refuse {ua:?} with another engine's TLS stack"
-            );
-        }
-    }
-
-    #[test]
-    fn exempting_non_browser_tls_still_refuses_an_engine_mismatch() {
-        for ua in BROWSER_USER_AGENTS {
-            assert!(
-                !contradicts_user_agent(ua, PYTHON_JA4, Ja4ContradictionExempt::NonBrowser),
-                "should allow a non-browser TLS stack behind {ua:?} when exempted"
-            );
-        }
-        for (ua, ja4) in ENGINE_MISMATCHES {
-            assert!(
-                contradicts_user_agent(ua, ja4, Ja4ContradictionExempt::NonBrowser),
-                "should still refuse {ua:?} with another engine's TLS stack"
-            );
-        }
-    }
-
-    #[test]
-    fn exempting_all_contradictions_refuses_none() {
-        for ua in BROWSER_USER_AGENTS {
-            assert!(
-                !contradicts_user_agent(ua, PYTHON_JA4, Ja4ContradictionExempt::All),
-                "should allow a non-browser TLS stack behind {ua:?}"
-            );
-        }
-        for (ua, ja4) in ENGINE_MISMATCHES {
-            assert!(
-                !contradicts_user_agent(ua, ja4, Ja4ContradictionExempt::All),
-                "should allow {ua:?} with another engine's TLS stack"
-            );
-        }
-    }
-
-    #[test]
-    fn matching_browser_families_do_not_contradict() {
-        for (ua, ja4) in [
+    fn ja4_contradictions_follow_browser_families_and_exemptions() {
+        let off = Ja4ContradictionExempt::Off;
+        let matching = [
             (CHROME_USER_AGENT, CHROMIUM_JA4),
             (CHROME_USER_AGENT, NEWER_CHROMIUM_JA4),
             (EDGE_USER_AGENT, CHROMIUM_JA4),
@@ -246,50 +195,56 @@ mod tests {
             (SAFARI_USER_AGENT, SAFARI_JA4),
             (CHROME_IOS_USER_AGENT, SAFARI_JA4),
             (CHROME_IOS_USER_AGENT, CHROMIUM_JA4),
+        ];
+        let non_browser_tls = BROWSER_USER_AGENTS.map(|ua| (ua, PYTHON_JA4));
+        for (exemption, rejects_non_browser, rejects_mismatch) in [
+            (off, true, true),
+            (Ja4ContradictionExempt::NonBrowser, false, true),
+            (Ja4ContradictionExempt::All, false, false),
         ] {
-            assert!(
-                !contradicts_user_agent(ua, ja4, Ja4ContradictionExempt::Off),
-                "should allow {ua:?} with its own family's TLS stack"
-            );
+            for (case, pairs, expected) in [
+                (
+                    "known non-browser stack",
+                    non_browser_tls.as_slice(),
+                    rejects_non_browser,
+                ),
+                (
+                    "browser engine mismatch",
+                    ENGINE_MISMATCHES.as_slice(),
+                    rejects_mismatch,
+                ),
+                ("matching browser engine", matching.as_slice(), false),
+            ] {
+                for &(ua, ja4) in pairs {
+                    assert_eq!(
+                        contradicts_user_agent(ua, ja4, exemption),
+                        expected,
+                        "{case}, {exemption:?}, {ua:?}, {ja4:?}: should apply the selected contradiction rule"
+                    );
+                }
+            }
         }
-    }
 
-    #[test]
-    fn a_generic_tls_library_default_never_contradicts() {
         for ua in BROWSER_USER_AGENTS {
-            for ja4 in [GO_DEFAULT_JA4, GENERIC_PYTHON_JA4] {
+            for ja4 in [GO_DEFAULT_JA4, GENERIC_PYTHON_JA4, QUIC_JA4] {
                 assert!(
-                    !contradicts_user_agent(ua, ja4, Ja4ContradictionExempt::Off),
-                    "should not refuse {ua:?} for a TLS library's default list {ja4:?}"
+                    !contradicts_user_agent(ua, ja4, off),
+                    "{ua:?}/{ja4:?}: TLS-library and QUIC defaults should not contradict"
                 );
             }
         }
-    }
-
-    #[test]
-    fn the_quic_cipher_list_never_contradicts() {
-        for ua in BROWSER_USER_AGENTS {
-            assert!(
-                !contradicts_user_agent(ua, QUIC_JA4, Ja4ContradictionExempt::Off),
-                "should not refuse {ua:?} over HTTP/3, where every client sends one cipher list"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unlisted_ja4_or_a_non_browser_user_agent_never_contradicts() {
         for ua in [CHROME_USER_AGENT, FIREFOX_USER_AGENT, SAFARI_USER_AGENT] {
             for ja4 in [UNLISTED_JA4, "t13d1516h2", "", "not-a-ja4"] {
                 assert!(
-                    !contradicts_user_agent(ua, ja4, Ja4ContradictionExempt::Off),
-                    "should not refuse {ua:?} for unrecognized JA4 {ja4:?}"
+                    !contradicts_user_agent(ua, ja4, off),
+                    "{ua:?}/{ja4:?}: an unrecognized fingerprint should not contradict"
                 );
             }
         }
         for ua in ["curl/8.0.0", "python-requests/2.32.0", ""] {
             assert!(
-                !contradicts_user_agent(ua, PYTHON_JA4, Ja4ContradictionExempt::Off),
-                "should leave a User-Agent that claims no browser to other gates"
+                !contradicts_user_agent(ua, PYTHON_JA4, off),
+                "{ua:?}: a client not claiming to be a browser should not contradict"
             );
         }
     }

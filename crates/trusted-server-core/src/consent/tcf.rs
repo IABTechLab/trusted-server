@@ -372,204 +372,132 @@ mod tests {
     // Or use the IAB reference implementation in JavaScript.
 
     #[test]
-    fn decodes_minimal_tc_string() {
-        // This is a minimal valid TC String v2 core segment.
-        // Generated with: version=2, created=1970-01-01, lastUpdated=1970-01-01,
-        // cmpId=1, cmpVersion=1, consentScreen=0, language=EN,
-        // vendorListVersion=1, policyVersion=2, purposes=none, vendors=none (max=0)
-        //
-        // Bitfield construction:
-        // version(6)=2, created(36)=0, lastUpdated(36)=0, cmpId(12)=1,
-        // cmpVersion(12)=1, consentScreen(6)=0, language(12)=EN,
-        // vendorListVersion(12)=1, policyVersion(6)=2,
-        // isServiceSpecific(1)=0, useNonStandard(1)=0,
-        // specialFeatures(12)=0, purposeConsents(24)=0,
-        // purposeLI(24)=0, purposeOneTreatment(1)=0, publisherCC(12)=EN,
-        // maxVendorId(16)=0, isRange(1)=0
-        //
-        // We'll build this manually.
-        let bytes = build_minimal_tc_bytes(1, 1, b"EN", 1, &[], &[]);
-        let encoded = URL_SAFE_NO_PAD.encode(&bytes);
+    fn decodes_tcf_core_fields() {
+        for (case, language, purposes, vendors, suffix, expected_vendors) in [
+            ("minimal", b"EN", &[][..], &[][..], "", &[][..]),
+            (
+                "purpose consents",
+                b"EN",
+                &[true, true, false, true],
+                &[],
+                "",
+                &[],
+            ),
+            (
+                "vendor consent bitfield",
+                b"EN",
+                &[],
+                &[true, false, true, false, true],
+                "",
+                &[1, 3, 5],
+            ),
+            ("segmented", b"EN", &[], &[], ".extra-segment", &[]),
+            ("French", b"FR", &[], &[], "", &[]),
+        ] {
+            let bytes = build_minimal_tc_bytes(1, 1, language, 1, purposes, vendors);
+            let encoded = format!("{}{suffix}", URL_SAFE_NO_PAD.encode(bytes));
 
-        let result = decode_tc_string(&encoded).expect("should decode minimal TC string");
-        assert_eq!(result.version, 2);
-        assert_eq!(result.cmp_id, 1);
-        assert_eq!(result.cmp_version, 1);
-        assert_eq!(result.consent_language, "EN");
-        assert_eq!(result.vendor_list_version, 1);
-        assert!(result.vendor_consents.is_empty(), "should have no vendors");
+            let result = decode_tc_string(&encoded).unwrap_or_else(|error| {
+                panic!("{case}: should decode valid TC core segment: {error:?}")
+            });
+            assert_eq!(result.version, 2, "{case}: should decode version");
+            assert_eq!(result.cmp_id, 1, "{case}: should decode CMP ID");
+            assert_eq!(result.cmp_version, 1, "{case}: should decode CMP version");
+            assert_eq!(
+                result.consent_language.as_bytes(),
+                language,
+                "{case}: should decode language"
+            );
+            assert_eq!(
+                result.vendor_list_version, 1,
+                "{case}: should decode vendor list version"
+            );
+            assert_eq!(
+                result.vendor_consents, expected_vendors,
+                "{case}: should decode exact vendor consents"
+            );
+            assert_eq!(
+                &result.purpose_consents[..purposes.len()],
+                purposes,
+                "{case}: should decode the supplied purpose consent bits"
+            );
+        }
     }
 
     #[test]
-    fn decodes_purpose_consents() {
-        let purposes = vec![true, true, false, true]; // purposes 1,2,4
-        let bytes = build_minimal_tc_bytes(1, 1, b"EN", 1, &purposes, &[]);
-        let encoded = URL_SAFE_NO_PAD.encode(&bytes);
+    fn rejects_invalid_tcf_core_segments() {
+        let mut v1 = build_minimal_tc_bytes(1, 1, b"EN", 1, &[], &[]);
+        v1[0] = (v1[0] & 0x03) | (1 << 2);
+        let mut invalid_language = build_minimal_tc_bytes(1, 1, b"EN", 1, &[], &[]);
+        BitWriter::new(&mut invalid_language).write(108, 6, 30);
 
-        let result = decode_tc_string(&encoded).expect("should decode purposes");
-        assert!(result.purpose_consents[0], "purpose 1 should be consented");
-        assert!(result.purpose_consents[1], "purpose 2 should be consented");
-        assert!(
-            !result.purpose_consents[2],
-            "purpose 3 should not be consented"
-        );
-        assert!(result.purpose_consents[3], "purpose 4 should be consented");
+        for (case, input) in [
+            ("unsupported version", URL_SAFE_NO_PAD.encode(v1)),
+            ("truncated", URL_SAFE_NO_PAD.encode([0_u8; 10])),
+            ("invalid base64", "!!!invalid!!!".to_owned()),
+            (
+                "language code out of range",
+                URL_SAFE_NO_PAD.encode(invalid_language),
+            ),
+        ] {
+            assert!(
+                decode_tc_string(&input).is_err(),
+                "{case}: should reject TC string"
+            );
+        }
     }
 
     #[test]
-    fn decodes_vendor_consents_bitfield() {
-        // Vendors 1, 3, 5 consented (bitfield encoding, max=5)
-        let vendor_bits = vec![true, false, true, false, true];
-        let bytes = build_minimal_tc_bytes(1, 1, b"EN", 1, &[], &vendor_bits);
-        let encoded = URL_SAFE_NO_PAD.encode(&bytes);
+    fn decodes_only_vendors_in_valid_bounded_ranges() {
+        for (case, max_id, start, end, expected) in [
+            (
+                "clamp to allowed maximum",
+                65535,
+                9990,
+                65535,
+                (9990..=10_000).collect::<Vec<_>>(),
+            ),
+            ("skip reversed range", 100, 50, 10, vec![]),
+        ] {
+            let core_bits: usize = 213;
+            // Vendor section: maxVendorId(16) + isRange(1) + numEntries(12)
+            //   + entry: isRange(1) + start(16) + end(16) = 262 bits
+            let total_bits = core_bits + 16 + 1 + 12 + 1 + 16 + 16;
+            let total_bytes = total_bits.div_ceil(8);
+            let mut buf = vec![0_u8; total_bytes];
+            let mut writer = BitWriter::new(&mut buf);
 
-        let result = decode_tc_string(&encoded).expect("should decode vendor bitfield");
-        assert_eq!(
-            result.vendor_consents,
-            vec![1, 3, 5],
-            "should have vendors 1, 3, 5"
-        );
-    }
+            // Write minimal core fields (version=2, rest zeroed/defaults)
+            writer.write(0, 6, 2);
+            writer.write(6, 36, 0);
+            writer.write(42, 36, 0);
+            writer.write(78, 12, 1);
+            writer.write(90, 12, 1);
+            writer.write(102, 6, 0);
+            writer.write(108, 6, 4);
+            writer.write(114, 6, 13);
+            writer.write(120, 12, 1);
+            writer.write(132, 6, 2);
+            writer.write(201, 6, 4);
+            writer.write(207, 6, 13);
 
-    #[test]
-    fn rejects_version_1() {
-        // Build bytes with version=1
-        let mut bytes = build_minimal_tc_bytes(1, 1, b"EN", 1, &[], &[]);
-        // Clear version bits (first 6 bits) and set to 1
-        bytes[0] = (bytes[0] & 0x03) | (1 << 2); // version=1 in first 6 bits
-        let encoded = URL_SAFE_NO_PAD.encode(&bytes);
+            // Write one vendor range.
+            writer.write(213, 16, max_id);
+            writer.write_bool(229, true);
+            writer.write(230, 12, 1);
+            writer.write_bool(242, true);
+            writer.write(243, 16, start);
+            writer.write(259, 16, end);
 
-        let result = decode_tc_string(&encoded);
-        assert!(result.is_err(), "should reject version 1");
-    }
+            let encoded = URL_SAFE_NO_PAD.encode(&buf);
+            let result = decode_tc_string(&encoded)
+                .unwrap_or_else(|error| panic!("{case}: should decode vendor range: {error:?}"));
 
-    #[test]
-    fn rejects_too_short() {
-        let encoded = URL_SAFE_NO_PAD.encode([0_u8; 10]); // only 80 bits
-        let result = decode_tc_string(&encoded);
-        assert!(result.is_err(), "should reject short bitfield");
-    }
-
-    #[test]
-    fn rejects_invalid_base64() {
-        let result = decode_tc_string("!!!invalid!!!");
-        assert!(result.is_err(), "should reject invalid base64");
-    }
-
-    #[test]
-    fn handles_segmented_tc_string() {
-        // TC Strings can have multiple segments separated by '.'
-        let bytes = build_minimal_tc_bytes(1, 1, b"EN", 1, &[], &[]);
-        let encoded = format!("{}.extra-segment", URL_SAFE_NO_PAD.encode(&bytes));
-
-        let result = decode_tc_string(&encoded).expect("should decode first segment");
-        assert_eq!(result.version, 2);
-    }
-
-    #[test]
-    fn decodes_consent_language() {
-        let bytes = build_minimal_tc_bytes(1, 1, b"FR", 1, &[], &[]);
-        let encoded = URL_SAFE_NO_PAD.encode(&bytes);
-
-        let result = decode_tc_string(&encoded).expect("should decode language");
-        assert_eq!(result.consent_language, "FR");
-    }
-
-    #[test]
-    fn clamps_range_encoded_vendors_to_max() {
-        // Build a TC String with range encoding where end > MAX_VENDOR_ID.
-        // The decoder should silently clamp to MAX_VENDOR_ID.
-        let core_bits: usize = 213;
-        // Vendor section: maxVendorId(16) + isRange(1) + numEntries(12)
-        //   + entry: isRange(1) + start(16) + end(16) = 262 bits
-        let total_bits = core_bits + 16 + 1 + 12 + 1 + 16 + 16;
-        let total_bytes = total_bits.div_ceil(8);
-        let mut buf = vec![0_u8; total_bytes];
-        let mut writer = BitWriter::new(&mut buf);
-
-        // Write minimal core fields (version=2, rest zeroed/defaults)
-        writer.write(0, 6, 2); // version
-        writer.write(6, 36, 0); // created
-        writer.write(42, 36, 0); // lastUpdated
-        writer.write(78, 12, 1); // cmpId
-        writer.write(90, 12, 1); // cmpVersion
-        writer.write(102, 6, 0); // consentScreen
-        writer.write(108, 6, 4); // language E
-        writer.write(114, 6, 13); // language N
-        writer.write(120, 12, 1); // vendorListVersion
-        writer.write(132, 6, 2); // policyVersion
-        writer.write(201, 6, 4); // publisherCC E
-        writer.write(207, 6, 13); // publisherCC N
-
-        // Vendor consent section: range encoding with start=9990, end=65535
-        writer.write(213, 16, 65535); // maxVendorId = 65535
-        writer.write_bool(229, true); // isRangeEncoding = true
-        writer.write(230, 12, 1); // numEntries = 1
-        writer.write_bool(242, true); // entry is a range
-        writer.write(243, 16, 9990); // startVendorId
-        writer.write(259, 16, 65535); // endVendorId
-
-        let encoded = URL_SAFE_NO_PAD.encode(&buf);
-        let result = decode_tc_string(&encoded).expect("should decode with clamped vendors");
-
-        // Should contain vendors 9990..=10000 (clamped from 9990..=65535)
-        assert_eq!(result.vendor_consents.len(), 11);
-        assert_eq!(
-            *result.vendor_consents.first().expect("should have first"),
-            9990
-        );
-        assert_eq!(
-            *result.vendor_consents.last().expect("should have last"),
-            10_000
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_consent_language() {
-        // Language values above 25 are invalid (only A-Z / 0-25 are valid).
-        let mut bytes = build_minimal_tc_bytes(1, 1, b"EN", 1, &[], &[]);
-        // Set lang_a to 30 (invalid: exceeds 25) at bit offset 108, 6 bits.
-        // We need to overwrite bits 108..114 with value 30.
-        let mut writer = BitWriter::new(&mut bytes);
-        writer.write(108, 6, 30);
-
-        let encoded = URL_SAFE_NO_PAD.encode(&bytes);
-        let result = decode_tc_string(&encoded);
-        assert!(result.is_err(), "should reject consent language value > 25");
-    }
-
-    #[test]
-    fn skips_invalid_range_start_gt_end() {
-        // Range entry where start > end should be silently skipped.
-        let core_bits: usize = 213;
-        let total_bits = core_bits + 16 + 1 + 12 + 1 + 16 + 16;
-        let total_bytes = total_bits.div_ceil(8);
-        let mut buf = vec![0_u8; total_bytes];
-        let mut writer = BitWriter::new(&mut buf);
-
-        writer.write(0, 6, 2);
-        writer.write(78, 12, 1);
-        writer.write(90, 12, 1);
-        writer.write(108, 6, 4);
-        writer.write(114, 6, 13);
-        writer.write(120, 12, 1);
-        writer.write(132, 6, 2);
-        writer.write(201, 6, 4);
-        writer.write(207, 6, 13);
-
-        writer.write(213, 16, 100); // maxVendorId
-        writer.write_bool(229, true); // isRangeEncoding
-        writer.write(230, 12, 1); // numEntries = 1
-        writer.write_bool(242, true); // entry is a range
-        writer.write(243, 16, 50); // startVendorId = 50
-        writer.write(259, 16, 10); // endVendorId = 10 (invalid: start > end)
-
-        let encoded = URL_SAFE_NO_PAD.encode(&buf);
-        let result = decode_tc_string(&encoded).expect("should decode with skipped range");
-        assert!(
-            result.vendor_consents.is_empty(),
-            "should skip range where start > end"
-        );
+            assert_eq!(
+                result.vendor_consents, expected,
+                "{case}: should keep only allowed vendors"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

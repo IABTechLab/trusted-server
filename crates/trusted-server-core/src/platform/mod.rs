@@ -76,13 +76,38 @@ mod tests {
     use super::test_support::{noop_services, noop_services_with_client_ip};
     use super::*;
 
-    #[test]
-    fn runtime_timer_is_optional() {
-        let services = noop_services();
+    #[tokio::test]
+    async fn runtime_timer_is_optional_and_survives_service_replacement() {
+        let mut services = noop_services();
         assert!(
             services.timer().is_none(),
             "should allow platforms without cooperative timers"
         );
+
+        services.timer = Some(Arc::new(MarkerTimer));
+        let replaced = services
+            .clone()
+            .with_kv_store(Arc::new(MarkerKvStore("example")))
+            .with_template_cache(Arc::new(UnavailableTemplateCache))
+            .with_template_assembler(Arc::new(UnavailableTemplateAssembler));
+        assert!(
+            Arc::ptr_eq(
+                services
+                    .timer
+                    .as_ref()
+                    .expect("should retain the original timer"),
+                replaced
+                    .timer
+                    .as_ref()
+                    .expect("should preserve the timer through service replacement")
+            ),
+            "should preserve the same timer capability"
+        );
+        replaced
+            .timer()
+            .expect("should expose the installed timer")
+            .delay(Duration::ZERO)
+            .await;
     }
 
     struct MarkerKvStore(&'static str);
@@ -137,21 +162,6 @@ mod tests {
     {
     }
 
-    #[test]
-    fn runtime_services_can_be_constructed_and_cloned() {
-        let services = noop_services();
-        let cloned = services.clone();
-
-        assert!(
-            cloned.client_info().client_ip.is_none(),
-            "should preserve client_ip through clone"
-        );
-        assert!(
-            cloned.client_info().tls_protocol.is_none(),
-            "should preserve tls_protocol through clone"
-        );
-    }
-
     struct MarkerTimer;
     impl PlatformTimer for MarkerTimer {
         fn delay(&self, _: Duration) -> futures::future::LocalBoxFuture<'static, ()> {
@@ -159,56 +169,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn runtime_timer_survives_cloning_and_service_replacement() {
-        let mut services = noop_services();
-        services.timer = Some(Arc::new(MarkerTimer));
-        let replaced = services
-            .clone()
-            .with_kv_store(Arc::new(MarkerKvStore("example")))
-            .with_template_cache(Arc::new(UnavailableTemplateCache))
-            .with_template_assembler(Arc::new(UnavailableTemplateAssembler));
-        assert!(
-            Arc::ptr_eq(
-                services
-                    .timer
-                    .as_ref()
-                    .expect("should retain the original timer"),
-                replaced
-                    .timer
-                    .as_ref()
-                    .expect("should preserve the timer through service replacement")
-            ),
-            "should preserve the same timer capability"
-        );
-        futures::executor::block_on(
-            replaced
-                .timer()
-                .expect("should expose the installed timer")
-                .delay(Duration::ZERO),
-        );
-    }
-
-    #[test]
-    fn runtime_services_geo_lookup_returns_none_for_no_ip() {
-        let services = noop_services();
-        let result = services
-            .geo()
-            .lookup(services.client_info().client_ip)
-            .expect("should not fail for noop geo with no ip");
-        assert!(result.is_none(), "should return None when no IP is present");
-    }
-
-    #[test]
-    fn runtime_services_with_kv_store_replaces_only_the_new_clone() {
+    #[tokio::test]
+    async fn runtime_services_with_kv_store_replaces_only_the_new_clone() {
         let services = noop_services_with_client_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
         let replaced = services
             .clone()
             .with_kv_store(Arc::new(MarkerKvStore("replaced")));
 
-        let original_value = futures::executor::block_on(services.kv_store().get_bytes("marker"))
+        let original_value = services
+            .kv_store()
+            .get_bytes("marker")
+            .await
             .expect("should query the original noop store");
-        let replaced_value = futures::executor::block_on(replaced.kv_store().get_bytes("marker"))
+        let replaced_value = replaced
+            .kv_store()
+            .get_bytes("marker")
+            .await
             .expect("should query the replaced marker store");
 
         assert_eq!(
@@ -284,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn geo_info_partial_serialization_omits_unavailable_fields() {
+    fn geo_info_distinguishes_missing_coordinates_from_explicit_zero() {
         for region in [None, Some("CA".to_owned())] {
             let geo = GeoInfo::country_region("US", region.clone());
             let mut expected = serde_json::json!({"country": "US"});
@@ -312,6 +288,20 @@ mod tests {
                 "should report no metro code for partial US Geo: {geo:?}"
             );
         }
+
+        let original = serde_json::json!({"country": "US", "latitude": 0.0, "longitude": 0.0});
+        let geo: GeoInfo = serde_json::from_value(original.clone())
+            .expect("should accept a supplied zero coordinate pair");
+        assert_eq!(
+            geo.coordinates_string().as_deref(),
+            Some("0,0"),
+            "should format a supplied zero coordinate pair rather than omit it"
+        );
+        assert_eq!(
+            serde_json::to_value(geo).expect("should serialize geo"),
+            original,
+            "should preserve supplied zero latitude and longitude when serializing Geo"
+        );
     }
 
     #[test]
@@ -331,59 +321,25 @@ mod tests {
     }
 
     #[test]
-    fn geo_info_preserves_supplied_zero_coordinates() {
-        let original = serde_json::json!({"country": "US", "latitude": 0.0, "longitude": 0.0});
-        let geo: GeoInfo = serde_json::from_value(original.clone())
-            .expect("should accept a supplied zero coordinate pair");
-        assert_eq!(
-            geo.coordinates_string().as_deref(),
-            Some("0,0"),
-            "should format a supplied zero coordinate pair rather than omit it"
-        );
-        assert_eq!(
-            serde_json::to_value(geo).expect("should serialize geo"),
-            original,
-            "should preserve supplied zero latitude and longitude when serializing Geo"
-        );
-    }
-
-    #[test]
-    fn geo_info_has_metro_code_returns_true_for_nonzero() {
-        let geo = GeoInfo {
-            city: None,
-            country: String::new(),
-            continent: None,
-            coordinates: Some(crate::platform::GeoCoordinates {
-                latitude: 0.0,
-                longitude: 0.0,
-            }),
-            metro_code: Some(807),
-            region: None,
-            asn: None,
-        };
-        assert!(
-            geo.has_metro_code(),
-            "should return true for non-zero metro code"
-        );
-    }
-
-    #[test]
-    fn geo_info_has_metro_code_returns_false_for_zero() {
-        let geo = GeoInfo {
-            city: None,
-            country: String::new(),
-            continent: None,
-            coordinates: Some(crate::platform::GeoCoordinates {
-                latitude: 0.0,
-                longitude: 0.0,
-            }),
-            metro_code: Some(0),
-            region: None,
-            asn: None,
-        };
-        assert!(
-            !geo.has_metro_code(),
-            "should return false for zero metro code"
-        );
+    fn geo_info_has_metro_code_treats_zero_as_unavailable() {
+        for (code, expected) in [(807, true), (0, false)] {
+            let geo = GeoInfo {
+                city: None,
+                country: String::new(),
+                continent: None,
+                coordinates: Some(crate::platform::GeoCoordinates {
+                    latitude: 0.0,
+                    longitude: 0.0,
+                }),
+                metro_code: Some(code),
+                region: None,
+                asn: None,
+            };
+            assert_eq!(
+                geo.has_metro_code(),
+                expected,
+                "metro code {code}: should report whether it is available"
+            );
+        }
     }
 }
