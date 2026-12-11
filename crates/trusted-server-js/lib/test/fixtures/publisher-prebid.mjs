@@ -11,14 +11,38 @@ const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const lib = path.resolve(here, '../..');
 const prelude = fs.readFileSync(path.resolve(lib, '../src/prebid_rehost.js'), 'utf8');
+// Prebid's package exports hide its internal sources, so publisher code that
+// registers its own submodules imports them by path.
+const prebidSources = path.dirname(require.resolve('prebid.js'));
 
-export async function buildPublisherPrebid(outDir, name, modules) {
+/**
+ * Source for a test RTD submodule named `name` that merges `eids` into the
+ * auction's global first-party data during `getBidRequestData`, as RTD identity
+ * providers do. Pass it to {@link buildPublisherPrebid} with `rtdModule`.
+ */
+export function exampleRtdSubmoduleSource(name, eids) {
+  const internal = (file) => JSON.stringify(path.join(prebidSources, file));
+  return `import { submodule } from ${internal('hook.js')};
+import { mergeDeep } from ${internal('utils.js')};
+submodule('realTimeData', {
+  name: ${JSON.stringify(name)},
+  init: () => true,
+  getBidRequestData(request, done) {
+    mergeDeep(request.ortb2Fragments.global, { user: { ext: { eids: ${JSON.stringify(eids)} } } });
+    done();
+  },
+});
+`;
+}
+
+export async function buildPublisherPrebid(outDir, name, modules, publisherSource = '') {
   fs.mkdirSync(outDir, { recursive: true });
   const entryPath = path.join(outDir, `${name}-entry.mjs`);
   const imports = ['prebid.js', ...modules.map((stem) => `prebid.js/modules/${stem}.js`)];
   fs.writeFileSync(
     entryPath,
     `${imports.map((specifier) => `import ${JSON.stringify(require.resolve(specifier))};`).join('\n')}
+${publisherSource}
 window.__beforePublisherQueue?.();
 window.pbjs.processQueue();\n`
   );

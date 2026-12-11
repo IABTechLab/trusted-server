@@ -1995,13 +1995,55 @@ function prebidIdsOptedOut(): boolean {
  * native getter, leaving publisher-configured EIDs out of server ingestion.
  */
 function collectAuctionEids(nativeOnly = false): AuctionEid[] | undefined {
-  const eids: AuctionEid[] = [];
-  const eidsBySource = new Map<string, AuctionEid>();
   const userIdModuleEids =
     typeof pbjs.getUserIdsAsEids === 'function' ? pbjs.getUserIdsAsEids() : undefined;
+  return mergeRawEids([userIdModuleEids, nativeOnly ? undefined : readConfiguredOrtb2Eids()]);
+}
 
-  const configuredEids = nativeOnly ? undefined : readConfiguredOrtb2Eids();
-  for (const rawEids of [userIdModuleEids, configuredEids]) {
+/**
+ * Collects the auction's first-party EIDs that `eids` does not already carry,
+ * such as those an RTD provider merges into `ortb2Fragments.global`.
+ *
+ * Prebid hands them to adapters as `bidderRequest.ortb2.user.ext.eids` (or
+ * `user.eids`), never through `getConfig('ortb2')`. The server forwards them on
+ * this auction only and never stores them. A missing or malformed
+ * `bidderRequest` yields none.
+ */
+function collectForwardOnlyEids(
+  bidderRequest: unknown,
+  auctionEids: AuctionEid[] | undefined
+): AuctionEid[] | undefined {
+  try {
+    const user = (
+      bidderRequest as { ortb2?: { user?: { eids?: unknown; ext?: { eids?: unknown } } } }
+    )?.ortb2?.user;
+    return mergeRawEids([user?.ext?.eids, user?.eids], auctionEids);
+  } catch {
+    // An unreadable auction FPD must not drop the rest of the request.
+    return undefined;
+  }
+}
+
+/**
+ * Merges raw Prebid EID lists into one entry per source, in first-seen order.
+ *
+ * Uids are sanitized, and a uid whose source and id were already seen, in an
+ * earlier list or in `known`, is skipped. `known` entries are not returned.
+ */
+function mergeRawEids(rawLists: unknown[], known: AuctionEid[] = []): AuctionEid[] | undefined {
+  const eids: AuctionEid[] = [];
+  const eidsBySource = new Map<string, AuctionEid>();
+  const seenIds = new Map<string, Set<string>>();
+  const firstSeen = (source: string, id: string): boolean => {
+    let ids = seenIds.get(source);
+    if (!ids) seenIds.set(source, (ids = new Set()));
+    if (ids.has(id)) return false;
+    ids.add(id);
+    return true;
+  };
+  for (const eid of known) for (const uid of eid.uids) firstSeen(eid.source, uid.id);
+
+  for (const rawEids of rawLists) {
     if (!Array.isArray(rawEids)) {
       continue;
     }
@@ -2016,11 +2058,11 @@ function collectAuctionEids(nativeOnly = false): AuctionEid[] | undefined {
         : [];
 
       for (const uid of uids) {
-        let merged = eidsBySource.get(eid.source);
-        if (merged?.uids.some((existing) => existing.id === uid.id)) {
+        if (!firstSeen(eid.source, uid.id)) {
           continue;
         }
 
+        let merged = eidsBySource.get(eid.source);
         if (!merged) {
           merged = { source: eid.source, uids: [] };
           eidsBySource.set(eid.source, merged);
@@ -2601,7 +2643,10 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       return true; // All requests are valid — orchestrator handles filtering
     },
 
-    buildRequests(validBidRequests: TrustedServerBidRequest[]): TrustedServerRequest | [] {
+    buildRequests(
+      validBidRequests: TrustedServerBidRequest[],
+      bidderRequest?: unknown
+    ): TrustedServerRequest | [] {
       // Prebid copies this spec for a publisher alias of trustedServer, and
       // refresh keeps alias bids as browser demand, so removing trustedServer
       // bids alone cannot stop /auction calls while the auction is off.
@@ -2617,6 +2662,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       const payload = buildAdRequest(validBidRequests, {
         eids: auctionEids,
         floors: auctionFloors(validBidRequests),
+        forwardOnlyEids: optedOut ? undefined : collectForwardOnlyEids(bidderRequest, auctionEids),
       });
       // Same registry as core `requestAds`: providers in other bundles (such as
       // Permutive) register on a shared global map. The server keeps only

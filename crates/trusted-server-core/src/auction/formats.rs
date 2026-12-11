@@ -43,12 +43,19 @@ const FLOOR_CURRENCY: &str = "USD";
 /// `adUnits` lists the placements to bid on. `config` carries optional
 /// context values (e.g. audience segments) filtered through
 /// [`auction.allowed_context_keys`][`crate::settings::AuctionConfig::allowed_context_keys`].
+///
+/// `eids` carries the browser's persistent EIDs, which `/auction` may store in
+/// the EC's record. `forwardOnlyEids` carries EIDs present only in the
+/// auction's first-party data, such as a Prebid RTD provider's: they pass the
+/// same filters as `eids` and reach bidders on this auction, but are never
+/// stored.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdRequest {
     pub ad_units: Vec<AdUnit>,
     pub config: Option<JsonValue>,
     pub eids: Option<JsonValue>,
+    pub forward_only_eids: Option<JsonValue>,
 }
 
 /// A single ad placement in an [`AdRequest`].
@@ -822,6 +829,7 @@ mod tests {
             }],
             config,
             eids: None,
+            forward_only_eids: None,
         }
     }
 
@@ -875,6 +883,7 @@ mod tests {
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
         let request = convert_body_to_auction_request(&body, &make_settings());
         let routed = route_auction(request, &make_request(), &single_prebid_plan(), None);
@@ -1397,6 +1406,7 @@ mod tests {
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -1436,6 +1446,7 @@ mod tests {
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let err = convert_tsjs_to_auction_request(
@@ -1479,6 +1490,7 @@ mod tests {
             ],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -2458,6 +2470,7 @@ mod convert_tests {
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = call_convert(&body);
@@ -2492,6 +2505,7 @@ mod convert_tests {
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = call_convert(&body);
@@ -2528,6 +2542,7 @@ mod convert_tests {
                 "disallowed_key": "should be dropped",
             })),
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -2568,6 +2583,7 @@ mod convert_tests {
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let settings = make_settings();
