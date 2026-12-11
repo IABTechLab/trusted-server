@@ -1,6 +1,5 @@
 use std::fs;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const GUIDE: &str = include_str!("../../../docs/guide/integration-guide.md");
 
@@ -77,14 +76,11 @@ fn check_guide_snippet(name: &str) {
         .and_then(|body| body.strip_suffix("\n```"))
         .expect("should contain exactly one Rust fence inside the snippet markers");
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("should have a current system clock")
-        .as_nanos();
-    let fixture_root = std::env::temp_dir().join(format!(
-        "trusted-server-documentation-snippet-{}-{nonce}",
-        std::process::id()
-    ));
+    let fixture = tempfile::Builder::new()
+        .prefix("trusted-server-documentation-snippet-")
+        .tempdir()
+        .expect("should create an exclusive fixture directory");
+    let fixture_root = fixture.path();
     let source_dir = fixture_root.join("src");
     fs::create_dir_all(&source_dir).expect("should create isolated fixture directory");
 
@@ -109,7 +105,7 @@ fn check_guide_snippet(name: &str) {
 
     let output = Command::new("cargo")
         .args(["check", "--offline", "--quiet"])
-        .current_dir(&fixture_root)
+        .current_dir(fixture_root)
         // The target directory is shared across runs for dependency-cache
         // reuse; cargo's own build-directory lock serializes concurrent runs.
         .env(
@@ -118,7 +114,9 @@ fn check_guide_snippet(name: &str) {
         )
         .output()
         .expect("should execute cargo check for documented source");
-    fs::remove_dir_all(&fixture_root).expect("should remove isolated fixture directory");
+    fixture
+        .close()
+        .expect("should remove isolated fixture directory");
 
     assert!(
         output.status.success(),
