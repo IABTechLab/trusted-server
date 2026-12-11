@@ -1815,6 +1815,20 @@ mod tests {
     }
 
     #[test]
+    fn retention_ttls_keep_rows_one_year_and_tombstones_one_day() {
+        assert_eq!(
+            ENTRY_TTL,
+            Duration::from_secs(365 * 24 * 60 * 60),
+            "should keep live identity rows for one year"
+        );
+        assert_eq!(
+            TOMBSTONE_TTL,
+            Duration::from_secs(24 * 60 * 60),
+            "should keep withdrawal tombstones for one day"
+        );
+    }
+
+    #[test]
     fn deserialize_entry_drops_oversized_ids() {
         let mut entry = KvEntry::tombstone(1000);
         entry.ids.insert(

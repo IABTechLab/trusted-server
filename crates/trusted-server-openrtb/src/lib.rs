@@ -286,6 +286,22 @@ mod tests {
     }
 
     #[test]
+    fn deserializes_known_fields_beside_unknown_ones() {
+        let request: BidRequest = serde_json::from_value(json!({
+            "id": "request-1",
+            "imp": [],
+            "unknown_field": "example"
+        }))
+        .expect("should ignore unknown fields");
+
+        assert_eq!(
+            request.id.as_deref(),
+            Some("request-1"),
+            "should keep known fields beside unknown ones"
+        );
+    }
+
+    #[test]
     fn bool_as_int_deserializes_legacy_values() {
         for (case, value, expected) in [
             ("null", json!(null), None),

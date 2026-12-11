@@ -1246,6 +1246,21 @@ mod tests {
                 "{case}: should rewrite only the routed URL"
             );
         }
+
+        let script = concat!(
+            r#"var a = "https://www.googletagmanager.com/gtm.js";"#,
+            r#"var b = "//www.google-analytics.com/g/collect";"#,
+            r#"var c = "https://analytics.google.com/collect";"#,
+        );
+        assert_eq!(
+            GoogleTagManagerIntegration::rewrite_gtm_urls(script),
+            concat!(
+                r#"var a = "/integrations/google_tag_manager/gtm.js";"#,
+                r#"var b = "/integrations/google_tag_manager/g/collect";"#,
+                r#"var c = "/integrations/google_tag_manager/collect";"#,
+            ),
+            "should rewrite every routed URL in one script, not only the first"
+        );
     }
 
     /// Returns the proxied URL, failing the test when the target is a redirect.
@@ -3262,6 +3277,22 @@ container_id = "GTM-DEFAULT"
             !processed.contains("j.src='https://www.googletagmanager.com/gtm.js"),
             "Original src should be gone"
         );
+    }
+
+    #[test]
+    fn error_names_the_integration() {
+        let TrustedServerError::Integration {
+            integration,
+            message,
+        } = GoogleTagManagerIntegration::error("test failure")
+        else {
+            panic!("should build an integration error");
+        };
+        assert_eq!(
+            integration, "google_tag_manager",
+            "should name the GTM integration"
+        );
+        assert_eq!(message, "test failure", "should keep the message");
     }
 
     #[test]

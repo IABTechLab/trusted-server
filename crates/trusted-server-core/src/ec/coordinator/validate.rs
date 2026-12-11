@@ -462,6 +462,10 @@ mod tests {
                 actual, expected,
                 "{case}: should preserve the expected UIDs and expiries by EID"
             );
+            assert!(
+                entries.iter().all(|(_, eids)| !eids.is_empty()),
+                "{case}: should not keep a source group without a kept UID"
+            );
             if expired == 0 {
                 assert_eq!(
                     dropped,

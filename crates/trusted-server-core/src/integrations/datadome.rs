@@ -1110,6 +1110,23 @@ mod tests {
                 );
             }
         }
+
+        let script = concat!(
+            r#"var a = "js.datadome.co/js/";"#,
+            r#"var b = 'https://api-js.datadome.co/js/check';"#,
+            r#"var c = "https://example.com/x";"#,
+            r#"var d = "//js.datadome.co/tags.js";"#,
+        );
+        assert_eq!(
+            integration.rewrite_script_content(script),
+            concat!(
+                r#"var a = "/integrations/datadome/js/";"#,
+                r#"var b = '/integrations/datadome/js/check';"#,
+                r#"var c = "https://example.com/x";"#,
+                r#"var d = "/integrations/datadome/tags.js";"#,
+            ),
+            "should rewrite every owned URL in one script and leave others untouched"
+        );
     }
 
     #[test]

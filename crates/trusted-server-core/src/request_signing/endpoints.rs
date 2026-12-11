@@ -812,11 +812,8 @@ mod tests {
             ("deactivate", false, "Key deactivation failed: "),
             ("delete", true, "Key deletion failed: "),
         ] {
-            let body = serde_json::to_string(&DeactivateKeyRequest {
-                kid: "test-old-key".to_owned(),
-                delete,
-            })
-            .expect("should serialize deactivate request");
+            // Send the documented wire body so a renamed `delete` field fails here.
+            let body = serde_json::json!({ "kid": "test-old-key", "delete": delete }).to_string();
             let request = build_request(
                 Method::POST,
                 "https://example.com/admin/keys/deactivate",

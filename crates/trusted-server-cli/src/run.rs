@@ -362,6 +362,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_active_version_and_auth_status() {
+        let args = parse(&[
+            "ts",
+            "active-version",
+            "--adapter",
+            "fastly",
+            "--service-id",
+            "service-123",
+        ]);
+        let Command::ActiveVersion(active_version) = args.command else {
+            panic!("should parse the active-version command");
+        };
+        assert_eq!(active_version.adapter, "fastly", "should keep the adapter");
+        assert_eq!(
+            active_version.service_id, "service-123",
+            "should keep the service ID"
+        );
+
+        let args = parse(&["ts", "auth", "status", "--adapter", "fastly"]);
+        let Command::Auth(auth) = args.command else {
+            panic!("should parse the auth command");
+        };
+        let edgezero_cli::args::AuthSub::Status { adapter } = auth.sub else {
+            panic!("should parse the auth status subcommand");
+        };
+        assert_eq!(adapter, "fastly", "should keep the adapter");
+    }
+
+    #[test]
     fn healthcheck_parses_production_defaults_and_staging_overrides() {
         let base = [
             "ts",

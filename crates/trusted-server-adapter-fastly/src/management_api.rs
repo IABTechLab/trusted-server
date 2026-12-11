@@ -710,9 +710,9 @@ mod tests {
         let (status, body) = answer
             .split_once(" - ")
             .expect("should attach status and body");
-        assert!(
-            status.contains("HTTP 500"),
-            "should retain failing HTTP status: {status}"
+        assert_eq!(
+            status, "management API answered HTTP 500 Internal Server Error",
+            "should retain the failing HTTP status"
         );
         assert_eq!(
             body.chars().count(),
@@ -724,6 +724,27 @@ mod tests {
             "x".repeat(200),
             "should trim whitespace and omit the tail"
         );
+    }
+
+    #[test]
+    fn management_client_completes_without_a_tokio_runtime() {
+        // Fastly drives admin dispatch with a futures executor, where a nested
+        // `block_on` panics, so keep one management call off Tokio.
+        let clock = TestClock::new();
+        let upstream = ScriptedHttpClient::new(&clock);
+        upstream.respond_to(
+            Method::PUT,
+            &item_uri("current-kid"),
+            ScriptedReply::status(StatusCode::OK),
+        );
+
+        futures::executor::block_on(test_management_client().update_config_item(
+            &upstream.http_client(),
+            "config-store-id",
+            "current-kid",
+            "example-kid",
+        ))
+        .expect("should update the config item under a runtime-free executor");
     }
 
     #[tokio::test]

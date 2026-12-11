@@ -198,6 +198,8 @@ mod tests {
         let first = generate_ec_id(&settings, "192.168.1.1").expect("should generate first EC ID");
         let second =
             generate_ec_id(&settings, "192.168.1.1").expect("should generate second EC ID");
+        let other_ip =
+            generate_ec_id(&settings, "192.168.1.2").expect("should generate another IP's EC ID");
 
         for (case, id) in [("first", &first), ("second", &second)] {
             assert!(
@@ -205,6 +207,11 @@ mod tests {
                 "{case}: should generate a 64-hex digest and six-character suffix, got {id}"
             );
         }
+        assert_ne!(
+            ec_hash(&first),
+            ec_hash(&other_ip),
+            "should derive the HMAC prefix from the client IP"
+        );
         assert_eq!(
             ec_hash(&first),
             ec_hash(&second),

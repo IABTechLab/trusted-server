@@ -124,5 +124,11 @@ mod tests {
             "should extract us_privacy"
         );
         assert!(signals.gpc, "should detect Sec-GPC: 1");
+
+        let cookieless = extract_consent_signals(None, &build_request(Some("1")));
+        assert!(
+            cookieless.gpc,
+            "should detect Sec-GPC: 1 on a request without cookies"
+        );
     }
 }
