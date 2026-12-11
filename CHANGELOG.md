@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Identity providers now remember a miss or a failed lookup for each EC between navigations (#1547). A `NoMatch` result, a `404` included, skips the provider for that EC for one hour, and a timeout or a request-build, transport, HTTP or parse failure skips it for five minutes. The skip covers refresh lookups, is logged as `skipped_retry_after`, and also spares a pull-sync partner in backoff the after-response row read. A successful lookup or generated ID, or a fresh opt-out, clears the deadline, while IDs read from the vendor's cookies leave it in place. The deadline is stored in the EC row's new `retry_after` map, which never displaces stored IDs under the row-size cap. Builds from before this change ignore the field and drop it when they rewrite a row, so a rollback loses the suppression but keeps the row readable.
+
 ## [1.0.0]
 
 ### Added
@@ -113,7 +119,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The SPA re-auction endpoint moved from `/__ts/page-bids` to `/_ts/page-bids`, joining every other internal route in the `/_ts/` namespace. The old path stays registered as a deprecated alias so already-loaded bundles keep serving ads, and responses on it carry a `Link: …; rel="deprecation"` header so remaining traffic is measurable from edge logs; removal is tracked in [#970](https://github.com/IABTechLab/trusted-server/issues/970). Two deployment notes: audit `[[handlers]]` for patterns broad enough to cover `/_ts` (for example `^/_ts`), which would put this browser-facing endpoint behind Basic Auth and return `401` to every visitor — scope them to `^/_ts/admin`; and prefer rolling forward over rolling back, since a server reverted past this release does not register the canonical path. In both cases the shipped client falls back to the deprecated alias, so the exposure is bounded until that alias is removed.
 - Added optional APS `inventory_domain` and `inventory_page_origin` overrides for deployments whose edge hostname differs from the APS-authorized inventory identity.
 - Preserved APS renderer capabilities through the client-side `trustedServer` Prebid adapter, allowing its generated `hb_adid` to render through GAM and Prebid Universal Creative instead of producing an empty creative.
-- Identity providers now remember a miss or a failed lookup for each EC between navigations (#1547). A `NoMatch` result, a `404` included, skips the provider for that EC for one hour, and a timeout or a request-build, transport, HTTP or parse failure skips it for five minutes. The skip covers refresh lookups, is logged as `skipped_retry_after`, and also spares a pull-sync partner in backoff the after-response row read. A successful lookup or generated ID, or a fresh opt-out, clears the deadline, while IDs read from the vendor's cookies leave it in place. The deadline is stored in the EC row's new `retry_after` map, which never displaces stored IDs under the row-size cap. Builds from before this change ignore the field and drop it when they rewrite a row, so a rollback loses the suppression but keeps the row readable.
 
 ### Security
 
