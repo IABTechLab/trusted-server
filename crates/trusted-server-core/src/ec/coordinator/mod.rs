@@ -1331,7 +1331,12 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 .iter()
                 .find(|tagged| tagged.provider == provider)
                 .map(|tagged| tagged.value.as_str());
-            let later = self.interpret(provider, value, context, now);
+            let mut later = self.interpret(provider, value, context, now);
+            // The lookup's own IDs are filtered before cookie IDs join them,
+            // so a reply holding only excluded IDs still counts as a miss.
+            if let Some(sources) = excluded.iter().find(|tagged| tagged.provider == provider) {
+                exclude_sources(&mut later, &sources.value);
+            }
             let slot = &mut filled[provider.get()];
             *slot = Some(match slot.take() {
                 Some(earlier) => merge_lookups(earlier, later),
@@ -1351,7 +1356,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
         }
         for Tagged { provider, value } in excluded {
             if let Some(lookup) = slots[provider.get()].as_mut() {
-                exclude_sources(lookup, value);
+                exclude_sources(lookup, &value);
             }
         }
         let lookups: Vec<ProviderLookup> = slots.into_iter().flatten().collect();
@@ -1460,14 +1465,14 @@ fn known_uid_hashes(
 }
 
 /// Drops `sources` from a provider's result and removes them from the row.
-fn exclude_sources(lookup: &mut ProviderLookup, sources: Vec<SourceDomain>) {
+fn exclude_sources(lookup: &mut ProviderLookup, sources: &[SourceDomain]) {
     lookup
         .entries
         .retain(|(source, _)| !sources.contains(source));
     recount_found(lookup);
     for source in sources {
-        if !lookup.cleared.contains(&source) {
-            lookup.cleared.push(source);
+        if !lookup.cleared.contains(source) {
+            lookup.cleared.push(source.clone());
         }
     }
 }
@@ -5273,23 +5278,28 @@ mod tests {
     fn two_source_coordinator<P: IdentityProvider>(
         wrap: impl FnOnce(TwoSourceProvider) -> P,
     ) -> ProviderCoordinator<P> {
+        sources_coordinator(&["ids.example.com", SECOND_SOURCE], wrap)
+    }
+
+    /// A cookie provider claiming `sources`, each a partner.
+    fn sources_coordinator<P: IdentityProvider>(
+        sources: &[&str],
+        wrap: impl FnOnce(TwoSourceProvider) -> P,
+    ) -> ProviderCoordinator<P> {
         let mut provider = cookie_provider(SourceInput::Anonymous, Some("vendor_id"));
-        provider.0.sources = Box::new([
-            SourceCapability {
-                source: SourceDomain::try_from("ids.example.com").expect("should parse"),
+        provider.0.sources = sources
+            .iter()
+            .map(|source| SourceCapability {
+                source: SourceDomain::try_from(*source).expect("should parse"),
                 input: SourceInput::Anonymous,
-            },
-            SourceCapability {
-                source: SourceDomain::try_from(SECOND_SOURCE).expect("should parse"),
-                input: SourceInput::Anonymous,
-            },
-        ]);
+            })
+            .collect();
         let config: IdentityProviderConfig = toml::from_str(&format!(
-            "id = \"example-provider\"\nkind = \"echo\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\", \"{SECOND_SOURCE}\"]\nrate_limit_per_hour = 1\n"
+            "id = \"example-provider\"\nkind = \"echo\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = {sources:?}\nrate_limit_per_hour = 1\n"
         ))
         .expect("should parse config");
-        let partners: Vec<EcPartner> = ["ids.example.com", SECOND_SOURCE]
-            .into_iter()
+        let partners: Vec<EcPartner> = sources
+            .iter()
             .map(|source| {
                 serde_json::from_value(serde_json::json!({
                     "name": source, "source_domain": source, "bidstream_enabled": true
@@ -6149,6 +6159,99 @@ mod tests {
         assert!(
             planned_change(&snapshot, &results).is_none(),
             "should plan no write for a cookie-only result that exclusion empties"
+        );
+    }
+
+    const THIRD_SOURCE: &str = "ids-c.example.com";
+
+    /// A three-source provider whose cookie fills the first source and whose
+    /// lookup reply names only the third, which is excluded where GDPR
+    /// applies.
+    struct ReplyNamesExcludedThirdSource(TwoSourceProvider);
+
+    impl IdentityProvider for ReplyNamesExcludedThirdSource {
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.0.capabilities()
+        }
+
+        fn build_request(
+            &self,
+            lookup: &LookupInput<'_>,
+        ) -> Result<ProviderRequest, Report<ProviderError>> {
+            self.0.build_request(lookup)
+        }
+
+        fn parse_response<'body>(
+            &self,
+            response: ProviderResponse<'body>,
+        ) -> Result<LookupOutcome<'body>, Report<ProviderError>> {
+            let mut outcome = self.0.0.parse_response(response)?;
+            if let LookupOutcome::Found(eids) = &mut outcome {
+                for eid in eids {
+                    eid.source = Cow::Borrowed(THIRD_SOURCE);
+                }
+            }
+            Ok(outcome)
+        }
+
+        fn read_request_cookies<'cookie>(
+            &self,
+            cookies: RequestCookies<'cookie>,
+        ) -> CookieRead<'cookie> {
+            self.0.read_request_cookies(cookies)
+        }
+
+        fn excluded_where_gdpr_applies(&self, source: &SourceDomain) -> bool {
+            source.as_str() == THIRD_SOURCE
+        }
+    }
+
+    #[test]
+    fn cookie_ids_do_not_hide_a_lookup_that_found_only_excluded_ids() {
+        // Arrange: the cookie fills the first source and the second is
+        // looked up, but the reply names only the excluded third.
+        let coordinator = sources_coordinator(
+            &["ids.example.com", SECOND_SOURCE, THIRD_SOURCE],
+            ReplyNamesExcludedThirdSource,
+        );
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = live_row();
+
+        // Act
+        let results = run(&coordinator, &transport, &snapshot, &tcf_consent(vec![]));
+
+        // Assert
+        assert_eq!(
+            *transport.sent.borrow(),
+            ["https://ids.example.com/lookup?due=1"],
+            "should look up only the second source"
+        );
+        let lookup = results.iter().next().expect("should report the provider");
+        assert!(
+            matches!(lookup.status, LookupStatus::Found { kept: 1, .. }),
+            "should keep the cookie ID: {:?}",
+            lookup.status
+        );
+        assert_eq!(
+            lookup.retry,
+            RetryAction::NoMatch,
+            "should record the lookup's miss beside the cookie ID"
+        );
+        let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) else {
+            panic!("should store the cookie ID and the miss");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should store the cookie ID"
+        );
+        assert!(
+            !entry.ids.contains_key(THIRD_SOURCE),
+            "should not store the excluded source"
+        );
+        assert_eq!(
+            entry.retry_after.get(&ProviderId::new("example-provider")),
+            Some(&(1000 + 60 * 60)),
+            "should record the one-hour miss interval"
         );
     }
 
