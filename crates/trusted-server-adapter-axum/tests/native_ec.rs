@@ -661,6 +661,11 @@ async fn eligible_consent_is_required_to_mint_only_on_navigation() {
                     .expect("should look up regulated fixture identity"),
                 "{case}: should persist the identity from the decoded US Privacy signal"
             );
+        } else {
+            assert!(
+                store.is_empty().await,
+                "{case}: should persist no identity without qualifying consent"
+            );
         }
     }
 
