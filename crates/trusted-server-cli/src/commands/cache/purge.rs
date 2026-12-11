@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 
+use crate::ad_templates::output::{escape_terminal_json, escape_terminal_text};
 use crate::admin_client::{AdminClient, AdminRequest, AdminResponse, UNAUTHORIZED_HINT};
 use crate::commands::cache::PurgeArgs;
 use crate::error::{CliResult, cli_error};
@@ -54,16 +55,38 @@ pub fn run_purge(args: &PurgeArgs, out: &mut impl std::io::Write) -> CliResult<(
         body,
     })?;
 
+    report_response(args.all, status, &response_body, out)
+}
+
+/// Validate the purge endpoint's answer and report it to the operator.
+///
+/// Service-supplied text is escaped on both paths, so a compromised or misconfigured
+/// service cannot rewrite the terminal with control sequences. A successful
+/// acknowledgment goes through [`escape_terminal_json`], so stdout stays valid JSON
+/// with every service field kept; a failure body goes through [`escape_terminal_text`].
+///
+/// # Errors
+///
+/// Returns an error if the service rejects the purge, the acknowledgment is invalid or
+/// does not confirm the requested purge, or writing the result fails.
+fn report_response(
+    all: bool,
+    status: reqwest::StatusCode,
+    response_body: &str,
+    out: &mut impl std::io::Write,
+) -> CliResult<()> {
     if status.is_success() {
-        let acknowledgment: PurgeAcknowledgment = serde_json::from_str(&response_body)
+        let document: serde_json::Value = serde_json::from_str(response_body)
             .map_err(|error| format!("invalid purge acknowledgment: {error}"))?;
-        let expected_scope = if args.all { "all" } else { "url" };
+        let acknowledgment = PurgeAcknowledgment::deserialize(&document)
+            .map_err(|error| format!("invalid purge acknowledgment: {error}"))?;
+        let expected_scope = if all { "all" } else { "url" };
         if !acknowledgment.purged || acknowledgment.scope != expected_scope {
             return cli_error(format!(
                 "service did not acknowledge a successful {expected_scope} purge"
             ));
         }
-        if !args.all
+        if !all
             && acknowledgment
                 .surrogate_key
                 .as_deref()
@@ -71,7 +94,7 @@ pub fn run_purge(args: &PurgeArgs, out: &mut impl std::io::Write) -> CliResult<(
         {
             return cli_error("URL purge acknowledgment is missing its surrogate key");
         }
-        writeln!(out, "{response_body}")
+        writeln!(out, "{}", escape_terminal_json(&document))
             .map_err(|error| format!("failed to write the purge result: {error}"))?;
         return Ok(());
     }
@@ -86,7 +109,7 @@ pub fn run_purge(args: &PurgeArgs, out: &mut impl std::io::Write) -> CliResult<(
     };
     cli_error(format!(
         "purge failed: {status}{hint}\n{}",
-        response_body.trim()
+        escape_terminal_text(response_body.trim())
     ))
 }
 
@@ -101,6 +124,73 @@ mod tests {
             page: page.map(str::to_owned),
             username: "admin".to_owned(),
         }
+    }
+
+    #[test]
+    fn success_output_escapes_terminal_control_sequences() {
+        // A parseable acknowledgment can still carry terminal controls: a carriage return
+        // between tokens, and raw DEL, C1 (such as the CSI introducer U+009B) or bidi
+        // characters inside strings, which JSON only forbids below U+0020.
+        let body = "{\"purged\":true,\r\"scope\":\"all\",\"message\":\"\u{9b}1A\"}";
+        let mut out = Vec::new();
+
+        report_response(true, reqwest::StatusCode::OK, body, &mut out)
+            .expect("should accept a valid acknowledgment");
+
+        let rendered = String::from_utf8(out).expect("should write UTF-8");
+        assert!(
+            !rendered.contains('\r') && !rendered.contains('\u{9b}'),
+            "should not pass raw control characters through: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("\\u009B"),
+            "should render the CSI introducer as a JSON escape: {rendered:?}"
+        );
+        let reparsed: serde_json::Value =
+            serde_json::from_str(&rendered).expect("should keep stdout valid JSON");
+        assert_eq!(
+            reparsed["message"], "\u{9b}1A",
+            "should keep the service field's value"
+        );
+    }
+
+    #[test]
+    fn pretty_printed_success_output_stays_valid_json() {
+        let body = "{\n  \"purged\": true,\n  \"scope\": \"url\",\n  \"surrogate_key\": \"example-key\",\n  \"extra\": [1, 2]\n}\n";
+        let mut out = Vec::new();
+
+        report_response(false, reqwest::StatusCode::OK, body, &mut out)
+            .expect("should accept a pretty-printed acknowledgment");
+
+        let rendered = String::from_utf8(out).expect("should write UTF-8");
+        let reparsed: serde_json::Value =
+            serde_json::from_str(&rendered).expect("should keep stdout valid JSON");
+        let original: serde_json::Value =
+            serde_json::from_str(body).expect("should parse the fixture");
+        assert_eq!(reparsed, original, "should keep every service field");
+    }
+
+    #[test]
+    fn failure_output_escapes_terminal_control_sequences() {
+        let mut out = Vec::new();
+
+        let error = report_response(
+            true,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "boom\u{1b}[1A\rpurge succeeded",
+            &mut out,
+        )
+        .expect_err("should fail on a server error");
+
+        assert!(
+            !error.contains('\u{1b}') && !error.contains('\r'),
+            "should not pass raw control characters through: {error:?}"
+        );
+        assert!(
+            error.contains("\\u{001B}") && error.contains("\\u{000D}"),
+            "should render control characters visibly: {error:?}"
+        );
+        assert!(out.is_empty(), "should write nothing on failure");
     }
 
     #[test]
