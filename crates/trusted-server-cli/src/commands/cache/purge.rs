@@ -1,14 +1,12 @@
 //! Calling a deployed service's cache-purge endpoint.
 
-use std::time::Duration;
-
 use serde::Deserialize;
 
-use crate::commands::cache::{ADMIN_PASSWORD_ENVIRONMENT_VARIABLE, PurgeArgs};
+use crate::admin_client::{AdminClient, AdminRequest, AdminResponse, UNAUTHORIZED_HINT};
+use crate::commands::cache::PurgeArgs;
 use crate::error::{CliResult, cli_error};
 
 const PURGE_PATH: &str = "/_ts/admin/cache/purge";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The purge request body, as the endpoint's parser expects it.
 ///
@@ -47,44 +45,13 @@ struct PurgeAcknowledgment {
 /// status, redirects, or does not acknowledge the requested purge scope.
 pub fn run_purge(args: &PurgeArgs, out: &mut impl std::io::Write) -> CliResult<()> {
     let body = request_body(args)?;
-    let endpoint = crate::url_guard::service_endpoint(&args.service, PURGE_PATH)?;
-
-    let password = std::env::var(ADMIN_PASSWORD_ENVIRONMENT_VARIABLE).map_err(|_| {
-        format!(
-            "set {ADMIN_PASSWORD_ENVIRONMENT_VARIABLE} to the service's admin password \
-             (it is read from the environment, never a flag, so it does not reach `ps` \
-             output or shell history)"
-        )
-    })?;
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("failed to start the HTTP runtime: {error}"))?;
-
-    // Without this the first HTTPS request panics with "No provider set".
-    crate::tls::install_crypto_provider();
-
-    let (status, response_body) = runtime.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| format!("failed to build the HTTP client: {error}"))?;
-        let response = client
-            .post(&endpoint)
-            .basic_auth(&args.username, Some(&password))
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| format!("could not reach {endpoint}: {error}"))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|error| format!("could not read the purge acknowledgment: {error}"))?;
-        Ok::<_, String>((status, text))
+    let client = AdminClient::new(&args.service, &args.username)?;
+    let AdminResponse {
+        status,
+        body: response_body,
+    } = client.send(AdminRequest::PostJson {
+        path: PURGE_PATH,
+        body,
     })?;
 
     if status.is_success() {
@@ -112,7 +79,7 @@ pub fn run_purge(args: &PurgeArgs, out: &mut impl std::io::Write) -> CliResult<(
     // Named individually, because each one sends the operator somewhere different and a
     // purge is usually run mid-incident.
     let hint = match status.as_u16() {
-        401 => " — check the admin username and $TRUSTED_SERVER_ADMIN_PASSWORD",
+        401 => UNAUTHORIZED_HINT,
         404 => " — this service may predate the purge endpoint",
         501 => " — the template cache is Fastly-backed; this adapter cannot purge",
         _ => "",
@@ -189,15 +156,5 @@ mod tests {
     fn neither_scope_is_an_error_rather_than_a_default() {
         // Defaulting to --all would make a bare `ts cache purge` flush production.
         assert!(request_body(&args(false, None)).is_err());
-    }
-
-    #[test]
-    fn the_endpoint_targets_the_purge_path() {
-        assert_eq!(
-            crate::url_guard::service_endpoint("https://edge.example.com/", PURGE_PATH)
-                .expect("should accept a secure base URL"),
-            "https://edge.example.com/_ts/admin/cache/purge",
-            "should join the purge path to the service base URL"
-        );
     }
 }
