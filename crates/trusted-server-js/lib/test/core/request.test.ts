@@ -332,6 +332,7 @@ describe('request.requestAds', () => {
 
       expect(document.querySelector('#slot1 iframe'), name).toBeNull();
       expect(document.querySelector('#slot1')?.firstChild, name).toBe(original);
+      expect(document.querySelector('#slot1')?.innerHTML, name).toBe('<span>existing</span>');
       const rejectionCall = warnSpy.mock.calls.find(
         ([message]) => message === 'renderCreativeInline: rejected creative'
       );

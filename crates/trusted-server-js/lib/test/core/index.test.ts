@@ -50,6 +50,20 @@ describe('core/index', () => {
     expect(immediate).toHaveBeenCalledTimes(1);
     expect(immediate.mock.instances[0]).toBe(api);
   });
+  it('runs queued callbacks with the API as this when trace is off', async () => {
+    const queued = vi.fn();
+    window.tsjs = { que: [queued] } as unknown as TsjsApi;
+
+    await import('../../src/core/index');
+    const api = window.tsjs as TsjsApi;
+    expect(queued).toHaveBeenCalledTimes(1);
+    expect(queued.mock.instances[0]).toBe(api);
+
+    const immediate = vi.fn();
+    api.que.push(immediate);
+    expect(immediate).toHaveBeenCalledTimes(1);
+    expect(immediate.mock.instances[0]).toBe(api);
+  });
   it.each([undefined, false, 'true', 1])(
     'keeps the trace facade absent for nonliteral gate %s',
     async (active) => {
@@ -91,13 +105,20 @@ describe('core/index', () => {
     expect(document.getElementById('slot-1')?.textContent).toContain('320x50');
 
     api.addAdUnits([
-      { code: 'slot-2', mediaTypes: { banner: { sizes: [[300, 250]] } } },
+      { code: 'slot-2', mediaTypes: { banner: { sizes: [[336, 280]] } } },
       { code: 'slot-3', mediaTypes: { banner: { sizes: [[728, 90]] } } },
     ]);
     api.renderAdUnit('slot-2');
-    expect(document.getElementById('slot-2')?.textContent).toContain('300x250');
+    expect(document.getElementById('slot-2')?.textContent).toContain('336x280');
 
+    document.body.innerHTML = '';
     api.renderAllAdUnits();
-    expect(document.getElementById('slot-3')?.textContent).toContain('728x90');
+    expect(
+      ['slot-1', 'slot-2', 'slot-3'].map((id) => document.getElementById(id)?.textContent ?? '')
+    ).toEqual([
+      expect.stringContaining('320x50'),
+      expect.stringContaining('336x280'),
+      expect.stringContaining('728x90'),
+    ]);
   });
 });

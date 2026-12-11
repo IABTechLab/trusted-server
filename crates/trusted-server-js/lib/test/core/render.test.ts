@@ -44,6 +44,7 @@ describe('render', () => {
     const creative = '<div id="creative">$& $$ $1 $` $\'</div>';
     const documentHtml = buildCreativeDocument(creative);
     expect(documentHtml).toContain(creative);
+    expect(documentHtml).toContain(`value: '${location.origin}'`);
 
     const parsed = new DOMParser().parseFromString(documentHtml, 'text/html');
     const stamp = parsed.querySelector('head script');
