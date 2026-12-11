@@ -278,7 +278,7 @@ pub fn convert_tsjs_to_auction_request(
             domain: settings.publisher.domain.clone(),
             page_url: Some(page_url.clone()),
         },
-        user: UserInfo::for_auction(ec_id, consent),
+        user: UserInfo::for_auction(ec_id, consent, settings.ec.send_to_bidders),
         device,
         site: Some(SiteInfo {
             domain: settings.publisher.domain.clone(),
@@ -1049,7 +1049,8 @@ mod tests {
 
     #[test]
     fn convert_tsjs_to_auction_request_populates_publisher_user_device_and_site_metadata() {
-        let settings = make_settings();
+        let mut settings = make_settings();
+        settings.ec.send_to_bidders = true;
         let body = make_banner_body(None);
         let auction_request = convert_body_to_auction_request(&body, &settings);
 
@@ -1090,7 +1091,8 @@ mod tests {
 
     #[test]
     fn convert_tsjs_to_auction_request_propagates_missing_ec_id() {
-        let settings = make_settings();
+        let mut settings = make_settings();
+        settings.ec.send_to_bidders = true;
         let req = make_request();
         let services = noop_services();
         let auction_request = convert_tsjs_to_auction_request(
@@ -1112,7 +1114,8 @@ mod tests {
 
     #[test]
     fn convert_tsjs_to_auction_request_omits_ec_without_purpose_four_consent() {
-        let settings = make_settings();
+        let mut settings = make_settings();
+        settings.ec.send_to_bidders = true;
         let req = make_request();
         let services = noop_services();
         let auction_request = convert_tsjs_to_auction_request(

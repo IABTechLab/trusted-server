@@ -927,6 +927,7 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | `passphrase`                        | String         | Yes      | Publisher passphrase used as HMAC key                                                 |
 | `max_age_days`                      | Integer        | No       | Positive EC cookie lifetime, 1–400 days; default 365                                  |
 | `sliding_refresh`                   | Boolean        | No       | Same-value renewal on every eligible visit; default false                             |
+| `send_to_bidders`                   | Boolean        | No       | Send an eligible EC to bidders as OpenRTB `user.id` (default `false`)                 |
 | `ec_store`                          | String or null | No       | Legacy Fastly-only logical record-store reference; cannot be combined with `storage`  |
 | `storage`                           | Table          | No       | Explicit `provider = "records"` and declared logical `store` for Fastly/Axum identity |
 | `pull_sync_concurrency`             | Integer        | No       | Maximum pull-sync lookups dispatched per navigation (0 = no limit)                    |
@@ -1009,6 +1010,29 @@ bidstream_enabled = true
 TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
 TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
+
+### Sending the EC to bidders
+
+Publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the EC
+from OpenRTB `user.id` by default. To opt in, set `send_to_bidders = true`
+under `[ec]`. Forwarding requires current-request consent, including TCF
+Purposes 1 and 4 when applicable, and a matching live, consented EC record
+when a store is configured. Stored and browser-supplied EIDs follow their own
+consent rules.
+
+To use the environment override `TRUSTED_SERVER__EC__SEND_TO_BIDDERS`, add an
+uncommented `send_to_bidders` key to the TOML before running the typed CLI.
+
+::: warning Upgrade sequencing and rollback
+Upgrade all readers before publishing a blob with `send_to_bidders = true`.
+Before rolling back, set the option to `false` or remove it, clear any
+environment override or pass `--no-env`, and republish with the newer CLI.
+The CLI omits the key from the blob when its value is `false`. On Fastly,
+allow the updated blob to propagate before activating the older runtime.
+Axum applies the published configuration at startup, so restart or redeploy
+to load it. Remove the key from TOML before using an older CLI or runtime
+that reads that file directly.
+:::
 
 ### Configurable EC lifetime and sliding expiration
 
@@ -3063,6 +3087,11 @@ See [Sourcepoint](/guide/integrations/sourcepoint).
 | `timeout_ms`      | Integer | `1000`                             | `10..=60000` milliseconds           |
 | `shim_src`        | String  | `/static/tsjs=tsjs-unified.min.js` | Nonempty script source for the shim |
 | `rewrite_scripts` | Boolean | `false`                            | Rewrite Testlight script references |
+
+The [Testlight development proxy](/guide/integrations/testlight) uses the
+`ts-ec` cookie as upstream `user.id` whenever the integration is enabled and
+the request carries an accepted cookie. It applies independently of
+`[ec].send_to_bidders` and the built-in auction consent checks.
 
 **Example**:
 

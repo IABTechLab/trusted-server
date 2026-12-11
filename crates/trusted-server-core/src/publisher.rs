@@ -5056,6 +5056,7 @@ pub async fn handle_publisher_request(
                     request_path: &request_path,
                 },
                 bidder_ec,
+                settings.ec.send_to_bidders,
                 &consent_context,
                 &request_info,
                 &settings.publisher.domain,
@@ -5115,6 +5116,7 @@ pub async fn handle_publisher_request(
                 build_auction_request(
                     &slots_ctx,
                     bidder_ec,
+                    settings.ec.send_to_bidders,
                     &consent_context,
                     &request_info,
                     &settings.publisher.domain,
@@ -5866,10 +5868,11 @@ fn apply_auction_eids_and_device(
 /// Build an [`AuctionRequest`] from matched creative opportunity slots.
 ///
 /// The request ID is always random. `ec_id` becomes `user.id` only when
-/// `consent_context` also allows it; see [`UserInfo::for_auction`].
+/// forwarding is enabled and `consent_context` allows it. See [`UserInfo::for_auction`].
 pub(crate) fn build_auction_request(
     slots_ctx: &MatchedSlotsContext<'_>,
     ec_id: Option<&str>,
+    send_to_bidders: bool,
     consent_context: &crate::consent::ConsentContext,
     request_info: &crate::http_util::RequestInfo,
     publisher_domain: &str,
@@ -5914,12 +5917,12 @@ pub(crate) fn build_auction_request(
         }),
         context: std::collections::HashMap::new(),
     };
-    set_auction_ec_identity(&mut request, ec_id, consent_context);
+    set_auction_ec_identity(&mut request, ec_id, consent_context, send_to_bidders);
     request
 }
 
 /// Sets the auction's `user.id` to `ec_id` through [`UserInfo::for_auction`],
-/// which passes the EC only when `consent` also allows it.
+/// which requires both publisher opt-in and consent.
 ///
 /// The request ID stays random: bidders receive it even when they may not
 /// receive `user.id`, so it is never derived from the EC.
@@ -5927,8 +5930,9 @@ fn set_auction_ec_identity(
     request: &mut AuctionRequest,
     ec_id: Option<&str>,
     consent: &crate::consent::ConsentContext,
+    send_to_bidders: bool,
 ) {
-    request.user.id = UserInfo::for_auction(ec_id, consent.clone()).id;
+    request.user.id = UserInfo::for_auction(ec_id, consent.clone(), send_to_bidders).id;
 }
 
 /// Mint the browser-visible auction correlation token for GPT diagnostics.
@@ -7495,7 +7499,8 @@ pub async fn handle_page_bids(
                     matched_slots: &matched_slots,
                     request_path: &path_param,
                 },
-                ec_id.as_deref(),
+                None,
+                settings.ec.send_to_bidders,
                 &consent_context,
                 &request_info,
                 &settings.publisher.domain,
@@ -7557,12 +7562,18 @@ pub async fn handle_page_bids(
             let mut auction_request = match trace_request.take() {
                 // The trace request was built before the row was read.
                 Some(mut request) => {
-                    set_auction_ec_identity(&mut request, bidder_ec, &consent_context);
+                    set_auction_ec_identity(
+                        &mut request,
+                        bidder_ec,
+                        &consent_context,
+                        settings.ec.send_to_bidders,
+                    );
                     request
                 }
                 None => build_auction_request(
                     &slots_ctx,
                     bidder_ec,
+                    settings.ec.send_to_bidders,
                     &consent_context,
                     &request_info,
                     &settings.publisher.domain,
@@ -15623,6 +15634,7 @@ mod tests {
         #[tokio::test]
         async fn publisher_auction_withholds_an_ec_minted_on_this_request() {
             let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+            Arc::make_mut(&mut settings).ec.send_to_bidders = true;
             Arc::make_mut(&mut settings).auction.providers =
                 crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                     SCHEDULING_PROVIDER,
@@ -15706,6 +15718,7 @@ mod tests {
             for with_ec_store in [true, false] {
                 // Arrange
                 let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).ec.send_to_bidders = true;
                 Arc::make_mut(&mut settings).auction.providers =
                     crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                         SCHEDULING_PROVIDER,
@@ -15806,6 +15819,7 @@ mod tests {
         async fn template_cookie_publisher_warm_variant_finalizes_ec_withdrawal() {
             for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
                 let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).ec.send_to_bidders = true;
                 Arc::make_mut(&mut settings).auction.providers =
                     crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                         SCHEDULING_PROVIDER,
@@ -26822,6 +26836,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let mut auction_request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "publisher.example.com",
@@ -27975,6 +27990,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "publisher.example.com",
@@ -28009,6 +28025,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "www.example.com",
@@ -28055,6 +28072,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "www.example.com",
@@ -28096,6 +28114,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             build_auction_request(
                 &slots_ctx,
                 Some("ec-abc"),
+                true,
                 consent,
                 &request_info,
                 "publisher.example.com",
@@ -28738,6 +28757,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         #[tokio::test]
         async fn page_bids_response_includes_auction_id_only_for_winning_bids() {
             let mut settings = settings_with_co();
+            settings.ec.send_to_bidders = true;
             settings.auction.providers =
                 crate::auction::AuctionConfig::legacy_provider_map(&[AUCTION_ID_TEST_PROVIDER]);
             settings
@@ -29471,11 +29491,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     mod navigation_publisher_domain_tests {
         use super::*;
 
-        use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
 
+        use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
         use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
         use crate::test_support::tests::crate_test_settings_str;
-        use std::sync::Mutex;
 
         /// Trusted-server edge host the browser addresses on the SSAT proxy
         /// path — deliberately different from the configured publisher domain.
@@ -29492,11 +29513,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         /// The `OpenRTB` request the capturing provider's bidder received.
         fn sent_auction(bidder: &ScriptedHttpClient) -> serde_json::Value {
             let requests = bidder.requests();
-            let request = requests
+            let mut captures = requests
                 .iter()
-                .find(|request| request.uri == CAPTURING_ENDPOINT)
-                .expect("should dispatch an auction request");
-            serde_json::from_slice(&request.body).expect("should send a JSON bid request")
+                .filter(|request| request.uri == CAPTURING_ENDPOINT);
+            let capture = captures.next().expect("should dispatch an auction request");
+            assert!(
+                captures.next().is_none(),
+                "should dispatch only one auction request"
+            );
+            serde_json::from_slice(&capture.body).expect("should send a JSON bid request")
         }
 
         #[derive(Default)]
@@ -29753,6 +29778,10 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             if with_row {
                 let mut live = crate::ec::kv_types::KvEntry::tombstone(1000);
                 live.consent.ok = true;
+                live.ids.insert(
+                    "stored.example.com".to_owned(),
+                    crate::ec::kv_types::KvPartnerId::single("stored-uid"),
+                );
                 graph
                     .create(ec_id, &live)
                     .await
@@ -29972,144 +30001,306 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             }
         }
 
-        /// Runs `/_ts/page-bids` for a cookie EC and returns the bid request.
-        async fn page_bids_bid_request(ec_id: &str, with_row: bool) -> serde_json::Value {
-            let settings = settings_with_capturing_provider();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let (services, bidder) = services_with(&PublisherUpstream::new(), telemetry_sink);
-            let graph = graph_for(ec_id, with_row).await;
-            let mut ec_context = cookie_ec_context(ec_id);
-            let mut req = HttpRequest::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "https://{EDGE_HOST}/_ts/page-bids?path=/2024/01/my-article/"
-                ))
-                .header(header::HOST, EDGE_HOST)
-                .body(EdgeBody::empty())
-                .expect("should build test request");
-            req.headers_mut().insert(
-                header::HeaderName::from_static("sec-fetch-site"),
-                HeaderValue::from_static("same-origin"),
+        fn bidder_identity_settings(profile: &str, send_to_bidders: Option<bool>) -> Arc<Settings> {
+            let mut base = crate_test_settings_str();
+            if let Some(send_to_bidders) = send_to_bidders {
+                base = base.replace(
+                    "[ec]",
+                    &format!("[ec]\nsend_to_bidders = {send_to_bidders}"),
+                );
+            }
+            let (routing, profile_config, bidders) = match profile {
+                "prebid-server" => (
+                    "explicit",
+                    "{}",
+                    format!("[auction.bidders.exampleBidder]\nprovider = \"{CAPTURING_PROVIDER}\""),
+                ),
+                "aps" => (
+                    "all_eligible",
+                    r#"{ account_id = "example-account" }"#,
+                    String::new(),
+                ),
+                _ => ("all_eligible", "{}", String::new()),
+            };
+            let config = format!(
+                r#"
+                {base}
+
+                [[ec.partners]]
+                name = "Stored identity"
+                source_domain = "stored.example.com"
+                openrtb_atype = 1
+                bidstream_enabled = true
+
+                [auction]
+                enabled = true
+
+                [auction.providers.{CAPTURING_PROVIDER}]
+                protocol = "openrtb-2.6"
+                profile = "{profile}"
+                endpoint = "{CAPTURING_ENDPOINT}"
+                routing = "{routing}"
+                profile_config = {profile_config}
+
+                {bidders}
+
+                [creative_opportunities]
+                gam_network_id = "12345"
+
+                [integrations.gpt_diagnostics]
+                enabled = true
+                trace_page_enabled = true
+                "#,
             );
-
-            let _ = handle_page_bids(
-                &settings,
-                &services,
-                Some(&graph),
-                AuctionDispatch {
-                    integration_registry: &IntegrationRegistry::empty_for_tests(),
-                    orchestrator: &orchestrator,
-                    slots: &article_slot(),
-                    registry: None,
-                },
-                &mut ec_context,
-                req,
-            )
-            .await
-            .expect("should return ok response");
-
-            sent_auction(&bidder)
+            Arc::new(Settings::from_toml(&config).expect("should parse bidder identity settings"))
         }
 
-        /// Runs a publisher navigation for a cookie EC and returns the bid request.
-        async fn navigation_bid_request(ec_id: &str, with_row: bool) -> serde_json::Value {
-            let settings = settings_with_capturing_provider();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
+        const ARTICLE_PATH: &str = "/2024/01/my-article/";
+        const PAGE_BIDS_ARTICLE_PATH: &str = "/_ts/page-bids?path=/2024/01/my-article/";
+
+        /// Captures the bid request on a navigation or page-bids with a browser EID.
+        async fn identity_bid_request(
+            settings: &Arc<Settings>,
+            path: &str,
+            graph: Option<&KvIdentityGraph>,
+            ec_context: &mut EcContext,
+            trace: bool,
+        ) -> serde_json::Value {
+            let orchestrator = crate::auction::build_orchestrator(settings)
                 .expect("should build the auction orchestrator");
-            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
             let stub = PublisherUpstream::new();
-            stub.queue_origin(
-                200,
-                b"<html><head></head><body>ok</body></html>".to_vec(),
-                Vec::new(),
-            );
-            let (services, bidder) = services_with(&stub, telemetry_sink);
-            let graph = graph_for(ec_id, with_row).await;
-            let mut ec_context = cookie_ec_context(ec_id);
-            let req = HttpRequest::builder()
+            let (services, bidder) =
+                services_with(&stub, Arc::new(RecordingTelemetrySink::default()));
+            let partners = PartnerRegistry::from_ec(&settings.ec)
+                .expect("should build the auction partner registry");
+            let integrations = IntegrationRegistry::empty_for_tests();
+            let mut slots = article_slot();
+            slots[0].providers.prebid = Some(crate::creative_opportunities::PrebidSlotParams {
+                bidders: HashMap::from([(
+                    "exampleBidder".to_owned(),
+                    serde_json::json!({"placement": "example-placement"}),
+                )]),
+            });
+            let auction = AuctionDispatch {
+                integration_registry: &integrations,
+                orchestrator: &orchestrator,
+                slots: &slots,
+                registry: Some(&partners),
+            };
+            let browser_eids = serde_json::json!([
+                {"source": "browser.example.com", "uids": [{"id": "browser-uid", "atype": 1}]}
+            ]);
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(browser_eids.to_string());
+            let ec_id = ec_context.ec_value().expect("should have a cookie EC");
+            let mut cookie = format!("ts-ec={ec_id}; ts-eids={encoded}");
+            if trace {
+                cookie.push_str("; __Host-ts-console=1");
+            }
+            let mut request = HttpRequest::builder()
                 .method(Method::GET)
-                .uri(format!("https://{EDGE_HOST}/2024/01/my-article/"))
+                .uri(format!("https://{EDGE_HOST}{path}"))
                 .header(header::HOST, EDGE_HOST)
-                .header("sec-fetch-dest", "document")
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
                 .body(EdgeBody::empty())
-                .expect("should build test request");
-
-            let (_, _owner) = handle_publisher_request(
-                &settings,
-                &services,
-                Some(&graph),
-                &mut ec_context,
-                AuctionDispatch {
-                    integration_registry: &IntegrationRegistry::empty_for_tests(),
-                    orchestrator: &orchestrator,
-                    slots: &article_slot(),
-                    registry: None,
-                },
-                req,
-                PublisherOriginOptions {
-                    edge_header: EdgeCacheHeader::SMaxageFallback,
-                    input_cap: None,
-                    response_decoding: ResponseDecoding::Original,
-                },
-            )
-            .await
-            .expect("should proxy publisher request");
-
+                .expect("should build an auction request");
+            if path == PAGE_BIDS_ARTICLE_PATH {
+                if trace {
+                    let hook = crate::trace::TracePreDispatchHook::new(
+                        Arc::clone(settings),
+                        Arc::new(|_| panic!("should not load SPA setup metadata")),
+                    );
+                    request = crate::test_support::tests::run_pre_dispatch_hook(hook, request)
+                        .await
+                        .expect("should freeze SPA gate");
+                    assert!(
+                        request
+                            .extensions()
+                            .get::<TraceCaptureGate>()
+                            .is_some_and(TraceCaptureGate::base_active),
+                        "should activate the SPA trace gate before dispatch"
+                    );
+                }
+                let response =
+                    handle_page_bids(settings, &services, graph, auction, ec_context, request)
+                        .await
+                        .expect("should complete page-bids");
+                assert_eq!(
+                    response.extensions().get::<TraceAuctionCarry>().is_some(),
+                    trace,
+                    "should retain the pre-dispatch trace on the traced SPA route"
+                );
+            } else {
+                stub.queue_origin(
+                    200,
+                    b"<html><head></head><body>ok</body></html>".to_vec(),
+                    Vec::new(),
+                );
+                request
+                    .headers_mut()
+                    .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+                let (_, _owner) = handle_publisher_request(
+                    settings,
+                    &services,
+                    graph,
+                    ec_context,
+                    auction,
+                    request,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+                .expect("should proxy publisher request");
+            }
             sent_auction(&bidder)
         }
 
-        fn assert_no_ec_identity(request: &serde_json::Value, ec_id: &str, path: &str) {
+        fn assert_no_ec_identity(request: &serde_json::Value, ec_id: &str, case: &str) {
             assert!(
-                request["user"]["id"].is_null(),
-                "{path} should not send a cookie EC with no row as user.id: {request}"
+                request["user"].get("id").is_none(),
+                "{case} should omit the user.id key: {request}"
             );
             assert!(
                 !request.to_string().contains(ec_id),
-                "{path} should not send the EC anywhere in the bid request, request.id included"
+                "{case} should omit the EC from the bid request"
             );
         }
 
-        fn assert_ec_identity(request: &serde_json::Value, ec_id: &str, path: &str) {
+        fn assert_ec_identity(request: &serde_json::Value, ec_id: &str, case: &str) {
             assert_eq!(
                 request["user"]["id"].as_str(),
                 Some(ec_id),
-                "{path} should send an EC with a consented row as user.id"
+                "{case} should send the exact EC as user.id"
             );
-            let request_id = request["id"].as_str().unwrap_or_default();
+            let request_id = request["id"].as_str().expect("should send a request ID");
             assert!(
                 request_id.starts_with("ts-req-") && !request_id.contains(ec_id),
-                "{path} should never derive request.id from the EC, got {request_id}"
+                "{case} should use a random request ID, got {request_id}"
+            );
+            assert_eq!(
+                request.to_string().matches(ec_id).count(),
+                1,
+                "{case} should send the EC only as user.id"
             );
         }
 
         #[tokio::test]
-        async fn page_bids_sends_user_id_only_for_a_cookie_ec_with_a_row() {
-            // Arrange
-            let ec_id = format!("{}.pbrow1", "a".repeat(64));
+        async fn navigation_bidder_ec_is_opt_in_across_openrtb_profiles() {
+            let ec_id = format!("{}.navrw1", "a".repeat(64));
+            let graph = graph_for(&ec_id, true).await;
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for profile in ["prebid-server", "aps", "standard"] {
+                    for enabled in [None, Some(false), Some(true)] {
+                        let case = format!("{path}, {profile}, send_to_bidders = {enabled:?}");
+                        let settings = bidder_identity_settings(profile, enabled);
+                        let mut context = EcContext::new_for_test(
+                            Some(ec_id.clone()),
+                            crate::test_support::tests::purpose_one_and_four_consent(),
+                        );
 
-            // Act
-            let without_row = page_bids_bid_request(&ec_id, false).await;
-            let with_row = page_bids_bid_request(&ec_id, true).await;
+                        let sent = identity_bid_request(
+                            &settings,
+                            path,
+                            Some(&graph),
+                            &mut context,
+                            false,
+                        )
+                        .await;
 
-            // Assert
-            assert_no_ec_identity(&without_row, &ec_id, "page-bids");
-            assert_ec_identity(&with_row, &ec_id, "page-bids");
+                        if enabled == Some(true) {
+                            assert_ec_identity(&sent, &ec_id, &case);
+                        } else {
+                            assert_no_ec_identity(&sent, &ec_id, &case);
+                            let eids = serde_json::json!([
+                                {"source": "stored.example.com", "uids": [{"id": "stored-uid", "atype": 1}]},
+                                {"source": "browser.example.com", "uids": [{"id": "browser-uid", "atype": 1}]}
+                            ]);
+                            assert_eq!(
+                                sent["user"]["eids"], eids,
+                                "{case} should still send the stored and browser EIDs"
+                            );
+                            if profile == "aps" {
+                                assert_eq!(
+                                    sent["user"]["ext"]["eids"], eids,
+                                    "{case} should preserve the APS EID extension"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         #[tokio::test]
-        async fn initial_navigation_sends_user_id_only_for_a_cookie_ec_with_a_row() {
-            // Arrange
-            let ec_id = format!("{}.navrw1", "a".repeat(64));
+        async fn navigation_bidder_ec_opt_in_keeps_row_and_consent_checks() {
+            let ec_id = format!("{}.navctl", "a".repeat(64));
+            let empty = graph_for(&ec_id, false).await;
+            let live = graph_for(&ec_id, true).await;
+            let withdrawn = graph_for(&ec_id, false).await;
+            withdrawn
+                .create(&ec_id, &crate::ec::kv_types::KvEntry::tombstone(1000))
+                .await
+                .expect("should seed the prior withdrawal");
+            let settings = bidder_identity_settings("standard", Some(true));
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for (graph, granted, expected, control) in [
+                    (Some(&empty), true, false, "missing row"),
+                    (Some(&withdrawn), true, false, "withdrawal tombstone"),
+                    (Some(&live), false, false, "Purpose 4 refused"),
+                    (None, true, true, "no store"),
+                ] {
+                    let consent = if granted {
+                        crate::test_support::tests::purpose_one_and_four_consent()
+                    } else {
+                        crate::test_support::tests::purpose_one_only_consent()
+                    };
+                    let mut context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+                    let case = format!("{path}, {control}");
 
-            // Act
-            let without_row = navigation_bid_request(&ec_id, false).await;
-            let with_row = navigation_bid_request(&ec_id, true).await;
+                    let sent =
+                        identity_bid_request(&settings, path, graph, &mut context, false).await;
 
-            // Assert
-            assert_no_ec_identity(&without_row, &ec_id, "navigation");
-            assert_ec_identity(&with_row, &ec_id, "navigation");
+                    if expected {
+                        assert_ec_identity(&sent, &ec_id, &case);
+                    } else {
+                        assert_no_ec_identity(&sent, &ec_id, &case);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn page_bids_traced_request_applies_bidder_ec_opt_in_after_reading_row() {
+            let ec_id = format!("{}.pbtrc1", "a".repeat(64));
+            let live = graph_for(&ec_id, true).await;
+            let empty = graph_for(&ec_id, false).await;
+            for (enabled, graph, expected, case) in [
+                (false, &live, false, "traced page-bids opted out"),
+                (true, &live, true, "traced page-bids opted in"),
+                (true, &empty, false, "traced page-bids without a row"),
+            ] {
+                let settings = bidder_identity_settings("standard", Some(enabled));
+                let mut context = cookie_ec_context(&ec_id);
+
+                let sent = identity_bid_request(
+                    &settings,
+                    PAGE_BIDS_ARTICLE_PATH,
+                    Some(graph),
+                    &mut context,
+                    true,
+                )
+                .await;
+
+                if expected {
+                    assert_ec_identity(&sent, &ec_id, case);
+                } else {
+                    assert_no_ec_identity(&sent, &ec_id, case);
+                }
+            }
         }
 
         #[tokio::test]

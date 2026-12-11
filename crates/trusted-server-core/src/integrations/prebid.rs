@@ -7607,6 +7607,26 @@ external_bundle_sri = "sha384-AAAA"
     }
 
     #[test]
+    fn legacy_prebid_serializes_ec_only_when_selected_by_auction() {
+        let mut request = create_test_auction_request();
+        let ec_id = "example-ec";
+        for enabled in [false, true] {
+            request.user = crate::auction::types::UserInfo::for_auction(
+                Some(ec_id),
+                crate::test_support::tests::purpose_one_and_four_consent(),
+                enabled,
+            );
+            let body = serde_json::to_value(call_to_openrtb(base_config(), &request))
+                .expect("should serialize legacy Prebid auction");
+            assert_eq!(
+                body["user"].get("id"),
+                enabled.then(|| serde_json::json!(ec_id)).as_ref(),
+                "should serialize the EC only when selected by the auction"
+            );
+        }
+    }
+
+    #[test]
     fn to_openrtb_omits_eids_when_none() {
         let provider = PrebidAuctionProvider::new(base_config());
         let auction_request = create_test_auction_request();
