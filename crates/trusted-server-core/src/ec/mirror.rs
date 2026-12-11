@@ -384,11 +384,9 @@ mod tests {
             "bidstream_enabled": bidstream, "mirror_enabled": mirror
         }))
         .expect("should build partner");
-        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
-        registry.providers = crate::ec::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(json!({"id":"p","kind":"example","sources":["ids.example.com"],"tcf_vendor_id":null})).expect("should configure the owner")
-        ]);
-        registry
+        PartnerRegistry::from_config(&[partner])
+            .expect("should build registry")
+            .with_stored_owner("p", &["ids.example.com"], None)
     }
 
     fn uid(id: &str, expiry: Expiry) -> KvUid {
@@ -499,10 +497,9 @@ mod tests {
             "uid_lifetime_days": 365
         }))
         .expect("should build partner");
-        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
-        registry.providers = crate::ec::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(json!({"id":"p","kind":"example","sources":["ids.example.com"],"tcf_vendor_id":null})).expect("should configure the owner")
-        ]);
+        let registry = PartnerRegistry::from_config(&[partner])
+            .expect("should build registry")
+            .with_stored_owner("p", &["ids.example.com"], None);
         let day_start = 1_767_225_600;
         let now = UnixSeconds::new(day_start + 13 * 60 * 60);
         let far = now.saturating_add_secs(400 * SECONDS_PER_DAY);

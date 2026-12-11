@@ -29805,7 +29805,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     let graph = app.identity_graph().expect("should have shared graph");
                     let ec_id = format!("{}.mirr01", "a".repeat(64));
                     let uid = "11111111-1111-4111-8111-111111111111";
-                    let mut row = crate::ec::kv_types::KvEntry::tombstone(1000);
+                    let now = crate::ec::current_timestamp();
+                    let mut row = crate::ec::kv_types::KvEntry::tombstone(now);
                     row.consent.ok = true;
                     row.ids.insert(
                         "ids.example.com".to_owned(),
@@ -29819,10 +29820,14 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                                         .expect("should build agent type"),
                                     None,
                                     Some(crate::ec::eid_types::ProviderId::new("example-provider")),
-                                    crate::ec::eid_types::Expiry::Never,
+                                    crate::ec::eid_types::Expiry::At(
+                                        crate::ec::eid_types::UnixSeconds::new(
+                                            now + crate::ec::eid_types::MAX_EXPIRY_SECS,
+                                        ),
+                                    ),
                                 )],
                             )],
-                            crate::ec::eid_types::UnixSeconds::new(1000),
+                            crate::ec::eid_types::UnixSeconds::new(now),
                         )
                         .expect("should build live provider record"),
                     );

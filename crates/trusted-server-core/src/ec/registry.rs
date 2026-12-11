@@ -16,7 +16,7 @@ use crate::consent::{ConsentContext, tcf_vendor_consent_denied};
 use crate::ec::provider_defaults::KIND_DEFAULTS;
 use crate::error::TrustedServerError;
 use crate::redacted::Redacted;
-use crate::settings::{Ec, EcPartner, IdentityProviderConfig, UidLifetimeDays};
+use crate::settings::{Ec, EcPartner, UidLifetimeDays};
 
 use super::eid_types::{ProviderId, UnixSeconds};
 use super::kv_types::{KvEntry, KvUid};
@@ -80,8 +80,8 @@ pub struct PartnerConfig {
     /// unique per exact source; `SharedID` aliases can have distinct owners.
     owner_provider_id: Option<ProviderId>,
     /// TCF vendor IDs of the configured providers, enabled or disabled, that
-    /// claim this source. Ownerless UIDs leave the server only while every
-    /// one of these vendors has consent; owned UIDs use their recorded owner.
+    /// claim this source. Its UIDs, owned or not, leave the server only while
+    /// every one of these vendors has consent.
     pub owner_tcf_vendor_ids: Vec<NonZeroU16>,
     /// Whether a configured provider, enabled or disabled, excludes this
     /// source where GDPR applies. Its UIDs then never leave the server for a
@@ -101,9 +101,10 @@ impl PartnerConfig {
     /// The configured `uid_lifetime_days` wins. Without one, a stable source
     /// keeps its UIDs for [`UidLifetimeDays::STABLE`]: a source marked with
     /// [`PartnerRegistry::mark_stable_uids`], or a pull-sync partner's source
-    /// that no enabled provider owns. A pull-sync UID carries no expiry,
-    /// since pull sync fills a missing UID and never refreshes one. `None`
-    /// means the provider's stated expiry applies, up to the 30-day default.
+    /// that no enabled provider owns. A pull-sync UID states no expiry, so it
+    /// is kept for this lifetime and pulled again after it. `None` means the
+    /// provider's stated expiry applies, up to the 30-day default, which also
+    /// bounds a UID with no stated expiry.
     #[must_use]
     pub fn uid_lifetime(&self) -> Option<Duration> {
         let stable = self.stable_uids || (self.runs_pull_sync && self.owner_provider_id.is_none());
@@ -141,7 +142,7 @@ impl PartnerConfig {
 /// Duplicate disabled IDs retain all matching vendor gates instead of
 /// overwriting the enabled instance's policy.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ConfiguredProviders(HashMap<ProviderId, Vec<ConfiguredOwner>>);
+struct ConfiguredProviders(HashMap<ProviderId, Vec<ConfiguredOwner>>);
 
 #[derive(Debug, Clone)]
 struct ConfiguredOwner {
@@ -150,78 +151,84 @@ struct ConfiguredOwner {
 }
 
 impl ConfiguredProviders {
-    pub(crate) fn new(providers: &[IdentityProviderConfig]) -> Self {
-        let mut owners: HashMap<ProviderId, Vec<ConfiguredOwner>> = HashMap::new();
-        for provider in providers {
-            owners
-                .entry(ProviderId::new(&provider.id))
-                .or_default()
-                .push(ConfiguredOwner {
-                    sources: provider
-                        .sources
-                        .iter()
-                        .filter_map(|source| normalize_partner_source_domain(source).ok())
-                        .collect(),
-                    vendor: provider.tcf_vendor_id,
-                });
+    /// Builds the owners of `ec`: its identity providers, and the
+    /// generated pull-sync provider of every partner with a
+    /// `pull_sync_url`.
+    ///
+    /// A pull-sync owner stays configured while pull sync is turned off, as
+    /// a disabled provider does, so its stored UIDs are withheld and pruned
+    /// only once the partner or its URL is removed. Its ID keeps the
+    /// partner's configured spelling, which pull sync writes, while its
+    /// source is normalized like a row key.
+    fn for_ec(ec: &Ec) -> Self {
+        let mut configured = Self::default();
+        for provider in &ec.identity_providers {
+            configured.insert(
+                ProviderId::new(&provider.id),
+                provider.sources.iter().map(String::as_str),
+                provider.tcf_vendor_id,
+            );
         }
-        Self(owners)
-    }
-
-    /// Includes the built-in owners synthesized from configured pull-sync partners.
-    pub(crate) fn for_ec(ec: &Ec) -> Self {
-        let mut configured = Self::new(&ec.identity_providers);
         for partner in ec
             .partners
             .iter()
-            .filter(|partner| partner.runs_pull_sync())
+            .filter(|partner| partner.pull_sync_url.is_some())
         {
-            let Ok(source) = normalize_partner_source_domain(&partner.source_domain) else {
-                continue;
-            };
-            configured
-                .0
-                .entry(ProviderId::new(&pull_sync_provider_id(
-                    &partner.source_domain,
-                )))
-                .or_default()
-                .push(ConfiguredOwner {
-                    sources: HashSet::from([source]),
-                    vendor: None,
-                });
+            configured.insert(
+                ProviderId::new(&pull_sync_provider_id(&partner.source_domain)),
+                [partner.source_domain.as_str()],
+                None,
+            );
         }
         configured
     }
 
-    /// Whether `uid`'s recorded owner is still configured for `source`.
-    ///
-    /// An ownerless UID has no owner to check.
-    pub(crate) fn contains_uid(&self, source: &str, uid: &KvUid) -> bool {
-        uid.owner().is_none_or(|owner| {
-            self.0.get(owner).is_some_and(|policies| {
-                policies
-                    .iter()
-                    .any(|policy| Self::claims(&policy.sources, source))
-            })
-        })
+    fn insert<'s>(
+        &mut self,
+        owner: ProviderId,
+        sources: impl IntoIterator<Item = &'s str>,
+        vendor: Option<NonZeroU16>,
+    ) {
+        self.0.entry(owner).or_default().push(ConfiguredOwner {
+            sources: sources
+                .into_iter()
+                .filter_map(|source| normalize_partner_source_domain(source).ok())
+                .collect(),
+            vendor,
+        });
     }
 
+    /// Configured instances of `owner` that claim `source`.
+    fn claiming<'a>(
+        &'a self,
+        owner: &ProviderId,
+        source: &'a str,
+    ) -> impl Iterator<Item = &'a ConfiguredOwner> {
+        self.0
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .filter(move |policy| Self::claims(&policy.sources, source))
+    }
+
+    /// Whether `uid` may stay stored for `source`: it has no recorded owner,
+    /// or a configured instance of its owner still claims `source`.
+    fn contains_uid(&self, source: &str, uid: &KvUid) -> bool {
+        uid.owner()
+            .is_none_or(|owner| self.claiming(owner, source).next().is_some())
+    }
+
+    /// Whether `uid` may leave the server for `source`: it may stay stored,
+    /// and every configured instance of its owner that claims `source` has
+    /// its TCF vendor's consent.
     fn allows(&self, source: &str, uid: &KvUid, consent: &ConsentContext) -> bool {
-        let Some(owner) = uid.owner() else {
-            return true;
-        };
-        let Some(policies) = self.0.get(owner) else {
-            return false;
-        };
-        let mut matching = policies
-            .iter()
-            .filter(|policy| Self::claims(&policy.sources, source))
-            .peekable();
-        matching.peek().is_some()
-            && matching.all(|policy| {
-                policy
-                    .vendor
-                    .is_none_or(|vendor| !tcf_vendor_consent_denied(consent, vendor))
+        self.contains_uid(source, uid)
+            && uid.owner().is_none_or(|owner| {
+                self.claiming(owner, source).all(|policy| {
+                    policy
+                        .vendor
+                        .is_none_or(|vendor| !tcf_vendor_consent_denied(consent, vendor))
+                })
             })
     }
 
@@ -244,7 +251,8 @@ pub struct PartnerRegistry {
     by_api_key_hash: HashMap<String, String>,
     /// Normalized source domains in `[[ec.partners]]` order.
     order: Vec<String>,
-    pub(crate) providers: ConfiguredProviders,
+    /// Every configured provider owner, disabled ones included.
+    providers: ConfiguredProviders,
 }
 
 impl PartnerRegistry {
@@ -529,6 +537,13 @@ impl PartnerRegistry {
         }
     }
 
+    /// Whether `uid` may stay stored for `source`: it has no recorded owner,
+    /// or a configured provider, enabled or disabled, with that ID still
+    /// claims `source`.
+    pub(crate) fn uid_owner_configured(&self, source: &str, uid: &KvUid) -> bool {
+        self.providers.contains_uid(source, uid)
+    }
+
     /// Whether a stored UID's recorded owner is still configured for its
     /// source and permits egress.
     ///
@@ -536,7 +551,26 @@ impl PartnerRegistry {
     /// applies first: an owned UID must also pass its own owner's configured
     /// claim and TCF vendor consent. Ownerless legacy UIDs pass here.
     pub(crate) fn uid_allowed(&self, source: &str, uid: &KvUid, consent: &ConsentContext) -> bool {
-        uid.owner().is_none() || self.providers.allows(source, uid, consent)
+        self.providers.allows(source, uid, consent)
+    }
+
+    /// Configures `owner` as a provider that claims `sources` and gates them
+    /// behind `tcf_vendor_id`, without marking the sources provider-owned,
+    /// as a disabled provider does.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_stored_owner(
+        mut self,
+        owner: &str,
+        sources: &[&str],
+        tcf_vendor_id: Option<u16>,
+    ) -> Self {
+        self.providers.insert(
+            ProviderId::new(owner),
+            sources.iter().copied(),
+            tcf_vendor_id.and_then(NonZeroU16::new),
+        );
+        self
     }
 
     /// Looks up a partner by canonical source domain.
@@ -607,8 +641,9 @@ impl PartnerRegistry {
         }
     }
 
-    /// Adds a disabled provider's TCF vendor ID to the source gate for
-    /// ownerless UIDs. Owned UIDs use their recorded owner's configured gate.
+    /// Adds a disabled provider's TCF vendor ID to the gate for `source`, even
+    /// when an enabled provider now owns it, so egress still checks that
+    /// vendor's consent for the UIDs the disabled provider stored.
     fn keep_vendor_gate(&mut self, source: &str, tcf_vendor_id: Option<NonZeroU16>) {
         let Ok(normalized) = normalize_partner_source_domain(source) else {
             return;

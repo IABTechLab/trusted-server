@@ -2117,19 +2117,9 @@ mod tests {
         if preload {
             ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
         }
-        let mut registry = PartnerRegistry::from_config(&[make_partner("pubcid.org")])
-            .expect("should build registry");
-        registry.providers =
-            crate::ec::registry::ConfiguredProviders::new(&[serde_json::from_value(
-                serde_json::json!({
-                    "id": "sharedid",
-                    "kind": "sharedid",
-                    "enabled": false,
-                    "sources": ["pubcid.org"],
-                    "tcf_vendor_id": null
-                }),
-            )
-            .expect("should configure the stored UID owner")]);
+        let registry = PartnerRegistry::from_config(&[make_partner("pubcid.org")])
+            .expect("should build registry")
+            .with_stored_owner("sharedid", &["pubcid.org"], None);
         let mut response = empty_response();
 
         ec_finalize_response(
@@ -3265,10 +3255,13 @@ mod tests {
             crate::ec::eid_types::ProviderId::new("example-provider"),
             owner_vendor,
         );
-        registry.providers = crate::ec::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider","kind":"example","sources":["ids.example.com"],"tcf_vendor_id":owner_vendor})).expect("should configure fixture owner"),
-            serde_json::from_value(serde_json::json!({"id":"pull-sync:ids.example.com","kind":"pull-sync","sources":["ids.example.com"]})).expect("should configure pull-sync fixture owner"),
-        ]);
+        let registry = registry
+            .with_stored_owner(
+                "example-provider",
+                &["ids.example.com"],
+                owner_vendor.map(NonZeroU16::get),
+            )
+            .with_stored_owner("pull-sync:ids.example.com", &["ids.example.com"], None);
         let mut response = empty_response();
 
         let decision = ec_finalize_response(
@@ -4173,10 +4166,9 @@ mod tests {
             crate::ec::eid_types::ProviderId::new("example-provider"),
             NonZeroU16::new(9999),
         );
-        registry.providers = crate::ec::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider","kind":"example","sources":["a.example.com"],"tcf_vendor_id":1111})).expect("should configure allowed source"),
-            serde_json::from_value(serde_json::json!({"id":"example-provider","kind":"example","enabled":false,"sources":["b.example.com"],"tcf_vendor_id":9999})).expect("should configure denied source"),
-        ]);
+        let registry = registry
+            .with_stored_owner("example-provider", &["a.example.com"], Some(1111))
+            .with_stored_owner("example-provider", &["b.example.com"], Some(9999));
         let mut response = empty_response();
 
         ec_finalize_response(

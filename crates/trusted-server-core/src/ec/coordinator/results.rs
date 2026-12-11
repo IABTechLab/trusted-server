@@ -59,6 +59,8 @@ pub enum SkipReason {
     Consent,
     /// None of its sources is due.
     NotDue,
+    /// A retry deadline after a miss or failure has not lapsed.
+    RetryPending,
     /// Every due source needs a hashed email, and none was available: no
     /// `[ec.hashed_email]` endpoint is configured, the provider does not
     /// enable the capability, or the status call gave no usable value.
@@ -114,7 +116,8 @@ pub enum LookupStatus {
 }
 
 impl LookupStatus {
-    /// Default retry action for a lookup or generated result.
+    /// Default retry action for a lookup or generated result; skipped
+    /// providers never establish or renew retry memory.
     pub(crate) fn retry_action(self) -> RetryAction {
         match self {
             Self::NoMatch => RetryAction::NoMatch,
@@ -143,6 +146,7 @@ impl LookupStatus {
             Self::Skipped(SkipReason::NoRow) => "skipped_no_row",
             Self::Skipped(SkipReason::Consent) => "skipped_consent",
             Self::Skipped(SkipReason::NotDue) => "skipped_not_due",
+            Self::Skipped(SkipReason::RetryPending) => "skipped_retry_after",
             Self::Skipped(SkipReason::Input) => "skipped_input",
             Self::Skipped(SkipReason::RateLimited) => "skipped_rate_limited",
             Self::Skipped(SkipReason::Region) => "skipped_region",
@@ -200,10 +204,11 @@ pub struct ProviderLookup {
     pub provider: ProviderId,
     /// What happened.
     pub status: LookupStatus,
-    /// Retry scheduling, independent of IDs found in the provider's cookies.
+    /// What this result does to the provider's retry deadline.
     ///
-    /// A cookie ID can be kept while another source's lookup fails. Filtering
-    /// those IDs later must not change the lookup's retry interval.
+    /// Kept apart from `status`: a cookie ID can be kept while another
+    /// source's lookup fails, and filtering those IDs later must not change
+    /// the lookup's retry interval.
     pub retry: RetryAction,
     /// Validated entries per returned source; empty unless `Found`.
     pub entries: Vec<(SourceDomain, Vec<KvEid>)>,

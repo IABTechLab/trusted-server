@@ -194,7 +194,10 @@ mod tests {
     use crate::ec::coordinator::results::{
         DropCounts, LookupStatus, OptOutMemory, ProviderLookup, RetryAction, SkipReason,
     };
-    use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
+    use crate::ec::eid_types::{
+        AgentType, EidFields, Expiry, MAX_EXPIRY_SECS, ProviderId, SourceDomain, UidValue,
+        UnixSeconds,
+    };
     use crate::ec::kv_backend::test_support::{
         ConflictInjectingEcKv, FailingEcKv, InMemoryEcKv, WriteFailingEcKv,
     };
@@ -256,25 +259,25 @@ mod tests {
             ),
             "should mark the provider source as owned"
         );
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ids.example.com"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
-        ]);
+        registry = registry.with_stored_owner("example-provider", &["ids.example.com"], None);
         registry
     }
 
     fn live_entry() -> KvEntry {
-        let mut entry = KvEntry::tombstone(current_timestamp());
+        let mut entry = KvEntry::tombstone(1000);
         entry.consent.ok = true;
         entry
     }
 
+    /// A lookup that found `id`, stored as validation stores a UID with no
+    /// stated expiry.
     fn found(ec_id: &str, id: &str) -> LookupResults {
         let uid = KvUid::new(
             UidValue::try_from(id).expect("should build uid"),
             AgentType::try_from(1).expect("should build atype"),
             None,
             Some(ProviderId::new("example-provider")),
-            Expiry::Never,
+            Expiry::At(UnixSeconds::new(current_timestamp() + MAX_EXPIRY_SECS)),
         );
         LookupResults::new(
             ec_id,

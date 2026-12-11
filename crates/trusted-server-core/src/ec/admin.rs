@@ -37,14 +37,14 @@ use super::eids::{StoredRecordPolicy, stored_record_policy};
 use super::generation::is_valid_ec_id;
 use super::kv::KvIdentityGraph;
 use super::kv_backend::EcKvLookup;
-use super::kv_types::{KvEntry, KvMetadata};
+use super::kv_types::{KvEntry, KvMetadata, KvPartnerId};
 use super::log_id;
 use super::prebid_eids::{
     analyze_prebid_eids_cookie, collect_sharedid_update, dedupe_partner_updates, is_valid_eid_uid,
     partner_for_source,
 };
 use super::registry::PartnerRegistry;
-use super::sharedid::{SharedIdRequest, canonical_source, drop_opted_out_sharedid_updates};
+use super::sharedid::{SharedIdRequest, drop_opted_out_sharedid_updates};
 use crate::reserved_path::reaches_reserved_path;
 
 /// Route prefix shared by the cookie-based and explicit-ID lookup routes.
@@ -169,12 +169,10 @@ struct AdminEcLookupResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     entry: Option<JsonValue>,
     /// JSON parsing, schema deserialization, or validation failure detail.
+    /// A body that is not valid JSON is not shown, because its provider IDs
+    /// cannot be checked.
     #[serde(skip_serializing_if = "Option::is_none")]
     entry_error: Option<String>,
-    /// Reserved raw-body field. Opaque bodies are omitted because their
-    /// provider IDs cannot be checked.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    raw_body: Option<String>,
     /// The stored KV metadata JSON, when present and parseable.
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<JsonValue>,
@@ -342,7 +340,6 @@ fn build_lookup_response(
         tombstone: None,
         entry: None,
         entry_error: None,
-        raw_body: None,
         metadata: None,
         metadata_error: None,
         auction: None,
@@ -431,12 +428,17 @@ fn add_iso_timestamp_companions(entry_json: &mut JsonValue) {
     }
 }
 
-/// Filters the schema's UID-bearing records while preserving other diagnostics.
+/// Filters the schema's UID-bearing records as the identity graph does
+/// ([`KvPartnerId::apply_provider_policy`]), then drops expired UIDs, while
+/// preserving other diagnostics.
 fn sanitize_diagnostic_ids(value: &mut JsonValue, registry: &PartnerRegistry) {
-    let created = value
-        .get("created")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(0);
+    let created = UnixSeconds::new(
+        value
+            .get("created")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+    );
+    let now = UnixSeconds::new(current_timestamp());
     let Some(object) = value.as_object_mut() else {
         *value = JsonValue::Null;
         return;
@@ -446,19 +448,14 @@ fn sanitize_diagnostic_ids(value: &mut JsonValue, registry: &PartnerRegistry) {
         return;
     };
     ids.retain(|source, raw| {
-        let Ok(record) = serde_json::from_value::<super::kv_types::KvPartnerId>(raw.clone()) else {
+        let Ok(mut record) = serde_json::from_value::<KvPartnerId>(raw.clone()) else {
             return false;
         };
         if !record.is_provider_written() {
             return true;
         }
-        let mut entry = KvEntry::tombstone(created);
-        entry.ids.insert(source.clone(), record);
-        entry.prune_unconfigured_owners(&registry.providers);
-        let Some(record) = entry.ids.get_mut(source) else {
-            return false;
-        };
-        record.prune_expired(UnixSeconds::new(current_timestamp()));
+        record.apply_provider_policy(source, registry, created);
+        record.prune_expired(now);
         if record.uid.is_empty() {
             return false;
         }
@@ -513,38 +510,43 @@ fn iso_timestamp(unix_seconds: u64) -> Option<String> {
 ///
 /// Vendor consent belongs to the visitor's request, which this diagnostic
 /// does not have, so no source is withheld for it here.
-fn build_auction_view(registry: &PartnerRegistry, entry: &KvEntry) -> AuctionEidsView {
+fn build_auction_view(registry: &PartnerRegistry, stored: &KvEntry) -> AuctionEidsView {
     let now = UnixSeconds::new(current_timestamp());
+    // The live auction reads the row through the identity graph, which
+    // applies the provider policy first.
+    let mut entry = stored.clone();
+    entry.apply_provider_policy(registry);
     let eids: Vec<Eid> = entry
         .live_eids(registry, &ConsentContext::default(), now)
         .map(Eid::from)
         .collect();
 
     let mut skipped = Vec::new();
-    for (source_domain, partner_uid) in &entry.ids {
-        let reason = if partner_uid.has_live_uid(now) {
-            match registry.get(source_domain) {
-                None => "not_in_registry",
-                Some(partner) if !partner.bidstream_enabled => "bidstream_disabled",
-                Some(_) => {
-                    match stored_record_policy(source_domain, partner_uid, entry, registry, now) {
-                        StoredRecordPolicy::Eligible
-                            if eids
-                                .iter()
-                                .all(|eid| eid.source != canonical_source(source_domain)) =>
-                        {
-                            "provider_policy"
+    for (source_domain, stored_uid) in &stored.ids {
+        let reason = match entry.ids.get(source_domain) {
+            None if stored_uid.is_provider_written() => "provider_policy",
+            None => "empty_uid",
+            Some(partner_uid) if partner_uid.has_live_uid(now) => {
+                match registry.get(source_domain) {
+                    None => "not_in_registry",
+                    Some(partner) if !partner.bidstream_enabled => "bidstream_disabled",
+                    Some(_) => {
+                        match stored_record_policy(
+                            source_domain,
+                            partner_uid,
+                            &entry,
+                            registry,
+                            now,
+                        ) {
+                            StoredRecordPolicy::Eligible => continue,
+                            StoredRecordPolicy::ProviderOptedOut => "provider_opted_out",
+                            StoredRecordPolicy::ExpiredLegacy => "expired",
                         }
-                        StoredRecordPolicy::Eligible => continue,
-                        StoredRecordPolicy::ProviderOptedOut => "provider_opted_out",
-                        StoredRecordPolicy::ExpiredLegacy => "expired",
                     }
                 }
             }
-        } else if partner_uid.is_provider_written() {
-            "expired"
-        } else {
-            "empty_uid"
+            Some(partner_uid) if partner_uid.is_provider_written() => "expired",
+            Some(_) => "empty_uid",
         };
         skipped.push(SkippedPartnerId {
             source_domain: source_domain.clone(),
@@ -1678,14 +1680,16 @@ mod tests {
 
     #[test]
     fn auction_view_matches_live_auction_for_provider_records() {
-        let mut registry = PartnerRegistry::from_config(&[
+        let registry = PartnerRegistry::from_config(&[
             make_test_partner("expired.example", true),
             make_test_partner("live.example", true),
         ])
-        .expect("should build registry");
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["expired.example","live.example"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
-        ]);
+        .expect("should build registry")
+        .with_stored_owner(
+            "example-provider",
+            &["expired.example", "live.example"],
+            None,
+        );
         let provider_record = |id: &str, expiry: Expiry| {
             let uid = KvUid::new(
                 UidValue::try_from(id).expect("should build uid"),
@@ -1700,7 +1704,7 @@ mod tests {
             )
             .expect("should build record")
         };
-        let mut entry = KvEntry::tombstone(1);
+        let mut entry = KvEntry::tombstone(current_timestamp());
         entry.consent.ok = true;
         entry.ids.insert(
             "expired.example".to_owned(),
@@ -1753,7 +1757,7 @@ mod tests {
         ];
         let registry = PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
             .expect("should build registry");
-        let mut entry = KvEntry::minimal("legacy.example.com", "legacy", 1);
+        let mut entry = KvEntry::minimal("legacy.example.com", "legacy", current_timestamp());
         let uid = KvUid::new(
             UidValue::try_from("live").expect("should build UID"),
             AgentType::try_from(1).expect("should build agent type"),
@@ -1792,20 +1796,9 @@ mod tests {
     }
 
     fn provider_auction_view(owner: &str) -> AuctionEidsView {
-        let mut registry =
-            PartnerRegistry::from_config(&[make_test_partner("ids.example.com", true)])
-                .expect("should build registry");
-        registry.providers =
-            super::super::registry::ConfiguredProviders::new(&[serde_json::from_value(
-                serde_json::json!({
-                    "id": "example-provider",
-                    "kind": "example",
-                    "enabled": false,
-                    "sources": ["ids.example.com"],
-                    "tcf_vendor_id": null
-                }),
-            )
-            .expect("should configure the stored UID owner")]);
+        let registry = PartnerRegistry::from_config(&[make_test_partner("ids.example.com", true)])
+            .expect("should build registry")
+            .with_stored_owner("example-provider", &["ids.example.com"], None);
         let uid = KvUid::new(
             UidValue::try_from("example-uid").expect("should build UID"),
             AgentType::try_from(1).expect("should build agent type"),
@@ -1827,8 +1820,10 @@ mod tests {
 
     #[test]
     fn auction_view_reports_removed_provider_owner() {
+        // Arrange and act
         let view = provider_auction_view("removed-provider");
 
+        // Assert
         assert!(
             view.eids.is_empty(),
             "should withhold the removed owner's UID"
@@ -1865,8 +1860,10 @@ mod tests {
             "should keep the UID"
         );
     }
+
     #[tokio::test(flavor = "current_thread")]
     async fn admin_raw_export_does_not_serve_an_unconfigured_provider_uid() {
+        // Arrange
         let ec_id = test_ec_id();
         let mut body = serde_json::to_value(sample_entry()).expect("should encode row");
         body["ids"]["bidstream.example"]["uid"] = serde_json::json!("orphan-provider-uid");
@@ -1874,6 +1871,8 @@ mod tests {
             "id":"orphan-provider-uid", "atype":1, "owner":"removed-provider"
         }]}]);
         let kv = kv_with_raw_body(&ec_id, &body.to_string()).await;
+
+        // Act
         let response = handle_admin_ec_lookup(
             Some(&kv),
             &test_registry(),
@@ -1881,6 +1880,8 @@ mod tests {
         )
         .await
         .expect("should handle diagnostic lookup");
+
+        // Assert
         assert!(
             !response_json(response)
                 .to_string()
@@ -1891,8 +1892,11 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn malformed_raw_export_does_not_repeat_unfilterable_uid_bytes() {
+        // Arrange
         let ec_id = test_ec_id();
         let kv = kv_with_raw_body(&ec_id, "orphan-provider-uid").await;
+
+        // Act
         let response = handle_admin_ec_lookup(
             Some(&kv),
             &test_registry(),
@@ -1900,14 +1904,60 @@ mod tests {
         )
         .await
         .expect("should handle corrupt diagnostic lookup");
+
+        // Assert
         let body = response_json(response);
         assert!(
-            body.get("raw_body").is_none(),
+            !body.to_string().contains("orphan-provider-uid"),
             "should omit opaque bytes whose owner cannot be checked"
         );
         assert!(
             body.get("entry_error").is_some(),
             "should preserve the diagnostic error"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auction_preview_bounds_a_legacy_owned_uid_like_the_live_read() {
+        // Arrange: a row from 2025 holds a UID its owner stored with no expiry.
+        let ec_id = test_ec_id();
+        let mut body = serde_json::to_value(sample_entry()).expect("should encode row");
+        body["ids"]["bidstream.example"] = serde_json::json!({
+            "uid": "legacy-provider-uid",
+            "eids": [{"uids": [
+                {"id": "legacy-provider-uid", "atype": 1, "owner": "example-provider"}
+            ]}]
+        });
+        let kv = kv_with_raw_body(&ec_id, &body.to_string()).await;
+        let registry =
+            test_registry().with_stored_owner("example-provider", &["bidstream.example"], None);
+
+        // Act
+        let response = handle_admin_ec_lookup(
+            Some(&kv),
+            &registry,
+            &get_request(&format!("/_ts/admin/ec/{ec_id}")),
+        )
+        .await
+        .expect("should handle diagnostic lookup");
+
+        // Assert
+        let json = response_json(response);
+        assert!(
+            !json["auction"]["eids"]
+                .to_string()
+                .contains("legacy-provider-uid"),
+            "should not preview a UID whose 30-day bound from row creation has passed"
+        );
+        assert!(
+            json["auction"]["skipped"]
+                .as_array()
+                .expect("should list skipped IDs")
+                .contains(&serde_json::json!({
+                    "source_domain": "bidstream.example",
+                    "reason": "expired"
+                })),
+            "should explain that the legacy UID expired"
         );
     }
 }

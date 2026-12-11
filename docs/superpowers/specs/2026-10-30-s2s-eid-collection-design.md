@@ -329,8 +329,8 @@ permit, and the navigation's own write is unchanged. The `/auction` request's
 - Once a UID expires its source is due like any source without a live UID,
   and its refresh state is still passed to the provider, so a refresh can
   still run: a vendor refresh token may outlive the UID (UID2's does). A
-  failing refresh waits for its persisted five-minute retry deadline before
-  retrying on later navigations; the optional `rate_limit_per_hour` also applies, and the
+  failing refresh keeps the state and is retried on later navigations;
+  only the provider's `rate_limit_per_hour` bounds the retries, and the
   state is dropped when the expired UID is pruned on the next write.
 - A refresh reply may report an opt-out (`LookupOutcome::OptedOut`). It is
   handled like a cookie opt-out: the provider's sources are cleared from the
@@ -1342,21 +1342,34 @@ unaffected.
 > replaces a provider's relative `exp` and the 30-day bound on it. See the
 > [stable UID lifetime design](2026-12-03-stable-uid-lifetime-design.md).
 
+> **Update (2026-12-10, #1548):** Every provider UID now gets an `exp`, which
+> narrows D7 to browser and batch IDs. A UID with no stated expiry is kept for
+> its source's UID lifetime, or 30 days without one. An owned UID that an older
+> build stored without `exp` expires at the row's `created` plus the same
+> lifetime; `created` never moves, so reading the row again never extends it.
+
 A stored UID's recorded owner must remain configured for its source, and that
 owner's vendor consent must allow egress, in addition to the source's aggregate
-vendor gates (§8.6). A generated pull-sync provider is always configured for its
-own source. Disabled owners retain their gate;
+vendor gates (§8.6). A partner's generated pull-sync provider,
+`pull-sync:<source_domain>` in the partner's configured spelling, is configured
+for the partner's source while the partner keeps a `pull_sync_url`, whether or
+not `pull_sync_enabled` is set, so turning pull sync off behaves like disabling
+a provider. Its UIDs are withheld and pruned once the partner or its URL is
+removed. Disabled owners retain their gate;
 duplicate disabled IDs retain every applicable vendor gate. Removed or renamed
 owners are withheld immediately and pruned on the next successful row write,
-including batch, pull-sync enrichment and cluster-cache writes. Scheduling,
+including batch and cluster-cache writes. Scheduling,
 generation and cookie comparisons use ownership so an old UID or refresh state
 cannot block or satisfy a new owner.
 
 The shared EID view covers bidder `user.eids`, publisher HTML auctions,
 `x-ts-eids`, identify and the admin auction preview. Admin raw UID fields are
 filtered too; unparseable row bodies are omitted. Pull-sync requests carry the
-EC ID rather than stored provider UIDs. The mirror uses the same view, so it
-needs this policy for rebuilding and retained cookie fallback.
+EC ID rather than stored provider UIDs. The identity graph applies the owner and
+lifetime policy to every row it reads and writes, so the mirror is rebuilt from
+a row whose removed owners are already pruned. Checking each UID's owner in the
+mirror builder itself, and in the retained-cookie fallback that keeps a carried
+mirror without rebuilding it, is left to #1716.
 
 ### 8.3 Merge into the row
 
@@ -1368,20 +1381,23 @@ For each provider with a `Found` outcome and each source in its response:
 - `NoMatch` records one hour of per-provider retry memory in `retry_after`;
   failures (request-build, transport, HTTP and parse errors) and timeouts
   record five minutes. This includes an empty validated result classified as
-  `NoMatch`. Five minutes allows recovery from transient failures, while an
-  hour reduces repeated anonymous misses at the cost of slower discovery of
-  a newly available ID. Both collection phases persist this state. These
-  outcomes do not clear stored IDs themselves; existing expiry pruning and
-  the row-size cap still apply. A live deadline suppresses every source of that
-  provider, refreshes included; the provider becomes due again at expiry.
-  A successful lookup or generated result and fresh `OptedOut` clear its retry
-  state. Cookie-only updates preserve the deadline. When cookie IDs are kept
-  alongside another source's failed lookup, its miss or failure interval is
-  still recorded, even if those cookie IDs are later excluded. Skips neither
-  create nor renew it. Rows without the field default to empty state; older readers
-  ignore the field and discard it on rewrite, losing suppression on rollback.
-  #1488 is gated on #1547; the optional hourly rate limit remains unlimited
-  by default.
+  `NoMatch`, and a lookup whose IDs are all for sources GDPR excludes. Five
+  minutes allows recovery from transient failures, while an hour reduces
+  repeated anonymous misses at the cost of slower discovery of a newly
+  available ID. Both collection phases persist this state. These outcomes do
+  not clear stored IDs themselves. Retry memory, including stored deadlines,
+  is discarded before any UIDs are trimmed under the row-size cap; a full row
+  may therefore lose backoff, and a row already over the cap is not rewritten
+  for retry memory alone. Existing expiry pruning still applies. A live
+  deadline suppresses every source of that provider, refreshes included; the
+  provider becomes due again at expiry. A successful lookup or generated
+  result and a fresh `OptedOut` clear its retry state. Cookie-only updates
+  preserve the deadline. When cookie IDs are kept alongside another source's
+  failed lookup, its miss or failure interval is still recorded, even if
+  those cookie IDs are later excluded. Skips neither create nor renew it.
+  Rows without the field default to empty state; older readers ignore the
+  field and discard it on rewrite, losing suppression on rollback. The
+  optional hourly rate limit remains unlimited by default.
 - `OptedOut` (a cookie or a vendor server's reply) clears every source the
   provider claims. Only an opt-out a vendor server reports (outcome
   `opted_out`) is recorded in the row's `opt_outs` map for 30 days: a cookie
@@ -1840,7 +1856,7 @@ examples use placeholders.
 
 Per provider and navigation, one outcome: `found`, `no_match`, `timeout`,
 `http_error`, `transport_error`, `request_error`, `invalid_response`, `opted_out`, `skipped_no_row`, `skipped_consent`,
-`skipped_not_due`, `skipped_input`, `skipped_rate_limited`, `skipped_opted_out`,
+`skipped_not_due`, `skipped_retry_after`, `skipped_input`, `skipped_rate_limited`, `skipped_opted_out`,
 `destination_rejected`; plus the totals of UIDs kept and dropped. The page-load write emits no
 outcome label in PR A: a skipped write is logged with its error (a conflict,
 an existing row or a store error), and an update without a generation is

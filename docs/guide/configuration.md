@@ -1119,6 +1119,17 @@ EC ID, not a stored provider UID. Pruning accompanies writes and does not add a
 separate cleanup write. Unparseable admin row bodies are omitted because their
 UID ownership cannot be checked; parse errors remain available.
 
+A partner's pull sync owns its source while the `[[ec.partners]]` entry keeps a
+`pull_sync_url`, even with `pull_sync_enabled = false`: turning pull sync off
+behaves like disabling a provider. Removing the URL or the partner withholds
+the UIDs pull sync stored and prunes them on the next write. Every provider UID
+expires. One whose provider states no expiry, such as a pulled UID, is kept for
+its source's UID lifetime, or 30 days without one, and then looked up again. A
+provider UID that an older build stored without an expiry expires at its row's
+creation time plus that lifetime; reading the row again never extends it. With
+pull sync turned off, a pull-sync source without `uid_lifetime_days` is no
+longer stable, so such a UID gets the 30-day bound.
+
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
 one whose `kind` or `settings` is invalid. `ts config validate` is
@@ -1161,28 +1172,34 @@ partner `403` without the EC. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
 a slower lookup dispatched before it cannot restore the source.
 
-A `NoMatch` result (including 404 in the core framework) records a
+A `NoMatch` result (including a 404 in the core framework) records a
 per-provider retry-after for one hour. A request-build, transport, HTTP or
 parse failure, or a timeout, records five minutes instead. Five minutes allows
 recovery from transient failures; an hour reduces repeated anonymous misses,
 at the cost of delaying discovery of a newly available ID. These intervals
 apply to both page and after-response collection. The lookup outcome itself
-does not clear stored IDs; existing expiry pruning and the row-size cap still
-apply. While the retry-after is live the provider is skipped, including refresh
-lookups. At its deadline the provider becomes eligible again. A successful
-lookup or generated result, or a fresh opt-out, clears that provider's
-retry-after. Cookie-only updates preserve the deadline; a cookie ID does not
-make another source's failed lookup successful. Ordinary skips never renew it.
+does not clear stored IDs. Retry memory is discarded before any IDs are
+trimmed to fit the row-size cap, so a full row may not retain backoff, and a
+row already over the cap is never rewritten for retry memory alone. Existing
+expiry pruning still applies. While the retry-after is live the provider is
+skipped, including refresh lookups. At its deadline the provider becomes
+eligible again. A successful lookup or generated result, or a fresh opt-out,
+clears that provider's retry-after. Cookie-only updates preserve it. An ID
+read from the vendor's cookies does not make another source's failed lookup
+successful, so that lookup's miss or failure interval is still recorded.
+Ordinary skips never renew it.
 
-The first vendor implementation PR (#1488) is gated on the retry-after fix
-(#1547). The optional `rate_limit_per_hour` default remains unlimited; it is a
+The optional `rate_limit_per_hour` default remains unlimited; it is a
 separate traffic control, shared by ECs behind one IP.
 
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
-while the state is still held. A failing refresh is retried on later
-navigations after its persisted five-minute retry deadline, also subject to
-the optional `rate_limit_per_hour`.
+while the state is still held. A failing refresh or lookup, a timeout, a
+transport error or any non-`2xx` reply, `429` and `5xx` included, records the
+retry deadline described above, so later navigations skip the vendor for that
+EC until it passes. Trusted Server does not read `Retry-After`, and the deadline
+is kept per EC and provider, so it bounds repeat calls for one EC but not the
+total during a vendor-wide outage or quota breach.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; only `sharedid` then sets a cookie, by
