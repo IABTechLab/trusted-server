@@ -50,7 +50,7 @@ use crate::auction::formats::sanitize_publisher_page_url;
 use crate::auction::orchestrator::{
     AuctionOrchestrator, DispatchAuctionOutcome, DispatchedAuction, ERROR_TYPE_ALL,
     ERROR_TYPE_HTTP_STATUS, ERROR_TYPE_LAUNCH_FAILED, ERROR_TYPE_PARSE_RESPONSE,
-    ERROR_TYPE_TIMEOUT, ERROR_TYPE_TRANSPORT,
+    ERROR_TYPE_TIMEOUT, ERROR_TYPE_TRANSPORT, failed_dispatch_responses,
 };
 use crate::auction::telemetry::{
     AuctionObservationContext, AuctionSource, AuctionTerminalOutcome, build_auction_events,
@@ -7637,7 +7637,7 @@ pub async fn handle_page_bids(
                             observation,
                             AuctionTerminalOutcome::ExecutionFailed {
                                 request: Some(&auction_request),
-                                provider_responses: &[],
+                                provider_responses: failed_dispatch_responses(&e),
                                 reason: "execution_failed",
                                 elapsed_ms,
                             },
@@ -29471,7 +29471,11 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     mod navigation_publisher_domain_tests {
         use super::*;
 
+        use edgezero_core::error::BadGatewayReason;
+        use edgezero_core::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
+
         use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
+        use crate::auction::test_support::assert_launch_failure_telemetry;
 
         use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
         use crate::test_support::tests::crate_test_settings_str;
@@ -29736,6 +29740,86 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             .expect("should return ok response");
 
             assert_configured_domain(&bidder, &telemetry_sink);
+        }
+
+        #[tokio::test]
+        async fn page_bids_all_launch_failures_keep_slots_and_attributed_telemetry() {
+            let settings = settings_with_capturing_provider();
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
+            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
+            let upstream = PublisherUpstream::new();
+            upstream.client.respond_to(
+                Method::POST,
+                CAPTURING_ENDPOINT,
+                ScriptedReply::error(EdgeError::bad_gateway_with_detail(
+                    "Fastly failed to register a dynamic backend",
+                    BadGatewayReason::Unspecified,
+                    ProviderFailureDetail::Fastly {
+                        phase: ProviderFailurePhase::BackendRegistration,
+                        cause: FastlyFailureCause::BackendHostError { status: 1 },
+                    },
+                )),
+            );
+            let services = RuntimeServices {
+                auction_telemetry_sink: Arc::clone(&telemetry_sink) as Arc<_>,
+                ..upstream.services()
+            };
+            let mut ec_context = consent_allowing_ec_context();
+            let req = HttpRequest::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "https://{EDGE_HOST}/_ts/page-bids?path=/2024/01/my-article/"
+                ))
+                .header(header::HOST, EDGE_HOST)
+                .header("sec-fetch-site", "same-origin")
+                .body(EdgeBody::empty())
+                .expect("should build page-bids request");
+
+            let response = handle_page_bids(
+                &settings,
+                &services,
+                None,
+                AuctionDispatch {
+                    integration_registry: &IntegrationRegistry::empty_for_tests(),
+                    orchestrator: &orchestrator,
+                    slots: &article_slot(),
+                    registry: None,
+                },
+                &mut ec_context,
+                req,
+            )
+            .await
+            .expect("should return the page-bids fallback");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should preserve HTTP 200"
+            );
+            let body: serde_json::Value = serde_json::from_slice(
+                &response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read page-bids body"),
+            )
+            .expect("should return JSON");
+            let slots = body["slots"].as_array().expect("should return slots");
+            assert_eq!(slots.len(), 1, "should keep the renderable slot");
+            assert_eq!(slots[0]["id"], "atf", "should keep the requested slot");
+            assert_eq!(body["bids"], serde_json::json!({}), "should return no bids");
+            let requests = upstream.client.requests();
+            assert_eq!(requests.len(), 1, "should attempt one bidder request");
+            assert_eq!(
+                requests[0].uri, CAPTURING_ENDPOINT,
+                "should reach the configured bidder"
+            );
+
+            let batches = telemetry_sink
+                .batches
+                .lock()
+                .expect("should lock telemetry batches");
+            assert_launch_failure_telemetry(&batches, "spa_navigation", &[CAPTURING_PROVIDER]);
         }
 
         /// [`EcContext`] permitting the auction, carrying `ec_id` as a cookie EC.

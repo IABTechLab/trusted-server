@@ -6,6 +6,7 @@ use http::Request;
 use serde_json::{Value, json};
 
 use super::AuctionContext;
+use super::telemetry::AuctionEventBatch;
 use crate::auction::types::{
     AdFormat, AdSlot, AuctionRequest, DeviceInfo, MediaType, PublisherInfo, UserInfo,
 };
@@ -32,6 +33,67 @@ pub(crate) fn create_test_auction_context<'a>(
         provider_responses: None,
         services,
     }
+}
+
+/// Assert a failed synchronous auction emits one summary and one row per failed bidder.
+pub(crate) fn assert_launch_failure_telemetry(
+    batches: &[AuctionEventBatch],
+    source: &str,
+    expected_providers: &[&str],
+) {
+    assert_eq!(batches.len(), 1, "should emit one terminal batch");
+    let (summary, provider_rows) = batches[0]
+        .rows()
+        .split_first()
+        .expect("should emit a terminal summary");
+    assert_eq!(
+        (summary.event_kind.as_str(), summary.auction_source.as_str()),
+        ("summary", source),
+        "should start with a summary for the request source"
+    );
+    assert_eq!(
+        (
+            summary.terminal_status.as_deref(),
+            summary.terminal_reason.as_deref(),
+            summary.winning_bid_count,
+        ),
+        (Some("execution_failed"), Some("execution_failed"), Some(0)),
+        "should preserve the terminal failure with zero winners"
+    );
+    let providers: Vec<_> = provider_rows
+        .iter()
+        .map(|row| {
+            let provider = row
+                .provider
+                .as_deref()
+                .expect("should identify the provider");
+            assert_eq!(
+                (
+                    row.event_kind.as_str(),
+                    row.provider_role.as_deref(),
+                    row.status.as_deref(),
+                    row.provider_bid_count
+                ),
+                (
+                    "provider_call",
+                    Some("bidder"),
+                    Some("launch_error"),
+                    Some(0)
+                ),
+                "{provider} should be a failed bidder launch with zero bids"
+            );
+            assert_eq!(
+                (&row.auction_id, row.auction_source.as_str()),
+                (&summary.auction_id, source),
+                "{provider} should belong to the same auction as the summary"
+            );
+            provider
+        })
+        .collect();
+    assert_eq!(
+        providers, expected_providers,
+        "should emit exactly one row per failed bidder"
+    );
 }
 
 /// Build canonical request facts shared by the PBS and APS Stage 1 wire goldens.
