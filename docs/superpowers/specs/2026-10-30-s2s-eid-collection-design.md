@@ -1723,6 +1723,14 @@ deadline is persisted.
   mirrored partner is so withheld.
 - **Left untouched** on a navigation whose row cannot be read authoritatively
   (KV failure), unless the vendor rule above expires it.
+- **Removed owners in a carried mirror:** the cookie records no owners, so
+  where the mirror cannot be rebuilt the rules above see only its sources, and
+  the server does not invent owners for its UIDs. After a provider is removed
+  or renamed, a carried mirror can keep that provider's UIDs until the next
+  consented navigation with a readable row and clock rebuilds it without them,
+  unless a rule above expires it first. Non-navigations, and navigations whose
+  row or clock cannot be read, leave it as it is. Bidder `user.eids`,
+  `x-ts-eids`, identify and the admin view withhold those UIDs at once (§8.2).
 - **The server reads it only to decide whether to set or expire it**, and
   never trusts it over KV. Readers on the page must drop UIDs whose `exp`
   has passed and strip `exp` before use.
