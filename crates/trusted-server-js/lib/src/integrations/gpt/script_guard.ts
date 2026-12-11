@@ -209,23 +209,23 @@ function rewriteLinkHref(
  * native parser. GPT script `src` attributes are mutated in the parsed
  * DOM and the result is serialized back to HTML.
  *
- * If the GPT domain is present in the HTML but `DOMParser` is
- * unavailable or throws, the function **fails closed** (returns an
- * empty string) rather than passing the unproxied URL through.
+ * Each script is judged by its parsed `src` and exact host, never by a
+ * text match on the raw HTML, because the markup can name the GPT host in
+ * forms the browser resolves (such as character references).
  *
- * Non-GPT HTML is always passed through unchanged regardless of
- * `DOMParser` availability.
+ * If the HTML contains a script tag but `DOMParser` is unavailable or
+ * throws, the function **fails closed** (returns an empty string), since
+ * it cannot tell whether a script loads GPT.
+ *
+ * HTML without a script tag is always passed through unchanged.
  */
 function rewriteHtmlString(html: string): string {
-  // Fast-path: if the HTML does not reference the GPT domain at all,
-  // pass it through unchanged.  This avoids unnecessary DOMParser
-  // overhead and, critically, prevents non-GPT document.write calls
-  // from being silently dropped when DOMParser is unavailable.
-  if (!html.includes(GPT_DOMAIN)) return html;
+  // Only a script element can load GPT, so other markup skips parsing.
+  if (!/<script\b/i.test(html)) return html;
 
   if (typeof DOMParser === 'undefined') {
     log.warn(
-      `${LOG_PREFIX}: DOMParser unavailable, blocking document.write HTML that references GPT domain`
+      `${LOG_PREFIX}: DOMParser unavailable, blocking document.write HTML with a script tag`
     );
     return '';
   }
@@ -256,10 +256,7 @@ function rewriteHtmlString(html: string): string {
     // Bare <script> tags land in <head>, so we serialize from both.
     return didRewriteAny ? (doc.head?.innerHTML ?? '') + (doc.body?.innerHTML ?? '') : html;
   } catch (err) {
-    log.warn(
-      `${LOG_PREFIX}: failed to parse document.write HTML containing GPT domain, blocking`,
-      err
-    );
+    log.warn(`${LOG_PREFIX}: failed to parse document.write HTML with a script tag, blocking`, err);
     return '';
   }
 }
