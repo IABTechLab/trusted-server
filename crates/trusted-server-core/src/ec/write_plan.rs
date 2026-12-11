@@ -11,7 +11,9 @@
 use std::collections::btree_map;
 
 use super::EcKvSnapshot;
-use super::coordinator::results::{LookupResults, LookupStatus, OptOutMemory, SkipReason};
+use super::coordinator::results::{
+    LookupResults, LookupStatus, OptOutMemory, RetryAction, SkipReason,
+};
 use super::eid_types::{SourceDomain, UnixSeconds};
 use super::kv::PartnerIdUpdate;
 use super::kv_types::{KvEntry, KvPartnerId, MAX_ENTRY_BYTES};
@@ -182,7 +184,11 @@ fn apply_lookups(
         if lookup.opt_out == OptOutMemory::Forget {
             entry.forget_opt_out(&lookup.provider);
         }
-        entry.record_lookup_outcome(&lookup.provider, lookup.status, now);
+        if let Some(seconds) = lookup.retry.delay_seconds() {
+            entry.set_retry_after(&lookup.provider, now.saturating_add_secs(seconds));
+        } else if lookup.retry == RetryAction::Clear {
+            entry.clear_retry_after(&lookup.provider);
+        }
         for (source, eids) in &lookup.entries {
             if let Some(record) = KvPartnerId::from_eids(eids.clone(), now) {
                 entry.ids.insert(source.as_str().to_owned(), record);
@@ -464,6 +470,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from(source).expect("should build source"),
                     vec![KvEid::new(EidFields::default(), uids)],
@@ -780,6 +787,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status,
+                retry: status.retry_action(),
                 entries: Vec::new(),
                 cleared: Vec::new(),
                 opt_out,
@@ -1091,6 +1099,7 @@ mod tests {
                 lookups.push(ProviderLookup {
                     provider,
                     status: LookupStatus::NoMatch,
+                    retry: RetryAction::NoMatch,
                     entries: Vec::new(),
                     cleared: Vec::new(),
                     opt_out: OptOutMemory::Unchanged,
@@ -1158,6 +1167,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::OptedOut,
+                retry: RetryAction::Clear,
                 entries: Vec::new(),
                 cleared: vec![SourceDomain::try_from("ids.example.com").expect("should parse")],
                 opt_out: OptOutMemory::Unchanged,
@@ -1239,6 +1249,7 @@ mod tests {
             vec![ProviderLookup {
                 provider,
                 status: LookupStatus::Skipped(SkipReason::OptedOut),
+                retry: RetryAction::Preserve,
                 entries: Vec::new(),
                 cleared: vec![SourceDomain::try_from("ids.example.com").expect("should parse")],
                 opt_out: OptOutMemory::Unchanged,
@@ -1363,6 +1374,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::Skipped(SkipReason::NotDue),
+                retry: RetryAction::Preserve,
                 entries: Vec::new(),
                 cleared: Vec::new(),
                 opt_out: OptOutMemory::Unchanged,
@@ -1893,6 +1905,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::OptedOut,
+                retry: RetryAction::Clear,
                 entries: Vec::new(),
                 cleared: vec![SourceDomain::try_from("ids.example.com").expect("should parse")],
                 opt_out: OptOutMemory::Unchanged,

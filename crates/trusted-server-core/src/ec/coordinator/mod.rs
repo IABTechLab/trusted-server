@@ -16,7 +16,9 @@ use std::time::Duration;
 use error_stack::Report;
 use web_time::Instant;
 
-use self::results::{LookupResults, LookupStatus, OptOutMemory, ProviderLookup, SkipReason};
+use self::results::{
+    LookupResults, LookupStatus, OptOutMemory, ProviderLookup, RetryAction, SkipReason,
+};
 use self::transport::{LookupTransport, ProviderIndex, Tagged, TransportError, TransportResponse};
 use self::validate::{ValidatedEntries, ValidationPolicy, validate};
 use crate::consent::ConsentContext;
@@ -796,6 +798,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         ProviderLookup {
             provider: registered.id.clone(),
             status,
+            retry: status.retry_action(),
             entries,
             cleared,
             opt_out: OptOutMemory::Unchanged,
@@ -1099,6 +1102,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                     value: ProviderLookup {
                         provider: registered.id.clone(),
                         status: LookupStatus::Skipped(SkipReason::OptedOut),
+                        retry: RetryAction::Preserve,
                         entries: Vec::new(),
                         cleared: registered
                             .policy
@@ -1517,6 +1521,9 @@ fn merge_entries(earlier: ProviderLookup, later: ProviderLookup) -> ProviderLook
 
 /// Recounts the UIDs a found result keeps after some of its entries were
 /// dropped; a result left with none becomes `NoMatch`.
+///
+/// A lookup success left with no IDs records the miss, while a result that
+/// preserves the deadline keeps preserving it.
 fn recount_found(lookup: &mut ProviderLookup) {
     if let LookupStatus::Found { kept, .. } = &mut lookup.status {
         let remaining = lookup
@@ -1528,6 +1535,9 @@ fn recount_found(lookup: &mut ProviderLookup) {
         *kept = u16::try_from(remaining).unwrap_or(u16::MAX);
         if remaining == 0 {
             lookup.status = LookupStatus::NoMatch;
+            if lookup.retry == RetryAction::Clear {
+                lookup.retry = RetryAction::NoMatch;
+            }
         }
     }
 }
@@ -4500,6 +4510,7 @@ mod tests {
                 kept: 1,
                 dropped: DropCounts::default(),
             },
+            retry: RetryAction::Clear,
             entries: vec![(
                 SourceDomain::try_from(source).expect("should build source"),
                 vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -4513,6 +4524,7 @@ mod tests {
         ProviderLookup {
             provider: ProviderId::new("example-provider"),
             status,
+            retry: status.retry_action(),
             entries: Vec::new(),
             cleared: Vec::new(),
             opt_out: OptOutMemory::Unchanged,
@@ -5714,6 +5726,78 @@ mod tests {
         fn excluded_where_gdpr_applies(&self, source: &SourceDomain) -> bool {
             source.as_str() == "ids.example.com"
         }
+    }
+
+    /// A two-source provider whose cookies hold nothing and whose reply
+    /// names only the source excluded where GDPR applies.
+    struct ReplyNamesExcludedSource(TwoSourceProvider);
+
+    impl IdentityProvider for ReplyNamesExcludedSource {
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.0.capabilities()
+        }
+
+        fn build_request(
+            &self,
+            lookup: &LookupInput<'_>,
+        ) -> Result<ProviderRequest, Report<ProviderError>> {
+            self.0.build_request(lookup)
+        }
+
+        fn parse_response<'body>(
+            &self,
+            response: ProviderResponse<'body>,
+        ) -> Result<LookupOutcome<'body>, Report<ProviderError>> {
+            self.0.0.parse_response(response)
+        }
+
+        fn read_request_cookies<'cookie>(
+            &self,
+            _cookies: RequestCookies<'cookie>,
+        ) -> CookieRead<'cookie> {
+            CookieRead::Absent
+        }
+
+        fn excluded_where_gdpr_applies(&self, source: &SourceDomain) -> bool {
+            source.as_str() == "ids.example.com"
+        }
+    }
+
+    #[test]
+    fn a_lookup_finding_only_excluded_ids_records_the_one_hour_miss() {
+        // Arrange
+        let coordinator = two_source_coordinator(ReplyNamesExcludedSource);
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = live_row();
+
+        // Act
+        let results = run(&coordinator, &transport, &snapshot, &tcf_consent(vec![]));
+
+        // Assert
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should look up the source that is not excluded"
+        );
+        let lookup = results.iter().next().expect("should report the provider");
+        assert_eq!(
+            lookup.status,
+            LookupStatus::NoMatch,
+            "should count a reply of excluded IDs as a miss"
+        );
+        assert_eq!(
+            lookup.retry,
+            RetryAction::NoMatch,
+            "should schedule the miss interval, not clear the deadline"
+        );
+        let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) else {
+            panic!("should persist the miss");
+        };
+        assert_eq!(
+            entry.retry_after.get(&ProviderId::new("example-provider")),
+            Some(&(1000 + 60 * 60)),
+            "should record the one-hour miss interval"
+        );
     }
 
     #[test]
