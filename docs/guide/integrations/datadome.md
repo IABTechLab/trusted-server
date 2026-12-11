@@ -78,7 +78,7 @@ patterns = ["(?i)\\.(avi|flv|mka|mkv|mov|mp4|mpeg|mpg|mp3|flac|ogg|ogm|opus|wav|
 | `enable_protection`                    | boolean | `false`                          | Call the Protection API before route matching                           |
 | `server_side_key_secret_name`          | string  | none                             | Default-store secret reference required when protection is enabled      |
 | `protection_api_origin`                | string  | `https://api-fastly.datadome.co` | Protection API origin                                                   |
-| `timeout_ms`                           | integer | `1500`                           | Dynamic backend first-byte timeout for Protection API calls             |
+| `timeout_ms`                           | integer | `1500`                           | Total timeout for each Protection API call                              |
 | `protection_excluded_methods`          | array   | `["OPTIONS"]`                    | HTTP methods skipped before the Protection API call                     |
 | `protection_excluded_asns`             | array   | `[]`                             | Client autonomous system numbers skipped before the Protection API call |
 | `protection_excluded_ip_cidrs`         | array   | `[]`                             | Inline client IP CIDR ranges skipped before the Protection API call     |
@@ -172,7 +172,10 @@ A request is protected when all of the following are true:
 
 Static assets are excluded by default using a case-insensitive file-extension regex. Trusted Server internal routes such as `/static/tsjs=`, `/integrations/`, `/first-party/`, admin routes, discovery routes, and signature-verification routes are also excluded by default.
 
-Auction traffic at `/auction` is protected by default.
+Auction traffic at `/auction` is protected by default. On Fastly, while
+`[auction].enabled = false`, a protected `/auction` request still goes through
+protection first. A challenge or block answers before the turned-off `404`, and
+every protected request, allowed or not, can still cost one Protection API call.
 
 ### Staging test bypass
 

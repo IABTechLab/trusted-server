@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use crate::admin_client::{AdminResponse, UNAUTHORIZED_HINT, post_admin_json};
+use crate::admin_client::{AdminClient, AdminRequest, AdminResponse, UNAUTHORIZED_HINT};
 use crate::commands::cache::PurgeArgs;
 use crate::error::{CliResult, cli_error};
 
@@ -45,10 +45,14 @@ struct PurgeAcknowledgment {
 /// status, redirects, or does not acknowledge the requested purge scope.
 pub fn run_purge(args: &PurgeArgs, out: &mut impl std::io::Write) -> CliResult<()> {
     let body = request_body(args)?;
+    let client = AdminClient::new(&args.service, &args.username)?;
     let AdminResponse {
         status,
         body: response_body,
-    } = post_admin_json(&args.service, PURGE_PATH, &args.username, body)?;
+    } = client.send(AdminRequest::PostJson {
+        path: PURGE_PATH,
+        body,
+    })?;
 
     if status.is_success() {
         let acknowledgment: PurgeAcknowledgment = serde_json::from_str(&response_body)

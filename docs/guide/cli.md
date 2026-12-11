@@ -1,5 +1,7 @@
 # Trusted Server CLI
 
+Prebuilt release binaries must pass the [release verification procedure](/guide/release-verification) before execution or deployment. That guide lists the Linux/macOS baselines and the manual Fastly route that preserves verified wasm bytes.
+
 The Trusted Server CLI binary is `ts`. It is a host-target operator tool for
 configuration, page audits, and EdgeZero-backed lifecycle commands.
 
@@ -44,6 +46,9 @@ commands are shown explicitly.
 | `ts dev proxy ca path`           | macOS only    | Print the per-machine CA certificate path                                                        | `ts dev proxy ca path`                                                                                         |
 | `ts dev proxy ca regenerate`     | macOS only    | Regenerate the per-machine CA (invalidates prior trust)                                          | `ts dev proxy ca regenerate`                                                                                   |
 | `ts dev proxy ca uninstall`      | macOS only    | Remove the CA from the OS trust store                                                            | `ts dev proxy ca uninstall`                                                                                    |
+| `ts ec`                          | Linux + macOS | Edge Cookie identity diagnostics through a deployed service's admin routes                       | `ts ec <COMMAND>`                                                                                              |
+| `ts ec eids`                     | Linux + macOS | Preview which configured partners would match `ts-eids` and SharedID cookie values               | `ts ec eids [OPTIONS] --service <SERVICE> <--ts-eids <TS_EIDS>\|--shared-id <SHARED_ID>>`                      |
+| `ts ec show`                     | Linux + macOS | Show the identity-graph record stored for an EC ID and its auction EID preview                   | `ts ec show [OPTIONS] --service <SERVICE> <EC_ID>`                                                             |
 | `ts healthcheck`                 | Linux + macOS | Probe a deployed version until it reports healthy                                                | `ts healthcheck [OPTIONS] --adapter <ADAPTER> --domain <DOMAIN> --service-id <SERVICE_ID> --version <VERSION>` |
 | `ts keys`                        | Linux + macOS | Request-signing key rotation through a deployed service's admin routes                           | `ts keys <COMMAND>`                                                                                            |
 | `ts keys deactivate`             | Linux + macOS | Deactivate a request-signing key, optionally deleting it from storage                            | `ts keys deactivate [OPTIONS] --service <SERVICE> --kid <KID>`                                                 |
@@ -61,6 +66,13 @@ commands are shown explicitly.
 | `ts serve`                       | Linux + macOS | Serve the project locally through a target adapter                                               | `ts serve --adapter <ADAPTER>`                                                                                 |
 
 ## Install from source
+
+`cargo install-cli` builds `ts` from source. The resulting local binary is not
+covered by the release attestation. Operators who need an attested CLI should
+download the matching `ts-<target>` release asset, verify it with the documented
+`gh attestation verify` and `gh release verify-asset` commands in the
+[release verification guide](/guide/release-verification), and install that
+verified file.
 
 From the repository root, install the `ts` binary with the workspace Cargo alias:
 
@@ -96,6 +108,18 @@ ts provision --adapter fastly
 ts config push --adapter fastly
 ts serve --adapter fastly
 ```
+
+For Axum, follow [Getting started, Option B](./getting-started#option-b-—-axum-server):
+`ts config push --adapter axum --local` writes the local config map beneath the
+manifest's `.edgezero` directory. Export `EDGEZERO__ADAPTER__CONFIG_DIR` pointing
+there, a writable `EDGEZERO__ADAPTER__DATA_DIR`, and the referenced
+`EDGEZERO__SECRETS__*` values before `ts serve --adapter axum` in the same shell.
+Serve inherits those inputs and runs the manifest's serve command (the repository
+uses `cargo run -p trusted-server-adapter-axum`). It does not publish config,
+load `.env` files, or generate secrets. Restart after changing config or secrets.
+Pair push’s `--manifest` with serve’s `EDGEZERO_MANIFEST` when selecting a custom
+manifest; derive the prepared config directory from that same manifest. The
+quickstart pins both selectors to the repository manifest.
 
 ## Configuration commands
 
@@ -224,9 +248,14 @@ adapter flags directly need the `--` added. Trusted Server declares Config, KV,
 and Secret Stores, so EdgeZero treats every Fastly deploy as managed and
 requires a verified application release root via `--application-release`; a
 bare `ts deploy --adapter fastly` without a release is accepted only for
-store-free applications. The CLI loads `edgezero.toml` from the working
-directory unless `EDGEZERO_MANIFEST` names another file, and it rejects a
-manifest outside the release root, so select the release's own manifest.
+store-free applications.
+
+`ts build`, `ts serve`, and `ts deploy` find the manifest in this order: the
+file `EDGEZERO_MANIFEST` names, the nearest `edgezero.toml` in the working
+directory or one of its parents, and then the nearest `edgezero.toml` under
+the workspace root. Two manifests equally near the working directory are an
+error. A managed deploy rejects a manifest outside the release root, so set
+`EDGEZERO_MANIFEST` to the release's own manifest.
 
 Managed deployment also requires a nonempty `FASTLY_API_TOKEN` in the process
 environment; signing in with `ts auth login` or a Fastly CLI profile alone
@@ -346,6 +375,10 @@ register routes or rewrite HTML until you set
 `assets[].proxy` values to `"enabled"` or `"blocked"`. Some candidates may be
 runtime-injected scripts; JS Asset Proxy only rewrites matching script `src` URLs
 present in HTML processed by Trusted Server.
+
+While `[integrations.prebid]` is enabled, an entry whose URL matches Prebid
+`script_patterns` cannot be `"enabled"`; keep it `"disabled"` so Prebid
+intercepts the script, or set it to `"blocked"`.
 
 If a config already exists, avoid overwriting it:
 

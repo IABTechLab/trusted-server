@@ -95,7 +95,8 @@ jobs:
         run: docker load --input "$DOCKER_ARTIFACT_PATH"
 
       - name: Install wrangler
-        run: npm install -g wrangler
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
 
       - name: Run integration tests
         run: >-
@@ -105,6 +106,9 @@ jobs:
           -- --include-ignored
           --skip test_wordpress_fastly --skip test_nextjs_fastly
           --skip trace_browser_workflow --skip trace_runtime_boundary
+          --skip multi_provider_auction_runs_spin --skip spin_runtime_
+          --skip navigation_bids_include_180_and_320_ms_and_exclude_600_ms_spin
+          --skip publisher_head_and_conditional_304_return_real_status_spin
           --test-threads=1
         env:
           WASM_BINARY_PATH: ${{ env.WASM_ARTIFACT_PATH }}
@@ -200,7 +204,7 @@ jobs:
           npm ci --prefix crates/trusted-server-integration-tests/browser
           cd crates/trusted-server-integration-tests/browser
           npx playwright install --with-deps chromium
-          npm install -g wrangler@4.83.0
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
 
       - name: Install the verified Spin runtime
         run: |
@@ -229,6 +233,7 @@ jobs:
         run: |
           cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --target x86_64-unknown-linux-gnu --test integration trace_runtime_boundary -- --ignored --test-threads=1 --nocapture
           cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --target x86_64-unknown-linux-gnu --test integration trace_browser_workflow -- --ignored --test-threads=1 --nocapture
+          cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --target x86_64-unknown-linux-gnu --test integration -- --ignored --test-threads=1 --nocapture multi_provider_auction_runs_spin spin_runtime_ navigation_bids_include_180_and_320_ms_and_exclude_600_ms_spin publisher_head_and_conditional_304_return_real_status_spin
         env:
           WASM_BINARY_PATH: ${{ env.WASM_ARTIFACT_PATH }}
           AXUM_BINARY_PATH: ${{ env.AXUM_ARTIFACT_PATH }}
@@ -254,6 +259,8 @@ jobs:
     # once the pinned Playwright version supports the newer image.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      VICEROY_CONFIG_GENERATOR_PATH: ${{ github.workspace }}/target/debug/generate-viceroy-config
     steps:
       - uses: actions/checkout@v4
 
@@ -297,13 +304,19 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
 
+      # startViceroy retargets the config after choosing its listener port. Build
+      # on this runner rather than relying on an uncached binary or a native
+      # artifact from prepare-artifacts' potentially newer Ubuntu image.
+      - name: Build browser config generator
+        run: cargo build --package trusted-server-integration-tests --bin generate-viceroy-config
+
       - name: Test initial render fixture escaping
         working-directory: crates/trusted-server-integration-tests/browser
         run: node --test initial-render/pages.test.cjs
 
       - name: Test trace fixture cleanup
         working-directory: crates/trusted-server-integration-tests/browser
-        run: node --test trace-fixture.test.cjs
+        run: node --test trace-fixture.test.cjs readiness.test.cjs
 
       - name: Test initial render ownership
         working-directory: crates/trusted-server-integration-tests/browser

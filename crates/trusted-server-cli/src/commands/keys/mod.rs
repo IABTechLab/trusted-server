@@ -11,7 +11,7 @@ use clap::Subcommand;
 use serde::Deserialize;
 
 use crate::ad_templates::output::escape_terminal_text;
-use crate::admin_client::{AdminResponse, UNAUTHORIZED_HINT, admin_password, post_admin_json};
+use crate::admin_client::{AdminClient, AdminRequest, AdminResponse, UNAUTHORIZED_HINT};
 use crate::error::{CliResult, cli_error};
 
 const ROTATE_PATH: &str = "/_ts/admin/keys/rotate";
@@ -166,12 +166,11 @@ struct FailureResponse {
 }
 
 fn run_rotate(args: &RotateArgs, out: &mut impl Write) -> CliResult<()> {
-    let response = post_admin_json(
-        &args.service.service,
-        ROTATE_PATH,
-        &args.service.username,
-        rotate_body(args),
-    )?;
+    let client = AdminClient::new(&args.service.service, &args.service.username)?;
+    let response = client.send(AdminRequest::PostJson {
+        path: ROTATE_PATH,
+        body: rotate_body(args),
+    })?;
     let parsed: RotateResponse = parse_success(&response, "key rotation")?;
     writeln!(
         out,
@@ -188,11 +187,10 @@ fn run_deactivate(
     confirm: &mut impl Confirm,
     out: &mut impl Write,
 ) -> CliResult<()> {
+    // Settle every local refusal (unsafe URL, missing password) before asking, so an
+    // operator never confirms a permanent deletion that the CLI then rejects unsent.
+    let client = AdminClient::new(&args.service.service, &args.service.username)?;
     if args.delete && !args.yes {
-        // Settle every local refusal before asking, so an operator never confirms a
-        // permanent deletion that the CLI then rejects without sending it.
-        crate::url_guard::service_endpoint(&args.service.service, DEACTIVATE_PATH)?;
-        admin_password()?;
         if !confirm.is_interactive() {
             return cli_error(
                 "--delete removes the key from storage permanently; stdin or stderr is not a \
@@ -208,12 +206,10 @@ fn run_deactivate(
         }
     }
 
-    let response = post_admin_json(
-        &args.service.service,
-        DEACTIVATE_PATH,
-        &args.service.username,
-        deactivate_body(args),
-    )?;
+    let response = client.send(AdminRequest::PostJson {
+        path: DEACTIVATE_PATH,
+        body: deactivate_body(args),
+    })?;
     let operation = if args.delete {
         "key deletion"
     } else {

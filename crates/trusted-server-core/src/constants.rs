@@ -1,13 +1,14 @@
 use http::header::HeaderName;
 
 pub const COOKIE_TS_EC: &str = "ts-ec";
-/// Short-lived signed proof that the current EC row has every pull-partner UID.
+/// Retired pull-sync completeness marker; leftover cookies are expired.
 pub const COOKIE_TS_EC_PULL_COMPLETE: &str = "ts-ec-pull-complete";
 /// Cookie written by the Trusted Server JS SDK containing a standard-base64-encoded
 /// JSON array of Extended User IDs (`[{ source, uids }]`) from identity providers.
 pub const COOKIE_TS_EIDS: &str = "ts-eids";
+/// JS-readable mirror of provider-owned bidstream UIDs (spec §10).
+pub const COOKIE_TS_EIDS_MIRROR: &str = "__Host-ts-eids-mirror";
 pub const COOKIE_TS_TESTER: &str = "ts-tester";
-pub const COOKIE_SHAREDID: &str = "sharedId";
 
 pub const HEADER_X_PUB_USER_ID: HeaderName = HeaderName::from_static("x-pub-user-id");
 pub const HEADER_X_TS_EC: HeaderName = HeaderName::from_static("x-ts-ec");
@@ -32,14 +33,15 @@ pub const HEADER_X_COMPRESS_HINT: HeaderName = HeaderName::from_static("x-compre
 pub const HEADER_X_DEBUG_FASTLY_POP: HeaderName = HeaderName::from_static("x-debug-fastly-pop");
 
 // Staging / version identification headers
-/// Deployed git version: tag, else branch, else 6-char commit (see [`TS_GIT_VERSION`]).
+/// Release source commit, or development ref/short commit (see [`TS_GIT_VERSION`]).
 pub const HEADER_X_TS_VERSION: HeaderName = HeaderName::from_static("x-ts-version");
 /// Fastly service version (`FASTLY_SERVICE_VERSION`), formerly sent as `x-ts-version`.
 pub const HEADER_X_TS_FASTLY_VERSION: HeaderName = HeaderName::from_static("x-ts-fastly-version");
 pub const HEADER_X_TS_ENV: HeaderName = HeaderName::from_static("x-ts-env");
 
 /// Deployed git version compiled in by `build.rs`, from the deploy pipeline's
-/// `TRUSTED_SERVER__GIT_VERSION` or local git. `None` when unknown.
+/// `TRUSTED_SERVER__GIT_VERSION` or local git. Release mode requires the full
+/// lowercase commit; development retains ref/short-commit display. `None` when unknown.
 pub const TS_GIT_VERSION: Option<&str> = match option_env!("TRUSTED_SERVER__GIT_VERSION") {
     Some(version) if !version.is_empty() => Some(version),
     _ => None,
@@ -92,6 +94,12 @@ pub const INTERNAL_HEADERS: &[&str] = &[
 
 // Consent-related cookie names
 pub const COOKIE_EUCONSENT_V2: &str = "euconsent-v2";
+/// Host-only copy of the Sourcepoint TCF decision for first-party requests.
+///
+/// Keep in sync with `COOKIE` in
+/// `crates/trusted-server-js/lib/src/integrations/sourcepoint/tcf_mirror.ts`,
+/// which writes this cookie.
+pub const COOKIE_SOURCEPOINT_TCF: &str = "__Host-ts-tcf";
 pub const COOKIE_GPP: &str = "__gpp";
 pub const COOKIE_GPP_SID: &str = "__gpp_sid";
 pub const COOKIE_US_PRIVACY: &str = "us_privacy";
