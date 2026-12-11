@@ -15,10 +15,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::coordinator::results::LookupStatus;
 use super::eid_types::{
-    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
-    UnixSeconds, optional_exp,
+    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, MatchMethod, ProviderId,
+    RawJson, UidValue, UnixSeconds, optional_exp,
 };
-use super::registry::PartnerRegistry;
+use super::registry::{PartnerConfig, PartnerRegistry};
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -241,10 +241,33 @@ impl KvPartnerId {
             .any(|uid| uid.owner() == Some(owner) && uid.is_live(now))
     }
 
-    /// Drops the UIDs whose recorded owner no longer claims `source` in
-    /// `registry`, then resyncs `uid`. Ownerless UIDs are kept.
-    pub(crate) fn apply_provider_policy(&mut self, source: &str, registry: &PartnerRegistry) {
+    /// Applies `registry`'s provider policy to the UIDs stored for `source`
+    /// in a row created at `created`.
+    ///
+    /// Drops a UID whose recorded owner no longer claims `source`, then
+    /// resyncs `uid`. An owned UID stored with no expiry, which only a build
+    /// from before every provider UID had one wrote, expires at `created`
+    /// plus the source's lifetime, or [`MAX_EXPIRY_SECS`] without one: the
+    /// bound validation gives a new UID with no stated expiry. `created`
+    /// never moves, so applying the policy again never extends it. Ownerless
+    /// UIDs are kept as they are.
+    pub(crate) fn apply_provider_policy(
+        &mut self,
+        source: &str,
+        registry: &PartnerRegistry,
+        created: UnixSeconds,
+    ) {
         self.retain_uids(|uid| registry.uid_owner_configured(source, uid));
+        let lifetime = registry
+            .find_by_source_domain(source)
+            .and_then(PartnerConfig::uid_lifetime)
+            .map_or(MAX_EXPIRY_SECS, |lifetime| lifetime.as_secs());
+        let bound = Expiry::At(created.saturating_add_secs(lifetime));
+        for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
+            if uid.owner.is_some() && uid.expiry.is_never() {
+                uid.expiry = bound;
+            }
+        }
     }
 
     /// Keeps the full-fidelity UIDs `keep` accepts, drops entries left
@@ -711,8 +734,9 @@ impl KvEntry {
     /// planner and admin view on the rows they handle, so no copy of the
     /// policy can disagree with another. Running it again changes nothing.
     pub(crate) fn apply_provider_policy(&mut self, registry: &PartnerRegistry) {
+        let created = UnixSeconds::new(self.created);
         for (source, record) in &mut self.ids {
-            record.apply_provider_policy(source, registry);
+            record.apply_provider_policy(source, registry, created);
         }
         self.ids.retain(|_, record| !record.uid.is_empty());
     }

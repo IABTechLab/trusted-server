@@ -1378,12 +1378,14 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
 ///
 /// Measures the record pull sync stores for the longest UID it accepts
 /// ([`MAX_UID_LENGTH`] bytes needing no JSON escaping), with the widest agent
-/// type and no expiry.
+/// type and the widest expiry.
 fn pull_uid_reserve(owner: &ProviderId, source: &SourceDomain) -> usize {
     let uid = UidValue::try_from("x".repeat(MAX_UID_LENGTH))
         .expect("should accept a UID at the pull-sync length limit");
     let atype = AgentType::try_from(i32::MAX).expect("should accept a non-negative agent type");
-    let stored = KvUid::new(uid, atype, None, Some(owner.clone()), Expiry::Never);
+    // Every pulled UID is stored with an expiry; the widest one takes the most bytes.
+    let expiry = Expiry::At(UnixSeconds::new(u64::MAX));
+    let stored = KvUid::new(uid, atype, None, Some(owner.clone()), expiry);
     KvPartnerId::from_eids(
         vec![KvEid::new(EidFields::default(), vec![stored])],
         UnixSeconds::new(0),
@@ -1657,7 +1659,7 @@ mod tests {
     use crate::ec::coordinator::results::DropCounts;
     use crate::ec::coordinator::transport::OutboundLookupTransport;
     use crate::ec::current_timestamp;
-    use crate::ec::eid_types::{AgentType, EidFields, Expiry, UidValue};
+    use crate::ec::eid_types::{AgentType, EidFields, Expiry, MAX_EXPIRY_SECS, UidValue};
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvRefresh, KvUid};
     use crate::ec::page_load::{AfterResponseWrite, NavigationPermit, RowChange};
@@ -2509,13 +2511,15 @@ mod tests {
         assert!(transport.sent.borrow().is_empty(), "should send nothing");
     }
 
+    /// A record holding `id` as validation stores a UID with no stated
+    /// expiry at time 1000.
     fn provider_record(id: &str) -> KvPartnerId {
         let uid = KvUid::new(
             UidValue::try_from(id).expect("should build uid"),
             AgentType::try_from(3).expect("should build atype"),
             None,
             Some(ProviderId::new("example-provider")),
-            Expiry::Never,
+            Expiry::At(UnixSeconds::new(1000 + MAX_EXPIRY_SECS)),
         );
         KvPartnerId::from_eids(
             vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -2743,6 +2747,37 @@ mod tests {
     }
 
     #[test]
+    fn unspecified_pull_sync_uid_is_due_again_at_its_bounded_expiry() {
+        // Arrange: the partner returns a UID with no expiry at time 1000.
+        let coordinator = single_pull_sync_coordinator();
+        let transport = CannedTransport::new(ok_reply);
+        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let (_, eids) = results
+            .iter()
+            .next()
+            .and_then(|lookup| lookup.entries.first().cloned())
+            .expect("should return the pulled UID");
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(eids, UnixSeconds::new(1000)).expect("should hold the UID"),
+        );
+        let deadline = 1000 + 30 * 24 * 60 * 60;
+
+        // Act
+        let due_before = coordinator.any_due(Some(&entry), UnixSeconds::new(deadline - 1));
+        let due_at = coordinator.any_due(Some(&entry), UnixSeconds::new(deadline));
+
+        // Assert
+        assert!(
+            !due_before,
+            "should hold the pulled UID until the 30-day bound"
+        );
+        assert!(due_at, "should pull the source again once the bound passes");
+    }
+
+    #[test]
     fn pull_uid_reserve_covers_the_longest_pulled_uid() {
         // Arrange
         let coordinator = single_pull_sync_coordinator();
@@ -2951,7 +2986,7 @@ mod tests {
             AgentType::try_from(i32::MAX).expect("should accept the agent type"),
             None,
             Some(ProviderId::new("pull-sync:ids.example.com")),
-            Expiry::Never,
+            Expiry::At(UnixSeconds::new(u64::MAX)),
         );
         let record = KvPartnerId::from_eids(
             vec![KvEid::new(EidFields::default(), vec![stored])],

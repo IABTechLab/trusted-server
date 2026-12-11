@@ -4483,4 +4483,88 @@ mod tests {
             );
         }
     }
+
+    /// A row created at `created` that holds a UID `example-provider` wrote
+    /// before provider UIDs had a lifetime: owned, with no expiry.
+    fn legacy_owned_row(created: u64) -> KvEntry {
+        let mut row =
+            serde_json::to_value(KvEntry::minimal("ids.example.com", "legacy-uid", created))
+                .expect("should encode row");
+        row["ids"]["ids.example.com"]["eids"] = serde_json::json!([{"uids": [
+            {"id": "legacy-uid", "atype": 1, "owner": "example-provider"}
+        ]}]);
+        serde_json::from_value(row).expect("should build the legacy row")
+    }
+
+    fn legacy_uid_expiry(entry: &KvEntry) -> Expiry {
+        entry.ids["ids.example.com"].eids()[0].uids()[0].expiry()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_owned_uid_is_bounded_from_row_creation_and_rereads_do_not_extend_it() {
+        const DAY: u64 = 24 * 60 * 60;
+        for (label, stable, lifetime_days) in [("a default", false, 30), ("a stable", true, 365)] {
+            // Arrange
+            let ec_id = format!("{}.ABC123", "a".repeat(64));
+            let created = current_timestamp() - DAY;
+            let partner: crate::settings::EcPartner = serde_json::from_value(serde_json::json!({
+                "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true
+            }))
+            .expect("should build partner");
+            let mut registry = PartnerRegistry::from_config(&[partner])
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ids.example.com"], None);
+            if stable {
+                assert!(
+                    registry.mark_stable_uids("ids.example.com"),
+                    "should mark the source stable"
+                );
+            }
+            let raw_graph = KvIdentityGraph::in_memory("legacy-lifetime");
+            raw_graph
+                .create(&ec_id, &legacy_owned_row(created))
+                .await
+                .expect("should seed the legacy row");
+            let graph = raw_graph.clone().with_registry(Arc::new(registry));
+            let bound = Expiry::At(UnixSeconds::new(created + lifetime_days * DAY));
+
+            // Act
+            let (first_read, _) = graph
+                .get(&ec_id)
+                .await
+                .expect("should read")
+                .expect("should hold the row");
+            graph
+                .upsert_partner_id(&ec_id, "browser.example.com", "browser-uid")
+                .await
+                .expect("should write the row");
+            let (reread, _) = graph
+                .get(&ec_id)
+                .await
+                .expect("should reread")
+                .expect("should still hold the row");
+            let (persisted, _) = raw_graph
+                .get(&ec_id)
+                .await
+                .expect("should read the stored row")
+                .expect("should hold the stored row");
+
+            // Assert
+            assert_eq!(
+                legacy_uid_expiry(&first_read),
+                bound,
+                "should bound the legacy UID of {label} source from the row's creation"
+            );
+            assert_eq!(
+                legacy_uid_expiry(&reread),
+                bound,
+                "should not extend the bound of {label} source on a reread"
+            );
+            assert_eq!(
+                legacy_uid_expiry(&persisted),
+                bound,
+                "should persist the bound of {label} source with the next write"
+            );
+        }
+    }
 }

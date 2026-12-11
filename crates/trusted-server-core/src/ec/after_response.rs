@@ -194,7 +194,10 @@ mod tests {
     use crate::ec::coordinator::results::{
         DropCounts, LookupStatus, OptOutMemory, ProviderLookup, SkipReason,
     };
-    use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
+    use crate::ec::eid_types::{
+        AgentType, EidFields, Expiry, MAX_EXPIRY_SECS, ProviderId, SourceDomain, UidValue,
+        UnixSeconds,
+    };
     use crate::ec::kv_backend::test_support::{
         ConflictInjectingEcKv, FailingEcKv, InMemoryEcKv, WriteFailingEcKv,
     };
@@ -266,13 +269,15 @@ mod tests {
         entry
     }
 
+    /// A lookup that found `id`, stored as validation stores a UID with no
+    /// stated expiry.
     fn found(ec_id: &str, id: &str) -> LookupResults {
         let uid = KvUid::new(
             UidValue::try_from(id).expect("should build uid"),
             AgentType::try_from(1).expect("should build atype"),
             None,
             Some(ProviderId::new("example-provider")),
-            Expiry::Never,
+            Expiry::At(UnixSeconds::new(current_timestamp() + MAX_EXPIRY_SECS)),
         );
         LookupResults::new(
             ec_id,

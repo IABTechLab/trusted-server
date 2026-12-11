@@ -400,7 +400,10 @@ mod tests {
     use super::*;
     use crate::ec::after_response::{AfterResponseOutcome, commit_after_response_lookups};
     use crate::ec::coordinator::results::{DropCounts, LookupStatus, ProviderLookup, SkipReason};
-    use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
+    use crate::ec::current_timestamp;
+    use crate::ec::eid_types::{
+        AgentType, EidFields, Expiry, MAX_EXPIRY_SECS, ProviderId, SourceDomain, UidValue,
+    };
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
     use crate::ec::page_load::AfterResponseWrite;
@@ -449,6 +452,8 @@ mod tests {
         graph.load_snapshot(EC_ID).await
     }
 
+    /// A lookup that found `ids`, stored as validation stores UIDs with no
+    /// stated expiry, so they stay live for after-response writes too.
     fn found(source: &str, ids: &[&str]) -> LookupResults {
         let uids = ids
             .iter()
@@ -458,7 +463,7 @@ mod tests {
                     AgentType::try_from(1).expect("should build atype"),
                     None,
                     Some(ProviderId::new("example-provider")),
-                    Expiry::Never,
+                    Expiry::At(UnixSeconds::new(current_timestamp() + MAX_EXPIRY_SECS)),
                 )
             })
             .collect();
@@ -1085,7 +1090,7 @@ mod tests {
                 .get_mut("filler.example.com")
                 .expect("should hold filler")
                 .uid
-                .truncate(500);
+                .truncate(100);
             // Fill to exactly enough space for the new record, but not the retry deadline.
             let missing = MAX_ENTRY_BYTES - 10 - room - serialized_len(&original);
             original
