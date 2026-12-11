@@ -96,8 +96,9 @@ cookie's expiry does, so it still applies when it is earlier. The refresh time
 (`from`) keeps its 30-day clamp: a lifetime changes how long an ID is served,
 not when its provider is next asked.
 
-A pull-sync UID states no expiry, so its row entry is unchanged. Only its
-mirror cap moves.
+A pull-sync UID states no expiry. With #1715 (see [Related work](#related-work))
+it is stored with an expiry at acquisition plus the lifetime, and its mirror
+cap moves with it.
 
 ### Mirror
 
