@@ -75,6 +75,16 @@ describe('DOM insertion dispatcher', () => {
       expect(Element.prototype.appendChild, name).toBe(sharedAppendChild);
       expect(Element.prototype.insertBefore, name).toBe(sharedInsertBefore);
     }
+    const { orderedHandlers } = (globalThis as Record<PropertyKey, unknown>)[dispatcherKey] as {
+      orderedHandlers: { id: string }[];
+    };
+    expect(orderedHandlers.map(({ id }) => id).sort(), 'one handler per guard').toEqual([
+      'datadome',
+      'google_tag_manager',
+      'gpt',
+      'lockr',
+      'permutive',
+    ]);
 
     const container = document.createElement('div');
 

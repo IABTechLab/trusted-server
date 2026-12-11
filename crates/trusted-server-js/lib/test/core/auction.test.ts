@@ -380,16 +380,22 @@ describe('auction/sendAuction', () => {
   });
 
   it('returns no bids on network, content-type, or HTTP errors', async () => {
+    // Each failing HTTP response still carries a parseable bid, so only the guard can drop it.
+    const bidBody = JSON.stringify({
+      seatbid: [{ seat: 'appnexus', bid: [{ impid: 'slot-1', price: 2.5, adm: '<div>Ad</div>' }] }],
+    });
     for (const [name, stub] of [
       ['network rejection', vi.fn().mockRejectedValue(new Error('network error'))],
       [
         'non-JSON',
-        vi.fn().mockResolvedValue(new Response(null, { headers: { 'content-type': 'text/html' } })),
+        vi
+          .fn()
+          .mockResolvedValue(new Response(bidBody, { headers: { 'content-type': 'text/html' } })),
       ],
       [
         'non-OK',
         vi.fn().mockResolvedValue(
-          new Response(null, {
+          new Response(bidBody, {
             status: 500,
             headers: { 'content-type': 'application/json' },
           })

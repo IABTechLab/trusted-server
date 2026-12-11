@@ -64,7 +64,10 @@ it('applies the settled signer decision to image and iframe source setters', asy
         expect(element.getAttribute('src'), label).toBe(existing);
         expect(element.src, label).toBe(initial);
       } else {
-        expect(element.src, label).toBe(outcome === 'signed' ? signed : raw);
+        const expected = outcome === 'signed' ? signed : raw;
+        // The getter reports a pending assignment, so only the attribute proves it was applied.
+        expect(element.getAttribute('src'), label).toBe(expected);
+        expect(element.src, label).toBe(expected);
       }
     }
   }
