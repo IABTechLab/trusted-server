@@ -42,7 +42,7 @@ use crate::ec::provider::{
 use crate::ec::rate_limiter::RateLimiter;
 use crate::ec::registry::{PULL_SYNC_KIND, PartnerRegistry};
 use crate::ec::sharedid::PREBID_USER_ID_OPTOUT_COOKIE;
-use crate::ec::write_plan::{member_len, prune_for_write, serialized_len};
+use crate::ec::write_plan::{member_len, prune_for_write, serialized_len, set_aside_retry_after};
 
 use crate::settings::{
     HashedEmailHeader, HashedEmailMethod, HashedEmailSource, IdentityProviderConfig,
@@ -596,12 +596,14 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             // A row too full to take the partner's UID is not pulled for: the
             // planner would drop the UID for size, leaving the source empty,
             // so the partner would be called again on every navigation. The
-            // row is measured as the planner will see it, after pruning, so
-            // expired UIDs never keep the source from being pulled.
+            // row is measured as the planner will see it, after pruning and
+            // with retry memory set aside, so expired UIDs and other
+            // providers' deadlines never keep the source from being pulled.
             if let (Some(reserve), Some(entry)) = (registered.policy.pull_uid_reserve, entry) {
                 let pruned = pruned.get_or_insert_with(|| {
                     let mut row = entry.clone();
                     prune_for_write(&mut row, now);
+                    set_aside_retry_after(&mut row);
                     row
                 });
                 if !has_room_for_pull(pruned, source.as_str(), reserve) {
@@ -1420,7 +1422,8 @@ const FIRST_IDS_MEMBER_BYTES: usize = r#","ids":{}"#.len() - 1;
 
 /// Whether the write planner would keep a pulled UID for `source` that adds
 /// at most `reserve` bytes to `pruned`, the row after
-/// [`prune_for_write`].
+/// [`prune_for_write`] with its retry memory set aside by
+/// [`set_aside_retry_after`], since the planner sizes UIDs without it.
 ///
 /// A row already over [`MAX_ENTRY_BYTES`] was written before the cap; the
 /// planner drops its largest other records so the pulled UID lands, so it
@@ -3188,6 +3191,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn another_providers_deadline_never_takes_a_pulled_uids_room() {
+        // Arrange: exactly the reserve is free once another provider's
+        // deadline, which yields to any UID, is set aside.
+        let coordinator = widest_pull_sync_coordinator();
+        let reserve = coordinator.providers[0]
+            .policy
+            .pull_uid_reserve
+            .expect("should reserve room for a pull-sync partner");
+        let mut entry = row_with_free_bytes(reserve, true);
+        let provider = ProviderId::new("other-provider");
+        entry.retry_after.insert(provider.clone(), 6000);
+        assert!(
+            serialized_len(&entry) + reserve > MAX_ENTRY_BYTES,
+            "should leave less than the reserve beside the deadline"
+        );
+        let snapshot = seeded_snapshot(&entry);
+        let transport = CannedTransport::new(|| {
+            Ok(TransportResponse {
+                status: http::StatusCode::OK,
+                headers: http::HeaderMap::new(),
+                body: bytes::Bytes::from("x".repeat(MAX_UID_LENGTH)),
+            })
+        });
+
+        // Act
+        let due = coordinator.any_due(Some(&entry), UnixSeconds::new(1000));
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+        let change = planned_change(&snapshot, &results);
+
+        // Assert
+        assert!(due, "should not let the caller skip the row read");
+        assert_eq!(transport.sent.borrow().len(), 1, "should pull the source");
+        let Some(crate::ec::page_load::RowChange::Update { entry, .. }) = change else {
+            panic!("should plan an update, got {change:?}");
+        };
+        assert_eq!(
+            entry
+                .ids
+                .get("ids.example.com")
+                .map(|record| record.uid.len()),
+            Some(MAX_UID_LENGTH),
+            "should keep the pulled UID"
+        );
+        assert!(
+            !entry.retry_after.contains_key(&provider),
+            "should drop the deadline that no longer fits beside the pulled UID"
+        );
+        assert!(
+            serialized_len(&entry) <= MAX_ENTRY_BYTES,
+            "should keep the row within the cap"
+        );
     }
 
     #[test]
