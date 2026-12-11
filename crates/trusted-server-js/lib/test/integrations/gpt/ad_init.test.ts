@@ -3181,6 +3181,8 @@ describe('installTsRenderBridge', () => {
 
   beforeEach(() => {
     vi.resetModules();
+    // Keep timers the bridge schedules during dispatch visible to settleCacheWork().
+    vi.useFakeTimers();
     publisherNativeScript = undefined;
     // Remove ALL accumulated 'message' handlers from previous test module imports
     // to prevent stale bridge listeners from intercepting our test event.
@@ -3225,20 +3227,18 @@ describe('installTsRenderBridge', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     document.getElementById('div-header')?.remove();
     delete (window as TestWindow).tsjs;
   });
 
-  async function settleCacheWork(): Promise<void> {
+  async function settleCacheWork(label = 'bridge work'): Promise<void> {
     // Fetch and response bodies are test-controlled. Drain their promise handlers
-    // without running an unrelated bridge timer or assuming a microtask count.
-    vi.useFakeTimers();
-    try {
-      await vi.advanceTimersByTimeAsync(0);
-    } finally {
-      vi.useRealTimers();
-    }
+    // without running an unrelated bridge timer or assuming a microtask count, and
+    // fail if dispatch or the drain left work deferred to a timer.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount(), `${label} should not leave timers pending`).toBe(0);
   }
 
   function createTrustedSlotIframe(divId = 'div-header'): Window {
@@ -5704,6 +5704,8 @@ describe('installTsRenderBridge', () => {
       }) as unknown as MessageEvent
     );
 
+    await settleCacheWork();
+
     expect(fetchStub).not.toHaveBeenCalled();
     expect(stopSpy).toHaveBeenCalled();
     expect(portMessages).toHaveLength(1);
@@ -5766,6 +5768,7 @@ describe('installTsRenderBridge', () => {
           stopImmediatePropagation: stopSpy,
         }) as unknown as MessageEvent
       );
+      await settleCacheWork();
 
       expect(portMessages).toHaveLength(1);
 
@@ -5841,6 +5844,7 @@ describe('installTsRenderBridge', () => {
           stopImmediatePropagation: stopSpy,
         }) as unknown as MessageEvent
       );
+      await settleCacheWork();
 
       expect(portMessages).toHaveLength(1);
 
@@ -6012,7 +6016,7 @@ describe('installTsRenderBridge', () => {
         const stop = vi.spyOn(event, 'stopImmediatePropagation');
         window.dispatchEvent(event);
         expect(stop, name).not.toHaveBeenCalled();
-        await settleCacheWork();
+        await settleCacheWork(name);
         expect(fetchStub, name).not.toHaveBeenCalled();
         expect(postMessage, name).not.toHaveBeenCalled();
         expect(beaconSpy, name).not.toHaveBeenCalled();
