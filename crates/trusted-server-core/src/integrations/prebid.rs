@@ -54,8 +54,9 @@ use crate::integrations::{
 #[cfg(test)]
 use crate::openrtb::{
     Banner, ConsentedProvidersSettings, Device, Format, Geo, Imp, ImpExt, ImpStoredRequest,
-    OpenRtbRequest, PrebidExt, PrebidImpExt, Publisher, Regs, RegsExt, RequestExt, Site, ToExt,
-    TrustedServerExt, User, UserExt, to_openrtb_i32, to_openrtb_user_eids,
+    JsonField, OpenRtbRequest, PrebidExt, PrebidImpExt, Publisher, Regs, RegsExt, RequestExt, Site,
+    ToExt, TrustedServerExt, User, UserExt, impression_extension, regs_extension,
+    request_extension, to_openrtb_i32, to_openrtb_user_eids, user_extension,
 };
 #[cfg(test)]
 use crate::outbound::{DEFAULT_BUFFERED_RESPONSE_BYTES, buffered, outbound_request};
@@ -2769,8 +2770,8 @@ impl PrebidAuctionProvider {
 
                         match (width, height) {
                             (Some(width), Some(height)) => Some(Format {
-                                w: Some(width),
-                                h: Some(height),
+                                w: width,
+                                h: height,
                                 ..Default::default()
                             }),
                             _ => None,
@@ -2948,7 +2949,7 @@ impl PrebidAuctionProvider {
                 };
 
                 Some(Imp {
-                    id: Some(slot.id.clone()),
+                    id: slot.id.clone(),
                     banner: Some(Banner {
                         format: formats,
                         ..Default::default()
@@ -2958,15 +2959,16 @@ impl PrebidAuctionProvider {
                     // multi-currency support is needed, this should come from
                     // config or the AdSlot itself.
                     bidfloorcur: slot.floor_price.map(|_| DEFAULT_CURRENCY.to_string()),
-                    secure: Some(true), // require HTTPS creatives
-                    tagid: Some(slot.id.clone()),
+                    // Require HTTPS creatives.
+                    secure: Some(1),
+                    other: [("tagid".to_string(), Json::String(slot.id.clone()))].into_iter().collect(),
                     ext: ImpExt {
                         prebid: PrebidImpExt {
                             bidder,
                             storedrequest,
                         },
                     }
-                    .to_ext(),
+                    .to_ext().map(impression_extension),
                     ..Default::default()
                 })
             })
@@ -3005,7 +3007,8 @@ impl PrebidAuctionProvider {
                         consented_providers: Some(ac.clone()),
                     }),
             }
-            .to_ext(),
+            .to_ext()
+            .map(user_extension),
             // EIDs resolved from the KV identity graph and consent-gated
             // in `handle_auction` via `gate_eids_by_consent`.
             eids: to_openrtb_user_eids(request.user.eids.as_deref()),
@@ -3064,29 +3067,43 @@ impl PrebidAuctionProvider {
                 ip: d.ip.clone(),
                 geo: d.geo.as_ref().map(|geo| Geo {
                     country: Some(geo.country.clone()),
-                    city: geo.city.clone(),
-                    region: geo.region.clone(),
                     lat: geo.coordinates.map(|coordinates| coordinates.latitude),
                     lon: geo.coordinates.map(|coordinates| coordinates.longitude),
-                    // Fastly returns 0 for "no metro code".
-                    metro: geo
-                        .metro_code
-                        .filter(|code| *code > 0)
-                        .map(|code| code.to_string()),
-                    r#type: Some(2),
+                    other: [
+                        ("type", Some(serde_json::json!(2))),
+                        (
+                            "city",
+                            geo.city.as_ref().map(|city| serde_json::json!(city)),
+                        ),
+                        (
+                            "region",
+                            geo.region.as_ref().map(|region| serde_json::json!(region)),
+                        ),
+                        (
+                            "metro",
+                            geo.metro_code
+                                .filter(|code| *code > 0)
+                                .map(|code| serde_json::json!(code.to_string())),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(name, value)| value.map(|value| (name.to_owned(), value)))
+                    .collect(),
                     ..Default::default()
                 }),
-                dnt,
+                dnt: dnt.map(i32::from),
                 // Clone needed: `language` is also used in the `or_else`
                 // fallback below when `request.device` is `None`.
-                language: language.clone(),
+                language: language
+                    .clone()
+                    .map_or(JsonField::Missing, JsonField::Value),
                 ..Default::default()
             })
             .or_else(|| {
                 if dnt.is_some() || language.is_some() {
                     Some(Device {
-                        dnt,
-                        language,
+                        dnt: dnt.map(i32::from),
+                        language: language.map_or(JsonField::Missing, JsonField::Value),
                         ..Default::default()
                     })
                 } else {
@@ -3126,7 +3143,8 @@ impl PrebidAuctionProvider {
                 ts,
             }),
         }
-        .to_ext();
+        .to_ext()
+        .map(request_extension);
 
         // Extract Referer header for site.ref
         let referer = context
@@ -3141,15 +3159,18 @@ impl PrebidAuctionProvider {
         // budget, and the edge backend stops waiting after that long. Telling
         // PBS it has more time than the edge will wait turns partial bids into
         // edge timeouts.
-        let tmax = to_openrtb_i32(context.timeout_ms, "tmax", "request");
+        let tmax = to_openrtb_i32(context.timeout_ms, "tmax", "request").map(i64::from);
 
         let request = OpenRtbRequest {
-            id: Some(request.id.clone()),
+            id: request.id.clone(),
             imp: imps,
             site: Some(Site {
                 domain: Some(request.publisher.domain.clone()),
                 page: page_url,
-                r#ref: referer,
+                other: referer
+                    .map(|reference| ("ref".to_string(), Json::String(reference)))
+                    .into_iter()
+                    .collect(),
                 publisher: Some(Publisher {
                     domain: Some(request.publisher.domain.clone()),
                     ..Default::default()
@@ -3159,7 +3180,7 @@ impl PrebidAuctionProvider {
             user,
             device,
             regs,
-            test: self.config.test_mode.then_some(true),
+            test: self.config.test_mode.then_some(1),
             tmax,
             cur: vec![DEFAULT_CURRENCY.to_string()],
             ext,
@@ -3231,8 +3252,7 @@ impl PrebidAuctionProvider {
         let us_privacy = ctx.raw_us_privacy.clone();
         let (gpp, gpp_sid) = crate::consent::regs_gpp_fields(ctx, gdpr);
 
-        // RegsExt uses u8 for GDPR (Prebid convention) while the top-level
-        // Regs uses bool (OpenRTB proto). Map accordingly.
+        // Preserve integer GDPR signals in both wire locations.
         let gdpr_u8 = gdpr.map(u8::from);
         let ext = RegsExt {
             gdpr: gdpr_u8,
@@ -3243,11 +3263,12 @@ impl PrebidAuctionProvider {
 
         Some(Regs {
             coppa: None,
-            gdpr,
+            gdpr: gdpr.map(i32::from),
             us_privacy,
             gpp,
-            gpp_sid: gpp_sid.unwrap_or_default(),
-            ext: ext.to_ext(),
+            gpp_sid: gpp_sid.filter(|ids| !ids.is_empty()),
+            ext: ext.to_ext().map(regs_extension),
+            ..Default::default()
         })
     }
 
@@ -6280,7 +6301,7 @@ external_bundle_sri = "sha384-AAAA"
 
         assert_eq!(
             openrtb.test,
-            Some(true),
+            Some(1),
             "should set top-level OpenRTB test field when test_mode is enabled"
         );
 
@@ -6449,9 +6470,9 @@ external_bundle_sri = "sha384-AAAA"
         );
         let imp = &openrtb.imp[0];
 
-        assert_eq!(imp.secure, Some(true), "should require HTTPS creatives");
+        assert_eq!(imp.secure, Some(1), "should require HTTPS creatives");
         assert_eq!(
-            imp.tagid.as_deref(),
+            imp.other.get("tagid").and_then(Json::as_str),
             Some("slot-1"),
             "should set tagid from slot id"
         );
@@ -6502,7 +6523,7 @@ external_bundle_sri = "sha384-AAAA"
         );
         assert_eq!(
             openrtb.regs.as_ref().and_then(|r| r.gdpr),
-            Some(true),
+            Some(1),
             "should set regs.gdpr=true for EU country"
         );
     }
@@ -6542,7 +6563,7 @@ external_bundle_sri = "sha384-AAAA"
             "cookies_only should carry policy-sourced consent in the body"
         );
         let regs = openrtb.regs.as_ref().expect("should include consent regs");
-        assert_eq!(regs.gdpr, Some(true), "should carry GDPR applicability");
+        assert_eq!(regs.gdpr, Some(1), "should carry GDPR applicability");
         assert_eq!(
             regs.us_privacy.as_deref(),
             Some("1YNN"),
@@ -6593,7 +6614,7 @@ external_bundle_sri = "sha384-AAAA"
 
         assert_eq!(
             openrtb.regs.as_ref().and_then(|r| r.gdpr),
-            Some(true),
+            Some(1),
             "should set regs.gdpr=true when consent string present, even for non-EU geo"
         );
     }
@@ -6662,7 +6683,7 @@ external_bundle_sri = "sha384-AAAA"
 
         assert_eq!(
             openrtb.regs.as_ref().and_then(|r| r.gdpr),
-            Some(true),
+            Some(1),
             "should conservatively assume GDPR when geo is absent but consent exists"
         );
     }
@@ -6758,8 +6779,8 @@ external_bundle_sri = "sha384-AAAA"
         );
         assert_eq!(
             regs.gpp_sid,
-            vec![2i32, 6i32],
-            "should populate top-level regs.gpp_sid"
+            Some(vec![2i32, 6i32]),
+            "should convert gpp_sid u16 to i32"
         );
 
         // Verify dual-placement in ext
@@ -6768,12 +6789,12 @@ external_bundle_sri = "sha384-AAAA"
             .as_ref()
             .expect("should have ext for dual-placement");
         assert_eq!(
-            ext.get("gpp").and_then(|v| v.as_str()),
+            ext.other.get("gpp").and_then(|v| v.as_str()),
             Some("DBACNYA~CPXxRfA"),
             "should mirror gpp in regs.ext"
         );
         assert_eq!(
-            ext.get("gpp_sid"),
+            ext.other.get("gpp_sid"),
             Some(&serde_json::json!([2, 6])),
             "should mirror gpp_sid in regs.ext"
         );
@@ -6798,18 +6819,22 @@ external_bundle_sri = "sha384-AAAA"
 
         assert_eq!(
             regs.gdpr,
-            Some(false),
+            Some(0),
             "US request with __gpp_sid=7 should emit gdpr=false, not gdpr=true"
         );
         assert_eq!(regs.gpp.as_deref(), Some(gpp_string.as_str()));
-        assert_eq!(regs.gpp_sid, vec![7i32], "should forward applicable [7]");
+        assert_eq!(
+            regs.gpp_sid,
+            Some(vec![7i32]),
+            "should forward applicable [7]"
+        );
 
         let ext = regs
             .ext
             .as_ref()
             .expect("should mirror fields into regs.ext");
-        assert_eq!(ext.get("gdpr"), Some(&serde_json::json!(0)));
-        assert_eq!(ext.get("gpp_sid"), Some(&serde_json::json!([7])));
+        assert_eq!(ext.other.get("gdpr"), Some(&serde_json::json!(0)));
+        assert_eq!(ext.other.get("gpp_sid"), Some(&serde_json::json!([7])));
     }
 
     #[test]
@@ -6825,10 +6850,10 @@ external_bundle_sri = "sha384-AAAA"
         let regs = PrebidAuctionProvider::build_regs(Some(&ctx))
             .expect("should produce regs for GPP [-1] sentinel");
 
-        assert_eq!(regs.gdpr, Some(false));
+        assert_eq!(regs.gdpr, Some(0));
         assert_eq!(
             regs.gpp_sid,
-            vec![-1i32],
+            Some(vec![-1i32]),
             "should forward -1 in top-level regs.gpp_sid"
         );
         let ext = regs
@@ -6836,7 +6861,7 @@ external_bundle_sri = "sha384-AAAA"
             .as_ref()
             .expect("should mirror fields into regs.ext");
         assert_eq!(
-            ext.get("gpp_sid"),
+            ext.other.get("gpp_sid"),
             Some(&serde_json::json!([-1])),
             "should mirror -1 in regs.ext.gpp_sid"
         );
@@ -6893,7 +6918,7 @@ external_bundle_sri = "sha384-AAAA"
 
             assert_eq!(
                 regs.gdpr,
-                Some(true),
+                Some(1),
                 "should keep gdpr=1 for {sids:?} {jurisdiction:?}"
             );
             assert!(
@@ -6901,16 +6926,16 @@ external_bundle_sri = "sha384-AAAA"
                 "should omit regs.gpp for {sids:?} {jurisdiction:?}"
             );
             assert!(
-                regs.gpp_sid.is_empty(),
+                regs.gpp_sid.is_none(),
                 "should omit regs.gpp_sid for {sids:?} {jurisdiction:?}"
             );
             let ext = regs
                 .ext
                 .as_ref()
                 .expect("should mirror fields into regs.ext");
-            assert_eq!(ext.get("gdpr"), Some(&serde_json::json!(1)));
+            assert_eq!(ext.other.get("gdpr"), Some(&serde_json::json!(1)));
             assert!(
-                ext.get("gpp").is_none() && ext.get("gpp_sid").is_none(),
+                ext.other.get("gpp").is_none() && ext.other.get("gpp_sid").is_none(),
                 "should omit regs.ext GPP fields for {sids:?} {jurisdiction:?}"
             );
         }
@@ -6928,14 +6953,15 @@ external_bundle_sri = "sha384-AAAA"
             };
             let regs = PrebidAuctionProvider::build_regs(Some(&us_tcf))
                 .expect("should produce regs for US TCF context");
-            assert_eq!(regs.gdpr, Some(true));
+            assert_eq!(regs.gdpr, Some(1));
             assert_eq!(
                 regs.gpp.as_deref(),
                 Some("DBACNYA~CPXxRfA"),
                 "US-state request should keep regs.gpp for {sids:?}"
             );
             assert_eq!(
-                regs.gpp_sid, sids,
+                regs.gpp_sid.as_ref(),
+                Some(&sids),
                 "US-state request should keep regs.gpp_sid for {sids:?}"
             );
         }
@@ -6953,7 +6979,7 @@ external_bundle_sri = "sha384-AAAA"
         assert_eq!(regs.gpp.as_deref(), Some("DBACNYA~CPXxRfA"));
         assert_eq!(
             regs.gpp_sid,
-            vec![2, 7],
+            Some(vec![2, 7]),
             "should forward gpp_sid that includes section 2"
         );
     }
@@ -6974,7 +7000,7 @@ external_bundle_sri = "sha384-AAAA"
 
         assert_eq!(
             regs.gdpr,
-            Some(true),
+            Some(1),
             "should set gdpr=true from GDPR jurisdiction even without TCF string"
         );
     }
@@ -7013,7 +7039,7 @@ external_bundle_sri = "sha384-AAAA"
 
         assert_eq!(
             regs.gdpr,
-            Some(false),
+            Some(0),
             "should set gdpr=false for non-regulated jurisdiction"
         );
     }
@@ -7039,30 +7065,30 @@ external_bundle_sri = "sha384-AAAA"
 
         // Top-level uses bool (OpenRTB proto); ext uses integer (Prebid convention).
         // Both serialize to the same JSON value (1).
-        assert_eq!(regs.gdpr, Some(true), "top-level gdpr should be true");
+        assert_eq!(regs.gdpr, Some(1), "top-level gdpr should be true");
         assert_eq!(
-            ext.get("gdpr").and_then(serde_json::Value::as_u64),
+            ext.other.get("gdpr").and_then(serde_json::Value::as_u64),
             Some(1),
             "ext.gdpr should be 1 (mirroring top-level)"
         );
 
         assert_eq!(regs.us_privacy.as_deref(), Some("1YNN"));
         assert_eq!(
-            ext.get("us_privacy").and_then(|v| v.as_str()),
+            ext.other.get("us_privacy").and_then(|v| v.as_str()),
             Some("1YNN"),
             "ext.us_privacy should mirror top-level"
         );
 
         assert_eq!(regs.gpp.as_deref(), Some("DBACNYA~CPXxRfA"));
         assert_eq!(
-            ext.get("gpp").and_then(|v| v.as_str()),
+            ext.other.get("gpp").and_then(|v| v.as_str()),
             Some("DBACNYA~CPXxRfA"),
             "ext.gpp should mirror top-level"
         );
 
-        assert_eq!(regs.gpp_sid, vec![2i32, 7i32]);
+        assert_eq!(regs.gpp_sid, Some(vec![2i32, 7i32]));
         assert_eq!(
-            ext.get("gpp_sid"),
+            ext.other.get("gpp_sid"),
             Some(&serde_json::json!([2, 7])),
             "ext.gpp_sid should mirror top-level"
         );
@@ -7081,10 +7107,13 @@ external_bundle_sri = "sha384-AAAA"
         let regs = PrebidAuctionProvider::build_regs(Some(&ctx))
             .expect("should produce regs for gdpr_applies");
 
-        assert_eq!(regs.gdpr, Some(true));
+        assert_eq!(regs.gdpr, Some(1));
         // ext should exist because RegsExt has gdpr=Some(1)
         let ext = regs.ext.as_ref().expect("should have ext when gdpr is set");
-        assert_eq!(ext.get("gdpr").and_then(serde_json::Value::as_u64), Some(1));
+        assert_eq!(
+            ext.other.get("gdpr").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
     }
 
     #[test]
@@ -7112,7 +7141,7 @@ external_bundle_sri = "sha384-AAAA"
         );
         let device = openrtb.device.as_ref().expect("should have device");
 
-        assert_eq!(device.dnt, Some(true), "should set dnt from DNT header");
+        assert_eq!(device.dnt, Some(1), "should set dnt from DNT header");
     }
 
     #[test]
@@ -7142,7 +7171,7 @@ external_bundle_sri = "sha384-AAAA"
         let device = openrtb.device.as_ref().expect("should have device");
 
         assert_eq!(
-            device.language.as_deref(),
+            device.language.as_ref().map(String::as_str),
             Some("en"),
             "should extract primary ISO-639 language tag (stripped of locale subtag)"
         );
@@ -7174,8 +7203,8 @@ external_bundle_sri = "sha384-AAAA"
         );
         let device = openrtb.device.as_ref().expect("should have device");
 
-        assert_eq!(
-            device.language, None,
+        assert!(
+            device.language.is_missing(),
             "empty Accept-Language header should not produce Some(\"\")"
         );
     }
@@ -7255,7 +7284,7 @@ external_bundle_sri = "sha384-AAAA"
         assert_eq!(geo.lat, Some(40.7128), "should set latitude");
         assert_eq!(geo.lon, Some(-74.006), "should set longitude");
         assert_eq!(
-            geo.metro.as_deref(),
+            geo.other.get("metro").and_then(Json::as_str),
             Some("501"),
             "should set metro (DMA code)"
         );
@@ -7265,12 +7294,12 @@ external_bundle_sri = "sha384-AAAA"
             "should export the supplied US country to Prebid"
         );
         assert_eq!(
-            geo.city.as_deref(),
+            geo.other.get("city").and_then(Json::as_str),
             Some("New York"),
             "should export the supplied New York city to Prebid"
         );
         assert_eq!(
-            geo.region.as_deref(),
+            geo.other.get("region").and_then(Json::as_str),
             Some("NY"),
             "should export the supplied NY region to Prebid"
         );
@@ -7457,8 +7486,8 @@ external_bundle_sri = "sha384-AAAA"
             1,
             "should keep only valid banner formats when one is out of range"
         );
-        assert_eq!(formats[0].w, Some(300), "should preserve valid width");
-        assert_eq!(formats[0].h, Some(250), "should preserve valid height");
+        assert_eq!(formats[0].w, 300, "should preserve valid width");
+        assert_eq!(formats[0].h, 250, "should preserve valid height");
     }
 
     #[test]
@@ -7515,7 +7544,7 @@ external_bundle_sri = "sha384-AAAA"
         let site = openrtb.site.as_ref().expect("should have site");
 
         assert_eq!(
-            site.r#ref.as_deref(),
+            site.other.get("ref").and_then(Json::as_str),
             Some("https://google.com/search?q=test"),
             "should set site.ref from Referer header"
         );
@@ -8128,7 +8157,8 @@ external_bundle_sri = "sha384-AAAA"
 
     fn bidder_params(ortb: &OpenRtbRequest) -> &serde_json::Map<String, Json> {
         let ext = ortb.imp[0].ext.as_ref().expect("should have imp ext");
-        ext.get("prebid")
+        ext.other
+            .get("prebid")
             .and_then(|p| p.get("bidder"))
             .and_then(|b| b.as_object())
             .expect("should have prebid.bidder in imp ext")
@@ -8139,7 +8169,7 @@ external_bundle_sri = "sha384-AAAA"
     /// typos at compile time.
     fn get_prebid_ext(req: &OpenRtbRequest) -> PrebidExt {
         let ext = req.ext.as_ref().expect("should have request ext");
-        serde_json::from_value(ext["prebid"].clone()).expect("should deserialise ext.prebid")
+        serde_json::from_value(ext.other["prebid"].clone()).expect("should deserialise ext.prebid")
     }
 
     // ========================================================================
@@ -9202,7 +9232,7 @@ set = { placementId = "explicit_header" }
 
         let ortb = call_to_openrtb(base_config(), &request);
         let ext = ortb.imp[0].ext.as_ref().expect("should have imp ext");
-        let prebid = ext.get("prebid").expect("should have prebid in ext");
+        let prebid = ext.other.get("prebid").expect("should have prebid in ext");
 
         assert_eq!(
             prebid["storedrequest"]["id"], "homepage_header_ad",
@@ -9224,7 +9254,7 @@ set = { placementId = "explicit_header" }
 
         let ortb = call_to_openrtb(config, &request);
         let ext = ortb.imp[0].ext.as_ref().expect("should have imp ext");
-        let prebid = ext.get("prebid").expect("should have prebid in ext");
+        let prebid = ext.other.get("prebid").expect("should have prebid in ext");
 
         assert!(
             prebid.get("storedrequest").is_none(),
@@ -9342,7 +9372,7 @@ bidders = ["kargo"]
 
         let ortb = call_to_openrtb(config, &request);
         let ext = ortb.imp[0].ext.as_ref().expect("should have imp ext");
-        let prebid = ext.get("prebid").expect("should have prebid in ext");
+        let prebid = ext.other.get("prebid").expect("should have prebid in ext");
 
         assert!(
             prebid.get("bidder").is_none(),
@@ -9415,7 +9445,7 @@ bidders = ["kargo"]
 
         let ortb = call_to_openrtb(config, &request);
         let ext = ortb.imp[0].ext.as_ref().expect("should have imp ext");
-        let prebid = ext.get("prebid").expect("should have prebid in ext");
+        let prebid = ext.other.get("prebid").expect("should have prebid in ext");
 
         assert!(
             prebid.get("bidder").is_none(),
@@ -9452,7 +9482,7 @@ bidders = ["appnexus"]
 
         let ortb = call_to_openrtb(config, &request);
         let ext = ortb.imp[0].ext.as_ref().expect("should have imp ext");
-        let prebid = ext.get("prebid").expect("should have prebid in ext");
+        let prebid = ext.other.get("prebid").expect("should have prebid in ext");
 
         assert!(
             prebid.get("bidder").is_none(),
@@ -9511,7 +9541,7 @@ bidders = ["kargo", "triplelift"]
 
         let ortb = call_to_openrtb(config, &request);
         let ext = ortb.imp[0].ext.as_ref().expect("should have imp ext");
-        let prebid = ext.get("prebid").expect("should have prebid in ext");
+        let prebid = ext.other.get("prebid").expect("should have prebid in ext");
 
         assert!(
             prebid.get("bidder").is_none(),
@@ -9925,6 +9955,137 @@ set = { networkId = 42 }
             parsed.metadata["response_admission"]["rejection_reasons"]["invalid_bid"], 1,
             "should report the invalid bid"
         );
+    }
+
+    #[test]
+    fn openrtb_shared_types_admission_prebid_preserves_cache_and_siblings() {
+        let provider = PrebidAuctionProvider::new(base_config());
+        let input = planned_prebid_input(&["fictional-slot"]);
+        let profile = planned_prebid_profile(false);
+        let wire = json!({
+            "id": "unrelated-response",
+            "seatbid": [{
+                "seat": "fictional-seat",
+                "bid": [{
+                    "id": null,
+                    "impid": "fictional-slot",
+                    "price": 1.5,
+                    "adm": "<div>Fictional ad</div>",
+                    "w": 300,
+                    "h": 250,
+                    "adomain": ["advertiser.example", 42],
+                    "nurl": "https://notifications.example/win",
+                    "burl": "https://notifications.example/bill",
+                    "adid": "fictional-ad",
+                    "crid": "fictional-creative",
+                    "ext": {
+                        "prebid": {"cache": {"bids": {
+                            "cacheId": "fictional-cache",
+                            "url": "https://cache.example/cache?discard=query"
+                        }}},
+                        "unknown": {"private": "do-not-forward"}
+                    }
+                }, {
+                    "id": "malformed",
+                    "impid": "fictional-slot",
+                    "price": "invalid",
+                    "w": 300,
+                    "h": 250
+                }]
+            }],
+            "ext": {
+                "responsetimemillis": {"fictional-seat": 9},
+                "errors": {"fictional-seat": []},
+                "warnings": {"fictional-seat": ["fictional-warning"]},
+                "debug": {"private": "do-not-forward"},
+                "prebid": {"bidstatus": [{"private": "do-not-forward"}]}
+            }
+        });
+        for malformed_first in [false, true] {
+            let mut wire = wire.clone();
+            if malformed_first {
+                wire["seatbid"][0]["bid"]
+                    .as_array_mut()
+                    .expect("should contain PBS sibling fixtures")
+                    .reverse();
+            }
+            let mut legacy = provider.parse_openrtb_response(&wire, 9);
+            provider.enrich_response_metadata(&wire, &mut legacy);
+            let mut planned = parse_planned_prebid_openrtb("pbs-instance", &input, &wire, 9);
+            enrich_planned_prebid_metadata(&profile, &wire, &mut planned);
+
+            assert_eq!(
+                legacy.bids.len(),
+                1,
+                "should retain the valid legacy PBS sibling"
+            );
+            assert_eq!(
+                planned.bids.len(),
+                1,
+                "should retain the valid planned PBS sibling"
+            );
+            assert!(
+                legacy.bids[0].returned_seat.is_none(),
+                "should preserve the legacy seat contract"
+            );
+            assert_eq!(
+                planned.bids[0].returned_seat.as_deref(),
+                Some("fictional-seat"),
+                "should retain the planned upstream seat"
+            );
+            for response in [&legacy, &planned] {
+                assert_eq!(
+                    response.status,
+                    crate::auction::types::BidStatus::Success,
+                    "should retain the valid PBS sibling"
+                );
+                assert_eq!(
+                    serde_json::to_value(&response.bids)
+                        .expect("should serialize admitted PBS bids"),
+                    json!([{
+                        "slot_id": "fictional-slot",
+                        "price": 1.5,
+                        "currency": "USD",
+                        "creative": "<div>Fictional ad</div>",
+                        "adomain": ["advertiser.example"],
+                        "bidder": "fictional-seat",
+                        "width": 300,
+                        "height": 250,
+                        "nurl": "https://notifications.example/win",
+                        "burl": "https://notifications.example/bill",
+                        "ad_id": "fictional-ad",
+                        "creative_id": "fictional-creative",
+                        "cache_id": "fictional-cache",
+                        "cache_host": "cache.example",
+                        "cache_path": "/cache",
+                        "metadata": {}
+                    }]),
+                    "should preserve the complete PBS projection without inventing an ID or forwarding extensions"
+                );
+            }
+            let metadata = json!({
+                "responsetimemillis": {"fictional-seat": 9},
+                "errors": {"fictional-seat": []},
+                "warnings": {"fictional-seat": ["fictional-warning"]}
+            });
+            assert_eq!(
+                serde_json::to_value(&legacy.metadata)
+                    .expect("should serialize legacy PBS metadata"),
+                metadata,
+                "should retain permitted metadata and exclude debug data"
+            );
+            let mut planned_metadata = metadata;
+            planned_metadata["response_admission"] = json!({
+                "rejected_bid_count": 1,
+                "rejection_reasons": {"invalid_bid": 1}
+            });
+            assert_eq!(
+                serde_json::to_value(&planned.metadata)
+                    .expect("should serialize planned PBS metadata"),
+                planned_metadata,
+                "should also account for the rejected planned sibling"
+            );
+        }
     }
 
     #[test]
@@ -10819,8 +10980,8 @@ set = { networkId = 42 }
             "should retain Google Additional Consent only in PBS's existing extension"
         );
         assert_eq!(
-            disabled,
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"request_host":"publisher.example","request_scheme":"https"}}}"#,
+            disabled_value,
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"request_host":"publisher.example","request_scheme":"https"}}}"#.parse::<serde_json::Value>().expect("should parse the current wire fixture"),
             "should preserve the complete disabled PBS wire shape"
         );
 
@@ -10854,11 +11015,10 @@ set = { networkId = 42 }
             Some((&signer, signature, &signing)),
             request_info,
         );
-        let enabled =
-            serde_json::to_string(&enabled).expect("should serialize enabled PBS request");
+        let enabled = serde_json::to_value(&enabled).expect("should serialize enabled PBS request");
         assert_eq!(
             enabled,
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#,
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}]},"tagid":"fictional-slot","bidfloor":1.0,"bidfloorcur":"USD","secure":1,"ext":{"prebid":{"bidder":{"exampleBidder":{"placement":"fictional-placement"}}}}}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","ref":"https://referrer.example/story?fictional=1","publisher":{"domain":"publisher.example"}},"device":{"geo":{"lat":12.34,"lon":56.78,"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"ConsentedProvidersSettings":{"consented_providers":"fictional-ac"},"consent":"fictional-tcf"}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"prebid":{},"trusted_server":{"kid":"fictional-kid","request_host":"publisher.example","request_scheme":"https","signature":"LU_JUIA1BT80ShZNjSa4PIF5T-uMjEeodwKrV_6bXgh0hi1SYVtCKn9g_DTW62krmjCOFgoFYPHsu6L0nAcuDg","ts":1706900000,"version":"1.1"}}}"#.parse::<serde_json::Value>().expect("should parse the current wire fixture"),
             "should preserve the complete enabled PBS wire shape"
         );
     }

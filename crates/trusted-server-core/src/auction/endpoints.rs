@@ -884,6 +884,83 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn openrtb_shared_types_body_eids_keep_only_permitted_fields() {
+        let raw = json!([
+            null,
+            {"source": " ", "uids": [{"id": "invalid-source"}]},
+            {"uids": [{"id": "missing-source"}]},
+            {"source": "identity.example", "uids": null},
+            {
+                "source": " identity.example ",
+                "unknown": "do-not-forward",
+                "uids": [
+                    null,
+                    {"id": ""},
+                    {
+                        "id": " fictional-uid ",
+                        "atype": 571187,
+                        "ext": {"z": 2, "a": 1},
+                        "unknown": "do-not-forward"
+                    }
+                ]
+            }
+        ]);
+
+        let eids = parse_client_auction_eids(Some(&raw)).expect("should retain valid identity");
+
+        assert_eq!(
+            serde_json::to_value(eids).expect("should serialize normalized identity"),
+            json!([{
+                "source": " identity.example ",
+                "uids": [{
+                    "id": " fictional-uid ",
+                    "atype": 571187,
+                    "ext": {"a": 1, "z": 2}
+                }]
+            }]),
+            "should preserve permitted values without trimming or forwarding unknown fields"
+        );
+    }
+
+    #[test]
+    fn openrtb_shared_types_merge_restricts_shared_raw_fields() {
+        let client = parse_client_auction_eids(Some(&json!([
+            {"source": null, "uids": [{"id": "missing-source"}]},
+            {"source": "empty-identity.example", "uids": null},
+            {
+                "source": "identity.example",
+                "unknown": "do-not-forward",
+                "uids": [
+                    {"id": "same", "atype": 2, "ext": {"segment": "fictional"}},
+                    {"id": "client-only", "unknown": "do-not-forward"}
+                ]
+            }
+        ])))
+        .expect("should construct normalized client identities");
+        let server = parse_client_auction_eids(Some(&json!([{
+            "source": "identity.example",
+            "unknown": "do-not-forward",
+            "uids": [{"id": "same", "atype": 1, "unknown": "do-not-forward"}]
+        }])))
+        .expect("should construct normalized server identities");
+
+        let merged = merge_auction_eids(Some(client), Some(server))
+            .expect("should retain valid server and client identities");
+
+        assert_eq!(
+            serde_json::to_value(merged).expect("should serialize merged identities"),
+            json!([{
+                "source": "identity.example",
+                "uids": [
+                    {"id": "same", "atype": 1, "ext": {"segment": "fictional"}},
+                    {"id": "client-only"}
+                ]
+            }]),
+            "should keep server precedence and permitted extensions without forwarding new raw fields"
+        );
+    }
+
     #[derive(Default)]
     struct RecordingTelemetrySink {
         batches: Mutex<Vec<AuctionEventBatch>>,

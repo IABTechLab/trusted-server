@@ -42,6 +42,9 @@ anyhow = "1"
 assert_cmd = "2"
 async-stream = "0.3"
 async-trait = "0.1"
+auctioneer-config = { git = "https://github.com/IABTechLab/auctioneer", rev = "7f0ee8a97dab947cf9c75024a47a980fb8411262", default-features = false, features = ["config-model"] }
+auctioneer-bidder = { git = "https://github.com/IABTechLab/auctioneer", rev = "7f0ee8a97dab947cf9c75024a47a980fb8411262", default-features = false }
+auctioneer-openrtb = { git = "https://github.com/IABTechLab/auctioneer", rev = "7f0ee8a97dab947cf9c75024a47a980fb8411262" }
 axum = "0.8"
 base64 = "0.22"
 brotli = "8.0"
@@ -137,6 +140,9 @@ x509-parser = "0.16"
 # and no source change (stackpop/esi@chore/fastly-0.13); drop this patch
 # once the fix is released upstream. See issue #1122.
 [patch.crates-io]
+# Match Auctioneer's reviewed schema compiler and explicit regex cache APIs.
+jsonschema-macros-core = { git = "https://github.com/IABTechLab/auctioneer", rev = "7f0ee8a97dab947cf9c75024a47a980fb8411262" }
+regex-automata = { git = "https://github.com/IABTechLab/auctioneer", rev = "7f0ee8a97dab947cf9c75024a47a980fb8411262" }
 esi = { git = "https://github.com/stackpop/esi", rev = "75bfbb396d4cb7792610f1287cbec61675f13f38" }
 
 [workspace.lints.clippy]

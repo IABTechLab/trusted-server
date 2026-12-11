@@ -1,17 +1,65 @@
+use auctioneer_openrtb::ext::imp::ImpExt as SharedImpExt;
+use auctioneer_openrtb::ext::misc::{RegsExt as SharedRegsExt, UserExt as SharedUserExt};
+use auctioneer_openrtb::types::bid_request::BidRequestExt;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 
 use crate::auction::types::{BidRenderer, OrchestratorExt};
 
-pub type OpenRtbRequest = trusted_server_openrtb::BidRequest;
+pub type OpenRtbRequest = auctioneer_openrtb::types::bid_request::BidRequest;
+// Response encoding waits for Auctioneer #270 to preserve omitted currency.
 pub type OpenRtbResponse = trusted_server_openrtb::BidResponse;
 pub type OpenRtbBid = trusted_server_openrtb::Bid;
 /// `OpenRTB` 2.6 `user.eids` entry.
-pub type OpenRtbEid = trusted_server_openrtb::Eid;
+pub type OpenRtbEid = auctioneer_openrtb::types::user::Eid;
+/// An identifier in the shared `OpenRTB` EID wire model.
+pub type OpenRtbUid = auctioneer_openrtb::types::user::EidUid;
 
-pub use trusted_server_openrtb::{
-    Banner, Bid, BidResponse, Device, Format, Geo, Imp, Publisher, Regs, SeatBid, Site, ToExt, User,
-};
+pub use auctioneer_openrtb::types::bid_request::{Banner, Format, Imp};
+pub use auctioneer_openrtb::types::device::{Device, Geo};
+pub use auctioneer_openrtb::types::field::JsonField;
+pub use auctioneer_openrtb::types::inventory::{Publisher, Site};
+pub use auctioneer_openrtb::types::regs::Regs;
+pub use auctioneer_openrtb::types::user::User;
+pub use trusted_server_openrtb::{Bid, BidResponse, SeatBid, ToExt};
+
+/// Preserve already-selected request extensions without engine interpretation.
+pub(crate) fn request_extension(other: Map<String, Value>) -> BidRequestExt {
+    BidRequestExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Preserve already-selected impression extensions without engine interpretation.
+pub(crate) fn impression_extension(other: Map<String, Value>) -> SharedImpExt {
+    SharedImpExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Preserve the host's permitted user extension fields and their placement.
+pub(crate) fn user_extension(other: Map<String, Value>) -> SharedUserExt {
+    SharedUserExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Preserve the host's consent extension fields and their placement.
+pub(crate) fn regs_extension(other: Map<String, Value>) -> SharedRegsExt {
+    SharedRegsExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Encode already-normalized extension JSON for shared UID storage.
+pub(crate) fn uid_extension(value: &Value) -> Option<Box<RawValue>> {
+    serde_json::value::to_raw_value(value).ok()
+}
 
 /// Convert a `u32` value to `i32` for `OpenRTB` fields, logging a warning and
 /// returning `None` if the value exceeds `i32::MAX`.
@@ -136,33 +184,40 @@ pub struct Uid {
 /// extension is dropped.
 impl From<&Eid> for OpenRtbEid {
     fn from(eid: &Eid) -> Self {
+        let mut other = Map::new();
+        if let Some(inserter) = &eid.inserter {
+            other.insert("inserter".to_owned(), Value::String(inserter.clone()));
+        }
+        if let Some(matcher) = &eid.matcher {
+            other.insert("matcher".to_owned(), Value::String(matcher.clone()));
+        }
+        if let Some(method) = eid.mm {
+            other.insert("mm".to_owned(), Value::from(method));
+        }
+        if let Some(extension) = eid.ext.as_ref().and_then(Value::as_object) {
+            other.insert("ext".to_owned(), Value::Object(extension.clone()));
+        }
         Self {
-            inserter: eid.inserter.clone(),
             source: Some(eid.source.clone()),
-            matcher: eid.matcher.clone(),
-            mm: eid.mm,
-            uids: eid
-                .uids
-                .iter()
-                .map(trusted_server_openrtb::Uid::from)
-                .collect(),
-            ext: object_ext(eid.ext.as_ref()),
+            uids: (!eid.uids.is_empty()).then(|| eid.uids.iter().map(OpenRtbUid::from).collect()),
+            other,
         }
     }
 }
 
-impl From<&Uid> for trusted_server_openrtb::Uid {
+impl From<&Uid> for OpenRtbUid {
     fn from(uid: &Uid) -> Self {
         Self {
-            id: Some(uid.id.clone()),
+            id: uid.id.clone(),
             atype: uid.atype,
-            ext: object_ext(uid.ext.as_ref()),
+            ext: uid
+                .ext
+                .as_ref()
+                .filter(|value| value.is_object())
+                .and_then(uid_extension),
+            ..Default::default()
         }
     }
-}
-
-fn object_ext(ext: Option<&Value>) -> Option<trusted_server_openrtb::Object> {
-    ext.and_then(Value::as_object).cloned()
 }
 
 /// Builds the `OpenRTB` 2.6 `user.eids` list from resolved EIDs.
@@ -294,8 +349,33 @@ pub struct TraceResponseExt {
 
 #[cfg(test)]
 mod tests {
+    use core::any::TypeId;
+
     use super::*;
     use crate::auction::types::OrchestratorExt;
+
+    #[test]
+    fn openrtb_shared_types_request_has_upstream_type_identity() {
+        assert_eq!(
+            TypeId::of::<OpenRtbRequest>(),
+            TypeId::of::<auctioneer_openrtb::types::bid_request::BidRequest>(),
+            "should use the shared request type in default builds"
+        );
+    }
+
+    #[test]
+    fn openrtb_shared_types_identity_entities_have_upstream_type_identity() {
+        assert_eq!(
+            TypeId::of::<OpenRtbEid>(),
+            TypeId::of::<auctioneer_openrtb::types::user::Eid>(),
+            "should use the shared EID type"
+        );
+        assert_eq!(
+            TypeId::of::<OpenRtbUid>(),
+            TypeId::of::<auctioneer_openrtb::types::user::EidUid>(),
+            "should use the shared UID type"
+        );
+    }
 
     #[test]
     fn openrtb_response_round_trips_with_struct_literals() {
@@ -379,11 +459,12 @@ mod tests {
         };
         let regs = Regs {
             coppa: None,
-            gdpr: Some(true),
+            gdpr: Some(1),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
-            ext: ext.to_ext(),
+            gpp_sid: ext.gpp_sid.clone(),
+            ext: ext.to_ext().map(regs_extension),
+            ..Default::default()
         };
 
         let serialized = serde_json::to_value(&regs).expect("should serialize");
@@ -432,8 +513,9 @@ mod tests {
             gdpr: None,
             us_privacy: None,
             gpp: ext.gpp.clone(),
-            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
-            ext: ext.to_ext(),
+            gpp_sid: ext.gpp_sid.clone(),
+            ext: ext.to_ext().map(regs_extension),
+            ..Default::default()
         };
 
         let serialized = serde_json::to_value(&regs).expect("should serialize");
@@ -482,7 +564,8 @@ mod tests {
                     consented_providers: Some("2~2628.2316~dv.".to_owned()),
                 }),
             }
-            .to_ext(),
+            .to_ext()
+            .map(user_extension),
             ..Default::default()
         };
 

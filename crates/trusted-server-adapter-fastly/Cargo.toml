@@ -11,6 +11,8 @@ version = { workspace = true }
 workspace = true
 
 [features]
+# Stage the shared policy without enabling internal auction execution.
+auctioneer = ["trusted-server-core/auctioneer"]
 # Opt-in reusable sandbox lifecycle. Off by default, and `fastly.toml`'s build
 # command does not pass it, so production builds keep the single-request entry
 # point. Enabling the feature alone does not enable reuse: the bounds still
