@@ -548,7 +548,7 @@ fn encode_complete_body(
 /// - **Unified bundle** (`tsjs-unified.min.js`): core + immediate (non-deferred)
 ///   integration modules.
 /// - **Deferred module** (`tsjs-{id}.min.js`): a single self-contained IIFE for
-///   modules loaded with `defer` (e.g., prebid).
+///   modules loaded with `defer`.
 ///
 /// # Errors
 ///
@@ -568,7 +568,7 @@ pub fn handle_tsjs_dynamic(
     let filename = &path[PREFIX.len()..];
 
     if UNIFIED_FILENAMES.contains(&filename) {
-        // Serve core + immediate modules (excludes deferred like prebid).
+        // Serve core + immediate modules, excluding deferred modules.
         let module_ids = integration_registry.js_module_ids_immediate();
         let body = trusted_server_js::concatenate_modules(&module_ids);
         let hash = trusted_server_js::concatenated_hash(&module_ids);
@@ -11015,6 +11015,8 @@ mod tests {
                 serde_json::json!({
                     "enabled": enabled,
                     "external_bundle_url": "https://assets.example.com/prebid/bundle.js",
+                    "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                     "timeout_ms": timeout_ms,
                 }),
             );
@@ -14777,6 +14779,8 @@ mod tests {
                 serde_json::json!({
                     "enabled": true,
                     "external_bundle_url": "https://assets.example.com/prebid/bundle.js",
+                    "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                     "timeout_ms": timeout_ms,
                 }),
             );
@@ -22134,7 +22138,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
-    fn tsjs_dynamic_serves_prebid_shim_when_enabled() {
+    fn tsjs_dynamic_does_not_serve_packaged_prebid_installer() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -22153,8 +22157,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             .expect("should handle tsjs request");
         assert_eq!(
             response.status(),
-            StatusCode::OK,
-            "should serve the deferred prebid shim module when prebid is enabled"
+            StatusCode::NOT_FOUND,
+            "should serve the installer only through the combined bundle"
         );
     }
 
