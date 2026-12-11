@@ -911,7 +911,8 @@ user_id = [{user_id}]
     #[test]
     fn managed_module_resolution_requires_a_unique_registration() {
         let registry = test_registry();
-        let registry_path = Path::new("user_id_modules.json");
+        // Keep a directory in the path so the diagnostics prove they name the full registry path.
+        let registry_path = Path::new("registry/user_id_modules.json");
 
         for name in ["pubCommonId", "PUBCOMMONID"] {
             let required =
@@ -967,7 +968,7 @@ user_id = [{user_id}]
                 "unknown name",
                 &["notARealId"],
                 &registry,
-                &["notARealId", "user_id_modules.json"],
+                &["notARealId", "registry/user_id_modules.json"],
             ),
             (
                 "ambiguous name",
@@ -976,7 +977,7 @@ user_id = [{user_id}]
                 &[
                     "ambiguousId",
                     "alphaIdSystem, zetaIdSystem",
-                    "user_id_modules.json",
+                    "registry/user_id_modules.json",
                 ],
             ),
         ] {
