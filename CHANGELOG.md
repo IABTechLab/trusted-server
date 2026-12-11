@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0]
 
 ### Added
 
@@ -163,7 +163,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implemented basic authentication for configurable endpoint paths (#73)
 - Added integrations guide with example `testlight` integration
 
-## [1.2.0] - 2025-10-14
+## [0.0.20] - 2025-10-14
 
 ### Changed
 
@@ -175,7 +175,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `.rust-analyzer.json` for improved development environment support with Neovim/rust-analyzer
 
-## [1.1.0] - 2025-10-05
+## [0.0.10] - 2025-10-05
 
 ### Added
 
@@ -205,7 +205,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rebuild when `TRUSTED_SERVER__*` env variables change
 
-## [1.0.6] - 2025-05-29
+## [0.0.6] - 2025-05-29
 
 ### Changed
 
@@ -213,7 +213,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated README to better describe what Trusted Server does and high-level goal
 - Use Rust toolchain version from .tool-versions for GitHub actions
 
-## [1.0.5] - 2025-05-19
+## [0.0.5] - 2025-05-19
 
 ### Changed
 
@@ -225,32 +225,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Implemented GDPR consent for creating and passing synth headers
 
-## [1.0.4] - 2025-04-29
+## [0.0.4] - 2025-04-29
 
 ### Added
 
 - Implemented GDPR consent for creating and passing synth headers
 
-## [1.0.3] - 2025-04-23
+## [0.0.3] - 2025-04-23
 
 ### Changed
 
 - Upgraded to Fastly CLI v11.2.0
 
-## [1.0.2] - 2025-03-28
+## [0.0.2] - 2025-03-28
 
 ### Added
 
 - Documented project gogernance in [ProjectGovernance.md]
 - Document FAQ for POC [FAQ_POC.md]
 
-## [1.0.1] - 2025-03-27
+## [0.0.1] - 2025-03-27
 
 ### Changed
 
 - Allow to templatize synthetic cookies
 
-## [1.0.0] - 2025-03-26
+## [0.0.0] - 2025-03-26
 
 ### Added
 
