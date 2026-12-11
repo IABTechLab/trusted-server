@@ -1,6 +1,6 @@
 # Verify release binaries
 
-Phase 1 publishes four binaries, four SPDX 2.3 SBOMs, eight Sigstore bundles
+When binary publication is enabled, Phase 1 publishes four binaries, four SPDX 2.3 SBOMs, eight Sigstore bundles
 and `SHA256SUMS`: **17 immutable release assets**. Each binary has SLSA build
 provenance and an SBOM attestation. Verify the downloaded bytes before execution
 or deployment. Reproducibility, complete composition and the custom Trusted
@@ -51,6 +51,17 @@ and tool closure remain Phase 2 work. An SBOM or provenance result is not a
 vulnerability scan.
 
 ## Download and verify
+
+List the assets attached to your chosen tag with GitHub CLI.
+
+```bash
+gh release view v1.0.0 --repo IABTechLab/trusted-server --json assets --jq '.assets[].name'
+```
+
+For v1.0.0 the list is empty. The [tag workflow](https://github.com/IABTechLab/trusted-server/actions/runs/47966086977)
+built the binaries and skipped signing and publication. To install that version,
+[build the CLI from its tagged source](/guide/cli#install-from-source).
+Use the procedure below for tags that publish the binaries and verification assets.
 
 Use an independently trusted GitHub CLI 2.102.0 or later with `gh attestation verify`,
 `gh release verify`, and `gh release verify-asset`, authenticated with
