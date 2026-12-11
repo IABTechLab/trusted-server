@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Identity providers now remember a miss or a failed lookup for each EC between navigations (#1547). A `NoMatch` result, a `404` included, skips the provider for that EC for one hour, and a timeout or a request-build, transport, HTTP or parse failure skips it for five minutes. The skip covers refresh lookups, is logged as `skipped_retry_after`, and also spares a pull-sync partner in backoff the after-response row read. A successful lookup or generated ID, or a fresh opt-out, clears the deadline, while IDs read from the vendor's cookies leave it in place. The deadline is stored in the EC row's new `retry_after` map, which never displaces stored IDs under the row-size cap. Builds from before this change ignore the field and drop it when they rewrite a row, so a rollback loses the suppression but keeps the row readable.
+- **Behavior change (bidder-visible):** Every provider UID now expires, and a stored UID is served only while its recorded owner is still configured for its source (#1548). A UID whose provider states no expiry, which in practice is a pull-sync partner's, is kept for its source's UID lifetime, or 30 days without one, and then looked up again. A provider UID an older binary stored without an expiry expires at its row's creation time plus that lifetime, so a row older than that lifetime looks the UID up again. Renaming or removing an `[[ec.identity_providers]]` entry withholds the UIDs it stored from bidders, `x-ts-eids`, `/identify` and the admin view, the next row write prunes them, and the new owner is looked up instead; a disabled provider stays configured. A partner's pull sync stays configured while its `[[ec.partners]]` entry keeps a `pull_sync_url`, even with `pull_sync_enabled = false`, so remove the URL or the partner to withhold what it pulled. The admin EC lookup no longer returns `raw_body` for a body that is not valid JSON. Rollback needs no data change: rows keep their schema, an older binary honors the `exp` this release wrote, and it serves again a withheld UID that no write has pruned yet.
+- The `__Host-ts-eids-mirror` cookie now checks each provider UID's recorded owner, as bidder `user.eids`, `x-ts-eids` and `/identify` do (#1716, #1548). A UID is mirrored only while its owner is still configured for its source and that owner's TCF vendor, if any, has consent, which also covers the owner of a `SharedID` alias source. A mirror cookie the browser already holds records no owner, so after a provider is removed or renamed it keeps that provider's UIDs until the reader's next page navigation that reads the identity row rebuilds it.
+
+## [1.0.0]
+
 ### Added
 
 - Added `[ec.storage]`, which selects the EC record store by logical store ID (#1537). On Fastly a provider-less `store` names the KV store's resource link, as `ec_store` does; on Axum, `provider = "records"` persists ECs through the native record binding, `aws-dynamodb-records` or `celld-records`, built with the `aws-dynamodb-ec` or `celld-ec` feature. Cloudflare and Spin have no EC storage and refuse an explicit provider; they and Axum ignore the provider-less form with a warning. The example config now selects `[ec.storage] store = "trusted_server_kv"` in place of `ec_store = "ec_identity_store"`. `ec_store` stays supported on Fastly and cannot be combined with `[ec.storage]`.
@@ -113,9 +121,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The SPA re-auction endpoint moved from `/__ts/page-bids` to `/_ts/page-bids`, joining every other internal route in the `/_ts/` namespace. The old path stays registered as a deprecated alias so already-loaded bundles keep serving ads, and responses on it carry a `Link: …; rel="deprecation"` header so remaining traffic is measurable from edge logs; removal is tracked in [#970](https://github.com/IABTechLab/trusted-server/issues/970). Two deployment notes: audit `[[handlers]]` for patterns broad enough to cover `/_ts` (for example `^/_ts`), which would put this browser-facing endpoint behind Basic Auth and return `401` to every visitor — scope them to `^/_ts/admin`; and prefer rolling forward over rolling back, since a server reverted past this release does not register the canonical path. In both cases the shipped client falls back to the deprecated alias, so the exposure is bounded until that alias is removed.
 - Added optional APS `inventory_domain` and `inventory_page_origin` overrides for deployments whose edge hostname differs from the APS-authorized inventory identity.
 - Preserved APS renderer capabilities through the client-side `trustedServer` Prebid adapter, allowing its generated `hb_adid` to render through GAM and Prebid Universal Creative instead of producing an empty creative.
-- Identity providers now remember a miss or a failed lookup for each EC between navigations (#1547). A `NoMatch` result, a `404` included, skips the provider for that EC for one hour, and a timeout or a request-build, transport, HTTP or parse failure skips it for five minutes. The skip covers refresh lookups, is logged as `skipped_retry_after`, and also spares a pull-sync partner in backoff the after-response row read. A successful lookup or generated ID, or a fresh opt-out, clears the deadline, while IDs read from the vendor's cookies leave it in place. The deadline is stored in the EC row's new `retry_after` map, which never displaces stored IDs under the row-size cap. Builds from before this change ignore the field and drop it when they rewrite a row, so a rollback loses the suppression but keeps the row readable.
-- **Behavior change (bidder-visible):** Every provider UID now expires, and a stored UID is served only while its recorded owner is still configured for its source (#1548). A UID whose provider states no expiry, which in practice is a pull-sync partner's, is kept for its source's UID lifetime, or 30 days without one, and then looked up again. A provider UID an older binary stored without an expiry expires at its row's creation time plus that lifetime, so a row older than that lifetime looks the UID up again. Renaming or removing an `[[ec.identity_providers]]` entry withholds the UIDs it stored from bidders, `x-ts-eids`, `/identify` and the admin view, the next row write prunes them, and the new owner is looked up instead; a disabled provider stays configured. A partner's pull sync stays configured while its `[[ec.partners]]` entry keeps a `pull_sync_url`, even with `pull_sync_enabled = false`, so remove the URL or the partner to withhold what it pulled. The admin EC lookup no longer returns `raw_body` for a body that is not valid JSON. Rollback needs no data change: rows keep their schema, an older binary honors the `exp` this release wrote, and it serves again a withheld UID that no write has pruned yet.
-- The `__Host-ts-eids-mirror` cookie now checks each provider UID's recorded owner, as bidder `user.eids`, `x-ts-eids` and `/identify` do (#1716, #1548). A UID is mirrored only while its owner is still configured for its source and that owner's TCF vendor, if any, has consent, which also covers the owner of a `SharedID` alias source. A mirror cookie the browser already holds records no owner, so after a provider is removed or renamed it keeps that provider's UIDs until the reader's next page navigation that reads the identity row rebuilds it.
 
 ### Security
 
@@ -166,7 +171,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implemented basic authentication for configurable endpoint paths (#73)
 - Added integrations guide with example `testlight` integration
 
-## [1.2.0] - 2025-10-14
+## [0.0.20] - 2025-10-14
 
 ### Changed
 
@@ -178,7 +183,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `.rust-analyzer.json` for improved development environment support with Neovim/rust-analyzer
 
-## [1.1.0] - 2025-10-05
+## [0.0.10] - 2025-10-05
 
 ### Added
 
@@ -208,7 +213,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rebuild when `TRUSTED_SERVER__*` env variables change
 
-## [1.0.6] - 2025-05-29
+## [0.0.6] - 2025-05-29
 
 ### Changed
 
@@ -216,7 +221,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated README to better describe what Trusted Server does and high-level goal
 - Use Rust toolchain version from .tool-versions for GitHub actions
 
-## [1.0.5] - 2025-05-19
+## [0.0.5] - 2025-05-19
 
 ### Changed
 
@@ -228,32 +233,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Implemented GDPR consent for creating and passing synth headers
 
-## [1.0.4] - 2025-04-29
+## [0.0.4] - 2025-04-29
 
 ### Added
 
 - Implemented GDPR consent for creating and passing synth headers
 
-## [1.0.3] - 2025-04-23
+## [0.0.3] - 2025-04-23
 
 ### Changed
 
 - Upgraded to Fastly CLI v11.2.0
 
-## [1.0.2] - 2025-03-28
+## [0.0.2] - 2025-03-28
 
 ### Added
 
 - Documented project gogernance in [ProjectGovernance.md]
 - Document FAQ for POC [FAQ_POC.md]
 
-## [1.0.1] - 2025-03-27
+## [0.0.1] - 2025-03-27
 
 ### Changed
 
 - Allow to templatize synthetic cookies
 
-## [1.0.0] - 2025-03-26
+## [0.0.0] - 2025-03-26
 
 ### Added
 
