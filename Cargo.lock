@@ -7670,6 +7670,7 @@ name = "trusted-server-cli"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "chromiumoxide",

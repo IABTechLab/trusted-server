@@ -3,8 +3,12 @@
 use std::fs;
 use std::process::{Command, Output};
 
+use async_trait::async_trait;
+use error_stack::Report;
+
 use tempfile::TempDir;
 use toml_edit::{Array, DocumentMut, value};
+use trusted_server_core::platform::{PlatformError, PlatformSecretStore, StoreId, StoreName};
 
 const LEGACY_CONFIG: &str = include_str!(
     "../../trusted-server-integration-tests/fixtures/configs/trusted-server.integration.toml"
@@ -922,6 +926,67 @@ fn identity_endpoint_typed_validation_and_push_share_effective_overlay() {
     }
 }
 
+/// Synthetic read-only host snapshot for published app-config reconstruction.
+struct PublishedSecretSnapshot;
+
+#[async_trait(?Send)]
+impl PlatformSecretStore for PublishedSecretSnapshot {
+    fn get_bytes(&self, store: &StoreName, key: &str) -> Result<Vec<u8>, Report<PlatformError>> {
+        if store.as_ref() != "trusted_server_secrets" {
+            return Err(Report::new(PlatformError::SecretStore));
+        }
+        let value = match key {
+            "integration_proxy_secret"
+            | "integration_ec_passphrase"
+            | "integration_admin_password" => "example-resolved-secret-at-least-thirty-two-bytes",
+            "integration_partner_token_alpha" => {
+                "example-partner-alpha-resolved-secret-at-least-32-bytes"
+            }
+            "integration_partner_token_bravo" => {
+                "example-partner-bravo-resolved-secret-at-least-32-bytes"
+            }
+            _ => return Err(Report::new(PlatformError::SecretStore)),
+        };
+        Ok(value.as_bytes().to_vec())
+    }
+
+    async fn create(
+        &self,
+        _store: &StoreId,
+        _name: &str,
+        _value: &str,
+    ) -> Result<(), Report<PlatformError>> {
+        Err(Report::new(PlatformError::SecretStore))
+    }
+
+    async fn delete(&self, _store: &StoreId, _name: &str) -> Result<(), Report<PlatformError>> {
+        Err(Report::new(PlatformError::SecretStore))
+    }
+}
+
+#[test]
+fn auctioneer_config_pushed_envelope_loads_without_a_policy() {
+    let project = migrated_project();
+    pushed_config_with_env(&project, REWRITE_ENV, "true");
+
+    let settings = load_pushed_auctioneer_settings(&project);
+
+    assert_eq!(
+        settings.publisher.proxy_secret.expose(),
+        "example-resolved-secret-at-least-thirty-two-bytes",
+        "should resolve the published proxy reference from the finite snapshot"
+    );
+    assert_eq!(
+        settings.ec.passphrase.expose(),
+        "example-resolved-secret-at-least-thirty-two-bytes",
+        "should resolve the published identity reference from the finite snapshot"
+    );
+    assert!(
+        settings.auctioneer.is_none(),
+        "should keep the policy absent"
+    );
+}
+
 fn load_pushed_auctioneer_settings(
     project: &MigratedProject,
 ) -> trusted_server_core::settings::Settings {
@@ -937,38 +1002,12 @@ fn load_pushed_auctioneer_settings(
         .and_then(|entries| entries.values().next())
         .and_then(serde_json::Value::as_str)
         .expect("should retain the actual blob envelope");
-    let value = Some("example-resolved-secret-at-least-thirty-two-bytes");
-    temp_env::with_vars(
-        [
-            (
-                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PROXY_SECRET",
-                value,
-            ),
-            (
-                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_EC_PASSPHRASE",
-                value,
-            ),
-            (
-                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PARTNER_TOKEN_ALPHA",
-                Some("example-partner-alpha-resolved-secret-at-least-32-bytes"),
-            ),
-            (
-                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_PARTNER_TOKEN_BRAVO",
-                Some("example-partner-bravo-resolved-secret-at-least-32-bytes"),
-            ),
-            (
-                "TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_INTEGRATION_ADMIN_PASSWORD",
-                value,
-            ),
-        ],
-        || {
-            trusted_server_core::config_payload::settings_from_config_blob(
-            encoded,
-            &trusted_server_adapter_axum::platform::AxumPlatformSecretStore,
-            &trusted_server_core::platform::StoreName::from("trusted_server_secrets"),
-        ).expect("should verify the actual pushed envelope and resolve host credentials before loading shared settings")
-        },
+    trusted_server_core::config_payload::settings_from_config_blob(
+        encoded,
+        &PublishedSecretSnapshot,
+        &StoreName::from("trusted_server_secrets"),
     )
+    .expect("should verify the pushed envelope and resolve its finite secret snapshot")
 }
 
 #[cfg(feature = "auctioneer")]

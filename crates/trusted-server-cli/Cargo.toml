@@ -117,6 +117,7 @@ x509-parser = { workspace = true }
 x509-parser = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+async-trait = { workspace = true }
 assert_cmd = { workspace = true }
 edgezero-adapter-axum = { workspace = true, features = ["axum", "test-utils"] }
 flate2 = { workspace = true }
