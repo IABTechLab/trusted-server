@@ -7193,7 +7193,6 @@ name = "trusted-server-adapter-cloudflare"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64",
  "bytes",
  "derive_more",
  "edgezero-adapter-cloudflare",
@@ -7239,7 +7238,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64",
  "bytes",
  "edgezero-adapter-spin",
  "edgezero-core",

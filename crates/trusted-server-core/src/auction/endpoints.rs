@@ -4200,7 +4200,7 @@ mod tests {
         let oversized = vec![b'x'; MAX_AUCTION_BODY_SIZE + 1];
         let req = HttpRequest::builder()
             .method(Method::POST)
-            .uri("https://test.com/auction") // allow-domain: test.com
+            .uri("https://test-publisher.example/auction")
             .body(EdgeBody::from(oversized))
             .expect("should build request");
         let response = handle_auction(

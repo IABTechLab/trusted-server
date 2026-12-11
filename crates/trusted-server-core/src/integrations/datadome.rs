@@ -1324,30 +1324,30 @@ mod tests {
         for (case, origin, error_fragment) in [
             (
                 "plaintext",
-                "http://api-fastly.datadome.co", // allow-domain: api-fastly.datadome.co
+                "http://protection.example.com",
                 Some("must use https"),
             ),
             (
                 "path",
-                "https://api-fastly.datadome.co/custom", // allow-domain: api-fastly.datadome.co
+                "https://protection.example.com/custom",
                 Some("protection_api_origin"),
             ),
             (
                 "query",
-                "https://api-fastly.datadome.co?region=test", // allow-domain: api-fastly.datadome.co
+                "https://protection.example.com?region=test",
                 Some("protection_api_origin"),
             ),
             (
                 "fragment",
-                "https://api-fastly.datadome.co#fragment", // allow-domain: api-fastly.datadome.co
+                "https://protection.example.com#fragment",
                 Some("protection_api_origin"),
             ),
             (
                 "userinfo",
-                "https://user:pass@api-fastly.datadome.co", // allow-domain: api-fastly.datadome.co
+                "https://user:pass@protection.example.com",
                 Some("protection_api_origin"),
             ),
-            ("trailing slash", "https://api-fastly.datadome.co/", None), // allow-domain: api-fastly.datadome.co
+            ("trailing slash", "https://protection.example.com/", None),
         ] {
             let config = DataDomeConfig {
                 enable_protection: true,

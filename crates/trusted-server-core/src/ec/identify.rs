@@ -605,20 +605,24 @@ mod tests {
 
     #[test]
     fn classify_origin_allows_only_publisher_https_or_absent_origin() {
-        let settings = create_test_settings();
+        let settings = local_identify_settings();
         for (case, origin, expected) in [
             (
                 "publisher subdomain",
-                Some("https://www.test-publisher.com"), // allow-domain: www.test-publisher.com
+                Some("https://www.publisher.example.com"),
                 "allowed",
             ),
             ("different host", Some("https://evil.example"), "denied"),
             (
                 "mixed case",
-                Some("https://Foo.test-publisher.com"), // allow-domain: foo.test-publisher.com
+                Some("https://Foo.publisher.example.com"),
                 "denied",
             ),
-            ("non-HTTPS", Some("http://www.test-publisher.com"), "denied"), // allow-domain: www.test-publisher.com
+            (
+                "non-HTTPS",
+                Some("http://www.publisher.example.com"),
+                "denied",
+            ),
             ("no origin", None, "absent"),
         ] {
             let request = local_identify_request("GET", origin);
@@ -937,7 +941,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn identify_get_reflects_only_permitted_browser_origins() {
-        let settings = create_test_settings();
+        let settings = local_identify_settings();
         let kv = KvIdentityGraph::failing("missing_store");
         let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
@@ -949,9 +953,9 @@ mod tests {
         for (case, origin, status, reflected) in [
             (
                 "publisher subdomain",
-                "https://www.test-publisher.com", // allow-domain: www.test-publisher.com
+                "https://www.publisher.example.com",
                 StatusCode::NO_CONTENT,
-                Some("https://www.test-publisher.com"), // allow-domain: www.test-publisher.com
+                Some("https://www.publisher.example.com"),
             ),
             (
                 "mismatched origin",
@@ -998,9 +1002,9 @@ mod tests {
 
     #[test]
     fn identify_preflight_requires_a_permitted_origin() {
-        let settings = create_test_settings();
+        let settings = local_identify_settings();
         for (origin, status) in [
-            ("https://www.test-publisher.com", StatusCode::OK), // allow-domain: www.test-publisher.com
+            ("https://www.publisher.example.com", StatusCode::OK),
             ("https://evil.example", StatusCode::FORBIDDEN),
         ] {
             let request = local_identify_request("OPTIONS", Some(origin));

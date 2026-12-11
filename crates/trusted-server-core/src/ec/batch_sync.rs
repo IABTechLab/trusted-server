@@ -403,8 +403,6 @@ mod tests {
     use crate::test_support::body_read::{body_read_failure_cases, streamed_over};
     use crate::test_support::logging::LogCapture;
 
-    // EC ID validation tests are in generation.rs (is_valid_ec_id).
-    // Verify the import works here with a basic smoke test.
     #[test]
     fn batch_sync_not_supported_returns_501() {
         let response = batch_sync_not_supported();

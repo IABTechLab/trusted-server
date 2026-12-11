@@ -307,9 +307,6 @@ mod tests {
         }
     }
 
-    // Note: test_multiple_replacements removed as it's redundant with test_stream_process
-    // which tests the same functionality through StreamingPipeline
-
     #[test]
     fn test_url_replacer_comprehensive() {
         let mut replacer = create_url_replacer(

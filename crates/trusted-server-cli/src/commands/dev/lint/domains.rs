@@ -837,6 +837,8 @@ mod protocol_relative_tests {
                 &["example.com;unapproved.internal"],
             ),
             ("see [cdn](//cdn.example.evil) here", &["cdn.example.evil"]),
+            // Accepted limitation: an email after a comment marker reads as a
+            // protocol-relative URL with userinfo; suppress real emails per line.
             ("//support@test.com", &["test.com"]),
             (
                 r#"{"src": "\/\/cdn.example.evil\/x"}"#,
