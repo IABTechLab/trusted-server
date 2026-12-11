@@ -4903,9 +4903,10 @@ mod tests {
             matches!(only_status(&results), LookupStatus::Found { .. }),
             "should make a fresh lookup for the new owner"
         );
-        assert!(
-            transport.sent.borrow().len() == 1,
-            "should perform the new owner's lookup without reusing refresh state"
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should send one fresh lookup for the new owner"
         );
     }
 
@@ -5807,12 +5808,18 @@ mod tests {
             "should remove the excluded source from the row"
         );
     }
+
     #[test]
     fn renamed_owner_is_due_without_receiving_the_previous_owners_uid() {
+        // Arrange: the row holds a live UID of the provider's former ID.
         let coordinator = coordinator("");
         let transport = CannedTransport::new(ok_reply);
         let snapshot = snapshot_holding(refreshable_record_owned_by("old-provider", 2000));
+
+        // Act
         let results = run(&coordinator, &transport, &snapshot, &granting());
+
+        // Assert
         assert!(
             matches!(only_status(&results), LookupStatus::Found { .. }),
             "should look up the new owner despite the old owner's live UID"
@@ -5826,14 +5833,19 @@ mod tests {
 
     #[test]
     fn renamed_generated_provider_does_not_inherit_the_old_uid() {
+        // Arrange
         let coordinator = generating_coordinator();
         let transport = CannedTransport::new(ok_reply);
+
+        // Act
         let results = run(
             &coordinator,
             &transport,
             &snapshot_holding(refreshable_record_owned_by("old-provider", 2000)),
             &granting(),
         );
+
+        // Assert
         let lookup = results
             .iter()
             .next()
@@ -5855,13 +5867,21 @@ mod tests {
 
     #[test]
     fn same_cookie_value_is_acquired_again_when_its_owner_changes() {
+        // Arrange: the row holds the cookie's value under the former owner.
         let coordinator = cookie_coordinator();
-        let record: KvPartnerId =
-            serde_json::from_value(serde_json::json!({"uid":"c-1", "eids":[{"uids":[{
-                "id":"c-1", "atype":EcPartner::default_openrtb_atype(), "owner":"old-provider", "exp":5000
-            }]}]}))
-            .expect("should build the old owner's record");
+        let record: KvPartnerId = serde_json::from_value(serde_json::json!({
+            "uid": "c-1",
+            "eids": [{"uids": [{
+                "id": "c-1",
+                "atype": EcPartner::default_openrtb_atype(),
+                "owner": "old-provider",
+                "exp": 5000
+            }]}]
+        }))
+        .expect("should build the old owner's record");
         let transport = CannedTransport::new(ok_reply);
+
+        // Act
         let results = run_with_cookies(
             &coordinator,
             &transport,
@@ -5870,6 +5890,8 @@ mod tests {
             &Limiter(false),
             "vendor_id=c-1",
         );
+
+        // Assert
         let lookup = results
             .iter()
             .next()
@@ -5891,6 +5913,7 @@ mod tests {
 
     #[test]
     fn another_owners_later_expiry_does_not_suppress_the_new_cookie() {
+        // Arrange: the former owner's stored UID outlives the new cookie.
         let snapshot = snapshot_holding(refreshable_record_owned_by("old-provider", 2000));
         let uid = KvUid::new(
             UidValue::try_from("new-uid").expect("should build UID"),
@@ -5900,13 +5923,18 @@ mod tests {
             Expiry::At(UnixSeconds::new(2000)),
         );
         let eids = vec![KvEid::new(EidFields::default(), vec![uid])];
+
+        // Act
+        let outlives = stored_outlives_cookie(
+            snapshot.entry_for(EC_ID),
+            &SourceDomain::try_from("ids.example.com").expect("should build source"),
+            &eids,
+            UnixSeconds::new(1000),
+        );
+
+        // Assert
         assert!(
-            !stored_outlives_cookie(
-                snapshot.entry_for(EC_ID),
-                &SourceDomain::try_from("ids.example.com").expect("should build source"),
-                &eids,
-                UnixSeconds::new(1000)
-            ),
+            !outlives,
             "should not compare cookie age against a different owner"
         );
     }

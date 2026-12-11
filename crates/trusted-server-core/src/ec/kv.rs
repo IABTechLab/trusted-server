@@ -4360,20 +4360,26 @@ mod tests {
             "should write only the root tombstone and its completion marker"
         );
     }
+
     fn orphan_provider_row() -> KvEntry {
         let mut row = serde_json::to_value(KvEntry::minimal("ids.example.com", "orphan-uid", 1000))
             .expect("should encode row");
-        row["ids"]["ids.example.com"]["eids"] = serde_json::json!([{"uids":[{"id":"orphan-uid","atype":1,"owner":"removed-provider"}]}]);
+        row["ids"]["ids.example.com"]["eids"] = serde_json::json!([{"uids": [
+            {"id": "orphan-uid", "atype": 1, "owner": "removed-provider"}
+        ]}]);
         serde_json::from_value(row).expect("should build orphan row")
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn configured_page_commit_returns_the_same_pruned_row_it_writes() {
+        // Arrange: no provider owns the row's UID.
         let graph = KvIdentityGraph::in_memory("configured-create")
             .with_registry(Arc::new(PartnerRegistry::empty()));
         let permit = crate::ec::page_load::NavigationPermit::for_test()
             .confirm(http::StatusCode::OK)
             .expect("should allow write");
+
+        // Act
         let returned = graph
             .commit_page_load(
                 permit,
@@ -4382,6 +4388,8 @@ mod tests {
             )
             .await
             .expect("should commit page row");
+
+        // Assert
         let (persisted, _) = graph
             .get("example-ec")
             .await
@@ -4402,12 +4410,16 @@ mod tests {
         for operation in [
             "create", "revive", "upsert", "batch", "cluster", "page", "after",
         ] {
+            // Arrange: no provider owns the row's UID.
             let ec_id = format!("{}.ABC123", "a".repeat(64));
             let raw_graph = KvIdentityGraph::in_memory(operation);
             let row = orphan_provider_row();
             let graph = raw_graph
                 .clone()
                 .with_registry(Arc::new(PartnerRegistry::empty()));
+
+            // Act: write the row through `operation`, seeding a legacy row
+            // first for writers that update one.
             if operation == "create" {
                 graph.create(&ec_id, &row).await.expect("should create");
             } else if operation == "revive" {
@@ -4472,6 +4484,8 @@ mod tests {
                     _ => panic!("should use a covered writer"),
                 }
             }
+
+            // Assert
             let raw = graph
                 .lookup_raw(&ec_id)
                 .await

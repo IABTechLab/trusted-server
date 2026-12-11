@@ -1988,14 +1988,18 @@ mod tests {
             "should write a result dispatched after the opt-out"
         );
     }
+
     #[tokio::test(flavor = "current_thread")]
     async fn removed_owners_uid_is_pruned_with_the_next_real_write() {
+        // Arrange: no provider owns the stored UID any more.
         let registry = PartnerRegistry::from_config(&[
             partner("browser.example.com"),
             partner("ids.example.com"),
         ])
         .expect("should configure partners without providers");
         let snapshot = present(&provider_entry(&["orphan-uid"])).await;
+
+        // Act
         let change = plan_write(&WritePlanInput {
             ec_id: EC_ID,
             snapshot: &snapshot,
@@ -2005,6 +2009,8 @@ mod tests {
             registry: &registry,
             now: UnixSeconds::new(1001),
         });
+
+        // Assert
         let Some(RowChange::Update { entry, .. }) = change else {
             panic!("should plan the browser write")
         };

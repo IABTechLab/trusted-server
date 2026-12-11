@@ -1820,8 +1820,10 @@ mod tests {
 
     #[test]
     fn auction_view_reports_removed_provider_owner() {
+        // Arrange and act
         let view = provider_auction_view("removed-provider");
 
+        // Assert
         assert!(
             view.eids.is_empty(),
             "should withhold the removed owner's UID"
@@ -1858,8 +1860,10 @@ mod tests {
             "should keep the UID"
         );
     }
+
     #[tokio::test(flavor = "current_thread")]
     async fn admin_raw_export_does_not_serve_an_unconfigured_provider_uid() {
+        // Arrange
         let ec_id = test_ec_id();
         let mut body = serde_json::to_value(sample_entry()).expect("should encode row");
         body["ids"]["bidstream.example"]["uid"] = serde_json::json!("orphan-provider-uid");
@@ -1867,6 +1871,8 @@ mod tests {
             "id":"orphan-provider-uid", "atype":1, "owner":"removed-provider"
         }]}]);
         let kv = kv_with_raw_body(&ec_id, &body.to_string()).await;
+
+        // Act
         let response = handle_admin_ec_lookup(
             Some(&kv),
             &test_registry(),
@@ -1874,6 +1880,8 @@ mod tests {
         )
         .await
         .expect("should handle diagnostic lookup");
+
+        // Assert
         assert!(
             !response_json(response)
                 .to_string()
@@ -1884,8 +1892,11 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn malformed_raw_export_does_not_repeat_unfilterable_uid_bytes() {
+        // Arrange
         let ec_id = test_ec_id();
         let kv = kv_with_raw_body(&ec_id, "orphan-provider-uid").await;
+
+        // Act
         let response = handle_admin_ec_lookup(
             Some(&kv),
             &test_registry(),
@@ -1893,9 +1904,11 @@ mod tests {
         )
         .await
         .expect("should handle corrupt diagnostic lookup");
+
+        // Assert
         let body = response_json(response);
         assert!(
-            body.get("raw_body").is_none(),
+            !body.to_string().contains("orphan-provider-uid"),
             "should omit opaque bytes whose owner cannot be checked"
         );
         assert!(

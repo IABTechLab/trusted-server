@@ -1484,11 +1484,15 @@ mod tests {
             "should use the provider atype"
         );
     }
+
     #[tokio::test(flavor = "current_thread")]
     async fn identify_does_not_export_a_removed_owners_uid_or_eid() {
+        // Arrange
         let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
                 .expect("should build registry without providers");
+
+        // Act
         let body = identify_body_with(
             provider_record("removed-owner-uid", Expiry::Never),
             &registry,
@@ -1499,6 +1503,8 @@ mod tests {
             },
         )
         .await;
+
+        // Assert
         assert!(
             body.get("uid").is_none() && body.get("eid").is_none(),
             "should withhold both UID representations after owner removal"

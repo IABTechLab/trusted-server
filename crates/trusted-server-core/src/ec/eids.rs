@@ -621,6 +621,7 @@ mod tests {
         assert_eq!(eids[0].uids[0].id, "v", "should emit legacy uid");
         assert_eq!(eids[0].uids[0].atype, Some(3), "should use partner atype");
     }
+
     #[test]
     fn removed_or_renamed_owner_is_not_emitted_even_when_the_partner_remains() {
         let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
@@ -632,9 +633,10 @@ mod tests {
         for owners in [
             serde_json::json!([]),
             serde_json::json!([{
-                "id":"new-provider", "kind":"example", "sources":["ids.example.com"]
+                "id": "new-provider", "kind": "example", "sources": ["ids.example.com"]
             }]),
         ] {
+            // Arrange: the owner is removed, or renamed to `new-provider`.
             let ec = crate::settings::Ec {
                 partners: vec![partner.clone()],
                 identity_providers: serde_json::from_value(owners)
@@ -643,6 +645,8 @@ mod tests {
             };
             let registry =
                 PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+
+            // Act
             let eids: Vec<Eid> = entry
                 .live_eids(
                     &registry,
@@ -651,6 +655,8 @@ mod tests {
                 )
                 .map(Eid::from)
                 .collect();
+
+            // Assert
             assert!(
                 eids.is_empty(),
                 "should never emit the previous owner's UID or its legacy alias"
@@ -660,11 +666,27 @@ mod tests {
 
     #[test]
     fn mixed_owner_entry_omits_a_removed_owners_uid_and_keeps_the_rest() {
-        let partner = make_test_partner("ids.example.com");
-        let ec = crate::settings::Ec { partners: vec![partner], identity_providers: serde_json::from_value(serde_json::json!([
-            {"id":"old-provider", "kind":"example", "enabled":false, "sources":["ids.example.com"], "tcf_vendor_id":9998},
-            {"id":"new-provider", "kind":"example", "sources":["ids.example.com"], "tcf_vendor_id":9999}
-        ])).expect("should build provider policy"), ..crate::settings::Ec::default() };
+        // Arrange
+        let ec = crate::settings::Ec {
+            partners: vec![make_test_partner("ids.example.com")],
+            identity_providers: serde_json::from_value(serde_json::json!([
+                {
+                    "id": "old-provider",
+                    "kind": "example",
+                    "enabled": false,
+                    "sources": ["ids.example.com"],
+                    "tcf_vendor_id": 9998
+                },
+                {
+                    "id": "new-provider",
+                    "kind": "example",
+                    "sources": ["ids.example.com"],
+                    "tcf_vendor_id": 9999
+                }
+            ]))
+            .expect("should build provider policy"),
+            ..crate::settings::Ec::default()
+        };
         let registry =
             PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
         let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
@@ -678,10 +700,14 @@ mod tests {
         .expect("should build mixed-owner record");
         entry.ids.insert("ids.example.com".to_owned(), record);
         let consent = consent_granting_vendors(vec![9998, 9999]);
+
+        // Act
         let eids: Vec<Eid> = entry
             .live_eids(&registry, &consent, UnixSeconds::new(1001))
             .map(Eid::from)
             .collect();
+
+        // Assert
         assert_eq!(
             eids.len(),
             1,
@@ -702,8 +728,19 @@ mod tests {
 
     #[test]
     fn duplicate_disabled_owner_policies_cannot_overwrite_vendor_consent() {
-        let denied = serde_json::json!({"id":"example-provider","kind":"example","enabled":false,"sources":["ids.example.com"],"tcf_vendor_id":9998});
-        let allowed = serde_json::json!({"id":"example-provider","kind":"example","sources":["ids.example.com"],"tcf_vendor_id":9999});
+        let denied = serde_json::json!({
+            "id": "example-provider",
+            "kind": "example",
+            "enabled": false,
+            "sources": ["ids.example.com"],
+            "tcf_vendor_id": 9998
+        });
+        let allowed = serde_json::json!({
+            "id": "example-provider",
+            "kind": "example",
+            "sources": ["ids.example.com"],
+            "tcf_vendor_id": 9999
+        });
         let consent = consent_granting_vendors(vec![9999]);
         let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
         entry.ids.insert(
@@ -711,6 +748,7 @@ mod tests {
             provider_record(&[("owned-uid", Expiry::Never)]),
         );
         for providers in [vec![denied.clone(), allowed.clone()], vec![allowed, denied]] {
+            // Arrange
             let ec = crate::settings::Ec {
                 partners: vec![make_test_partner("ids.example.com")],
                 identity_providers: serde_json::from_value(serde_json::Value::Array(providers))
@@ -719,11 +757,15 @@ mod tests {
             };
             let registry = PartnerRegistry::from_ec_with_kinds(&ec, |_| true)
                 .expect("should preserve valid disabled duplicate config");
+
+            // Act
+            let served = entry
+                .live_eids(&registry, &consent, UnixSeconds::new(1001))
+                .count();
+
+            // Assert
             assert_eq!(
-                entry
-                    .live_eids(&registry, &consent, UnixSeconds::new(1001))
-                    .count(),
-                0,
+                served, 0,
                 "should retain all applicable vendor gates in either config order"
             );
         }
