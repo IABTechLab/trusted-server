@@ -1119,6 +1119,17 @@ EC ID, not a stored provider UID. Pruning accompanies writes and does not add a
 separate cleanup write. Unparseable admin row bodies are omitted because their
 UID ownership cannot be checked; parse errors remain available.
 
+A partner's pull sync owns its source while the `[[ec.partners]]` entry keeps a
+`pull_sync_url`, even with `pull_sync_enabled = false`: turning pull sync off
+behaves like disabling a provider. Removing the URL or the partner withholds
+the UIDs pull sync stored and prunes them on the next write. Every provider UID
+expires. One whose provider states no expiry, such as a pulled UID, is kept for
+its source's UID lifetime, or 30 days without one, and then looked up again. A
+provider UID that an older build stored without an expiry expires at its row's
+creation time plus that lifetime; reading the row again never extends it. With
+pull sync turned off, a pull-sync source without `uid_lifetime_days` is no
+longer stable, so such a UID gets the 30-day bound.
+
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
 one whose `kind` or `settings` is invalid. `ts config validate` is

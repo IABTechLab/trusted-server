@@ -156,27 +156,22 @@ mirror, as today.
 
 [Issue #1548](https://github.com/IABTechLab/trusted-server/issues/1548) and
 [pull request #1715](https://github.com/IABTechLab/trusted-server/pull/1715)
-give every provider UID a finite lifetime. An unspecified expiry becomes the
-30-day maximum, the effective expiry is the earlier of the stated one and the
-acquisition time plus that maximum, and a UID whose recorded owner no longer
-claims its source is withheld. They solve a different problem: a UID with no
-expiry is never looked up again, so it outlives a renamed or removed provider.
-That work targets `feat/s2s-eid-vendors` and has not reached this branch's
-base, `feat/1598-ec-route-fastly`, yet.
+give every provider UID a finite lifetime and withhold a UID whose recorded
+owner no longer claims its source. They solve a different problem: a UID with
+no expiry is never looked up again, so it outlives a renamed or removed
+provider.
 
-The two changes meet in validation and in the mirror cap, and they pull in
-opposite directions for a pull-sync UID. Proposed reconciliation when #1715
-reaches this branch's base:
+The two changes meet in validation and in the bound on stored UIDs, and they
+pulled in opposite directions for a pull-sync UID. #1715 applies the
+reconciliation this design proposed:
 
-- its framework maximum becomes per source: the source's lifetime when it has
-  one, else 30 days, at write time and in its read-time bound
-- a pull-sync UID then expires at acquisition plus the lifetime, in place of
+- the framework maximum is per source: the source's lifetime when it has one,
+  else 30 days, both for a new UID with no stated expiry and for an owned UID
+  an older build stored without one, which is bounded from its row's creation
+- a pull-sync UID expires at acquisition plus the lifetime, in place of
   having no expiry, so it is looked up again after a year
 - its owner gating stays as it is, and removes the stale-owner risk a longer
   lifetime would otherwise extend
-
-This needs agreement with the authors of #1548 and #1715 before either lands
-on top of the other.
 
 ## Alternatives
 

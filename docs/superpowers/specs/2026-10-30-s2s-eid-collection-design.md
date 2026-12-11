@@ -1342,21 +1342,34 @@ unaffected.
 > replaces a provider's relative `exp` and the 30-day bound on it. See the
 > [stable UID lifetime design](2026-12-03-stable-uid-lifetime-design.md).
 
+> **Update (2026-12-10, #1548):** Every provider UID now gets an `exp`, which
+> narrows D7 to browser and batch IDs. A UID with no stated expiry is kept for
+> its source's UID lifetime, or 30 days without one. An owned UID that an older
+> build stored without `exp` expires at the row's `created` plus the same
+> lifetime; `created` never moves, so reading the row again never extends it.
+
 A stored UID's recorded owner must remain configured for its source, and that
 owner's vendor consent must allow egress, in addition to the source's aggregate
-vendor gates (§8.6). A generated pull-sync provider is always configured for its
-own source. Disabled owners retain their gate;
+vendor gates (§8.6). A partner's generated pull-sync provider,
+`pull-sync:<source_domain>` in the partner's configured spelling, is configured
+for the partner's source while the partner keeps a `pull_sync_url`, whether or
+not `pull_sync_enabled` is set, so turning pull sync off behaves like disabling
+a provider. Its UIDs are withheld and pruned once the partner or its URL is
+removed. Disabled owners retain their gate;
 duplicate disabled IDs retain every applicable vendor gate. Removed or renamed
 owners are withheld immediately and pruned on the next successful row write,
-including batch, pull-sync enrichment and cluster-cache writes. Scheduling,
+including batch and cluster-cache writes. Scheduling,
 generation and cookie comparisons use ownership so an old UID or refresh state
 cannot block or satisfy a new owner.
 
 The shared EID view covers bidder `user.eids`, publisher HTML auctions,
 `x-ts-eids`, identify and the admin auction preview. Admin raw UID fields are
 filtered too; unparseable row bodies are omitted. Pull-sync requests carry the
-EC ID rather than stored provider UIDs. The mirror uses the same view, so it
-needs this policy for rebuilding and retained cookie fallback.
+EC ID rather than stored provider UIDs. The identity graph applies the owner and
+lifetime policy to every row it reads and writes, so the mirror is rebuilt from
+a row whose removed owners are already pruned. Checking each UID's owner in the
+mirror builder itself, and in the retained-cookie fallback that keeps a carried
+mirror without rebuilding it, is left to #1716.
 
 ### 8.3 Merge into the row
 
