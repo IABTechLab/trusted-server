@@ -11,7 +11,9 @@
 use std::collections::btree_map;
 
 use super::EcKvSnapshot;
-use super::coordinator::results::{LookupResults, LookupStatus, OptOutMemory, SkipReason};
+use super::coordinator::results::{
+    LookupResults, LookupStatus, OptOutMemory, RetryAction, SkipReason,
+};
 use super::eid_types::{SourceDomain, UnixSeconds};
 use super::kv::PartnerIdUpdate;
 use super::kv_types::{KvEntry, KvPartnerId, MAX_ENTRY_BYTES};
@@ -86,6 +88,16 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
         Vec::new()
     };
     let had_change = entry != pruned;
+    // A stored row is never trimmed to make room for retry memory alone, so
+    // a row already over the cap keeps every record it holds.
+    if expected.is_some() && entry.retry_after != pruned.retry_after {
+        let retry_after = std::mem::replace(&mut entry.retry_after, pruned.retry_after.clone());
+        let retry_only = entry == pruned;
+        entry.retry_after = retry_after;
+        if retry_only && serialized_len(&entry) > MAX_ENTRY_BYTES {
+            return None;
+        }
+    }
     enforce_size_cap(&mut entry, &pruned, &written, &ingested);
     // The cap may trim the only real change away; trimming alone never writes.
     let changed = had_change && entry != pruned;
@@ -183,7 +195,11 @@ fn apply_lookups(
         if lookup.opt_out == OptOutMemory::Forget {
             entry.forget_opt_out(&lookup.provider);
         }
-        entry.record_lookup_outcome(&lookup.provider, lookup.status, now);
+        if let Some(seconds) = lookup.retry.delay_seconds() {
+            entry.set_retry_after(&lookup.provider, now.saturating_add_secs(seconds));
+        } else if lookup.retry == RetryAction::Clear {
+            entry.clear_retry_after(&lookup.provider);
+        }
         for (source, eids) in &lookup.entries {
             if let Some(record) = KvPartnerId::from_eids(eids.clone(), now) {
                 entry.ids.insert(source.as_str().to_owned(), record);
@@ -405,9 +421,13 @@ mod tests {
         AgentType, EidFields, Expiry, MAX_EXPIRY_SECS, ProviderId, SourceDomain, UidValue,
     };
     use crate::ec::kv::KvIdentityGraph;
-    use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
+    use crate::ec::kv_backend::test_support::InMemoryEcKv;
+    use crate::ec::kv_backend::{EcKvStore as _, EcKvWrite, EcKvWriteMode};
+    use crate::ec::kv_types::{KvEid, KvMetadata, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
     use crate::ec::page_load::AfterResponseWrite;
     use crate::settings::EcPartner;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     const EC_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123";
 
@@ -475,6 +495,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from(source).expect("should build source"),
                     vec![KvEid::new(EidFields::default(), uids)],
@@ -791,6 +812,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status,
+                retry: status.retry_action(),
                 entries: Vec::new(),
                 cleared: Vec::new(),
                 opt_out,
@@ -1027,6 +1049,67 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn retry_only_result_never_trims_an_over_cap_row() {
+        // Arrange: a row written before the cap existed.
+        let registry = registry(&["ids.example.com"]);
+        let original = fill_to(provider_entry(&["p-1"]), MAX_ENTRY_BYTES + 400);
+        assert!(
+            serialized_len(&original) > MAX_ENTRY_BYTES,
+            "should start over the cap"
+        );
+        let snapshot = EcKvSnapshot::Present {
+            ec_id: EC_ID.to_owned(),
+            entry: Box::new(original.clone()),
+            generation: Some(1),
+        };
+        let lookups = failed_lookup(LookupStatus::NoMatch);
+        let store = Arc::new(InMemoryEcKv::new("over-cap-retry"));
+        let body = serde_json::to_string(&original).expect("should serialize the row");
+        let metadata = serde_json::to_string(&KvMetadata::from_entry(&original))
+            .expect("should serialize the metadata");
+        store
+            .insert(
+                EC_ID,
+                EcKvWrite {
+                    body: &body,
+                    metadata: &metadata,
+                    ttl: Duration::from_secs(60),
+                    mode: EcKvWriteMode::Overwrite,
+                },
+            )
+            .await
+            .expect("should seed the over-cap row");
+        let graph = KvIdentityGraph::shared_with_record_update(store);
+
+        // Act
+        let change = plan_write(&input(&snapshot, None, &[], &lookups, &registry));
+        let outcome = commit_after_response_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry,
+            EC_ID,
+            &lookups,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should not drop stored IDs to record retry memory"
+        );
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should skip a retry-only follow-up write on an over-cap row"
+        );
+        assert_eq!(
+            graph.load_snapshot(EC_ID).await.entry_for(EC_ID),
+            Some(&original),
+            "should keep every stored record"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn retry_only_full_row_preserves_existing_backoff_without_writing() {
         // Arrange: a live deadline already fits alongside all stored IDs.
         let registry = registry(&["ids.example.com"]);
@@ -1107,6 +1190,7 @@ mod tests {
                 lookups.push(ProviderLookup {
                     provider,
                     status: LookupStatus::NoMatch,
+                    retry: RetryAction::NoMatch,
                     entries: Vec::new(),
                     cleared: Vec::new(),
                     opt_out: OptOutMemory::Unchanged,
@@ -1174,6 +1258,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::OptedOut,
+                retry: RetryAction::Clear,
                 entries: Vec::new(),
                 cleared: vec![SourceDomain::try_from("ids.example.com").expect("should parse")],
                 opt_out: OptOutMemory::Unchanged,
@@ -1255,6 +1340,7 @@ mod tests {
             vec![ProviderLookup {
                 provider,
                 status: LookupStatus::Skipped(SkipReason::OptedOut),
+                retry: RetryAction::Preserve,
                 entries: Vec::new(),
                 cleared: vec![SourceDomain::try_from("ids.example.com").expect("should parse")],
                 opt_out: OptOutMemory::Unchanged,
@@ -1379,6 +1465,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::Skipped(SkipReason::NotDue),
+                retry: RetryAction::Preserve,
                 entries: Vec::new(),
                 cleared: Vec::new(),
                 opt_out: OptOutMemory::Unchanged,
@@ -1462,10 +1549,10 @@ mod tests {
         let snapshot = present(&live_entry()).await;
         let ingest = ingest_owned();
 
-        for status in [
-            LookupStatus::NoMatch,
-            LookupStatus::Timeout,
-            LookupStatus::Skipped(SkipReason::NotDue),
+        for (status, deadline) in [
+            (LookupStatus::NoMatch, Some(2000 + 60 * 60)),
+            (LookupStatus::Timeout, Some(2000 + 5 * 60)),
+            (LookupStatus::Skipped(SkipReason::NotDue), None),
         ] {
             let lookups = failed_lookup(status);
 
@@ -1473,14 +1560,20 @@ mod tests {
             let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry));
 
             // Assert
-            if let Some(change) = change {
-                let RowChange::Update { entry, .. } = change else {
-                    panic!("should update an existing row");
-                };
-                assert!(
-                    !entry.ids.contains_key("ids.example.com"),
-                    "should not store a browser UID for a provider-owned source"
-                );
+            match (deadline, change) {
+                (Some(deadline), Some(RowChange::Update { entry, .. })) => {
+                    assert!(
+                        !entry.ids.contains_key("ids.example.com"),
+                        "should not store a browser UID for a provider-owned source"
+                    );
+                    assert_eq!(
+                        entry.retry_after.get(&ProviderId::new("example-provider")),
+                        Some(&deadline),
+                        "should record the retry deadline for {status:?}"
+                    );
+                }
+                (None, None) => {}
+                (_, other) => panic!("unexpected plan for {status:?}: {other:?}"),
             }
         }
     }
@@ -1909,6 +2002,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::OptedOut,
+                retry: RetryAction::Clear,
                 entries: Vec::new(),
                 cleared: vec![SourceDomain::try_from("ids.example.com").expect("should parse")],
                 opt_out: OptOutMemory::Unchanged,

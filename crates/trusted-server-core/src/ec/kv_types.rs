@@ -13,7 +13,6 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
-use super::coordinator::results::LookupStatus;
 use super::eid_types::{
     AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, MatchMethod, ProviderId,
     RawJson, UidValue, UnixSeconds, optional_exp,
@@ -801,19 +800,14 @@ impl KvEntry {
         self.retry_after.retain(|_, until| *until > now.get());
     }
 
-    /// Records a fresh outcome without creating or renewing memory for skips.
-    pub(crate) fn record_lookup_outcome(
-        &mut self,
-        provider: &ProviderId,
-        status: LookupStatus,
-        now: UnixSeconds,
-    ) {
-        if let Some(seconds) = status.retry_delay_seconds() {
-            self.retry_after
-                .insert(provider.clone(), now.saturating_add_secs(seconds).get());
-        } else if matches!(status, LookupStatus::Found { .. } | LookupStatus::OptedOut) {
-            self.retry_after.remove(provider);
-        }
+    /// Suppresses `provider` until `until`, replacing any earlier deadline.
+    pub(crate) fn set_retry_after(&mut self, provider: &ProviderId, until: UnixSeconds) {
+        self.retry_after.insert(provider.clone(), until.get());
+    }
+
+    /// Forgets `provider`'s retry deadline.
+    pub(crate) fn clear_retry_after(&mut self, provider: &ProviderId) {
+        self.retry_after.remove(provider);
     }
 
     /// Whether `provider` opted out and must not be called again by `now`.

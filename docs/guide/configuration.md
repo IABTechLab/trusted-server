@@ -1179,11 +1179,15 @@ recovery from transient failures; an hour reduces repeated anonymous misses,
 at the cost of delaying discovery of a newly available ID. These intervals
 apply to both page and after-response collection. The lookup outcome itself
 does not clear stored IDs. Retry memory is discarded before any IDs are
-trimmed to fit the row-size cap, so a full row may not retain backoff.
-Existing expiry pruning still applies. While the retry-after is live the provider is skipped, including refresh
-lookups. At its deadline the provider becomes eligible again. A successful
-result or a fresh opt-out clears that provider's retry-after; ordinary skips
-never renew it.
+trimmed to fit the row-size cap, so a full row may not retain backoff, and a
+row already over the cap is never rewritten for retry memory alone. Existing
+expiry pruning still applies. While the retry-after is live the provider is
+skipped, including refresh lookups. At its deadline the provider becomes
+eligible again. A successful lookup or generated result, or a fresh opt-out,
+clears that provider's retry-after. Cookie-only updates preserve it. An ID
+read from the vendor's cookies does not make another source's failed lookup
+successful, so that lookup's miss or failure interval is still recorded.
+Ordinary skips never renew it.
 
 The optional `rate_limit_per_hour` default remains unlimited; it is a
 separate traffic control, shared by ECs behind one IP.

@@ -994,7 +994,7 @@ mod tests {
     use crate::consent::types::{ConsentContext, ConsentSource};
     use crate::ec::EidSyncSource;
     use crate::ec::coordinator::results::{
-        DropCounts, LookupResults, LookupStatus, OptOutMemory, ProviderLookup,
+        DropCounts, LookupResults, LookupStatus, OptOutMemory, ProviderLookup, RetryAction,
     };
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
     use crate::ec::kv::MAX_CREATE_ATTEMPTS;
@@ -2224,6 +2224,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("pubcid.org").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![generated])],
@@ -3121,6 +3122,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from(source).expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -4135,6 +4137,7 @@ mod tests {
                     kept: 2,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![entry("a.example.com"), entry("b.example.com")],
                 cleared: Vec::new(),
                 opt_out: OptOutMemory::Unchanged,
@@ -5788,6 +5791,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("provider.example.com").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -6203,6 +6207,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("provider.example.com").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
