@@ -640,7 +640,6 @@ mod tests {
             origin_cache_control: Option<&'static str>,
             generated_inactive_policy: bool,
             entry_point: EntryPoint,
-            operator_adds_cookie: bool,
             expected_cache_control: &'static str,
             expected_cookie: &'static str,
         }
@@ -650,7 +649,6 @@ mod tests {
                 origin_cache_control: None,
                 generated_inactive_policy: true,
                 entry_point: EntryPoint::SetCookiePrivacy,
-                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "id=abc",
             },
@@ -659,7 +657,6 @@ mod tests {
                 origin_cache_control: Some("private, max-age=60"),
                 generated_inactive_policy: false,
                 entry_point: EntryPoint::SetCookiePrivacy,
-                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=60",
                 expected_cookie: "id=abc",
             },
@@ -671,7 +668,6 @@ mod tests {
                     "cache-control",
                     "public, max-age=600",
                 )]),
-                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "id=abc",
             },
@@ -688,7 +684,6 @@ mod tests {
                     ("cdn-cache-control", "max-age=600"),
                     ("cloudflare-cdn-cache-control", "max-age=600"),
                 ]),
-                operator_adds_cookie: true,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "operator=abc",
             },
@@ -697,7 +692,6 @@ mod tests {
                 origin_cache_control: Some("public, max-age=600, no-storey, not-private"),
                 generated_inactive_policy: false,
                 entry_point: EntryPoint::OperatorHeaders(&[]),
-                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "id=abc",
             },
@@ -706,18 +700,22 @@ mod tests {
                 origin_cache_control: Some(r#"public, max-age=600, ext="a,no-store,b""#),
                 generated_inactive_policy: false,
                 entry_point: EntryPoint::OperatorHeaders(&[]),
-                operator_adds_cookie: false,
                 expected_cache_control: "private, max-age=0",
                 expected_cookie: "id=abc",
             },
         ];
         for case in cases {
             let label = case.name;
+            let operator_adds_cookie = matches!(
+                case.entry_point,
+                EntryPoint::OperatorHeaders(headers)
+                    if headers.iter().any(|(name, _)| *name == "set-cookie")
+            );
             let mut builder = response_builder();
             if let Some(policy) = case.origin_cache_control {
                 builder = builder.header(header::CACHE_CONTROL, policy);
             }
-            if !case.operator_adds_cookie {
+            if !operator_adds_cookie {
                 for name in EDGE_CACHE_HEADER_NAMES {
                     builder = builder.header(*name, "max-age=600");
                 }
@@ -728,7 +726,7 @@ mod tests {
             if case.generated_inactive_policy {
                 apply_inactive_ad_stack_browser_cache_policy(&mut response);
             }
-            if !case.operator_adds_cookie {
+            if !operator_adds_cookie {
                 response
                     .headers_mut()
                     .insert(header::SET_COOKIE, HeaderValue::from_static("id=abc"));

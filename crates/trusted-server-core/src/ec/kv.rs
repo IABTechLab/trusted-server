@@ -1829,6 +1829,18 @@ mod tests {
     }
 
     #[test]
+    fn write_retries_and_cluster_listing_keep_their_limits() {
+        assert_eq!(
+            MAX_CAS_RETRIES, 5,
+            "should attempt a conflicting write five times"
+        );
+        assert_eq!(
+            CLUSTER_LIST_LIMIT, 100,
+            "should list at most 100 keys when sizing a cluster"
+        );
+    }
+
+    #[test]
     fn deserialize_entry_drops_oversized_ids() {
         let mut entry = KvEntry::tombstone(1000);
         entry.ids.insert(
