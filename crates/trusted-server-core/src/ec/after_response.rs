@@ -256,9 +256,7 @@ mod tests {
             ),
             "should mark the provider source as owned"
         );
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ids.example.com"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
-        ]);
+        registry = registry.with_stored_owner("example-provider", &["ids.example.com"], None);
         registry
     }
 

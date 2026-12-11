@@ -18,7 +18,7 @@ use super::eid_types::{
     AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
     UnixSeconds, optional_exp,
 };
-use super::registry::ConfiguredProviders;
+use super::registry::PartnerRegistry;
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -241,20 +241,45 @@ impl KvPartnerId {
             .any(|uid| uid.owner() == Some(owner) && uid.is_live(now))
     }
 
-    /// Filters full-fidelity UIDs without falling back to their stale alias.
-    pub(crate) fn retain_uids(&mut self, mut keep: impl FnMut(&KvUid) -> bool) {
+    /// Drops the UIDs whose recorded owner no longer claims `source` in
+    /// `registry`, then resyncs `uid`. Ownerless UIDs are kept.
+    pub(crate) fn apply_provider_policy(&mut self, source: &str, registry: &PartnerRegistry) {
+        self.retain_uids(|uid| registry.uid_owner_configured(source, uid));
+    }
+
+    /// Keeps the full-fidelity UIDs `keep` accepts, drops entries left
+    /// empty and resyncs `uid`.
+    ///
+    /// Returns whether anything changed. Single-UID records never change.
+    fn retain_uids(&mut self, mut keep: impl FnMut(&KvUid) -> bool) -> bool {
         if self.eids.is_empty() {
-            return;
+            return false;
         }
+        let mut changed = false;
         for eid in &mut self.eids {
+            let held = eid.uids.len();
             eid.uids.retain(&mut keep);
+            changed |= eid.uids.len() != held;
         }
+        self.resync() || changed
+    }
+
+    /// Drops entries left without UIDs and points `uid` at the first UID
+    /// that remains, or empties it.
+    ///
+    /// Returns whether `uid` changed.
+    fn resync(&mut self) -> bool {
         self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
+        let first = self
             .eids
             .first()
             .and_then(|eid| eid.uids.first())
-            .map_or_else(String::new, |uid| uid.id().as_str().to_owned());
+            .map_or("", |uid| uid.id().as_str());
+        if self.uid == first {
+            return false;
+        }
+        self.uid = first.to_owned();
+        true
     }
 
     /// Whether the record holds a UID that may be served at `now`.
@@ -273,26 +298,7 @@ impl KvPartnerId {
     ///
     /// Returns whether anything changed. Single-UID records never change.
     pub fn prune_expired(&mut self, now: UnixSeconds) -> bool {
-        if self.eids.is_empty() && !self.uid.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for eid in &mut self.eids {
-            let held = eid.uids.len();
-            eid.uids.retain(|uid| uid.is_live(now));
-            changed |= eid.uids.len() != held;
-        }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        let first = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map_or("", |uid| uid.id().as_str());
-        if self.uid != first {
-            self.uid = first.to_owned();
-            changed = true;
-        }
-        changed
+        self.retain_uids(|uid| uid.is_live(now))
     }
 
     /// Drops entries left without UIDs and resyncs `uid`.
@@ -303,13 +309,7 @@ impl KvPartnerId {
         if self.eids.is_empty() {
             return self.uid.len() <= MAX_STORED_UID_LENGTH;
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
         !self.eids.is_empty()
     }
 
@@ -319,13 +319,7 @@ impl KvPartnerId {
         if let Some(eid) = self.eids.last_mut() {
             eid.uids.pop();
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
     }
 }
 
@@ -710,10 +704,15 @@ pub(crate) fn validated_stored_domain(domain: &str) -> Option<String> {
 }
 
 impl KvEntry {
-    /// Removes UIDs whose recorded owner no longer claims their source.
-    pub(crate) fn prune_unconfigured_owners(&mut self, providers: &ConfiguredProviders) {
+    /// Applies `registry`'s provider policy to every stored record
+    /// ([`KvPartnerId::apply_provider_policy`]) and drops records left empty.
+    ///
+    /// The identity graph runs it on every read and write, and the write
+    /// planner and admin view on the rows they handle, so no copy of the
+    /// policy can disagree with another. Running it again changes nothing.
+    pub(crate) fn apply_provider_policy(&mut self, registry: &PartnerRegistry) {
         for (source, record) in &mut self.ids {
-            record.retain_uids(|uid| providers.contains_uid(source, uid));
+            record.apply_provider_policy(source, registry);
         }
         self.ids.retain(|_, record| !record.uid.is_empty());
     }

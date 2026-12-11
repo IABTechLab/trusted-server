@@ -66,7 +66,7 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     // Prune first so an expired record frees its slot for browser ingest.
     // Pruning alone never triggers a write; it rides along with a real change.
     let mut entry = base;
-    entry.prune_unconfigured_owners(&input.registry.providers);
+    entry.apply_provider_policy(input.registry);
     prune_for_write(&mut entry, input.now);
     // Re-filing a legacy `SharedID` rides along with a real change too.
     refile_legacy_sharedid(&mut entry, input.registry);
@@ -429,9 +429,11 @@ mod tests {
                 "should mark {source}"
             );
         }
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ids.example.com","browser.example.com"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
-        ]);
+        registry = registry.with_stored_owner(
+            "example-provider",
+            &["ids.example.com", "browser.example.com"],
+            None,
+        );
         registry
     }
 
@@ -1059,9 +1061,11 @@ mod tests {
                 "should mark provider source"
             );
         }
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ids.example.com","new.example.com"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
-        ]);
+        registry = registry.with_stored_owner(
+            "example-provider",
+            &["ids.example.com", "new.example.com"],
+            None,
+        );
         let found = found("new.example.com", &["p-new"]);
         let new_record = found
             .iter()

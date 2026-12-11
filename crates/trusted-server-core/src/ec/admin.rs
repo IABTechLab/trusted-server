@@ -454,7 +454,7 @@ fn sanitize_diagnostic_ids(value: &mut JsonValue, registry: &PartnerRegistry) {
         }
         let mut entry = KvEntry::tombstone(created);
         entry.ids.insert(source.clone(), record);
-        entry.prune_unconfigured_owners(&registry.providers);
+        entry.apply_provider_policy(registry);
         let Some(record) = entry.ids.get_mut(source) else {
             return false;
         };
@@ -1678,14 +1678,16 @@ mod tests {
 
     #[test]
     fn auction_view_matches_live_auction_for_provider_records() {
-        let mut registry = PartnerRegistry::from_config(&[
+        let registry = PartnerRegistry::from_config(&[
             make_test_partner("expired.example", true),
             make_test_partner("live.example", true),
         ])
-        .expect("should build registry");
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["expired.example","live.example"], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
-        ]);
+        .expect("should build registry")
+        .with_stored_owner(
+            "example-provider",
+            &["expired.example", "live.example"],
+            None,
+        );
         let provider_record = |id: &str, expiry: Expiry| {
             let uid = KvUid::new(
                 UidValue::try_from(id).expect("should build uid"),
@@ -1792,20 +1794,9 @@ mod tests {
     }
 
     fn provider_auction_view(owner: &str) -> AuctionEidsView {
-        let mut registry =
-            PartnerRegistry::from_config(&[make_test_partner("ids.example.com", true)])
-                .expect("should build registry");
-        registry.providers =
-            super::super::registry::ConfiguredProviders::new(&[serde_json::from_value(
-                serde_json::json!({
-                    "id": "example-provider",
-                    "kind": "example",
-                    "enabled": false,
-                    "sources": ["ids.example.com"],
-                    "tcf_vendor_id": null
-                }),
-            )
-            .expect("should configure the stored UID owner")]);
+        let registry = PartnerRegistry::from_config(&[make_test_partner("ids.example.com", true)])
+            .expect("should build registry")
+            .with_stored_owner("example-provider", &["ids.example.com"], None);
         let uid = KvUid::new(
             UidValue::try_from("example-uid").expect("should build UID"),
             AgentType::try_from(1).expect("should build agent type"),

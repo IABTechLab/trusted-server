@@ -2117,19 +2117,9 @@ mod tests {
         if preload {
             ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
         }
-        let mut registry = PartnerRegistry::from_config(&[make_partner("pubcid.org")])
-            .expect("should build registry");
-        registry.providers =
-            crate::ec::registry::ConfiguredProviders::new(&[serde_json::from_value(
-                serde_json::json!({
-                    "id": "sharedid",
-                    "kind": "sharedid",
-                    "enabled": false,
-                    "sources": ["pubcid.org"],
-                    "tcf_vendor_id": null
-                }),
-            )
-            .expect("should configure the stored UID owner")]);
+        let registry = PartnerRegistry::from_config(&[make_partner("pubcid.org")])
+            .expect("should build registry")
+            .with_stored_owner("sharedid", &["pubcid.org"], None);
         let mut response = empty_response();
 
         ec_finalize_response(

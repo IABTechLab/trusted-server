@@ -1151,12 +1151,10 @@ mod tests {
     }
 
     async fn identify_body_for_record(record: KvPartnerId) -> serde_json::Value {
-        let mut registry =
+        let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
-                .expect("should build registry");
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ssp.example.com"], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
-        ]);
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ssp.example.com"], Some(9999));
         let consent = ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
             source: ConsentSource::Cookie,
@@ -1295,9 +1293,7 @@ mod tests {
             ),
             "should mark the source provider-owned"
         );
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ssp.example.com"], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
-        ]);
+        registry = registry.with_stored_owner("example-provider", &["ssp.example.com"], Some(9999));
         let record = || provider_record("live", Expiry::Never);
 
         let denied = identify_record_response_with(
@@ -1326,9 +1322,7 @@ mod tests {
             registry.exclude_where_gdpr_applies("ssp.example.com"),
             "should mark the source excluded where GDPR applies"
         );
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ssp.example.com"], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
-        ]);
+        registry = registry.with_stored_owner("example-provider", &["ssp.example.com"], Some(9999));
         let record = || provider_record("live", Expiry::Never);
         let non_regulated = ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
@@ -1352,13 +1346,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handle_identify_denies_a_partner_whose_provider_cookies_opted_out() {
         // Arrange
-        let mut registry =
+        let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
-                .expect("should build registry");
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ssp.example.com"], Some(9999));
         let record = || provider_record("held-id", Expiry::Never);
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ssp.example.com"], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
-        ]);
         let consent = || ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
             source: ConsentSource::Cookie,

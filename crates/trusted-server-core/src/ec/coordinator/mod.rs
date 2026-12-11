@@ -5329,10 +5329,13 @@ mod tests {
                 .expect("should build partner")
             })
             .collect();
-        let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        registry.providers = crate::ec::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":["ids.example.com",SECOND_SOURCE], "tcf_vendor_id":null})).expect("should configure the stored UID owner")
-        ]);
+        let registry = PartnerRegistry::from_config(&partners)
+            .expect("should build registry")
+            .with_stored_owner(
+                "example-provider",
+                &["ids.example.com", SECOND_SOURCE],
+                None,
+            );
         crate::ec::write_plan::plan_write(&crate::ec::write_plan::WritePlanInput {
             ec_id: EC_ID,
             snapshot,

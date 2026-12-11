@@ -3881,7 +3881,7 @@ mod tests {
             },
         ));
         let coordinator = ProviderCoordinator::new(
-            vec![RegisteredProvider::new(provider_config.clone(), provider)],
+            vec![RegisteredProvider::new(provider_config, provider)],
             Arc::clone(&partners),
             PAGE_LOOKUP_BUDGET,
         )
@@ -3892,12 +3892,10 @@ mod tests {
         } else {
             (coordinator, None)
         };
-        let app_state = Arc::into_inner(app_state_for_settings(settings.clone()))
-            .expect("should own the app state");
-        // The injected coordinator and every graph use the same owner config.
-        settings.ec.identity_providers = vec![provider_config];
+        let app_state =
+            Arc::into_inner(app_state_for_settings(settings)).expect("should own the app state");
         let identity = super::identity_app_with_providers(
-            Arc::new(settings),
+            Arc::clone(&app_state.settings),
             IdentityProviders {
                 partners,
                 page: page_identity,

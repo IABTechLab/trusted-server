@@ -141,7 +141,7 @@ impl PartnerConfig {
 /// Duplicate disabled IDs retain all matching vendor gates instead of
 /// overwriting the enabled instance's policy.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ConfiguredProviders(HashMap<ProviderId, Vec<ConfiguredOwner>>);
+struct ConfiguredProviders(HashMap<ProviderId, Vec<ConfiguredOwner>>);
 
 #[derive(Debug, Clone)]
 struct ConfiguredOwner {
@@ -150,58 +150,68 @@ struct ConfiguredOwner {
 }
 
 impl ConfiguredProviders {
-    pub(crate) fn new(providers: &[IdentityProviderConfig]) -> Self {
-        let mut owners: HashMap<ProviderId, Vec<ConfiguredOwner>> = HashMap::new();
+    fn new(providers: &[IdentityProviderConfig]) -> Self {
+        let mut configured = Self::default();
         for provider in providers {
-            owners
-                .entry(ProviderId::new(&provider.id))
-                .or_default()
-                .push(ConfiguredOwner {
-                    sources: provider
-                        .sources
-                        .iter()
-                        .filter_map(|source| normalize_partner_source_domain(source).ok())
-                        .collect(),
-                    vendor: provider.tcf_vendor_id,
-                });
+            configured.insert(
+                ProviderId::new(&provider.id),
+                provider.sources.iter().map(String::as_str),
+                provider.tcf_vendor_id,
+            );
         }
-        Self(owners)
+        configured
     }
 
-    /// Whether `uid`'s recorded owner is still configured for `source`.
-    ///
-    /// An ownerless UID has no owner to check. A generated pull-sync owner
-    /// is not in `[[ec.identity_providers]]`; it owns only its own source.
-    pub(crate) fn contains_uid(&self, source: &str, uid: &KvUid) -> bool {
+    fn insert<'s>(
+        &mut self,
+        owner: ProviderId,
+        sources: impl IntoIterator<Item = &'s str>,
+        vendor: Option<NonZeroU16>,
+    ) {
+        self.0.entry(owner).or_default().push(ConfiguredOwner {
+            sources: sources
+                .into_iter()
+                .filter_map(|source| normalize_partner_source_domain(source).ok())
+                .collect(),
+            vendor,
+        });
+    }
+
+    /// Configured instances of `owner` that claim `source`.
+    fn claiming<'a>(
+        &'a self,
+        owner: &ProviderId,
+        source: &'a str,
+    ) -> impl Iterator<Item = &'a ConfiguredOwner> {
+        self.0
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .filter(move |policy| Self::claims(&policy.sources, source))
+    }
+
+    /// Whether `uid` may stay stored for `source`: it has no recorded owner,
+    /// or a configured instance of its owner still claims `source`. A
+    /// generated pull-sync owner is not in `[[ec.identity_providers]]`; it
+    /// owns only its own source.
+    fn contains_uid(&self, source: &str, uid: &KvUid) -> bool {
         uid.owner().is_none_or(|owner| {
             Self::is_generated_pull_sync_owner(owner, source)
-                || self.0.get(owner).is_some_and(|policies| {
-                    policies
-                        .iter()
-                        .any(|policy| Self::claims(&policy.sources, source))
-                })
+                || self.claiming(owner, source).next().is_some()
         })
     }
 
+    /// Whether `uid` may leave the server for `source`: it may stay stored,
+    /// and every configured instance of its owner that claims `source` has
+    /// its TCF vendor's consent.
     fn allows(&self, source: &str, uid: &KvUid, consent: &ConsentContext) -> bool {
-        let Some(owner) = uid.owner() else {
-            return true;
-        };
-        if Self::is_generated_pull_sync_owner(owner, source) {
-            return true;
-        }
-        let Some(policies) = self.0.get(owner) else {
-            return false;
-        };
-        let mut matching = policies
-            .iter()
-            .filter(|policy| Self::claims(&policy.sources, source))
-            .peekable();
-        matching.peek().is_some()
-            && matching.all(|policy| {
-                policy
-                    .vendor
-                    .is_none_or(|vendor| !tcf_vendor_consent_denied(consent, vendor))
+        self.contains_uid(source, uid)
+            && uid.owner().is_none_or(|owner| {
+                self.claiming(owner, source).all(|policy| {
+                    policy
+                        .vendor
+                        .is_none_or(|vendor| !tcf_vendor_consent_denied(consent, vendor))
+                })
             })
     }
 
@@ -229,7 +239,8 @@ pub struct PartnerRegistry {
     by_api_key_hash: HashMap<String, String>,
     /// Normalized source domains in `[[ec.partners]]` order.
     order: Vec<String>,
-    pub(crate) providers: ConfiguredProviders,
+    /// Every configured provider owner, disabled ones included.
+    providers: ConfiguredProviders,
 }
 
 impl PartnerRegistry {
@@ -514,6 +525,13 @@ impl PartnerRegistry {
         }
     }
 
+    /// Whether `uid` may stay stored for `source`: it has no recorded owner,
+    /// or a configured provider, enabled or disabled, with that ID still
+    /// claims `source`.
+    pub(crate) fn uid_owner_configured(&self, source: &str, uid: &KvUid) -> bool {
+        self.providers.contains_uid(source, uid)
+    }
+
     /// Whether a stored UID's recorded owner is still configured for its
     /// source and permits egress.
     ///
@@ -521,7 +539,26 @@ impl PartnerRegistry {
     /// applies first: an owned UID must also pass its own owner's configured
     /// claim and TCF vendor consent. Ownerless legacy UIDs pass here.
     pub(crate) fn uid_allowed(&self, source: &str, uid: &KvUid, consent: &ConsentContext) -> bool {
-        uid.owner().is_none() || self.providers.allows(source, uid, consent)
+        self.providers.allows(source, uid, consent)
+    }
+
+    /// Configures `owner` as a provider that claims `sources` and gates them
+    /// behind `tcf_vendor_id`, without marking the sources provider-owned,
+    /// as a disabled provider does.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_stored_owner(
+        mut self,
+        owner: &str,
+        sources: &[&str],
+        tcf_vendor_id: Option<u16>,
+    ) -> Self {
+        self.providers.insert(
+            ProviderId::new(owner),
+            sources.iter().copied(),
+            tcf_vendor_id.and_then(NonZeroU16::new),
+        );
+        self
     }
 
     /// Looks up a partner by canonical source domain.

@@ -346,11 +346,9 @@ mod tests {
     fn registry_with(source: &str, bidstream: bool) -> PartnerRegistry {
         let mut partner = make_test_partner(source);
         partner.bidstream_enabled = bidstream;
-        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
-        registry.providers = super::super::registry::ConfiguredProviders::new(&[
-            serde_json::from_value(serde_json::json!({"id":"example-provider", "kind":"example", "enabled":false, "sources":[source], "tcf_vendor_id":9999})).expect("should configure the stored UID owner")
-        ]);
-        registry
+        PartnerRegistry::from_config(&[partner])
+            .expect("should build registry")
+            .with_stored_owner("example-provider", &[source], Some(9999))
     }
 
     fn provider_record(ids: &[(&str, Expiry)]) -> KvPartnerId {
