@@ -67,9 +67,10 @@ a stable source, else `None`. A source is stable when:
 - `trusted_server_identity_providers::partner_registry` marked it with
   `PartnerRegistry::mark_stable_uids`, which it does for every source of an
   enabled `sharedid` provider, beside the existing GDPR-exclusion marking; or
-- its partner runs pull sync and no enabled provider owns the source. A
-  vendor provider that claims a pull-sync partner's source keeps its own
-  expiries.
+- its partner has a `pull_sync_url` and no enabled provider owns the source,
+  whether or not `pull_sync_enabled` is set, so turning pull sync off keeps
+  the lifetime of the UIDs it pulled (#1715). A vendor provider that claims a
+  pull-sync partner's source keeps its own expiries.
 
 A disabled `sharedid` provider's source is not stable. Its stored UIDs keep
 the `exp` they were written with, and the mirror caps them at 30 days again.

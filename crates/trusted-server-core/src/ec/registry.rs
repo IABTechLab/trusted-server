@@ -100,14 +100,17 @@ impl PartnerConfig {
     ///
     /// The configured `uid_lifetime_days` wins. Without one, a stable source
     /// keeps its UIDs for [`UidLifetimeDays::STABLE`]: a source marked with
-    /// [`PartnerRegistry::mark_stable_uids`], or a pull-sync partner's source
-    /// that no enabled provider owns. A pull-sync UID states no expiry, so it
+    /// [`PartnerRegistry::mark_stable_uids`], or the source of a partner with
+    /// a `pull_sync_url` that no enabled provider owns. That holds while pull
+    /// sync is turned off too, as its owner stays configured, so the UIDs it
+    /// pulled keep their lifetime. A pull-sync UID states no expiry, so it
     /// is kept for this lifetime and pulled again after it. `None` means the
     /// provider's stated expiry applies, up to the 30-day default, which also
     /// bounds a UID with no stated expiry.
     #[must_use]
     pub fn uid_lifetime(&self) -> Option<Duration> {
-        let stable = self.stable_uids || (self.runs_pull_sync && self.owner_provider_id.is_none());
+        let pull_sync_source = self.pull_sync_url.is_some() && self.owner_provider_id.is_none();
+        let stable = self.stable_uids || pull_sync_source;
         self.uid_lifetime_days
             .or(stable.then_some(UidLifetimeDays::STABLE))
             .map(UidLifetimeDays::as_duration)
