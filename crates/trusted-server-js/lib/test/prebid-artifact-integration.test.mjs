@@ -968,6 +968,9 @@ describe('identity-only mode through the production Prebid bidder consumer', () 
         pageWindow.TextEncoder = TextEncoder;
         pageWindow.Blob = Blob;
         pageWindow.CompressionStream = CompressionStream;
+        // Prebid 11.41+ probes gzip support with a DecompressionStream round trip via Response.
+        pageWindow.DecompressionStream = DecompressionStream;
+        pageWindow.Response = Response;
         pageWindow.__tsjs_prebid.mode = 'identity';
         loadSynchronousBundle(pageWindow, serverArtifact);
         const pbjs = pageWindow.pbjs;
