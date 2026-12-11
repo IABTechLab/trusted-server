@@ -1050,28 +1050,34 @@ mod tests {
     fn partner_registry_configures_the_owner_each_pull_sync_provider_records() {
         // Arrange: pull sync records its provider ID, which keeps the
         // partner's mixed-case spelling, as the owner of every UID it stores
-        // under the normalized source.
-        let mut settings = create_test_settings();
-        settings.ec.partners = vec![
-            toml::from_str(
-                r#"
-                name = "Pull partner"
-                source_domain = "Partner.Example.COM"
-                bidstream_enabled = true
-                pull_sync_enabled = true
-                pull_sync_url = "https://sync.example.com/pull"
-                pull_sync_allowed_domains = ["sync.example.com"]
-                ts_pull_token = "example-pull-token-32-bytes-minimum"
-                "#,
-            )
-            .expect("should parse partner"),
-        ];
+        // under the normalized source. Loading the settings validates them.
+        let settings = settings_with(
+            r#"
+            [[ec.partners]]
+            name = "Pull partner"
+            source_domain = "Partner.Example.COM"
+            bidstream_enabled = true
+            pull_sync_enabled = true
+            pull_sync_url = "https://sync.example.com/pull"
+            pull_sync_allowed_domains = ["sync.example.com"]
+            ts_pull_token = "example-pull-token-32-bytes-minimum"
+            "#,
+        );
         let registry = partner_registry(&settings.ec).expect("should build partners");
 
         // Act
         let providers = pull_sync_providers(&settings.ec).collect::<Vec<_>>();
+        let coordinator = build_after_response_coordinator(
+            &settings,
+            Arc::new(partner_registry(&settings.ec).expect("should build partners")),
+        )
+        .expect("should build the pull-sync provider");
 
         // Assert
+        assert!(
+            coordinator.is_some_and(|coordinator| !coordinator.is_empty()),
+            "should run the mixed-case partner's pull sync after the response"
+        );
         assert_eq!(providers.len(), 1, "should build one pull-sync provider");
         for provider in &providers {
             let [source] = provider.sources.as_slice() else {
