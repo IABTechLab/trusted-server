@@ -337,13 +337,11 @@ async function main() {
           cleanupErrors.push(error)
         }
       }
-      if (networkCreated) {
-        try {
-          await removeOwnedResource('network', network)
-          networkRemoved = true
-        } catch (error) {
-          cleanupErrors.push(error)
-        }
+      try {
+        await removeOwnedResource('network', network)
+        networkRemoved = true
+      } catch (error) {
+        cleanupErrors.push(error)
       }
     } finally {
       process.removeListener('SIGINT', interrupt)
