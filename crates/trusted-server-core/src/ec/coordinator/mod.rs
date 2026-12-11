@@ -530,13 +530,15 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
     /// cookies and applies regional exclusions even when no source is due,
     /// so an opt-out, a changed ID or an opt-back-in is noticed while its
     /// sources hold live UIDs. Only pull sync, which fills missing sources
-    /// and reads no cookies, can skip the row read when every source is held.
+    /// and reads no cookies, can skip the row read when every source is held
+    /// or its retry deadline is live.
     #[must_use]
     pub fn any_due(&self, entry: Option<&KvEntry>, now: UnixSeconds) -> bool {
         self.providers.iter().any(|registered| {
             !registered.policy.pull_sync
-                || (!entry.is_some_and(|entry| entry.opted_out(&registered.id, now))
-                    && !Self::due_sources(registered, entry, now).0.is_empty())
+                || (!entry.is_some_and(|entry| {
+                    entry.opted_out(&registered.id, now) || entry.retry_pending(&registered.id, now)
+                }) && !Self::due_sources(registered, entry, now).0.is_empty())
         })
     }
 
@@ -2637,7 +2639,7 @@ mod tests {
     }
 
     #[test]
-    fn any_due_is_false_only_when_every_source_is_held() {
+    fn any_due_is_false_only_when_every_source_is_held_or_in_backoff() {
         let coordinator = pull_sync_pair(None);
         let now = UnixSeconds::new(1000);
         let mut entry = KvEntry::tombstone(1000);
@@ -2654,6 +2656,18 @@ mod tests {
             coordinator.any_due(Some(&entry), now),
             "should report the source that is still missing"
         );
+        entry
+            .retry_after
+            .insert(ProviderId::new("pull-sync:b.example.com"), 2000);
+        assert!(
+            !coordinator.any_due(Some(&entry), now),
+            "should report nothing due while the missing source's provider is in backoff"
+        );
+        assert!(
+            coordinator.any_due(Some(&entry), UnixSeconds::new(2000)),
+            "should report the missing source again at its retry deadline"
+        );
+        entry.retry_after.clear();
         entry
             .ids
             .insert("b.example.com".to_owned(), KvPartnerId::single("held-b"));
