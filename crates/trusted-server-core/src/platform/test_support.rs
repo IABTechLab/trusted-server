@@ -140,6 +140,25 @@ impl PlatformGeo for NoopGeo {
     }
 }
 
+/// The answer a [`StubGeo`] gives to every lookup.
+#[derive(Clone)]
+pub(crate) enum GeoResult {
+    Value(Option<GeoInfo>),
+    Failure,
+}
+
+/// A geo lookup that always answers with its [`GeoResult`].
+pub(crate) struct StubGeo(pub(crate) GeoResult);
+
+impl PlatformGeo for StubGeo {
+    fn lookup(&self, _client_ip: Option<IpAddr>) -> Result<Option<GeoInfo>, Report<PlatformError>> {
+        match &self.0 {
+            GeoResult::Value(geo) => Ok(geo.clone()),
+            GeoResult::Failure => Err(Report::new(PlatformError::Geo)),
+        }
+    }
+}
+
 /// Build a [`RuntimeServices`] instance with a custom config store and a custom secret store.
 ///
 /// Use this when a test exercises code that reads from config AND secret stores,

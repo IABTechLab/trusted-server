@@ -18,6 +18,14 @@
 //! | Method | Path | Upstream |
 //! |--------|------|----------|
 //! | `GET/POST/HEAD/OPTIONS` | `/integrations/sourcepoint/cdn/*` | `cdn.privacy-mgmt.com` |
+//!
+//! ## Static assets and dynamic calls
+//!
+//! Static assets (`/unified/*` and known bundle, style, image and font file
+//! types) use the platform cache. Every other path is a dynamic call: it skips
+//! the platform cache, its response is `no-store, private`, and it carries
+//! Sourcepoint's `geoOverride` query parameter with the reader's location,
+//! because Sourcepoint otherwise locates the edge POP that connects to it.
 
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
@@ -25,6 +33,7 @@ use std::sync::{Arc, LazyLock};
 use async_trait::async_trait;
 use edgezero_core::body::Body as EdgeBody;
 use edgezero_core::error::EdgeError;
+use edgezero_core::outbound::OutboundCachePolicy;
 use error_stack::{Report, ResultExt};
 use http::header::{self, HeaderMap, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
@@ -43,7 +52,8 @@ use crate::integrations::{
 use crate::outbound::{
     OutboundRequestSource, STREAMED_TIMEOUT, outbound_error, outbound_request, streamed,
 };
-use crate::platform::RuntimeServices;
+use crate::platform::{GeoCodeError, GeoInfo, RuntimeServices};
+use crate::response_privacy::enforce_terminal_private_cache_privacy;
 use crate::settings::{IntegrationConfig, Settings};
 
 pub(crate) const SOURCEPOINT_INTEGRATION_ID: &str = "sourcepoint";
@@ -51,6 +61,21 @@ const SOURCEPOINT_CDN_HOST: &str = "cdn.privacy-mgmt.com";
 const SOURCEPOINT_CDN_PREFIX: &str = "/integrations/sourcepoint/cdn";
 const SOURCEPOINT_SITE_DATA_PATH: &str = "/mms/v2/get_site_data";
 const UPSTREAM_REQUEST_FAILED: &str = "Sourcepoint upstream request failed";
+
+/// Query parameter Sourcepoint's API reads as the reader's `CC-RR` location.
+///
+/// The wrapper sends it when the page URL carries `_sp_geo_override`; without
+/// it, Sourcepoint locates the connecting IP, which for proxied requests is the
+/// edge POP rather than the reader.
+const GEO_OVERRIDE_PARAM: &str = "geoOverride";
+
+/// Region placeholder Sourcepoint accepts for country-level targeting.
+const UNKNOWN_REGION: &str = "XX";
+
+/// File extensions of shareable static CDN assets, compared ignoring ASCII case.
+const STATIC_ASSET_EXTENSIONS: &[&str] = &[
+    "js", "mjs", "css", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "woff", "woff2", "ttf",
+];
 
 /// Maximum input body size (5 MiB) collected for JavaScript or HTML rewriting.
 /// Declared larger bodies pass through without collection. Bodies that exceed
@@ -351,15 +376,23 @@ impl SourcepointIntegration {
             })
     }
 
+    /// Builds the upstream URL: the incoming query unchanged, plus
+    /// `geoOverride=<geo_override>` when one is given.
     fn build_target_url(
         &self,
         target_path: &str,
         query: Option<&str>,
+        geo_override: Option<&str>,
     ) -> Result<String, Report<TrustedServerError>> {
         let mut target = Url::parse(&self.config.cdn_origin)
             .change_context(Self::error("Invalid Sourcepoint CDN origin URL"))?;
         target.set_path(target_path);
         target.set_query(query);
+        if let Some(geo_override) = geo_override {
+            target
+                .query_pairs_mut()
+                .append_pair(GEO_OVERRIDE_PARAM, geo_override);
+        }
         Ok(target.to_string())
     }
 
@@ -637,6 +670,67 @@ impl SourcepointIntegration {
         path.ends_with(".js") || path.ends_with(".mjs") || path.starts_with("/unified/")
     }
 
+    /// Returns `true` for a CDN path (proxy prefix stripped) whose answer can
+    /// depend on the reader: API calls, iframe documents and any path that is
+    /// not `/unified/*` or a known static asset type.
+    ///
+    /// Unknown paths are dynamic: serving a dynamic answer from a shared cache
+    /// gives one reader's answer to others, while treating a static file as
+    /// dynamic only costs a cache hit.
+    fn is_dynamic_path(path: &str) -> bool {
+        let file_name = path.rsplit('/').next().unwrap_or_default();
+        let static_asset = file_name.rsplit_once('.').is_some_and(|(_, extension)| {
+            STATIC_ASSET_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        });
+        !static_asset && !path.starts_with("/unified/")
+    }
+
+    /// Looks up the reader's `CC-RR` location for Sourcepoint, or `None` when
+    /// no usable country is known.
+    ///
+    /// Without a location Sourcepoint falls back to the connecting IP, which
+    /// is the edge POP's address. That is logged, and the request still goes
+    /// through: failing it would keep the consent prompt from loading.
+    fn reader_geo_override(services: &RuntimeServices) -> Option<String> {
+        let error = match services.geo().lookup(services.client_info.client_ip) {
+            Ok(Some(geo)) => match sourcepoint_geo_override(&geo) {
+                Ok(geo_override) => return Some(geo_override),
+                Err(error) => error,
+            },
+            Ok(None) => {
+                log::warn!(
+                    "Sourcepoint: reader geo unavailable, upstream decides from the connecting IP \
+                     (reason=geo_unavailable)"
+                );
+                return None;
+            }
+            Err(_) => {
+                log::warn!(
+                    "Sourcepoint: reader geo unavailable, upstream decides from the connecting IP \
+                     (reason=lookup_failed)"
+                );
+                return None;
+            }
+        };
+        // A US reader without a region is routine where the platform supplies
+        // no region, so it is not worth a warning on every request.
+        match error {
+            GeoCodeError::MissingRegion | GeoCodeError::InvalidRegion => log::debug!(
+                "Sourcepoint: US reader region unavailable, upstream decides from the connecting \
+                 IP (reason={})",
+                error.reason()
+            ),
+            GeoCodeError::MissingCountry | GeoCodeError::InvalidCountry => log::warn!(
+                "Sourcepoint: reader geo unavailable, upstream decides from the connecting IP \
+                 (reason={})",
+                error.reason()
+            ),
+        }
+        None
+    }
+
     /// Returns `true` when the response `Content-Type` looks like JavaScript.
     fn is_javascript_response(headers: &HeaderMap) -> bool {
         headers
@@ -743,6 +837,35 @@ impl SourcepointIntegration {
     }
 }
 
+/// Formats the reader's location as Sourcepoint's `CC-RR` `geoOverride` value.
+///
+/// Sourcepoint ignores a value without a region, so outside the US a missing
+/// or invalid region becomes [`UNKNOWN_REGION`], which keeps the country
+/// decision. Sourcepoint applies no US rules at all to `US-XX`, so a US reader
+/// without a usable region gets no override, and Sourcepoint decides from the
+/// connecting IP.
+///
+/// # Errors
+///
+/// Returns the [`GeoCodeError`] when the country is unusable, or when a US
+/// reader has no usable region.
+fn sourcepoint_geo_override(geo: &GeoInfo) -> Result<String, GeoCodeError> {
+    let country = geo.normalized_country()?;
+    match geo.normalized_region(&country) {
+        Ok(region) => Ok(format!("{country}-{region}")),
+        Err(error) if country == "US" => Err(error),
+        Err(_) => Ok(format!("{country}-{UNKNOWN_REGION}")),
+    }
+}
+
+/// Returns `true` when the query already has a [`GEO_OVERRIDE_PARAM`] pair,
+/// as the wrapper sends for a page URL with `_sp_geo_override`.
+fn query_has_geo_override(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == GEO_OVERRIDE_PARAM)
+    })
+}
+
 fn parse_sourcepoint_url(url: &str) -> Option<Url> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -839,14 +962,53 @@ impl IntegrationProxy for SourcepointIntegration {
         req: Request<EdgeBody>,
     ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
         let path = req.uri().path().to_string();
-        let method = req.method().clone();
         let target_path = Self::strip_cdn_prefix(&path).ok_or_else(|| {
             Report::new(Self::error(format!("Unknown Sourcepoint route: {path}")))
         })?;
 
+        // Dynamic calls carry the reader's location, since Sourcepoint would
+        // otherwise locate the edge POP, and skip shared caches so one reader's
+        // answer never reaches another.
+        let dynamic = Self::is_dynamic_path(target_path);
+        let query = req.uri().query();
+        let geo_override = if dynamic && !query_has_geo_override(query) {
+            Self::reader_geo_override(services)
+        } else {
+            None
+        };
         let target_url = self
-            .build_target_url(target_path, req.uri().query())
+            .build_target_url(target_path, query, geo_override.as_deref())
             .change_context(Self::error("Failed to build Sourcepoint target URL"))?;
+        let cache_policy = if dynamic {
+            OutboundCachePolicy::Bypass
+        } else {
+            OutboundCachePolicy::PlatformDefault
+        };
+
+        let mut response = self
+            .forward(services, req, target_path, &target_url, cache_policy)
+            .await?;
+        if dynamic {
+            enforce_terminal_private_cache_privacy(&mut response);
+        }
+        Ok(response)
+    }
+}
+
+impl SourcepointIntegration {
+    /// Sends the request to `target_url` and rewrites the response for the
+    /// first-party proxy, applying the static-asset cache policy. The caller
+    /// makes dynamic responses private.
+    async fn forward(
+        &self,
+        services: &RuntimeServices,
+        req: Request<EdgeBody>,
+        target_path: &str,
+        target_url: &str,
+        cache_policy: OutboundCachePolicy,
+    ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+        let path = req.uri().path().to_string();
+        let method = req.method().clone();
 
         log::info!("Sourcepoint: proxying {method} {path} → {target_url}");
 
@@ -860,7 +1022,7 @@ impl IntegrationProxy for SourcepointIntegration {
             EdgeBody::empty()
         };
 
-        let mut proxy_req = outbound_request(method.clone(), &target_url)
+        let mut proxy_req = outbound_request(method.clone(), target_url)
             .map_err(|error| {
                 outbound_error(
                     error,
@@ -912,7 +1074,7 @@ impl IntegrationProxy for SourcepointIntegration {
         // before anything buffers the entire response.
         let upstream = services
             .outbound_client()
-            .send(streamed(proxy_req, STREAMED_TIMEOUT))
+            .send(streamed(proxy_req, STREAMED_TIMEOUT).cache_policy(cache_policy))
             .await
             .map_err(|error| Self::upstream_error(error, UPSTREAM_REQUEST_FAILED))?;
 
@@ -1040,7 +1202,7 @@ impl IntegrationProxy for SourcepointIntegration {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|h| h.to_str().ok())
-            && let Some(rewritten) = Self::rewrite_redirect_location(location, &target_url)
+            && let Some(rewritten) = Self::rewrite_redirect_location(location, target_url)
         {
             log::info!("Sourcepoint: rewrote redirect Location to {rewritten}");
             if let Ok(val) = HeaderValue::from_str(&rewritten) {
@@ -1162,10 +1324,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::cache_policy::NO_STORE_PRIVATE_CACHE_CONTROL;
     use crate::error::IntoHttpResponse as _;
     use crate::integrations::{IntegrationDocumentState, IntegrationRegistry};
     use crate::outbound::STREAMED_TIMEOUT;
-    use crate::platform::test_support::build_services_with_outbound_client;
+    use crate::platform::test_support::{GeoResult, StubGeo, build_services_with_outbound_client};
     use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::scripted_client::{
         ExpectedTransport, RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
@@ -1224,6 +1387,14 @@ mod tests {
             build_services_with_outbound_client(&self.client, &self.clock)
         }
 
+        /// [`Cdn::services`] whose geo lookup answers with `geo`.
+        fn services_with_geo(&self, geo: GeoResult) -> RuntimeServices {
+            RuntimeServices {
+                geo: Arc::new(StubGeo(geo)),
+                ..self.services()
+            }
+        }
+
         /// Polls of every reply body so far, end-of-stream polls included.
         fn reads(&self) -> usize {
             self.reads.load(Ordering::SeqCst)
@@ -1232,6 +1403,189 @@ mod tests {
         fn requests(&self) -> Vec<RecordedRequest> {
             self.client.requests()
         }
+    }
+
+    #[test]
+    fn handle_sends_reader_geo_and_bypasses_cache_only_for_dynamic_paths() {
+        let de_be = || GeoResult::Value(Some(GeoInfo::country_region("DE", Some("BE".into()))));
+        let cases = [
+            (
+                "/wrapper/v2/meta-data?hasCsp=true&accountId=1",
+                de_be(),
+                "/wrapper/v2/meta-data?hasCsp=true&accountId=1&geoOverride=DE-BE",
+                OutboundCachePolicy::Bypass,
+            ),
+            (
+                "/consent/tcfv2",
+                de_be(),
+                "/consent/tcfv2?geoOverride=DE-BE",
+                OutboundCachePolicy::Bypass,
+            ),
+            (
+                "/wrapper/v2/meta-data?geoOverride=RS-XX&accountId=1",
+                de_be(),
+                "/wrapper/v2/meta-data?geoOverride=RS-XX&accountId=1",
+                OutboundCachePolicy::Bypass,
+            ),
+            (
+                "/wrapper/v2/meta-data?accountId=1",
+                GeoResult::Value(Some(GeoInfo::country_region("US", None))),
+                "/wrapper/v2/meta-data?accountId=1",
+                OutboundCachePolicy::Bypass,
+            ),
+            (
+                "/wrapper/v2/meta-data?accountId=1",
+                GeoResult::Value(None),
+                "/wrapper/v2/meta-data?accountId=1",
+                OutboundCachePolicy::Bypass,
+            ),
+            (
+                "/wrapper/v2/meta-data?accountId=1",
+                GeoResult::Failure,
+                "/wrapper/v2/meta-data?accountId=1",
+                OutboundCachePolicy::Bypass,
+            ),
+            (
+                "/wrapper.js?v=1",
+                de_be(),
+                "/wrapper.js?v=1",
+                OutboundCachePolicy::PlatformDefault,
+            ),
+        ];
+        let settings = create_test_settings();
+        let integration = SourcepointIntegration::new(Arc::new(config(true)));
+        for (incoming, geo_result, upstream, cache_policy) in cases {
+            let cdn = Cdn::new();
+            cdn.respond(Method::GET, upstream, 200, empty_json_body(), &[]);
+            let request = make_req(
+                Method::GET,
+                &format!("https://publisher.example.com{SOURCEPOINT_CDN_PREFIX}{incoming}"),
+            );
+
+            futures::executor::block_on(integration.handle(
+                &settings,
+                &cdn.services_with_geo(geo_result),
+                request,
+            ))
+            .expect("should proxy the Sourcepoint request");
+
+            let requests = cdn.requests();
+            assert_eq!(requests.len(), 1, "should send one request for {incoming}");
+            assert_eq!(
+                requests[0].uri.to_string(),
+                format!("https://{SOURCEPOINT_CDN_HOST}{upstream}"),
+                "should build the upstream URL for {incoming}"
+            );
+            requests[0].assert_transport(ExpectedTransport {
+                timeout: STREAMED_TIMEOUT,
+                response_mode: ResponseMode::Streamed,
+                response_decoding: ResponseDecoding::Original,
+                cache_policy,
+            });
+        }
+    }
+
+    #[test]
+    fn handle_keeps_dynamic_pass_through_private_whatever_upstream_sends() {
+        let settings = create_test_settings();
+        let integration = SourcepointIntegration::new(Arc::new(config(true)));
+        let cases: [(u16, &[(&str, &str)]); 2] = [
+            (
+                200,
+                &[
+                    ("cache-control", "public, max-age=3600, s-maxage=3600"),
+                    ("etag", "\"abc\""),
+                    ("age", "120"),
+                    ("surrogate-control", "max-age=3600"),
+                    ("set-cookie", "consentUUID=example; Path=/"),
+                ],
+            ),
+            (
+                302,
+                &[
+                    ("location", "https://cdn.privacy-mgmt.com/wrapper/v2/next"),
+                    ("cache-control", "public, max-age=60"),
+                ],
+            ),
+        ];
+        for (status, upstream_headers) in cases {
+            let cdn = Cdn::new();
+            cdn.respond(
+                Method::GET,
+                "/wrapper/v2/meta-data?accountId=1",
+                status,
+                empty_json_body(),
+                upstream_headers,
+            );
+
+            let response = futures::executor::block_on(integration.handle(
+                &settings,
+                &cdn.services(),
+                make_req(
+                    Method::GET,
+                    "https://publisher.example.com/integrations/sourcepoint/cdn/wrapper/v2/meta-data?accountId=1",
+                ),
+            ))
+            .expect("should pass through the dynamic response");
+
+            assert_eq!(
+                get_header_str(&response, header::CACHE_CONTROL),
+                Some(NO_STORE_PRIVATE_CACHE_CONTROL),
+                "should keep a {status} dynamic response private, upstream {upstream_headers:?}"
+            );
+            for name in ["etag", "age", "surrogate-control"] {
+                assert!(
+                    response.headers().get(name).is_none(),
+                    "should drop {name} from a dynamic response"
+                );
+            }
+            if status == 302 {
+                assert_eq!(
+                    get_header_str(&response, header::LOCATION),
+                    Some("/integrations/sourcepoint/cdn/wrapper/v2/next"),
+                    "should still rewrite a dynamic redirect"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn handle_keeps_static_pass_through_cache_policy() {
+        let settings = create_test_settings();
+        let integration = SourcepointIntegration::new(Arc::new(config(true)));
+        let cdn = Cdn::new();
+        cdn.respond(
+            Method::GET,
+            "/assets/logo.png",
+            200,
+            b"png".to_vec(),
+            &[
+                ("content-type", "image/png"),
+                ("cache-control", "public, max-age=86400"),
+                ("etag", "\"abc\""),
+            ],
+        );
+
+        let response = futures::executor::block_on(integration.handle(
+            &settings,
+            &cdn.services(),
+            make_req(
+                Method::GET,
+                "https://publisher.example.com/integrations/sourcepoint/cdn/assets/logo.png",
+            ),
+        ))
+        .expect("should pass through the static response");
+
+        assert_eq!(
+            get_header_str(&response, header::CACHE_CONTROL),
+            Some("public, max-age=86400"),
+            "should keep upstream cache policy for a static asset"
+        );
+        assert_eq!(
+            get_header_str(&response, header::ETAG),
+            Some("\"abc\""),
+            "should keep validators on a static asset"
+        );
     }
 
     #[test]
@@ -1324,12 +1678,15 @@ mod tests {
             "should forward the POST path and body"
         );
         post.assert_headers(&[shared.as_slice(), &[("content-type", "application/json")]].concat());
-        for request in [get, post] {
+        for (request, cache_policy) in [
+            (get, OutboundCachePolicy::PlatformDefault),
+            (post, OutboundCachePolicy::Bypass),
+        ] {
             request.assert_transport(ExpectedTransport {
                 timeout: STREAMED_TIMEOUT,
                 response_mode: ResponseMode::Streamed,
                 response_decoding: ResponseDecoding::Original,
-                cache_policy: OutboundCachePolicy::PlatformDefault,
+                cache_policy,
             });
         }
     }
@@ -1481,8 +1838,8 @@ mod tests {
                         );
                         assert_eq!(
                             get_header_str(&response, header::CACHE_CONTROL),
-                            Some("no-store"),
-                            "should preserve upstream cache policy for {encodings:?}"
+                            Some(NO_STORE_PRIVATE_CACHE_CONTROL),
+                            "should keep dynamic pass-through private for {encodings:?}"
                         );
                         assert_eq!(
                             get_header_str(&response, header::VARY),
@@ -1590,8 +1947,8 @@ mod tests {
 
             assert_eq!(
                 get_header_str(&response, header::CACHE_CONTROL),
-                Some("no-store"),
-                "should preserve upstream HTML cache policy"
+                Some(NO_STORE_PRIVATE_CACHE_CONTROL),
+                "should keep dynamic HTML private"
             );
             assert_eq!(
                 response.into_body().into_bytes_bounded(1024).await.expect("should collect HTML response").as_ref(),
@@ -1715,8 +2072,8 @@ mod tests {
                 );
                 assert_eq!(
                     get_header_str(&response, header::CACHE_CONTROL),
-                    Some("no-store"),
-                    "should preserve upstream cache policy"
+                    Some(NO_STORE_PRIVATE_CACHE_CONTROL),
+                    "should keep a dynamic pass-through private"
                 );
             }
         });
@@ -1783,8 +2140,8 @@ mod tests {
                 );
                 assert_eq!(
                     get_header_str(&response, header::CACHE_CONTROL),
-                    Some("no-store"),
-                    "should preserve pass-through cache policy"
+                    Some(NO_STORE_PRIVATE_CACHE_CONTROL),
+                    "should keep dynamic pass-through private"
                 );
                 assert_eq!(
                     response
@@ -1882,155 +2239,97 @@ mod tests {
         futures::executor::block_on(async {
             let settings = create_test_settings();
             let integration = SourcepointIntegration::new(Arc::new(config(true)));
-            for (path, is_static) in [
-                ("/wrapper/v2/script", false),
-                ("/consent/tcfv2", false),
-                ("/mms/v2/get_site_data/other", false),
-                ("/wrapper.js", true),
-                ("/module/sourcepoint.mjs", true),
-                ("/unified/bundle", true),
-            ] {
-                for (upstream_cache, forwarded_cookies, sets_cookie, dynamic_cache) in [
-                    (Some("no-store"), false, false, "no-store"),
-                    (
-                        Some("private, max-age=60"),
-                        true,
-                        false,
-                        "private, max-age=60",
-                    ),
-                    (None, true, false, "private, max-age=0"),
-                    (None, false, false, "public, max-age=3600"),
-                    (
-                        Some("public, max-age=3600"),
-                        true,
-                        true,
-                        "private, no-store",
-                    ),
-                ] {
-                    for has_length in [false, true] {
-                        let cdn = Cdn::new();
-                        let input =
-                            format!(r#"var api="https://{SOURCEPOINT_CDN_HOST}/consent/tcfv2";"#);
-                        let length = input.len().to_string();
-                        let mut headers = vec![("content-type", "application/javascript")];
-                        if has_length {
-                            headers.push(("content-length", length.as_str()));
-                        }
-                        if let Some(cache) = upstream_cache {
-                            headers.push(("cache-control", cache));
-                        }
-                        if sets_cookie {
-                            headers.push(("set-cookie", "consentUUID=example; Path=/"));
-                        }
-                        cdn.respond(Method::GET, path, 200, input.into_bytes(), &headers);
-                        let services = cdn.services();
-                        let mut request = make_req(
-                            Method::GET,
-                            &format!("https://publisher.example.com{SOURCEPOINT_CDN_PREFIX}{path}"),
-                        );
-                        if forwarded_cookies {
-                            set_req_header(&mut request, header::COOKIE, "consentUUID=example");
-                        }
-
-                        let response = integration
-                            .handle(&settings, &services, request)
-                            .await
-                            .expect("should rewrite JavaScript with path-aware cache policy");
-                        let expected_cache = if is_static && !sets_cookie {
-                            "public, max-age=3600"
-                        } else {
-                            dynamic_cache
-                        };
-                        assert_eq!(
-                            get_header_str(&response, header::CACHE_CONTROL),
-                            Some(expected_cache),
-                            "should apply cache policy for {path}, upstream {upstream_cache:?}, \
-                             forwarded cookies {forwarded_cookies}, Set-Cookie {sets_cookie}, \
-                             declared length {has_length}"
-                        );
-                        assert_eq!(
-                            take_body_bytes(response),
-                            br#"var api="/integrations/sourcepoint/cdn/consent/tcfv2";"#,
-                            "should rewrite JavaScript at {path} regardless of cache classification"
-                        );
+            for path in ["/wrapper/v2/script", "/wrapper.js", "/unified/bundle"] {
+                for sets_cookie in [false, true] {
+                    let cdn = Cdn::new();
+                    let input =
+                        format!(r#"var api="https://{SOURCEPOINT_CDN_HOST}/consent/tcfv2";"#);
+                    let mut headers = vec![
+                        ("content-type", "application/javascript"),
+                        ("cache-control", "no-store"),
+                    ];
+                    if sets_cookie {
+                        headers.push(("set-cookie", "consentUUID=example; Path=/"));
                     }
+                    cdn.respond(Method::GET, path, 200, input.into_bytes(), &headers);
+                    let request = make_req(
+                        Method::GET,
+                        &format!("https://publisher.example.com{SOURCEPOINT_CDN_PREFIX}{path}"),
+                    );
+
+                    let response = integration
+                        .handle(&settings, &cdn.services(), request)
+                        .await
+                        .expect("should rewrite JavaScript with path-aware cache policy");
+
+                    let expected_cache =
+                        match (SourcepointIntegration::is_dynamic_path(path), sets_cookie) {
+                            (true, _) => NO_STORE_PRIVATE_CACHE_CONTROL,
+                            (false, false) => "public, max-age=3600",
+                            (false, true) => "private, no-store",
+                        };
+                    assert_eq!(
+                        get_header_str(&response, header::CACHE_CONTROL),
+                        Some(expected_cache),
+                        "should apply cache policy for {path}, Set-Cookie {sets_cookie}"
+                    );
+                    assert_eq!(
+                        take_body_bytes(response),
+                        br#"var api="/integrations/sourcepoint/cdn/consent/tcfv2";"#,
+                        "should rewrite JavaScript at {path} regardless of cache classification"
+                    );
                 }
             }
         });
     }
 
     #[test]
-    fn handle_site_data_requests_identity_and_preserves_dynamic_cache_policy() {
+    fn handle_site_data_requests_identity_and_private_dynamic_cache_policy() {
         futures::executor::block_on(async {
             let settings = create_test_settings();
             let integration = SourcepointIntegration::new(Arc::new(config(true)));
-            for (upstream_cache, forwarded_cookies, sets_cookie, expected_cache) in [
-                (Some("no-store"), false, false, "no-store"),
-                (
-                    Some("private, max-age=60"),
-                    true,
-                    false,
-                    "private, max-age=60",
-                ),
-                (None, true, false, "private, max-age=0"),
-                (None, false, false, "public, max-age=3600"),
-                (
-                    Some("public, max-age=3600"),
-                    false,
-                    true,
-                    "private, no-store",
-                ),
-            ] {
-                let cdn = Cdn::new();
-                let input = format!(r#"var api="https://{SOURCEPOINT_CDN_HOST}/consent/tcfv2";"#);
-                let mut headers = vec![("content-type", "application/javascript")];
-                if let Some(cache) = upstream_cache {
-                    headers.push(("cache-control", cache));
-                }
-                if sets_cookie {
-                    headers.push(("set-cookie", "consentUUID=example; Path=/"));
-                }
-                cdn.respond(
-                    Method::GET,
-                    "/mms/v2/get_site_data?account_id=123",
-                    200,
-                    input.into_bytes(),
-                    &headers,
-                );
-                let services = cdn.services();
-                let mut request = make_req(
-                    Method::GET,
-                    "https://publisher.example.com/integrations/sourcepoint/cdn/mms/v2/get_site_data?account_id=123",
-                );
-                set_req_header(&mut request, header::ACCEPT_ENCODING, "gzip, br");
-                if forwarded_cookies {
-                    set_req_header(&mut request, header::COOKIE, "consentUUID=example");
-                }
+            let cdn = Cdn::new();
+            let input = format!(r#"var api="https://{SOURCEPOINT_CDN_HOST}/consent/tcfv2";"#);
+            cdn.respond(
+                Method::GET,
+                "/mms/v2/get_site_data?account_id=123",
+                200,
+                input.into_bytes(),
+                &[
+                    ("content-type", "application/javascript"),
+                    ("cache-control", "public, max-age=3600"),
+                    ("set-cookie", "consentUUID=example; Path=/"),
+                ],
+            );
+            let mut request = make_req(
+                Method::GET,
+                "https://publisher.example.com/integrations/sourcepoint/cdn/mms/v2/get_site_data?account_id=123",
+            );
+            set_req_header(&mut request, header::ACCEPT_ENCODING, "gzip, br");
 
-                let response = integration
-                    .handle(&settings, &services, request)
-                    .await
-                    .expect("should rewrite dynamic site data");
+            let response = integration
+                .handle(&settings, &cdn.services(), request)
+                .await
+                .expect("should rewrite dynamic site data");
 
-                assert!(
-                    cdn.requests()[0]
-                        .headers
-                        .get(header::ACCEPT_ENCODING)
-                        .and_then(|value| value.to_str().ok())
-                        == Some("identity"),
-                    "should request uncompressed site data despite its extensionless path"
-                );
-                assert_eq!(
-                    get_header_str(&response, header::CACHE_CONTROL),
-                    Some(expected_cache),
-                    "should use the dynamic endpoint's cache policy"
-                );
-                assert_eq!(
-                    take_body_bytes(response),
-                    br#"var api="/integrations/sourcepoint/cdn/consent/tcfv2";"#,
-                    "should rewrite unknown-length site data"
-                );
-            }
+            assert_eq!(
+                cdn.requests()[0]
+                    .headers
+                    .get(header::ACCEPT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+                Some("identity"),
+                "should request uncompressed site data despite its extensionless path"
+            );
+            assert_eq!(
+                get_header_str(&response, header::CACHE_CONTROL),
+                Some(NO_STORE_PRIVATE_CACHE_CONTROL),
+                "should keep site data private whatever upstream sent"
+            );
+            assert_eq!(
+                take_body_bytes(response),
+                br#"var api="/integrations/sourcepoint/cdn/consent/tcfv2";"#,
+                "should rewrite unknown-length site data"
+            );
         });
     }
 
@@ -2456,6 +2755,50 @@ mod tests {
     }
 
     #[test]
+    fn is_dynamic_path_treats_only_known_asset_types_as_static() {
+        for (path, dynamic) in [
+            ("/unified/bundle", false),
+            ("/wrapperMessagingWithoutDetection.js", false),
+            ("/module/sourcepoint.mjs", false),
+            ("/x.CSS", false),
+            ("/a.png", false),
+            ("/f.woff2", false),
+            ("/wrapper/v2/meta-data", true),
+            ("/consent/tcfv2", true),
+            ("/mms/v2/get_site_data", true),
+            ("/us_pm/index.html", true),
+            ("/v2.1/messages", true),
+            ("/", true),
+        ] {
+            assert_eq!(
+                SourcepointIntegration::is_dynamic_path(path),
+                dynamic,
+                "should classify {path} as dynamic={dynamic}"
+            );
+        }
+    }
+
+    #[test]
+    fn geo_override_falls_back_to_unknown_region_outside_the_us() {
+        for (country, region, expected) in [
+            ("de", Some("be"), Ok("DE-BE")),
+            ("US", Some("US-CA"), Ok("US-CA")),
+            ("DE", None, Ok("DE-XX")),
+            ("DE", Some("FR-IDF"), Ok("DE-XX")),
+            ("US", None, Err(GeoCodeError::MissingRegion)),
+            ("US", Some("CAL1"), Err(GeoCodeError::InvalidRegion)),
+            ("XX", Some("BE"), Err(GeoCodeError::InvalidCountry)),
+        ] {
+            let geo = GeoInfo::country_region(country, region.map(str::to_string));
+            assert_eq!(
+                sourcepoint_geo_override(&geo),
+                expected.map(str::to_string),
+                "should format country {country:?} and region {region:?}"
+            );
+        }
+    }
+
+    #[test]
     fn head_injector_emits_config_script_plus_trap_when_enabled() {
         let integration = SourcepointIntegration::new(Arc::new(config(true)));
         let document_state = IntegrationDocumentState::default();
@@ -2750,6 +3093,11 @@ mod tests {
             None,
             "should reject bare host strings that only prefix-match Sourcepoint"
         );
+    }
+
+    /// An empty JSON object body for scripted Sourcepoint API replies.
+    fn empty_json_body() -> Vec<u8> {
+        serde_json::to_vec(&json!({})).expect("should serialize an empty JSON object")
     }
 
     fn make_req(method: Method, url: &str) -> Request<EdgeBody> {

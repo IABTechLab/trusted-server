@@ -38,7 +38,7 @@ The Sourcepoint browser module is now opt-in through `[integrations.sourcepoint]
 | `rewrite_sdk`       | boolean          | `true`                         | Rewrite matching Sourcepoint URLs in HTML                                                                                                                                  |
 | `cdn_origin`        | string           | `https://cdn.privacy-mgmt.com` | Sourcepoint CDN origin                                                                                                                                                     |
 | `auth_cookie_name`  | string or `null` | `null`                         | Optional custom Sourcepoint `authCookie` name to forward upstream alongside built-in cookies. Names must be 1-64 characters and contain only letters, numbers, `_`, or `-` |
-| `cache_ttl_seconds` | integer          | `3600`                         | Cache TTL for successful CDN responses without upstream cache headers; always applied to rewritten static JavaScript unless the response sets cookies                      |
+| `cache_ttl_seconds` | integer          | `3600`                         | Cache TTL for successful static-asset responses without upstream cache headers; always applied to rewritten static JavaScript unless the response sets cookies             |
 
 ## Endpoints
 
@@ -142,15 +142,35 @@ live decision, including a withdrawal. If an earlier CMP or an older Sourcepoint
 setup left one behind, the mirror removes itself and Trusted Server keeps
 reading the leftover cookie. Debug logging reports the mismatch.
 
+## Static assets and dynamic calls
+
+Trusted Server sorts each proxied path into one of two classes.
+
+- **Static assets** are paths under `/unified/` and paths ending in `.js`, `.mjs`, `.css`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`, `.ico`, `.woff`, `.woff2` or `.ttf`, ignoring case.
+- **Dynamic calls** are every other path. They include Sourcepoint's APIs (`/wrapper/v2/*`, `/wrapper/tcfv2/*`, `/consent/*`, `/mms/*`) and the message and privacy-manager iframe documents such as `/index.html` and `/us_pm/index.html`. A path Trusted Server doesn't recognize counts as dynamic.
+
+## Reader location
+
+Sourcepoint decides whether GDPR applies, and which US state rules apply, from the location of the IP address that connects to it. Through the proxy, that address is the edge server's, not the reader's, so a reader could get the answer for the city of the edge server that served them. Sourcepoint ignores `X-Forwarded-For` and similar headers.
+
+Trusted Server therefore appends Sourcepoint's `geoOverride` query parameter to every dynamic call. The value is `<country>-<region>` from Trusted Server's own geo lookup, for example `geoOverride=DE-BE` or `geoOverride=US-CA`. Trusted Server never adds it to static assets, so their cache keys stay shared.
+
+- Outside the US, when the region is missing or not a 1 to 3 character code, Trusted Server sends `XX` as the region, for example `DE-XX`. Sourcepoint ignores a value without a region, and `XX` keeps the country decision.
+- For a US reader without a usable region, Trusted Server sends no `geoOverride` and logs at debug level. Sourcepoint applies no US rules at all to `US-XX`, while the edge server's address still gets US national rules. The Cloudflare adapter supplies no region today, so on Cloudflare this applies to every US reader, and Sourcepoint uses the state of the edge server rather than the reader's.
+- When there is no usable country, or the lookup fails, Trusted Server sends no `geoOverride`, logs a warning, and still proxies the request. Sourcepoint then decides from the edge server's address.
+- When the browser's request already has a `geoOverride`, Trusted Server forwards it unchanged. Sourcepoint's wrapper sends one when the page URL has `_sp_geo_override=CC-RR`, Sourcepoint's location test parameter, so that test keeps working through the proxy. Trusted Server's own consent decisions don't use this value.
+
 ## Cookie Forwarding and Caching
 
 Trusted Server forwards only Sourcepoint's documented cookie names upstream, plus the optional `auth_cookie_name` when configured. Unrelated publisher cookies are deliberately excluded so first-party application state is not leaked to Sourcepoint.
 
-Responses that include `Set-Cookie` are forced to `Cache-Control: private, no-store` so cookie-bearing Sourcepoint traffic is never marked as publicly cacheable content by the proxy.
+Dynamic calls skip the platform's cache, so one reader's answer is never served to another. Their responses always get `Cache-Control: no-store, private`, and Trusted Server removes `ETag`, `Last-Modified`, `Expires`, `Age` and edge-cache headers. This applies to every response relayed from Sourcepoint, whatever its status, including redirects and errors, and to rewritten JavaScript and HTML. Errors Trusted Server generates itself, such as an upstream timeout or a body too large to rewrite, are plain `502` responses and don't go through this policy.
 
-Rewritten JavaScript on `.js`, `.mjs`, and `/unified/` paths is treated as a static bundle and receives `public, max-age=<cache_ttl_seconds>`, replacing any upstream `Cache-Control`, unless the response sets cookies.
+Static assets use the platform's default cache.
 
-Other rewritten JavaScript, including `/mms/v2/get_site_data`, keeps upstream `Cache-Control`. When upstream omits it, these responses use `private, max-age=0` if Sourcepoint cookies were forwarded, or `public, max-age=<cache_ttl_seconds>` otherwise. Rewritten HTML uses the same policy.
+- Responses that include `Set-Cookie` are forced to `Cache-Control: private, no-store`.
+- Rewritten static JavaScript receives `public, max-age=<cache_ttl_seconds>`, replacing any upstream `Cache-Control`, unless the response sets cookies.
+- Other successful static responses keep upstream `Cache-Control`. When upstream omits it, they use `private, max-age=0` if Sourcepoint cookies were forwarded, or `public, max-age=<cache_ttl_seconds>` otherwise.
 
 ## Notes
 
