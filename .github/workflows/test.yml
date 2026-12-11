@@ -8,6 +8,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   test-rust:
     name: cargo test
@@ -32,11 +36,14 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           target: wasm32-wasip1
-          cache-key: cargo-fastly
+          # Sole saver of rust-wasip1 (debug wasm32-wasip1 test builds).
+          cache-key: rust-wasip1
 
-      - name: Cache Viceroy binary
+      # Restore on every run; only main saves, so PR runs cannot add a
+      # PR-scoped copy that evicts main's caches.
+      - name: Restore Viceroy binary
         id: cache-viceroy
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}
@@ -44,6 +51,13 @@ jobs:
       - name: Install Viceroy
         if: steps.cache-viceroy.outputs.cache-hit != 'true'
         run: cargo install viceroy --version "${{ steps.viceroy-version.outputs.viceroy-version }}" --locked --force
+
+      - name: Save Viceroy binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-viceroy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/viceroy
+          key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
@@ -107,15 +121,19 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           target: wasm32-wasip1
-          cache-key: cargo-fastly-eof
+          # Restore-only: the script builds --release; health-startup fastly is the saver.
+          cache-key: rust-release-wasip1
+          save-cache: "false"
 
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.versions.outputs.node }}
 
-      - name: Cache Viceroy binary
+      # Restore on every run; only main saves, so PR runs cannot add a
+      # PR-scoped copy that evicts main's caches.
+      - name: Restore Viceroy binary
         id: cache-viceroy
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
@@ -123,6 +141,13 @@ jobs:
       - name: Install Viceroy
         if: steps.cache-viceroy.outputs.cache-hit != 'true'
         run: cargo install viceroy --version "${{ steps.versions.outputs.viceroy }}" --locked --force
+
+      - name: Save Viceroy binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-viceroy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/viceroy
+          key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
 
       - name: Verify actual Fastly HTML EOF completion and empty-bid assembly
         timeout-minutes: 15
@@ -152,7 +177,8 @@ jobs:
           # build" step below; the axum build and tests are native.
           target: wasm32-wasip1
           components: clippy
-          cache-key: cargo-axum
+          # Sole saver of rust-native (debug native builds and tests on Linux).
+          cache-key: rust-native
 
       - name: Read pinned Node.js version
         id: node-version
@@ -226,11 +252,9 @@ jobs:
         run: cargo test -p trusted-server-core --test template_build_digest --test aws_example_config
 
       - name: Run HTML processor benchmarks (smoke)
-        # -- --test runs each benchmark as a regular test (no timing harness) so CI stays fast
-        run: cargo bench -p trusted-server-core --bench html_processor_bench -- --test
-
-      - name: Run host-target CLI tests
-        run: ./scripts/test-cli.sh
+        # `cargo test --bench` runs each benchmark once in the test profile, which
+        # skips the optimised bench build that `cargo bench -- --test` needs.
+        run: cargo test -p trusted-server-core --bench html_processor_bench
 
       # The codegen crate is not a default member and no adapter alias builds it,
       # so its tests only run if invoked explicitly on the host target.
@@ -252,7 +276,10 @@ jobs:
         with:
           target: wasm32-unknown-unknown
           components: clippy
-          cache-key: cargo-cloudflare
+          # Sole saver of rust-wasm-unknown (debug check); the release build in
+          # health-startup uses rust-release-wasm-unknown.
+          cache-key: rust-wasm-unknown
+          save-cache: "true"
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
@@ -260,8 +287,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .tool-versions
-          cache: npm
-          cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Check Cloudflare adapter (native host)
         run: cargo check -p trusted-server-adapter-cloudflare
@@ -294,8 +324,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .tool-versions
-          cache: npm
-          cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Check Spin adapter (native host)
         run: cargo check -p trusted-server-adapter-spin
@@ -330,7 +363,9 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           components: clippy, rustfmt
-          cache-key: cargo-parity
+          # Restore-only: test-axum is the saver.
+          cache-key: rust-native
+          save-cache: "false"
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
@@ -338,8 +373,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .tool-versions
-          cache: npm
-          cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Format check (parity test crate)
         run: cargo fmt --manifest-path crates/trusted-server-integration-tests/Cargo.toml -- --check
@@ -367,7 +405,9 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           components: "clippy, rustfmt"
-          cache-key: cargo-cli
+          # Sole saver of rust-cli; runner.os is appended, so each OS leg saves its own entry.
+          cache-key: rust-cli
+          save-cache: "true"
 
       - name: Read pinned Node.js version
         id: node-version
@@ -452,6 +492,15 @@ jobs:
           cargo test --manifest-path crates/trusted-server-cli/Cargo.toml --target "$TARGET" \
             --test proxy_trust_linux -- --ignored
 
+      # The ignored browser fixtures, with their zero-match guard; the plain CLI
+      # tests already ran above. Linux uses the runner image's Chrome; this is
+      # the only Linux run of the browser fixtures. It runs last and even after
+      # an earlier failure, so a Chrome-only failure cannot skip the other
+      # checks and they cannot hide its result.
+      - name: cargo test (browser fixtures)
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
+        run: ./scripts/test-cli.sh --browser-only
+
   lint-domains:
     # Server-side counterpart to the `ts dev install-hooks` pre-commit hook,
     # which `--no-verify` skips and fresh clones never install: fail the PR
@@ -470,10 +519,8 @@ jobs:
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
-          # Restore `test-cli`'s cache read-only. The action only saves on
-          # main and this job only runs on PRs; `save-cache` keeps it
-          # restore-only if either changes.
-          cache-key: cargo-cli
+          # Restore `test-cli`'s rust-cli cache read-only: this job only runs on PRs.
+          cache-key: rust-cli
           save-cache: "false"
 
       # Building `ts` compiles trusted-server-core, whose trusted-server-js
@@ -510,11 +557,23 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
-          cache: "npm"
-          cache-dependency-path: crates/trusted-server-js/lib/package.json
+
+      - name: Restore npm cache
+        id: npm-cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
 
       - name: Install dependencies
         run: npm ci
+
+      # Only main saves: PR-scoped npm caches evict main's shared caches.
+      - name: Save npm cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('crates/trusted-server-js/lib/package-lock.json') }}
 
       - name: Build bundle
         run: npm run build

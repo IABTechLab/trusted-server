@@ -1,0 +1,27 @@
+name: Restore npm cache
+description: Restore the npm download cache; callers on main save it with actions/cache/save.
+
+inputs:
+  lockfile:
+    description: Path to the package-lock.json that keys the cache.
+    required: true
+
+outputs:
+  cache-hit:
+    description: Whether an exact key match was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    # actions/setup-node's built-in `cache: npm` saves on every miss, including
+    # PR runs, so each PR stores its own copy under refs/pull/N/merge and evicts
+    # main's caches. Restoring here and saving only on main avoids that.
+    - name: Restore npm cache
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.npm
+        key: npm-${{ runner.os }}-${{ hashFiles(inputs.lockfile) }}
+        restore-keys: |
+          npm-${{ runner.os }}-
