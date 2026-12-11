@@ -14,6 +14,24 @@ fn integration_guide_html_eof_fixture_compiles() {
     check_guide_snippet("html-eof");
 }
 
+#[test]
+fn fixture_manifest_inherits_workspace_patches() {
+    let workspace_manifest = include_str!("../../../Cargo.toml");
+    let generated: toml::Table = toml::from_str(&fixture_manifest(
+        std::path::Path::new("example-core"),
+        workspace_manifest,
+    ))
+    .expect("should parse the standalone fixture manifest");
+    let workspace: toml::Table =
+        toml::from_str(workspace_manifest).expect("should parse the workspace manifest");
+
+    assert_eq!(
+        generated.get("patch"),
+        workspace.get("patch"),
+        "should preserve every workspace dependency source override in standalone examples"
+    );
+}
+
 /// Returns the version requirement the workspace manifest gives `dependency`.
 fn workspace_requirement(workspace_manifest: &str, dependency: &str) -> String {
     workspace_manifest
@@ -26,6 +44,24 @@ fn workspace_requirement(workspace_manifest: &str, dependency: &str) -> String {
             Some(value[start..end].to_owned())
         })
         .expect("should find the workspace dependency requirement")
+}
+
+/// Build an isolated example with the workspace dependency requirements and sources.
+fn fixture_manifest(core_path: &std::path::Path, workspace_manifest: &str) -> String {
+    let async_trait_requirement = workspace_requirement(workspace_manifest, "async-trait");
+    let error_stack_requirement = workspace_requirement(workspace_manifest, "error-stack");
+    let manifest = format!(
+        "[package]\nname = \"documentation-snippet\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nasync-trait = \"{async_trait_requirement}\"\nerror-stack = \"{error_stack_requirement}\"\nfutures = \"0.3\"\ntrusted-server-core = {{ path = {:?} }}\n",
+        core_path
+    );
+    let workspace: toml::Table =
+        toml::from_str(workspace_manifest).expect("should parse the workspace manifest");
+    let mut manifest: toml::Table =
+        toml::from_str(&manifest).expect("should parse the standalone fixture manifest");
+    if let Some(patches) = workspace.get("patch") {
+        manifest.insert("patch".to_owned(), patches.clone());
+    }
+    toml::to_string(&manifest).expect("should encode the standalone fixture manifest")
 }
 
 fn check_guide_snippet(name: &str) {
@@ -61,12 +97,7 @@ fn check_guide_snippet(name: &str) {
     let core_path = repository_root.join("crates/trusted-server-core");
     let workspace_manifest = fs::read_to_string(repository_root.join("Cargo.toml"))
         .expect("should read the workspace manifest");
-    let async_trait_requirement = workspace_requirement(&workspace_manifest, "async-trait");
-    let error_stack_requirement = workspace_requirement(&workspace_manifest, "error-stack");
-    let manifest = format!(
-        "[package]\nname = \"documentation-snippet\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nasync-trait = \"{async_trait_requirement}\"\nerror-stack = \"{error_stack_requirement}\"\nfutures = \"0.3\"\ntrusted-server-core = {{ path = {:?} }}\n",
-        core_path
-    );
+    let manifest = fixture_manifest(&core_path, &workspace_manifest);
     fs::write(fixture_root.join("Cargo.toml"), manifest)
         .expect("should write isolated fixture manifest");
     fs::copy(
