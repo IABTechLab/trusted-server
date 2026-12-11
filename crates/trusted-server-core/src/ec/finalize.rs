@@ -3242,19 +3242,23 @@ mod tests {
         if matches!(gate, MirrorGate::VendorDenied | MirrorGate::RegionExcluded) {
             *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
         }
-        // The partner runs pull sync, so the registry configures its
-        // generated `pull-sync:ids.example.com` owner as it does in
-        // production, next to the enabled `example-provider`.
+        // `example-provider` owns `ids.example.com`. `pull.example.com` runs
+        // pull sync, so the registry configures its generated
+        // `pull-sync:pull.example.com` owner as it does in production.
+        // Startup rejects a provider source that a pull-sync partner also
+        // claims, so the two stay on separate partners.
         let mut partner = make_partner("ids.example.com");
         partner.mirror_enabled = true;
-        partner.pull_sync_enabled = true;
-        partner.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
-        partner.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
-        partner.ts_pull_token = Some(Redacted::new(
+        let mut pull_partner = make_partner("pull.example.com");
+        pull_partner.mirror_enabled = true;
+        pull_partner.pull_sync_enabled = true;
+        pull_partner.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+        pull_partner.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
+        pull_partner.ts_pull_token = Some(Redacted::new(
             "example-pull-token-32-bytes-minimum".to_owned(),
         ));
         let mut ec = settings.ec.clone();
-        ec.partners = vec![partner];
+        ec.partners = vec![partner, pull_partner];
         ec.identity_providers = vec![
             serde_json::from_value(serde_json::json!({
                 "id": "example-provider",
@@ -3309,16 +3313,22 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn pull_sync_result_is_mirrored_with_its_owner() {
         let response = run_mirror_navigation(
-            provider_found_by("ids.example.com", "pull-sync:ids.example.com"),
+            provider_found_by("pull.example.com", "pull-sync:pull.example.com"),
             None,
             false,
         )
         .await;
 
+        let cookies = mirror_cookies(&response);
         assert_eq!(
-            mirror_cookies(&response).len(),
+            cookies.len(),
             1,
             "should mirror a provider-owned pull-sync UID"
+        );
+        assert_eq!(
+            mirror_sources(mirror_value(&cookies[0])),
+            Some(vec!["pull.example.com".to_owned()]),
+            "should mirror the UID under the pull-sync partner's source"
         );
     }
 
