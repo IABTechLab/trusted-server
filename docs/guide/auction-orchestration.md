@@ -864,9 +864,11 @@ Every provider with `mtls = true` presents the client identity of the active
 rotation slot. Trusted Server declares two in `edgezero.toml`,
 `auction-providers-blue` and `auction-providers-green`, and
 `[auction] mtls_slot` selects one, `blue` by default. See
-[Rotation](#rotation). Only the Fastly adapter presents client certificates. Axum, Cloudflare and Spin refuse to
-start when any provider sets `mtls`, even with the auction disabled, and
-`ts config push` and `ts config diff` refuse such a config for those adapters.
+[Fastly rotation](#rotation) or
+[Cloudflare provisioning and rotation](./auction-provider-mtls.md#cloudflare-workers).
+Axum and Spin refuse to start when any provider sets `mtls`, even with the
+auction disabled. `ts config push` and `ts config diff` also reject this
+setting for those adapters.
 
 #### Certificates
 
@@ -883,9 +885,10 @@ The recommended flow uses an offline CA:
    request locally.
 3. The CA signs a certificate with the `clientAuth` extended key usage and
    about a one-year lifetime.
-4. The key goes into the Fastly Secret Store, as below, and nowhere else. The
-   certificate goes into the Fastly Config Store. It is not secret: Trusted
-   Server presents it to the provider on every connection.
+4. On Fastly, put the key in the Secret Store and the certificate in the
+   Config Store. On Cloudflare, upload both with Wrangler and bind the
+   certificate to the Worker. Trusted Server presents the certificate to
+   the provider on each new TLS connection.
 5. The CA certificate goes to the verifier, such as an AWS load balancer trust
    store.
 
@@ -973,6 +976,9 @@ change.
 
 #### Rollout and rollback
 
+These steps apply to Fastly. For Workers, follow the
+[Cloudflare rollout and rotation procedure](./auction-provider-mtls.md#cloudflare-workers).
+
 Versions of Trusted Server without this setting reject a config that has
 `mtls`, so the order matters:
 
@@ -999,7 +1005,16 @@ When Trusted Server refuses to send a request because the identity's material
 or hosts list is wrong, the provider returns no bids for that auction, with
 `error_type` `transport`; other providers are unaffected. The request is never
 retried without the certificate. Trusted Server logs one warning that names the
-identity and the reason:
+identity and the reason.
+
+On Cloudflare, a missing or invalid certificate calls for checking the
+active slot's `[[mtls_certificates]]` binding and uploaded certificate ID.
+For a missing or invalid hosts list, or an origin absent from the list,
+check the slot's `EDGEZERO_MTLS_HOSTS_*` variable. Verify the bindings are
+deployed in the environment that serves the auction. See
+[Cloudflare provisioning](./auction-provider-mtls.md#cloudflare-workers).
+
+On Fastly, the warning can identify a missing private key:
 
 ```text
 Planned provider 'pbs-main' request failed: ... outbound client identity auction-providers-blue: private key is missing

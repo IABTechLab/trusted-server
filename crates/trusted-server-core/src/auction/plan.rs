@@ -191,8 +191,8 @@ pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "crate::settings::is_false")]
     pub allow_insecure_http: bool,
     /// Present the active [`MtlsSlot`] client certificate on this provider's
-    /// requests. Defaults to false. Requires an `https` endpoint, and only the Fastly adapter
-    /// supports it; the other adapters refuse to start with it.
+    /// requests. Defaults to false. Requires an `https` endpoint and an adapter
+    /// that supports client certificates, such as Fastly or Cloudflare.
     #[serde(default, skip_serializing_if = "crate::settings::is_false")]
     pub mtls: bool,
     /// Optional profile-default timeout override.

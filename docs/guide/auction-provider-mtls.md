@@ -1,6 +1,8 @@
 # Provision auction provider mTLS with OpenSSL
 
-This guide configures Fastly Compute to present a client certificate to a
+For Cloudflare Workers, see [Wrangler provisioning](#cloudflare-workers).
+
+The Fastly procedure configures Fastly Compute to present a client certificate to a
 self-hosted Prebid Server behind an AWS Application Load Balancer (ALB). The
 PBS operator owns the CA that the ALB trusts. The Trusted Server operator owns
 the client key. The ALB keeps its existing publicly trusted ACM server
@@ -213,3 +215,55 @@ To disable mTLS entirely, turn ALB verification off first, then remove the
 provider's `mtls` field. Remove `mtls_slot` too before deploying a binary that
 does not support it. See [Provider mTLS troubleshooting](auction-orchestration.md#failures)
 for missing, mismatched or invalid Fastly entries.
+
+## Cloudflare Workers
+
+Upload each client certificate and key with Wrangler. Use the certificate ID
+returned by the command in the corresponding Worker environment.
+
+```bash
+wrangler mtls-certificate upload --cert blue.pem --key blue.key --name auction-providers-blue
+wrangler mtls-certificate upload --cert green.pem --key green.key --name auction-providers-green
+```
+
+```toml
+[[mtls_certificates]]
+binding = "EDGEZERO_MTLS_CERT_AUCTION_PROVIDERS_BLUE"
+certificate_id = "<blue certificate ID>"
+
+[[mtls_certificates]]
+binding = "EDGEZERO_MTLS_CERT_AUCTION_PROVIDERS_GREEN"
+certificate_id = "<green certificate ID>"
+
+[vars]
+EDGEZERO_MTLS_HOSTS_AUCTION_PROVIDERS_BLUE = "https://pbs.example.com"
+EDGEZERO_MTLS_HOSTS_AUCTION_PROVIDERS_GREEN = "https://pbs.example.com"
+```
+
+Add the variables to the environment's existing `[vars]` table. A multiline
+value can list one exact HTTPS origin per line. Each origin must also be
+permitted by the app's outbound host policy. Use an origin that accepts Worker
+mTLS traffic. Cloudflare reports HTTP 520 when an mTLS request targets a
+Cloudflare-proxied destination.
+
+Deploy the supporting Worker with its bindings before enabling `mtls = true`
+on the HTTPS provider. Follow the [Worker configuration handoff](./cloudflare.md#configure-a-deployed-worker)
+to publish the validated app config, put the new nested envelope in the
+Worker's `TRUSTED_SERVER_CONFIG` variable, and deploy the Worker. A config push
+writes the envelope to KV. The serving Worker reads the variable at startup.
+
+Send an auction that routes to the provider. Confirm its bid in the response
+and match the certificate fingerprint observed at the bidder to the active
+slot. A missing binding or disallowed origin fails that provider before fetch.
+
+For rotation, upload a replacement for the idle slot and deploy the updated
+binding. Switch `[auction] mtls_slot` after the updated Worker is serving,
+then repeat the configuration handoff and deploy with the refreshed variable.
+Repeat the auction and confirm the bidder observes the new fingerprint. Keep
+the prior slot available until the switch is verified.
+
+To roll back, select the prior slot and deploy with the refreshed app config
+in `TRUSTED_SERVER_CONFIG`. Before downgrading to a Worker version that rejects
+`mtls`, clear the provider flag. Remove `[auction] mtls_slot` too if the target
+version predates that field. Deploy the updated variable with the supported
+version first.

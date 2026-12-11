@@ -677,9 +677,8 @@ profile = "prebid-server"
 endpoint = "https://prebid.example.com/openrtb2/auction"
 # `prebid-server` defaults to 1000 ms when omitted.
 routing = "explicit"
-# Present the active `auction.mtls_slot` client certificate from the Fastly
-# config and secret stores, for a provider that requires mTLS. Fastly only;
-# requires https.
+# Present the active `auction.mtls_slot` client certificate for an HTTPS provider.
+# Provision Fastly config and secret stores or Cloudflare Wrangler bindings.
 # mtls = true
 
 [auction.providers.pbs-main.profile_config]

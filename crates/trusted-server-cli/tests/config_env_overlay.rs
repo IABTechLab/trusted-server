@@ -1,6 +1,8 @@
 //! Regression coverage for typed app-config environment overlays.
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
@@ -35,6 +37,26 @@ const GAM_ATTRIBUTION_ENV: &str = "TRUSTED_SERVER__INTEGRATIONS__GPT__GAM_ATTRIB
 const AD_TEMPLATES_ENABLED_ENV: &str = "TRUSTED_SERVER__CREATIVE_OPPORTUNITIES__ENABLED";
 const PROVIDER_ENDPOINT_ENV: &str = "TRUSTED_SERVER__AUCTION__PROVIDERS__PBS-MAIN__ENDPOINT";
 const BIDDER_PROVIDER_ENV: &str = "TRUSTED_SERVER__AUCTION__BIDDERS__EXAMPLE-BIDDER__PROVIDER";
+
+const ENABLED_IDENTITY_PROVIDER: &str = r#"
+[[ec.partners]]
+name = "liveramp"
+source_domain = "liveramp.example.com"
+bidstream_enabled = true
+
+[[ec.identity_providers]]
+id = "liveramp"
+kind = "liveramp"
+endpoint = "https://envelope.example.com/api/identity/v2/envelope"
+allowed_domains = ["envelope.example.com"]
+sources = ["liveramp.example.com"]
+[ec.identity_providers.settings]
+placement_id = 14
+hashed_email = { enabled = true, path = ".liveramp" }
+
+[ec.hashed_email]
+endpoint = "https://localhost/api/user/status"
+"#;
 
 struct MigratedProject {
     directory: TempDir,
@@ -791,27 +813,7 @@ fn config_validate_and_push_reject_unknown_integration_ids_and_fields() {
 fn axum_publishes_enabled_identity_provider() {
     let project = migrated_project();
     let mut config = fs::read_to_string(&project.config_path).expect("should read config");
-    config.push_str(
-        r#"
-[[ec.partners]]
-name = "liveramp"
-source_domain = "liveramp.example.com"
-bidstream_enabled = true
-
-[[ec.identity_providers]]
-id = "liveramp"
-kind = "liveramp"
-endpoint = "https://envelope.example.com/api/identity/v2/envelope"
-allowed_domains = ["envelope.example.com"]
-sources = ["liveramp.example.com"]
-[ec.identity_providers.settings]
-placement_id = 14
-hashed_email = { enabled = true, path = ".liveramp" }
-
-[ec.hashed_email]
-endpoint = "https://localhost/api/user/status"
-"#,
-    );
+    config.push_str(ENABLED_IDENTITY_PROVIDER);
     fs::write(&project.config_path, config).expect("should write enabled provider config");
 
     let published = pushed_config_with_env(&project, REWRITE_ENV, "true");
@@ -864,6 +866,95 @@ fn identity_endpoint_typed_validation_and_push_share_effective_overlay() {
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("identity_endpoints"),
             "should identify endpoint validation failure"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
+    let project = migrated_project();
+    let root = project.directory.path();
+    let mut manifest = MANIFEST
+        .parse::<DocumentMut>()
+        .expect("should parse manifest");
+    manifest["adapters"]["cloudflare"]["adapter"]["crate"] = value("worker");
+    manifest["adapters"]["cloudflare"]["adapter"]["manifest"] = value("wrangler.toml");
+    fs::write(&project.manifest_path, manifest.to_string()).expect("should write manifest");
+    fs::write(root.join("wrangler.toml"), "name = 'trusted-server'\n")
+        .expect("should write Wrangler config");
+    let wrangler = root.join("wrangler");
+    fs::write(&wrangler, "#!/bin/sh\nprintf '%s\\n' 'Value not found'\n")
+        .expect("should write Wrangler fixture");
+    fs::set_permissions(&wrangler, fs::Permissions::from_mode(0o700))
+        .expect("should make Wrangler fixture executable");
+    let mut config = fs::read_to_string(&project.config_path)
+        .expect("should read test app config")
+        .parse::<DocumentMut>()
+        .expect("should parse test app config");
+    config["auction"]["providers"]["pbs-main"]["mtls"] = value(true);
+    for (command, options, expected_message) in [
+        (
+            "push",
+            &["--dry-run", "--yes", "--no-diff"][..],
+            "would run",
+        ),
+        ("diff", &[][..], "no remote at key"),
+    ] {
+        let run = |adapter: &str| {
+            Command::new(env!("CARGO_BIN_EXE_ts"))
+                .args([
+                    "config",
+                    command,
+                    "--adapter",
+                    adapter,
+                    "--local",
+                    "--manifest",
+                ])
+                .arg(&project.manifest_path)
+                .arg("--app-config")
+                .arg(&project.config_path)
+                .args(options)
+                .current_dir(root)
+                .env("PATH", root)
+                .output()
+                .expect("should run Cloudflare config command")
+        };
+
+        config["auction"]["providers"]["pbs-main"]["endpoint"] =
+            value("https://original.example/openrtb2/auction");
+        fs::write(&project.config_path, config.to_string()).expect("should write HTTPS config");
+        for adapter in ["cloudflare", "Cloudflare"] {
+            let output = run(adapter);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success()
+                    && (stderr.contains(expected_message) || stdout.contains(expected_message)),
+                "{command} should accept HTTPS mTLS for {adapter}: {stderr} {stdout}"
+            );
+        }
+
+        fs::write(
+            &project.config_path,
+            format!("{config}{ENABLED_IDENTITY_PROVIDER}"),
+        )
+        .expect("should write enabled EC provider config");
+        let output = run("Cloudflare");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("does not run identity providers"),
+            "{command} should reject the enabled EC provider: {stderr}"
+        );
+
+        config["auction"]["providers"]["pbs-main"]["endpoint"] =
+            value("http://127.0.0.1/openrtb2/auction");
+        fs::write(&project.config_path, config.to_string()).expect("should write HTTP config");
+        let output = run("Cloudflare");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("sets mtls but its endpoint is not https"),
+            "{command} should reject an otherwise admissible HTTP endpoint with mTLS: {stderr}"
         );
     }
 }
