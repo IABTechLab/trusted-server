@@ -49,7 +49,10 @@ fn verify_args(server: &FixtureServer) -> VerifyArgs {
 fn list_prints_each_active_kid_with_type_and_curve() {
     let server = FixtureServer::start(|request| {
         assert_eq!(request.method, "GET", "should fetch the discovery document");
-        assert_eq!(request.path, "/.well-known/trusted-server.json");
+        assert_eq!(
+            request.path, "/.well-known/trusted-server.json",
+            "should fetch the discovery path"
+        );
         assert!(
             request.header("authorization").is_none(),
             "should never send credentials"
@@ -185,8 +188,15 @@ fn verify_reports_a_rejected_request_as_an_error() {
 fn verify_sends_the_fields_and_succeeds_when_verified() {
     let server = FixtureServer::start(|request| {
         assert_eq!(request.method, "POST", "should post to the verify route");
-        assert_eq!(request.path, "/verify-signature");
-        assert_eq!(request.header("content-type"), Some("application/json"));
+        assert_eq!(
+            request.path, "/verify-signature",
+            "should post to /verify-signature"
+        );
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/json"),
+            "should send JSON"
+        );
         assert!(
             request.header("authorization").is_none(),
             "should never send credentials"

@@ -109,4 +109,59 @@ mod tests {
         );
         assert!(check("https://user@example.com/").is_err());
     }
+
+    #[test]
+    fn the_endpoint_url_survives_a_trailing_slash() {
+        for service in [
+            "https://edge.example.com",
+            "https://edge.example.com/",
+            "https://edge.example.com///",
+        ] {
+            assert_eq!(
+                service_endpoint(service, "/example").expect("should accept a secure base URL"),
+                "https://edge.example.com/example",
+                "{service} must resolve to one well-formed endpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn only_loopback_services_may_use_plaintext_http() {
+        for service in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+        ] {
+            assert!(
+                service_endpoint(service, "/example").is_ok(),
+                "should permit loopback development: {service}"
+            );
+        }
+        for service in [
+            "http://192.0.2.1",
+            "http://[2001:db8::1]",
+            "http://localhost.example.com",
+        ] {
+            assert!(
+                service_endpoint(service, "/example").is_err(),
+                "should refuse remote plaintext transport: {service}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_urls_cannot_redirect_the_path_or_embed_credentials() {
+        for service in [
+            "not a URL",
+            "https://example.com/path",
+            "https://example.com?query=1",
+            "https://example.com#fragment",
+            "https://user:example-password@example.com",
+        ] {
+            assert!(
+                service_endpoint(service, "/example").is_err(),
+                "should require an unambiguous service base URL"
+            );
+        }
+    }
 }

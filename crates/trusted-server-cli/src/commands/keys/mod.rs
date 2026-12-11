@@ -40,6 +40,9 @@ pub struct ListArgs {
     pub service: String,
 
     /// Print the discovery document exactly as the service returned it.
+    ///
+    /// Meant for piping into another program: the bytes are not escaped, so control
+    /// characters the service sends reach the terminal unchanged.
     #[arg(long)]
     pub json: bool,
 }

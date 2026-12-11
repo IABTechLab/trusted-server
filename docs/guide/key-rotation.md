@@ -315,7 +315,9 @@ ts-2024-01-15	OKP	Ed25519
 ts-2024-02-15	OKP	Ed25519
 ```
 
-Pass `--json` to print the discovery document exactly as the service returned it. To
+Pass `--json` to print the discovery document exactly as the service returned it.
+`--json` is meant for piping into another program such as `jq`: unlike the default
+table, it does not escape control characters the service sends. To
 check a signature end to end against the new key, use `ts keys verify`:
 
 ```bash

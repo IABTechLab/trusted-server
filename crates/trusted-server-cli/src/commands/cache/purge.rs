@@ -30,11 +30,6 @@ fn request_body(args: &PurgeArgs) -> CliResult<String> {
     }
 }
 
-/// Join the service base URL and the purge path without doubling or dropping a slash.
-fn purge_endpoint(service: &str) -> CliResult<String> {
-    crate::url_guard::service_endpoint(service, PURGE_PATH)
-}
-
 /// The acknowledgment returned by the purge endpoint.
 #[derive(Deserialize)]
 struct PurgeAcknowledgment {
@@ -52,7 +47,7 @@ struct PurgeAcknowledgment {
 /// status, redirects, or does not acknowledge the requested purge scope.
 pub fn run_purge(args: &PurgeArgs, out: &mut impl std::io::Write) -> CliResult<()> {
     let body = request_body(args)?;
-    let endpoint = purge_endpoint(&args.service)?;
+    let endpoint = crate::url_guard::service_endpoint(&args.service, PURGE_PATH)?;
 
     let password = std::env::var(ADMIN_PASSWORD_ENVIRONMENT_VARIABLE).map_err(|_| {
         format!(
@@ -197,57 +192,12 @@ mod tests {
     }
 
     #[test]
-    fn the_endpoint_url_survives_a_trailing_slash() {
-        for service in [
-            "https://edge.example.com",
-            "https://edge.example.com/",
-            "https://edge.example.com///",
-        ] {
-            assert_eq!(
-                purge_endpoint(service).expect("should accept a secure base URL"),
-                "https://edge.example.com/_ts/admin/cache/purge",
-                "{service} must resolve to one well-formed endpoint"
-            );
-        }
-    }
-
-    #[test]
-    fn only_loopback_services_may_use_plaintext_http() {
-        for service in [
-            "http://127.0.0.1:8080",
-            "http://[::1]:8080",
-            "http://localhost:8080",
-        ] {
-            assert!(
-                purge_endpoint(service).is_ok(),
-                "should permit loopback development: {service}"
-            );
-        }
-        for service in [
-            "http://192.0.2.1",
-            "http://[2001:db8::1]",
-            "http://localhost.example.com",
-        ] {
-            assert!(
-                purge_endpoint(service).is_err(),
-                "should refuse remote plaintext transport: {service}"
-            );
-        }
-    }
-
-    #[test]
-    fn service_urls_cannot_redirect_the_purge_path_or_embed_credentials() {
-        for service in [
-            "not a URL",
-            "https://example.com/path",
-            "https://example.com?query=1",
-            "https://example.com#fragment",
-            "https://user:example-password@example.com",
-        ] {
-            assert!(
-                purge_endpoint(service).is_err(),
-                "should require an unambiguous service base URL"
-            );
-        }
+    fn the_endpoint_targets_the_purge_path() {
+        assert_eq!(
+            crate::url_guard::service_endpoint("https://edge.example.com/", PURGE_PATH)
+                .expect("should accept a secure base URL"),
+            "https://edge.example.com/_ts/admin/cache/purge",
+            "should join the purge path to the service base URL"
+        );
     }
 }
