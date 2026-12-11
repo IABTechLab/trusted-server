@@ -9,6 +9,7 @@ use error_stack::Report;
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use super::context::{ContextValue, PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY};
 use super::plan::{NotificationPolicy, ProviderPlan};
 use super::profile::{
     ApsProfilePlan, CompiledOpenRtbProfile, PrebidProfilePlan, StandardProfilePlan,
@@ -515,6 +516,9 @@ fn apply_prebid(
         input.slots().len(),
         "should keep one impression per routed slot"
     );
+    // Bidder names written to `imp.ext.prebid.bidder`, which Prebid Server
+    // also matches `ext.prebid.bidderconfig` against.
+    let mut routed_bidders = BTreeSet::new();
     // Filter paired impressions and slots together so later demand keeps its slot ID.
     request.imp = std::mem::take(&mut request.imp)
         .into_iter()
@@ -538,6 +542,7 @@ fn apply_prebid(
                 .collect::<Map<_, _>>();
             let mut prebid = Map::new();
             if !bidder.is_empty() {
+                routed_bidders.extend(bidder.keys().cloned());
                 prebid.insert("bidder".to_string(), Value::Object(bidder));
             } else if slot.allows_stored_fallback() {
                 prebid.insert("storedrequest".to_string(), json!({"id": slot.slot().id}));
@@ -557,11 +562,59 @@ fn apply_prebid(
         prebid_request.insert("debug".to_string(), Value::Bool(true));
         prebid_request.insert("returnallbidstatus".to_string(), Value::Bool(true));
     }
+    if let Some(bidder_config) = permutive_bidder_config(input, &routed_bidders)? {
+        prebid_request.insert("bidderconfig".to_string(), bidder_config);
+    }
     request.ext = Some(Map::from_iter([(
         "prebid".to_string(),
         Value::Object(prebid_request),
     )]));
     Ok(())
+}
+
+/// Build `ext.prebid.bidderconfig` entries carrying Permutive first-party data
+/// for the bidders this request routes to Prebid Server.
+///
+/// The per-bidder context value is keyed by Prebid.js bidder code. Routed
+/// bidders reach Prebid Server under the same code (the auction plan's
+/// [`BidderId`](super::plan::BidderId) is the `imp.ext.prebid.bidder` key), so
+/// each entry names the bidder as the impressions do. Data for bidders this
+/// request doesn't route is dropped. `permutive_segments` is never read here.
+///
+/// # Errors
+///
+/// Returns an auction error when a fragment cannot be serialized.
+fn permutive_bidder_config(
+    input: &ProviderAuctionInput,
+    routed_bidders: &BTreeSet<String>,
+) -> Result<Option<Value>, Report<TrustedServerError>> {
+    let Some(ContextValue::BidderOrtb2(fragments)) = input
+        .common_request()
+        .context
+        .get(PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY)
+    else {
+        return Ok(None);
+    };
+    let mut entries = Vec::new();
+    for bidder in routed_bidders {
+        let Some(fragment) = fragments.get(bidder) else {
+            continue;
+        };
+        let ortb2 = serde_json::to_value(fragment).map_err(|error| {
+            Report::new(TrustedServerError::Auction {
+                message: format!("Failed to serialize bidder first-party data: {error}"),
+            })
+        })?;
+        entries.push(json!({"bidders": [bidder], "config": {"ortb2": ortb2}}));
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    log::debug!(
+        "Prebid request: Permutive first-party data for {} routed bidder(s)",
+        entries.len()
+    );
+    Ok(Some(Value::Array(entries)))
 }
 
 fn apply_aps(

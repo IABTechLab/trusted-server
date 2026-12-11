@@ -375,8 +375,10 @@ Permutive, register in a registry the Prebid artifact shares, so their keys
 The adapter leaves `config` out when no integration returns data. The server
 keeps only the keys listed in
 [`[auction].allowed_context_keys`](/guide/configuration#auction-configuration),
-which defaults to none, and drops the rest. Bidders don't receive the context;
-only the `adserver_mock` mediator reads it.
+which defaults to none, and drops the rest. Only the `adserver_mock` mediator
+reads the context, except `permutive_bidder_ortb2`, which a Prebid Server
+provider sends to the bidders it routes (see
+[Permutive data reaching bidders](#permutive-data-reaching-bidders)).
 
 `pbjs.requestBids` selects ad units as Prebid does: `adUnitCodes`, one code or
 a list, narrows the explicit `adUnits`, or else `pbjs.adUnits`. An absent or
@@ -1195,6 +1197,26 @@ The downstream Prebid Server request includes:
 - `user.id` when EC forwarding is allowed
 - `user.eids` containing the merged, deduplicated EID set
 - only allowlisted consent cookies in `both` and `cookies_only`; no Cookie header in `openrtb_only`
+- `ext.prebid.bidderconfig` entries with each routed bidder's Permutive first-party data, when `auction.allowed_context_keys` lists `permutive_bidder_ortb2` (see [Permutive data reaching bidders](#permutive-data-reaching-bidders))
+
+### Permutive data reaching bidders
+
+On a page without Trusted Server, Permutive's Prebid RTD provider writes each
+bidder's own `ortb2` fragment. The Prebid shim folds the bidders Trusted Server
+routes into one `trustedServer` bid, and Prebid.js gives that adapter none of
+those fragments. The [Permutive integration](/guide/integrations/permutive#permutive-data-in-auctions)
+computes them itself and sends them to `/auction` as the `permutive_bidder_ortb2`
+context key, keyed by Prebid.js bidder code. The shim forwards context without
+knowing what it holds.
+
+With the key in `auction.allowed_context_keys`, a Prebid Server provider adds
+one `ext.prebid.bidderconfig` entry for each bidder it routes in that request:
+`{"bidders": ["<code>"], "config": {"ortb2": {...}}}`. The bidder name is the
+`[auction.bidders.<code>]` route key, as in `imp.ext.prebid.bidder`. Other
+`ext.prebid` fields such as `debug` stay as they were. Fragments for bidders
+the request doesn't route there are dropped, APS gets nothing, and
+`permutive_segments` never reaches a bidder. Without the key, the request is
+unchanged.
 
 In practice, this gives operators both:
 
@@ -1207,9 +1229,11 @@ In practice, this gives operators both:
 
 Browser and programmatic auction endpoint used by the Trusted Server Prebid adapter.
 
-**Request Body**: Ad units, current-request `eids`, and registered auction
-context as `config` when an integration returns any. The server keeps only the
-`config` keys in `[auction].allowed_context_keys`.
+**Request Body**: Ad units with any Prebid.js floor as `bidfloor` and
+`bidfloorcur`, current-request `eids`, EIDs found only in the auction's
+first-party data as `forwardOnlyEids`, and registered auction context as
+`config` when an integration returns any. The server keeps only the `config`
+keys in `[auction].allowed_context_keys`.
 **Response**: OpenRTB bid response with creatives
 
 See the [`/auction` reference](/guide/api-reference#post-auction) for the body.
@@ -1275,6 +1299,7 @@ The shared OpenRTB driver builds Prebid Server requests:
 - Includes device info (user-agent, client IP) and geo (lat/lon/metro) when available
 - Sets `tmax` from the configured timeout and `cur` to `["USD"]`
 - Sets `ext.prebid.debug` and `ext.prebid.returnallbidstatus` when `debug` is enabled
+- Sets `ext.prebid.bidderconfig` from the admitted `permutive_bidder_ortb2` context for the bidders the request routes
 - Sets the top-level `test: 1` flag when `test_mode` is enabled
 - Appends `debug_query_params` to page URL when configured
 - Applies `bid_param_overrides`, `bid_param_zone_overrides`, and `bid_param_override_rules` via the unified override engine before request dispatch

@@ -3080,7 +3080,7 @@ provider or bidder route.
 | `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                                         |
 | `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                                      |
 | `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                                      |
-| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                                                  |
+| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction; see [Auction context keys](#auction-context-keys)                               |
 | `mtls_slot`            | String  | `"blue"`           | Client identity slot that `mtls` providers present, `blue` or `green`; see [Provider mTLS](./auction-orchestration.md#rotation) |
 
 Creative markup delivered by `POST /auction` and the publisher SSAT/page-bids
@@ -3179,6 +3179,25 @@ cannot appear as a TOML leaf until you set it; add `rewrite_clicks = true` or
 behavior when it matches what unset resolves to, which is the value of
 `rewrite_creatives`.
 :::
+
+#### Auction context keys
+
+Browser integrations send context to `/auction` in the request's `config`
+object. The server drops every key that `allowed_context_keys` doesn't list.
+The Permutive integration sends two:
+
+| Key                      | Admitted value                                           | Used by                                                                                          |
+| ------------------------ | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `permutive_segments`     | Every cohort the reader belongs to                       | The `adserver_mock` mediator, through `context_query_params`. Never sent to a bidder.            |
+| `permutive_bidder_ortb2` | Each bidder's Permutive `ortb2` fragment, by bidder code | Prebid Server providers, as `ext.prebid.bidderconfig` for the bidders they route. APS gets none. |
+
+```toml
+[auction]
+allowed_context_keys = ["permutive_segments", "permutive_bidder_ortb2"]
+```
+
+The server keeps only the `ortb2` paths Permutive writes and drops the rest. See
+[Permutive data in auctions](/guide/integrations/permutive#permutive-data-in-auctions).
 
 ### Provider map
 

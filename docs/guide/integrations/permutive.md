@@ -47,6 +47,114 @@ Query strings and fragments do not prevent SDK recognition. Matching URLs use
 `/integrations/permutive/sdk`, which serves the SDK selected by `organization_id`
 and `workspace_id`; the original query and fragment are not forwarded to upstream.
 
+## Permutive data in auctions
+
+The browser integration registers an auction context provider. Before every
+`/auction` request, it reads Permutive's localStorage and returns up to two
+keys, which reach the server in the request's `config` object:
+
+| Key                      | Value                                                                             | Where it goes                                                                                         |
+| ------------------------ | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `permutive_segments`     | Every cohort the reader belongs to (`core.cohorts.all` in `permutive-app`)        | Only the `adserver_mock` mediator, through `context_query_params`. It never reaches a bidder.         |
+| `permutive_bidder_ortb2` | Each bidder's `ortb2` fragment, as Permutive's Prebid RTD provider would write it | Prebid Server, as `ext.prebid.bidderconfig`, for the bidders the auction routes there. APS gets none. |
+
+The server drops both keys unless `auction.allowed_context_keys` lists them:
+
+```toml
+[auction]
+allowed_context_keys = ["permutive_bidder_ortb2"]
+```
+
+### Per-bidder data
+
+On a page without Trusted Server, Permutive's Prebid RTD provider
+(`permutiveRtdProvider`) gives each bidder its own first-party data. When
+Trusted Server routes a bidder to Prebid Server, that data would otherwise be
+lost. The Permutive integration computes the same data itself, following
+`setBidderRtb` in Prebid.js `modules/permutiveRtdProvider.js`:
+
+- `user.data` named `permutive.com` with the cohorts Permutive activated for the
+  bidder. Bidders in `acBidders` get `_pcrprs`, `_ppam` and `_psegs`. Bidders in
+  Permutive's own SSP list (`_pssps.ssps`) also get `_pssps.cohorts`, capped at
+  `maxSegs`.
+- `user.data` named `permutive` with the bidder's custom cohorts (`_pindexs` for
+  `ix`, `_prubicons` for `rubicon`, `_papns` for `appnexus`, `_pdfps` for
+  `gam`).
+- `user.data` named `permutive.com` with `ext.segtax` for each topics taxonomy
+  in `_ppsts`.
+- `user.keywords`, `user.ext.data.p_standard`, `user.ext.data.permutive` and
+  `site.ext.permutive.p_standard`.
+- One extra `user.data` entry for each configured `iab` transformation.
+
+The settings come from the same places Permutive's module reads them. It starts
+from Permutive's defaults (`maxSegs` 500, no `acBidders`), merges the params the
+Permutive SDK reports (or its `permutive-prebid-rtd` cache when the SDK hasn't
+loaded), then merges the publisher's `realTimeData.dataProviders` entry named
+`permutive` from `pbjs.getConfig('realTimeData')`. Without that entry, only
+Permutive's SSP list selects bidders. A test runs Prebid's own module from the
+`prebid.js` package against the same storage and settings, so a Prebid upgrade
+that changes the module's output fails the JS tests.
+
+The fragments are keyed by Prebid.js bidder code. For each bidder that the
+auction routes to a Prebid Server provider, the server writes one entry:
+
+```json
+{
+  "ext": {
+    "prebid": {
+      "bidderconfig": [
+        {
+          "bidders": ["exampleBidder"],
+          "config": {
+            "ortb2": {
+              "user": {
+                "data": [
+                  { "name": "permutive.com", "segment": [{ "id": "10000001" }] }
+                ],
+                "keywords": "p_standard=10000001"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+The bidder name is the `[auction.bidders.<code>]` route key, the same name the
+request uses in `imp.ext.prebid.bidder`. Data for bidders the request doesn't
+route to that provider is dropped. APS and standard OpenRTB providers get no
+Permutive data.
+
+The server keeps only the paths listed above: `user.data` entries with a
+`name`, `segment[].id` and a numeric `ext.segtax`, the `user.keywords` string,
+`user.ext.data.p_standard` and `user.ext.data.permutive`, and
+`site.ext.permutive.p_standard`. It drops every other field, and drops a
+`user.data` entry whose `ext` has no numeric `segtax`.
+
+```mermaid
+flowchart TB
+    A["Permutive localStorage and pbjs realTimeData config"] --> B["Permutive context provider"]
+    B --> C["POST /auction config: permutive_segments, permutive_bidder_ortb2"]
+    C --> D{"Key in auction.allowed_context_keys?"}
+    D -- no --> X["Dropped"]
+    D -- yes --> E["Typed per-bidder value, unlisted paths dropped"]
+    E --> F{"Bidder routed to this Prebid Server provider?"}
+    F -- no --> X
+    F -- yes --> G["ext.prebid.bidderconfig entry for that bidder"]
+    E -. never .-> H["APS and standard providers"]
+```
+
+Things to check before you allow the key:
+
+- In the browser, Prebid decides for each bidder whether it may receive user
+  first-party data (its `transmitUfpd` activity). Trusted Server doesn't repeat
+  that check for data it sends to Prebid Server.
+- Each fragment repeats the bidder's cohort IDs in `user.data`, `user.keywords`,
+  `user.ext.data` and `site.ext`. With many bidders and the default `maxSegs`
+  of 500 the context grows quickly, and `/auction` rejects a body over 256 KiB.
+
 ## Features
 
 - **Real-time segmentation**: Build audience cohorts in real-time

@@ -1,18 +1,32 @@
-//! Context query-parameter forwarding for auction providers.
+//! Auction context values and their forwarding to auction providers.
 //!
 //! Provides a config-driven mechanism for ad-server / mediator providers to
 //! forward integration-supplied data (e.g. audience segments) as URL query
-//! parameters without hard-coding integration-specific knowledge.
+//! parameters without hard-coding integration-specific knowledge, and the
+//! typed per-bidder first-party data the Prebid Server profile forwards as
+//! `ext.prebid.bidderconfig`.
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, HashMap};
+
+use super::plan::BidderId;
+
+/// Context key under which the Permutive integration sends each bidder's
+/// first-party data, as a [`ContextValue::BidderOrtb2`].
+///
+/// The value reaches the auction only when the key is listed in
+/// [`auction.allowed_context_keys`][`crate::settings::AuctionConfig::allowed_context_keys`].
+pub const PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY: &str = "permutive_bidder_ortb2";
 
 /// A strongly-typed context value forwarded from the JS client payload.
 ///
 /// Replaces raw `serde_json::Value` so that consumers get compile-time
 /// exhaustiveness checks. The `#[serde(untagged)]` attribute preserves
 /// wire-format compatibility — the JS client sends plain JSON arrays, strings,
-/// or numbers which serde maps to the matching variant in declaration order.
+/// numbers or objects which serde maps to the matching variant in declaration
+/// order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum ContextValue {
@@ -22,6 +36,231 @@ pub enum ContextValue {
     Text(String),
     /// A numeric value.
     Number(f64),
+    /// Per-bidder `OpenRTB` first-party data keyed by Prebid.js bidder code.
+    ///
+    /// The only variant that accepts a JSON object, so it comes last and
+    /// never shadows the scalar and list variants above.
+    BidderOrtb2(BidderOrtb2Fragments),
+}
+
+/// Per-bidder `OpenRTB` first-party data fragments, keyed by Prebid.js bidder
+/// code.
+///
+/// Parsing keeps only the paths Permutive's Prebid RTD provider writes:
+/// `user.data` entries with a `name`, `segment[].id` and an optional numeric
+/// `ext.segtax`; the `user.keywords` string; `user.ext.data.p_standard` and
+/// `user.ext.data.permutive`; and `site.ext.permutive.p_standard`. Everything
+/// else is dropped, as are bidder codes that are not valid [`BidderId`]s and
+/// bidders left with no data. A value with no usable bidder fails to parse.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct BidderOrtb2Fragments(BTreeMap<String, BidderOrtb2Fragment>);
+
+impl BidderOrtb2Fragments {
+    /// Borrow one bidder's fragment by Prebid.js bidder code.
+    #[must_use]
+    pub fn get(&self, bidder: &str) -> Option<&BidderOrtb2Fragment> {
+        self.0.get(bidder)
+    }
+}
+
+impl<'de> Deserialize<'de> for BidderOrtb2Fragments {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Map::<String, Value>::deserialize(deserializer)?;
+        let fragments = raw
+            .iter()
+            .filter(|(bidder, _)| bidder.parse::<BidderId>().is_ok())
+            .filter_map(|(bidder, value)| {
+                BidderOrtb2Fragment::from_value(value).map(|fragment| (bidder.clone(), fragment))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if fragments.is_empty() {
+            return Err(D::Error::custom("no usable per-bidder ortb2 fragment"));
+        }
+        Ok(Self(fragments))
+    }
+}
+
+/// One bidder's `ortb2` fragment, restricted to the admitted paths.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderOrtb2Fragment {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<BidderOrtb2User>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<BidderOrtb2Site>,
+}
+
+impl BidderOrtb2Fragment {
+    fn from_value(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let user = object.get("user").and_then(BidderOrtb2User::from_value);
+        let site = object.get("site").and_then(BidderOrtb2Site::from_value);
+        (user.is_some() || site.is_some()).then_some(Self { user, site })
+    }
+}
+
+/// Admitted `user` fields of a [`BidderOrtb2Fragment`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderOrtb2User {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    data: Vec<BidderUserData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keywords: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ext: Option<BidderUserExt>,
+}
+
+impl BidderOrtb2User {
+    fn from_value(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let data = object
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(BidderUserData::from_value)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let keywords = object
+            .get("keywords")
+            .and_then(Value::as_str)
+            .filter(|keywords| !keywords.is_empty())
+            .map(str::to_owned);
+        let ext = object
+            .get("ext")
+            .and_then(|ext| ext.get("data"))
+            .and_then(BidderUserExtData::from_value)
+            .map(|data| BidderUserExt { data });
+        (!data.is_empty() || keywords.is_some() || ext.is_some()).then_some(Self {
+            data,
+            keywords,
+            ext,
+        })
+    }
+}
+
+/// One `user.data` entry: a named segment list with an optional taxonomy.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderUserData {
+    name: String,
+    segment: Vec<BidderSegment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ext: Option<BidderSegtaxExt>,
+}
+
+impl BidderUserData {
+    /// Entries need a string `name` and a `segment` array. An `ext` must hold a
+    /// numeric `segtax`; otherwise the entry is dropped, so topic IDs never
+    /// pass as untyped cohorts.
+    fn from_value(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let name = object.get("name")?.as_str()?.to_owned();
+        let segment = object
+            .get("segment")?
+            .as_array()?
+            .iter()
+            .filter_map(|segment| segment.get("id").and_then(segment_id))
+            .map(|id| BidderSegment { id })
+            .collect();
+        let ext = match object.get("ext") {
+            None => None,
+            Some(ext) => Some(BidderSegtaxExt {
+                segtax: ext.get("segtax")?.as_number()?.clone(),
+            }),
+        };
+        Some(Self { name, segment, ext })
+    }
+}
+
+/// One `user.data[].segment` entry.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderSegment {
+    id: String,
+}
+
+/// `user.data[].ext` holding the segment taxonomy.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderSegtaxExt {
+    segtax: Number,
+}
+
+/// `user.ext` of a [`BidderOrtb2Fragment`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderUserExt {
+    data: BidderUserExtData,
+}
+
+/// The `user.ext.data` keys Permutive writes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderUserExtData {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p_standard: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permutive: Option<Vec<String>>,
+}
+
+impl BidderUserExtData {
+    fn from_value(value: &Value) -> Option<Self> {
+        let p_standard = value.get("p_standard").and_then(segment_ids);
+        let permutive = value.get("permutive").and_then(segment_ids);
+        (p_standard.is_some() || permutive.is_some()).then_some(Self {
+            p_standard,
+            permutive,
+        })
+    }
+}
+
+/// `site` of a [`BidderOrtb2Fragment`]: `site.ext.permutive.p_standard`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderOrtb2Site {
+    ext: BidderSiteExt,
+}
+
+impl BidderOrtb2Site {
+    fn from_value(value: &Value) -> Option<Self> {
+        let p_standard = segment_ids(value.get("ext")?.get("permutive")?.get("p_standard")?)?;
+        Some(Self {
+            ext: BidderSiteExt {
+                permutive: BidderSitePermutive { p_standard },
+            },
+        })
+    }
+}
+
+/// `site.ext` of a [`BidderOrtb2Fragment`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderSiteExt {
+    permutive: BidderSitePermutive,
+}
+
+/// `site.ext.permutive` of a [`BidderOrtb2Fragment`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BidderSitePermutive {
+    p_standard: Vec<String>,
+}
+
+/// A segment ID: a string, or a number written as a string.
+fn segment_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(id) => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// A non-empty list of segment IDs; other items are dropped.
+fn segment_ids(value: &Value) -> Option<Vec<String>> {
+    let ids = value
+        .as_array()?
+        .iter()
+        .filter_map(segment_id)
+        .collect::<Vec<_>>();
+    (!ids.is_empty()).then_some(ids)
 }
 
 /// Mapping from auction-request context keys to query-parameter names.
@@ -81,18 +320,21 @@ pub fn build_url_with_context_params(
 
 /// Serialise a single [`ContextValue`] into a string suitable for a query
 /// parameter value.  String lists are joined with commas; strings and numbers
-/// are returned directly.
+/// are returned directly. Per-bidder data is never a query parameter, so it
+/// serialises to an empty string, which callers skip.
 fn serialize_context_value(value: &ContextValue) -> String {
     match value {
         ContextValue::StringList(items) => items.join(","),
         ContextValue::Text(s) => s.clone(),
         ContextValue::Number(n) => n.to_string(),
+        ContextValue::BidderOrtb2(_) => String::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_build_url_with_context_params_appends_array() {
@@ -242,5 +484,191 @@ mod tests {
     fn test_context_value_deserialize_number() {
         let v: ContextValue = serde_json::from_str("42").expect("should deserialize number");
         assert_eq!(v, ContextValue::Number(42.0));
+    }
+
+    fn permutive_fragment(cohorts: &[&str]) -> serde_json::Value {
+        let keywords = cohorts
+            .iter()
+            .map(|cohort| format!("p_standard={cohort}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        json!({
+            "user": {
+                "data": [
+                    {
+                        "name": "permutive.com",
+                        "segment": cohorts.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()
+                    },
+                    {"name": "permutive.com", "ext": {"segtax": 4}, "segment": [{"id": "9"}]},
+                    {"name": "permutive", "segment": [{"id": "custom-1"}]},
+                    {"name": "permutive.com", "ext": {"segtax": 600}, "segment": [{"id": "101"}]}
+                ],
+                "keywords": keywords,
+                "ext": {"data": {"p_standard": cohorts, "permutive": ["custom-1"]}}
+            },
+            "site": {"ext": {"permutive": {"p_standard": cohorts}}}
+        })
+    }
+
+    fn parse_bidder_ortb2(value: serde_json::Value) -> BidderOrtb2Fragments {
+        match serde_json::from_value::<ContextValue>(value).expect("should parse context value") {
+            ContextValue::BidderOrtb2(fragments) => fragments,
+            other => panic!("should parse as per-bidder ortb2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bidder_ortb2_parses_permutive_output() {
+        let input = json!({
+            "appnexus": permutive_fragment(&["20000001", "20000002"]),
+            "ix": permutive_fragment(&["40000001"]),
+        });
+
+        let fragments = parse_bidder_ortb2(input.clone());
+
+        assert_eq!(
+            serde_json::to_value(&fragments).expect("should serialize fragments"),
+            input,
+            "should keep every path Permutive writes"
+        );
+        assert!(
+            fragments.get("appnexus").is_some() && fragments.get("ix").is_some(),
+            "should look fragments up by bidder code"
+        );
+        assert!(
+            fragments.get("rubicon").is_none(),
+            "should have no fragment for an absent bidder"
+        );
+    }
+
+    #[test]
+    fn bidder_ortb2_drops_disallowed_paths() {
+        let fragments = parse_bidder_ortb2(json!({
+            "appnexus": {
+                "user": {
+                    "id": "user-id",
+                    "buyeruid": "buyer-id",
+                    "eids": [{"source": "id.example", "uids": [{"id": "x"}]}],
+                    "data": [
+                        {
+                            "name": "permutive.com",
+                            "id": "data-id",
+                            "segment": [{"id": "1", "value": "v"}, {"id": 2}, {"id": {}}, "3"],
+                            "ext": {"segtax": 4, "other": true}
+                        },
+                        {"name": "permutive.com", "ext": {"segtax": "600"}, "segment": [{"id": "4"}]},
+                        {"name": "permutive.com", "ext": {}, "segment": [{"id": "5"}]},
+                        {"segment": [{"id": "6"}]},
+                        {"name": "permutive"},
+                        "not-an-entry"
+                    ],
+                    "keywords": "p_standard=1",
+                    "ext": {
+                        "eids": [],
+                        "consent": "consent-string",
+                        "data": {"p_standard": ["1", 2, null], "other": ["x"]}
+                    }
+                },
+                "site": {
+                    "page": "https://publisher.example/",
+                    "ext": {"permutive": {"p_standard": ["1"], "other": ["x"]}, "other": {}}
+                },
+                "device": {"ip": "192.0.2.1"},
+                "regs": {"gdpr": 0}
+            },
+            "emptyBidder": {"user": {"id": "user-id", "keywords": ""}, "site": {"page": "x"}},
+            "": permutive_fragment(&["1"]),
+            "bad\nbidder": permutive_fragment(&["1"]),
+            "notAnObject": ["1"],
+        }));
+
+        assert_eq!(
+            serde_json::to_value(&fragments).expect("should serialize fragments"),
+            json!({
+                "appnexus": {
+                    "user": {
+                        "data": [
+                            {
+                                "name": "permutive.com",
+                                "segment": [{"id": "1"}, {"id": "2"}],
+                                "ext": {"segtax": 4}
+                            }
+                        ],
+                        "keywords": "p_standard=1",
+                        "ext": {"data": {"p_standard": ["1", "2"]}}
+                    },
+                    "site": {"ext": {"permutive": {"p_standard": ["1"]}}}
+                }
+            }),
+            "should keep only admitted paths and bidders with data"
+        );
+    }
+
+    #[test]
+    fn bidder_ortb2_rejects_objects_without_usable_bidders() {
+        for value in [
+            json!({}),
+            json!({"nested": true}),
+            json!({"appnexus": {"user": {"id": "x"}, "device": {}}}),
+        ] {
+            assert!(
+                serde_json::from_value::<ContextValue>(value.clone()).is_err(),
+                "should reject {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn bidder_ortb2_variant_does_not_shadow_scalar_variants() {
+        let cases = [
+            (
+                json!(["a", "b"]),
+                ContextValue::StringList(vec!["a".into(), "b".into()]),
+            ),
+            (json!([]), ContextValue::StringList(vec![])),
+            (json!("hello"), ContextValue::Text("hello".into())),
+            (json!(42), ContextValue::Number(42.0)),
+            (json!(1.5), ContextValue::Number(1.5)),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                serde_json::from_value::<ContextValue>(value.clone()).expect("should parse"),
+                expected,
+                "should parse {value} as before"
+            );
+        }
+        assert!(
+            serde_json::from_value::<ContextValue>(json!([1, 2])).is_err(),
+            "should still reject non-string lists"
+        );
+        assert!(
+            serde_json::from_value::<ContextValue>(json!(true)).is_err(),
+            "should still reject booleans"
+        );
+    }
+
+    #[test]
+    fn bidder_ortb2_is_never_a_query_param() {
+        let context = HashMap::from([(
+            PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY.to_owned(),
+            ContextValue::BidderOrtb2(parse_bidder_ortb2(json!({
+                "appnexus": permutive_fragment(&["1"])
+            }))),
+        )]);
+        let mapping = BTreeMap::from([(
+            PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY.to_owned(),
+            "permutive".to_owned(),
+        )]);
+
+        let url = build_url_with_context_params(
+            "http://localhost:6767/adserver/mediate",
+            &context,
+            &mapping,
+        );
+
+        assert_eq!(
+            url, "http://localhost:6767/adserver/mediate",
+            "should not append per-bidder data"
+        );
     }
 }
