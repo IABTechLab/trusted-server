@@ -1016,6 +1016,9 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 }
                 CookieRead::Found(eids) => {
                     let mut found = self.validated(provider, eids, lookup.now);
+                    // Cookie IDs are no lookup: they neither clear another
+                    // source's retry deadline nor record a miss.
+                    found.retry = RetryAction::Preserve;
                     cookie_uids = uid_hashes(found.entries.iter().flat_map(|(_, eids)| eids));
                     // Cookies that repeat only UIDs known when the vendor's
                     // server reported the remembered opt-out show no renewed
@@ -1312,8 +1315,8 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
         for Tagged { provider, value } in early {
             slots[provider.get()] = Some(self.lookup(provider, value, Vec::new()));
         }
-        // A provider's cookie result replaces its early skip, and its later
-        // lookup or generated result is merged into the cookie result.
+        // A provider's later lookup or generated result is merged into its
+        // cookie result.
         let mut filled: Vec<Option<ProviderLookup>> =
             (0..self.providers.len()).map(|_| None).collect();
         for Tagged { provider, value } in from_cookies.into_iter().chain(generated) {
@@ -1335,9 +1338,15 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 None => later,
             });
         }
+        // A cookie result joins its provider's early outcome, so a request
+        // that failed to build or a live retry deadline still decides retry
+        // memory.
         for (slot, value) in slots.iter_mut().zip(filled) {
-            if value.is_some() {
-                *slot = value;
+            if let Some(value) = value {
+                *slot = Some(match slot.take() {
+                    Some(early) => merge_lookups(value, early),
+                    None => value,
+                });
             }
         }
         for Tagged { provider, value } in excluded {
@@ -1482,8 +1491,11 @@ fn merge_lookups(earlier: ProviderLookup, later: ProviderLookup) -> ProviderLook
     }
 }
 
-/// Merges the statuses and entries of [`merge_lookups`].
-fn merge_entries(earlier: ProviderLookup, later: ProviderLookup) -> ProviderLookup {
+/// Merges the statuses, entries and retry actions of [`merge_lookups`].
+///
+/// Found cookie IDs survive a later miss, failure or skip, which still
+/// decides the provider's retry deadline.
+fn merge_entries(mut earlier: ProviderLookup, later: ProviderLookup) -> ProviderLookup {
     let LookupStatus::Found { dropped, .. } = later.status else {
         return if matches!(
             later.status,
@@ -1492,6 +1504,7 @@ fn merge_entries(earlier: ProviderLookup, later: ProviderLookup) -> ProviderLook
         {
             later
         } else {
+            earlier.retry = later.retry;
             earlier
         };
     };
@@ -1984,6 +1997,26 @@ mod tests {
         limiter: &dyn RateLimiter,
         cookies: &str,
     ) -> LookupResults {
+        run_with_cookies_at(
+            coordinator,
+            transport,
+            snapshot,
+            consent,
+            limiter,
+            cookies,
+            UnixSeconds::new(1000),
+        )
+    }
+
+    fn run_with_cookies_at<P: IdentityProvider>(
+        coordinator: &ProviderCoordinator<P>,
+        transport: &CannedTransport,
+        snapshot: &EcKvSnapshot,
+        consent: &ConsentContext,
+        limiter: &dyn RateLimiter,
+        cookies: &str,
+        now: UnixSeconds,
+    ) -> LookupResults {
         let context = LookupContext {
             ec_id: EC_ID,
             snapshot,
@@ -1998,7 +2031,7 @@ mod tests {
             publisher_domain: "www.example.com",
             cookies: RequestCookies::new(cookies),
             rate_limiter: limiter,
-            now: UnixSeconds::new(1000),
+            now,
         };
         futures::executor::block_on(async {
             let pending = coordinator.dispatch(transport, &context).await;
@@ -5310,6 +5343,14 @@ mod tests {
         snapshot: &EcKvSnapshot,
         results: &LookupResults,
     ) -> Option<crate::ec::page_load::RowChange> {
+        planned_change_at(snapshot, results, UnixSeconds::new(1000))
+    }
+
+    fn planned_change_at(
+        snapshot: &EcKvSnapshot,
+        results: &LookupResults,
+        now: UnixSeconds,
+    ) -> Option<crate::ec::page_load::RowChange> {
         let partners: Vec<EcPartner> = ["ids.example.com", SECOND_SOURCE]
             .into_iter()
             .map(|source| {
@@ -5327,7 +5368,7 @@ mod tests {
             browser_ingest: &[],
             lookups: results,
             registry: &registry,
-            now: UnixSeconds::new(1000),
+            now,
         })
     }
 
@@ -5356,6 +5397,254 @@ mod tests {
             ("invalid", invalid_reply, false),
             ("rate-limited", ok_reply, true),
         ]
+    }
+
+    struct CookieRequestFailure(TwoSourceProvider);
+
+    impl IdentityProvider for CookieRequestFailure {
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.0.capabilities()
+        }
+
+        fn build_request(
+            &self,
+            _lookup: &LookupInput<'_>,
+        ) -> Result<ProviderRequest, Report<ProviderError>> {
+            Err(Report::new(ProviderError::Request))
+        }
+
+        fn parse_response<'body>(
+            &self,
+            response: ProviderResponse<'body>,
+        ) -> Result<LookupOutcome<'body>, Report<ProviderError>> {
+            self.0.parse_response(response)
+        }
+
+        fn read_request_cookies<'cookie>(
+            &self,
+            cookies: RequestCookies<'cookie>,
+        ) -> CookieRead<'cookie> {
+            self.0.read_request_cookies(cookies)
+        }
+    }
+
+    #[test]
+    fn cookie_kept_with_request_build_failure_records_short_retry() {
+        // Arrange
+        let coordinator = two_source_coordinator(CookieRequestFailure);
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = live_row();
+
+        // Act
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+
+        // Assert
+        let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) else {
+            panic!("should save the cookie and retry deadline");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should retain cookie source"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should not send a request that failed to build"
+        );
+        assert_eq!(
+            entry.retry_after.get(&ProviderId::new("example-provider")),
+            Some(&1300),
+            "should retain request failure retry interval alongside cookie IDs"
+        );
+    }
+
+    #[test]
+    fn cookie_ids_and_failed_lookup_keep_retry_memory_until_its_deadline() {
+        for (reply, seconds) in [
+            (not_found_reply as Reply, 60 * 60),
+            (timeout_reply, 5 * 60),
+            (server_error_reply, 5 * 60),
+        ] {
+            // Arrange
+            let coordinator = two_source_coordinator(|provider| provider);
+            let transport = CannedTransport::new(reply);
+            let snapshot = live_row();
+            let provider = ProviderId::new("example-provider");
+            let deadline = 1000 + seconds;
+
+            // Act
+            let results = run(&coordinator, &transport, &snapshot, &granting());
+
+            // Assert
+            let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) else {
+                panic!("should save the cookie ID and retry deadline");
+            };
+            assert_eq!(
+                transport.sent.borrow().len(),
+                1,
+                "should attempt the unfilled source"
+            );
+            assert_eq!(
+                entry.ids["ids.example.com"].uid, "c-1",
+                "should retain the cookie ID"
+            );
+            assert_eq!(
+                entry.retry_after.get(&provider),
+                Some(&deadline),
+                "should retain the actual lookup's retry interval"
+            );
+            let mut snapshot = EcKvSnapshot::Present {
+                ec_id: EC_ID.to_owned(),
+                entry: Box::new(entry),
+                generation: Some(2),
+            };
+
+            for cookie in ["vendor_id=c-2", "vendor_id=c-3"] {
+                // Act: a changed cookie arrives while the deadline is live.
+                let transport = CannedTransport::new(ok_reply);
+                let results = run_with_cookies_at(
+                    &coordinator,
+                    &transport,
+                    &snapshot,
+                    &granting(),
+                    &Limiter(false),
+                    cookie,
+                    UnixSeconds::new(1001),
+                );
+
+                // Assert
+                assert!(
+                    transport.sent.borrow().is_empty(),
+                    "should suppress the unfilled source before its deadline"
+                );
+                let Some(RowChange::Update { entry, .. }) =
+                    planned_change_at(&snapshot, &results, UnixSeconds::new(1001))
+                else {
+                    panic!("should save the changed cookie ID");
+                };
+                assert_eq!(
+                    entry.retry_after.get(&provider),
+                    Some(&deadline),
+                    "should not clear or renew the deadline for cookie-only success"
+                );
+                snapshot = EcKvSnapshot::Present {
+                    ec_id: EC_ID.to_owned(),
+                    entry: Box::new(entry),
+                    generation: Some(3),
+                };
+            }
+
+            // Act: at the deadline the unfilled source is looked up again.
+            let transport = CannedTransport::new(ok_reply);
+            let now = UnixSeconds::new(deadline);
+            let results = run_with_cookies_at(
+                &coordinator,
+                &transport,
+                &snapshot,
+                &granting(),
+                &Limiter(false),
+                "vendor_id=c-3",
+                now,
+            );
+
+            // Assert
+            assert_eq!(
+                transport.sent.borrow().len(),
+                1,
+                "should retry at the exact deadline"
+            );
+            let Some(RowChange::Update { entry, .. }) = planned_change_at(&snapshot, &results, now)
+            else {
+                panic!("should save the successful lookup");
+            };
+            assert!(
+                entry.ids.contains_key(SECOND_SOURCE),
+                "should retain the successful lookup's ID"
+            );
+            assert!(
+                !entry.retry_after.contains_key(&provider),
+                "should clear retry memory after lookup success"
+            );
+        }
+    }
+
+    /// A consented row holding `retry_after` for the provider until 2000,
+    /// and a live provider UID for each of `held` sources.
+    fn row_in_backoff(held: &[(&str, &str)]) -> EcKvSnapshot {
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        for (source, id) in held {
+            entry.ids.insert((*source).to_owned(), provider_record(id));
+        }
+        entry
+            .retry_after
+            .insert(ProviderId::new("example-provider"), 2000);
+        seeded_snapshot(&entry)
+    }
+
+    #[test]
+    fn a_changed_cookie_during_retry_backoff_keeps_the_deadline() {
+        // Arrange: the second source is due, but the provider is in backoff.
+        let coordinator = two_source_coordinator(|provider| provider);
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = row_in_backoff(&[]);
+
+        // Act
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+
+        // Assert
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should not look up the due source during backoff"
+        );
+        let lookup = results.iter().next().expect("should report the provider");
+        assert!(
+            matches!(lookup.status, LookupStatus::Found { kept: 1, .. }),
+            "should keep the cookie ID: {:?}",
+            lookup.status
+        );
+        assert_eq!(
+            lookup.retry,
+            RetryAction::Preserve,
+            "should leave the deadline of the skipped lookup alone"
+        );
+        let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) else {
+            panic!("should store the cookie ID");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should store the cookie ID"
+        );
+        assert_eq!(
+            entry.retry_after.get(&ProviderId::new("example-provider")),
+            Some(&2000),
+            "should keep the live deadline"
+        );
+    }
+
+    #[test]
+    fn a_cookie_only_update_keeps_the_deadline() {
+        // Arrange: every source is held, so the changed cookie is the only result.
+        let coordinator = cookie_coordinator();
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = row_in_backoff(&[("ids.example.com", "p-1")]);
+
+        // Act
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+
+        // Assert
+        assert!(transport.sent.borrow().is_empty(), "should send no lookup");
+        let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) else {
+            panic!("should store the changed cookie ID");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should store the changed cookie ID"
+        );
+        assert_eq!(
+            entry.retry_after.get(&ProviderId::new("example-provider")),
+            Some(&2000),
+            "should not clear the deadline for a cookie-only update"
+        );
     }
 
     #[test]
@@ -5797,6 +6086,69 @@ mod tests {
             entry.retry_after.get(&ProviderId::new("example-provider")),
             Some(&(1000 + 60 * 60)),
             "should record the one-hour miss interval"
+        );
+    }
+
+    #[test]
+    fn filtering_cookie_ids_preserves_the_failed_lookups_retry_interval() {
+        for reply in [timeout_reply as Reply, server_error_reply] {
+            // Arrange
+            let coordinator = two_source_coordinator(CookieSourceExcluded);
+            let transport = CannedTransport::new(reply);
+            let snapshot = live_row();
+
+            // Act
+            let results = run(&coordinator, &transport, &snapshot, &tcf_consent(vec![]));
+
+            // Assert
+            let lookup = results.iter().next().expect("should report the provider");
+            assert!(
+                lookup.entries.is_empty(),
+                "should filter the excluded cookie source"
+            );
+            assert_eq!(
+                lookup.status,
+                LookupStatus::NoMatch,
+                "should recount the filtered IDs"
+            );
+            let Some(RowChange::Update { entry, .. }) = planned_change(&snapshot, &results) else {
+                panic!("should persist the failed lookup's retry deadline");
+            };
+            assert_eq!(
+                entry.retry_after.get(&ProviderId::new("example-provider")),
+                Some(&1300),
+                "should retain five minutes rather than converting failure to a one-hour miss"
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_cookie_ids_alone_record_no_retry_deadline() {
+        // Arrange: the cookie fills only the excluded source, and the other
+        // source holds a live UID, so no lookup is made.
+        let coordinator = two_source_coordinator(CookieSourceExcluded);
+        let transport = CannedTransport::new(ok_reply);
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        entry
+            .ids
+            .insert(SECOND_SOURCE.to_owned(), provider_record("p-2"));
+        let snapshot = seeded_snapshot(&entry);
+
+        // Act
+        let results = run(&coordinator, &transport, &snapshot, &tcf_consent(vec![]));
+
+        // Assert
+        assert!(transport.sent.borrow().is_empty(), "should send no lookup");
+        let lookup = results.iter().next().expect("should report the provider");
+        assert_eq!(
+            lookup.retry,
+            RetryAction::Preserve,
+            "should not treat filtered cookie IDs as a lookup miss"
+        );
+        assert!(
+            planned_change(&snapshot, &results).is_none(),
+            "should plan no write for a cookie-only result that exclusion empties"
         );
     }
 

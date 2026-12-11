@@ -176,7 +176,7 @@ pub enum OptOutMemory {
 /// How a result changes the provider's persisted retry deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAction {
-    /// Keep the existing deadline, as skips do.
+    /// Keep the existing deadline, as cookie-only results and skips do.
     Preserve,
     /// Remove the deadline after lookup success or a fresh opt-out.
     Clear,
@@ -205,6 +205,10 @@ pub struct ProviderLookup {
     /// What happened.
     pub status: LookupStatus,
     /// What this result does to the provider's retry deadline.
+    ///
+    /// Kept apart from `status`: a cookie ID can be kept while another
+    /// source's lookup fails, and filtering those IDs later must not change
+    /// the lookup's retry interval.
     pub retry: RetryAction,
     /// Validated entries per returned source; empty unless `Found`.
     pub entries: Vec<(SourceDomain, Vec<KvEid>)>,
