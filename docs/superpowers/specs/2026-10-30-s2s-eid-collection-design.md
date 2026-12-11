@@ -97,6 +97,11 @@ These were agreed before drafting and are binding on the rest of the spec.
 §5.2.1 (opt-in `collect = "after_response"`), §5.6 (refresh state) and §8.7
 (hashed-email intake) extend D2 and D3 additively; defaults are unchanged.
 
+> **Update (2026-12-11, #1716):** The D6 mirror holds a provider-owned UID
+> only while the UID's recorded owner is still configured for its source and
+> that owner's TCF vendor, if any, has consent, as the bidstream requires
+> (§8.2, §10).
+
 ### 3.1 Choices this spec makes to apply those decisions
 
 Reviewers should check these; each follows from a decision above.
@@ -1367,9 +1372,11 @@ The shared EID view covers bidder `user.eids`, publisher HTML auctions,
 filtered too; unparseable row bodies are omitted. Pull-sync requests carry the
 EC ID rather than stored provider UIDs. The identity graph applies the owner and
 lifetime policy to every row it reads and writes, so the mirror is rebuilt from
-a row whose removed owners are already pruned. Checking each UID's owner in the
-mirror builder itself, and in the retained-cookie fallback that keeps a carried
-mirror without rebuilding it, is left to #1716.
+a row whose removed owners are already pruned. The mirror builder also checks
+each UID with the same stored-UID policy, so a row that was not pruned cannot
+put a removed owner's UID, or one whose owner lacks vendor consent, in the
+mirror. A carried mirror records no owners, so where it cannot be rebuilt it
+keeps such a UID until the next navigation that rebuilds it (§10).
 
 ### 8.3 Merge into the row
 
@@ -1683,13 +1690,15 @@ deadline is persisted.
 
 - **Contents:** live, provider-owned UIDs of sources whose partner sets both
   `bidstream_enabled` and `mirror_enabled` (off by default), with their
-  EID-level and UID-level fields. Each UID's recorded owner must remain
-  configured for the source. A source's UIDs are left out while the
-  request denies consent to any TCF vendor gating that source: the
-  `tcf_vendor_id` of every configured provider claiming it, enabled or
-  disabled (§8.6). It also leaves out a source a provider excludes where GDPR
-  applies on a GDPR visit, or whose provider cookies on the request record an
-  opt-out.
+  EID-level and UID-level fields. Each UID passes the bidstream's stored-UID
+  policy (§8.2): it is live, its recorded owner is still configured for the
+  source, and that owner's TCF vendor, if any, has consent. The builder checks
+  this per UID rather than relying on the row having been pruned. A source's
+  UIDs are left out while the request denies consent to any TCF vendor gating
+  that source: the `tcf_vendor_id` of every configured provider claiming it,
+  enabled or disabled (§8.6). It also leaves out a source a provider excludes
+  where GDPR applies on a GDPR visit, or whose provider cookies on the request
+  record an opt-out.
 - **Fill order:** sources in `[[ec.partners]]` config order; entries and UIDs in
   stored order. Each UID is added if the encoded value still fits; otherwise it
   is skipped and filling continues. KV keeps the complete set.
