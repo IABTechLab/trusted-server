@@ -28,16 +28,8 @@ import {
   type DomInsertionHandler,
   resetDomInsertionDispatcherForTests,
 } from '../../../src/shared/dom_insertion_dispatcher';
-import fixture from '../../fixtures/sdk-url-ownership.json';
+import { sdkUrlCases as corpus, type UrlCase } from '../../fixtures/sdk_url_cases';
 
-interface UrlCase {
-  name: string;
-  url: string;
-  owner: string | null;
-  insertionOwner?: string;
-}
-
-const corpus: UrlCase[] = fixture;
 const nativeSetAttribute = Element.prototype.setAttribute;
 
 function resetGuards(): void {
@@ -56,7 +48,7 @@ function dispatcherState(): { orderedHandlers: DomInsertionHandler[] } {
   ] as { orderedHandlers: DomInsertionHandler[] };
 }
 
-function expectedSrc({ url, owner, insertionOwner }: UrlCase): string {
+function expectedSrc({ url, owner, insertionOwner, bootstrapRoute }: UrlCase): string {
   // jsdom's http: page resolves https: shorthand to an absolute vendor URL before insertion;
   // on an https: page the same input would resolve to a same-origin path and stay unowned.
   const actualOwner = insertionOwner ?? owner;
@@ -64,6 +56,10 @@ function expectedSrc({ url, owner, insertionOwner }: UrlCase): string {
   const origin = window.location.origin;
   if (actualOwner === 'lockr' || actualOwner === 'permutive') {
     return `${origin}/integrations/${actualOwner}/sdk`;
+  }
+  // The GPT bootstrap maps to the fixed script route; the rest of the cascade keeps its path.
+  if (actualOwner === 'gpt' && bootstrapRoute) {
+    return `${origin}${bootstrapRoute}`;
   }
   const parsed = new URL(url, window.location.href);
   const prefix = actualOwner === 'sourcepoint' ? 'sourcepoint/cdn' : actualOwner;

@@ -448,9 +448,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::integrations::sdk_url_test_support::{
-        assert_sdk_html_attribute_rewrite, assert_sdk_url_rewrite, sdk_url_cases,
-    };
+    use crate::integrations::sdk_url_test_support::{assert_sdk_owner_rewrites, sdk_url_cases};
     use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
     use crate::platform::test_support::build_services_with_outbound_client;
     use crate::test_support::body_read::body_read_failure_cases;
@@ -496,12 +494,7 @@ mod tests {
                 case.url
             );
 
-            assert_sdk_url_rewrite(
-                integration.as_ref(),
-                &case,
-                "https://edge.example.com/integrations/lockr/sdk",
-            );
-            assert_sdk_html_attribute_rewrite(
+            assert_sdk_owner_rewrites(
                 integration.as_ref(),
                 &case,
                 "https://edge.example.com/integrations/lockr/sdk",
