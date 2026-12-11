@@ -918,13 +918,9 @@ mod tests {
     fn withholds_uids_while_a_disabled_providers_vendor_lacks_consent() {
         // Arrange: enabled provider `new` (vendor 7) owns the source that
         // disabled provider `old` (vendor 42) claimed, so both vendors gate it.
-        let entry = row(vec![KvUid::new(
-            UidValue::try_from("live").expect("should build"),
-            AgentType::try_from(1).expect("should build"),
-            None,
-            Some(ProviderId::new("old")),
-            Expiry::Never,
-        )]);
+        // `new` wrote the UID, so its own vendor consent passes and only the
+        // source's gate on `old`'s vendor can withhold it.
+        let entry = row(vec![owned_uid("live", "new")]);
         let mut ec = crate::test_support::tests::create_test_settings().ec;
         ec.partners = vec![
             serde_json::from_value(json!({
