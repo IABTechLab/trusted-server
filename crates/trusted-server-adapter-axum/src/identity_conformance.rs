@@ -377,17 +377,23 @@ impl ProviderFixture {
         collect: &str,
         geo: Geo,
     ) -> Self {
-        HELD_TASKS.with_borrow_mut(Vec::clear);
-        let clock = TestClock::new();
-        let client = ScriptedHttpClient::new(&clock);
-        client.respond_to(
-            Method::GET,
-            ORIGIN,
+        Self::with_origin(
             ScriptedReply::status(origin_status)
                 .header("content-type", "text/html")
                 .body(DOCUMENT)
                 .after(origin_delay),
-        );
+            id5_delay,
+            collect,
+            geo,
+        )
+    }
+
+    /// Like [`Self::new`], with the publisher origin answering `origin`.
+    fn with_origin(origin: ScriptedReply, id5_delay: Duration, collect: &str, geo: Geo) -> Self {
+        HELD_TASKS.with_borrow_mut(Vec::clear);
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(Method::GET, ORIGIN, origin);
         client.respond_to(
             Method::POST,
             ID5_LOOKUP,
@@ -756,6 +762,46 @@ fn held_follow_up_for_a_returning_reader(withdraw: bool) -> (ProviderFixture, St
     }
     fixture.run_held_tasks();
     (fixture, identity)
+}
+
+/// An after-response provider sends no lookup behind the `502` that Trusted
+/// Server generates when the publisher origin is unreachable: that plain-text
+/// error is not an eligible document, so finalize issues no follow-up permit.
+#[test]
+fn held_follow_up_calls_no_provider_behind_a_generated_502() {
+    let fixture = ProviderFixture::with_origin(
+        ScriptedReply::error(EdgeError::bad_gateway("example connection failure")),
+        Duration::ZERO,
+        "after_response",
+        Geo::Gdpr,
+    );
+    let granted = tcf_consent_cookie(true);
+    let (grant, _) = fixture.send(ec_post(&granted, ""));
+    let identity = set_value(&grant, "ts-ec").expect("should mint an EC for the grant");
+    let sharedid = set_value(&grant, "_pubcid").expect("should set SharedID for the grant");
+    fixture.run_held_tasks();
+    let cookies = format!("ts-ec={identity}; _pubcid={sharedid}");
+
+    let (page, _) = fixture.send(navigation_with(&format!("{granted}; {cookies}")));
+    fixture.run_held_tasks();
+
+    assert_eq!(
+        page.status(),
+        StatusCode::BAD_GATEWAY,
+        "should answer the unreachable origin with a generated 502"
+    );
+    assert_eq!(
+        fixture.id5_lookups(),
+        0,
+        "should call no provider behind a generated 502"
+    );
+    assert!(
+        !fixture
+            .record(&identity)
+            .ids
+            .contains_key("id5.example.com"),
+        "should store no follow-up UID"
+    );
 }
 
 /// Control for [`held_follow_up_for_a_returning_reader_calls_no_provider_after_a_withdrawal`]:

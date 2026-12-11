@@ -4960,6 +4960,70 @@ mod tests {
         assert_eq!(fixture.sends(), 0, "should send nothing");
     }
 
+    /// An after-response fixture whose publisher origin answers `origin`.
+    fn after_response_fixture_with_origin(origin: ScriptedReply) -> AfterResponseFixture {
+        let mut fixture = after_response_fixture();
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        fixture.client.respond_to(
+            Method::GET,
+            &format!("{}/article", fixture.state.settings.publisher.origin_url),
+            origin,
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK).body("p-1"),
+        );
+        fixture
+    }
+
+    #[test]
+    fn after_response_lookups_skip_a_generated_502_for_an_unreachable_origin() {
+        // Arrange
+        let fixture = after_response_fixture_with_origin(ScriptedReply::error(
+            edgezero_core::error::EdgeError::bad_gateway("example connection failure"),
+        ));
+        let ec_id = format!("{}.ar0502", "5".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (mut ec_state, lookups) =
+            finalized_navigation(&fixture, Some(&ec_id), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(lookups.is_some(), "should capture after-response work");
+        run_after_response(&fixture, &mut ec_state, lookups);
+
+        // Assert
+        assert_eq!(
+            fixture.sends(),
+            0,
+            "should send no vendor lookup behind a generated 502"
+        );
+    }
+
+    #[test]
+    fn after_response_lookups_run_behind_a_502_from_the_origin() {
+        // Arrange
+        let fixture = after_response_fixture_with_origin(
+            ScriptedReply::status(StatusCode::BAD_GATEWAY)
+                .header("content-type", "text/html")
+                .body("<html><head></head><body>Example outage</body></html>"),
+        );
+        let ec_id = format!("{}.ar0503", "6".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (mut ec_state, lookups) =
+            finalized_navigation(&fixture, Some(&ec_id), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        run_after_response(&fixture, &mut ec_state, lookups);
+
+        // Assert
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should keep lookups behind an origin-sent 502"
+        );
+    }
+
     #[test]
     fn after_response_lookups_skip_a_row_withdrawn_before_the_phase() {
         // Arrange
