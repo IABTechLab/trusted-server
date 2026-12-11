@@ -72,6 +72,7 @@ pub struct FixtureResponse {
     status: u16,
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
+    chunked: bool,
 }
 
 impl FixtureResponse {
@@ -82,6 +83,7 @@ impl FixtureResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), b"text/html".to_vec())],
             body: body.into(),
+            chunked: false,
         }
     }
 
@@ -112,6 +114,13 @@ impl FixtureResponse {
     pub fn without_header(mut self, name: &str) -> Self {
         self.headers
             .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        self
+    }
+
+    /// Send the body with `transfer-encoding: chunked` instead of a `content-length`.
+    #[must_use]
+    pub fn chunked(mut self) -> Self {
+        self.chunked = true;
         self
     }
 
@@ -233,11 +242,24 @@ where
         out.extend_from_slice(value);
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(format!("content-length: {}\r\n", response.body.len()).as_bytes());
+    if response.chunked {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    } else {
+        out.extend_from_slice(format!("content-length: {}\r\n", response.body.len()).as_bytes());
+    }
     // No keep-alive: one request per connection keeps the fixture trivial, and the probe
     // opens a fresh connection per arm anyway.
     out.extend_from_slice(b"connection: close\r\n\r\n");
-    out.extend_from_slice(&response.body);
+    if response.chunked {
+        for chunk in response.body.chunks(64 * 1024) {
+            out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+    } else {
+        out.extend_from_slice(&response.body);
+    }
 
     let _ = stream.write_all(&out);
     let _ = stream.flush();
