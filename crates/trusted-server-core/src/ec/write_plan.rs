@@ -8,13 +8,13 @@
 //! source the provider cleared on an opt-out is never refilled from the
 //! browser's `ts-eids` cookie.
 
-use std::collections::btree_map;
+use std::collections::{BTreeMap, btree_map};
 
 use super::EcKvSnapshot;
 use super::coordinator::results::{
     LookupResults, LookupStatus, OptOutMemory, RetryAction, SkipReason,
 };
-use super::eid_types::{SourceDomain, UnixSeconds};
+use super::eid_types::{ProviderId, SourceDomain, UnixSeconds};
 use super::kv::PartnerIdUpdate;
 use super::kv_types::{KvEntry, KvPartnerId, MAX_ENTRY_BYTES};
 use super::page_load::{Generation, RowChange};
@@ -243,16 +243,25 @@ pub(crate) fn member_len(source: &str, record: &KvPartnerId) -> usize {
     key.saturating_add(value).saturating_add(2)
 }
 
+/// Takes `entry`'s retry memory out of the row.
+///
+/// Retry memory yields to every partner ID under [`MAX_ENTRY_BYTES`], so the
+/// planner, the pull-sync room check and the batch-sync writer all size IDs
+/// without it.
+pub(crate) fn set_aside_retry_after(entry: &mut KvEntry) -> BTreeMap<ProviderId, u64> {
+    std::mem::take(&mut entry.retry_after)
+}
+
 /// Shrinks `entry` until it serializes within [`MAX_ENTRY_BYTES`].
 ///
 /// `base` is the stored row before this navigation's changes.
-/// Retry memory is discarded before any UIDs are trimmed. A row that was
-/// already over the cap (written before the cap existed) loses its largest
-/// stored records first, so the change that triggered the write still lands.
-/// This navigation's provider UIDs then compete with the stored row only, and
-/// its browser UIDs, which the browser offers again, make way for them. A
-/// provider refresh that no longer fits keeps the record it would replace
-/// when that record fits.
+/// Retry memory never costs a UID: UIDs are trimmed with it set aside, and it
+/// is then put back as far as it fits. A row that was already over the cap
+/// (written before the cap existed) loses its largest stored records first,
+/// so the change that triggered the write still lands. This navigation's
+/// provider UIDs then compete with the stored row only, and its browser UIDs,
+/// which the browser offers again, make way for them. A provider refresh that
+/// no longer fits keeps the record it would replace when that record fits.
 ///
 /// # Performance
 ///
@@ -265,13 +274,23 @@ fn enforce_size_cap(
     written: &[SourceDomain],
     ingested: &[String],
 ) {
-    let mut size = serialized_len(entry);
-    if size <= MAX_ENTRY_BYTES {
+    if serialized_len(entry) <= MAX_ENTRY_BYTES {
         return;
     }
-    // First discard this navigation's new or extended retry hints. Keep
-    // existing deadlines when they still fit, so a retry-only result does
-    // not write just to remove another provider's useful backoff.
+    let retry_after = set_aside_retry_after(entry);
+    trim_uids(entry, base, written, ingested);
+    restore_retry_after(entry, base, retry_after);
+}
+
+/// Puts `planned` retry memory back once the UIDs are final, keeping as much
+/// as fits: all of it, else only the deadlines `base` already stored, at
+/// their stored times, else none. A rejected change therefore never writes
+/// just to remove another provider's backoff.
+fn restore_retry_after(entry: &mut KvEntry, base: &KvEntry, planned: BTreeMap<ProviderId, u64>) {
+    entry.retry_after = planned;
+    if serialized_len(entry) <= MAX_ENTRY_BYTES {
+        return;
+    }
     entry.retry_after.retain(|provider, until| {
         if let Some(previous) = base.retry_after.get(provider) {
             *until = *previous;
@@ -280,14 +299,15 @@ fn enforce_size_cap(
             false
         }
     });
-    size = serialized_len(entry);
-    if size <= MAX_ENTRY_BYTES {
-        return;
+    if serialized_len(entry) > MAX_ENTRY_BYTES {
+        entry.retry_after.clear();
     }
-    // Stored retry memory must also yield before any IDs, including fresh
-    // provider results and browser ingest.
-    entry.retry_after.clear();
-    size = serialized_len(entry);
+}
+
+/// Trims UIDs from `entry`, which holds no retry memory, until it fits
+/// [`MAX_ENTRY_BYTES`], in the order [`enforce_size_cap`] describes.
+fn trim_uids(entry: &mut KvEntry, base: &KvEntry, written: &[SourceDomain], ingested: &[String]) {
+    let mut size = serialized_len(entry);
     if size <= MAX_ENTRY_BYTES {
         return;
     }
@@ -1906,6 +1926,88 @@ mod tests {
             change.is_none(),
             "should keep the stored provider record rather than delete it"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_refresh_keeps_another_providers_backoff_without_writing() {
+        // Arrange: the stored record and another provider's deadline fit; the
+        // larger refresh does not.
+        let registry = registry(&["ids.example.com"]);
+        let mut original = fill_to(provider_entry(&["p-old"]), MAX_ENTRY_BYTES - 300);
+        original
+            .retry_after
+            .insert(ProviderId::new("other-provider"), 6000);
+        let graph = KvIdentityGraph::in_memory("rejected-refresh");
+        graph
+            .create(EC_ID, &original)
+            .await
+            .expect("should seed row");
+        let snapshot = graph.load_snapshot(EC_ID).await;
+        let fresh = "p".repeat(900);
+        let lookups = found("ids.example.com", &[fresh.as_str()]);
+
+        // Act
+        let change = plan_write(&input(&snapshot, None, &[], &lookups, &registry));
+        let outcome = commit_after_response_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry,
+            EC_ID,
+            &lookups,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should not write when the cap rejects the refresh"
+        );
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should skip the after-response write too"
+        );
+        assert_eq!(
+            graph.load_snapshot(EC_ID).await.entry_for(EC_ID),
+            Some(&original),
+            "should keep the stored record and the other provider's deadline"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refresh_trimmed_to_fit_keeps_the_backoff_that_still_fits() {
+        // Arrange: the refresh's second UID does not fit, but after it is
+        // dropped there is room for another provider's stored deadline.
+        let registry = registry(&["ids.example.com"]);
+        let mut original = fill_to(provider_entry(&["p-old"]), MAX_ENTRY_BYTES - 300);
+        let provider = ProviderId::new("other-provider");
+        original.retry_after.insert(provider.clone(), 6000);
+        let oversized = "p".repeat(900);
+        let lookups = found("ids.example.com", &["p-new", oversized.as_str()]);
+
+        // Act
+        let change = plan_write(&input(
+            &present(&original).await,
+            None,
+            &[],
+            &lookups,
+            &registry,
+        ));
+
+        // Assert
+        let Some(RowChange::Update { entry, .. }) = change else {
+            panic!("should store the trimmed refresh, got {change:?}")
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "p-new",
+            "should keep the refresh's first UID"
+        );
+        assert_eq!(
+            entry.retry_after.get(&provider),
+            Some(&6000),
+            "should keep the stored deadline that fits beside the final UIDs"
+        );
+        assert_fits(&entry);
     }
 
     #[tokio::test(flavor = "current_thread")]
