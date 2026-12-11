@@ -1533,10 +1533,10 @@ mod tests {
         let snapshot = present(&live_entry()).await;
         let ingest = ingest_owned();
 
-        for status in [
-            LookupStatus::NoMatch,
-            LookupStatus::Timeout,
-            LookupStatus::Skipped(SkipReason::NotDue),
+        for (status, deadline) in [
+            (LookupStatus::NoMatch, Some(2000 + 60 * 60)),
+            (LookupStatus::Timeout, Some(2000 + 5 * 60)),
+            (LookupStatus::Skipped(SkipReason::NotDue), None),
         ] {
             let lookups = failed_lookup(status);
 
@@ -1544,14 +1544,20 @@ mod tests {
             let change = plan_write(&input(&snapshot, None, &ingest, &lookups, &registry));
 
             // Assert
-            if let Some(change) = change {
-                let RowChange::Update { entry, .. } = change else {
-                    panic!("should update an existing row");
-                };
-                assert!(
-                    !entry.ids.contains_key("ids.example.com"),
-                    "should not store a browser UID for a provider-owned source"
-                );
+            match (deadline, change) {
+                (Some(deadline), Some(RowChange::Update { entry, .. })) => {
+                    assert!(
+                        !entry.ids.contains_key("ids.example.com"),
+                        "should not store a browser UID for a provider-owned source"
+                    );
+                    assert_eq!(
+                        entry.retry_after.get(&ProviderId::new("example-provider")),
+                        Some(&deadline),
+                        "should record the retry deadline for {status:?}"
+                    );
+                }
+                (None, None) => {}
+                (_, other) => panic!("unexpected plan for {status:?}: {other:?}"),
             }
         }
     }

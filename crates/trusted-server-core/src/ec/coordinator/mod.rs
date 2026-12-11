@@ -5396,30 +5396,45 @@ mod tests {
         })
     }
 
-    /// Asserts that `results` leave the row's IDs as stored: a failed lookup
-    /// may still plan a write, but only to record its retry deadline.
-    fn assert_keeps_stored_ids(snapshot: &EcKvSnapshot, results: &LookupResults, context: &str) {
-        let Some(change) = planned_change(snapshot, results) else {
-            return;
-        };
-        let crate::ec::page_load::RowChange::Update { entry, .. } = change else {
-            panic!("should plan an update, not a new row, for {context}");
-        };
+    /// Asserts that `results` leave the row's IDs as stored: an attempted
+    /// lookup plans an update that records only its retry deadline,
+    /// `retry_seconds` after the navigation, and a skip plans no write.
+    fn assert_keeps_stored_ids(
+        snapshot: &EcKvSnapshot,
+        results: &LookupResults,
+        retry_seconds: Option<u64>,
+        context: &str,
+    ) {
         let stored = snapshot.entry_for(EC_ID).expect("should hold a row");
-        assert_eq!(
-            entry.ids, stored.ids,
-            "should keep the stored IDs for {context}"
-        );
+        match (retry_seconds, planned_change(snapshot, results)) {
+            (Some(seconds), Some(RowChange::Update { entry, .. })) => {
+                assert_eq!(
+                    entry.ids, stored.ids,
+                    "should keep the stored IDs for {context}"
+                );
+                assert_eq!(
+                    entry.retry_after.get(&ProviderId::new("example-provider")),
+                    Some(&(1000 + seconds)),
+                    "should record the retry deadline for {context}"
+                );
+            }
+            (None, None) => {}
+            (_, other) => {
+                panic!("should plan a retry-only update or none for {context}: {other:?}")
+            }
+        }
     }
 
-    /// Outcomes of a lookup that stores nothing, with a label for messages.
-    fn failed_outcomes() -> [(&'static str, Reply, bool); 5] {
+    /// Outcomes of a lookup that stores nothing, with a label for messages,
+    /// whether the rate limit skips the lookup, and the retry interval an
+    /// attempted lookup records.
+    fn failed_outcomes() -> [(&'static str, Reply, bool, Option<u64>); 5] {
         [
-            ("404", not_found_reply, false),
-            ("timeout", timeout_reply, false),
-            ("502", server_error_reply, false),
-            ("invalid", invalid_reply, false),
-            ("rate-limited", ok_reply, true),
+            ("404", not_found_reply, false, Some(60 * 60)),
+            ("timeout", timeout_reply, false, Some(5 * 60)),
+            ("502", server_error_reply, false, Some(5 * 60)),
+            ("invalid", invalid_reply, false, Some(5 * 60)),
+            ("rate-limited", ok_reply, true, None),
         ]
     }
 
@@ -5677,7 +5692,7 @@ mod tests {
         let coordinator = two_source_coordinator(|provider| provider);
         let snapshot = held_snapshot("c-1");
 
-        for (label, reply, limited) in failed_outcomes() {
+        for (label, reply, limited, retry_seconds) in failed_outcomes() {
             for cookies in ["vendor_id=c-1", ""] {
                 let transport = CannedTransport::new(reply);
 
@@ -5695,6 +5710,7 @@ mod tests {
                 assert_keeps_stored_ids(
                     &snapshot,
                     &results,
+                    retry_seconds,
                     &format!("{label} with cookies `{cookies}`"),
                 );
             }
@@ -5747,7 +5763,7 @@ mod tests {
         ));
         let snapshot = snapshot_holding(refreshable_record(900));
 
-        for (label, reply, limited) in failed_outcomes() {
+        for (label, reply, limited, retry_seconds) in failed_outcomes() {
             for cookies in ["vendor_id=p-1", ""] {
                 let transport = CannedTransport::new(reply);
 
@@ -5771,6 +5787,7 @@ mod tests {
                 assert_keeps_stored_ids(
                     &snapshot,
                     &results,
+                    retry_seconds,
                     &format!("{label} with cookies `{cookies}`"),
                 );
             }
