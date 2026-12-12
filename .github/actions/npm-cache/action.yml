@@ -17,11 +17,11 @@ runs:
     # actions/setup-node's built-in `cache: npm` saves on every miss, including
     # PR runs, so each PR stores its own copy under refs/pull/N/merge and evicts
     # main's caches. Restoring here and saving only on main avoids that.
+    # Exact key only, as setup-node did: an `npm-<os>-` fallback would restore
+    # the other lockfile's cache, and main would save the growing union.
     - name: Restore npm cache
       id: restore
       uses: actions/cache/restore@v4
       with:
         path: ~/.npm
         key: npm-${{ runner.os }}-${{ hashFiles(inputs.lockfile) }}
-        restore-keys: |
-          npm-${{ runner.os }}-

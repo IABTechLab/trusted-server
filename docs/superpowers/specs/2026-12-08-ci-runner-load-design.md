@@ -158,7 +158,8 @@ every push.
 
 - **npm: restore everywhere, save only on main.** The composite action
   `.github/actions/npm-cache` restores `~/.npm` with `actions/cache/restore`,
-  keyed on the lockfile hash with an OS-prefix fallback. It replaces every
+  keyed on the lockfile hash with no prefix fallback, as `setup-node` did,
+  so the two saved lockfiles never restore each other. It replaces every
   `cache: npm` on `actions/setup-node`. `actions/cache/save` runs only on
   pushes to `main`, and only on an exact-key miss: `test-typescript` saves the
   TSJS lockfile and `format-docs` saves the `docs/` lockfile. The browser
