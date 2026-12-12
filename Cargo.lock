@@ -4009,8 +4009,7 @@ dependencies = [
 [[package]]
 name = "iab_gpp"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3be2d0191a3376e0176bb3df53b2754c644ead6edd50d9494ee8fa376a70e02"
+source = "git+https://github.com/aleksUIX/iabgpp-rs.git?rev=b781a9d637e399058fbacae2ee2eaa286e31d46d#b781a9d637e399058fbacae2ee2eaa286e31d46d"
 dependencies = [
  "bitstream-io",
  "fnv",
@@ -4029,9 +4028,8 @@ dependencies = [
 
 [[package]]
 name = "iab_gpp_derive"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5acda598b043c6386d20fffe86c600b63c7ca4980ee9a28f7e9aaa15d749747"
+version = "0.2.0"
+source = "git+https://github.com/aleksUIX/iabgpp-rs.git?rev=b781a9d637e399058fbacae2ee2eaa286e31d46d#b781a9d637e399058fbacae2ee2eaa286e31d46d"
 dependencies = [
  "proc-macro2",
  "quote",
