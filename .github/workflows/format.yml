@@ -126,6 +126,7 @@ jobs:
           target: wasm32-wasip1,wasm32-unknown-unknown,aarch64-unknown-linux-gnu
           components: "clippy, rustfmt"
           cache-key: cargo-clippy
+          save-cache: "true"
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.

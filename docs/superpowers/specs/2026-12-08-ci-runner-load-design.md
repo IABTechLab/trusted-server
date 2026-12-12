@@ -176,7 +176,8 @@ every push.
   overlap with it, which for several of them is only partial. rust-cache saves a
   key only if it does
   not exist, so each group has exactly one saver per runner OS and every other
-  member passes `save-cache: "false"`. Saving stays main-only, and
+  member restores only: `setup-rust` defaults to `save-cache: "false"` and
+  each saver passes `"true"`. Saving stays main-only, and
   `setup-rust` passes `cache-on-failure: false` because rust-cache never
   overwrites an exact key, so a failed saver run on `main` would otherwise
   leave a partial cache for the whole group. The groups:

@@ -14,9 +14,9 @@ inputs:
     required: false
     default: ""
   save-cache:
-    description: Set to "false" for restore-only callers.
+    description: Set to "true" in the one job per cache-key and runner OS that saves; every other caller restores only.
     required: false
-    default: "true"
+    default: "false"
 
 runs:
   using: composite

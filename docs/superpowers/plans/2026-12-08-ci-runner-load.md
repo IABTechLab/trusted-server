@@ -153,7 +153,8 @@ concurrency:
       `CARGO_PROFILE_DEV_DEBUG=0` when it is unset; a `line-tables-only`
       override grew the debug-profile cache archives and was removed.
 - [x] Collapse the per-job `cache-key` values to one per compilation group
-      with a single saver each, the rest `save-cache: "false"`. Keys are grouped
+      with a single saver each, which passes `save-cache: "true"`; the
+      action restores only by default. Keys are grouped
       by target directory (`target/debug` or `target/<triple>/...`), profile
       (debug or release) and mode (build and test, or check and clippy). Each
       key has one saver; restore-only jobs reuse what overlaps, which for

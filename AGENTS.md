@@ -389,7 +389,8 @@ jobs only partly match their saver's compiled units. `setup-rust` passes
 `rust-cli` (`test-cli`), `rust-wasip1` (`test-rust`), `rust-release-wasip1`
 (health-startup Fastly), `rust-wasm-unknown` (`test-cloudflare`),
 `rust-release-wasm-unknown` (health-startup Cloudflare), `cargo-spin` and
-`cargo-clippy`; other jobs pass `save-cache: "false"`. Reuse a key instead of
+`cargo-clippy`. Each saver passes `save-cache: "true"`; `setup-rust` restores
+only by default. Reuse a key instead of
 adding a per-job one, and check total cache size before adding any.
 
 Every PR must pass:

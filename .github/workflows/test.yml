@@ -38,6 +38,7 @@ jobs:
           target: wasm32-wasip1
           # Sole saver of rust-wasip1 (debug wasm32-wasip1 test builds).
           cache-key: rust-wasip1
+          save-cache: "true"
 
       # Restore on every run; only main saves, so PR runs cannot add a
       # PR-scoped copy that evicts main's caches.
@@ -179,6 +180,7 @@ jobs:
           components: clippy
           # Sole saver of rust-native (debug native builds and tests on Linux).
           cache-key: rust-native
+          save-cache: "true"
 
       - name: Read pinned Node.js version
         id: node-version
@@ -317,6 +319,7 @@ jobs:
           target: wasm32-wasip1
           components: clippy
           cache-key: cargo-spin
+          save-cache: "true"
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
