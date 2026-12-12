@@ -10,6 +10,7 @@ use crate::consent::allows_eid_persistence;
 use crate::ec::EcContext;
 use crate::ec::consent::ec_consent_granted;
 use crate::ec::eid_types::{Expiry, UnixSeconds};
+use crate::ec::eids::StoredUidPolicy;
 use crate::ec::kv_types::{KvEid, KvEntry, KvUid};
 use crate::ec::registry::PartnerRegistry;
 
@@ -66,12 +67,15 @@ impl MirrorValue {
 /// Builds the mirror from the row as it stands after this navigation.
 ///
 /// Holds live, provider-written UIDs of partners with both
-/// `bidstream_enabled` and `mirror_enabled` while no TCF vendor gating the
-/// source is denied consent, no provider excludes it where GDPR applies for
-/// this visitor, no enabled owner of it or its `SharedID` alias has an active
-/// opt-out in the row and no provider's cookies on this request record an
-/// opt-out for it, in partner config order, as unpadded base64url JSON
-/// `{"v":1,"eids":[...]}`. Every UID carries `exp`: its stated expiry,
+/// `bidstream_enabled` and `mirror_enabled`, in partner config order, as
+/// unpadded base64url JSON `{"v":1,"eids":[...]}`. A source is held while no
+/// TCF vendor gating it is denied consent, no provider excludes it where GDPR
+/// applies for this visitor, no enabled owner of it or its `SharedID` alias
+/// has an active opt-out in the row and no provider's cookies on this request
+/// record an opt-out for it. Each UID must also pass [`StoredUidPolicy`]: its
+/// recorded owner is still configured for the source and that owner's TCF
+/// vendor, if any, has consent. This check does not rely on the row having
+/// been pruned. Every UID carries `exp`: its stated expiry,
 /// capped at the start of `now`'s UTC day plus 30 days, or that cap when it
 /// states none. A source with a UID lifetime of its own uses that lifetime
 /// in place of the 30 days. Every mirrored UID therefore expires within 30
@@ -102,6 +106,7 @@ pub fn build_mirror(
     let Some(row) = row.filter(|row| row.consent.ok && mirror_consent(consent)) else {
         return MirrorCookie::Expire;
     };
+    let policy = StoredUidPolicy::new(partners, consent, now);
     let mut mirror = MirrorBuilder::default();
     // A partner opts in with `mirror_enabled`, and a UID never reaches the
     // page while a TCF vendor gating its source (that of any configured
@@ -110,7 +115,9 @@ pub fn build_mirror(
     // the bidstream (`KvEntry::live_eids`). Nor while any enabled owner of
     // the source has an active opt-out in the row, even when another owner
     // wrote the UID, nor while the provider's cookies on this request record
-    // an opt-out the row may not reflect yet.
+    // an opt-out the row may not reflect yet. A UID also never reaches the
+    // page once its recorded owner is no longer configured for the source or
+    // lacks its own vendor consent.
     for partner in partners.in_config_order().filter(|partner| {
         partner.bidstream_enabled
             && partner.mirror_enabled
@@ -131,7 +138,7 @@ pub fn build_mirror(
             let uids = eid
                 .uids()
                 .iter()
-                .filter(|uid| uid.owner().is_some() && uid.is_live(now))
+                .filter(|uid| uid.owner().is_some() && policy.allows(source, uid))
                 .map(|uid| serde_json::to_string(&uid_json(uid, max_exp)));
             mirror.push_eid(source, eid_header(source, eid), uids);
         }
@@ -379,7 +386,9 @@ mod tests {
             "bidstream_enabled": bidstream, "mirror_enabled": mirror
         }))
         .expect("should build partner");
-        PartnerRegistry::from_config(&[partner]).expect("should build registry")
+        PartnerRegistry::from_config(&[partner])
+            .expect("should build registry")
+            .with_stored_owner("p", &["ids.example.com"], None)
     }
 
     fn uid(id: &str, expiry: Expiry) -> KvUid {
@@ -490,7 +499,9 @@ mod tests {
             "uid_lifetime_days": 365
         }))
         .expect("should build partner");
-        let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let registry = PartnerRegistry::from_config(&[partner])
+            .expect("should build registry")
+            .with_stored_owner("p", &["ids.example.com"], None);
         let day_start = 1_767_225_600;
         let now = UnixSeconds::new(day_start + 13 * 60 * 60);
         let far = now.saturating_add_secs(400 * SECONDS_PER_DAY);
@@ -907,7 +918,9 @@ mod tests {
     fn withholds_uids_while_a_disabled_providers_vendor_lacks_consent() {
         // Arrange: enabled provider `new` (vendor 7) owns the source that
         // disabled provider `old` (vendor 42) claimed, so both vendors gate it.
-        let entry = row(vec![uid("live", Expiry::Never)]);
+        // `new` wrote the UID, so its own vendor consent passes and only the
+        // source's gate on `old`'s vendor can withhold it.
+        let entry = row(vec![owned_uid("live", "new")]);
         let mut ec = crate::test_support::tests::create_test_settings().ec;
         ec.partners = vec![
             serde_json::from_value(json!({
@@ -1162,5 +1175,133 @@ mod tests {
                 .len();
             assert!(kept >= 3, "should keep the fixed UIDs with tail {tail}");
         }
+    }
+
+    fn owned_uid(id: &str, owner: &str) -> KvUid {
+        KvUid::new(
+            UidValue::try_from(id).expect("should build"),
+            AgentType::try_from(1).expect("should build"),
+            None,
+            Some(ProviderId::new(owner)),
+            Expiry::Never,
+        )
+    }
+
+    fn mirrored_ids(cookie: &MirrorCookie) -> Vec<String> {
+        let MirrorCookie::Set(value) = cookie else {
+            panic!("should set the mirror");
+        };
+        decode(value)["eids"]
+            .as_array()
+            .expect("should hold EIDs")
+            .iter()
+            .flat_map(|eid| eid["uids"].as_array().expect("should hold UIDs").clone())
+            .map(|uid| uid["id"].as_str().expect("should hold an id").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn withholds_a_removed_owners_uid_from_an_unpruned_row() {
+        // Arrange: provider `old` was renamed to `new`, and the row still
+        // holds `old`'s UID because no write has pruned it yet.
+        let mut ec = crate::test_support::tests::create_test_settings().ec;
+        ec.partners = vec![
+            serde_json::from_value(json!({
+                "name": "ids", "source_domain": "ids.example.com",
+                "bidstream_enabled": true, "mirror_enabled": true
+            }))
+            .expect("should build partner"),
+        ];
+        ec.identity_providers = vec![
+            serde_json::from_value(json!({
+                "id": "new", "kind": "k", "sources": ["ids.example.com"]
+            }))
+            .expect("should parse provider"),
+        ];
+        let registry = PartnerRegistry::from_ec_with_kinds(&ec, |kind| kind == "k")
+            .expect("should build registry");
+        let entry = row(vec![
+            owned_uid("from-new", "new"),
+            owned_uid("from-old", "old"),
+        ]);
+
+        // Act
+        let mirror = build_mirror(
+            Some(&entry),
+            &context(granting()),
+            &registry,
+            UnixSeconds::new(1000),
+        );
+
+        // Assert
+        assert_eq!(
+            mirrored_ids(&mirror),
+            vec!["from-new".to_owned()],
+            "should mirror only the UID whose owner is still configured"
+        );
+    }
+
+    #[test]
+    fn withholds_a_sharedid_alias_owners_uid_without_its_vendor_consent() {
+        // Arrange: `a` owns `pubcid.org` with no vendor, and disabled `b`
+        // (vendor 42) claims the `sharedid.org` alias. `b`'s UID stored under
+        // `pubcid.org` passes that partner's own vendor gates, so only its
+        // owner's vendor can withhold it.
+        let mut ec = crate::test_support::tests::create_test_settings().ec;
+        ec.partners = ["pubcid.org", "sharedid.org"]
+            .map(|source| {
+                serde_json::from_value(json!({
+                    "name": source, "source_domain": source,
+                    "bidstream_enabled": true, "mirror_enabled": true
+                }))
+                .expect("should build partner")
+            })
+            .to_vec();
+        ec.identity_providers = vec![
+            serde_json::from_value(json!({
+                "id": "a", "kind": "k", "sources": ["pubcid.org"]
+            }))
+            .expect("should parse enabled provider"),
+            serde_json::from_value(json!({
+                "id": "b", "kind": "k", "enabled": false,
+                "tcf_vendor_id": 42, "sources": ["sharedid.org"]
+            }))
+            .expect("should parse disabled provider"),
+        ];
+        let registry = PartnerRegistry::from_ec_with_kinds(&ec, |kind| kind == "k")
+            .expect("should build registry");
+        let mut entry = row(vec![owned_uid("from-a", "a"), owned_uid("from-b", "b")]);
+        let record = entry
+            .ids
+            .remove("ids.example.com")
+            .expect("should hold the fixture UIDs");
+        entry.ids.insert("pubcid.org".to_owned(), record);
+        let now = UnixSeconds::new(1000);
+
+        // Act
+        let denied = build_mirror(
+            Some(&entry),
+            &context(consent_granting_vendors(Vec::new())),
+            &registry,
+            now,
+        );
+        let granted = build_mirror(
+            Some(&entry),
+            &context(consent_granting_vendors(vec![42])),
+            &registry,
+            now,
+        );
+
+        // Assert
+        assert_eq!(
+            mirrored_ids(&denied),
+            vec!["from-a".to_owned()],
+            "should withhold the alias owner's UID while its vendor lacks consent"
+        );
+        assert_eq!(
+            mirrored_ids(&granted),
+            vec!["from-a".to_owned(), "from-b".to_owned()],
+            "should mirror the alias owner's UID once its vendor has consent"
+        );
     }
 }

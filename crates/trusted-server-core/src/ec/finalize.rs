@@ -1004,6 +1004,7 @@ mod tests {
     };
     use crate::ec::kv_types::KvPartnerId;
     use crate::ec::kv_types::{KvEid, KvUid};
+    use crate::ec::mirror::MirrorValue;
     use crate::ec::page_load::NavigationPermit;
     use crate::ec::sharedid::SharedIdStorage;
     use crate::error::TrustedServerError;
@@ -3182,7 +3183,8 @@ mod tests {
         CookieOptedOut,
     }
 
-    /// Runs a mirror request with the source withheld as `gate` says.
+    /// Runs a mirror request with the source withheld as `gate` says, with a
+    /// request time only on a navigation, as production reads it.
     async fn run_mirror_request_with_owner(
         lookups: LookupResults,
         mirror: Option<&str>,
@@ -3190,7 +3192,8 @@ mod tests {
         navigation: bool,
         gate: MirrorGate,
     ) -> Response<EdgeBody> {
-        run_mirror_request_at(lookups, mirror, kv_read_failed, navigation, gate, NOW)
+        let now = if navigation { NOW } else { None };
+        run_mirror_request_at(lookups, mirror, kv_read_failed, navigation, gate, now)
             .await
             .0
     }
@@ -3228,33 +3231,51 @@ mod tests {
         let mut ec_context = returning_user_context(&ec_id, snapshot, navigation);
         ec_context.set_mirror_cookie_for_test(mirror);
         ec_context.set_lookup_results(lookups);
-        let mut partner = make_partner("ids.example.com");
-        partner.mirror_enabled = true;
-        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
         let owner_vendor = match gate {
-            MirrorGate::Open => None,
-            MirrorGate::VendorDenied => {
-                *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
-                NonZeroU16::new(9999)
-            }
-            MirrorGate::RegionExcluded => {
-                *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
-                assert!(
-                    registry.exclude_where_gdpr_applies("ids.example.com"),
-                    "should exclude the source"
-                );
-                None
-            }
+            MirrorGate::Open | MirrorGate::RegionExcluded => None,
+            MirrorGate::VendorDenied => NonZeroU16::new(9999),
             MirrorGate::CookieOptedOut => {
                 ec_context.set_cookie_opted_out_sources(vec!["ids.example.com".to_owned()]);
                 None
             }
         };
-        registry.mark_provider_owned(
-            "ids.example.com",
-            crate::ec::eid_types::ProviderId::new("example-provider"),
-            owner_vendor,
-        );
+        if matches!(gate, MirrorGate::VendorDenied | MirrorGate::RegionExcluded) {
+            *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
+        }
+        // `example-provider` owns `ids.example.com`. `pull.example.com` runs
+        // pull sync, so the registry configures its generated
+        // `pull-sync:pull.example.com` owner as it does in production.
+        // Startup rejects a provider source that a pull-sync partner also
+        // claims, so the two stay on separate partners.
+        let mut partner = make_partner("ids.example.com");
+        partner.mirror_enabled = true;
+        let mut pull_partner = make_partner("pull.example.com");
+        pull_partner.mirror_enabled = true;
+        pull_partner.pull_sync_enabled = true;
+        pull_partner.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+        pull_partner.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
+        pull_partner.ts_pull_token = Some(Redacted::new(
+            "example-pull-token-32-bytes-minimum".to_owned(),
+        ));
+        let mut ec = settings.ec.clone();
+        ec.partners = vec![partner, pull_partner];
+        ec.identity_providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "example-provider",
+                "kind": "example",
+                "sources": ["ids.example.com"],
+                "tcf_vendor_id": owner_vendor
+            }))
+            .expect("should parse the provider"),
+        ];
+        let mut registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        if matches!(gate, MirrorGate::RegionExcluded) {
+            assert!(
+                registry.exclude_where_gdpr_applies("ids.example.com"),
+                "should exclude the source"
+            );
+        }
         let mut response = empty_response();
 
         let decision = ec_finalize_response(
@@ -3292,16 +3313,22 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn pull_sync_result_is_mirrored_with_its_owner() {
         let response = run_mirror_navigation(
-            provider_found_by("ids.example.com", "pull-sync:ids.example.com"),
+            provider_found_by("pull.example.com", "pull-sync:pull.example.com"),
             None,
             false,
         )
         .await;
 
+        let cookies = mirror_cookies(&response);
         assert_eq!(
-            mirror_cookies(&response).len(),
+            cookies.len(),
             1,
             "should mirror a provider-owned pull-sync UID"
+        );
+        assert_eq!(
+            mirror_sources(mirror_value(&cookies[0])),
+            Some(vec!["pull.example.com".to_owned()]),
+            "should mirror the UID under the pull-sync partner's source"
         );
     }
 
@@ -4159,6 +4186,9 @@ mod tests {
             crate::ec::eid_types::ProviderId::new("example-provider"),
             NonZeroU16::new(9999),
         );
+        let registry = registry
+            .with_stored_owner("example-provider", &["a.example.com"], Some(1111))
+            .with_stored_owner("example-provider", &["b.example.com"], Some(9999));
         let mut response = empty_response();
 
         ec_finalize_response(
@@ -4169,7 +4199,7 @@ mod tests {
             &FinalizeRequest {
                 eids_cookie: None,
                 sharedid: &SharedIdRequest::default(),
-                now: NOW,
+                now: if navigation { NOW } else { None },
             },
             &mut response,
         )
@@ -4369,6 +4399,166 @@ mod tests {
         assert!(
             mirror_cookies(&response).is_empty(),
             "should neither set nor expire the mirror outside a navigation"
+        );
+    }
+
+    /// A row holding an `example-provider` UID and an `old-provider` UID.
+    fn removed_owner_row(settings: &Settings) -> KvEntry {
+        let uid = |id: &str, owner: &str| {
+            KvUid::new(
+                UidValue::try_from(id).expect("should build uid"),
+                AgentType::try_from(1).expect("should build atype"),
+                None,
+                Some(ProviderId::new(owner)),
+                Expiry::At(UnixSeconds::new(NOW_SECS + 10 * 24 * 60 * 60)),
+            )
+        };
+        let mut entry = KvEntry::new(
+            &granting_consent(),
+            None,
+            NOW_SECS,
+            &settings.publisher.domain,
+        );
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(
+                    EidFields::default(),
+                    vec![
+                        uid("kept-uid", "example-provider"),
+                        uid("removed-uid", "old-provider"),
+                    ],
+                )],
+                UnixSeconds::new(NOW_SECS),
+            )
+            .expect("should keep the live UIDs"),
+        );
+        entry
+    }
+
+    /// The mirrored partner's registry, with disabled `old-provider` still
+    /// configured or already removed.
+    fn removed_owner_registry(old_provider_configured: bool) -> PartnerRegistry {
+        let mut ec = create_test_settings().ec;
+        let mut partner = make_partner("ids.example.com");
+        partner.mirror_enabled = true;
+        ec.partners = vec![partner];
+        ec.identity_providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "example-provider",
+                "kind": "example",
+                "sources": ["ids.example.com"]
+            }))
+            .expect("should parse the enabled provider"),
+        ];
+        if old_provider_configured {
+            ec.identity_providers.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "old-provider",
+                    "kind": "example",
+                    "enabled": false,
+                    "sources": ["ids.example.com"]
+                }))
+                .expect("should parse the disabled provider"),
+            );
+        }
+        PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry")
+    }
+
+    /// Finalizes a request carrying the mirror `carried`, with a request
+    /// time only on a navigation, as production reads it.
+    async fn finalize_with_carried_mirror(
+        graph: &KvIdentityGraph,
+        ec_id: &str,
+        registry: &PartnerRegistry,
+        carried: &str,
+        navigation: bool,
+    ) -> (Response<EdgeBody>, Option<MirrorCookie>) {
+        let settings = create_test_settings();
+        let mut ec_context =
+            returning_user_context(ec_id, graph.load_snapshot(ec_id).await, navigation);
+        ec_context.set_mirror_cookie_for_test(Some(carried));
+        let mut response = empty_response();
+        let decision = ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(graph),
+            registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: if navigation { NOW } else { None },
+            },
+            &mut response,
+        )
+        .await;
+        (response, decision)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn carried_mirror_keeps_a_removed_owners_uid_until_a_navigation_rebuilds_it() {
+        // Arrange: a navigation mirrored both UIDs while `old-provider` was
+        // configured, then the operator removed it. A carried mirror holds
+        // no owners, so off a navigation nothing can tell that one of its
+        // UIDs lost its owner. The graph applies no provider policy, so the
+        // row still holds that UID and only the mirror's own per-UID check
+        // can leave it out of the rebuilt value.
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("mirr01");
+        let graph = KvIdentityGraph::in_memory("mirror_store");
+        let row = removed_owner_row(&settings);
+        graph
+            .create(&ec_id, &row)
+            .await
+            .expect("should seed the row");
+        let MirrorCookie::Set(carried) = build_mirror(
+            Some(&row),
+            &returning_user_context(&ec_id, EcKvSnapshot::NotRead, true),
+            &removed_owner_registry(true),
+            UnixSeconds::new(NOW_SECS),
+        ) else {
+            panic!("should mirror both UIDs while both owners are configured");
+        };
+        let registry = removed_owner_registry(false);
+
+        // Act
+        let (subresource, untouched) =
+            finalize_with_carried_mirror(&graph, &ec_id, &registry, carried.as_str(), false).await;
+        let (navigation, rebuilt) =
+            finalize_with_carried_mirror(&graph, &ec_id, &registry, carried.as_str(), true).await;
+
+        // Assert
+        let ids = |value: &MirrorValue| {
+            let json: serde_json::Value =
+                serde_json::from_str(value.json()).expect("should parse the mirror");
+            json["eids"][0]["uids"]
+                .as_array()
+                .expect("should hold UIDs")
+                .iter()
+                .map(|uid| uid["id"].as_str().expect("should hold an id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&carried),
+            vec!["kept-uid".to_owned(), "removed-uid".to_owned()],
+            "should carry the removed owner's UID from before the removal"
+        );
+        assert!(
+            untouched.is_none() && mirror_cookies(&subresource).is_empty(),
+            "should leave the carried mirror untouched off a navigation"
+        );
+        let Some(MirrorCookie::Set(value)) = rebuilt else {
+            panic!("should rebuild the mirror on the navigation");
+        };
+        assert_eq!(
+            ids(&value),
+            vec!["kept-uid".to_owned()],
+            "should rebuild the mirror without the removed owner's UID"
+        );
+        assert_eq!(
+            mirror_cookies(&navigation).len(),
+            1,
+            "should replace the carried mirror on the navigation"
         );
     }
 

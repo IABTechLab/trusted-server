@@ -396,6 +396,11 @@ mod tests {
     use std::num::NonZeroU32;
 
     use std::num::NonZeroU16;
+    use trusted_server_core::consent::ConsentContext;
+    use trusted_server_core::ec::eid_types::{
+        AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue, UnixSeconds,
+    };
+    use trusted_server_core::ec::kv_types::{KvEid, KvEntry, KvPartnerId, KvUid};
     use trusted_server_core::ec::provider::validate_enabled_configs;
     use trusted_server_core::ec::provider_defaults::{KindDefaults, defaults_for};
     use trusted_server_core::settings::IdentityProviderConfig;
@@ -1020,6 +1025,79 @@ mod tests {
         assert!(
             !after_response.is_empty(),
             "should run pull sync after the response"
+        );
+    }
+
+    /// Whether `registry` serves a UID that `owner` stored for `source`.
+    fn serves_owned_uid(registry: &PartnerRegistry, owner: &str, source: &SourceDomain) -> bool {
+        let now = UnixSeconds::new(1_000);
+        let uid = KvUid::new(
+            UidValue::try_from("pulled-uid").expect("should build uid"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new(owner)),
+            Expiry::At(UnixSeconds::new(2_000)),
+        );
+        let record = KvPartnerId::from_eids(vec![KvEid::new(EidFields::default(), vec![uid])], now)
+            .expect("should keep the live UID");
+        let consent = ConsentContext::default();
+        let mut entry = KvEntry::new(&consent, None, now.get(), "www.example.com");
+        entry.ids.insert(source.as_str().to_owned(), record);
+        entry.live_eids(registry, &consent, now).next().is_some()
+    }
+
+    #[test]
+    fn partner_registry_configures_the_owner_each_pull_sync_provider_records() {
+        // Arrange: pull sync records its provider ID, which keeps the
+        // partner's mixed-case spelling, as the owner of every UID it stores
+        // under the normalized source. Loading the settings validates them.
+        let settings = settings_with(
+            r#"
+            [[ec.partners]]
+            name = "Pull partner"
+            source_domain = "Partner.Example.COM"
+            bidstream_enabled = true
+            pull_sync_enabled = true
+            pull_sync_url = "https://sync.example.com/pull"
+            pull_sync_allowed_domains = ["sync.example.com"]
+            ts_pull_token = "example-pull-token-32-bytes-minimum"
+            "#,
+        );
+        let registry = partner_registry(&settings.ec).expect("should build partners");
+
+        // Act
+        let providers = pull_sync_providers(&settings.ec).collect::<Vec<_>>();
+        let coordinator = build_after_response_coordinator(
+            &settings,
+            Arc::new(partner_registry(&settings.ec).expect("should build partners")),
+        )
+        .expect("should build the pull-sync provider");
+
+        // Assert
+        assert!(
+            coordinator.is_some_and(|coordinator| !coordinator.is_empty()),
+            "should run the mixed-case partner's pull sync after the response"
+        );
+        assert_eq!(providers.len(), 1, "should build one pull-sync provider");
+        for provider in &providers {
+            let [source] = provider.sources.as_slice() else {
+                panic!("should claim exactly one source");
+            };
+            let source = SourceDomain::try_from(source.as_str()).expect("should parse source");
+            assert!(
+                serves_owned_uid(&registry, &provider.id, &source),
+                "should configure `{}` as an owner of `{source}`",
+                provider.id
+            );
+        }
+        let other = SourceDomain::try_from("partner.example.com").expect("should parse source");
+        assert!(
+            !serves_owned_uid(
+                &registry,
+                &pull_sync_provider_id("other.example.com"),
+                &other
+            ),
+            "should withhold a UID whose owner the registry does not configure"
         );
     }
 
