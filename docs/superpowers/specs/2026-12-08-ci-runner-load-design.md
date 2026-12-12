@@ -165,11 +165,11 @@ every push.
   lockfile is never saved because `integration-tests.yml` is PR-only, so
   those jobs restore the TSJS key once, through the shared integration setup
   action, and download browser packages.
-- **Rust: fewer, smaller caches.** `setup-rust` sets
-  `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
-  `line-tables-only`, which keeps file and line in backtraces but shrinks
-  target directories and speeds linking; release and bench profiles are
-  untouched. The per-job `cache-key` values collapse to one per compilation
+- **Rust: fewer caches.** Dev and test builds keep no debuginfo:
+  `setup-rust-toolchain` exports `CARGO_PROFILE_DEV_DEBUG=0` when the
+  variable is unset, and the workspace defines no dev or test profile.
+  `line-tables-only` was tried and dropped because it grew the debug-profile
+  cache archives by 14 to 23%. The per-job `cache-key` values collapse to one per compilation
   group, keyed by target directory (`target/debug` or `target/<triple>/...`),
   profile (debug or release) and mode (build and test, or check and clippy).
   Each key has one saver; restore-only jobs reuse whatever compiled units
@@ -231,7 +231,6 @@ tool-install caches are visible on the PR itself.
 | Repository script checks     | Seven jobs                | One job, seven steps                      | Every check runs and reports even after another fails                             | Step list in the draft run                                     |
 | npm dependency cache         | `cache: npm` saves per PR | Restore on every run, save on `main` only | Same `npm ci` steps, run after the restore                                        | Restore step precedes every `npm ci`; no PR cache saved        |
 | Rust cache keys              | About 17 per-job keys     | One key per target dir, profile and mode  | Same builds and tests; `cache-save-if` stays main-only; `cache-on-failure: false` | `grep cache-key` over workflows and actions; one saver per key |
-| Dev and test debuginfo       | Full debuginfo            | `line-tables-only`                        | Backtraces keep file and line; release profile unchanged                          | No test reads DWARF; release profile not touched               |
 | Viceroy and `worker-build`   | Built on every run        | Restored by version key                   | Same pinned versions installed on a miss                                          | Install steps run only on cache miss                           |
 
 ## Expected effect

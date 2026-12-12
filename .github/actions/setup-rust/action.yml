@@ -34,15 +34,6 @@ runs:
       shell: bash
       run: if command -v rustup >/dev/null; then rustup toolchain uninstall stable && rustup default none; fi
 
-    - name: Reduce dev and test debuginfo
-      # Line tables keep file and line in backtraces but shrink target dirs and
-      # speed linking. Set before the toolchain step because rust-cache hashes
-      # CARGO_* env into its key. Release and bench profiles are untouched.
-      shell: bash
-      run: |
-        echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
-        echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
-
     - name: Set up Rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@v1
       with:

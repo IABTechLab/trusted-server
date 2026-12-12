@@ -149,9 +149,9 @@ concurrency:
       with it, restoring before each `npm ci`. Save with
       `actions/cache/save` only on pushes to `main` after an exact-key miss,
       in `test-typescript` (TSJS lockfile) and `format-docs` (docs lockfile).
-- [x] Set `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
-      `line-tables-only` in `setup-rust` before the toolchain step, and grep
-      for anything that depends on full debuginfo.
+- [x] Keep dev and test debuginfo off. `setup-rust-toolchain` already exports
+      `CARGO_PROFILE_DEV_DEBUG=0` when it is unset; a `line-tables-only`
+      override grew the debug-profile cache archives and was removed.
 - [x] Collapse the per-job `cache-key` values to one per compilation group
       with a single saver each, the rest `save-cache: "false"`. Keys are grouped
       by target directory (`target/debug` or `target/<triple>/...`), profile
