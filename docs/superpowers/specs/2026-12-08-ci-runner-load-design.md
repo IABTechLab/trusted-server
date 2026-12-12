@@ -94,9 +94,11 @@ anything. A re-run that a later push supersedes runs to completion.
   into the Linux `test-cli` job, which already compiles the CLI. The Axum job
   currently recompiles the CLI for it. That run is the only Linux coverage of
   the browser fixtures, so it moves rather than being removed. On Linux the
-  plain CLI tests stay a separate step, and the browser fixtures run last as
-  `scripts/test-cli.sh --browser-only` under `!cancelled()`, so a Chrome-only
-  failure cannot skip the job's other checks. The macOS job is unchanged.
+  plain CLI tests stay a separate step, and the browser fixtures run right
+  after it as `scripts/test-cli.sh --browser-only`, reusing its build before
+  the release-env steps make core's build script rebuild. The later Linux
+  checks run under `!cancelled()`, so a Chrome-only failure cannot skip them.
+  The macOS job is unchanged.
 - Run the HTML processor benchmark smoke test in the test profile
   (`cargo test --bench html_processor_bench`). Today it builds an optimised
   profile for 1 minute 14 seconds just to run each benchmark once. The same

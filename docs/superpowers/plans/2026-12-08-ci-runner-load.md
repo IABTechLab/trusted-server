@@ -54,12 +54,13 @@ concurrency:
 
 ### Task 2: Move the Linux browser-fixture run into the Linux CLI job
 
-- [x] In `test-cli`, add a last Linux step `cargo test (browser fixtures)`
-      that runs `./scripts/test-cli.sh --browser-only` under `!cancelled()`:
-      the four ignored browser filters with their zero-match guard, without
-      repeating the plain CLI tests. Keep the existing Linux plain
-      `cargo test` step, so a Chrome-only failure cannot skip the release
-      facts, branch-source refusal and real NSS checks.
+- [x] In `test-cli`, add a Linux step `cargo test (browser fixtures)` right
+      after the plain `cargo test` step, so it reuses that build, that runs
+      `./scripts/test-cli.sh --browser-only` under `!cancelled()`: the four
+      ignored browser filters with their zero-match guard, without repeating
+      the plain CLI tests. Run the later Linux steps under `!cancelled()` too,
+      so a Chrome-only failure cannot skip the release facts, branch-source
+      refusal and real NSS checks.
 - [x] Remove `Run host-target CLI tests` from `test-axum`.
 - [x] Confirm Chrome is available to the Linux job as it is today in
       `test-axum`, which installs nothing. If the run shows otherwise, add

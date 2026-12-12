@@ -442,11 +442,21 @@ jobs:
         run: |
           cargo test --manifest-path crates/trusted-server-cli/Cargo.toml --target "$(rustc -vV | sed -n 's/host: //p')"
 
+      # The ignored browser fixtures, with their zero-match guard; the plain CLI
+      # tests already ran above. Linux uses the runner image's Chrome; this is
+      # the only Linux run of the browser fixtures. Running here reuses the
+      # plain step's build, before the release-env steps below make core's
+      # build script rebuild it. Every later Linux step runs under
+      # `!cancelled()`, so a Chrome-only failure cannot skip them.
+      - name: cargo test (browser fixtures)
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
+        run: ./scripts/test-cli.sh --browser-only
+
       # Release builds take their facts from these inputs; check that the
       # actual CLI binary embeds them unchanged. The fictional commit differs
       # from the checkout, so a fallback to local git cannot pass.
       - name: cargo test (release build facts)
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
         env:
           TRUSTED_SERVER__RELEASE_BUILD: "1"
           TRUSTED_SERVER__GIT_VERSION: abcdef0123456789abcdef0123456789abcdef01
@@ -456,7 +466,7 @@ jobs:
       # A valid commit also passes when the release gate is bypassed, so check
       # that core's build script refuses a branch name in release mode.
       - name: cargo check (release build refuses a branch source)
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
         env:
           TRUSTED_SERVER__RELEASE_BUILD: "1"
           TRUSTED_SERVER__GIT_VERSION: main
@@ -477,11 +487,11 @@ jobs:
           CHROME: ${{ steps.setup-chrome.outputs.chrome-path }}
 
       - name: Install tools for real NSS trust tests
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
         run: sudo apt-get update && sudo apt-get install --yes libnss3-tools openssl
 
       - name: cargo test (real NSS trust)
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -494,15 +504,6 @@ jobs:
           fi
           cargo test --manifest-path crates/trusted-server-cli/Cargo.toml --target "$TARGET" \
             --test proxy_trust_linux -- --ignored
-
-      # The ignored browser fixtures, with their zero-match guard; the plain CLI
-      # tests already ran above. Linux uses the runner image's Chrome; this is
-      # the only Linux run of the browser fixtures. It runs last and even after
-      # an earlier failure, so a Chrome-only failure cannot skip the other
-      # checks and they cannot hide its result.
-      - name: cargo test (browser fixtures)
-        if: ${{ runner.os == 'Linux' && !cancelled() }}
-        run: ./scripts/test-cli.sh --browser-only
 
   lint-domains:
     # Server-side counterpart to the `ts dev install-hooks` pre-commit hook,
