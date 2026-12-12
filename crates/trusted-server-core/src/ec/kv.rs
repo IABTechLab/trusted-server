@@ -10,6 +10,7 @@
 //! (organic request paths) or propagate them (sync endpoints). See the
 //! per-operation error handling policy in the spec §7.5.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::num::NonZeroU8;
 use std::sync::Arc;
@@ -121,6 +122,9 @@ impl PartnerIdUpdate {
 #[derive(Clone)]
 pub struct KvIdentityGraph {
     store: Arc<dyn EcKvStore>,
+    /// Registry whose provider policy every read and write applies
+    /// ([`KvEntry::apply_provider_policy`]).
+    registry: Option<Arc<PartnerRegistry>>,
 }
 
 impl fmt::Debug for KvIdentityGraph {
@@ -148,7 +152,54 @@ impl KvIdentityGraph {
     pub fn new(store: impl EcKvStore + 'static) -> Self {
         Self {
             store: Arc::new(store),
+            registry: None,
         }
+    }
+
+    /// Applies `registry`'s provider policy to every row this graph reads
+    /// and writes ([`KvEntry::apply_provider_policy`]).
+    ///
+    /// A runtime graph shares the registry its coordinators and egress use,
+    /// so the policy has one source.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let graph = KvIdentityGraph::new(store).with_registry(Arc::clone(&partners));
+    /// ```
+    #[must_use]
+    pub fn with_registry(mut self, registry: Arc<PartnerRegistry>) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    fn apply_provider_policy(&self, entry: &mut KvEntry) {
+        if let Some(registry) = &self.registry {
+            entry.apply_provider_policy(registry);
+        }
+    }
+
+    fn entry_for_write<'a>(&self, entry: &'a KvEntry) -> Cow<'a, KvEntry> {
+        let Some(registry) = &self.registry else {
+            return Cow::Borrowed(entry);
+        };
+        let mut entry = entry.clone();
+        entry.apply_provider_policy(registry);
+        Cow::Owned(entry)
+    }
+
+    fn serialize_configured_entry(
+        &self,
+        entry: &KvEntry,
+    ) -> Result<(String, String), Report<TrustedServerError>> {
+        Self::serialize_entry(&self.entry_for_write(entry), self.store_name())
+    }
+
+    fn serialize_configured_entry_unless_full(
+        &self,
+        entry: &KvEntry,
+    ) -> Result<SerializedEntry, Report<TrustedServerError>> {
+        Self::serialize_entry_unless_full(&self.entry_for_write(entry), self.store_name())
     }
 
     /// Creates an identity graph over a store that other graphs share.
@@ -157,7 +208,10 @@ impl KvIdentityGraph {
     /// request a graph over it.
     #[must_use]
     pub fn from_shared(store: Arc<dyn EcKvStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            registry: None,
+        }
     }
 
     /// Returns the configured store name.
@@ -268,7 +322,7 @@ impl KvIdentityGraph {
             return Ok(None);
         };
 
-        let entry = Self::deserialize_entry(self.store_name(), ec_id, &lookup.body)?;
+        let entry = self.read_entry(ec_id, &lookup.body)?;
         Ok(Some((entry, lookup.generation)))
     }
 
@@ -303,20 +357,31 @@ impl KvIdentityGraph {
 
     /// Builds the snapshot of `ec_id` from a raw `lookup`, or a missing one.
     fn snapshot_of(
-        store_name: &str,
+        &self,
         ec_id: &str,
         lookup: Option<&EcKvLookup>,
     ) -> Result<EcKvSnapshot, Report<TrustedServerError>> {
         Ok(match lookup {
             Some(lookup) => EcKvSnapshot::Present {
                 ec_id: ec_id.to_owned(),
-                entry: Box::new(Self::deserialize_entry(store_name, ec_id, &lookup.body)?),
+                entry: Box::new(self.read_entry(ec_id, &lookup.body)?),
                 generation: Some(lookup.generation),
             },
             None => EcKvSnapshot::Missing {
                 ec_id: ec_id.to_owned(),
             },
         })
+    }
+
+    /// Deserializes a stored body and applies the provider policy.
+    fn read_entry(
+        &self,
+        ec_id: &str,
+        body_bytes: &[u8],
+    ) -> Result<KvEntry, Report<TrustedServerError>> {
+        let mut entry = Self::deserialize_entry(self.store_name(), ec_id, body_bytes)?;
+        self.apply_provider_policy(&mut entry);
+        Ok(entry)
     }
 
     fn deserialize_entry(
@@ -393,7 +458,7 @@ impl KvIdentityGraph {
         ec_id: &str,
         entry: &KvEntry,
     ) -> Result<(), Report<TrustedServerError>> {
-        let (body, meta_str) = Self::serialize_entry(entry, self.store_name())?;
+        let (body, meta_str) = self.serialize_configured_entry(entry)?;
         match self
             .write_entry(ec_id, &body, &meta_str, ENTRY_TTL, EcKvWriteMode::Add)
             .await?
@@ -453,6 +518,8 @@ impl KvIdentityGraph {
                 (entry, EcKvWriteMode::IfGenerationMatch(expected.get()))
             }
         };
+        let mut entry = entry;
+        self.apply_provider_policy(&mut entry);
         self.write_row(ec_id, &entry, ENTRY_TTL, mode).await?;
         Ok(entry)
     }
@@ -548,10 +615,9 @@ impl KvIdentityGraph {
         mut plan: impl FnMut(&EcKvSnapshot) -> Result<KvEntry, S>,
     ) -> AfterResponseCommit<S> {
         permit.spend();
-        let store_name = self.store_name();
         let mut declined = None;
         let mut plan_row = |lookup: Option<&EcKvLookup>| -> Option<EcKvReplacement> {
-            let snapshot = match Self::snapshot_of(store_name, ec_id, lookup) {
+            let snapshot = match self.snapshot_of(ec_id, lookup) {
                 Ok(snapshot) => snapshot,
                 Err(report) => {
                     declined = Some(AfterResponseRejection::StoreFailed(report));
@@ -565,7 +631,7 @@ impl KvIdentityGraph {
                     return None;
                 }
             };
-            match Self::serialize_entry(&entry, store_name) {
+            match self.serialize_configured_entry(&entry) {
                 Ok((body, metadata)) => Some(EcKvReplacement {
                     body,
                     metadata,
@@ -708,8 +774,9 @@ impl KvIdentityGraph {
         ttl: Duration,
         mode: EcKvWriteMode,
     ) -> Result<(), Report<KvWriteError>> {
-        let (body, metadata) =
-            Self::serialize_entry(entry, self.store_name()).change_context(KvWriteError::Store)?;
+        let (body, metadata) = self
+            .serialize_configured_entry(entry)
+            .change_context(KvWriteError::Store)?;
         let outcome = self
             .write_entry(ec_id, &body, &metadata, ttl, mode)
             .await
@@ -745,7 +812,7 @@ impl KvIdentityGraph {
         entry: &KvEntry,
     ) -> Result<(), Report<TrustedServerError>> {
         // Serialize once and reuse across the fast path and CAS loop.
-        let (body, meta_str) = Self::serialize_entry(entry, self.store_name())?;
+        let (body, meta_str) = self.serialize_configured_entry(entry)?;
 
         // Try create first — fast path for new entries.
         if self
@@ -883,7 +950,7 @@ impl KvIdentityGraph {
                 super::kv_types::KvPartnerId::single(uid.to_owned()),
             );
 
-            let (body, meta_str) = Self::serialize_entry(&entry, self.store_name())?;
+            let (body, meta_str) = self.serialize_configured_entry(&entry)?;
 
             match self
                 .write_entry(
@@ -956,13 +1023,13 @@ impl KvIdentityGraph {
                 super::kv_types::KvPartnerId::single(uid.to_owned()),
             );
 
-            let mut serialized = Self::serialize_entry_unless_full(&entry, self.store_name())?;
+            let mut serialized = self.serialize_configured_entry_unless_full(&entry)?;
             // Retry memory yields to every partner ID, as in the write
             // planner, so a row is full only when the ID does not fit
             // without it.
             if matches!(serialized, SerializedEntry::TooLarge(_)) && !entry.retry_after.is_empty() {
                 set_aside_retry_after(&mut entry);
-                serialized = Self::serialize_entry_unless_full(&entry, self.store_name())?;
+                serialized = self.serialize_configured_entry_unless_full(&entry)?;
             }
             let (body, meta_str) = match serialized {
                 SerializedEntry::Fits { body, meta } => (body, meta),
@@ -1231,7 +1298,7 @@ impl KvIdentityGraph {
         ec_id: &str,
     ) -> Result<KvEntry, Report<TrustedServerError>> {
         let entry = KvEntry::tombstone(current_timestamp());
-        let (body, meta_str) = Self::serialize_entry(&entry, self.store_name())?;
+        let (body, meta_str) = self.serialize_configured_entry(&entry)?;
 
         self.write_entry(
             ec_id,
@@ -1322,7 +1389,7 @@ impl KvIdentityGraph {
             };
 
             let tombstone = KvEntry::tombstone(current_timestamp());
-            let Ok((body, meta_str)) = Self::serialize_entry(&tombstone, self.store_name()) else {
+            let Ok((body, meta_str)) = self.serialize_configured_entry(&tombstone) else {
                 return EcKvSnapshot::Failed {
                     ec_id: ec_id.to_owned(),
                 };
@@ -1520,20 +1587,19 @@ impl KvIdentityGraph {
         network.cluster_size = Some(cluster_size);
         updated_entry.network = Some(network);
 
-        let (body, meta_str) =
-            match Self::serialize_entry_unless_full(&updated_entry, self.store_name())? {
-                SerializedEntry::Fits { body, meta } => (body, meta),
-                SerializedEntry::TooLarge(bytes) => {
-                    // The computed value is still valid; only the cache write
-                    // is skipped.
-                    log::warn!(
-                        "evaluate_cluster: row for '{}' would be {bytes} bytes \
+        let (body, meta_str) = match self.serialize_configured_entry_unless_full(&updated_entry)? {
+            SerializedEntry::Fits { body, meta } => (body, meta),
+            SerializedEntry::TooLarge(bytes) => {
+                // The computed value is still valid; only the cache write
+                // is skipped.
+                log::warn!(
+                    "evaluate_cluster: row for '{}' would be {bytes} bytes \
                          (limit {MAX_ENTRY_BYTES}); cluster_size not stored",
-                        log_id(ec_id)
-                    );
-                    return Ok(Some(cluster_size));
-                }
-            };
+                    log_id(ec_id)
+                );
+                return Ok(Some(cluster_size));
+            }
+        };
 
         match self
             .write_entry(
@@ -4360,5 +4426,226 @@ mod tests {
             ],
             "should write only the root tombstone and its completion marker"
         );
+    }
+
+    fn orphan_provider_row() -> KvEntry {
+        let mut row = serde_json::to_value(KvEntry::minimal("ids.example.com", "orphan-uid", 1000))
+            .expect("should encode row");
+        row["ids"]["ids.example.com"]["eids"] = serde_json::json!([{"uids": [
+            {"id": "orphan-uid", "atype": 1, "owner": "removed-provider"}
+        ]}]);
+        serde_json::from_value(row).expect("should build orphan row")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn configured_page_commit_returns_the_same_pruned_row_it_writes() {
+        // Arrange: no provider owns the row's UID.
+        let graph = KvIdentityGraph::in_memory("configured-create")
+            .with_registry(Arc::new(PartnerRegistry::empty()));
+        let permit = crate::ec::page_load::NavigationPermit::for_test()
+            .confirm(http::StatusCode::OK)
+            .expect("should allow write");
+
+        // Act
+        let returned = graph
+            .commit_page_load(
+                permit,
+                "example-ec",
+                RowChange::Create(orphan_provider_row()),
+            )
+            .await
+            .expect("should commit page row");
+
+        // Assert
+        let (persisted, _) = graph
+            .get("example-ec")
+            .await
+            .expect("should read")
+            .expect("should have row");
+        assert_eq!(
+            returned, persisted,
+            "should return the exact sanitized row persisted by the commit"
+        );
+        assert!(
+            !returned.ids.contains_key("ids.example.com"),
+            "should prune the orphan alias in the returned row too"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_graph_writer_prunes_unconfigured_provider_uids() {
+        for operation in [
+            "create", "revive", "upsert", "batch", "cluster", "page", "after",
+        ] {
+            // Arrange: no provider owns the row's UID.
+            let ec_id = format!("{}.ABC123", "a".repeat(64));
+            let raw_graph = KvIdentityGraph::in_memory(operation);
+            let row = orphan_provider_row();
+            let graph = raw_graph
+                .clone()
+                .with_registry(Arc::new(PartnerRegistry::empty()));
+
+            // Act: write the row through `operation`, seeding a legacy row
+            // first for writers that update one.
+            if operation == "create" {
+                graph.create(&ec_id, &row).await.expect("should create");
+            } else if operation == "revive" {
+                graph
+                    .create_or_revive(&ec_id, &row)
+                    .await
+                    .expect("should create or revive");
+            } else {
+                raw_graph
+                    .create(&ec_id, &row)
+                    .await
+                    .expect("should seed the legacy row");
+                let snapshot = raw_graph.load_snapshot(&ec_id).await;
+                match operation {
+                    "upsert" => graph
+                        .upsert_partner_id(&ec_id, "browser.example.com", "browser-uid")
+                        .await
+                        .expect("should upsert"),
+                    "batch" => {
+                        graph
+                            .upsert_partner_id_if_exists(
+                                &ec_id,
+                                "browser.example.com",
+                                "browser-uid",
+                            )
+                            .await
+                            .expect("should batch upsert");
+                    }
+                    "cluster" => {
+                        graph
+                            .evaluate_cluster(&ec_id, &row, 1)
+                            .await
+                            .expect("should cache cluster size");
+                    }
+                    "page" => {
+                        let permit = crate::ec::page_load::NavigationPermit::for_test()
+                            .confirm(http::StatusCode::OK)
+                            .expect("should allow write");
+                        graph
+                            .commit_page_load(
+                                permit,
+                                &ec_id,
+                                RowChange::Update {
+                                    entry: row,
+                                    expected: crate::ec::page_load::Generation::of(
+                                        &snapshot, &ec_id,
+                                    )
+                                    .expect("should have generation"),
+                                },
+                            )
+                            .await
+                            .expect("should update page row");
+                    }
+                    "after" => {
+                        let commit = graph
+                            .commit_after_response(AfterResponseWrite::for_test(), &ec_id, |_| {
+                                Ok::<_, ()>(row.clone())
+                            })
+                            .await;
+                        commit.result.expect("should update after response");
+                    }
+                    _ => panic!("should use a covered writer"),
+                }
+            }
+
+            // Assert
+            let raw = graph
+                .lookup_raw(&ec_id)
+                .await
+                .expect("should read raw store")
+                .expect("should persist row");
+            assert!(
+                !String::from_utf8_lossy(&raw.body).contains("orphan-uid"),
+                "should prune provider UID and alias on {operation}"
+            );
+        }
+    }
+
+    /// A row created at `created` that holds a UID `example-provider` wrote
+    /// before provider UIDs had a lifetime: owned, with no expiry.
+    fn legacy_owned_row(created: u64) -> KvEntry {
+        let mut row =
+            serde_json::to_value(KvEntry::minimal("ids.example.com", "legacy-uid", created))
+                .expect("should encode row");
+        row["ids"]["ids.example.com"]["eids"] = serde_json::json!([{"uids": [
+            {"id": "legacy-uid", "atype": 1, "owner": "example-provider"}
+        ]}]);
+        serde_json::from_value(row).expect("should build the legacy row")
+    }
+
+    fn legacy_uid_expiry(entry: &KvEntry) -> Expiry {
+        entry.ids["ids.example.com"].eids()[0].uids()[0].expiry()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_owned_uid_is_bounded_from_row_creation_and_rereads_do_not_extend_it() {
+        const DAY: u64 = 24 * 60 * 60;
+        for (label, stable, lifetime_days) in [("a default", false, 30), ("a stable", true, 365)] {
+            // Arrange
+            let ec_id = format!("{}.ABC123", "a".repeat(64));
+            let created = current_timestamp() - DAY;
+            let partner: crate::settings::EcPartner = serde_json::from_value(serde_json::json!({
+                "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true
+            }))
+            .expect("should build partner");
+            let mut registry = PartnerRegistry::from_config(&[partner])
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ids.example.com"], None);
+            if stable {
+                assert!(
+                    registry.mark_stable_uids("ids.example.com"),
+                    "should mark the source stable"
+                );
+            }
+            let raw_graph = KvIdentityGraph::in_memory("legacy-lifetime");
+            raw_graph
+                .create(&ec_id, &legacy_owned_row(created))
+                .await
+                .expect("should seed the legacy row");
+            let graph = raw_graph.clone().with_registry(Arc::new(registry));
+            let bound = Expiry::At(UnixSeconds::new(created + lifetime_days * DAY));
+
+            // Act
+            let (first_read, _) = graph
+                .get(&ec_id)
+                .await
+                .expect("should read")
+                .expect("should hold the row");
+            graph
+                .upsert_partner_id(&ec_id, "browser.example.com", "browser-uid")
+                .await
+                .expect("should write the row");
+            let (reread, _) = graph
+                .get(&ec_id)
+                .await
+                .expect("should reread")
+                .expect("should still hold the row");
+            let (persisted, _) = raw_graph
+                .get(&ec_id)
+                .await
+                .expect("should read the stored row")
+                .expect("should hold the stored row");
+
+            // Assert
+            assert_eq!(
+                legacy_uid_expiry(&first_read),
+                bound,
+                "should bound the legacy UID of {label} source from the row's creation"
+            );
+            assert_eq!(
+                legacy_uid_expiry(&reread),
+                bound,
+                "should not extend the bound of {label} source on a reread"
+            );
+            assert_eq!(
+                legacy_uid_expiry(&persisted),
+                bound,
+                "should persist the bound of {label} source with the next write"
+            );
+        }
     }
 }

@@ -542,17 +542,26 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         })
     }
 
-    /// Whether the row holds a live provider-written UID for `source`.
-    fn holds_live_uid(entry: Option<&KvEntry>, source: &str, now: UnixSeconds) -> bool {
-        entry
-            .and_then(|entry| entry.ids.get(source))
-            .is_some_and(|record| record.is_provider_written() && record.has_live_uid(now))
+    /// Whether the row holds a live UID that `owner` wrote for `source`.
+    fn holds_live_uid(
+        entry: Option<&KvEntry>,
+        source: &str,
+        owner: &ProviderId,
+        now: UnixSeconds,
+    ) -> bool {
+        entry.is_some_and(|entry| {
+            entry
+                .ids
+                .get(source)
+                .is_some_and(|record| record.has_live_uid_for(owner, now))
+        })
     }
 
-    /// Claimed sources lacking a live provider-written UID (a browser
-    /// fallback does not count; for pull sync, any live UID counts), in
-    /// source order, and the subset of them that needs a hashed email (spec
-    /// §8.7). A refresh-due source never needs one.
+    /// Claimed sources lacking a live UID this provider wrote (another
+    /// provider's UID or a browser fallback does not count; for pull sync,
+    /// any live UID counts), in source order, and the subset of them that
+    /// needs a hashed email (spec §8.7). A refresh-due source never needs
+    /// one.
     fn due_sources(
         registered: &Registered<P>,
         entry: Option<&KvEntry>,
@@ -578,10 +587,9 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             // an ownerless browser, batch or legacy record does not trigger a
             // lookup (and an EC ID send) on every navigation. Sources with no
             // UID stay bounded by the partner's hourly pull rate limit.
-            let holds_uid = record.is_some_and(|record| {
-                (registered.policy.pull_sync || record.is_provider_written())
-                    && record.has_live_uid(now)
-            });
+            let holds_uid = Self::holds_live_uid(entry, source.as_str(), &registered.id, now)
+                || (registered.policy.pull_sync
+                    && record.is_some_and(|record| record.has_live_uid(now)));
             if holds_uid {
                 continue;
             }
@@ -1049,7 +1057,12 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                     // source the row already holds a live UID for.
                     if registered.provider.keeps_stored_uids() {
                         found.entries.retain(|(source, _)| {
-                            !Self::holds_live_uid(entry, source.as_str(), lookup.now)
+                            !Self::holds_live_uid(
+                                entry,
+                                source.as_str(),
+                                &registered.id,
+                                lookup.now,
+                            )
                         });
                         recount_found(&mut found);
                     }
@@ -1224,7 +1237,12 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 eids.retain(|eid| {
                     SourceDomain::try_from(eid.source.as_ref()).is_ok_and(|source| {
                         due.contains(&source)
-                            && !Self::holds_live_uid(entry, source.as_str(), lookup.now)
+                            && !Self::holds_live_uid(
+                                entry,
+                                source.as_str(),
+                                &registered.id,
+                                lookup.now,
+                            )
                     })
                 });
                 if !eids.is_empty() {
@@ -1382,12 +1400,14 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
 ///
 /// Measures the record pull sync stores for the longest UID it accepts
 /// ([`MAX_UID_LENGTH`] bytes needing no JSON escaping), with the widest agent
-/// type and no expiry.
+/// type and the widest expiry.
 fn pull_uid_reserve(owner: &ProviderId, source: &SourceDomain) -> usize {
     let uid = UidValue::try_from("x".repeat(MAX_UID_LENGTH))
         .expect("should accept a UID at the pull-sync length limit");
     let atype = AgentType::try_from(i32::MAX).expect("should accept a non-negative agent type");
-    let stored = KvUid::new(uid, atype, None, Some(owner.clone()), Expiry::Never);
+    // Every pulled UID is stored with an expiry; the widest one takes the most bytes.
+    let expiry = Expiry::At(UnixSeconds::new(u64::MAX));
+    let stored = KvUid::new(uid, atype, None, Some(owner.clone()), expiry);
     KvPartnerId::from_eids(
         vec![KvEid::new(EidFields::default(), vec![stored])],
         UnixSeconds::new(0),
@@ -1577,11 +1597,16 @@ fn stored_outlives_cookie(
     let Some(record) = entry.and_then(|entry| entry.ids.get(source.as_str())) else {
         return false;
     };
+    let owner = eids
+        .iter()
+        .flat_map(KvEid::uids)
+        .next()
+        .and_then(KvUid::owner);
     let Some(stored_until) = record
         .eids()
         .iter()
         .flat_map(KvEid::uids)
-        .filter(|uid| uid.is_live(now))
+        .filter(|uid| uid.owner() == owner && uid.is_live(now))
         .filter_map(|uid| match uid.expiry() {
             Expiry::At(at) => Some(at),
             Expiry::Never => None,
@@ -1600,7 +1625,7 @@ fn stored_outlives_cookie(
 
 /// Whether the row holds exactly the live UIDs in `eids` for `source`.
 ///
-/// UIDs are compared by ID, agent type, `ext` and their EID-level fields;
+/// UIDs are compared by owner, ID, agent type, `ext` and their EID-level fields;
 /// only expiry and refresh state are ignored, so a cookie that changes any
 /// stored field is still written.
 fn holds_same_uids_for(
@@ -1626,6 +1651,7 @@ fn holds_same_uids_for(
                 (right_fields, right): &(&EidFields, &KvUid)| {
         left_fields == right_fields
             && left.id() == right.id()
+            && left.owner() == right.owner()
             && left.atype() == right.atype()
             && left.ext() == right.ext()
     };
@@ -1666,7 +1692,7 @@ mod tests {
     use crate::ec::coordinator::results::DropCounts;
     use crate::ec::coordinator::transport::OutboundLookupTransport;
     use crate::ec::current_timestamp;
-    use crate::ec::eid_types::{AgentType, UidValue};
+    use crate::ec::eid_types::{AgentType, EidFields, Expiry, MAX_EXPIRY_SECS, UidValue};
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvRefresh, KvUid};
     use crate::ec::page_load::{AfterResponseWrite, NavigationPermit, RowChange};
@@ -2538,13 +2564,15 @@ mod tests {
         assert!(transport.sent.borrow().is_empty(), "should send nothing");
     }
 
+    /// A record holding `id` as validation stores a UID with no stated
+    /// expiry at time 1000.
     fn provider_record(id: &str) -> KvPartnerId {
         let uid = KvUid::new(
             UidValue::try_from(id).expect("should build uid"),
             AgentType::try_from(3).expect("should build atype"),
             None,
             Some(ProviderId::new("example-provider")),
-            Expiry::Never,
+            Expiry::At(UnixSeconds::new(1000 + MAX_EXPIRY_SECS)),
         );
         KvPartnerId::from_eids(
             vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -2784,6 +2812,37 @@ mod tests {
     }
 
     #[test]
+    fn unspecified_pull_sync_uid_is_due_again_at_its_bounded_expiry() {
+        // Arrange: the partner returns a UID with no expiry at time 1000.
+        let coordinator = single_pull_sync_coordinator();
+        let transport = CannedTransport::new(ok_reply);
+        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let (_, eids) = results
+            .iter()
+            .next()
+            .and_then(|lookup| lookup.entries.first().cloned())
+            .expect("should return the pulled UID");
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(eids, UnixSeconds::new(1000)).expect("should hold the UID"),
+        );
+        let deadline = 1000 + 30 * 24 * 60 * 60;
+
+        // Act
+        let due_before = coordinator.any_due(Some(&entry), UnixSeconds::new(deadline - 1));
+        let due_at = coordinator.any_due(Some(&entry), UnixSeconds::new(deadline));
+
+        // Assert
+        assert!(
+            !due_before,
+            "should hold the pulled UID until the 30-day bound"
+        );
+        assert!(due_at, "should pull the source again once the bound passes");
+    }
+
+    #[test]
     fn pull_uid_reserve_covers_the_longest_pulled_uid() {
         // Arrange
         let coordinator = single_pull_sync_coordinator();
@@ -2992,7 +3051,7 @@ mod tests {
             AgentType::try_from(i32::MAX).expect("should accept the agent type"),
             None,
             Some(ProviderId::new("pull-sync:ids.example.com")),
-            Expiry::Never,
+            Expiry::At(UnixSeconds::new(u64::MAX)),
         );
         let record = KvPartnerId::from_eids(
             vec![KvEid::new(EidFields::default(), vec![stored])],
@@ -4961,14 +5020,14 @@ mod tests {
         );
 
         // Assert
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should not refresh a UID another provider wrote"
-        );
         assert!(
-            transport.sent.borrow().is_empty(),
-            "should not send another provider's refresh state"
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should make a fresh lookup for the new owner"
+        );
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should send one fresh lookup for the new owner"
         );
     }
 
@@ -5441,7 +5500,13 @@ mod tests {
                 .expect("should build partner")
             })
             .collect();
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+        let registry = PartnerRegistry::from_config(&partners)
+            .expect("should build registry")
+            .with_stored_owner(
+                "example-provider",
+                &["ids.example.com", SECOND_SOURCE],
+                None,
+            );
         crate::ec::write_plan::plan_write(&crate::ec::write_plan::WritePlanInput {
             ec_id: EC_ID,
             snapshot,
@@ -6368,6 +6433,136 @@ mod tests {
             lookup.cleared,
             [SourceDomain::try_from("ids.example.com").expect("should parse")],
             "should remove the excluded source from the row"
+        );
+    }
+
+    #[test]
+    fn renamed_owner_is_due_without_receiving_the_previous_owners_uid() {
+        // Arrange: the row holds a live UID of the provider's former ID.
+        let coordinator = coordinator("");
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = snapshot_holding(refreshable_record_owned_by("old-provider", 2000));
+
+        // Act
+        let results = run(&coordinator, &transport, &snapshot, &granting());
+
+        // Assert
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should look up the new owner despite the old owner's live UID"
+        );
+        assert_eq!(
+            transport.sent.borrow().len(),
+            1,
+            "should contact the new provider"
+        );
+    }
+
+    #[test]
+    fn renamed_generated_provider_does_not_inherit_the_old_uid() {
+        // Arrange
+        let coordinator = generating_coordinator();
+        let transport = CannedTransport::new(ok_reply);
+
+        // Act
+        let results = run(
+            &coordinator,
+            &transport,
+            &snapshot_holding(refreshable_record_owned_by("old-provider", 2000)),
+            &granting(),
+        );
+
+        // Assert
+        let lookup = results
+            .iter()
+            .next()
+            .expect("should have a generation result");
+        assert!(
+            matches!(lookup.status, LookupStatus::Found { .. }),
+            "should generate for the renamed owner"
+        );
+        assert_eq!(
+            lookup.entries[0].1[0].uids()[0].id().as_str(),
+            "generated-1",
+            "should issue a new UID instead of inheriting the old one"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should generate without a network lookup"
+        );
+    }
+
+    #[test]
+    fn same_cookie_value_is_acquired_again_when_its_owner_changes() {
+        // Arrange: the row holds the cookie's value under the former owner.
+        let coordinator = cookie_coordinator();
+        let record: KvPartnerId = serde_json::from_value(serde_json::json!({
+            "uid": "c-1",
+            "eids": [{"uids": [{
+                "id": "c-1",
+                "atype": EcPartner::default_openrtb_atype(),
+                "owner": "old-provider",
+                "exp": 5000
+            }]}]
+        }))
+        .expect("should build the old owner's record");
+        let transport = CannedTransport::new(ok_reply);
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &snapshot_holding(record),
+            &granting(),
+            &Limiter(false),
+            "vendor_id=c-1",
+        );
+
+        // Assert
+        let lookup = results
+            .iter()
+            .next()
+            .expect("should acquire the cookie UID");
+        assert!(
+            matches!(lookup.status, LookupStatus::Found { .. }),
+            "should acquire for the new owner"
+        );
+        assert_eq!(
+            lookup.entries[0].1[0].uids()[0].owner(),
+            Some(&ProviderId::new("example-provider")),
+            "should record the new owner"
+        );
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "should use the new owner's cookie without a needless lookup"
+        );
+    }
+
+    #[test]
+    fn another_owners_later_expiry_does_not_suppress_the_new_cookie() {
+        // Arrange: the former owner's stored UID outlives the new cookie.
+        let snapshot = snapshot_holding(refreshable_record_owned_by("old-provider", 2000));
+        let uid = KvUid::new(
+            UidValue::try_from("new-uid").expect("should build UID"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new("example-provider")),
+            Expiry::At(UnixSeconds::new(2000)),
+        );
+        let eids = vec![KvEid::new(EidFields::default(), vec![uid])];
+
+        // Act
+        let outlives = stored_outlives_cookie(
+            snapshot.entry_for(EC_ID),
+            &SourceDomain::try_from("ids.example.com").expect("should build source"),
+            &eids,
+            UnixSeconds::new(1000),
+        );
+
+        // Assert
+        assert!(
+            !outlives,
+            "should not compare cookie age against a different owner"
         );
     }
 }

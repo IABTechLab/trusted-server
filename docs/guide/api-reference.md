@@ -1060,7 +1060,7 @@ Fastly and Axum implement this lookup through the shared record service when ide
 - Provider refresh state is private: every `refresh.state` in `entry` is shown as `"[redacted]"`, while `refresh.from` stays visible.
 - `tombstone` reports whether consent has been withdrawn. It is absent when the entry body cannot be parsed as JSON or deserialized as the typed EC schema.
 - `auction.eids` previews the partner EIDs the stored record can contribute; `auction.skipped` explains filtered IDs.
-- `entry_error`, `metadata_error`, and `raw_body` keep malformed or schema-incompatible records inspectable.
+- `entry_error` and `metadata_error` describe malformed or schema-incompatible records. A body that is not valid JSON is withheld, because its provider IDs cannot be checked. Provider IDs in `entry` and `auction` follow the same owner and lifetime policy as the live read, and refresh state is redacted.
 
 The auction preview validates the stored record and partner configuration, but cannot reproduce live per-request consent checks. It must not be treated as proof that a specific auction request will receive those EIDs.
 

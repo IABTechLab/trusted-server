@@ -12,12 +12,48 @@ use crate::error::TrustedServerError;
 use crate::openrtb::{Eid, Uid};
 
 use super::eid_types::{RawJson, UnixSeconds};
-use super::kv_types::{KvEid, KvEntry, KvPartnerId};
+use super::kv_types::{KvEid, KvEntry, KvPartnerId, KvUid};
 use super::registry::PartnerRegistry;
 use super::sharedid::{SHAREDID_ATYPE, canonical_source, is_sharedid_source};
 
 /// Maximum size (in bytes) for the base64-encoded `x-ts-eids` header value.
 pub const MAX_EIDS_HEADER_BYTES: usize = 4096;
+
+/// Shared request policy for serving stored provider UIDs.
+#[derive(Debug, Clone, Copy)]
+pub struct StoredUidPolicy<'a> {
+    registry: &'a PartnerRegistry,
+    consent: &'a ConsentContext,
+    now: UnixSeconds,
+}
+
+impl<'a> StoredUidPolicy<'a> {
+    /// Combines configured owners, request consent and the request time.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let policy = StoredUidPolicy::new(&registry, &consent, now);
+    /// ```
+    #[must_use]
+    pub fn new(
+        registry: &'a PartnerRegistry,
+        consent: &'a ConsentContext,
+        now: UnixSeconds,
+    ) -> Self {
+        Self {
+            registry,
+            consent,
+            now,
+        }
+    }
+
+    /// Whether this UID is live and its recorded owner is still configured
+    /// and permits egress.
+    pub(crate) fn allows(self, source: &str, uid: &KvUid) -> bool {
+        uid.is_live(self.now) && self.registry.uid_allowed(source, uid, self.consent)
+    }
+}
 
 /// A borrowed EID entry: a single legacy UID or a full-fidelity provider entry.
 #[derive(Debug, Clone, Copy)]
@@ -37,8 +73,8 @@ pub enum EidView<'row> {
         source: &'row str,
         /// The stored entry.
         eid: &'row KvEid,
-        /// Request time used to filter UIDs.
-        now: UnixSeconds,
+        /// Shared ownership, consent and lifetime policy.
+        policy: StoredUidPolicy<'row>,
     },
 }
 
@@ -53,12 +89,16 @@ impl From<EidView<'_>> for Eid {
                     ext: None,
                 }],
             ),
-            EidView::Full { source, eid, now } => {
+            EidView::Full {
+                source,
+                eid,
+                policy,
+            } => {
                 let fields = eid.fields();
                 let uids = eid
                     .uids()
                     .iter()
-                    .filter(|uid| uid.is_live(now))
+                    .filter(|uid| policy.allows(source, uid))
                     .map(|uid| Uid {
                         id: uid.id().as_str().to_owned(),
                         atype: Some(uid.atype().get()),
@@ -85,7 +125,7 @@ pub fn source_views<'row>(
     source: &'row str,
     record: &'row KvPartnerId,
     default_atype: i32,
-    now: UnixSeconds,
+    policy: StoredUidPolicy<'row>,
 ) -> impl Iterator<Item = EidView<'row>> + 'row {
     let single =
         (!record.is_provider_written() && !record.uid.is_empty()).then_some(EidView::Single {
@@ -96,8 +136,12 @@ pub fn source_views<'row>(
     let full = record
         .eids()
         .iter()
-        .filter(move |eid| eid.uids().iter().any(|uid| uid.is_live(now)))
-        .map(move |eid| EidView::Full { source, eid, now });
+        .filter(move |eid| eid.uids().iter().any(|uid| policy.allows(source, uid)))
+        .map(move |eid| EidView::Full {
+            source,
+            eid,
+            policy,
+        });
     single.into_iter().chain(full)
 }
 
@@ -164,7 +208,12 @@ impl KvEntry {
                 } else {
                     partner.openrtb_atype
                 };
-                source_views(canonical_source(source), record, atype, now)
+                source_views(
+                    canonical_source(source),
+                    record,
+                    atype,
+                    StoredUidPolicy::new(registry, consent, now),
+                )
             })
         })
     }
@@ -225,6 +274,7 @@ mod tests {
     use super::*;
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue, UnixSeconds};
     use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid};
+    use crate::ec::registry::pull_sync_provider_id;
     use crate::redacted::Redacted;
     use crate::settings::EcPartner;
     use crate::test_support::tests::consent_granting_vendors;
@@ -297,7 +347,9 @@ mod tests {
     fn registry_with(source: &str, bidstream: bool) -> PartnerRegistry {
         let mut partner = make_test_partner(source);
         partner.bidstream_enabled = bidstream;
-        PartnerRegistry::from_config(&[partner]).expect("should build registry")
+        PartnerRegistry::from_config(&[partner])
+            .expect("should build registry")
+            .with_stored_owner("example-provider", &[source], Some(9999))
     }
 
     fn provider_record(ids: &[(&str, Expiry)]) -> KvPartnerId {
@@ -568,5 +620,350 @@ mod tests {
             .collect();
         assert_eq!(eids[0].uids[0].id, "v", "should emit legacy uid");
         assert_eq!(eids[0].uids[0].atype, Some(3), "should use partner atype");
+    }
+
+    #[test]
+    fn removed_or_renamed_owner_is_not_emitted_even_when_the_partner_remains() {
+        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            provider_record(&[("old-owner-uid", Expiry::Never)]),
+        );
+        let partner = make_test_partner("ids.example.com");
+        for owners in [
+            serde_json::json!([]),
+            serde_json::json!([{
+                "id": "new-provider", "kind": "example", "sources": ["ids.example.com"]
+            }]),
+        ] {
+            // Arrange: the owner is removed, or renamed to `new-provider`.
+            let ec = crate::settings::Ec {
+                partners: vec![partner.clone()],
+                identity_providers: serde_json::from_value(owners)
+                    .expect("should build provider configuration"),
+                ..crate::settings::Ec::default()
+            };
+            let registry =
+                PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+
+            // Act
+            let eids: Vec<Eid> = entry
+                .live_eids(
+                    &registry,
+                    &ConsentContext::default(),
+                    UnixSeconds::new(1001),
+                )
+                .map(Eid::from)
+                .collect();
+
+            // Assert
+            assert!(
+                eids.is_empty(),
+                "should never emit the previous owner's UID or its legacy alias"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_owner_entry_omits_a_removed_owners_uid_and_keeps_the_rest() {
+        // Arrange
+        let ec = crate::settings::Ec {
+            partners: vec![make_test_partner("ids.example.com")],
+            identity_providers: serde_json::from_value(serde_json::json!([
+                {
+                    "id": "old-provider",
+                    "kind": "example",
+                    "enabled": false,
+                    "sources": ["ids.example.com"],
+                    "tcf_vendor_id": 9998
+                },
+                {
+                    "id": "new-provider",
+                    "kind": "example",
+                    "sources": ["ids.example.com"],
+                    "tcf_vendor_id": 9999
+                }
+            ]))
+            .expect("should build provider policy"),
+            ..crate::settings::Ec::default()
+        };
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
+        let record: KvPartnerId = serde_json::from_value(serde_json::json!({
+            "uid":"old-uid", "eids":[{"inserter":"inserter.example.com", "uids":[
+                {"id":"old-uid", "atype":1, "owner":"old-provider"},
+                {"id":"removed-uid", "atype":1, "owner":"removed-provider"},
+                {"id":"new-uid", "atype":1, "owner":"new-provider"}
+            ]}]
+        }))
+        .expect("should build mixed-owner record");
+        entry.ids.insert("ids.example.com".to_owned(), record);
+        let consent = consent_granting_vendors(vec![9998, 9999]);
+
+        // Act
+        let eids: Vec<Eid> = entry
+            .live_eids(&registry, &consent, UnixSeconds::new(1001))
+            .map(Eid::from)
+            .collect();
+
+        // Assert
+        assert_eq!(
+            eids.len(),
+            1,
+            "should keep the entry of the owners still configured"
+        );
+        let ids: Vec<&str> = eids[0].uids.iter().map(|uid| uid.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["old-uid", "new-uid"],
+            "should filter each UID independently and omit removed owners"
+        );
+        assert_eq!(
+            eids[0].inserter.as_deref(),
+            Some("inserter.example.com"),
+            "should preserve EID fields"
+        );
+    }
+
+    #[test]
+    fn duplicate_disabled_owner_policies_cannot_overwrite_vendor_consent() {
+        let denied = serde_json::json!({
+            "id": "example-provider",
+            "kind": "example",
+            "enabled": false,
+            "sources": ["ids.example.com"],
+            "tcf_vendor_id": 9998
+        });
+        let allowed = serde_json::json!({
+            "id": "example-provider",
+            "kind": "example",
+            "sources": ["ids.example.com"],
+            "tcf_vendor_id": 9999
+        });
+        let consent = consent_granting_vendors(vec![9999]);
+        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            provider_record(&[("owned-uid", Expiry::Never)]),
+        );
+        for providers in [vec![denied.clone(), allowed.clone()], vec![allowed, denied]] {
+            // Arrange
+            let ec = crate::settings::Ec {
+                partners: vec![make_test_partner("ids.example.com")],
+                identity_providers: serde_json::from_value(serde_json::Value::Array(providers))
+                    .expect("should build duplicate owner config"),
+                ..crate::settings::Ec::default()
+            };
+            let registry = PartnerRegistry::from_ec_with_kinds(&ec, |_| true)
+                .expect("should preserve valid disabled duplicate config");
+
+            // Act
+            let served = entry
+                .live_eids(&registry, &consent, UnixSeconds::new(1001))
+                .count();
+
+            // Assert
+            assert_eq!(
+                served, 0,
+                "should retain all applicable vendor gates in either config order"
+            );
+        }
+    }
+
+    #[test]
+    fn sharedid_alias_uid_needs_its_owners_vendor_consent() {
+        // Arrange: the owner claims `pubcid.org` behind vendor 9998 and its
+        // UID sits under the `sharedid.org` alias, whose source gate does not
+        // list that vendor.
+        let ec = crate::settings::Ec {
+            partners: vec![
+                make_test_partner("pubcid.org"),
+                make_test_partner("sharedid.org"),
+            ],
+            identity_providers: serde_json::from_value(serde_json::json!([{
+                "id": "sharedid",
+                "kind": "sharedid",
+                "sources": ["pubcid.org"],
+                "tcf_vendor_id": 9998
+            }]))
+            .expect("should build the owner config"),
+            ..crate::settings::Ec::default()
+        };
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        let uid = KvUid::new(
+            UidValue::try_from("alias-uid").expect("should build UID"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new("sharedid")),
+            Expiry::At(UnixSeconds::new(5000)),
+        );
+        let mut entry = KvEntry::minimal("other.example.com", "placeholder", 1000);
+        entry.ids.insert(
+            "sharedid.org".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(EidFields::default(), vec![uid])],
+                UnixSeconds::new(1000),
+            )
+            .expect("should build the alias record"),
+        );
+        let now = UnixSeconds::new(1001);
+
+        // Act
+        let denied: Vec<Eid> = entry
+            .live_eids(&registry, &consent_granting_vendors(vec![9999]), now)
+            .map(Eid::from)
+            .collect();
+        let granted: Vec<Eid> = entry
+            .live_eids(&registry, &consent_granting_vendors(vec![9998]), now)
+            .map(Eid::from)
+            .collect();
+
+        // Assert
+        assert!(
+            denied.is_empty(),
+            "should withhold the alias UID while its owner's vendor lacks consent"
+        );
+        assert_eq!(
+            granted.len(),
+            1,
+            "should serve the alias UID once its owner's vendor has consent"
+        );
+        assert_eq!(
+            granted[0].source, "pubcid.org",
+            "should serve the alias UID under the canonical SharedID source"
+        );
+    }
+
+    /// A partner on `source_domain` whose pull sync is `enabled` and calls
+    /// `url`.
+    fn pull_sync_partner(source_domain: &str, enabled: bool, url: Option<&str>) -> EcPartner {
+        EcPartner {
+            pull_sync_enabled: enabled,
+            pull_sync_url: url.map(str::to_owned),
+            pull_sync_allowed_domains: vec!["sync.example.com".to_owned()],
+            ts_pull_token: Some(Redacted::new(
+                "pull-token-32-bytes-minimum-value".to_owned(),
+            )),
+            ..make_test_partner(source_domain)
+        }
+    }
+
+    #[test]
+    fn pull_sync_owner_stays_configured_while_its_partner_keeps_a_pull_sync_url() {
+        let url = Some("https://sync.example.com/pull");
+        for spelling in ["IDS.Example.com", "ids.example.com"] {
+            for (label, partner, configured) in [
+                ("pull sync on", pull_sync_partner(spelling, true, url), true),
+                (
+                    "pull sync off with its URL kept",
+                    pull_sync_partner(spelling, false, url),
+                    true,
+                ),
+                (
+                    "its URL removed",
+                    pull_sync_partner(spelling, false, None),
+                    false,
+                ),
+                (
+                    "its partner removed",
+                    make_test_partner("other.example.com"),
+                    false,
+                ),
+            ] {
+                // Arrange: pull sync writes as its partner's configured spelling.
+                let ec = crate::settings::Ec {
+                    partners: vec![partner],
+                    ..crate::settings::Ec::default()
+                };
+                let registry = PartnerRegistry::from_ec(&ec).expect("should build registry");
+                let uid = KvUid::new(
+                    UidValue::try_from("pulled-uid").expect("should build UID"),
+                    AgentType::try_from(1).expect("should build atype"),
+                    None,
+                    Some(ProviderId::new(&pull_sync_provider_id(spelling))),
+                    Expiry::Never,
+                );
+                let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
+                entry.ids.insert(
+                    "ids.example.com".to_owned(),
+                    KvPartnerId::from_eids(
+                        vec![KvEid::new(EidFields::default(), vec![uid])],
+                        UnixSeconds::new(1000),
+                    )
+                    .expect("should build the pulled record"),
+                );
+
+                // Act
+                let served = entry
+                    .live_eids(
+                        &registry,
+                        &ConsentContext::default(),
+                        UnixSeconds::new(1001),
+                    )
+                    .count();
+                entry.apply_provider_policy(&registry);
+
+                // Assert
+                assert_eq!(
+                    served,
+                    usize::from(configured),
+                    "should serve the `{spelling}` partner's pulled UID only while configured, \
+                     here with {label}"
+                );
+                assert_eq!(
+                    entry.ids.contains_key("ids.example.com"),
+                    configured,
+                    "should prune the `{spelling}` partner's pulled UID only once unconfigured, \
+                     here with {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pulled_uid_keeps_the_stable_lifetime_while_pull_sync_is_off() {
+        // Arrange: pull sync is off but the partner keeps its URL, and a UID
+        // it pulled before UIDs carried an expiry sits on a 40-day-old row.
+        const DAY: u64 = 24 * 60 * 60;
+        let url = Some("https://sync.example.com/pull");
+        let ec = crate::settings::Ec {
+            partners: vec![pull_sync_partner("ids.example.com", false, url)],
+            ..crate::settings::Ec::default()
+        };
+        let registry = PartnerRegistry::from_ec(&ec).expect("should build registry");
+        let uid = KvUid::new(
+            UidValue::try_from("pulled-uid").expect("should build UID"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new(&pull_sync_provider_id("ids.example.com"))),
+            Expiry::Never,
+        );
+        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1000);
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(EidFields::default(), vec![uid])],
+                UnixSeconds::new(1000),
+            )
+            .expect("should build the pulled record"),
+        );
+
+        // Act: the identity graph applies the policy on read.
+        entry.apply_provider_policy(&registry);
+        let served = entry
+            .live_eids(
+                &registry,
+                &ConsentContext::default(),
+                UnixSeconds::new(1000 + 40 * DAY),
+            )
+            .count();
+
+        // Assert
+        assert_eq!(
+            served, 1,
+            "should keep the source's 365-day lifetime while the partner keeps its pull sync URL"
+        );
     }
 }

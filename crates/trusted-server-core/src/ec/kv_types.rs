@@ -14,9 +14,10 @@ use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
 use super::eid_types::{
-    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
-    UnixSeconds, optional_exp,
+    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, MatchMethod, ProviderId,
+    RawJson, UidValue, UnixSeconds, optional_exp,
 };
+use super::registry::{PartnerConfig, PartnerRegistry};
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -231,6 +232,78 @@ impl KvPartnerId {
             .any(|uid| uid.owner() == Some(owner) && uid.refresh_due(now))
     }
 
+    /// Whether this owner has a live UID.
+    pub(crate) fn has_live_uid_for(&self, owner: &ProviderId, now: UnixSeconds) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.owner() == Some(owner) && uid.is_live(now))
+    }
+
+    /// Applies `registry`'s provider policy to the UIDs stored for `source`
+    /// in a row created at `created`.
+    ///
+    /// Drops a UID whose recorded owner no longer claims `source`, then
+    /// resyncs `uid`. An owned UID stored with no expiry, which only a build
+    /// from before every provider UID had one wrote, expires at `created`
+    /// plus the source's lifetime, or [`MAX_EXPIRY_SECS`] without one: the
+    /// bound validation gives a new UID with no stated expiry. `created`
+    /// never moves, so applying the policy again never extends it. Ownerless
+    /// UIDs are kept as they are.
+    pub(crate) fn apply_provider_policy(
+        &mut self,
+        source: &str,
+        registry: &PartnerRegistry,
+        created: UnixSeconds,
+    ) {
+        self.retain_uids(|uid| registry.uid_owner_configured(source, uid));
+        let lifetime = registry
+            .find_by_source_domain(source)
+            .and_then(PartnerConfig::uid_lifetime)
+            .map_or(MAX_EXPIRY_SECS, |lifetime| lifetime.as_secs());
+        let bound = Expiry::At(created.saturating_add_secs(lifetime));
+        for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
+            if uid.owner.is_some() && uid.expiry.is_never() {
+                uid.expiry = bound;
+            }
+        }
+    }
+
+    /// Keeps the full-fidelity UIDs `keep` accepts, drops entries left
+    /// empty and resyncs `uid`.
+    ///
+    /// Returns whether anything changed. Single-UID records never change.
+    fn retain_uids(&mut self, mut keep: impl FnMut(&KvUid) -> bool) -> bool {
+        if self.eids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for eid in &mut self.eids {
+            let held = eid.uids.len();
+            eid.uids.retain(&mut keep);
+            changed |= eid.uids.len() != held;
+        }
+        self.resync() || changed
+    }
+
+    /// Drops entries left without UIDs and points `uid` at the first UID
+    /// that remains, or empties it.
+    ///
+    /// Returns whether `uid` changed.
+    fn resync(&mut self) -> bool {
+        self.eids.retain(|eid| !eid.uids.is_empty());
+        let first = self
+            .eids
+            .first()
+            .and_then(|eid| eid.uids.first())
+            .map_or("", |uid| uid.id().as_str());
+        if self.uid == first {
+            return false;
+        }
+        self.uid = first.to_owned();
+        true
+    }
+
     /// Whether the record holds a UID that may be served at `now`.
     #[must_use]
     pub fn has_live_uid(&self, now: UnixSeconds) -> bool {
@@ -247,26 +320,7 @@ impl KvPartnerId {
     ///
     /// Returns whether anything changed. Single-UID records never change.
     pub fn prune_expired(&mut self, now: UnixSeconds) -> bool {
-        if self.eids.is_empty() && !self.uid.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for eid in &mut self.eids {
-            let held = eid.uids.len();
-            eid.uids.retain(|uid| uid.is_live(now));
-            changed |= eid.uids.len() != held;
-        }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        let first = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map_or("", |uid| uid.id().as_str());
-        if self.uid != first {
-            self.uid = first.to_owned();
-            changed = true;
-        }
-        changed
+        self.retain_uids(|uid| uid.is_live(now))
     }
 
     /// Drops entries left without UIDs and resyncs `uid`.
@@ -277,13 +331,7 @@ impl KvPartnerId {
         if self.eids.is_empty() {
             return self.uid.len() <= MAX_STORED_UID_LENGTH;
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
         !self.eids.is_empty()
     }
 
@@ -293,13 +341,7 @@ impl KvPartnerId {
         if let Some(eid) = self.eids.last_mut() {
             eid.uids.pop();
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
     }
 }
 
@@ -684,6 +726,20 @@ pub(crate) fn validated_stored_domain(domain: &str) -> Option<String> {
 }
 
 impl KvEntry {
+    /// Applies `registry`'s provider policy to every stored record
+    /// ([`KvPartnerId::apply_provider_policy`]) and drops records left empty.
+    ///
+    /// The identity graph runs it on every read and write, and the write
+    /// planner and admin view on the rows they handle, so no copy of the
+    /// policy can disagree with another. Running it again changes nothing.
+    pub(crate) fn apply_provider_policy(&mut self, registry: &PartnerRegistry) {
+        let created = UnixSeconds::new(self.created);
+        for (source, record) in &mut self.ids {
+            record.apply_provider_policy(source, registry, created);
+        }
+        self.ids.retain(|_, record| !record.uid.is_empty());
+    }
+
     /// Removes partner records holding no UID this build can serve.
     ///
     /// Lets this build load rows written by one with a higher

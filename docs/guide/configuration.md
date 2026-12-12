@@ -1106,6 +1106,31 @@ stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
 the EID-persistence purposes alone, so set it for any provider that has a TCF
 vendor ID.
 
+A stored provider UID must also pass its recorded `owner`: that owner must
+still be configured for the source, and its own vendor consent applies as well.
+Disabled providers remain configured and retain their consent gate. Renaming or
+removing a provider immediately withholds its old UIDs even when the partner
+remains; the next successful row write prunes them. A new owner becomes due
+without receiving the former owner's UID or refresh state. Ownerless browser
+and batch IDs retain their source-level consent gates. Auction `user.eids`
+(including publisher HTML auctions), `x-ts-eids`, identify's `uid` and `eid`,
+and admin row exports all check stored ownership. Pull-sync requests send the
+EC ID, not a stored provider UID. Pruning accompanies writes and does not add a
+separate cleanup write. Unparseable admin row bodies are omitted because their
+UID ownership cannot be checked; parse errors remain available.
+
+A partner's pull sync owns its source while the `[[ec.partners]]` entry keeps a
+`pull_sync_url`, even with `pull_sync_enabled = false`: turning pull sync off
+behaves like disabling a provider, and the source keeps its 365-day stable
+lifetime, so what pull sync already stored is kept for it. Removing the URL or the partner withholds
+the UIDs pull sync stored and prunes them on the next write. Every provider UID
+expires. One whose provider states no expiry, such as a pulled UID, is kept for
+its source's UID lifetime, or 30 days without one, and then looked up again. A
+provider UID that an older build stored without an expiry expires at its row's
+creation time plus that lifetime; reading the row again never extends it. With
+pull sync turned off, a pull-sync source without `uid_lifetime_days` is no
+longer stable, so such a UID gets the 30-day bound.
+
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
 one whose `kind` or `settings` is invalid. `ts config validate` is

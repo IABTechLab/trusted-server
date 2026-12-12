@@ -2118,7 +2118,8 @@ mod tests {
             ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
         }
         let registry = PartnerRegistry::from_config(&[make_partner("pubcid.org")])
-            .expect("should build registry");
+            .expect("should build registry")
+            .with_stored_owner("sharedid", &["pubcid.org"], None);
         let mut response = empty_response();
 
         ec_finalize_response(

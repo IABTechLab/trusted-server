@@ -195,12 +195,14 @@ impl IdentityApp {
     /// Returns the EC identity graph over the app's record store, when the
     /// adapter supplied one.
     ///
-    /// Every graph this returns shares the one store built with the app.
+    /// Every graph this returns shares the one store built with the app and
+    /// applies the provider policy of the app's partner registry.
     #[must_use]
     pub fn identity_graph(&self) -> Option<KvIdentityGraph> {
-        self.record_store
-            .as_ref()
-            .map(|store| KvIdentityGraph::from_shared(Arc::clone(store) as Arc<dyn EcKvStore>))
+        self.record_store.as_ref().map(|store| {
+            KvIdentityGraph::from_shared(Arc::clone(store) as Arc<dyn EcKvStore>)
+                .with_registry(Arc::clone(&self.partners))
+        })
     }
 
     /// Returns the rate limiter for sync endpoints and provider lookups.
@@ -303,7 +305,7 @@ mod tests {
 
     use super::*;
     use crate::ec::kv_backend::test_support::InMemoryEcKv;
-    use crate::ec::kv_types::KvEntry;
+    use crate::ec::kv_types::{KvEid, KvEntry};
     use crate::integrations::gpt_diagnostics::{
         GPT_DIAGNOSTICS_COOKIE, GPT_DIAGNOSTICS_INTEGRATION_ID, GPT_DIAGNOSTICS_QUERY,
     };
@@ -602,6 +604,70 @@ mod tests {
             statuses,
             vec![StatusCode::OK, StatusCode::OK],
             "should read the record written after mounting on every request, so no request builds its own store"
+        );
+    }
+
+    #[test]
+    fn identity_graph_applies_the_owner_policy_of_the_supplied_registry() {
+        // Arrange: the settings configure no provider; only the supplied
+        // registry knows `example-provider`.
+        let store: Arc<dyn EcKvStore + Send + Sync> = Arc::new(InMemoryEcKv::new("ec_store"));
+        let mut row = KvEntry::minimal("ids.example.com", "kept-uid", 1_741_824_000);
+        row.ids.insert(
+            "ids.example.com".to_owned(),
+            serde_json::from_value(json!({
+                "uid": "kept-uid",
+                "eids": [{"uids": [
+                    {"id": "kept-uid", "atype": 1, "owner": "example-provider"},
+                    {"id": "orphan-uid", "atype": 1, "owner": "removed-provider"}
+                ]}]
+            }))
+            .expect("should build a mixed-owner record"),
+        );
+        block_on(
+            KvIdentityGraph::from_shared(Arc::clone(&store) as Arc<dyn EcKvStore>)
+                .create(SEEDED_EC_ID, &row),
+        )
+        .expect("should seed the row");
+        let partners = Arc::new(PartnerRegistry::empty().with_stored_owner(
+            "example-provider",
+            &["ids.example.com"],
+            None,
+        ));
+        let app = IdentityApp::build(
+            Arc::new(create_test_settings()),
+            IdentityPlatform {
+                record_store: Some(store),
+                rate_limiter: Some(Arc::new(NoRateLimit)),
+                providers: Some(IdentityProviders {
+                    partners,
+                    page: None,
+                    after_response: None,
+                }),
+            },
+        )
+        .expect("should build the identity app");
+
+        // Act
+        let (entry, _) = block_on(
+            app.identity_graph()
+                .expect("should open the identity graph")
+                .get(SEEDED_EC_ID),
+        )
+        .expect("should read the row")
+        .expect("should hold the row");
+
+        // Assert
+        let ids: Vec<&str> = entry.ids["ids.example.com"]
+            .eids()
+            .iter()
+            .flat_map(KvEid::uids)
+            .map(|uid| uid.id().as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["kept-uid"],
+            "should keep the UID of the registry's owner and drop the removed owner's"
         );
     }
 

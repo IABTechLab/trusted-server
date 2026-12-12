@@ -893,6 +893,17 @@ pub fn configure_http_fixture(settings: &mut crate::settings::Settings) {
         }))
         .expect("should configure a disabled provider whose vendor gates stored UIDs"),
     );
+    settings.ec.identity_providers.push(
+        serde_json::from_value(serde_json::json!({
+            "id":"fixture-owner", "kind":"id5", "enabled":false,
+            "endpoint":"https://fixture.example.com/id",
+            "sources":[
+                "mirror.example.com", "expired.example.com",
+                "denied.example.com", "unmirrored.example.com"
+            ]
+        }))
+        .expect("should configure the disabled owner of the seeded provider UIDs"),
+    );
     settings.auction.enabled = true;
     settings.auction.providers.clear();
     settings.ec.partners = serde_json::from_value(serde_json::json!([

@@ -1342,6 +1342,35 @@ unaffected.
 > replaces a provider's relative `exp` and the 30-day bound on it. See the
 > [stable UID lifetime design](2026-12-03-stable-uid-lifetime-design.md).
 
+> **Update (2026-12-10, #1548):** Every provider UID now gets an `exp`, which
+> narrows D7 to browser and batch IDs. A UID with no stated expiry is kept for
+> its source's UID lifetime, or 30 days without one. An owned UID that an older
+> build stored without `exp` expires at the row's `created` plus the same
+> lifetime; `created` never moves, so reading the row again never extends it.
+
+A stored UID's recorded owner must remain configured for its source, and that
+owner's vendor consent must allow egress, in addition to the source's aggregate
+vendor gates (§8.6). A partner's generated pull-sync provider,
+`pull-sync:<source_domain>` in the partner's configured spelling, is configured
+for the partner's source while the partner keeps a `pull_sync_url`, whether or
+not `pull_sync_enabled` is set, so turning pull sync off behaves like disabling
+a provider. Its UIDs are withheld and pruned once the partner or its URL is
+removed. Disabled owners retain their gate;
+duplicate disabled IDs retain every applicable vendor gate. Removed or renamed
+owners are withheld immediately and pruned on the next successful row write,
+including batch and cluster-cache writes. Scheduling,
+generation and cookie comparisons use ownership so an old UID or refresh state
+cannot block or satisfy a new owner.
+
+The shared EID view covers bidder `user.eids`, publisher HTML auctions,
+`x-ts-eids`, identify and the admin auction preview. Admin raw UID fields are
+filtered too; unparseable row bodies are omitted. Pull-sync requests carry the
+EC ID rather than stored provider UIDs. The identity graph applies the owner and
+lifetime policy to every row it reads and writes, so the mirror is rebuilt from
+a row whose removed owners are already pruned. Checking each UID's owner in the
+mirror builder itself, and in the retained-cookie fallback that keeps a carried
+mirror without rebuilding it, is left to #1716.
+
 ### 8.3 Merge into the row
 
 For each provider with a `Found` outcome and each source in its response:
@@ -1425,8 +1454,11 @@ eligibility, and its sources stop being provider-owned. UIDs it wrote earlier
 keep serving until `exp`, or until replaced or removed; once pruned, browser
 ingest may fill the source again. Its `tcf_vendor_id` still gates egress of
 every ID for its sources, stored or sent by the browser, so disabling a
-provider never releases its UIDs without that vendor's consent. Removing the
-provider's entry does drop that gate (#1548). Other providers are unaffected.
+provider never releases its UIDs without that vendor's consent. Removing or
+renaming the provider withholds its old owned UIDs immediately, whatever the
+source gates, and prunes them on the next successful write. A newly configured
+owner becomes due and receives no former-owner UID or refresh state. Other
+providers are unaffected.
 
 ### 8.7 Hashed-email intake
 
@@ -1657,7 +1689,8 @@ deadline is persisted.
 
 - **Contents:** live, provider-owned UIDs of sources whose partner sets both
   `bidstream_enabled` and `mirror_enabled` (off by default), with their
-  EID-level and UID-level fields. A source's UIDs are left out while the
+  EID-level and UID-level fields. Each UID's recorded owner must remain
+  configured for the source. A source's UIDs are left out while the
   request denies consent to any TCF vendor gating that source: the
   `tcf_vendor_id` of every configured provider claiming it, enabled or
   disabled (§8.6). It also leaves out a source a provider excludes where GDPR
@@ -1870,7 +1903,8 @@ PR A changes behaviour that operators and integrators can observe:
   configured SharedID revocation deletions follow WB-1 (§10).
 - **Vendor consent.** On Fastly and Axum, a provider's `tcf_vendor_id` gates every ID
   of its sources at egress, browser-supplied ones included, and keeps doing so
-  while the provider is disabled (§8.6).
+  while the provider is disabled (§8.6). A stored provider UID must also pass
+  its recorded owner's configured claim and vendor gate.
 - **Row size cap.** Rows are capped at 16 KiB (`MAX_ENTRY_BYTES`). Batch sync
   reports `row_full` when the submitted mapping would put the row over the cap.
   Pull sync skips a missing source when the row, measured after pruning expired
