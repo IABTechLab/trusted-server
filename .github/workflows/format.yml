@@ -120,6 +120,16 @@ jobs:
             exit 1
           fi
 
+      # setup-node's `cache: npm` saves a per-PR copy on every miss, which
+      # evicts main's shared caches; restore through ./.github/actions/npm-cache.
+      - name: Require the shared npm cache action
+        shell: bash
+        run: |
+          if grep -rnE "^[[:space:]]*cache:[[:space:]]*[\"']?npm[\"']?[[:space:]]*(#.*)?$" .github/workflows .github/actions; then
+            echo "::error::Restore npm caches with ./.github/actions/npm-cache, not setup-node's cache: npm."
+            exit 1
+          fi
+
       - name: Set up rust toolchain
         uses: ./.github/actions/setup-rust
         with:

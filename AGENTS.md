@@ -381,8 +381,9 @@ their zero-match guard) as its last step under `!cancelled()`, so a Chrome-only
 failure cannot skip the other checks. The HTML processor benchmark smoke test
 runs as `cargo test -p trusted-server-core --bench html_processor_bench`.
 Never use `cache: npm` on `actions/setup-node`: it saves a per-PR copy on every
-miss and evicts main's caches. Restore with `.github/actions/npm-cache` and save
-with `actions/cache/save` only on pushes to `main`. Rust cache keys are grouped
+miss and evicts main's caches; the `cargo fmt` job fails on it. Restore with
+`.github/actions/npm-cache` and save with `actions/cache/save` only on pushes
+to `main`. Rust cache keys are grouped
 by target directory, profile and mode, with one saver per key; some restore-only
 jobs only partly match their saver's compiled units. `setup-rust` passes
 `cache-on-failure: false`. Keys and their savers: `rust-native` (`test-axum`),
