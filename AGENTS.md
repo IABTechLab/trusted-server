@@ -378,8 +378,8 @@ are never path-filtered. In `test.yml`, the Linux leg of the `ts CLI, native`
 job runs the plain CLI tests and its other checks first, then
 `./scripts/test-cli.sh --browser-only` (the ignored browser fixtures, with
 their zero-match guard) as its last step under `!cancelled()`, so a Chrome-only
-failure cannot skip the other checks. The HTML processor benchmark smoke test
-runs as `cargo test -p trusted-server-core --bench html_processor_bench`.
+failure cannot skip the other checks. The core benchmark smoke test runs as
+`cargo test -p trusted-server-core --bench html_processor_bench --bench consent_decode`.
 Never use `cache: npm` on `actions/setup-node`: it saves a per-PR copy on every
 miss and evicts main's caches; the `cargo fmt` job fails on it. Restore with
 `.github/actions/npm-cache` and save with `actions/cache/save` only on pushes

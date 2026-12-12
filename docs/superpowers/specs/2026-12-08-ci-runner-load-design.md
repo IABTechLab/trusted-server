@@ -99,7 +99,8 @@ anything. A re-run that a later push supersedes runs to completion.
   failure cannot skip the job's other checks. The macOS job is unchanged.
 - Run the HTML processor benchmark smoke test in the test profile
   (`cargo test --bench html_processor_bench`). Today it builds an optimised
-  profile for 1 minute 14 seconds just to run each benchmark once.
+  profile for 1 minute 14 seconds just to run each benchmark once. The same
+  step also runs core's `consent_decode` bench, which no job ran before.
 - Keep the four separate Axum feature runs. Combining `geo-cloudfront`,
   `geo-kv`, `aws-dynamodb-ec` and `celld-ec` in one run was checked and
   rejected: `compiled_out_geo_selection_fails_before_store_preparation_and_listen`

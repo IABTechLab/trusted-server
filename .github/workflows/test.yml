@@ -253,10 +253,10 @@ jobs:
       - name: Test build digest inputs and AWS config envelopes (native)
         run: cargo test -p trusted-server-core --test template_build_digest --test aws_example_config
 
-      - name: Run HTML processor benchmarks (smoke)
+      - name: Run core benchmarks (smoke)
         # `cargo test --bench` runs each benchmark once in the test profile, which
         # skips the optimised bench build that `cargo bench -- --test` needs.
-        run: cargo test -p trusted-server-core --bench html_processor_bench
+        run: cargo test -p trusted-server-core --bench html_processor_bench --bench consent_decode
 
       # The codegen crate is not a default member and no adapter alias builds it,
       # so its tests only run if invoked explicitly on the host target.
