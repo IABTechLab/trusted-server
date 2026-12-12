@@ -138,6 +138,9 @@ x509-parser = "0.16"
 # once the fix is released upstream. See issue #1122.
 [patch.crates-io]
 esi = { git = "https://github.com/stackpop/esi", rev = "75bfbb396d4cb7792610f1287cbec61675f13f38" }
+# Remove this pin when iab_gpp releases the state consent readers from
+# https://github.com/noirotm/iabgpp-rs/pull/1 (Trusted Server #1696).
+iab_gpp = { git = "https://github.com/aleksUIX/iabgpp-rs.git", rev = "b781a9d637e399058fbacae2ee2eaa286e31d46d" }
 
 [workspace.lints.clippy]
 # Correctness - Force explicit error handling in production code
