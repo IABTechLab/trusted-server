@@ -63,6 +63,35 @@ jobs:
       - name: Verify jobs pin Node before compiling Rust
         run: node scripts/check-ci-node-pin.mjs
 
+  fastly-response-diff:
+    name: Fastly response diff script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .tool-versions
+
+      - name: Test the response comparison
+        run: node --test scripts/fastly-response-diff.test.mjs
+
+  native-providers-script:
+    name: Native provider acceptance script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .tool-versions
+
+      # Unit tests only; the provider acceptance run needs a built binary and Docker.
+      - name: Test the provider acceptance helpers
+        run: node --test scripts/tests/*.test.mjs
+
   format-rust:
     name: cargo fmt
     runs-on: ubuntu-latest
@@ -84,7 +113,7 @@ jobs:
       - name: Set up rust toolchain
         uses: ./.github/actions/setup-rust
         with:
-          target: wasm32-wasip1,wasm32-unknown-unknown
+          target: wasm32-wasip1,wasm32-unknown-unknown,aarch64-unknown-linux-gnu
           components: "clippy, rustfmt"
           cache-key: cargo-clippy
 
@@ -112,8 +141,23 @@ jobs:
       - name: Run cargo clippy (Cloudflare — wasm32-unknown-unknown)
         run: cargo clippy-cloudflare-wasm
 
+      - name: Lint runtime environment guard scripts
+        run: shellcheck scripts/lint-runtime-env.sh scripts/test-runtime-env.sh
+
+      - name: Test runtime environment guard fixtures
+        run: scripts/test-runtime-env.sh
+
+      - name: Test runtime environment guard fixtures (Linux ARM64)
+        run: scripts/test-runtime-env.sh aarch64-unknown-linux-gnu
+
+      - name: Check serving runtime environment names
+        run: scripts/lint-runtime-env.sh
+
       - name: Check wasm-safe clock usage in the Cloudflare build (wasm32-unknown-unknown)
         run: scripts/lint-wasm-clock.sh
+
+      - name: Check core production code for nested executors (wasm32-wasip1)
+        run: scripts/lint-core-block-on.sh
 
       - name: Run cargo clippy (Spin — native)
         run: cargo clippy-spin-native
@@ -129,10 +173,10 @@ jobs:
       - name: Run host-target OpenRTB codegen clippy
         run: cargo clippy --package trusted-server-openrtb-codegen --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 
-      # The build-digest tests are native-only, so clippy-fastly compiles them
-      # to an empty crate. Lint them on the host.
-      - name: Run host-target core build-digest test clippy
-        run: cargo clippy --package trusted-server-core --target x86_64-unknown-linux-gnu --test template_build_digest -- -D warnings
+      # These core tests are native-only, so clippy-fastly compiles them
+      # to empty crates. Lint them on the host.
+      - name: Run host-target core build-digest and AWS config test clippy
+        run: cargo clippy --package trusted-server-core --target x86_64-unknown-linux-gnu --test template_build_digest --test aws_example_config -- -D warnings
 
   format-typescript:
     runs-on: ubuntu-latest
@@ -251,3 +295,25 @@ jobs:
 
       - name: Test release producer scripts
         run: node --test scripts/release/phase1.test.mjs
+
+  native-aws-wrapper:
+    name: native AWS runtime wrapper
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Retrieve Node.js version
+        id: node-version
+        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node-version.outputs.node-version }}
+
+      - name: Run shellcheck
+        run: shellcheck deploy/runtime/native-aws/entrypoint.sh
+
+      - name: Test entrypoint publication, signals and image contract
+        run: node --test deploy/runtime/native-aws/test-entrypoint.mjs

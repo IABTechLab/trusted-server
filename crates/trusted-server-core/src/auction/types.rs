@@ -104,6 +104,34 @@ pub struct UserInfo {
     pub eids: Option<Vec<crate::openrtb::Eid>>,
 }
 
+impl UserInfo {
+    /// Builds the user for an outbound auction request.
+    ///
+    /// This is the one place that decides whether bidders receive the EC as
+    /// `user.id`. `ec_id` must already pass [`crate::ec::EcContext::ec_allowed`],
+    /// which under GDPR needs only TCF Purpose 1. Passing the EC to bidders is
+    /// processing beyond storage, so it also needs the rule that gates partner
+    /// EIDs, [`crate::consent::allows_eid_persistence`] (Purposes 1 and 4).
+    /// Keep the two rules together if that rule changes.
+    ///
+    /// EIDs start unset; the endpoint handlers attach consent-gated EIDs later.
+    #[must_use]
+    pub(crate) fn for_auction(
+        ec_id: Option<&str>,
+        consent: crate::consent::ConsentContext,
+    ) -> Self {
+        let id = ec_id
+            .filter(|id| !id.is_empty())
+            .filter(|_| crate::consent::allows_eid_persistence(&consent))
+            .map(str::to_owned);
+        Self {
+            id,
+            consent: Some(consent),
+            eids: None,
+        }
+    }
+}
+
 /// Device information from request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -131,8 +159,8 @@ pub struct SiteInfo {
 /// In the **collect path** ([`collect_dispatched_auction`][collect]) the
 /// mediator is invoked with a synthetic placeholder request
 /// (`https://placeholder.invalid/`), because the real client request has
-/// already been consumed by `send_async` during dispatch and the host pipeline
-/// can't lend it across the `.await`. **Mediators must not depend on reading
+/// already been consumed by the publisher origin request during dispatch and
+/// the host pipeline can't lend it across the `.await`. **Mediators must not depend on reading
 /// client state from `context.request`** — the placeholder has none of the
 /// real headers. If a future mediator needs that data, snapshot it into a new
 /// field on this struct at dispatch time and stash it on the
@@ -147,13 +175,10 @@ pub struct AuctionContext<'a> {
     pub settings: &'a Settings,
     pub request: &'a Request<EdgeBody>,
     /// Exact logical provider budget used by auction policy and payloads.
-    pub timeout_ms: u32,
-    /// Canonical backend transport timeout used for provider registration.
     ///
-    /// This can be lower than `timeout_ms` on runtimes whose backend names
-    /// encode timers. Providers that register a backend should use this value
-    /// for transport timers while retaining `timeout_ms` for logical policy.
-    pub transport_timeout_ms: u32,
+    /// Requests never take their transport timeout from it. Each provider
+    /// sets its own configured timeout, and the auction deadline bounds it.
+    pub timeout_ms: u32,
     /// Provider responses from the bidding phase, used by mediators.
     /// This is `None` for regular bidders and `Some` when calling a mediator.
     pub provider_responses: Option<&'a [AuctionResponse]>,
@@ -409,7 +434,49 @@ impl AuctionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consent::ConsentContext;
+    use crate::test_support::tests::{purpose_one_and_four_consent, purpose_one_only_consent};
     use serde_json::json;
+
+    #[test]
+    fn auction_user_carries_ec_only_when_eid_consent_allows_it() {
+        let cases = [
+            (
+                "purpose 1 and 4",
+                purpose_one_and_four_consent(),
+                Some("ec-abc"),
+            ),
+            ("purpose 1 only", purpose_one_only_consent(), None),
+            (
+                "gdpr without tcf",
+                ConsentContext {
+                    gdpr_applies: true,
+                    ..ConsentContext::default()
+                },
+                None,
+            ),
+            (
+                "gdpr not applicable",
+                ConsentContext::default(),
+                Some("ec-abc"),
+            ),
+        ];
+
+        for (name, consent, expected) in cases {
+            let user = UserInfo::for_auction(Some("ec-abc"), consent);
+
+            assert_eq!(user.id.as_deref(), expected, "{name}: should gate user.id");
+            assert!(user.consent.is_some(), "{name}: should keep consent");
+            assert!(user.eids.is_none(), "{name}: should start without EIDs");
+        }
+    }
+
+    #[test]
+    fn auction_user_omits_an_empty_ec() {
+        let user = UserInfo::for_auction(Some(""), purpose_one_and_four_consent());
+
+        assert_eq!(user.id, None, "should not send an empty EC as user.id");
+    }
 
     fn make_bid(bidder: &str) -> Bid {
         Bid {
