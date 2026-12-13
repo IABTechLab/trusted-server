@@ -230,8 +230,11 @@ browser             TS (navigation)                          providers   KV
   conflict the row is read again and the update re-planned against it once,
   never resending the stale plan: results superseded by a provider opt-out
   recorded since dispatch are discarded, and a row missing or withdrawn at the
-  re-read is skipped. A row withdrawn and given consent again before that read
-  is not detected, on either attempt (#1664). The bounded re-read, re-plan and
+  re-read is skipped. Results of lookups dispatched before a withdrawal that
+  the row has since been revived from are discarded on either attempt: the
+  dispatch records the row's `created` time, a revive always gives the row a
+  `created` time after its tombstone's, and the planner writes no results to
+  a row created at another time (D9, §5.7). The bounded re-read, re-plan and
   conditional write is EdgeZero's `RecordHandle::update`, which
   `KvIdentityGraph` calls through `EcKvStore::update` with its own planner.
   The graph spends the `AfterResponseWrite` permit before that call and makes

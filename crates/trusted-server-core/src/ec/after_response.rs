@@ -705,6 +705,79 @@ mod tests {
         );
     }
 
+    /// The row as withdrawn and granted again since dispatch: live, with a
+    /// creation time after the dispatched row's.
+    fn revived_entry() -> KvEntry {
+        let mut entry = live_entry();
+        entry.created += 1;
+        entry
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discards_results_dispatched_before_a_withdrawal_and_revive() {
+        // Arrange: the lookups saw the original row; it was withdrawn and
+        // revived before the follow-up read.
+        let store = racing(0, |_| {});
+        store.seed(EC_ID, &revived_entry()).await;
+        let graph = KvIdentityGraph::shared_with_record_update(
+            Arc::clone(&store) as Arc<dyn EcKvStore + Send + Sync>
+        );
+        let lookups = found(EC_ID, "p-1").dispatched_for_row(Some(live_entry().created));
+
+        // Act
+        let (outcome, conflicts) = write_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry(),
+            EC_ID,
+            &lookups,
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should write nothing to the revived row"
+        );
+        assert_eq!(conflicts, 0, "should not conflict");
+        assert!(
+            stored_uid(&graph, "ids.example.com").await.is_none(),
+            "should not restore a UID from the earlier consent"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_discards_results_dispatched_before_a_withdrawal_and_revive() {
+        // Arrange: the row is withdrawn and revived between the first read
+        // and its CAS.
+        let store = racing(1, |entry| *entry = revived_entry());
+        let graph = seeded_graph(&store).await;
+        let lookups = found(EC_ID, "p-1").dispatched_for_row(Some(live_entry().created));
+
+        // Act
+        let (outcome, conflicts) = write_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry(),
+            EC_ID,
+            &lookups,
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should write nothing on the retry to the revived row"
+        );
+        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
+        assert!(
+            stored_uid(&graph, "ids.example.com").await.is_none(),
+            "should not restore a UID from the earlier consent"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_store_without_a_conditional_update_writes_once_under_the_read_generation() {
         // Arrange: the store has no bounded conditional update.

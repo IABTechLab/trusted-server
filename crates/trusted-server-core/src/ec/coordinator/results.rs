@@ -180,6 +180,9 @@ pub struct LookupResults {
     lookups: Vec<ProviderLookup>,
     /// The row's revocations when the lookups were dispatched.
     revocations: BTreeMap<ProviderId, u64>,
+    /// The row's `created` time when the lookups were dispatched; `None`
+    /// when no row was read.
+    row_created: Option<u64>,
     /// Hashes of the UIDs known for each looked-up provider at dispatch, kept
     /// with an opt-out its server reports.
     known_uids: BTreeMap<ProviderId, Vec<String>>,
@@ -194,6 +197,7 @@ impl LookupResults {
             ec_id: Some(ec_id.to_owned()),
             lookups,
             revocations: BTreeMap::new(),
+            row_created: None,
             known_uids: BTreeMap::new(),
         }
     }
@@ -220,6 +224,28 @@ impl LookupResults {
     pub fn dispatched_with(mut self, revocations: BTreeMap<ProviderId, u64>) -> Self {
         self.revocations = revocations;
         self
+    }
+
+    /// Records the `created` time of the row the lookups' dispatch read.
+    ///
+    /// A withdrawal followed by a revive writes a fresh row whose `created`
+    /// differs, so results dispatched under the earlier consent are
+    /// discarded at the write.
+    #[must_use]
+    pub fn dispatched_for_row(mut self, created: Option<u64>) -> Self {
+        self.row_created = created;
+        self
+    }
+
+    /// Whether these results were dispatched against the row generation
+    /// created at `created`, or against no recorded row.
+    ///
+    /// A row created at another time was withdrawn and revived since
+    /// dispatch, and previous consent's results must not be restored to it.
+    #[must_use]
+    pub fn dispatched_against(&self, created: u64) -> bool {
+        self.row_created
+            .is_none_or(|at_dispatch| at_dispatch == created)
     }
 
     /// The revocation of `provider` the row held when its lookup was

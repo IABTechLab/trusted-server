@@ -133,6 +133,9 @@ pub struct PendingLookups<Pending> {
     /// The row's revocations at dispatch, so a result a newer opt-out
     /// superseded is discarded at the write.
     revocations: BTreeMap<ProviderId, u64>,
+    /// The `created` time of the row at dispatch, so a result dispatched
+    /// before a withdrawal the row was since revived from is discarded.
+    row_created: Option<u64>,
     /// Hashes of the UIDs known for each provider sent a request.
     known_uids: Vec<Tagged<Vec<String>>>,
 }
@@ -150,6 +153,7 @@ impl<Pending> Default for PendingLookups<Pending> {
             contexts: Vec::new(),
             from_cookies: Vec::new(),
             revocations: BTreeMap::new(),
+            row_created: None,
             known_uids: Vec::new(),
         }
     }
@@ -936,6 +940,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
         pending.revocations = entry
             .map(|entry| entry.revocations.clone())
             .unwrap_or_default();
+        pending.row_created = entry.map(|entry| entry.created);
         let consented = ec_consent_granted(lookup.consent)
             && allows_eid_persistence(lookup.consent)
             && entry.is_some_and(|entry| entry.consent.ok);
@@ -1292,6 +1297,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             contexts,
             from_cookies,
             revocations,
+            row_created,
             known_uids,
         } = pending;
         let responses = match in_flight {
@@ -1344,7 +1350,9 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             .into_iter()
             .map(|Tagged { provider, value }| (self.providers[provider.get()].id.clone(), value))
             .collect();
-        let mut results = LookupResults::new(&ec_id, lookups).dispatched_with(revocations);
+        let mut results = LookupResults::new(&ec_id, lookups)
+            .dispatched_with(revocations)
+            .dispatched_for_row(row_created);
         results.set_known_uids(known_uids);
         results
     }
@@ -4576,6 +4584,33 @@ mod tests {
             results.revocation_at_dispatch(&provider),
             Some(900),
             "should hand the dispatch's revocations to the write"
+        );
+    }
+
+    #[test]
+    fn results_carry_the_row_the_dispatch_saw() {
+        // Arrange
+        let coordinator = coordinator("");
+        let transport = CannedTransport::new(ok_reply);
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+
+        // Act
+        let results = run(
+            &coordinator,
+            &transport,
+            &seeded_snapshot(&entry),
+            &granting(),
+        );
+
+        // Assert
+        assert!(
+            results.dispatched_against(1000),
+            "should accept the row the dispatch read"
+        );
+        assert!(
+            !results.dispatched_against(1001),
+            "should reject a row revived since dispatch"
         );
     }
 

@@ -779,7 +779,12 @@ impl KvIdentityGraph {
         );
 
         let mut current_gen = generation;
+        let mut tombstone_created = existing.created;
         for attempt in 0..MAX_CAS_RETRIES {
+            // The revived row's `created` always moves past the tombstone's,
+            // which is no earlier than the withdrawn row's, so results of
+            // lookups dispatched before the withdrawal never match it.
+            let (body, meta_str) = Self::revived_body(entry, tombstone_created, self.store_name())?;
             // A completion marker belongs to the tombstone generation. Remove
             // it before making this key live so a later withdrawal cannot be
             // suppressed by stale fallback state.
@@ -811,6 +816,7 @@ impl KvIdentityGraph {
                                 return Ok(());
                             }
                             current_gen = generation;
+                            tombstone_created = refreshed.created;
                         }
                         None => return self.create(ec_id, entry).await,
                     }
@@ -822,6 +828,22 @@ impl KvIdentityGraph {
             "CAS conflict after {MAX_CAS_RETRIES} retries reviving tombstone for '{}'",
             log_id(ec_id),
         )))
+    }
+
+    /// Serializes `entry` as the row reviving a tombstone created at
+    /// `tombstone_created`, moving its `created` past the tombstone's.
+    fn revived_body(
+        entry: &KvEntry,
+        tombstone_created: u64,
+        store_name: &str,
+    ) -> Result<(String, String), Report<TrustedServerError>> {
+        let floor = tombstone_created.saturating_add(1);
+        if entry.created >= floor {
+            return Self::serialize_entry(entry, store_name);
+        }
+        let mut revived = entry.clone();
+        revived.created = floor;
+        Self::serialize_entry(&revived, store_name)
     }
 
     /// Atomically merges a partner ID into the existing entry.
@@ -2015,6 +2037,33 @@ mod tests {
         assert!(
             entry.consent.ok,
             "tombstone should be revived after CAS retries"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_or_revive_moves_created_past_the_tombstone() {
+        // Arrange: the revived entry claims the tombstone's creation second.
+        let graph = KvIdentityGraph::in_memory("revive_created");
+        graph
+            .create("ec-1", &KvEntry::tombstone(1000))
+            .await
+            .expect("should seed tombstone");
+
+        // Act
+        graph
+            .create_or_revive("ec-1", &live_entry())
+            .await
+            .expect("should revive tombstone");
+
+        // Assert
+        let (entry, _) = graph
+            .get("ec-1")
+            .await
+            .expect("should read entry")
+            .expect("entry should exist");
+        assert_eq!(
+            entry.created, 1001,
+            "should give the revived row a creation time after the tombstone's"
         );
     }
 

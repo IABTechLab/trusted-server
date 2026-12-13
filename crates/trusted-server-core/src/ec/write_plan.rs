@@ -71,12 +71,23 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     refile_legacy_sharedid(&mut entry, input.registry);
     let pruned = entry.clone();
 
-    let lookups_apply = input.lookups.is_for(input.ec_id);
+    let for_ec = input.lookups.is_for(input.ec_id);
+    // A row created at another time than the dispatch saw was withdrawn and
+    // revived since, and IDs return only after consent is granted again, so
+    // results dispatched under the earlier consent are never restored.
+    let same_row = input.lookups.dispatched_against(entry.created);
+    if for_ec && !same_row {
+        log::info!(
+            "EC write planner: discarding lookups dispatched before '{}' was withdrawn and revived",
+            super::log_id(input.ec_id)
+        );
+    }
+    let lookups_apply = for_ec && same_row;
     let ingested = apply_browser_ingest(&mut entry, input.browser_ingest, input.registry);
     let written = if lookups_apply {
         apply_lookups(&mut entry, input.lookups, input.now)
     } else {
-        if !input.lookups.is_empty() {
+        if !for_ec && !input.lookups.is_empty() {
             log::info!(
                 "EC write planner: discarding lookups made for another EC ID than '{}'",
                 super::log_id(input.ec_id)
@@ -1649,6 +1660,32 @@ mod tests {
         assert_eq!(
             entry.ids["ids.example.com"].uid, "new-id",
             "should write a result dispatched after the opt-out"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn found_result_dispatched_before_a_withdrawal_and_revive_is_discarded() {
+        // Arrange: the row was withdrawn and revived after dispatch, so it
+        // carries a newer creation time than the dispatch read.
+        let registry = registry(&["ids.example.com"]);
+        let mut entry = live_entry();
+        let stale =
+            found("ids.example.com", &["late-result"]).dispatched_for_row(Some(entry.created));
+        entry.created += 1;
+        let fresh = found("ids.example.com", &["new-id"]).dispatched_for_row(Some(entry.created));
+
+        // Act
+        let stale_change = plan_write(&input(&present(&entry).await, None, &[], &stale, &registry));
+        let fresh_change = plan_write(&input(&present(&entry).await, None, &[], &fresh, &registry));
+
+        // Assert
+        assert!(
+            stale_change.is_none(),
+            "should not restore results dispatched under the earlier consent"
+        );
+        assert!(
+            fresh_change.is_some(),
+            "should write results dispatched against the revived row"
         );
     }
 }
