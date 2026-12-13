@@ -188,6 +188,12 @@ impl Default for GdprConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsStatesConfig {
+    /// Apply US state rules to every US reader, including unresolved regions.
+    ///
+    /// Defaults to `false`, using [`Self::privacy_states`] to select regions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_states: bool,
+
     /// US state codes with active comprehensive privacy laws.
     #[serde(default = "default_us_privacy_states")]
     pub privacy_states: Vec<String>,
@@ -196,6 +202,7 @@ pub struct UsStatesConfig {
 impl Default for UsStatesConfig {
     fn default() -> Self {
         Self {
+            all_states: false,
             privacy_states: str_vec(US_PRIVACY_STATES),
         }
     }
@@ -316,7 +323,54 @@ fn default_us_privacy_states() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConflictMode, ConsentConfig, ConsentMode};
+    use super::{ConflictMode, ConsentConfig, ConsentMode, UsStatesConfig};
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyUsStatesConfig {
+        privacy_states: Vec<String>,
+    }
+
+    #[test]
+    fn default_all_states_config_remains_readable_by_legacy_readers() {
+        let config = UsStatesConfig::default();
+        let value = serde_json::to_value(&config).expect("should serialize US state policy");
+
+        assert!(
+            value.get("all_states").is_none(),
+            "should omit the disabled policy for strict legacy readers"
+        );
+        let legacy: LegacyUsStatesConfig =
+            serde_json::from_value(value).expect("should preserve the legacy US state schema");
+        assert_eq!(
+            legacy.privacy_states, config.privacy_states,
+            "should preserve the configured states"
+        );
+    }
+
+    #[test]
+    fn enabled_all_states_config_is_serialized_for_new_readers() {
+        let config = UsStatesConfig {
+            all_states: true,
+            ..UsStatesConfig::default()
+        };
+        let value = serde_json::to_value(config).expect("should serialize enabled policy");
+
+        assert_eq!(
+            value["all_states"],
+            serde_json::json!(true),
+            "should retain an explicitly enabled policy"
+        );
+        let error = serde_json::from_value::<LegacyUsStatesConfig>(value.clone())
+            .expect_err("should require a new reader for the enabled policy");
+        assert!(
+            error.to_string().contains("all_states"),
+            "should identify the unsupported policy key"
+        );
+        let decoded: UsStatesConfig =
+            serde_json::from_value(value).expect("should decode the enabled policy");
+        assert!(decoded.all_states, "should preserve the enabled policy");
+    }
 
     #[test]
     fn default_config_uses_interpreter_mode() {

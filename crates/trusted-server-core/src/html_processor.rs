@@ -16,6 +16,7 @@ use lol_html::{
 
 use crate::integrations::datadome::{DATADOME_INTEGRATION_ID, DataDomeClientTagSuppressed};
 use crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision;
+use crate::integrations::sourcepoint::{ConsentSyncAvailable, SOURCEPOINT_INTEGRATION_ID};
 use crate::integrations::{
     AttributeRewriteOutcome, IntegrationAttributeContext, IntegrationDocumentState,
     IntegrationHtmlContext, IntegrationRegistry, IntegrationScriptContext, ScriptRewriteAction,
@@ -252,6 +253,9 @@ pub(crate) fn create_html_processor_with_document_state(
 
     if config.suppress_datadome_client_side_tag {
         document_state.get_or_insert_with(DATADOME_INTEGRATION_ID, || DataDomeClientTagSuppressed);
+    }
+    if config.integrations.identity_graph_available() {
+        document_state.get_or_insert_with(SOURCEPOINT_INTEGRATION_ID, || ConsentSyncAvailable);
     }
 
     // Simplified URL patterns structure - stores only core data and generates variants on-demand
@@ -1417,6 +1421,38 @@ mod tests {
             1,
             "should leave exactly one publisher-originated DataDome tag"
         );
+    }
+
+    #[test]
+    fn sourcepoint_consent_sync_follows_the_deployment_identity_graph() {
+        let mut settings = create_test_settings();
+        settings
+            .integrations
+            .insert_config("sourcepoint", &json!({ "enabled": true }))
+            .expect("should configure Sourcepoint integration");
+        let registry = IntegrationRegistry::new(&settings)
+            .expect("should create integration registry with Sourcepoint");
+
+        for (available, expected) in [(false, "false"), (true, "true")] {
+            let registry = registry.clone().with_identity_graph_available(available);
+            let config = HtmlProcessorConfig::from_settings(
+                &settings,
+                &registry,
+                "origin.example.com",
+                "test.example.com",
+                "https",
+            );
+            let mut processor = create_html_processor(config);
+            let output = processor
+                .process_chunk(b"<html><head></head><body>content</body></html>", true)
+                .expect("should process HTML");
+            let html = String::from_utf8(output).expect("should produce UTF-8 HTML");
+
+            assert!(
+                html.contains(&format!("\"syncConsent\":{expected}")),
+                "should advertise consent sync as {expected} when the identity graph availability is {available}: {html}"
+            );
+        }
     }
 
     #[test]
