@@ -338,6 +338,169 @@ describe('creative/click.ts', () => {
     }
   });
 
+  describe('navigation targets', () => {
+    let openMock: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      // A fresh document per test: every import installs another click guard,
+      // and guards left on a shared document would navigate the same click again.
+      vi.stubGlobal('document', document.implementation.createHTMLDocument('creative'));
+      global.fetch = undefined as unknown as typeof fetch;
+      openMock = vi.fn(() => window);
+      vi.spyOn(window, 'open').mockImplementation(openMock as unknown as typeof window.open);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    });
+
+    function addBaseTarget(target: string): void {
+      const base = document.createElement('base');
+      base.setAttribute('target', target);
+      document.head.appendChild(base);
+    }
+
+    function guardedAnchor(target?: string, click = FIRST_PARTY_CLICK): HTMLAnchorElement {
+      const anchor = document.createElement('a');
+      anchor.setAttribute('data-tsclick', click);
+      anchor.setAttribute('href', click);
+      if (target !== undefined) anchor.setAttribute('target', target);
+      document.body.appendChild(anchor);
+      return anchor;
+    }
+
+    async function clickAndSettle(anchor: HTMLAnchorElement, middle = false): Promise<void> {
+      anchor.dispatchEvent(
+        middle
+          ? new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 })
+          : new MouseEvent('click', { bubbles: true, cancelable: true })
+      );
+      await Promise.resolve();
+      await vi.runAllTimersAsync();
+    }
+
+    it.each([
+      ['_top', '_top'],
+      ['_parent', '_parent'],
+      ['_TOP', '_top'],
+      ['AdFrame', 'AdFrame'],
+    ])('opens anchor target %s as %s without noopener', async (target, expected) => {
+      const anchor = guardedAnchor(target);
+      await importCreativeModule();
+
+      await clickAndSettle(anchor);
+
+      expect(openMock).toHaveBeenCalledTimes(1);
+      expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), expected);
+    });
+
+    it('honors <base target> when the anchor has no target', async () => {
+      addBaseTarget('_top');
+      const anchor = guardedAnchor();
+      await importCreativeModule();
+
+      await clickAndSettle(anchor);
+
+      expect(openMock).toHaveBeenCalledTimes(1);
+      expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), '_top');
+    });
+
+    it('lets the anchor target override <base target>', async () => {
+      addBaseTarget('_top');
+      const anchor = guardedAnchor('_blank');
+      await importCreativeModule();
+
+      await clickAndSettle(anchor);
+
+      expect(openMock).toHaveBeenCalledTimes(1);
+      expect(openMock).toHaveBeenCalledWith(
+        absolute(FIRST_PARTY_CLICK),
+        '_blank',
+        'noopener,noreferrer'
+      );
+    });
+
+    it('opens a middle click on a _top anchor in a new tab', async () => {
+      addBaseTarget('_top');
+      const anchor = guardedAnchor('_top');
+      await importCreativeModule();
+
+      await clickAndSettle(anchor, true);
+
+      expect(openMock).toHaveBeenCalledTimes(1);
+      expect(openMock).toHaveBeenCalledWith(
+        absolute(FIRST_PARTY_CLICK),
+        '_blank',
+        'noopener,noreferrer'
+      );
+    });
+
+    it('does not navigate twice when the target navigation is blocked', async () => {
+      openMock.mockImplementation(() => null);
+      const anchor = guardedAnchor('_top');
+      await importCreativeModule();
+
+      await clickAndSettle(anchor);
+
+      expect(openMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not navigate twice when the target navigation throws', async () => {
+      openMock.mockImplementation(() => {
+        throw new DOMException('blocked', 'SecurityError');
+      });
+      const anchor = guardedAnchor('_top');
+      await importCreativeModule();
+
+      await clickAndSettle(anchor);
+
+      expect(openMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['<base target="_top">', undefined, '_top', '_top'],
+      ['a named anchor target', 'AdFrame', undefined, 'AdFrame'],
+      ['a mixed-case keyword', '_Parent', undefined, '_parent'],
+    ])(
+      'submits an over-long rebuild form to %s',
+      async (_label, anchorTarget, baseTarget, expected) => {
+        const originDescriptor = Object.getOwnPropertyDescriptor(window, 'origin');
+        Object.defineProperty(window, 'origin', { value: 'null', configurable: true });
+        const submits: HTMLFormElement[] = [];
+        vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(function patched(
+          this: HTMLFormElement
+        ) {
+          submits.push(this);
+        });
+
+        try {
+          if (baseTarget) addBaseTarget(baseTarget);
+          const filler = 'a'.repeat(6800);
+          const longClick = `/first-party/click?tsurl=https%3A%2F%2Fexample.com%2Flanding&foo=1&pad=${filler}&tstoken=token123`;
+          const anchor = guardedAnchor(anchorTarget, longClick);
+          await importCreativeModule();
+
+          anchor.setAttribute('href', `https://example.com/landing?pad=${filler}&bar=2`);
+          await Promise.resolve();
+          await vi.runAllTimersAsync();
+          await clickAndSettle(anchor);
+
+          expect(submits).toHaveLength(1);
+          expect(submits[0].target).toBe(expected);
+          expect(openMock).not.toHaveBeenCalled();
+        } finally {
+          if (originDescriptor) {
+            Object.defineProperty(window, 'origin', originDescriptor);
+          } else {
+            delete (window as { origin?: string }).origin;
+          }
+        }
+      }
+    );
+  });
+
   it('refuses to navigate to or persist non-http(s) URLs', async () => {
     // The guard reads creative-controlled attributes; a javascript: value must
     // never reach location.href or an href write.

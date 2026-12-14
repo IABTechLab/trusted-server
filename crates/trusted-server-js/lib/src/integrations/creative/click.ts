@@ -302,7 +302,7 @@ const REBUILD_PATH = '/first-party/proxy-rebuild';
 // `allow-forms`, and the endpoint answers a form-encoded POST with the same 302
 // it gives a GET. Only ever called from a click handler: submitting outside a
 // user gesture would navigate the frame on its own.
-function submitRebuildNavigation(anchor: AnchorLike, rebuildUrl: string): boolean {
+function submitRebuildNavigation(rebuildUrl: string, target: string): boolean {
   try {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
       return false;
@@ -311,7 +311,7 @@ function submitRebuildNavigation(anchor: AnchorLike, rebuildUrl: string): boolea
     const form = document.createElement('form');
     form.method = 'POST';
     form.action = parsed.origin + parsed.pathname;
-    form.target = anchor.getAttribute('target') || '_self';
+    form.target = target || '_self';
     form.style.display = 'none';
     for (const field of ['tsclick', 'add', 'del']) {
       const value = parsed.searchParams.get(field);
@@ -332,28 +332,70 @@ function submitRebuildNavigation(anchor: AnchorLike, rebuildUrl: string): boolea
   }
 }
 
+// Browsing-context keywords. Browsers match them ASCII case-insensitively;
+// every other name is a case-sensitive browsing context name.
+const RESERVED_TARGETS = new Set(['_blank', '_self', '_parent', '_top']);
+
+// Lowercase the reserved keywords and keep named targets exactly as written.
+function normalizeTarget(target: string): string {
+  const lower = target.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return RESERVED_TARGETS.has(lower) ? lower : target;
+}
+
+// The target a primary click on `anchor` would navigate, as the browser picks
+// it: the anchor's own `target` attribute, else the first `<base target>`,
+// else the anchor's own browsing context. The guard cancels the default
+// navigation, so it must honor `_top` and `<base target>` itself; otherwise a
+// creative's "open in the page" link would only navigate the creative frame.
+function effectiveTarget(anchor: AnchorLike): string {
+  if (anchor.hasAttribute('target')) {
+    return normalizeTarget(anchor.getAttribute('target') ?? '');
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const base = document.querySelector('base[target]');
+    if (base) return normalizeTarget(base.getAttribute('target') ?? '');
+  }
+  return '_self';
+}
+
 // Send the user to the resolved URL while respecting middle clicks and targets.
 // Root-relative URLs are absolutized against the pinned trusted base first: in
 // the sandboxed srcdoc iframe there is no usable document URL for the
 // navigation APIs to resolve them against.
+//
+// A middle click always opens a new tab, whatever the anchor or `<base>`
+// target says: `window.open(url, '_top', 'noopener')` resolves the `_top`
+// keyword before `noopener` and would replace the publisher's page.
+//
+// `_top`, `_parent` and named targets use `window.open(url, target)` without
+// `noopener`. A sandbox that forbids the navigation makes it return `null`; the
+// `window.top.location` and `window.parent.location` setters would throw
+// instead. A failure is logged and never rethrown, so the caller's fallback
+// cannot navigate a second time.
 function navigate(a: AnchorLike, url: string, isMiddle: boolean): void {
   const resolved = resolveSafeNavigationUrl(url);
   if (!resolved) return;
-  // An over-long recovery URL would be rejected by the platform before the
-  // handler runs, losing the click entirely. Carry it in a form body instead.
-  if (
-    !isMiddle &&
-    resolved.length > MAX_REBUILD_URL_LENGTH &&
-    resolved.includes(REBUILD_PATH) &&
-    submitRebuildNavigation(a, resolved)
-  ) {
-    return;
-  }
-  const target = a.getAttribute('target') || (isMiddle ? '_blank' : '_self');
-  if (target === '_blank' || isMiddle) {
-    window.open(resolved, target, 'noopener,noreferrer');
-  } else {
-    location.href = resolved;
+  const target = isMiddle ? '_blank' : effectiveTarget(a);
+  try {
+    // An over-long recovery URL would be rejected by the platform before the
+    // handler runs, losing the click entirely. Carry it in a form body instead.
+    if (
+      !isMiddle &&
+      resolved.length > MAX_REBUILD_URL_LENGTH &&
+      resolved.includes(REBUILD_PATH) &&
+      submitRebuildNavigation(resolved, target)
+    ) {
+      return;
+    }
+    if (target === '' || target === '_self') {
+      location.href = resolved;
+    } else if (target === '_blank') {
+      window.open(resolved, '_blank', 'noopener,noreferrer');
+    } else if (!window.open(resolved, target)) {
+      log.warn('tsjs-creative:click: navigation to target was blocked', target);
+    }
+  } catch (err) {
+    log.warn('tsjs-creative:click: navigation failed', err);
   }
 }
 
