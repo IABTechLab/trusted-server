@@ -27,6 +27,7 @@ use crate::ec::{EcContext, EidSyncSource, checked_current_timestamp};
 use crate::error::{TrustedServerError, http_error};
 use crate::http_util::is_navigation_request;
 use crate::platform::RuntimeServices;
+use crate::request_timing::{Phase, RequestTimings};
 use crate::response_privacy::{
     apply_identity_response_headers_with_cache_privacy, enforce_set_cookie_cache_privacy,
     enforce_terminal_private_cache_privacy,
@@ -77,13 +78,17 @@ impl IdentityApp {
         services: &RuntimeServices,
         request: &Request,
     ) -> Result<IdentityRequest, Report<TrustedServerError>> {
-        let geo = services
-            .geo()
-            .lookup(services.client_info().client_ip)
-            .unwrap_or_else(|error| {
-                log::warn!("Identity geo lookup fails: {error}");
-                None
-            });
+        let geo = {
+            let _span = RequestTimings::from_extensions(request.extensions())
+                .map(|timings| timings.span(Phase::Geo));
+            services
+                .geo()
+                .lookup(services.client_info().client_ip)
+                .unwrap_or_else(|error| {
+                    log::warn!("Identity geo lookup fails: {error}");
+                    None
+                })
+        };
         let mut context =
             EcContext::read_from_request_with_geo(&self.settings, request, services, geo.as_ref())?;
         let user_agent = request
@@ -111,7 +116,7 @@ impl IdentityApp {
         context.set_device_signals(signals);
         Ok(IdentityRequest {
             context,
-            graph: self.identity_graph(),
+            graph: self.identity_graph_timed(request.extensions()),
             creation_allowed,
             eids_cookie: cookie_value_all_fields(request, COOKIE_TS_EIDS).map(str::to_owned),
             sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request)
@@ -204,7 +209,9 @@ impl IdentityApp {
             // nor expiring origin identity cookies may pass this boundary.
             self.filter_ineligible_identity_cookies(response, false);
         }
-        let graph = self.identity_graph().filter(|_| use_store);
+        let graph = self
+            .identity_graph_timed(response.extensions())
+            .filter(|_| use_store);
         // Navigation time controls record writes and positive mirror rebuilding.
         // Finalization may separately read checked time on a nonnavigation only
         // to expire a carried mirror for known remembered provider opt-outs.

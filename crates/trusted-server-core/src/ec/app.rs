@@ -29,13 +29,15 @@ use std::sync::Arc;
 
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
-use edgezero_core::http::{Method, Request, Response};
+use edgezero_core::http::{Extensions, Method, Request, Response};
 use edgezero_core::router::RouterBuilder;
 use error_stack::Report;
 
 use crate::error::{TrustedServerError, http_error};
 use crate::integrations::gpt_diagnostics::prepare_request;
 use crate::integrations::prebid::{PrebidConsentHashFormat, PrebidIntegrationConfig};
+use crate::platform::TimedKvStore;
+use crate::request_timing::RequestTimings;
 use crate::settings::Settings;
 
 use super::admin::{
@@ -201,6 +203,21 @@ impl IdentityApp {
         self.record_store
             .as_ref()
             .map(|store| KvIdentityGraph::from_shared(Arc::clone(store) as Arc<dyn EcKvStore>))
+    }
+
+    /// Returns [`Self::identity_graph`], recording store latency into the
+    /// request's timing collector when `extensions` carries one.
+    ///
+    /// Each store call through the returned graph adds to
+    /// [`Phase::EcKv`](crate::request_timing::Phase::EcKv). Without a
+    /// collector this is [`Self::identity_graph`].
+    #[must_use]
+    pub fn identity_graph_timed(&self, extensions: &Extensions) -> Option<KvIdentityGraph> {
+        let store = Arc::clone(self.record_store.as_ref()?) as Arc<dyn EcKvStore>;
+        Some(match RequestTimings::from_extensions(extensions) {
+            Some(timings) => KvIdentityGraph::new(TimedKvStore::new(store, timings)),
+            None => KvIdentityGraph::from_shared(store),
+        })
     }
 
     /// Returns the rate limiter for sync endpoints and provider lookups.
