@@ -183,6 +183,19 @@ test('requires every non-reusable PR job to set a timeout', () => {
   })
 })
 
+test('rejects a PR workflow that yq cannot parse', () => {
+  withFixture(({ root, formatPath }) => {
+    writeFileSync(
+      formatPath,
+      workflow('format-rust').replace(
+        'runs-on: ubuntu-latest',
+        'runs-on: [ubuntu-latest'
+      )
+    )
+    assertRejected(root, /could not read/)
+  })
+})
+
 test('checks workflows with string and list pull_request triggers', () => {
   withFixture(({ root, formatPath }) => {
     const source = workflow('format-rust', { timeout: false })

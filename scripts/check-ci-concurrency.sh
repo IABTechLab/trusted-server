@@ -67,8 +67,14 @@ check_workflow() {
   local cancel
   local job
   local timeout
+  local is_pr
+  local jobs
 
-  [[ "$(has_pull_request_trigger "$file")" == true ]] || return 0
+  if ! is_pr=$(has_pull_request_trigger "$file"); then
+    report_error "$file" "yq could not read this workflow."
+    return 0
+  fi
+  [[ "$is_pr" == true ]] || return 0
 
   group=$("$yq_bin" -r '.concurrency.group // ""' "$file")
   cancel=$("$yq_bin" -r '.concurrency."cancel-in-progress" // ""' "$file")
@@ -76,13 +82,17 @@ check_workflow() {
     report_error "$file" "PR workflow concurrency must be the first-attempt per-PR cancellation block from test.yml."
   fi
 
+  if ! jobs=$("$yq_bin" -r '.jobs | to_entries[] | select(.value.uses == null) | .key' "$file"); then
+    report_error "$file" "yq could not list the jobs in this workflow."
+    return 0
+  fi
   while IFS= read -r job; do
     [[ -n "$job" ]] || continue
     timeout=$(YQ_JOB=$job "$yq_bin" -r '.jobs[strenv(YQ_JOB)]."timeout-minutes" // 0' "$file")
     if [[ ! "$timeout" =~ ^[1-9][0-9]*$ && "$timeout" != "\${{ "*" }}" ]]; then
       report_error "$file" "Job '$job' must set a positive timeout-minutes value."
     fi
-  done < <("$yq_bin" -r '.jobs | to_entries[] | select(.value.uses == null) | .key' "$file")
+  done <<< "$jobs"
 }
 
 while IFS= read -r -d '' workflow_file; do
