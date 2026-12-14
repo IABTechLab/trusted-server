@@ -513,12 +513,16 @@ existing exceptions are preserved. If the publisher supplies a
 instead. The relay forwards the original consent signals; downstream auction
 endpoints remain responsible for enforcing consent for their individual vendors.
 Legacy top-level TCF settings are left unchanged; use the namespaced
-`consentManagement.gdpr` configuration for relay consent handling.
+`consentManagement.gdpr` configuration for relay consent handling. When the
+automatic managed-ID collector described below is active, the shim writes these
+rule updates through that collector: they do not count as a publisher taking
+GDPR ownership, and a later publisher GDPR configuration still takes over.
 
 For production, omit `relay_soft_vendor_exception`; it defaults to false. The
 shim then leaves publisher consent rules unchanged. Binaries older than this
 setting reject the key, even when it is set to false, so remove it from the
 stored configuration before rolling back.
+
 Without a publisher-configured relay GVL identity or exception, Prebid's normal
 TCF vendor enforcement can still block relay auctions. Enabling this testing
 option is not a substitute for a production consent policy, and it does not set
