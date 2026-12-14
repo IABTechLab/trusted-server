@@ -77,7 +77,8 @@ call compiles unchanged and gains the stricter behavior.
 
 New body:
 
-1. Return when `config.check_expiration` is false.
+1. Return when `config.check_expiration` is false. Otherwise read the clock
+   once, so both sources are judged against the same moment.
 2. If `ctx.tcf` is expired, record its age in days and set it to `None`.
 3. If `ctx.gpp.eu_tcf` is expired, record its age in days and set it to
    `None`.
@@ -197,15 +198,16 @@ Conflict detection (`apply_tcf_conflict_resolution`):
   `allows_ec_creation` is `true`. (The pair is this way round because today
   both sides compare as "no" and the standalone string is kept, so the test
   fails before the fix.)
-- **Red** `newest_conflict_within_threshold_falls_back_to_storage_refusal`:
-  standalone P1 yes / P4 no, GPP P1 no / P4 no, timestamps inside the
-  freshness threshold. GPP's refusal wins.
-- **Red** `newest_conflict_outside_threshold_picks_newer_storage_refusal`: the
-  same pair, with GPP newer by more than the threshold. GPP wins. Make the
-  older standalone string the stricter one in a second case
-  (`newest_conflict_outside_threshold_picks_newer_storage_grant`) and confirm
-  the newer grant wins, so newest never falls back to restrictive outside the
-  threshold.
+- **Red** `storage_conflict_selects_the_expected_source_in_every_mode`: one
+  table of storage-only versus storage-refusing pairs, in both directions.
+  Restrictive keeps a stricter standalone string and permissive keeps a
+  granting one. Newest, inside the freshness threshold, picks the refusal
+  whichever source holds it; outside the threshold, it picks the newer string
+  whether that is a grant or a refusal and whichever source it is, so newest
+  never falls back to restrictive outside the threshold. The cases where GPP
+  should win fail on the current code; the cases where the standalone string
+  should win pin that direction. Mutating any branch of the mode selection,
+  or the newest timestamp comparison, fails a case.
 - **Red** `tcf_consent_level_orders_every_purpose_combination`: all four
   (P1, P4) combinations classify as expected, including P1 no / P4 yes as
   `RefusesStorage`, and the levels order

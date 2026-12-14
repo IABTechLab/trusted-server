@@ -168,12 +168,14 @@ fn apply_expiration_check(ctx: &mut ConsentContext, config: &ConsentConfig) {
     if !config.check_expiration {
         return;
     }
-    let max_age_days = config.max_consent_age_days;
-    let standalone_age_days = take_if_expired(&mut ctx.tcf, max_age_days);
+    // One clock read, so both sources are judged against the same moment.
+    let now_ds = now_deciseconds();
+    let max_age_ds = u64::from(config.max_consent_age_days) * DECISECONDS_PER_DAY;
+    let standalone_age_days = take_if_expired(&mut ctx.tcf, now_ds, max_age_ds);
     let gpp_age_days = ctx
         .gpp
         .as_mut()
-        .and_then(|gpp| take_if_expired(&mut gpp.eu_tcf, max_age_days));
+        .and_then(|gpp| take_if_expired(&mut gpp.eu_tcf, now_ds, max_age_ds));
     if standalone_age_days.is_none() && gpp_age_days.is_none() {
         return;
     }
@@ -522,19 +524,19 @@ pub(crate) fn now_deciseconds() -> u64 {
     dur.as_secs() * 10 + u64::from(dur.subsec_millis()) / 100
 }
 
-/// Returns the age of a TCF consent string in days.
-fn consent_age_days(tcf: &types::TcfConsent) -> u64 {
-    now_deciseconds().saturating_sub(tcf.last_updated_ds) / DECISECONDS_PER_DAY
-}
-
-/// Clears `tcf` when it is older than `max_age_days` and returns its age in days.
-fn take_if_expired(tcf: &mut Option<types::TcfConsent>, max_age_days: u32) -> Option<u64> {
-    let age_days = tcf
-        .as_ref()
-        .filter(|tcf| is_consent_expired(tcf, max_age_days))
-        .map(consent_age_days)?;
+/// Clears `tcf` when, at `now_ds`, it is older than `max_age_ds`, and returns
+/// its age in days.
+fn take_if_expired(
+    tcf: &mut Option<types::TcfConsent>,
+    now_ds: u64,
+    max_age_ds: u64,
+) -> Option<u64> {
+    let age_ds = now_ds.saturating_sub(tcf.as_ref()?.last_updated_ds);
+    if age_ds <= max_age_ds {
+        return None;
+    }
     *tcf = None;
-    Some(age_days)
+    Some(age_ds / DECISECONDS_PER_DAY)
 }
 
 /// Checks whether a TCF consent string has expired.
@@ -1772,48 +1774,102 @@ mod tests {
         );
     }
 
+    /// Storage-only versus storage-refusing pairs, in both directions. The two
+    /// sources differ on Purpose 1, so the effective storage value names the
+    /// source that won.
     #[test]
-    fn newest_conflict_within_threshold_falls_back_to_storage_refusal() {
-        let now = super::now_deciseconds();
-        let mut ctx = two_source_context(tcf_with(true, false, now), tcf_with(false, false, now));
-
-        settle_tcf_sources(&mut ctx, &config_with_mode(ConflictMode::Newest));
-
-        assert_eq!(
-            effective_storage(&ctx),
-            Some(false),
-            "should fall back to the storage refusal inside the freshness threshold"
-        );
-    }
-
-    #[test]
-    fn newest_conflict_outside_threshold_picks_newer_storage_refusal() {
+    fn storage_conflict_selects_the_expected_source_in_every_mode() {
         let now = super::now_deciseconds();
         let older = now - 60 * super::DECISECONDS_PER_DAY;
-        let mut ctx = two_source_context(tcf_with(true, false, older), tcf_with(false, false, now));
+        let cases = [
+            // (mode, standalone P1, standalone updated, GPP P1, GPP updated, expected P1, case)
+            (
+                ConflictMode::Restrictive,
+                false,
+                now,
+                true,
+                now,
+                false,
+                "restrictive keeps the stricter standalone",
+            ),
+            (
+                ConflictMode::Permissive,
+                true,
+                now,
+                false,
+                now,
+                true,
+                "permissive keeps the granting standalone",
+            ),
+            (
+                ConflictMode::Newest,
+                true,
+                now,
+                false,
+                now,
+                false,
+                "newest inside threshold picks the GPP refusal",
+            ),
+            (
+                ConflictMode::Newest,
+                false,
+                now,
+                true,
+                now,
+                false,
+                "newest inside threshold keeps the standalone refusal",
+            ),
+            (
+                ConflictMode::Newest,
+                true,
+                older,
+                false,
+                now,
+                false,
+                "newest picks the newer GPP refusal",
+            ),
+            (
+                ConflictMode::Newest,
+                false,
+                older,
+                true,
+                now,
+                true,
+                "newest picks the newer GPP grant",
+            ),
+            (
+                ConflictMode::Newest,
+                true,
+                now,
+                false,
+                older,
+                true,
+                "newest keeps the newer standalone grant",
+            ),
+            (
+                ConflictMode::Newest,
+                false,
+                now,
+                true,
+                older,
+                false,
+                "newest keeps the newer standalone refusal",
+            ),
+        ];
+        for (mode, standalone_p1, standalone_ds, gpp_p1, gpp_ds, expected, case) in cases {
+            let mut ctx = two_source_context(
+                tcf_with(standalone_p1, false, standalone_ds),
+                tcf_with(gpp_p1, false, gpp_ds),
+            );
 
-        settle_tcf_sources(&mut ctx, &config_with_mode(ConflictMode::Newest));
+            settle_tcf_sources(&mut ctx, &config_with_mode(mode));
 
-        assert_eq!(
-            effective_storage(&ctx),
-            Some(false),
-            "should pick the newer GPP refusal outside the freshness threshold"
-        );
-    }
-
-    #[test]
-    fn newest_conflict_outside_threshold_picks_newer_storage_grant() {
-        let now = super::now_deciseconds();
-        let older = now - 60 * super::DECISECONDS_PER_DAY;
-        let mut ctx = two_source_context(tcf_with(false, false, older), tcf_with(true, false, now));
-
-        settle_tcf_sources(&mut ctx, &config_with_mode(ConflictMode::Newest));
-
-        assert_eq!(
-            effective_storage(&ctx),
-            Some(true),
-            "should pick the newer GPP grant outside the freshness threshold"
-        );
+            assert_eq!(
+                effective_storage(&ctx),
+                Some(expected),
+                "should hold: {case}"
+            );
+        }
     }
 
     #[test]
