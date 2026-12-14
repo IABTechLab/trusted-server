@@ -482,6 +482,49 @@ describe('tsjs-prebid production artifacts', () => {
     }
   );
 
+  it.each([
+    { label: 'an empty auction', auctionEnabled: true, adUnits: [] },
+    {
+      label: 'an auction while the relay is off',
+      auctionEnabled: false,
+      adUnits: [
+        {
+          code: 'relay-off-slot',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          bids: [{ bidder: 'rubicon', params: { accountId: 1, siteId: 1, zoneId: 1 } }],
+        },
+      ],
+    },
+  ])('leaves publisher consent rules unchanged for $label', async ({ auctionEnabled, adUnits }) => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow, { relaySoftVendorException: true, auctionEnabled });
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      pageWindow.eval(shimCode);
+      const gdpr = {
+        cmpApi: 'static',
+        consentData: {
+          gdprApplies: true,
+          tcString: 'example-consent',
+          purpose: { consents: { 1: true, 2: true }, legitimateInterests: {} },
+          vendor: { consents: {}, legitimateInterests: {} },
+        },
+      };
+      pageWindow.pbjs.setConfig({ consentManagement: { gdpr } });
+
+      await new Promise((resolve) => {
+        pageWindow.pbjs.requestBids({ adUnits, timeout: 1000, bidsBackHandler: resolve });
+      });
+
+      expect(pageWindow.pbjs.getConfig('consentManagement').gdpr).toEqual(gdpr);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  });
+
   // Prebid 10.26's tcfControl falls back to each purpose's default rule when
   // an explicit `gdpr.rules` array omits it. The relay guard relies on that:
   // writing `rules: [basicAds]` must leave Purpose 1 enforcement in place, and
@@ -611,7 +654,7 @@ describe('tsjs-prebid production artifacts', () => {
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
     // The shim includes the CMP reporter for the SharedID consent hash
     // (71,886 characters on main). Relay consent handling, including its
-    // automatic-CMP ownership guard, brings it to 73,082. Keep it below 74 KB
+    // automatic-CMP ownership guard, brings it to 73,085. Keep it below 74 KB
     // to catch accidental imports of the separate runtime.
     expect(shimCode.length).toBeLessThan(74_000);
     expect(shimCode).toContain('markWinningBidAsUsed');

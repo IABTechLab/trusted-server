@@ -2883,7 +2883,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
     };
 
     try {
-      if (adUnits.length > 0 && injected?.relaySoftVendorException === true) {
+      if (auctionEnabled && adUnits.length > 0 && injected?.relaySoftVendorException === true) {
         prepareRelayConsent();
       }
       return originalRequestBids(opts);
