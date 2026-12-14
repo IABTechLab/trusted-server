@@ -148,6 +148,57 @@ pub mod tests {
     use crate::response_privacy::TerminalPrivateResponse;
     use crate::settings::Settings;
 
+    /// Encodes a raw TC string, last updated at `updated_ds` (deciseconds
+    /// since the Unix epoch), that grants the 1-based `purposes` and vendor
+    /// consent to `vendors`.
+    #[must_use]
+    pub fn encode_tc_string_at(purposes: &[usize], vendors: &[u16], updated_ds: u64) -> String {
+        use base64::Engine as _;
+
+        let max_vendor = vendors.iter().copied().max().unwrap_or(0);
+        let mut bits = vec![false; 230 + usize::from(max_vendor)];
+        let mut write = |offset: usize, width: usize, value: u64| {
+            for bit in 0..width {
+                bits[offset + bit] = (value >> (width - 1 - bit)) & 1 == 1;
+            }
+        };
+        // Core segment: version 2, created/updated, CMP 1 v1, language and
+        // publisher country EN, vendor list 1, policy 2, bitfield vendors.
+        write(0, 6, 2);
+        write(6, 36, updated_ds);
+        write(42, 36, updated_ds);
+        write(78, 12, 1);
+        write(90, 12, 1);
+        write(108, 6, u64::from(b'E' - b'A'));
+        write(114, 6, u64::from(b'N' - b'A'));
+        write(120, 12, 1);
+        write(132, 6, 2);
+        write(201, 6, u64::from(b'E' - b'A'));
+        write(207, 6, u64::from(b'N' - b'A'));
+        write(213, 16, u64::from(max_vendor));
+        for purpose in purposes {
+            bits[151 + purpose] = true;
+        }
+        for vendor in vendors {
+            bits[229 + usize::from(*vendor)] = true;
+        }
+        let bytes: Vec<u8> = bits
+            .chunks(8)
+            .map(|chunk| {
+                chunk.iter().enumerate().fold(0_u8, |byte, (index, bit)| {
+                    byte | (u8::from(*bit) << (7 - index))
+                })
+            })
+            .collect();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// [`encode_tc_string_at`] last updated now, so the TCF age limit keeps it.
+    #[must_use]
+    pub fn encode_tc_string(purposes: &[usize], vendors: &[u16]) -> String {
+        encode_tc_string_at(purposes, vendors, crate::consent::now_deciseconds())
+    }
+
     /// GDPR consent with TCF Purposes 1 and 4 and the given vendor consents.
     #[must_use]
     pub fn consent_granting_vendors(vendor_consents: Vec<u16>) -> ConsentContext {

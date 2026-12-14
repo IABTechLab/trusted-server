@@ -382,25 +382,28 @@ pub(crate) fn tcf_vendor_consent_denied(ctx: &ConsentContext, vendor_id: NonZero
 /// Whether the consent strings stored with an EC row withhold vendor consent
 /// from any of `vendor_ids`.
 ///
-/// Decodes `tcf` and `gpp` as a request's consent cookies would be decoded
-/// and applies [`tcf_vendor_consent_denied`] to each vendor. A row that
-/// stored neither string is not governed by TCF and denies no vendor; a
-/// stored TC string that no longer decodes still marks the row as TCF
-/// governed, so every vendor is denied.
+/// Decodes `tcf` and `gpp` as a request's consent cookies would be decoded,
+/// applies the configured TCF age limit as a request would, and applies
+/// [`tcf_vendor_consent_denied`] to each vendor. A row that stored neither
+/// string is not governed by TCF and denies no vendor; a stored TC string
+/// that no longer decodes, or is older than `max_consent_age_days`, still
+/// marks the row as TCF governed, so every vendor is denied.
 #[must_use]
 pub(crate) fn stored_consent_denies_any_vendor(
     tcf: Option<&str>,
     gpp: Option<&str>,
     vendor_ids: &[NonZeroU16],
+    config: &ConsentConfig,
 ) -> bool {
     if vendor_ids.is_empty() || (tcf.is_none() && gpp.is_none()) {
         return false;
     }
-    let context = build_context_from_signals(&RawConsentSignals {
+    let mut context = build_context_from_signals(&RawConsentSignals {
         raw_tc_string: tcf.map(ToOwned::to_owned),
         raw_gpp_string: gpp.map(ToOwned::to_owned),
         ..RawConsentSignals::default()
     });
+    apply_expiration_check(&mut context, config);
     vendor_ids
         .iter()
         .any(|vendor| tcf_vendor_consent_denied(&context, *vendor))
@@ -833,7 +836,6 @@ mod tests {
         has_tcf_vendor_consent, stored_consent_denies_any_vendor,
     };
     use crate::consent::jurisdiction::Jurisdiction;
-    use crate::consent::tcf::tests::encode_tc_string;
     use crate::consent::types::{
         ConsentContext, GppConsent, PrivacyFlag, RawConsentSignals, TcfConsent, UsPrivacy,
     };
@@ -841,6 +843,7 @@ mod tests {
     use crate::constants::COOKIE_SOURCEPOINT_TCF;
     use crate::cookies::parse_cookies_to_jar;
     use crate::geo::GeoInfo;
+    use crate::test_support::tests::encode_tc_string;
     use std::num::NonZeroU16;
 
     #[test]
@@ -2495,11 +2498,21 @@ mod tests {
         let granted = encode_tc_string(&[1, 4], &[3, 7]);
 
         assert!(
-            stored_consent_denies_any_vendor(Some(&refused), None, &[vendor]),
+            stored_consent_denies_any_vendor(
+                Some(&refused),
+                None,
+                &[vendor],
+                &ConsentConfig::default()
+            ),
             "should deny the vendor the stored TC string refuses"
         );
         assert!(
-            !stored_consent_denies_any_vendor(Some(&granted), None, &[vendor]),
+            !stored_consent_denies_any_vendor(
+                Some(&granted),
+                None,
+                &[vendor],
+                &ConsentConfig::default()
+            ),
             "should allow the vendor the stored TC string grants"
         );
     }
@@ -2510,12 +2523,44 @@ mod tests {
         let refused = encode_tc_string(&[1, 4], &[3]);
 
         assert!(
-            !stored_consent_denies_any_vendor(None, None, &[vendor]),
+            !stored_consent_denies_any_vendor(None, None, &[vendor], &ConsentConfig::default()),
             "should not gate a row that TCF never governed"
         );
         assert!(
-            !stored_consent_denies_any_vendor(Some(&refused), None, &[]),
+            !stored_consent_denies_any_vendor(Some(&refused), None, &[], &ConsentConfig::default()),
             "should not gate a partner without vendors"
+        );
+    }
+
+    #[test]
+    fn stored_consent_older_than_the_age_limit_denies_a_granted_vendor() {
+        // Arrange: the stored string grants vendor 7 but was last updated two
+        // years ago, past the default 13-month limit.
+        let vendor = std::num::NonZeroU16::new(7).expect("should be nonzero");
+        let two_years_ds = 2 * 365 * 24 * 60 * 60 * 10;
+        let stale = crate::test_support::tests::encode_tc_string_at(
+            &[1, 4],
+            &[7],
+            super::now_deciseconds() - two_years_ds,
+        );
+        let unchecked = ConsentConfig {
+            check_expiration: false,
+            ..ConsentConfig::default()
+        };
+
+        // Act + Assert
+        assert!(
+            stored_consent_denies_any_vendor(
+                Some(&stale),
+                None,
+                &[vendor],
+                &ConsentConfig::default()
+            ),
+            "should deny a vendor whose stored grant has expired"
+        );
+        assert!(
+            !stored_consent_denies_any_vendor(Some(&stale), None, &[vendor], &unchecked),
+            "should keep the grant when expiration checks are off"
         );
     }
 
@@ -2524,7 +2569,12 @@ mod tests {
         let vendor = std::num::NonZeroU16::new(7).expect("should be nonzero");
 
         assert!(
-            stored_consent_denies_any_vendor(Some("!!!not-a-tc-string!!!"), None, &[vendor]),
+            stored_consent_denies_any_vendor(
+                Some("!!!not-a-tc-string!!!"),
+                None,
+                &[vendor],
+                &ConsentConfig::default()
+            ),
             "should fail closed on an undecodable stored TC string"
         );
     }

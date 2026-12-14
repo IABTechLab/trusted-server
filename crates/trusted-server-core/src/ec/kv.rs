@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use error_stack::{Report, ResultExt};
 
+use crate::consent_config::ConsentConfig;
 use crate::error::TrustedServerError;
 
 use super::coordinator::results::LookupResults;
@@ -928,8 +929,9 @@ impl KvIdentityGraph {
     ///
     /// Returns [`UpsertResult::VendorConsentDenied`] without writing when the
     /// consent stored with the entry withholds TCF vendor consent from any of
-    /// `gating_tcf_vendor_ids`. A server-to-server write carries no reader
-    /// consent of its own, so the consent the row was created with decides.
+    /// `gating_tcf_vendor_ids`, or carries a TC string older than
+    /// `consent_config` allows. A server-to-server write carries no reader
+    /// consent of its own, so the consent stored with the row decides.
     ///
     /// # Errors
     ///
@@ -941,6 +943,7 @@ impl KvIdentityGraph {
         partner_id: &str,
         uid: &str,
         gating_tcf_vendor_ids: &[NonZeroU16],
+        consent_config: &ConsentConfig,
     ) -> Result<UpsertResult, Report<TrustedServerError>> {
         for attempt in 0..MAX_CAS_RETRIES {
             let (mut entry, generation) = match self.get(ec_id).await? {
@@ -956,6 +959,7 @@ impl KvIdentityGraph {
                 entry.consent.tcf.as_deref(),
                 entry.consent.gpp.as_deref(),
                 gating_tcf_vendor_ids,
+                consent_config,
             ) {
                 return Ok(UpsertResult::VendorConsentDenied);
             }
@@ -2388,7 +2392,7 @@ mod tests {
         let ec_id = format!("{}.ABC123", "a".repeat(64));
 
         let result = kv
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[])
+            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[], &ConsentConfig::default())
             .await
             .expect("should not error on missing key");
         assert_eq!(
@@ -2421,7 +2425,13 @@ mod tests {
             .expect("should create a near-full row");
 
         let result = kv
-            .upsert_partner_id_if_exists(&ec_id, "full.example.com", &uid, &[])
+            .upsert_partner_id_if_exists(
+                &ec_id,
+                "full.example.com",
+                &uid,
+                &[],
+                &ConsentConfig::default(),
+            )
             .await
             .expect("should report a full row as a result, not an error");
 
@@ -2450,7 +2460,7 @@ mod tests {
             .expect("should create");
 
         let first = kv
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[])
+            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[], &ConsentConfig::default())
             .await
             .expect("should write partner id");
         assert_eq!(
@@ -2460,7 +2470,7 @@ mod tests {
         );
 
         let second = kv
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[])
+            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[], &ConsentConfig::default())
             .await
             .expect("should detect unchanged uid");
         assert_eq!(
@@ -2480,7 +2490,7 @@ mod tests {
             .expect("should seed live entry");
 
         let result = graph
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[])
+            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[], &ConsentConfig::default())
             .await
             .expect("should retry and write after one generation conflict");
 
@@ -2506,7 +2516,7 @@ mod tests {
             .expect("should create tombstone");
 
         let result = kv
-            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[])
+            .upsert_partner_id_if_exists(&ec_id, "ssp_x", "uid-1", &[], &ConsentConfig::default())
             .await
             .expect("should not error on tombstone");
         assert_eq!(
@@ -2526,7 +2536,7 @@ mod tests {
         let granted_id = format!("{}.ABC123", "b".repeat(64));
         for (ec_id, vendors) in [(&refused_id, vec![3]), (&granted_id, vec![3, 7])] {
             let mut entry = live_entry();
-            entry.consent.tcf = Some(crate::consent::tcf::tests::encode_tc_string(
+            entry.consent.tcf = Some(crate::test_support::tests::encode_tc_string(
                 &[1, 4],
                 &vendors,
             ));
@@ -2535,11 +2545,23 @@ mod tests {
 
         // Act
         let refused = kv
-            .upsert_partner_id_if_exists(&refused_id, "ssp_x", "uid-1", &[vendor])
+            .upsert_partner_id_if_exists(
+                &refused_id,
+                "ssp_x",
+                "uid-1",
+                &[vendor],
+                &ConsentConfig::default(),
+            )
             .await
             .expect("should read the refusing row");
         let granted = kv
-            .upsert_partner_id_if_exists(&granted_id, "ssp_x", "uid-1", &[vendor])
+            .upsert_partner_id_if_exists(
+                &granted_id,
+                "ssp_x",
+                "uid-1",
+                &[vendor],
+                &ConsentConfig::default(),
+            )
             .await
             .expect("should write the granting row");
 
@@ -3000,7 +3022,13 @@ mod tests {
             let store = ConflictInjectingEcKv::new(MAX_CAS_RETRIES + 1);
             store.seed(&ec_id, &live_entry()).await;
             KvIdentityGraph::new(store)
-                .upsert_partner_id_if_exists(&ec_id, "partner", "uid", &[])
+                .upsert_partner_id_if_exists(
+                    &ec_id,
+                    "partner",
+                    "uid",
+                    &[],
+                    &ConsentConfig::default(),
+                )
                 .await
                 .expect_err("should exhaust CAS retries")
         };
@@ -3088,9 +3116,15 @@ mod tests {
             "should tombstone an issued identity despite a lagging lookup"
         );
         assert_eq!(
-            kv.upsert_partner_id_if_exists(&ec_id, "partner", "uid", &[])
-                .await
-                .expect("should check batch-sync eligibility"),
+            kv.upsert_partner_id_if_exists(
+                &ec_id,
+                "partner",
+                "uid",
+                &[],
+                &ConsentConfig::default()
+            )
+            .await
+            .expect("should check batch-sync eligibility"),
             UpsertResult::ConsentWithdrawn,
             "should not revive the withdrawn identity through batch sync"
         );

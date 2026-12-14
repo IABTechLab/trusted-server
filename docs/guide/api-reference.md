@@ -521,8 +521,9 @@ request on this path is proxied to the publisher origin.
   `ineligible`. So does an entry whose stored consent withholds TCF vendor
   consent from the partner's `tcf_vendor_id` or from a provider vendor that
   gates its source. The request carries no reader consent, so the TCF or GPP
-  string stored when the entry was created decides; an entry stored without
-  either string is not gated.
+  string stored when the entry was created decides, and a stored TC string
+  older than `[consent].max_consent_age_days` counts as refused, as it does on
+  a request. An entry stored without either string is not gated.
 - If a KV infrastructure failure occurs, every valid mapping in the failing
   group and each unprocessed valid group is rejected as `kv_unavailable`; no
   later group is updated. Already processed groups keep their outcomes, and

@@ -21,6 +21,7 @@ use error_stack::{Report, ResultExt};
 use http::{Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
+use crate::consent_config::ConsentConfig;
 use crate::error::TrustedServerError;
 use crate::http_util::read_request_body;
 
@@ -53,6 +54,7 @@ trait BatchSyncWriter {
         partner_id: &str,
         uid: &str,
         gating_tcf_vendor_ids: &[NonZeroU16],
+        consent_config: &ConsentConfig,
     ) -> Result<UpsertResult, Report<TrustedServerError>>;
 }
 
@@ -63,6 +65,7 @@ impl BatchSyncWriter for KvIdentityGraph {
         partner_id: &str,
         uid: &str,
         gating_tcf_vendor_ids: &[NonZeroU16],
+        consent_config: &ConsentConfig,
     ) -> Result<UpsertResult, Report<TrustedServerError>> {
         KvIdentityGraph::upsert_partner_id_if_exists(
             self,
@@ -70,6 +73,7 @@ impl BatchSyncWriter for KvIdentityGraph {
             partner_id,
             uid,
             gating_tcf_vendor_ids,
+            consent_config,
         )
         .await
     }
@@ -125,6 +129,8 @@ struct MappingGroup {
 /// Handles `POST /_ts/api/v1/batch-sync`.
 ///
 /// A body over the 2 MB cap is answered with a 413 `body_too_large` response.
+/// `consent_config` supplies the TCF age limit applied to the consent stored
+/// with each EC row.
 ///
 /// # Errors
 ///
@@ -134,9 +140,10 @@ pub async fn handle_batch_sync(
     kv: &KvIdentityGraph,
     registry: &PartnerRegistry,
     rate_limiter: &dyn RateLimiter,
+    consent_config: &ConsentConfig,
     req: Request<EdgeBody>,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
-    handle_batch_sync_with_writer(kv, registry, rate_limiter, req).await
+    handle_batch_sync_with_writer(kv, registry, rate_limiter, consent_config, req).await
 }
 
 /// Builds the local `501 Not Implemented` response for
@@ -190,6 +197,7 @@ async fn handle_batch_sync_with_writer<W: BatchSyncWriter>(
     writer: &W,
     registry: &PartnerRegistry,
     rate_limiter: &dyn RateLimiter,
+    consent_config: &ConsentConfig,
     req: Request<EdgeBody>,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
     // 1. Authenticate
@@ -243,6 +251,7 @@ async fn handle_batch_sync_with_writer<W: BatchSyncWriter>(
         &partner.source_domain,
         registry.is_provider_owned(&partner.source_domain),
         &gating_tcf_vendor_ids,
+        consent_config,
         &body.mappings,
     )
     .await;
@@ -270,10 +279,18 @@ async fn process_mappings_for_partner<W: BatchSyncWriter>(
     partner_id: &str,
     provider_owned: bool,
     gating_tcf_vendor_ids: &[NonZeroU16],
+    consent_config: &ConsentConfig,
     mappings: &[SyncMapping],
 ) -> (usize, Vec<MappingError>) {
     if !provider_owned {
-        return process_mappings(writer, partner_id, gating_tcf_vendor_ids, mappings).await;
+        return process_mappings(
+            writer,
+            partner_id,
+            gating_tcf_vendor_ids,
+            consent_config,
+            mappings,
+        )
+        .await;
     }
     log::info!(
         "Batch sync: rejecting {} mappings for provider-owned source '{partner_id}'",
@@ -300,6 +317,7 @@ async fn process_mappings<W: BatchSyncWriter>(
     writer: &W,
     partner_id: &str,
     gating_tcf_vendor_ids: &[NonZeroU16],
+    consent_config: &ConsentConfig,
     mappings: &[SyncMapping],
 ) -> (usize, Vec<MappingError>) {
     let mut errors = Vec::new();
@@ -348,6 +366,7 @@ async fn process_mappings<W: BatchSyncWriter>(
                 partner_id,
                 &group.partner_uid,
                 gating_tcf_vendor_ids,
+                consent_config,
             )
             .await
         {
@@ -551,6 +570,7 @@ mod tests {
             partner_id: &str,
             uid: &str,
             gating_tcf_vendor_ids: &[NonZeroU16],
+            _consent_config: &ConsentConfig,
         ) -> Result<UpsertResult, Report<TrustedServerError>> {
             self.calls.borrow_mut().push(WriterCall {
                 ec_id: ec_id.to_owned(),
@@ -633,9 +653,15 @@ mod tests {
             .body(EdgeBody::from("not-json"))
             .expect("should build test request");
 
-        let response = handle_batch_sync_with_writer(&writer, &registry, &limiter, req)
-            .await
-            .expect("should return oversized response");
+        let response = handle_batch_sync_with_writer(
+            &writer,
+            &registry,
+            &limiter,
+            &ConsentConfig::default(),
+            req,
+        )
+        .await
+        .expect("should return oversized response");
 
         assert_eq!(
             response.status(),
@@ -660,9 +686,15 @@ mod tests {
             .body(EdgeBody::from(oversized_body))
             .expect("should build test request");
 
-        let response = handle_batch_sync_with_writer(&writer, &registry, &limiter, req)
-            .await
-            .expect("should return oversized response");
+        let response = handle_batch_sync_with_writer(
+            &writer,
+            &registry,
+            &limiter,
+            &ConsentConfig::default(),
+            req,
+        )
+        .await
+        .expect("should return oversized response");
 
         assert_eq!(
             response.status(),
@@ -692,7 +724,11 @@ mod tests {
 
             let capture = LogCapture::start();
             let outcome = futures::executor::block_on(handle_batch_sync_with_writer(
-                &writer, &registry, &limiter, req,
+                &writer,
+                &registry,
+                &limiter,
+                &ConsentConfig::default(),
+                req,
             ));
 
             expectation.assert_outcome("batch sync", &outcome);
@@ -739,7 +775,11 @@ mod tests {
             .expect("should build test request");
 
         let response = futures::executor::block_on(handle_batch_sync_with_writer(
-            &writer, &registry, &limiter, req,
+            &writer,
+            &registry,
+            &limiter,
+            &ConsentConfig::default(),
+            req,
         ))
         .expect("should return oversized response");
 
@@ -765,7 +805,14 @@ mod tests {
             mapping(&format!("{}.ABC123", "a".repeat(64)), "u3", 1),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 1, "should count successful writes as accepted");
         assert_eq!(errors.len(), 2, "should reject invalid mappings only");
@@ -783,8 +830,15 @@ mod tests {
             mapping(&format!("{}.ABC123", "b".repeat(64)), "u2", 1),
         ];
 
-        let (accepted, errors) =
-            process_mappings_for_partner(&writer, "ids.example.com", true, &[], &mappings).await;
+        let (accepted, errors) = process_mappings_for_partner(
+            &writer,
+            "ids.example.com",
+            true,
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 0, "should accept nothing");
         assert_eq!(errors.len(), 2, "should reject each mapping");
@@ -805,7 +859,14 @@ mod tests {
             mapping(&format!("{}.ABC123", "b".repeat(64)), "u2", 1),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 1, "should accept the mapping after the full row");
         assert_eq!(errors.len(), 1, "should report only the full row");
@@ -833,7 +894,14 @@ mod tests {
             mapping(&format!("{}.ABC123", "c".repeat(64)), "u3", 1),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 1, "should keep accepted count before failure");
         assert_eq!(
@@ -865,7 +933,7 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build test request");
 
-        let response = handle_batch_sync(&kv, &registry, &limiter, req)
+        let response = handle_batch_sync(&kv, &registry, &limiter, &ConsentConfig::default(), req)
             .await
             .expect("should return response");
         assert_eq!(
@@ -931,7 +999,14 @@ mod tests {
             mapping(&withdrawn_ec_id, "uid-2", 101),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 0, "should not accept ineligible mappings");
         assert_eq!(errors.len(), 2, "should report both errors");
@@ -948,7 +1023,14 @@ mod tests {
         let ec_id = format!("{}.ABC123", "a".repeat(64));
         let mappings = vec![mapping(&ec_id, "uid-1", 100), mapping(&ec_id, "uid-1", 101)];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 2, "should accept every unchanged group member");
         assert!(
@@ -967,7 +1049,14 @@ mod tests {
             mapping(&ec_id, "uid-old", 100),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(
             accepted, 2,
@@ -997,7 +1086,14 @@ mod tests {
             mapping(&ec_id_a_upper, "a-last", 3),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 3, "should accept every valid group member");
         assert!(errors.is_empty(), "should report no errors");
@@ -1027,7 +1123,14 @@ mod tests {
             .map(|index| mapping(&ec_id, &format!("uid-{index}"), index as u64))
             .collect::<Vec<_>>();
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(
             accepted, MAX_BATCH_SIZE,
@@ -1055,7 +1158,14 @@ mod tests {
             mapping(&mixed_suffix, "mixed", 2),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 2, "should accept both distinct EC IDs");
         assert!(errors.is_empty(), "should report no errors");
@@ -1087,7 +1197,14 @@ mod tests {
             mapping(&ec_id, "   ", 3),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 2, "should accept valid group members");
         assert_eq!(errors.len(), 1, "should retain the invalid UID error");
@@ -1115,7 +1232,14 @@ mod tests {
             mapping(&ec_id_b, "b-2", 4),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(accepted, 0, "should reject all ineligible group members");
         assert_eq!(
@@ -1156,7 +1280,14 @@ mod tests {
             mapping(&ec_id_c, "", 6),
         ];
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &[], &mappings).await;
+        let (accepted, errors) = process_mappings(
+            &writer,
+            "partner",
+            &[],
+            &ConsentConfig::default(),
+            &mappings,
+        )
+        .await;
 
         assert_eq!(
             accepted, 2,
@@ -1204,6 +1335,7 @@ mod tests {
             &writer,
             &registry,
             &limiter,
+            &ConsentConfig::default(),
             authorized_batch_request(&body),
         )
         .await
@@ -1245,6 +1377,7 @@ mod tests {
             &writer,
             &registry,
             &limiter,
+            &ConsentConfig::default(),
             authorized_batch_request(&body),
         )
         .await
@@ -1274,6 +1407,7 @@ mod tests {
             &writer,
             &registry,
             &limiter,
+            &ConsentConfig::default(),
             authorized_batch_request(&body),
         )
         .await
@@ -1305,6 +1439,7 @@ mod tests {
             &writer,
             &registry,
             &limiter,
+            &ConsentConfig::default(),
             authorized_batch_request(&body),
         )
         .await
@@ -1344,7 +1479,7 @@ mod tests {
         for (ec_id, vendors) in [(&refused_id, vec![3]), (&granted_id, vec![3, 7])] {
             let mut entry = crate::ec::kv_types::KvEntry::tombstone(1000);
             entry.consent.ok = true;
-            entry.consent.tcf = Some(crate::consent::tcf::tests::encode_tc_string(
+            entry.consent.tcf = Some(crate::test_support::tests::encode_tc_string(
                 &[1, 4],
                 &vendors,
             ));
@@ -1359,6 +1494,7 @@ mod tests {
             &kv,
             &registry,
             &limiter,
+            &ConsentConfig::default(),
             authorized_batch_request(&body),
         )
         .await
@@ -1406,6 +1542,7 @@ mod tests {
             &writer,
             &registry,
             &limiter,
+            &ConsentConfig::default(),
             authorized_batch_request(&body),
         )
         .await
@@ -1439,6 +1576,7 @@ mod tests {
             &writer,
             &registry,
             &limiter,
+            &ConsentConfig::default(),
             authorized_batch_request(&body),
         )
         .await
@@ -1485,6 +1623,7 @@ mod tests {
             &writer,
             &registry,
             &limiter,
+            &ConsentConfig::default(),
             authorized_batch_request(&body),
         )
         .await
