@@ -101,6 +101,10 @@ export default withMermaid(
             { text: 'EdgeZero Lifecycle', link: '/guide/edgezero' },
             { text: 'Configuration', link: '/guide/configuration' },
             { text: 'CLI', link: '/guide/cli' },
+            {
+              text: 'Release Verification',
+              link: '/guide/release-verification',
+            },
             { text: 'Dev Proxy', link: '/guide/ts-dev-proxy' },
             { text: 'Testing', link: '/guide/testing' },
             { text: 'Auction Testing', link: '/guide/auction-testing' },
@@ -136,7 +140,15 @@ export default withMermaid(
           text: 'Deployment',
           items: [
             { text: 'Fastly', link: '/guide/fastly' },
-            { text: 'Axum Development', link: '/guide/axum-dev' },
+            {
+              text: 'Auction Provider mTLS',
+              link: '/guide/auction-provider-mtls',
+            },
+            { text: 'Axum', link: '/guide/axum-dev' },
+            {
+              text: 'Axum Production Startup',
+              link: '/guide/native-rc-demo',
+            },
             { text: 'Cloudflare Workers', link: '/guide/cloudflare' },
             { text: 'Fermyon Spin', link: '/guide/spin' },
           ],

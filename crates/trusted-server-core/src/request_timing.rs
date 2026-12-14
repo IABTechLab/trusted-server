@@ -12,9 +12,7 @@ use std::time::Duration;
 use http::{Extensions, HeaderName, HeaderValue, Response};
 use uuid::Uuid;
 
-use crate::cache_policy::{
-    EDGE_CACHE_HEADER_NAMES, cache_control_headers_have_bare_private_or_no_store,
-};
+use crate::cache_policy::{EDGE_CACHE_HEADER_NAMES, cache_control_headers_forbid_shared_storage};
 
 /// `Server-Timing` header name. Not present in the `http` crate's `header`
 /// module (unlike `CACHE_CONTROL` etc.), so declared locally following the
@@ -357,7 +355,7 @@ pub fn append_server_timing_if_private<B>(
     }
 
     let headers = response.headers();
-    let conclusively_private = cache_control_headers_have_bare_private_or_no_store(headers)
+    let conclusively_private = cache_control_headers_forbid_shared_storage(headers)
         && !EDGE_CACHE_HEADER_NAMES
             .iter()
             .any(|name| headers.contains_key(*name));

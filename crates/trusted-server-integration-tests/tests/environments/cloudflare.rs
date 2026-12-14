@@ -1,4 +1,4 @@
-use crate::common::config::cloudflare_config_json;
+use crate::common::config::{cloudflare_config_json, cloudflare_config_with_public_origin};
 use crate::common::runtime::{
     RuntimeEnvironment, RuntimeProcess, RuntimeProcessHandle, TestError, TestResult, origin_port,
 };
@@ -66,20 +66,14 @@ impl RuntimeEnvironment for CloudflareWorkers {
     }
 
     fn spawn(&self, _wasm_path: &Path) -> TestResult<RuntimeProcess> {
-        self.spawn_with_readiness(|base_url| {
-            super::wait_for_ready(base_url, self.health_check_path(), true)
-        })
-    }
-
-    fn health_check_path(&self) -> &str {
-        "/.well-known/trusted-server.json"
+        self.spawn_with_readiness(super::wait_for_ready)
     }
 }
 
 impl CloudflareWorkers {
-    /// Start an isolated fixture with an explicit authenticated readiness probe.
+    /// Start an isolated fixture with an explicit readiness probe.
     ///
-    /// The standard [`RuntimeEnvironment::spawn`] retains its original readiness check.
+    /// The standard [`RuntimeEnvironment::spawn`] uses the local `/ready` probe.
     ///
     /// # Errors
     ///
@@ -88,21 +82,21 @@ impl CloudflareWorkers {
         &self,
         ready: impl FnOnce(&str) -> TestResult<()>,
     ) -> TestResult<RuntimeProcess> {
+        let port = super::find_available_port().unwrap_or(CLOUDFLARE_DEFAULT_PORT);
+        let public_origin = format!("http://127.0.0.1:{port}");
         let wrangler_dir = self.wrangler_dir();
         let config = if std::env::var("CI").is_ok() {
-            write_generated_ci_config(&wrangler_dir, &cloudflare_config_json(origin_port())?)?
+            let config_json = cloudflare_config_with_public_origin(
+                &cloudflare_config_json(origin_port())?,
+                &public_origin,
+            )?;
+            write_generated_ci_config(&wrangler_dir, &config_json)?
         } else {
             "wrangler.toml".to_string()
         };
-        self.spawn_wrangler(&wrangler_dir, &config, ready)
+        self.spawn_wrangler(&wrangler_dir, &config, port, ready)
     }
 
-    fn health_check_path(&self) -> &str {
-        "/.well-known/trusted-server.json"
-    }
-}
-
-impl CloudflareWorkers {
     /// Start `wrangler dev` with a test-specific `TRUSTED_SERVER_CONFIG` binding.
     ///
     /// Unlike [`RuntimeEnvironment::spawn`], this always renders the CI
@@ -113,12 +107,15 @@ impl CloudflareWorkers {
     ///
     /// Returns [`TestError::RuntimeSpawn`] if the wrangler config cannot be
     /// written or `wrangler dev` cannot be started, and
-    /// [`TestError::RuntimeNotReady`] if the health check times out.
+    /// [`TestError::RuntimeNotReady`] if the readiness check times out.
     pub fn spawn_with_config_json(&self, config_json: &str) -> TestResult<RuntimeProcess> {
+        let port = super::find_available_port().unwrap_or(CLOUDFLARE_DEFAULT_PORT);
+        let public_origin = format!("http://127.0.0.1:{port}");
+        let config_json = cloudflare_config_with_public_origin(config_json, &public_origin)?;
         let wrangler_dir = self.wrangler_dir();
-        let config = write_generated_ci_config(&wrangler_dir, config_json)?;
-        self.spawn_wrangler(&wrangler_dir, &config, |base_url| {
-            super::wait_for_ready(base_url, self.health_check_path(), true)
+        let config = write_generated_ci_config(&wrangler_dir, &config_json)?;
+        self.spawn_wrangler(&wrangler_dir, &config, port, |base_url| {
+            super::wait_for_ready(base_url)
         })
     }
 
@@ -126,10 +123,9 @@ impl CloudflareWorkers {
         &self,
         wrangler_dir: &Path,
         config: &str,
+        port: u16,
         ready: impl FnOnce(&str) -> TestResult<()>,
     ) -> TestResult<RuntimeProcess> {
-        let port = super::find_available_port().unwrap_or(CLOUDFLARE_DEFAULT_PORT);
-
         #[cfg(unix)]
         let child = {
             use std::os::unix::process::CommandExt as _;

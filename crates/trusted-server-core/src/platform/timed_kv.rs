@@ -5,74 +5,85 @@
 //! [`KvIdentityGraph`](crate::ec::kv::KvIdentityGraph) construction sites.
 //! The decorator measures latency only: it never reads, parses, or logs values.
 
+use core::num::NonZeroU8;
+use std::sync::Arc;
+
 use error_stack::Report;
 
-use crate::ec::kv_backend::{EcKvLookup, EcKvStore, EcKvWrite, EcKvWriteOutcome};
+use crate::ec::kv_backend::{
+    EcKvLookup, EcKvPlan, EcKvStore, EcKvUpdate, EcKvWrite, EcKvWriteOutcome,
+};
 use crate::error::TrustedServerError;
 use crate::request_timing::{Phase, RequestTimings};
 
 /// Wraps `inner` plus a [`RequestTimings`] handle, recording [`Phase::EcKv`]
 /// around every store call made through it.
-pub struct TimedKvStore<S> {
+pub struct TimedKvStore {
     /// The wrapped store handle.
-    inner: S,
+    inner: Arc<dyn EcKvStore>,
     /// The request's phase-timing collector.
     timings: RequestTimings,
 }
 
-impl<S> TimedKvStore<S> {
+impl TimedKvStore {
     /// Creates a decorator around `inner` that records into `timings`.
     #[must_use]
-    pub fn new(inner: S, timings: RequestTimings) -> Self {
+    pub fn new(inner: Arc<dyn EcKvStore>, timings: RequestTimings) -> Self {
         Self { inner, timings }
     }
 }
 
-impl<S: EcKvStore> EcKvStore for TimedKvStore<S> {
+#[async_trait::async_trait(?Send)]
+impl EcKvStore for TimedKvStore {
     fn store_name(&self) -> &str {
         self.inner.store_name()
     }
 
-    fn lookup(&self, key: &str) -> Result<Option<EcKvLookup>, Report<TrustedServerError>> {
+    async fn lookup(&self, key: &str) -> Result<Option<EcKvLookup>, Report<TrustedServerError>> {
         let _span = self.timings.span(Phase::EcKv);
-        self.inner.lookup(key)
+        self.inner.lookup(key).await
     }
 
-    fn key_exists(&self, key: &str) -> Result<bool, Report<TrustedServerError>> {
+    async fn key_exists(&self, key: &str) -> Result<bool, Report<TrustedServerError>> {
         let _span = self.timings.span(Phase::EcKv);
-        self.inner.key_exists(key)
+        self.inner.key_exists(key).await
     }
 
-    fn insert(
+    async fn insert(
         &self,
         key: &str,
         write: EcKvWrite<'_>,
     ) -> Result<EcKvWriteOutcome, Report<TrustedServerError>> {
         let _span = self.timings.span(Phase::EcKv);
-        self.inner.insert(key, write)
+        self.inner.insert(key, write).await
     }
 
-    fn list_keys_with_prefix(
+    async fn update(&self, key: &str, attempts: NonZeroU8, plan: &mut EcKvPlan<'_>) -> EcKvUpdate {
+        let _span = self.timings.span(Phase::EcKv);
+        self.inner.update(key, attempts, plan).await
+    }
+
+    async fn list_keys_with_prefix(
         &self,
         prefix: &str,
         limit: u32,
     ) -> Result<Vec<String>, Report<TrustedServerError>> {
         let _span = self.timings.span(Phase::EcKv);
-        self.inner.list_keys_with_prefix(prefix, limit)
+        self.inner.list_keys_with_prefix(prefix, limit).await
     }
 
-    fn count_keys_with_prefix(
+    async fn count_keys_with_prefix(
         &self,
         prefix: &str,
         limit: u32,
     ) -> Result<u32, Report<TrustedServerError>> {
         let _span = self.timings.span(Phase::EcKv);
-        self.inner.count_keys_with_prefix(prefix, limit)
+        self.inner.count_keys_with_prefix(prefix, limit).await
     }
 
-    fn delete(&self, key: &str) -> Result<(), Report<TrustedServerError>> {
+    async fn delete(&self, key: &str) -> Result<(), Report<TrustedServerError>> {
         let _span = self.timings.span(Phase::EcKv);
-        self.inner.delete(key)
+        self.inner.delete(key).await
     }
 }
 
@@ -98,58 +109,62 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait(?Send)]
     impl EcKvStore for DelayingCountingEcKv {
         fn store_name(&self) -> &str {
             self.inner.store_name()
         }
 
-        fn lookup(&self, key: &str) -> Result<Option<EcKvLookup>, Report<TrustedServerError>> {
+        async fn lookup(
+            &self,
+            key: &str,
+        ) -> Result<Option<EcKvLookup>, Report<TrustedServerError>> {
             self.record("lookup");
-            self.inner.lookup(key)
+            self.inner.lookup(key).await
         }
 
-        fn key_exists(&self, key: &str) -> Result<bool, Report<TrustedServerError>> {
+        async fn key_exists(&self, key: &str) -> Result<bool, Report<TrustedServerError>> {
             self.record("key_exists");
-            self.inner.key_exists(key)
+            self.inner.key_exists(key).await
         }
 
-        fn insert(
+        async fn insert(
             &self,
             key: &str,
             write: EcKvWrite<'_>,
         ) -> Result<EcKvWriteOutcome, Report<TrustedServerError>> {
             self.record("insert");
-            self.inner.insert(key, write)
+            self.inner.insert(key, write).await
         }
 
-        fn list_keys_with_prefix(
+        async fn list_keys_with_prefix(
             &self,
             prefix: &str,
             limit: u32,
         ) -> Result<Vec<String>, Report<TrustedServerError>> {
             self.record("list_keys_with_prefix");
-            self.inner.list_keys_with_prefix(prefix, limit)
+            self.inner.list_keys_with_prefix(prefix, limit).await
         }
 
-        fn count_keys_with_prefix(
+        async fn count_keys_with_prefix(
             &self,
             prefix: &str,
             limit: u32,
         ) -> Result<u32, Report<TrustedServerError>> {
             self.record("count_keys_with_prefix");
-            self.inner.count_keys_with_prefix(prefix, limit)
+            self.inner.count_keys_with_prefix(prefix, limit).await
         }
 
-        fn delete(&self, key: &str) -> Result<(), Report<TrustedServerError>> {
+        async fn delete(&self, key: &str) -> Result<(), Report<TrustedServerError>> {
             self.record("delete");
-            self.inner.delete(key)
+            self.inner.delete(key).await
         }
     }
 
-    #[test]
-    fn ec_kv_store_operations_accumulate_into_ec_kv_phase() {
+    #[tokio::test]
+    async fn ec_kv_store_operations_accumulate_into_ec_kv_phase() {
         let timings = RequestTimings::new();
-        let store = TimedKvStore::new(InMemoryEcKv::new("test-store"), timings.clone());
+        let store = TimedKvStore::new(Arc::new(InMemoryEcKv::new("test-store")), timings.clone());
 
         store
             .insert(
@@ -161,23 +176,34 @@ mod tests {
                     mode: crate::ec::kv_backend::EcKvWriteMode::Add,
                 },
             )
+            .await
             .expect("should insert into the in-memory store");
-        store.lookup("key-a").expect("should read back the entry");
-        assert!(store.key_exists("key-a").expect("should check key"));
+        store
+            .lookup("key-a")
+            .await
+            .expect("should read back the entry");
+        assert!(store.key_exists("key-a").await.expect("should check key"));
         assert_eq!(
             store
                 .list_keys_with_prefix("key-", 10)
+                .await
                 .expect("should list keys"),
             vec!["key-a".to_string()]
         );
         assert_eq!(
             store
                 .count_keys_with_prefix("key-", 10)
+                .await
                 .expect("should count keys"),
             1
         );
-        store.delete("key-a").expect("should delete key");
-        assert!(!store.key_exists("key-a").expect("should check deletion"));
+        store.delete("key-a").await.expect("should delete key");
+        assert!(
+            !store
+                .key_exists("key-a")
+                .await
+                .expect("should check deletion")
+        );
 
         timings.mark_headers_ready();
         assert!(
@@ -186,15 +212,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_store_operation_contributes_a_separate_timed_span() {
+    #[tokio::test]
+    async fn every_store_operation_contributes_a_separate_timed_span() {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let timings = RequestTimings::new();
         let store = TimedKvStore::new(
-            DelayingCountingEcKv {
+            Arc::new(DelayingCountingEcKv {
                 inner: InMemoryEcKv::new("test-store"),
                 calls: std::sync::Arc::clone(&calls),
-            },
+            }),
             timings.clone(),
         );
         let mut previous_ms = 0;
@@ -220,21 +246,24 @@ mod tests {
                     mode: crate::ec::kv_backend::EcKvWriteMode::Add,
                 },
             )
+            .await
             .expect("should insert into the delaying store");
         assert_span_added("insert");
-        store.lookup("key-a").expect("should look up key");
+        store.lookup("key-a").await.expect("should look up key");
         assert_span_added("lookup");
-        store.key_exists("key-a").expect("should check key");
+        store.key_exists("key-a").await.expect("should check key");
         assert_span_added("key_exists");
         store
             .list_keys_with_prefix("key-", 10)
+            .await
             .expect("should list keys");
         assert_span_added("list_keys_with_prefix");
         store
             .count_keys_with_prefix("key-", 10)
+            .await
             .expect("should count keys");
         assert_span_added("count_keys_with_prefix");
-        store.delete("key-a").expect("should delete key");
+        store.delete("key-a").await.expect("should delete key");
         assert_span_added("delete");
 
         assert_eq!(
@@ -254,7 +283,7 @@ mod tests {
     #[test]
     fn store_name_is_not_timed() {
         let timings = RequestTimings::new();
-        let store = TimedKvStore::new(InMemoryEcKv::new("test-store"), timings.clone());
+        let store = TimedKvStore::new(Arc::new(InMemoryEcKv::new("test-store")), timings.clone());
 
         assert_eq!(store.store_name(), "test-store");
         timings.mark_headers_ready();
