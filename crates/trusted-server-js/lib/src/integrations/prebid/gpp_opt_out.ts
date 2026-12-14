@@ -53,22 +53,38 @@ function governingSectionIds(applicableSections: number[]): number[] {
   return [...US_SECTION_PREFIXES.keys()];
 }
 
-/**
- * A parsed section is one object or a list of subsections, such as a core
- * subsection followed by a GPC subsection.
- */
-function subsections(value: unknown): Record<string, unknown>[] {
-  if (record(value)) return [value];
-  return Array.isArray(value) ? value.filter(record) : [];
+// CMP data can be decoded lazily. A failed read must not mask another
+// field, known-child entry or subsection with an explicit refusal.
+function anyReadable(values: readonly unknown[], matches: (value: unknown) => boolean): boolean {
+  for (let i = 0; i < values.length; i++) {
+    try {
+      if (matches(values[i])) return true;
+    } catch {
+      // Continue with the next independent entry.
+    }
+  }
+  return false;
 }
 
-function refuses(section: Record<string, unknown>): boolean {
-  if (OPT_OUT_FIELDS.some((field) => section[field] === OPTED_OUT)) return true;
-  const childRefused = KNOWN_CHILD_FIELDS.some((field) => {
-    const children = section[field];
-    return Array.isArray(children) ? children.includes(NO_CONSENT) : children === NO_CONSENT;
+function field(section: Record<string, unknown>, name: string): unknown {
+  try {
+    return section[name];
+  } catch {
+    return undefined;
+  }
+}
+
+function refuses(section: unknown): boolean {
+  if (!record(section)) return false;
+  if (OPT_OUT_FIELDS.some((name) => field(section, name) === OPTED_OUT)) return true;
+  const childRefused = KNOWN_CHILD_FIELDS.some((name) => {
+    const children = field(section, name);
+    return Array.isArray(children)
+      ? anyReadable(children, (value) => value === NO_CONSENT)
+      : children === NO_CONSENT;
   });
-  return childRefused || section.Gpc === true || section.Gpc === 1;
+  const gpc = field(section, 'Gpc');
+  return childRefused || gpc === true || gpc === 1;
 }
 
 /**
@@ -89,20 +105,11 @@ export function usGppRefusal(reading: GppConsent | undefined): boolean {
   return governingSectionIds(reading.applicableSections).some((id) => {
     const prefix = US_SECTION_PREFIXES.get(id);
     if (prefix === undefined) return false;
-    let list: Record<string, unknown>[];
     try {
-      list = subsections(parsed[prefix]);
+      const section = parsed[prefix];
+      return Array.isArray(section) ? anyReadable(section, refuses) : refuses(section);
     } catch {
       return false;
     }
-    // An unreadable subsection, such as a core subsection whose getter throws,
-    // must not hide a readable sibling such as an asserted GPC subsection.
-    return list.some((subsection) => {
-      try {
-        return refuses(subsection);
-      } catch {
-        return false;
-      }
-    });
   });
 }

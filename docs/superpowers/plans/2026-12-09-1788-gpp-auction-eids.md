@@ -59,11 +59,11 @@ editing, so later failures can be compared against it.
       fixtures.
 - [x] **Reader.** Add `src/integrations/prebid/gpp_reader.ts`.
       `createGppReader(target)` returns an unstarted reader with
-      `onConsent(listener)` (replay to late listeners), an idempotent
-      `start()`, and `discover(retryInactive?)`. It keeps the last ready
-      reading when the capture reports unavailable. Test it in
+      `onConsent(listener)` (new readings only), an idempotent
+      `start()`, and `discover(retryInactive?)`. Consumers retain their last
+      decision when the capture reports unavailable. Test the reader in
       `test/integrations/prebid/gpp_reader.test.ts` with a synthetic CMP:
-      replay, update on a CMP event, every synchronous startup reading reaching
+      no replay of mutable data, updates on CMP events, every startup reading reaching
       a listener added before `start`, retention through `onUnavailable`, a CMP
       that loads after the reader starts, and a throwing `__gpp` accessor.
       Revised during review; see the spec's Review log.
@@ -158,12 +158,14 @@ log. Round 8 found nothing blocking.
 
 - Baseline at `a3a48f909` on Node.js 24.20.0: 17 focused files, 714 tests
   passed. The shim was 71,886 characters against a 72,000 budget.
-- Final state: full Vitest suite, 93 files and 3,702 tests passed. JS lint,
+- Before PR review: full Vitest suite, 93 files and 3,702 tests passed. JS lint,
   JS format, `npm run build`, guide and superpowers Prettier checks, and
   `git diff --check` passed. `tsc --noEmit` reports 328 errors, the same count
-  as a clean `HEAD` worktree, none in changed source files.
-- The shim is 73,463 characters. The artifact budget was raised from 72,000 to
-  74,000 characters.
+  as the clean baseline `a3a48f909`, none in changed source files.
+- After PR review: all 3,703 tests passed with `vitest run --maxWorkers=2`
+  on Node.js 24.20.0. The four-worker run missed the gzip PBS request in
+  the identity-only artifact test, also seen before these review changes.
+  The shim is 73,617 characters against the raised 74,000-character budget.
 - Each refusal test and each review fix was checked by disabling the fix and
   seeing the test fail. Without the fix, the production-artifact test
   captures a `/auction` body that carries the EID.

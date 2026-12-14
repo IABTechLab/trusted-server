@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { GppApi, GppWindow } from '../../../src/shared/gpp_capture';
+import type { GppWindow } from '../../../src/shared/gpp_capture';
 import { createGppReader } from '../../../src/integrations/prebid/gpp_reader';
-import { cmp, ready } from '../../helpers/gpp_cmp';
+import { cmp, ready, startupCmp } from '../../helpers/gpp_cmp';
 
 describe('GPP reader', () => {
   const target = window as GppWindow;
@@ -15,40 +15,32 @@ describe('GPP reader', () => {
     delete target.__gpp;
   });
 
-  it('replays the current reading to late listeners and forwards changes', () => {
-    const vendor = cmp(ready('synthetic-gpp-allow'));
+  it('does not replay mutable CMP data but forwards new readings to late listeners', () => {
+    const core = { SaleOptOut: 1 };
+    const vendor = cmp({ ...ready(), parsedSections: { usnat: core } });
     target.__gpp = vendor.api;
     const reader = createGppReader(target);
-    reader.start();
-
     const first = vi.fn();
-    const second = vi.fn();
     reader.onConsent(first);
+    reader.start();
+    expect(first).toHaveBeenCalledOnce();
+
+    core.SaleOptOut = 2;
+    vendor.change({ ...ready(), signalStatus: 'not ready', parsedSections: { usnat: core } });
+    const second = vi.fn();
     reader.onConsent(second);
-    expect(first).toHaveBeenCalledExactlyOnceWith({
-      gppString: 'synthetic-gpp-allow',
-      applicableSections: [7],
-    });
-    expect(second).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
 
     vendor.change(ready('synthetic-gpp-opt-out', [7, 8]));
     expect(first).toHaveBeenLastCalledWith({
       gppString: 'synthetic-gpp-opt-out',
       applicableSections: [7, 8],
     });
-    expect(second).toHaveBeenCalledTimes(2);
+    expect(second).toHaveBeenCalledExactlyOnceWith(first.mock.calls[1][0]);
   });
 
   it('delivers every synchronous startup reading to listeners added before start', () => {
-    let state = ready('synthetic-gpp-first');
-    target.__gpp = ((command, callback) => {
-      if (command === 'ping') callback(state, true);
-      else if (command === 'addEventListener') {
-        callback({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
-        state = ready('synthetic-gpp-second');
-        callback({ eventName: 'sectionChange', listenerId: 1 }, true);
-      }
-    }) as GppApi;
+    target.__gpp = startupCmp(ready('synthetic-gpp-first'), ready('synthetic-gpp-second'));
     const reader = createGppReader(target);
     const listener = vi.fn();
     reader.onConsent(listener);
@@ -81,18 +73,18 @@ describe('GPP reader', () => {
     });
   });
 
-  it('keeps the last reading when the CMP stops answering', () => {
+  it('does not notify listeners when the CMP stops answering', () => {
     target.__gpp = cmp(ready('synthetic-gpp-opt-out')).api;
     const reader = createGppReader(target);
+    const listener = vi.fn();
+    reader.onConsent(listener);
     reader.start();
     target.__gpp = vi.fn(() => {
       throw new Error('synthetic CMP failure');
     });
     reader.discover(true);
 
-    const late = vi.fn();
-    reader.onConsent(late);
-    expect(late).toHaveBeenCalledExactlyOnceWith({
+    expect(listener).toHaveBeenCalledExactlyOnceWith({
       gppString: 'synthetic-gpp-opt-out',
       applicableSections: [7],
     });

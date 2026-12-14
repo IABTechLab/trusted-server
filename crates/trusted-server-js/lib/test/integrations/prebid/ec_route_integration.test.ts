@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import contract from '../../fixtures/ec-route-contract.json';
-import { cmp as gppCmp, ready } from '../../helpers/gpp_cmp';
+import { cmp as gppCmp, ready, startupCmp, usnat } from '../../helpers/gpp_cmp';
 import { GppConsentCapture, type GppWindow } from '../../../src/shared/gpp_capture';
 
 const page = window as unknown as Record<string, unknown>;
@@ -622,19 +622,25 @@ describe('SharedID opt-out through the Prebid integration', () => {
 
 describe('GPP US refusal through the Prebid integration', () => {
   const nativeId = { source: 'sharedid.org', uids: [{ id: 'synthetic-native-id', atype: 1 }] };
-  const usnat = (refused: boolean) => [
-    {
-      Version: 2,
-      SaleOptOut: refused ? 1 : 2,
-      SharingOptOut: refused ? 1 : 2,
-      TargetedAdvertisingOptOut: refused ? 1 : 2,
-      KnownChildSensitiveDataConsents: [0, 0, 0],
-    },
-    { SubsectionType: 1, Gpc: false },
-  ];
+  async function drainReports(): Promise<string[]> {
+    const posted: string[] = [];
+    for (let i = 0; i < 5 && calls.length > 0; i++) {
+      for (const call of calls.splice(0)) {
+        posted.push(JSON.parse(call.body).gppString);
+        call.resolve(Response.json({ v: 1, eids: [] }));
+      }
+      await settle();
+    }
+    return posted;
+  }
+
   const reading = (gppString: string, refused: boolean) => ({
     ...ready(gppString),
-    parsedSections: { usnat: usnat(refused) },
+    parsedSections: {
+      usnat: usnat(
+        refused ? { SaleOptOut: 1, SharingOptOut: 1, TargetedAdvertisingOptOut: 1 } : {}
+      ),
+    },
   });
 
   it('shares one late CMP reading between the EC route report and the auction', async () => {
@@ -670,25 +676,13 @@ describe('GPP US refusal through the Prebid integration', () => {
   });
 
   it('reports every synchronous startup reading to the EC route in order', async () => {
-    let state = reading('synthetic-gpp-first', false);
-    page.__gpp = ((command: string, callback: (data: unknown, success?: boolean) => void) => {
-      if (command === 'ping') callback(state, true);
-      else if (command === 'addEventListener') {
-        callback({ eventName: 'listenerRegistered', listenerId: 1, data: true }, true);
-        state = reading('synthetic-gpp-second', true);
-        callback({ eventName: 'sectionChange', listenerId: 1 }, true);
-      }
-    }) as unknown;
+    page.__gpp = startupCmp(
+      reading('synthetic-gpp-first', false),
+      reading('synthetic-gpp-second', true)
+    );
     await install({ mode: 'auction', ecRoute: '/_ts/api/v1/ec' });
 
-    const posted: string[] = [];
-    for (let i = 0; i < 5 && calls.length > 0; i++) {
-      for (const call of calls.splice(0)) {
-        posted.push(JSON.parse(call.body).gppString);
-        call.resolve(Response.json({ v: 1, eids: [] }));
-      }
-      await settle();
-    }
+    const posted = await drainReports();
     expect(posted).toEqual(['synthetic-gpp-first', 'synthetic-gpp-second']);
   });
 
@@ -709,10 +703,7 @@ describe('GPP US refusal through the Prebid integration', () => {
     foreign.start();
     try {
       await install({ mode: 'identity', ecRoute: '/_ts/api/v1/ec' });
-      for (let i = 0; i < 5 && calls.length > 0; i++) {
-        for (const call of calls.splice(0)) call.resolve(Response.json({ v: 1, eids: [] }));
-        await settle();
-      }
+      await drainReports();
 
       page.__tcfapi = tcfAnswering(withdrawn);
       page.__gpp = gppCmp(reading('synthetic-gpp-second', false)).api;

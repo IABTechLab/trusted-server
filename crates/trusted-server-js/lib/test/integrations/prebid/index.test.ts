@@ -367,7 +367,7 @@ import {
 } from '../../../src/core/first_impression';
 import { log } from '../../../src/core/log';
 import type { GppApi, GppWindow } from '../../../src/shared/gpp_capture';
-import { cmp, ready } from '../../helpers/gpp_cmp';
+import { cmp, ready, usnat } from '../../helpers/gpp_cmp';
 import type { TsjsApi } from '../../../src/core/types';
 import { GptDiagnosticsObserver } from '../../../src/integrations/gpt_diagnostics/observer';
 import { GptDiagnosticsStore } from '../../../src/integrations/gpt_diagnostics/store';
@@ -3008,17 +3008,6 @@ describe('prebid/installPrebidNpm', () => {
       mediaTypes: { banner: { sizes: [[300, 250]] } },
       params: {},
     };
-    const usnat = (overrides: Record<string, unknown> = {}) => [
-      {
-        Version: 2,
-        SaleOptOut: 2,
-        SharingOptOut: 2,
-        TargetedAdvertisingOptOut: 2,
-        KnownChildSensitiveDataConsents: [0, 0, 0],
-        ...overrides,
-      },
-      { SubsectionType: 1, Gpc: false },
-    ];
     const refused = {
       usnat: usnat({ SaleOptOut: 1, SharingOptOut: 1, TargetedAdvertisingOptOut: 1 }),
     };

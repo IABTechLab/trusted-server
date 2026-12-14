@@ -215,8 +215,8 @@ export function installEcRouteClient(
     latest = { ...latest, tcf: reading };
     client.report(latest);
   });
-  gpp.onConsent((consent) => {
-    latest = { ...latest, gpp: consent };
+  gpp.onConsent(({ gppString, applicableSections }) => {
+    latest = { ...latest, gpp: { gppString, applicableSections } };
     client.report(latest);
   });
   const discover = (): void => {

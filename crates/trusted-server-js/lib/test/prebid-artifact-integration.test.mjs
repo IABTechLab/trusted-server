@@ -14,6 +14,7 @@ import { gunzipSync } from 'node:zlib';
 import { JSDOM, requestInterceptor } from 'jsdom';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { usnat } from './helpers/gpp_cmp';
 import { moduleBuildOptions } from '../build-module-options.mjs';
 import { main, verifyPrebidPackageVersion } from '../build-prebid-external.mjs';
 
@@ -352,20 +353,24 @@ function auctionRequests(stubs) {
   );
 }
 
-async function postedBidders({ resource, init, body }) {
+async function readPostedJson({ resource, init, body }) {
   const text =
     init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
-  return JSON.parse(text).adUnits.flatMap((unit) => unit.bids.map((bid) => bid.bidder));
+  return JSON.parse(text);
+}
+
+async function postedBidders(entry) {
+  return (await readPostedJson(entry)).adUnits.flatMap((unit) =>
+    unit.bids.map((bid) => bid.bidder)
+  );
 }
 
 // The ad-unit codes in every POST /auction payload, sorted.
 async function postedUnitCodes(stubs) {
   const codes = await Promise.all(
-    auctionRequests(stubs).map(async ({ resource, init, body }) => {
-      const text =
-        init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
-      return JSON.parse(text).adUnits.map((unit) => unit.code);
-    })
+    auctionRequests(stubs).map(async (entry) =>
+      (await readPostedJson(entry)).adUnits.map((unit) => unit.code)
+    )
   );
   return codes.flat().sort();
 }
@@ -980,16 +985,11 @@ describe('GPP US refusal through the production artifacts', () => {
       gppString: 'DBABLA~synthetic',
       applicableSections: [7],
       parsedSections: {
-        usnat: [
-          {
-            Version: 2,
-            SaleOptOut: optOut,
-            SharingOptOut: optOut,
-            TargetedAdvertisingOptOut: optOut,
-            KnownChildSensitiveDataConsents: [0, 0, 0],
-          },
-          { SubsectionType: 1, Gpc: false },
-        ],
+        usnat: usnat({
+          SaleOptOut: optOut,
+          SharingOptOut: optOut,
+          TargetedAdvertisingOptOut: optOut,
+        }),
       },
     };
     pageWindow.eval(`
@@ -1033,13 +1033,11 @@ describe('GPP US refusal through the production artifacts', () => {
 
       const posted = auctionRequests(stubs);
       expect(posted).toHaveLength(1);
-      const { resource, init, body } = posted[0];
-      const text =
-        init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
+      const payload = await readPostedJson(posted[0]);
       expect(pageWindow.pbjs.getUserIdsAsEids()).toEqual([nativeEid]);
       expectNoUnexpectedNetworkActivity(stubs);
       return {
-        payload: JSON.parse(text),
+        payload,
         eidsCookie: pageWindow.document.cookie
           .split('; ')
           .some((part) => part.startsWith('ts-eids=')),

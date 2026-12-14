@@ -1,25 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
+import { usnatCore } from '../../helpers/gpp_cmp';
 import type { GppConsent } from '../../../src/shared/gpp_capture';
 import { usGppRefusal } from '../../../src/integrations/prebid/gpp_opt_out';
 
 const GPP_STRING = 'DBABLA~BVQqAAAAAgA.QA';
-
-/** A usnat core subsection in which the user refused nothing. */
-function usnatCore(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    Version: 2,
-    SharingNotice: 1,
-    SaleOptOutNotice: 1,
-    SharingOptOutNotice: 1,
-    TargetedAdvertisingOptOutNotice: 1,
-    SaleOptOut: 2,
-    SharingOptOut: 2,
-    TargetedAdvertisingOptOut: 2,
-    KnownChildSensitiveDataConsents: [0, 0, 0],
-    ...overrides,
-  };
-}
 
 function reading(
   applicableSections: number[],
@@ -150,6 +135,23 @@ describe('usGppRefusal', () => {
       usGppRefusal(reading([7], { usnat: [throwing, { SubsectionType: 1, Gpc: true }] }))
     ).toBe(true);
     expect(usGppRefusal(reading([7, 8], { usnat: throwing, usca: { SaleOptOut: 1 } }))).toBe(true);
+  });
+
+  it('keeps readable refusals when another field or array entry throws', () => {
+    const unreadable = {
+      get() {
+        throw new Error('synthetic decoding failure');
+      },
+    };
+    const core = Object.defineProperty({ SharingOptOut: 1 }, 'SaleOptOut', unreadable);
+    const sections = Object.defineProperty([null, { Gpc: true }], 0, unreadable);
+    const children = Object.defineProperty([0, 1], 0, unreadable);
+
+    expect(usGppRefusal(reading([7], { usnat: core }))).toBe(true);
+    expect(usGppRefusal(reading([7], { usnat: sections }))).toBe(true);
+    expect(
+      usGppRefusal(reading([7], { usnat: { KnownChildSensitiveDataConsents: children } }))
+    ).toBe(true);
   });
 
   it('ignores non-US sections and unknown keys', () => {

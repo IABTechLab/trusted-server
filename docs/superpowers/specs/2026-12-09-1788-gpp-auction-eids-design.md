@@ -13,8 +13,8 @@ uses body EIDs only when the request has an eligible existing EC
 gate before `resolve_client_auction_eids`). Nothing here shows that EIDs reached
 a bidder, and this change makes no such claim.
 
-The shipped build `9553e828d` and current `main` have the same browser code;
-`git diff 9553e828d HEAD -- crates/trusted-server-js/` is empty.
+The shipped build `9553e828d` and the PR base `a3a48f909` have the same browser code;
+`git diff 9553e828d a3a48f909 -- crates/trusted-server-js/` is empty.
 
 This change covers the Trusted Server Prebid adapter in the browser: what it
 puts in the `/auction` body, and the `ts-eids` cookie it writes. It does not
@@ -113,17 +113,17 @@ A new module, `crates/trusted-server-js/lib/src/integrations/prebid/gpp_reader.t
 owns the page's single `GppConsentCapture` for the Prebid integration.
 `createGppReader(target)` returns an unstarted reader with:
 
-- `onConsent(listener)`, which also replays the last ready reading to a late
-  listener. Not-ready and unavailable states keep that reading. Listeners
-  added before `start` see every reading, including a CMP's synchronous
-  startup readings, inside the CMP callback,
+- `onConsent(listener)`, which delivers new ready readings inside the CMP
+  callback. Listeners registered before `start` see every startup reading.
+  The reader does not replay CMP-owned data because it can change after
+  the callback returns,
 - `start()`, which starts the capture once,
 - `discover(retryInactive?)`, passed through to the capture.
 
 `installPrebidNpm` creates the reader and registers the refusal listener
 first. `installEcRouteClient` subscribes and then calls `start()` at the point
 where it used to start its own capture, before its TCF refresh, so EC route
-reports keep `HEAD`'s order and see every startup reading. `installPrebidNpm`
+reports keep the original order and see every startup reading. `installPrebidNpm`
 then calls `start()` again, which starts the reader on pages without an EC
 route.
 
@@ -188,7 +188,8 @@ checks all known-child entries, so "any entry is `1`" is the same rule. Sections
 without a GPC subsection never set `Gpc`.
 
 `usGppRefusal` returns `true` when any governing section is a refusal, even if
-another governing section is missing or malformed.
+another governing section is missing or malformed. An unreadable field or
+array entry does not hide a readable refusal in the same section.
 
 ### Behavior
 
@@ -209,8 +210,8 @@ again. The next auction uses the new reading. An auction already in flight is
 not recalled.
 
 `GppConsentCapture` already keeps the last reading through not-ready states such
-as an open preferences dialog (#1678). The reader does the same when the
-capture reports the CMP unavailable, as the EC route client does today. A
+as an open preferences dialog (#1678). The reader sends no update when the
+capture reports the CMP unavailable, so consumers retain their decisions. A
 refusal stays in force until the CMP reports a new ready reading.
 
 ### Shared predicate

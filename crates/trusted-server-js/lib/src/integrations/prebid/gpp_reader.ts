@@ -3,7 +3,7 @@ import { GppConsentCapture, type GppConsent, type GppWindow } from '../../shared
 /** The page's ready GPP readings, shared by every Prebid consumer. */
 export interface GppReader {
   /**
-   * Calls `listener` with each new reading, and at once with the current one.
+   * Delivers new readings only: the CMP can mutate parsed data after delivery.
    * Listeners added before `start` see every reading, including a CMP's
    * synchronous startup readings, inside the CMP callback.
    */
@@ -23,13 +23,11 @@ export interface GppReader {
  * auction's identifier decision on the same reading.
  */
 export function createGppReader(target: GppWindow): GppReader {
-  let latest: GppConsent | undefined;
   let started = false;
   const listeners: Array<(consent: GppConsent) => void> = [];
   const capture = new GppConsentCapture(
     target,
     (consent) => {
-      latest = consent;
       for (const listener of listeners) listener(consent);
     },
     // Not-ready and failed reads are not decisions; keep the previous
@@ -40,7 +38,6 @@ export function createGppReader(target: GppWindow): GppReader {
   return {
     onConsent(listener) {
       listeners.push(listener);
-      if (latest) listener(latest);
     },
     start() {
       if (started) return;
