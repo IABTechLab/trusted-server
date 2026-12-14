@@ -74,6 +74,7 @@
 //! [`AuctionConfig::rewrites_proxied_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_proxied_clicks
 
 use crate::settings::Settings;
+use crate::signed_url::FirstPartyEndpoint;
 use crate::streaming_processor::StreamProcessor;
 use crate::tsjs;
 use lol_html::{HtmlRewriter, Settings as HtmlSettings, element, html_content::ContentType, text};
@@ -620,7 +621,8 @@ fn creative_runtime_script_tag(public_origin: &str) -> String {
 fn build_signed_url_for(
     settings: &Settings,
     clear_url: &str,
-    endpoint: &str,
+    endpoint: FirstPartyEndpoint,
+    base_origin: &str,
     extra: &[(String, String)],
 ) -> String {
     let Ok(mut u) = url::Url::parse(clear_url) else {
@@ -640,7 +642,7 @@ fn build_signed_url_for(
     u.set_query(None);
     u.set_fragment(None);
 
-    crate::signed_url::sign(settings, endpoint, u.as_str(), &pairs)
+    crate::signed_url::sign(settings, endpoint, base_origin, u.as_str(), &pairs)
 }
 
 /// Build an absolute signed first-party proxy URL.
@@ -651,7 +653,8 @@ pub(super) fn build_proxy_url(settings: &Settings, clear_url: &str, base_origin:
     build_signed_url_for(
         settings,
         clear_url,
-        &format!("{base_origin}/first-party/proxy"),
+        FirstPartyEndpoint::Proxy,
+        base_origin,
         &[],
     )
 }
@@ -666,7 +669,8 @@ pub(super) fn build_proxy_url_with_extras(
     build_signed_url_for(
         settings,
         clear_url,
-        &first_party_url(base_origin, "/first-party/proxy"),
+        FirstPartyEndpoint::Proxy,
+        base_origin,
         extra,
     )
 }
@@ -678,7 +682,8 @@ pub(super) fn build_click_url(settings: &Settings, clear_url: &str, base_origin:
     build_signed_url_for(
         settings,
         clear_url,
-        &format!("{base_origin}/first-party/click"),
+        FirstPartyEndpoint::Click,
+        base_origin,
         &[],
     )
 }
@@ -2025,8 +2030,8 @@ mod tests {
 
     // Keep the policy matrix's byte-for-byte baseline, changing only the general
     // auction output to absolute endpoints. The inline origin and signatures stay unchanged.
-    const MATRIX_DEFAULT_AUCTION_OUTPUT: &str = r#"<html><head><style>.b{background:url("/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><script src="/static/tsjs=tsjs-unified.min.js" id="trustedserver-js"></script><img src="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
-    const MATRIX_DEFAULT_INLINE_OUTPUT: &str = r#"<html><head><style>.b{background:url("https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><img src="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
+    const MATRIX_DEFAULT_AUCTION_OUTPUT: &str = r#"<html><head><style>.b{background:url("/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=HUQ-6oSn1LhLYv_r4mvxUmUF9HPtLV6vjiWOqgYuRmw")}</style></head><body><script src="/static/tsjs=tsjs-unified.min.js" id="trustedserver-js"></script><img src="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&tstoken=ai6efM6IdiuQkCBFDinSdZwOwYOyzKZr5Orr0bfMXIQ" srcset="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&tstoken=uiYZhW_UlsIG6QP4iPIT6mrQp1zNHW--PwaNm8lGovE 2x"><div style="background:url(&quot;/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&tstoken=34i2_uXXO8_WclVpFdVA8ln8uIqRqRTGAZkH52ZiAwM&quot;)"></div><a href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=2Rf3Gs3B04iA-a9PhmbAjgGk25tvp2ebAdpxBoX67J0" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=2Rf3Gs3B04iA-a9PhmbAjgGk25tvp2ebAdpxBoX67J0">Ad</a><map><area href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=WQsbdUhs7vAjLeG1h4_SQcqD_HPXHNmL5cj_V8B0Bug" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=WQsbdUhs7vAjLeG1h4_SQcqD_HPXHNmL5cj_V8B0Bug"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
+    const MATRIX_DEFAULT_INLINE_OUTPUT: &str = r#"<html><head><style>.b{background:url("https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=HUQ-6oSn1LhLYv_r4mvxUmUF9HPtLV6vjiWOqgYuRmw")}</style></head><body><img src="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&tstoken=ai6efM6IdiuQkCBFDinSdZwOwYOyzKZr5Orr0bfMXIQ" srcset="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&tstoken=uiYZhW_UlsIG6QP4iPIT6mrQp1zNHW--PwaNm8lGovE 2x"><div style="background:url(&quot;https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&tstoken=34i2_uXXO8_WclVpFdVA8ln8uIqRqRTGAZkH52ZiAwM&quot;)"></div><a href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=2Rf3Gs3B04iA-a9PhmbAjgGk25tvp2ebAdpxBoX67J0" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=2Rf3Gs3B04iA-a9PhmbAjgGk25tvp2ebAdpxBoX67J0">Ad</a><map><area href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=WQsbdUhs7vAjLeG1h4_SQcqD_HPXHNmL5cj_V8B0Bug" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=WQsbdUhs7vAjLeG1h4_SQcqD_HPXHNmL5cj_V8B0Bug"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
 
     #[test]
     fn base_target_is_kept_when_the_base_url_is_dropped() {
@@ -4496,9 +4501,9 @@ b{background:url(\"https://cdn.example/c.png\")}";
                     request_origin,
                     &format!("<img src=\"{clear}\"><a href=\"{clear}\">ad</a>"),
                 );
-                for (attribute, path) in [
-                    ("src", "/first-party/proxy"),
-                    ("href", "/first-party/click"),
+                for (attribute, path, label) in [
+                    ("src", "/first-party/proxy", "proxy"),
+                    ("href", "/first-party/click", "click"),
                 ] {
                     let value = output
                         .split(&format!("{attribute}=\""))
@@ -4531,9 +4536,9 @@ b{background:url(\"https://cdn.example/c.png\")}";
                         pairs[4].1,
                         crate::http_util::compute_encrypted_sha256_token(
                             &settings,
-                            expected_signed_target,
+                            &format!("{label}\n{expected_signed_target}"),
                         ),
-                        "should sign the unchanged target, not the chosen origin"
+                        "should sign the endpoint label and the unchanged target, not the chosen origin"
                     );
                 }
                 assert!(
