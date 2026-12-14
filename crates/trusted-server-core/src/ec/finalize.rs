@@ -37,7 +37,7 @@ use super::sharedid::{
     SharedIdRequest, SharedIdWriteBackTime, apply_sharedid_write_back, created_sharedid_update,
     drop_opted_out_sharedid_updates, expire_sharedid_on_denied_consent, is_sharedid_source,
 };
-use super::write_plan::{WritePlanInput, plan_write};
+use super::write_plan::{ConsentRefresh, WritePlanInput, plan_write};
 use super::{EcKvSnapshot, checked_current_timestamp, log_id};
 
 // The EID mirror keeps its independent one-year lifetime.
@@ -556,6 +556,10 @@ impl PageLoadCommit<'_> {
             lookups: ec_context.lookup_results(),
             registry: self.registry,
             now: self.now,
+            consent_refresh: ConsentRefresh::from_request(
+                ec_context.consent().raw_tc_string.as_deref(),
+                ec_context.consent().raw_gpp_string.as_deref(),
+            ),
         })
     }
 }
@@ -1666,6 +1670,95 @@ mod tests {
         assert!(
             !stored.ids.contains_key("id5-sync.com"),
             "denied Purpose 4 EID must not be persisted even on the recovered row"
+        );
+    }
+
+    /// A returning navigation whose request carries the TC string `new-tc`,
+    /// against a live row that stored `old-tc`, with `ingest` as its client
+    /// EIDs. Returns the row afterwards and the KV reads finalize made.
+    async fn finalize_with_new_consent(ingest: Vec<Eid>) -> (KvEntry, usize) {
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("rfrsh1");
+        let mut consent = consent_granting_vendors(Vec::new());
+        consent.raw_tc_string = Some("new-tc".to_owned());
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        ec_context.set_client_eids(ingest);
+        ec_context.set_navigation_permit(NavigationPermit::for_test());
+        let registry = PartnerRegistry::from_config(&[make_partner("ids.example.com")])
+            .expect("should build registry");
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let graph = KvIdentityGraph::counting("refresh", std::sync::Arc::clone(&reads));
+        let mut row = KvEntry::minimal("other.example.com", "other-uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        graph.create(&ec_id, &row).await.expect("should seed row");
+        reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        let finalize_reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+        let (stored, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read row")
+            .expect("should keep row");
+        (stored, finalize_reads)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_refreshes_stored_consent_on_a_navigation_that_writes() {
+        let ingest = vec![Eid::new(
+            "ids.example.com".to_owned(),
+            vec![Uid {
+                id: "browser-uid".to_owned(),
+                atype: Some(3),
+                ext: None,
+            }],
+        )];
+
+        let (stored, reads) = finalize_with_new_consent(ingest).await;
+
+        assert!(
+            reads > 0,
+            "should count the read a writing navigation makes"
+        );
+
+        assert!(
+            stored.ids.contains_key("ids.example.com"),
+            "should write the navigation's ingest"
+        );
+        assert_eq!(
+            stored.consent.tcf.as_deref(),
+            Some("new-tc"),
+            "should store the request's current TC string with the write"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_adds_no_kv_read_to_refresh_consent_alone() {
+        let (stored, reads) = finalize_with_new_consent(Vec::new()).await;
+
+        assert_eq!(
+            reads, 0,
+            "should not read the row for a navigation with nothing else to write"
+        );
+        assert_eq!(
+            stored.consent.tcf.as_deref(),
+            Some("old-tc"),
+            "should leave the stored TC string until a navigation writes"
         );
     }
 

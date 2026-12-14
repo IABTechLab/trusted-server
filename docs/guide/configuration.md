@@ -984,7 +984,12 @@ withheld: pull sync skips it, `/_ts/api/v1/identify` answers it `403` without
 the EC, batch sync rejects its mappings as `ineligible`, and its source's UIDs
 are left out of auction `user.eids`, `x-ts-eids` and the
 `__Host-ts-eids-mirror` cookie. Batch sync carries no reader consent, so it
-checks the TCF or GPP string stored when the EC row was created. Without
+checks the TCF or GPP string stored with the EC row: set when the row is
+created and replaced by the reader's current strings whenever a later page
+load writes the row. A navigation with nothing else to write does not read the
+row just to refresh them, so they can lag a reader's latest choice until the
+next write; a stored TC string older than `[consent].max_consent_age_days`
+counts as refused. Without
 `tcf_vendor_id`, a partner is gated only by the EID-persistence purposes and
 by the vendor of any identity provider that claims its source, enabled or
 disabled, or of a known provider kind whose default sources include it (for

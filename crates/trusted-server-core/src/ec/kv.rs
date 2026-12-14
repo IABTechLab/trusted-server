@@ -689,6 +689,7 @@ impl KvIdentityGraph {
             lookups: &LookupResults::default(),
             registry,
             now: UnixSeconds::new(now),
+            consent_refresh: None,
         }) else {
             return Ok(None);
         };
@@ -931,7 +932,9 @@ impl KvIdentityGraph {
     /// consent stored with the entry withholds TCF vendor consent from any of
     /// `gating_tcf_vendor_ids`, or carries a TC string older than
     /// `consent_config` allows. A server-to-server write carries no reader
-    /// consent of its own, so the consent stored with the row decides.
+    /// consent of its own, so the consent stored with the row decides: the
+    /// strings of the request that created it, replaced by page-load writes
+    /// when the reader's strings change.
     ///
     /// # Errors
     ///

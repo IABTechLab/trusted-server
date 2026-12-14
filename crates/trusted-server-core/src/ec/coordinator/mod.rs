@@ -5132,6 +5132,7 @@ mod tests {
             lookups: results,
             registry: &registry,
             now: UnixSeconds::new(1000),
+            consent_refresh: None,
         })
     }
 
