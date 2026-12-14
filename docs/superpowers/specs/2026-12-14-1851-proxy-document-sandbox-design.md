@@ -367,3 +367,8 @@ navigation empirically in headless Chromium. Accepted findings:
   document's own script, because Playwright evaluations carry a user gesture.
   The click test asserts that the `/first-party/click` navigation belongs to
   the main frame, which fails if the guard navigates the creative frame.
+- The embedded cases use the runtime's `/health` document as the same-origin
+  parent, not `/`. On the Next.js fixture, hydration replaced the
+  `setContent` document and removed the iframe (React errors #418 and #423 in
+  the trace). The helper asserts that the parent's `window.origin` is the
+  runtime origin, so the frame's `"null"` still proves the CSP sandbox.
