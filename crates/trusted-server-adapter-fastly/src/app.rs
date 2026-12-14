@@ -5482,6 +5482,109 @@ mod tests {
     }
 
     #[test]
+    fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
+        let operator_policy = "default-src 'self'";
+        let mut settings = test_settings();
+        settings.response_headers.insert(
+            "content-security-policy".to_owned(),
+            operator_policy.to_owned(),
+        );
+        settings
+            .response_headers
+            .insert("x-content-type-options".to_owned(), "sniff".to_owned());
+        let target = "https://cdn.example.com/creative.html";
+        let token =
+            trusted_server_core::http_util::compute_encrypted_sha256_token(&settings, target);
+        let path = format!(
+            "/first-party/proxy?tsurl={}&tstoken={token}",
+            urlencoding::encode(target)
+        );
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            target,
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><body><p>creative</p></body></html>"),
+        );
+        let state = app_state_for_settings(settings);
+        let router = TrustedServerApp::routes_for_state(&state);
+        let mut request = empty_request(Method::GET, &path);
+        insert_outbound_client(&mut request, HttpClient::with_client(origin.clone()));
+        request.extensions_mut().insert(RequestGeo::new(None, None));
+        request.extensions_mut().insert(ClientInfo::default());
+        // Admission must use the scripted client's clock: its deliberate
+        // process-clock offset rejects deadlines from unadmitted oneshot calls.
+        let mut app = edgezero_core::app::App::new(router.clone());
+        app.set_monotonic_clock(clock.monotonic_clock());
+        let resolved = router.resolve(request.method(), request.uri().path());
+        let head = edgezero_core::IngressHead::from_request(
+            &request,
+            app.monotonic_now(),
+            resolved.resolution().clone(),
+            edgezero_core::IngressHeadAccounting::HostManaged,
+            edgezero_core::IngressFraming::HostManaged,
+        );
+        let edgezero_core::IngressAdmissionOutcome::Admitted {
+            completion: _completion,
+            ingress,
+        } = app
+            .admit_ingress(&head)
+            .expect("should admit the signed creative request")
+        else {
+            panic!("should admit the signed creative request");
+        };
+        let mut response = block_on(router.dispatch_resolved(resolved, request, ingress))
+            .expect("should route signed creative request on the scripted clock");
+        let counters = crate::sandbox::SandboxCounters {
+            ordinal: 1,
+            builds: 1,
+            request_id: "request-example".to_owned(),
+        };
+        crate::finalize_response(
+            &mut response,
+            &crate::FinalizeInputs {
+                state: &state,
+                geo: None,
+                counters: &counters,
+            },
+        );
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should proxy the creative"
+        );
+        assert_eq!(origin.requests().len(), 1, "should fetch the creative once");
+        let policies: Vec<_> = response
+            .headers()
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(
+            policies,
+            [
+                operator_policy,
+                trusted_server_core::proxy::CREATIVE_DOCUMENT_SANDBOX
+            ],
+            "should keep the sandbox beside the operator policy"
+        );
+        let options: Vec<_> = response
+            .headers()
+            .get_all(header::X_CONTENT_TYPE_OPTIONS)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(
+            options,
+            ["nosniff"],
+            "should not let the operator weaken nosniff"
+        );
+    }
+
+    #[test]
     fn proxy_policy_named_route_preserves_withdrawal_and_terminal_privacy() {
         let mut settings = test_settings();
         settings.ec.ec_store = Some("trusted_server_kv".to_owned());

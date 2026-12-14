@@ -16,7 +16,17 @@ use crate::cache_policy::{
     cache_control_headers_forbid_shared_storage, is_edge_cache_header_name,
     remove_edge_cache_headers,
 };
+use crate::proxy::CREATIVE_DOCUMENT_SANDBOX;
 use crate::settings::Settings;
+
+/// Marks a `/first-party/proxy` response that must stay isolated from the publisher origin.
+///
+/// Late header passes, such as operator `[response_headers]` and request-filter
+/// effects, may replace `Content-Security-Policy` or `X-Content-Type-Options`.
+/// [`enforce_creative_document_isolation`] restores both on a response that
+/// carries this marker and leaves every other response alone.
+#[derive(Clone, Copy, Debug)]
+pub struct CreativeDocumentIsolation;
 
 /// Marks a response whose `no-store, private` policy belongs to Trusted Server.
 ///
@@ -171,6 +181,63 @@ pub fn enforce_private_no_store(response: &mut Response) {
 pub fn enforce_terminal_private_cache_privacy(response: &mut Response) {
     enforce_private_no_store(response);
     response.extensions_mut().insert(TerminalPrivateResponse);
+}
+
+/// Marks a proxied creative response for isolation and applies its headers.
+///
+/// See [`enforce_creative_document_isolation`] for the headers.
+pub(crate) fn isolate_creative_document(response: &mut Response) {
+    response.extensions_mut().insert(CreativeDocumentIsolation);
+    enforce_creative_document_isolation(response);
+}
+
+/// Reasserts the isolation headers of a proxied creative response.
+///
+/// Returns immediately unless the response carries the
+/// [`CreativeDocumentIsolation`] marker. With it, one `Content-Security-Policy`
+/// value equals [`CREATIVE_DOCUMENT_SANDBOX`]: the value is appended when no
+/// field carries it, and other policies are kept, because the browser enforces
+/// each one and they can only tighten the result. `X-Content-Type-Options` is
+/// set to `nosniff`, replacing every other value.
+///
+/// Call this after every late response-header mutation.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::body::Body;
+/// use edgezero_core::http::Response;
+/// use trusted_server_core::response_privacy::{
+///     CreativeDocumentIsolation, enforce_creative_document_isolation,
+/// };
+/// let mut response = Response::new(Body::empty());
+/// response.extensions_mut().insert(CreativeDocumentIsolation);
+/// enforce_creative_document_isolation(&mut response);
+/// assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+/// ```
+pub fn enforce_creative_document_isolation(response: &mut Response) {
+    if response
+        .extensions()
+        .get::<CreativeDocumentIsolation>()
+        .is_none()
+    {
+        return;
+    }
+    let headers = response.headers_mut();
+    let has_sandbox = headers
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .any(|value| value.as_bytes() == CREATIVE_DOCUMENT_SANDBOX.as_bytes());
+    if !has_sandbox {
+        headers.append(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CREATIVE_DOCUMENT_SANDBOX),
+        );
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
 }
 
 /// Forces synthesized HTML to be private and non-storable.
@@ -332,6 +399,7 @@ fn apply_operator_response_headers(
     {
         enforce_private_no_store(response);
     }
+    enforce_creative_document_isolation(response);
 }
 
 /// Logs one warning for each configured response header that
@@ -535,6 +603,90 @@ mod tests {
         assert!(
             !response.headers().contains_key(header::EXPIRES),
             "should not restore identity response expiry"
+        );
+    }
+
+    fn isolation_header_values<'a>(response: &'a Response, name: &HeaderName) -> Vec<&'a str> {
+        response
+            .headers()
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().expect("should encode header value"))
+            .collect()
+    }
+
+    #[test]
+    fn operator_headers_cannot_remove_creative_document_isolation() {
+        let operator_policy = "default-src 'self'";
+        let settings = settings_with_response_headers(&[
+            ("content-security-policy", operator_policy),
+            ("x-content-type-options", "sniff"),
+        ]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+        isolate_creative_document(&mut response);
+
+        for _ in 0..2 {
+            apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+            assert_eq!(
+                isolation_header_values(&response, &header::CONTENT_SECURITY_POLICY),
+                [operator_policy, CREATIVE_DOCUMENT_SANDBOX],
+                "should keep the sandbox beside the operator policy"
+            );
+            assert_eq!(
+                isolation_header_values(&response, &header::X_CONTENT_TYPE_OPTIONS),
+                ["nosniff"],
+                "should not let the operator weaken nosniff"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_sandbox_value_is_not_duplicated() {
+        let settings = settings_with_response_headers(&[(
+            "content-security-policy",
+            CREATIVE_DOCUMENT_SANDBOX,
+        )]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+        isolate_creative_document(&mut response);
+
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+        assert_eq!(
+            isolation_header_values(&response, &header::CONTENT_SECURITY_POLICY),
+            [CREATIVE_DOCUMENT_SANDBOX],
+            "should keep one sandbox value"
+        );
+    }
+
+    #[test]
+    fn operator_headers_apply_unchanged_without_the_isolation_marker() {
+        let operator_policy = "default-src 'self'";
+        let settings = settings_with_response_headers(&[
+            ("content-security-policy", operator_policy),
+            ("x-content-type-options", "sniff"),
+        ]);
+        let mut response = response_builder()
+            .header(header::CONTENT_SECURITY_POLICY, "img-src https:")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        enforce_creative_document_isolation(&mut response);
+
+        assert_eq!(
+            isolation_header_values(&response, &header::CONTENT_SECURITY_POLICY),
+            [operator_policy],
+            "should let the operator policy replace the origin policy as before"
+        );
+        assert_eq!(
+            isolation_header_values(&response, &header::X_CONTENT_TYPE_OPTIONS),
+            ["sniff"],
+            "should apply the operator value as before"
         );
     }
 
