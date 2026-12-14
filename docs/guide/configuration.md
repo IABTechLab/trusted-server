@@ -1137,7 +1137,9 @@ opt-out is forgotten. A cookie that only repeats an ID the cookies or the row
 held when the opt-out was reported does not count, because a server refresh
 never rewrites the cookie; the row keeps short hashes of those IDs, not the
 IDs. A vendor that issues the same ID again after an opt-back-in is called
-again once the 30 days pass. An opt-out read from the vendor's cookies is not
+again once the 30 days pass. If the vendor's server reports an opt-out again
+after such an opt-back-in, the 30 days restart and the renewed ID counts as
+opted out. An opt-out read from the vendor's cookies is not
 remembered, because the cookies are read again on every navigation. It also
 applies to the request it arrives on: on every route, the vendor's cookies are
 read before any ID leaves the server, and the provider's sources are withheld
@@ -1145,7 +1147,9 @@ from the publisher auction, `/_ts/page-bids` and `/auction`, whether the ID
 comes from the row or from the browser, and identify answers the source's
 partner `403` without the EC. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
-a slower lookup dispatched before it cannot restore the source.
+a slower lookup dispatched before it cannot restore the source. A slower lookup
+that saw an opt-back-in in the vendor's cookies cannot erase an opt-out the
+vendor's server reported after it was dispatched either.
 
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires

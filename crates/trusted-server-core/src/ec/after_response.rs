@@ -674,6 +674,116 @@ mod tests {
         );
     }
 
+    /// A found UID for `id` that the vendor's cookies showed as an opt-back-in,
+    /// dispatched while the row remembered an opt-out ending at `until`.
+    fn opt_back_in(id: &str, until: u64) -> LookupResults {
+        let found = found(EC_ID, id);
+        let lookup = found.iter().next().expect("should hold a lookup").clone();
+        LookupResults::new(
+            EC_ID,
+            vec![ProviderLookup {
+                opt_out: OptOutMemory::Forget,
+                ..lookup
+            }],
+        )
+        .dispatched_with_opt_outs(
+            std::iter::once((ProviderId::new("example-provider"), until)).collect(),
+        )
+    }
+
+    /// The end time of a remembered opt-out the lookups were dispatched with.
+    const DISPATCHED_OPT_OUT_UNTIL: u64 = 1;
+
+    /// A live opt-out of the provider, remembered with no UID after dispatch.
+    fn newer_opt_out(entry: &mut KvEntry) {
+        entry.opt_outs.insert(
+            ProviderId::new("example-provider"),
+            current_timestamp() + 60 * 60,
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_opt_back_in_does_not_erase_an_opt_out_remembered_before_the_first_read() {
+        // Arrange: a newer request remembered the provider's opt-out, with no
+        // UID to remove, after the opt-back-in was dispatched and before its
+        // first read.
+        let store = racing(0, |_| {});
+        let mut row = live_entry();
+        newer_opt_out(&mut row);
+        store.seed(EC_ID, &row).await;
+        let graph = KvIdentityGraph::shared_with_record_update(
+            Arc::clone(&store) as Arc<dyn EcKvStore + Send + Sync>
+        );
+
+        // Act
+        let (outcome, conflicts) = write_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry(),
+            EC_ID,
+            &opt_back_in("p-1", DISPATCHED_OPT_OUT_UNTIL),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should discard the opt-back-in the newer opt-out superseded"
+        );
+        assert_eq!(conflicts, 0, "should not conflict");
+        let stored = graph.load_snapshot(EC_ID).await;
+        let entry = stored.entry_for(EC_ID).expect("should keep the row");
+        assert!(
+            entry
+                .opt_outs
+                .contains_key(&ProviderId::new("example-provider")),
+            "should keep the newer opt-out"
+        );
+        assert!(
+            stored_uid(&graph, "ids.example.com").await.is_none(),
+            "should not store the stale UID"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_discards_an_opt_back_in_superseded_by_an_opt_out_remembered_since() {
+        // Arrange: a newer request remembers the provider's opt-out, with no
+        // UID to remove, between the first read and its CAS.
+        let store = racing(1, newer_opt_out);
+        let graph = seeded_graph(&store).await;
+
+        // Act
+        let (outcome, conflicts) = write_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry(),
+            EC_ID,
+            &opt_back_in("p-1", DISPATCHED_OPT_OUT_UNTIL),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should re-plan against the newer opt-out and find nothing to write"
+        );
+        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
+        let stored = graph.load_snapshot(EC_ID).await;
+        let entry = stored.entry_for(EC_ID).expect("should keep the row");
+        assert!(
+            entry
+                .opt_outs
+                .contains_key(&ProviderId::new("example-provider")),
+            "should keep the newer opt-out"
+        );
+        assert!(
+            stored_uid(&graph, "ids.example.com").await.is_none(),
+            "should not store the stale UID"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_retry_never_revives_a_row_withdrawn_since_the_first_read() {
         // Arrange: consent is withdrawn between the first read and its CAS.

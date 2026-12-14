@@ -728,26 +728,54 @@ impl KvEntry {
     /// [`MAX_OPT_OUT_UID_HASHES`]).
     ///
     /// An opt-out already remembered keeps its end time and hashes, so a
-    /// provider skipped because of it is asked again once the time passes.
+    /// provider skipped because of it is asked again once the time passes,
+    /// unless `uid_hashes` holds a UID it did not know. That opt-out is a
+    /// newer one, such as one reported after the visitor opted back in with
+    /// a renewed UID, so the memory restarts with the new hashes added to the earlier
+    /// ones (new first, at most [`MAX_OPT_OUT_UID_HASHES`]) and an end time
+    /// that always changes, even within one second, so a lookup dispatched
+    /// before it is still discarded.
     pub fn remember_opt_out(
         &mut self,
         provider: &ProviderId,
         now: UnixSeconds,
         uid_hashes: &[String],
     ) {
-        if self.opted_out(provider, now) {
+        let remembered = self
+            .opt_outs
+            .get(provider)
+            .copied()
+            .filter(|until| *until > now.get());
+        if remembered.is_some()
+            && (uid_hashes.is_empty() || self.repeats_opted_out_uids(provider, uid_hashes))
+        {
             return;
         }
+        let until = now.saturating_add_secs(OPT_OUT_MEMORY_SECONDS).get();
         self.opt_outs.insert(
             provider.clone(),
-            now.saturating_add_secs(OPT_OUT_MEMORY_SECONDS).get(),
+            remembered.map_or(until, |previous| until.max(previous.saturating_add(1))),
         );
-        if uid_hashes.is_empty() {
+        // A restarted opt-out still knows the UIDs the earlier one knew, so
+        // cookies repeating either identity stay opted out.
+        let earlier = if remembered.is_some() {
+            self.opt_out_uids.remove(provider).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut hashes: Vec<String> = Vec::new();
+        for hash in uid_hashes.iter().chain(&earlier) {
+            if hashes.len() == MAX_OPT_OUT_UID_HASHES {
+                break;
+            }
+            if !hashes.contains(hash) {
+                hashes.push(hash.clone());
+            }
+        }
+        if hashes.is_empty() {
             self.opt_out_uids.remove(provider);
         } else {
-            let kept = uid_hashes.len().min(MAX_OPT_OUT_UID_HASHES);
-            self.opt_out_uids
-                .insert(provider.clone(), uid_hashes[..kept].to_vec());
+            self.opt_out_uids.insert(provider.clone(), hashes);
         }
     }
 
@@ -1084,6 +1112,38 @@ mod tests {
         assert!(
             entry.opt_out_uids.is_empty() && lapsed.opt_out_uids.is_empty(),
             "should drop the hashes with a forgotten or lapsed opt-out"
+        );
+    }
+
+    #[test]
+    fn an_opt_out_reported_for_a_renewed_uid_restarts_the_memory() {
+        // Arrange
+        let provider = ProviderId::new("example-provider");
+        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1000);
+        let held = vec![opt_out_uid_hash("held-id")];
+        let renewed = vec![opt_out_uid_hash("renewed-id")];
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &held);
+        let first_until = entry.opt_outs[&provider];
+
+        // Act: the same identity is reported again, then a renewed one in
+        // the same second.
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &held);
+        let repeated_until = entry.opt_outs[&provider];
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &renewed);
+
+        // Assert
+        assert_eq!(
+            repeated_until, first_until,
+            "should keep the end time when the same identity is reported again"
+        );
+        assert!(
+            entry.opt_outs[&provider] > first_until,
+            "should record a later end time for a renewed identity, even within one second"
+        );
+        assert!(
+            entry.repeats_opted_out_uids(&provider, &renewed)
+                && entry.repeats_opted_out_uids(&provider, &held),
+            "should know the UIDs of both the newer and the earlier opt-out"
         );
     }
 

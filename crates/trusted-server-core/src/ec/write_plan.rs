@@ -166,11 +166,17 @@ fn apply_lookups(
             );
             continue;
         }
-        // An opt-out recorded after the lookup was dispatched, which a cookie
-        // opt-out leaves only as a revocation, supersedes its results. An
-        // opt-out of its own still applies.
-        let superseded = entry.revocations.get(&lookup.provider).copied()
+        // An opt-out recorded after the lookup was dispatched supersedes its
+        // results: one that removed sources leaves a new revocation, and one
+        // a vendor's server reported leaves a remembered opt-out with an end
+        // time the dispatch did not see. Only an opt-out the dispatch saw is
+        // one an opt-back-in may forget. An opt-out of its own still applies.
+        let revoked_since = entry.revocations.get(&lookup.provider).copied()
             != lookups.revocation_at_dispatch(&lookup.provider);
+        let remembered_since = opted_out
+            && entry.opt_outs.get(&lookup.provider).copied()
+                != lookups.opt_out_at_dispatch(&lookup.provider);
+        let superseded = revoked_since || remembered_since;
         if superseded && !remembered_skip && lookup.status != LookupStatus::OptedOut {
             log::info!(
                 "EC write planner: discarding results of provider '{}' superseded by a newer opt-out",
@@ -817,7 +823,8 @@ mod tests {
                 opt_out: OptOutMemory::Forget,
                 ..lookup
             }],
-        );
+        )
+        .dispatched_with_opt_outs(entry.opt_outs.clone());
 
         // Act
         let change = plan_write(&input(
@@ -1649,6 +1656,117 @@ mod tests {
         assert_eq!(
             entry.ids["ids.example.com"].uid, "new-id",
             "should write a result dispatched after the opt-out"
+        );
+    }
+
+    /// An opt-back-in for `ids.example.com` dispatched while the row
+    /// remembered an opt-out ending at `dispatched_until`.
+    fn opt_back_in_dispatched_with(dispatched_until: u64) -> LookupResults {
+        let found = found("ids.example.com", &["c-1"]);
+        let lookup = found.iter().next().expect("should hold a lookup").clone();
+        LookupResults::new(
+            EC_ID,
+            vec![ProviderLookup {
+                opt_out: OptOutMemory::Forget,
+                ..lookup
+            }],
+        )
+        .dispatched_with_opt_outs(
+            std::iter::once((ProviderId::new("example-provider"), dispatched_until)).collect(),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn opt_back_in_dispatched_before_a_newer_remembered_opt_out_is_discarded() {
+        // Arrange: the opt-back-in was dispatched while an opt-out ending at
+        // 2500 was remembered. Since then that opt-out was forgotten and the
+        // vendor's server reported a new one that removed no UID, so the row
+        // holds only its memory, with no revocation.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.remember_opt_out(&provider, UnixSeconds::new(1990), &[]);
+        let stale = opt_back_in_dispatched_with(2500);
+
+        // Act
+        let change = plan_write(&input(&present(&entry).await, None, &[], &stale, &registry));
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should neither forget the newer opt-out nor store the stale UID"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn opt_back_in_applies_when_the_dispatched_opt_out_lapsed_before_the_write() {
+        // Arrange: the opt-out the opt-back-in was dispatched against lapsed
+        // at 1999, before this plan at 2000.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.opt_outs.insert(provider.clone(), 1999);
+        let lookups = opt_back_in_dispatched_with(1999);
+
+        // Act
+        let change = plan_write(&input(
+            &present(&entry).await,
+            None,
+            &[],
+            &lookups,
+            &registry,
+        ))
+        .expect("should plan update");
+
+        // Assert
+        let RowChange::Update { entry, .. } = change else {
+            panic!("should update existing row")
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should store the UID of an opt-back-in whose opt-out lapsed"
+        );
+        assert!(
+            !entry.opt_outs.contains_key(&provider),
+            "should hold no opt-out for the provider"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_server_opt_out_on_a_remembered_one_restarts_the_memory() {
+        // Arrange: an opt-out ending at 2500 is remembered; a lookup that
+        // asked the vendor's server, after the cookies showed a renewed ID,
+        // reports an opt-out again at 2000, knowing that renewed ID.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.opt_outs.insert(provider.clone(), 2500);
+        let renewed = vec![crate::ec::kv_types::opt_out_uid_hash("c-renewed")];
+        let mut reported = lookup_with_memory(LookupStatus::OptedOut, OptOutMemory::Remember);
+        reported.set_known_uids(std::iter::once((provider.clone(), renewed.clone())).collect());
+
+        // Act
+        let change = plan_write(&input(
+            &present(&entry).await,
+            None,
+            &[],
+            &reported,
+            &registry,
+        ))
+        .expect("should plan update");
+
+        // Assert
+        let RowChange::Update { entry, .. } = change else {
+            panic!("should update existing row")
+        };
+        assert_eq!(
+            entry.opt_outs[&provider],
+            2000 + OPT_OUT_MEMORY_SECONDS,
+            "should restart the memory period from the newer report"
+        );
+        assert!(
+            entry.repeats_opted_out_uids(&provider, &renewed),
+            "should recognise the UID the newer opt-out knew"
         );
     }
 }
