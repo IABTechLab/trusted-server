@@ -572,12 +572,14 @@ impl PartnerRegistry {
     ///
     /// A partner whose source a provider's vendor already gates is left out,
     /// unless it runs pull sync: pull sync checks only the partner's own
-    /// vendor. So is a source withheld wherever GDPR applies, such as a
-    /// publisher's `SharedID`, which has no vendor to consent to.
+    /// vendor. So is a source withheld wherever GDPR applies, and a
+    /// `SharedID` source: the publisher's own first-party ID has no vendor
+    /// to consent to.
     pub fn partners_without_tcf_vendor(&self) -> impl Iterator<Item = &PartnerConfig> {
         self.in_config_order().filter(|partner| {
             partner.tcf_vendor_id.is_none()
                 && !partner.excluded_where_gdpr_applies
+                && !is_sharedid_source(&partner.source_domain)
                 && (partner.owner_tcf_vendor_ids.is_empty() || partner.runs_pull_sync)
         })
     }
@@ -839,7 +841,8 @@ mod tests {
     fn partners_without_tcf_vendor_skip_gated_sources_unless_they_pull() {
         // Arrange: `vendor` sets its own ID; `owned` is gated by a provider's
         // vendor; `pull` is gated too but pulls; `bare` has no gate at all;
-        // `first_party` is withheld wherever GDPR applies.
+        // `first_party` is withheld wherever GDPR applies; the two `SharedID`
+        // sources have no vendor to set.
         let mut vendor = make_partner("vendor.example.com", &valid_api_token("vendor-partner"));
         vendor.tcf_vendor_id = NonZeroU16::new(7);
         let owned = make_partner("owned.example.com", &valid_api_token("owned-partner"));
@@ -850,8 +853,21 @@ mod tests {
         pull.ts_pull_token = Some(Redacted::new("example-pull-token".to_owned()));
         let bare = make_partner("bare.example.com", &valid_api_token("bare-partner"));
         let first_party = make_partner("first.example.com", &valid_api_token("first-partner"));
-        let mut registry = PartnerRegistry::from_config(&[vendor, owned, pull, bare, first_party])
-            .expect("should build");
+        let sharedid = make_partner(SHAREDID_SOURCE, &valid_api_token("sharedid-partner"));
+        let legacy_sharedid = make_partner(
+            LEGACY_SHAREDID_SOURCE,
+            &valid_api_token("legacy-sharedid-partner"),
+        );
+        let mut registry = PartnerRegistry::from_config(&[
+            vendor,
+            owned,
+            pull,
+            bare,
+            first_party,
+            sharedid,
+            legacy_sharedid,
+        ])
+        .expect("should build");
         registry.keep_vendor_gate("owned.example.com", NonZeroU16::new(42));
         registry.keep_vendor_gate("pull.example.com", NonZeroU16::new(42));
         registry.exclude_where_gdpr_applies("first.example.com");

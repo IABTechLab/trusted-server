@@ -986,10 +986,13 @@ are left out of auction `user.eids`, `x-ts-eids` and the
 `__Host-ts-eids-mirror` cookie. Batch sync carries no reader consent, so it
 checks the TCF or GPP string stored when the EC row was created. Without
 `tcf_vendor_id`, a partner is gated only by the EID-persistence purposes and
-by the vendor of any identity provider that claims its source. `ts config
-validate` warns about each partner that sets none, unless a provider's vendor
-already gates its source and it does not run pull sync, or its source is
-withheld wherever GDPR applies. An older Trusted Server rejects a config that
+by the vendor of any identity provider that claims its source, enabled or
+disabled, or of a known provider kind whose default sources include it (for
+example vendor 91 for `criteo.com`), including in batch sync. `ts config
+validate` warns about each partner that sets none, unless such a provider
+vendor already gates its source and it does not run pull sync, its source is
+withheld wherever GDPR applies, or it is a SharedID source (`pubcid.org` or
+`sharedid.org`), which has no vendor. An older Trusted Server rejects a config that
 sets the field, so deploy the release that reads it before pushing such a
 config.
 
