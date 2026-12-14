@@ -8,6 +8,8 @@
 
 #[path = "build/bundle_set.rs"]
 mod bundle_set;
+#[path = "build/node_version.rs"]
+mod node_version;
 #[path = "build/trace_sources.rs"]
 mod trace_sources;
 
@@ -17,15 +19,17 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-use build_print::info;
+use build_print::{info, warn};
 use sha2::{Digest as _, Sha256};
 
 use crate::bundle_set::{bundle_file_name, check_bundle_set, expected_module_ids, scan_bundle_dir};
+use crate::node_version::{normalize_node_version, pinned_node_version};
 use crate::trace_sources::trace_source_digest;
 
 const PREBUILT_DIR_VAR: &str = "TSJS_PREBUILT_DIR";
 const SKIP_BUILD_VAR: &str = "TSJS_SKIP_BUILD";
 const TEST_VAR: &str = "TSJS_TEST";
+const ALLOW_NODE_MISMATCH_VAR: &str = "TSJS_ALLOW_NODE_VERSION_MISMATCH";
 
 fn main() {
     // Cargo scans directories recursively, so these cover every TS source.
@@ -48,7 +52,12 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
-    for var in [PREBUILT_DIR_VAR, SKIP_BUILD_VAR, TEST_VAR] {
+    for var in [
+        PREBUILT_DIR_VAR,
+        SKIP_BUILD_VAR,
+        TEST_VAR,
+        ALLOW_NODE_MISMATCH_VAR,
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
@@ -119,6 +128,7 @@ fn build_bundles(ts_dir: &Path, bundle_dir: &Path) {
         panic!("tsjs: npm not found on PATH; Node.js is required to build the tsjs bundles. {how_to_prebuild}")
     });
 
+    check_node_version(ts_dir, &how_to_prebuild);
     install_dependencies_if_missing(&npm, ts_dir);
     ensure_dependencies_fresh(ts_dir);
     // Watched only once it exists: Cargo reruns a build script on every
@@ -155,6 +165,55 @@ fn build_bundles(ts_dir: &Path, bundle_dir: &Path) {
         status.as_ref().is_ok_and(ExitStatus::success),
         "tsjs: npm run build failed - refusing to embed incomplete bundles"
     );
+}
+
+/// Fail when the `node` on `PATH` differs from the `.tool-versions` pin.
+///
+/// Deployed bundles are built on the operator's machine, so this keeps them
+/// on the Node version CI tests. Setting [`ALLOW_NODE_MISMATCH_VAR`] to `1`
+/// downgrades the mismatch to a warning.
+fn check_node_version(ts_dir: &Path, how_to_prebuild: &str) {
+    let tool_versions_path = ts_dir.join("../../../.tool-versions");
+    let tool_versions = fs::read_to_string(&tool_versions_path).unwrap_or_else(|err| {
+        panic!(
+            "tsjs: failed to read {}: {err}",
+            tool_versions_path.display()
+        )
+    });
+    let pinned = pinned_node_version(&tool_versions)
+        .unwrap_or_else(|err| panic!("tsjs: {}: {err}", tool_versions_path.display()));
+
+    let output = Command::new("node")
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|err| {
+            panic!(
+                "tsjs: failed to run `node --version`: {err}. Node.js {pinned} is required to \
+                 build the tsjs bundles. {how_to_prebuild}"
+            )
+        });
+    assert!(
+        output.status.success(),
+        "tsjs: `node --version` failed with {}",
+        output.status
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let found = normalize_node_version(&stdout);
+    if found == pinned {
+        return;
+    }
+
+    let message = format!(
+        "tsjs: Node.js {found} is on PATH but .tool-versions pins nodejs {pinned}. \
+         Install and select the pinned version (for example `mise install` or \
+         `asdf install` at the repository root), or set {ALLOW_NODE_MISMATCH_VAR}=1 to \
+         build with Node.js {found} anyway. {how_to_prebuild}"
+    );
+    if env::var(ALLOW_NODE_MISMATCH_VAR).is_ok_and(|value| value == "1") {
+        warn!("{message}");
+    } else {
+        panic!("{message}");
+    }
 }
 
 /// Run `npm ci` when `node_modules` is absent, serialized across build scripts.
