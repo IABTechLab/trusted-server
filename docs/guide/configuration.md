@@ -1105,7 +1105,10 @@ times out or fails leaves the row unchanged.
 
 Lookups run only when consent allows EID persistence, and, when
 `tcf_vendor_id` is set and TCF applies to the request, only with TCF vendor
-consent for that vendor. They run for an EC whose row already exists, with one
+consent for that vendor. A provider whose every source has an
+`[[ec.partners]]` entry with its own `tcf_vendor_id` also makes no lookup while
+TCF refuses each of those vendors; a provider that also resolves other sources
+still runs, and egress withholds the refused partners' UIDs. They run for an EC whose row already exists, with one
 exception: on the navigation that mints an EC, the page-phase lookups of
 providers whose requests do not carry the EC ID (each provider kind declares
 this) run against the row the navigation creates, whose consent gates them, and
