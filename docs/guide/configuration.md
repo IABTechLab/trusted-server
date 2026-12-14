@@ -2077,12 +2077,12 @@ Controls first-party proxy security settings and path-based asset routes.
 
 ### `[proxy]`
 
-| Field                | Type          | Required             | Description                                                           |
-| -------------------- | ------------- | -------------------- | --------------------------------------------------------------------- |
-| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects           |
-| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy          |
-| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit creative-proxy HTTPS origin/path EC grants; empty denies all |
-| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                  |
+| Field                | Type          | Required             | Description                                                                                     |
+| -------------------- | ------------- | -------------------- | ----------------------------------------------------------------------------------------------- |
+| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects                                     |
+| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy                                    |
+| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit HTTPS origin/path EC grants for creative fetches and click redirects; empty denies all |
+| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                                            |
 
 **Example**:
 
@@ -2162,10 +2162,22 @@ policy. For local development, plain-HTTP origins remain supported.
 
 ### `[[proxy.identity_endpoints]]`
 
-Explicitly authorize creative-proxy EC disclosure to selected HTTPS origin/path
-pairs. The default is empty and denies identity everywhere. This is independent
-of `allowed_domains`, whose empty list permits valid hosts: a grant never widens
-fetch permission, enables CORS, or enables identity on managed integration assets.
+Explicitly authorize EC disclosure to selected HTTPS origin/path pairs, both on
+creative fetches through `/first-party/proxy` and on `/first-party/click`
+redirects. The default is empty and denies identity everywhere, so a default
+deployment sends no EC on clicks either. This is independent of
+`allowed_domains`, whose empty list permits valid hosts: a grant never widens
+fetch permission, constrains click redirects, enables CORS, or enables identity
+on managed integration assets.
+
+::: warning One grant covers fetches and clicks
+Each grant applies to both creative fetches and click redirects. A click
+discloses the EC in the 302 `Location` URL, which the browser keeps in its
+history and can pass on through `Referer` and the landing host's own
+redirects. `ts config proxy explain` applies `allowed_domains` and so reports
+no rule for a grant whose host is outside it, even though clicks still use
+that grant.
+:::
 
 ```toml
 # DEFAULT OFF: leave absent until destinations are reviewed and approved.

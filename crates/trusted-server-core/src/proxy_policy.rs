@@ -11,7 +11,11 @@ use crate::consent::allows_proxy_ec_disclosure;
 use crate::ec::{EcContext, is_valid_ec_id};
 use crate::error::TrustedServerError;
 
-/// One explicit HTTPS origin and path grant for creative EC disclosure.
+/// One explicit HTTPS origin and path grant for EC disclosure.
+///
+/// A grant covers both creative fetches through `/first-party/proxy` and
+/// `/first-party/click` redirects: either discloses the canonical cookie EC,
+/// when current consent allows, only to a target that matches a grant.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyIdentityEndpoint {

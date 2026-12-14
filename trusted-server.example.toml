@@ -535,7 +535,8 @@ proxy = "enabled"
 # REQUIRED to include the Prebid external_bundle_url host when Prebid is enabled.
 # allowed_domains = ["ads.example.com", "assets.example.com", "*.cdn.example.com"]
 # Empty allowed_domains permits valid hosts; identity_endpoints is separately
-# DEFAULT OFF: omitted/empty grants no creative-proxy EC disclosure.
+# DEFAULT OFF: omitted/empty grants no EC disclosure on creative-proxy fetches
+# or /first-party/click redirects. A grant covers both.
 # Explicit opt-in only after reviewing destinations, redirects, and consent.
 # IDs must be unique, 1-64 ASCII letters/digits/underscore/hyphen.
 # Each HTTPS DNS origin requires exactly one path_exact or path_prefix.

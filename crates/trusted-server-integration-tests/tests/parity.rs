@@ -3085,7 +3085,7 @@ mod proxy_disclosure_parity {
     use edgezero_core::outbound::OutboundCachePolicy;
     use http::{StatusCode, header};
     use trusted_server_core::proxy_policy::ProxyIdentityEndpoint;
-    use trusted_server_core::signed_url::sign;
+    use trusted_server_core::signed_url::{FirstPartyEndpoint, sign};
     use trusted_server_core::test_support::scripted_client::RecordedRequest;
 
     use super::*;
@@ -3170,10 +3170,23 @@ mod proxy_disclosure_parity {
         settings
     }
 
+    const PUBLIC_ORIGIN: &str = "https://test-publisher.example.com";
+
     fn signed(settings: &Settings, target: &str) -> String {
         sign(
             settings,
-            "https://test-publisher.example.com/first-party/proxy",
+            FirstPartyEndpoint::Proxy,
+            PUBLIC_ORIGIN,
+            target,
+            &[],
+        )
+    }
+
+    fn signed_click(settings: &Settings, target: &str) -> String {
+        sign(
+            settings,
+            FirstPartyEndpoint::Click,
+            PUBLIC_ORIGIN,
             target,
             &[],
         )
@@ -3473,6 +3486,110 @@ mod proxy_disclosure_parity {
                 target,
                 "{adapter} should not retain a stale compiled grant"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn first_party_signatures_are_bound_to_their_endpoint() {
+        let settings = settings();
+        let origin = policy_origin();
+        let asset = "https://cdn.example.com/pixel.gif";
+        let landing = "https://advertiser.example.com/landing";
+        let proxy_as_click =
+            signed(&settings, asset).replace("/first-party/proxy?", "/first-party/click?");
+        let click_as_proxy =
+            signed_click(&settings, landing).replace("/first-party/click?", "/first-party/proxy?");
+        for (adapter, router) in routers(&settings, &origin) {
+            let control = request_builder()
+                .uri(signed_click(&settings, landing))
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build click request");
+            let response = RouterService::oneshot(&router, control)
+                .await
+                .expect("should answer the click");
+            assert_eq!(
+                response.status(),
+                StatusCode::FOUND,
+                "{adapter} should redirect a click signed for the click endpoint"
+            );
+            for (label, href) in [
+                ("proxy signature on click", &proxy_as_click),
+                ("click signature on proxy", &click_as_proxy),
+            ] {
+                let request = request_builder()
+                    .uri(href)
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build replay request");
+                let response = RouterService::oneshot(&router, request)
+                    .await
+                    .expect("should answer the replay");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{adapter} should reject a {label}"
+                );
+                assert!(
+                    !response.headers().contains_key(header::LOCATION),
+                    "{adapter} should not redirect a {label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn click_ec_disclosure_requires_a_grant() {
+        let mut settings = settings();
+        // Operator headers that would make the redirect cacheable.
+        settings
+            .response_headers
+            .insert("surrogate-control".to_owned(), "max-age=600".to_owned());
+        let origin = policy_origin();
+        let identity = format!("{}.Ab1234", "a".repeat(64));
+        let granted = "https://measurement.example.com/events/impression.gif";
+        let ungranted = "https://advertiser.example.com/landing";
+        for (adapter, router) in routers(&settings, &origin) {
+            for (target, expected) in [
+                (granted, format!("{granted}?ts-ec={identity}")),
+                (ungranted, ungranted.to_owned()),
+            ] {
+                let mut request = request_builder()
+                    .uri(signed_click(&settings, target))
+                    .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build click request");
+                request.headers_mut().insert(
+                    "x-ts-ec",
+                    http::HeaderValue::from_static("untrusted-header"),
+                );
+                let response = RouterService::oneshot(&router, request)
+                    .await
+                    .expect("should answer the click");
+                assert_eq!(response.status(), StatusCode::FOUND, "{adapter}");
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::LOCATION)
+                        .expect("should redirect")
+                        .to_str()
+                        .expect("should be ASCII"),
+                    expected,
+                    "{adapter} should disclose the cookie EC only to a granted target"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CACHE_CONTROL)
+                        .expect("should set a cache policy"),
+                    "no-store, private",
+                    "{adapter} should keep the click redirect private despite operator headers"
+                );
+                for name in [header::ETAG.as_str(), "surrogate-control"] {
+                    assert!(
+                        !response.headers().contains_key(name),
+                        "{adapter} should not let operator {name} reach a click redirect"
+                    );
+                }
+            }
         }
     }
 }
