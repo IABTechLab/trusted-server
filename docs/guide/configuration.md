@@ -988,7 +988,8 @@ checks the TCF or GPP string stored with the EC row: set when the row is
 created and replaced by the reader's current strings whenever a later page
 load writes the row. A navigation with nothing else to write does not read the
 row just to refresh them, so they can lag a reader's latest choice until the
-next write; while `[consent].check_expiration` is on, a stored TC string older
+next write, and a legacy row still over the size cap keeps its strings until a
+write trims it; while `[consent].check_expiration` is on, a stored TC string older
 than `[consent].max_consent_age_days` counts as refused. Without
 `tcf_vendor_id`, a partner's vendor gate (in batch sync as elsewhere) is only
 the vendor of any identity provider that claims its source, enabled or

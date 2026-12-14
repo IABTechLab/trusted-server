@@ -721,18 +721,6 @@ async fn update_returning(
             .entry_for(commit.ec_id)
             .is_none_or(|entry| entry.consent.ok);
     };
-    // A write that only refreshes the stored consent is best effort: its
-    // failure counts as nothing to write, so the EC renewal and the
-    // follow-up write are not lost to it.
-    let refresh_only = commit
-        .plan_with_refresh(
-            ec_context,
-            commit.ec_id,
-            ec_context.kv_snapshot(),
-            None,
-            false,
-        )
-        .is_none();
     match commit
         .graph
         .commit_page_load(permit, commit.ec_id, change)
@@ -748,7 +736,19 @@ async fn update_returning(
                 log_id(commit.ec_id),
                 report.current_context()
             );
-            refresh_only
+            // A write that only refreshes the stored consent is best effort:
+            // its failure counts as nothing to write, so the EC renewal and
+            // the follow-up write are not lost to it. The snapshot is the
+            // one this write was planned against.
+            commit
+                .plan_with_refresh(
+                    ec_context,
+                    commit.ec_id,
+                    ec_context.kv_snapshot(),
+                    None,
+                    false,
+                )
+                .is_none()
         }
     }
 }
@@ -6218,6 +6218,44 @@ mod tests {
         assert!(
             ec_context.take_after_response_permit().is_some(),
             "should treat a failed consent-only refresh as nothing to write"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_withholds_after_response_lookups_when_a_refresh_with_a_real_change_fails() {
+        // Arrange: as above, but the navigation also ingests a browser UID,
+        // so the failed write carried a real change.
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("after5");
+        let mut row = crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        let graph = KvIdentityGraph::write_failing_with(&ec_id, &row).await;
+        let mut ec_context =
+            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
+        ec_context.consent_mut().raw_tc_string = Some("new-tc".to_owned());
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        let cookie = eids_cookie("partner.example.com", "u-1");
+        let mut response = empty_response();
+
+        // Act
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &registry_for("partner.example.com"),
+            &FinalizeRequest {
+                eids_cookie: Some(&cookie),
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            ec_context.take_after_response_permit().is_none(),
+            "should still count a failed write with a real change as a failure"
         );
     }
 

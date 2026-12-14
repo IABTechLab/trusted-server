@@ -386,10 +386,11 @@ pub(crate) fn tcf_vendor_consent_denied(ctx: &ConsentContext, vendor_id: NonZero
 /// TCF age limit, and applies [`tcf_vendor_consent_denied`] to each vendor.
 /// It is close to, not identical with, a request's evaluation: the row keeps
 /// no `__gpp_sid`, so a stored GPP string's own sections decide whether its
-/// EU TCF section governs, and TCF conflict resolution is not applied. A row that stored neither
-/// string is not governed by TCF and denies no vendor; a stored TC string
-/// that no longer decodes, or is older than `max_consent_age_days`, still
-/// marks the row as TCF governed, so every vendor is denied.
+/// EU TCF section governs, and TCF conflict resolution is not applied.
+/// A row that stored neither string is not governed by TCF and denies no
+/// vendor; a stored TC string that no longer decodes, or is older than
+/// `max_consent_age_days`, still marks the row as TCF governed, so every
+/// vendor is denied.
 #[must_use]
 pub(crate) fn stored_consent_denies_any_vendor(
     tcf: Option<&str>,
