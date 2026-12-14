@@ -988,13 +988,13 @@ checks the TCF or GPP string stored with the EC row: set when the row is
 created and replaced by the reader's current strings whenever a later page
 load writes the row. A navigation with nothing else to write does not read the
 row just to refresh them, so they can lag a reader's latest choice until the
-next write; a stored TC string older than `[consent].max_consent_age_days`
-counts as refused. Without
-`tcf_vendor_id`, a partner is gated only by the EID-persistence purposes and
-by the vendor of any identity provider that claims its source, enabled or
+next write; while `[consent].check_expiration` is on, a stored TC string older
+than `[consent].max_consent_age_days` counts as refused. Without
+`tcf_vendor_id`, a partner's vendor gate (in batch sync as elsewhere) is only
+the vendor of any identity provider that claims its source, enabled or
 disabled, or of a known provider kind whose default sources include it (for
-example vendor 91 for `criteo.com`), including in batch sync. `ts config
-validate` warns about each partner that sets none, unless such a provider
+example vendor 91 for `criteo.com`); identify and egress also require the
+EID-persistence purposes. `ts config validate`, `push` and `diff` warn about each partner that sets none, unless such a provider
 vendor already gates its source and it does not run pull sync, its source is
 withheld wherever GDPR applies, or it is a SharedID source (`pubcid.org` or
 `sharedid.org`), which has no vendor. An older Trusted Server rejects a config that

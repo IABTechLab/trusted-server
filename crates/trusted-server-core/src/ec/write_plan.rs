@@ -113,6 +113,13 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     enforce_size_cap(&mut entry, &pruned, &written, &ingested);
     // The cap may trim the only real change away; trimming alone never writes.
     let changed = had_change && entry != pruned;
+    // On an update without a real change the cap's trimming must not be
+    // written either, so a refresh alone starts from the pruned row; a row
+    // still over the cap then keeps its strings. A new row is always
+    // written, trimmed to fit.
+    if expected.is_some() && !changed {
+        entry = pruned;
+    }
     // A new row already stores this request's consent. The refresh comes
     // after the cap, so longer consent strings never cost a UID.
     let consent_refreshed = expected.is_some()
@@ -805,6 +812,41 @@ mod tests {
         assert!(
             plan_with_refresh(&snapshot, &registry, None).is_none(),
             "should leave the stored strings alone without a refresh"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_consent_refresh_alone_never_writes_a_trimmed_over_cap_row() {
+        // Arrange: a legacy row already over the size cap, written before it.
+        // The store refuses to write such a row now, so the snapshot of a
+        // seeded row is grown past the cap in place.
+        let registry = registry(&[]);
+        let mut snapshot = present(&entry_with_consent(Some("old-tc"), None)).await;
+        let EcKvSnapshot::Present { entry: base, .. } = &mut snapshot else {
+            panic!("should hold the seeded row");
+        };
+        for index in 0..40 {
+            base.ids.insert(
+                format!("legacy{index}.example.com"),
+                KvPartnerId::single("u".repeat(500)),
+            );
+        }
+        assert!(
+            serialized_len(base) > MAX_ENTRY_BYTES,
+            "should start over the cap"
+        );
+
+        // Act
+        let change = plan_with_refresh(
+            &snapshot,
+            &registry,
+            ConsentRefresh::from_request(Some("new-tc"), None),
+        );
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should neither write the cap's trimming nor the refresh alone"
         );
     }
 

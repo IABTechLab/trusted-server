@@ -540,7 +540,8 @@ struct PageLoadCommit<'a> {
 }
 
 impl PageLoadCommit<'_> {
-    /// Plans the row change for `ec_id` against `snapshot`.
+    /// Plans the row change for `ec_id` against `snapshot`, refreshing the
+    /// row's stored consent strings from the request.
     fn plan(
         &self,
         ec_context: &EcContext,
@@ -548,6 +549,27 @@ impl PageLoadCommit<'_> {
         snapshot: &EcKvSnapshot,
         new_entry: Option<&KvEntry>,
     ) -> Option<RowChange> {
+        self.plan_with_refresh(ec_context, ec_id, snapshot, new_entry, true)
+    }
+
+    /// Plans the row change, refreshing the stored consent only when
+    /// `refresh` is set.
+    fn plan_with_refresh(
+        &self,
+        ec_context: &EcContext,
+        ec_id: &str,
+        snapshot: &EcKvSnapshot,
+        new_entry: Option<&KvEntry>,
+        refresh: bool,
+    ) -> Option<RowChange> {
+        let consent_refresh = refresh
+            .then(|| {
+                ConsentRefresh::from_request(
+                    ec_context.consent().raw_tc_string.as_deref(),
+                    ec_context.consent().raw_gpp_string.as_deref(),
+                )
+            })
+            .flatten();
         plan_write(&WritePlanInput {
             ec_id,
             snapshot,
@@ -556,10 +578,7 @@ impl PageLoadCommit<'_> {
             lookups: ec_context.lookup_results(),
             registry: self.registry,
             now: self.now,
-            consent_refresh: ConsentRefresh::from_request(
-                ec_context.consent().raw_tc_string.as_deref(),
-                ec_context.consent().raw_gpp_string.as_deref(),
-            ),
+            consent_refresh,
         })
     }
 }
@@ -702,6 +721,18 @@ async fn update_returning(
             .entry_for(commit.ec_id)
             .is_none_or(|entry| entry.consent.ok);
     };
+    // A write that only refreshes the stored consent is best effort: its
+    // failure counts as nothing to write, so the EC renewal and the
+    // follow-up write are not lost to it.
+    let refresh_only = commit
+        .plan_with_refresh(
+            ec_context,
+            commit.ec_id,
+            ec_context.kv_snapshot(),
+            None,
+            false,
+        )
+        .is_none();
     match commit
         .graph
         .commit_page_load(permit, commit.ec_id, change)
@@ -717,7 +748,7 @@ async fn update_returning(
                 log_id(commit.ec_id),
                 report.current_context()
             );
-            false
+            refresh_only
         }
     }
 }
@@ -6151,6 +6182,42 @@ mod tests {
         assert!(
             ec_context.take_after_response_permit().is_none(),
             "should not allow a follow-up write after the page-load write failed"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_keeps_after_response_lookups_when_only_a_consent_refresh_fails() {
+        // Arrange: the row stored an older TC string, the request carries a
+        // new one and nothing else to write, and every write fails.
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("after4");
+        let mut row = crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        let graph = KvIdentityGraph::write_failing_with(&ec_id, &row).await;
+        let mut ec_context =
+            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
+        ec_context.consent_mut().raw_tc_string = Some("new-tc".to_owned());
+        let mut response = empty_response();
+
+        // Act
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &PartnerRegistry::empty(),
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            ec_context.take_after_response_permit().is_some(),
+            "should treat a failed consent-only refresh as nothing to write"
         );
     }
 

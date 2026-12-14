@@ -220,7 +220,7 @@ Inspect EC identity entry:
 fastly kv-store-entry get --store-id <identity-store-id> --key "${EC_ID}"
 ```
 
-If batch sync returns `ineligible`, check whether the KV entry is missing, has `consent.ok = false` from a withdrawal tombstone, or stored a TCF string that withholds consent from the partner's `tcf_vendor_id` or is older than `[consent].max_consent_age_days`. The stored strings follow the reader's consent on page loads that write the entry.
+If batch sync returns `ineligible`, check whether the KV entry is missing, has `consent.ok = false` from a withdrawal tombstone, or stored a TCF string that withholds consent from the partner's `tcf_vendor_id` or, while `[consent].check_expiration` is on, is older than `[consent].max_consent_age_days`. The stored strings follow the reader's consent on page loads that write the entry.
 
 ## 9) Troubleshooting Quick Map
 
