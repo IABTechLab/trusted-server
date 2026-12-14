@@ -182,9 +182,9 @@ mod tests {
             password = "admin-pass"
 
             [publisher]
-            domain = "test-publisher.com"
-            cookie_domain = ".test-publisher.com"
-            origin_url = "https://origin.test-publisher.com"
+            domain = "test-publisher.example"
+            cookie_domain = ".test-publisher.example"
+            origin_url = "https://origin.test-publisher.example"
             proxy_secret = "unit-test-proxy-secret"
 
             [ec]
