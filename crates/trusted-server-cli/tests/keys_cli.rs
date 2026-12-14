@@ -6,6 +6,7 @@
 mod support_origin;
 
 use std::io::Write as _;
+use std::process::Command;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -380,4 +381,70 @@ fn gzip_and_chunked_discovery_documents_within_the_limit_still_list() {
             "should decode the body before parsing"
         );
     }
+}
+
+fn ts_exit_code(args: &[&str]) -> i32 {
+    let output = Command::new(env!("CARGO_BIN_EXE_ts"))
+        .args(args)
+        .output()
+        .expect("should run the ts binary");
+    output.status.code().expect("should exit with a code")
+}
+
+fn verify_exit_code(answer: serde_json::Value) -> i32 {
+    let server = FixtureServer::start(move |_request| json_response(answer.to_string()));
+    let service = server.url("");
+    ts_exit_code(&[
+        "keys",
+        "verify",
+        "--service",
+        &service,
+        "--kid",
+        "ts-2024-01-15",
+        "--payload",
+        "example-payload",
+        "--signature",
+        "c2lnbmF0dXJl",
+    ])
+}
+
+#[test]
+fn the_executable_exits_one_for_a_mismatch_and_two_when_the_check_did_not_complete() {
+    let mismatch = verify_exit_code(json!({
+        "verified": false,
+        "kid": "ts-2024-01-15",
+        "message": "Signature verification failed",
+        "error": "Invalid signature",
+    }));
+    let incomplete = verify_exit_code(json!({
+        "verified": false,
+        "kid": "ts-2024-01-15",
+        "message": "Verification error",
+        "error": "internal verification error",
+    }));
+
+    assert_eq!(mismatch, 1, "should exit 1 for a completed mismatch");
+    assert_eq!(
+        incomplete, 2,
+        "should exit 2 when the service could not check"
+    );
+}
+
+#[test]
+fn list_refuses_a_successful_body_that_is_not_utf8() {
+    let mut body =
+        br#"{"version":"1.0","jwks":{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"ts-"#.to_vec();
+    body.extend_from_slice(&[0xff, 0xfe]);
+    body.extend_from_slice(br#""}]}}"#);
+    let server = FixtureServer::start(move |_request| {
+        FixtureResponse::html(body.clone()).with_header("content-type", "application/json")
+    });
+    let service = server.url("");
+
+    let code = ts_exit_code(&["keys", "list", "--service", &service, "--json"]);
+
+    assert_eq!(
+        code, 2,
+        "should exit 2 rather than print replacement characters"
+    );
 }

@@ -122,13 +122,15 @@ fn send(endpoint: &str, request: &KeysRequest<'_>) -> CliResult<(reqwest::Status
             .map_err(|error| format!("could not reach {endpoint}: {error}"))?;
         let status = response.status();
         let body = read_bounded(response, endpoint, status).await?;
-        let text = String::from_utf8_lossy(&body).into_owned();
-        // Error bodies are service-controlled and reach stderr, so escape them;
-        // successful bodies stay byte for byte for `--json` and parsing.
+        // Successful bodies must be valid UTF-8 so `--json` prints them byte for byte
+        // and parsing never sees replacement characters. Error bodies are
+        // service-controlled and reach stderr, so decode them leniently and escape them.
         let text = if status.is_success() {
-            text
+            String::from_utf8(body).map_err(|error| {
+                format!("the response from {endpoint} is not valid UTF-8: {error}")
+            })?
         } else {
-            escape_terminal_text(text.trim()).into_owned()
+            escape_terminal_text(String::from_utf8_lossy(&body).trim()).into_owned()
         };
         Ok((status, text))
     })

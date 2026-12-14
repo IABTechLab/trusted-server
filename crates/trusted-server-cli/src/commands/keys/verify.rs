@@ -41,12 +41,17 @@ fn interpret(body: &str) -> CliResult<(String, RunOutcome)> {
         ));
     }
     // The service folds an unknown kid, a malformed signature, and an unreadable signing
-    // store into this one sanitized value, so name the possibilities instead of echoing it.
+    // store into this one sanitized value. It means the check did not complete, so report
+    // it as an error (exit 2) rather than a mismatch, and name the possible causes.
     let detail = match response.error.as_deref() {
-        Some("internal verification error") => " (the service could not check it: the kid \
-             may not exist, the signature may not be 64 bytes of base64, or the service could \
-             not read its keys)"
-            .to_owned(),
+        Some("internal verification error") => {
+            return Err(format!(
+                "the service could not check the signature for kid {}: the kid may not \
+                 exist, the signature may not be 64 bytes of base64, or the service could \
+                 not read its keys",
+                escape_terminal_text(&response.kid)
+            ));
+        }
         Some(error) => format!(" ({})", escape_terminal_text(error)),
         None => String::new(),
     };
@@ -62,13 +67,14 @@ fn interpret(body: &str) -> CliResult<(String, RunOutcome)> {
 
 /// Execute `ts keys verify`.
 ///
-/// Returns [`RunOutcome::AssertionFailed`] when the service reports that the signature
-/// did not verify.
+/// Returns [`RunOutcome::AssertionFailed`] when the service completed the check and
+/// reports that the signature did not verify.
 ///
 /// # Errors
 ///
 /// Returns an error when the service URL is unsafe or malformed, the service cannot be
-/// reached, or it answers with a non-success status or an unexpected body.
+/// reached, it answers with a non-success status or an unexpected body, or it reports
+/// `internal verification error`, meaning it could not complete the check.
 pub fn run_verify(args: &VerifyArgs, out: &mut impl std::io::Write) -> CliResult<RunOutcome> {
     let endpoint = crate::url_guard::service_endpoint(&args.service, VERIFY_PATH)?;
     let body = request_body(args);
@@ -146,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sanitized_internal_error_names_its_possible_causes() {
+    fn the_sanitized_internal_error_is_an_error_naming_its_possible_causes() {
         let body = json!({
             "verified": false,
             "kid": "ts-2099-01-01",
@@ -155,12 +161,11 @@ mod tests {
         })
         .to_string();
 
-        let (line, outcome) = interpret(&body).expect("should interpret");
+        let error = interpret(&body).expect_err("should report that the check did not complete");
 
-        assert_eq!(outcome, RunOutcome::AssertionFailed, "should exit non-zero");
         assert!(
-            line.contains("the kid may not exist"),
-            "should name what the service could not check: {line}"
+            error.contains("the kid may not exist"),
+            "should name what the service could not check: {error}"
         );
     }
 

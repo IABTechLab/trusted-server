@@ -32,9 +32,15 @@ ts keys verify --service https://edge.example.com \
 ## Affected components
 
 Only the host-target `trusted-server-cli` crate and the operator docs change.
-No adapter (Fastly, Cloudflare, Spin, Axum) changes. Every adapter already
-serves both routes through core, so the commands work against any of them.
-There is no new runtime configuration and no new store.
+No adapter (Fastly, Cloudflare, Spin, Axum) changes. Every adapter registers
+both routes through core, but only Fastly and Spin can read the signing stores
+the routes need (see the [store inventory](../../guide/edgezero.md#store-inventory)).
+On Cloudflare, and on Axum when signing is not enabled, `jwks_store` is
+unsupported: discovery answers `500` and `/verify-signature` answers `verified: false` with
+`internal verification error`. Axum with signing enabled fails at startup
+instead. The commands report those answers as errors (exit `2`); they do not
+make signing work there. There is no new runtime
+configuration and no new store.
 
 ## Design
 
@@ -44,13 +50,15 @@ Both subcommands send one request through a private `send` helper:
 
 - **No credentials.** Neither command reads `TS_ADMIN_PASSWORD` or sends an
   `Authorization` header or cookie. Tests assert this.
-- **Service URL checks shared with `ts cache purge`.**
-  `url_guard::service_endpoint` requires HTTPS, allows plain HTTP only for
-  loopback hosts (`127.0.0.0/8`, `::1`, `localhost`), and rejects a base URL
-  that has a path, query, fragment or userinfo. Trailing slashes are
-  normalized. HTTPS also matters without credentials, because the commands
+- **Service URL checks.** `url_guard::service_endpoint` applies
+  `url_guard::require_credential_safe_transport`, the transport rule that
+  `ts cache purge` also uses: HTTPS, with plain HTTP only for loopback hosts
+  (`127.0.0.0/8`, `::1`, `localhost`), and no userinfo. It also rejects a base
+  URL that has a path, query or fragment, and normalizes trailing slashes. HTTPS also matters without credentials, because the commands
   report what the service answered, and a forged answer in transit would
   mislead the operator.
+- **JSON headers.** Both requests send `Accept: application/json`, and the
+  verify request also sends `Content-Type: application/json`.
 - **No redirects.** A redirect means the service is misconfigured, and
   following it would report on a different host than the operator named.
 - **30-second timeout.**
@@ -58,9 +66,10 @@ Both subcommands send one request through a private `send` helper:
   decoded chunks rather than trusting `Content-Length`, so neither a chunked
   nor a gzip body gets past it. If the cap is reached, the command fails, the
   error names the endpoint, status and limit, and nothing is written to stdout.
-- **Error bodies are escaped.** A non-success body is trimmed and passed
-  through `escape_terminal_text` before it reaches stderr. A successful body is
-  left byte for byte, for `--json` and for parsing.
+- **Error bodies are escaped.** A non-success body is decoded leniently,
+  trimmed and passed through `escape_terminal_text` before it reaches stderr.
+  A successful body must be valid UTF-8, or the command fails; it is then left
+  byte for byte, for `--json` and for parsing.
 
 ### `ts keys list`
 
@@ -91,18 +100,20 @@ so. The default table output is the one for reading in a terminal.
 3. The response must parse as `{verified, kid, message, error?}`. Every field
    the service controls is escaped before it is printed.
 4. `verified: true` prints `verified: signature is valid for kid <kid>`.
-   `verified: false` prints `not verified: <message> for kid <kid>`. The
-   service folds an unknown kid, a malformed signature and an unreadable
-   signing store into one sanitized `internal verification error`, so in that
-   case the CLI lists all three possible causes instead of echoing the string.
+   `verified: false` prints `not verified: <message> for kid <kid>`,
+   followed by ` (<error>)` when the service sends one, and exits `1`. The service folds an unknown kid, a malformed signature and an
+   unreadable signing store into one sanitized `internal verification error`.
+   That answer means the check did not complete, so the CLI treats it as an
+   error (exit `2`) and lists all three possible causes instead of echoing the
+   string.
 
 ### Exit codes
 
-| Code | Meaning                                                                                   |
-| ---- | ----------------------------------------------------------------------------------------- |
-| `0`  | Success. For `verify`, the service reported the signature valid.                          |
-| `1`  | `verify` only: the service answered, and the signature did not verify.                    |
-| `2`  | Error: unsafe URL, unreachable service, non-success status, oversized or unexpected body. |
+| Code | Meaning                                                                                                                                |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | Success. For `verify`, the service reported the signature valid.                                                                       |
+| `1`  | `verify` only: the service completed the check, and the signature did not verify.                                                      |
+| `2`  | Error: unsafe URL, unreachable service, non-success status, oversized, non-UTF-8 or unexpected body, or `internal verification error`. |
 
 A script can tell "signature is bad" (`1`) from "could not ask" (`2`).
 
@@ -116,12 +127,19 @@ over HTTPS outside loopback.
 
 Every failure is a controlled CLI error with exit `2` and no partial stdout:
 an invalid or unsafe URL, a connection failure or timeout, a redirect, a
-non-success status, a body over 1 MiB, or a body that does not parse.
+non-success status, a body over 1 MiB, a successful body that is not valid
+UTF-8, a body that does not parse, or `internal verification error` from
+`/verify-signature`. `run_verify` and `run_list` only return the error;
+`main.rs` maps every error to exit `2`.
+
+`/verify-signature` rejects a request body over 4096 bytes with `413`, so a
+long `--payload` fails as a non-success status. The CLI does not check the
+size itself, so the limit stays defined in one place.
 
 ## Compatibility and rollout
 
 The commands are new and additive. Existing deployments need no change, since
-both routes already exist on every adapter. The key rotation guide's
+both routes are already registered on every adapter. The key rotation guide's
 "confirm the new key is published" step now uses `ts keys list` in place of
 curl, next to `ts keys rotate` from #1430. The API and error references now
 show the payload as the raw signed message. They wrongly said base64 before.
@@ -136,3 +154,18 @@ show the payload as the raw signed message. They wrongly said base64 before.
   credentials, the output and exit codes, and escaped error bodies. It also
   checks the 1 MiB cap with fixed-length, chunked, gzip-expanded and error
   bodies, and that gzip and chunked documents under the cap still list.
+
+## Review log
+
+- Round 1 (Claude Code, Sonnet, fresh session): checked each code claim against
+  the source and found nothing blocking. Found that `service_endpoint` is not
+  shared with `ts cache purge` (only its transport rule is), that Axum with
+  signing enabled fails at startup instead of answering `500`, and that the
+  `413` limit on `/verify-signature` bodies and the `main.rs` exit-`2` mapping
+  were unstated. Corrected the URL checks and adapter impact, and added both to
+  Failure handling.
+- Round 2 (Claude Code, Opus, fresh session): rechecked the code claims and the
+  key rotation guide and CHANGELOG against the spec, and found nothing
+  blocking. Found that the `not verified` line omits the appended
+  ` (<error>)` and that the JSON request headers were unstated. Added both.
+  Confirmed the `413` against `read_request_body` and `error.rs`.

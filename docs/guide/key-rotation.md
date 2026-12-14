@@ -326,9 +326,11 @@ ts keys verify --service https://edge.example.com \
 ```
 
 It exits `0` when the service reports that the signature verified, `1` when the service
-reports that it did not (an unknown kid reports this way too), and `2` when the check
-could not be made, for example because the service was unreachable or answered with an
-error status. The service checks the key stored under the kid whether or not that kid is
+checked the signature and it did not verify, and `2` when the check could not be made:
+the service was unreachable, answered with an error status, or answered
+`internal verification error`. The service gives that last answer for an unknown kid,
+a signature that is not 64 bytes of base64, or a signing store it cannot read, so the
+CLI cannot tell those apart. The service checks the key stored under the kid whether or not that kid is
 still active, so a deactivated key that was kept in storage still verifies. Use
 `ts keys list` to see which keys partners can fetch.
 
