@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Partner-visible:** The `id5` provider follows ID5's revised `/gs/v2` fetch contract. `provider` now defaults to `trusted-server-<partner_id>` instead of the publisher domain; set `provider_name` to keep the old value. A hashed email is sent as the top-level `hem` instead of the deprecated partner data `pd`, and the previous reply's signature as `signature` instead of `s`.
+
+### Fixed
+
+- An `id5` fetch reply without a `signature` now keeps the signature the fetch sent, as ID5 asks, instead of dropping it and leaving the IDs without refresh state.
+
 ## [1.0.0]
 
 ### Added

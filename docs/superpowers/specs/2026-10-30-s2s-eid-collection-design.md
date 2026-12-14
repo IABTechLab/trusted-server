@@ -1503,9 +1503,9 @@ refreshing it, or consent is withdrawn.
   the EC ID, so the provider may run on the navigation that mints the EC. The
   Custom ID lookup (`it=15`) is removed: LiveRamp resolves a Custom ID only
   through a hashed-email mapping file.
-- `id5`: with a value, the `/gs/v2` fetch body carries `pd`, the padded
-  URL-safe base64 of `1=<percent-encoded value>` (ID5's partner-data key 1 is
-  the SHA-256 email hash). Without one the fetch is unchanged.
+- `id5`: with a value, the `/gs/v2` fetch body carries it as the top-level
+  `hem` (ID5's hex SHA-256 email hash, which replaces the deprecated
+  partner-data `pd`). Without one the fetch is unchanged.
 
 ## 9. KV write counting, failure and retry
 
@@ -2000,7 +2000,7 @@ request the units are separate, ordered commits so they stay reviewable.
     The value appears in no KV row, cookie, header or log.
 29. **Signed-out visitor.** The status endpoint returns `401`, a body
     without the path, or times out. → No LiveRamp lookup (`skipped_input`);
-    ID5 still fetches without `pd`.
+    ID5 still fetches without `hem`.
 30. **Refresh needs no status call.** The only due source is a LiveRamp
     envelope whose refresh state is due. → No status call; one refresh with
     `it=19` and the stored envelope.
