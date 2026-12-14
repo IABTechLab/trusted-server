@@ -335,7 +335,12 @@ impl FastlyAdapter {
         // its geo result and, where the scenario has one, the runtime TLS JA4
         // that `RuntimeTlsJa4` records in EdgeZero's ingress.
         let producer_settings = &self.settings;
-        let mut values = ClientRequestValues::read(&mut request, producer_settings, false);
+        let mut values = ClientRequestValues::read(
+            &mut request,
+            producer_settings,
+            false,
+            &trusted_server_core::request_timing::RequestTimings::new(),
+        );
         let ip = Some("192.0.2.7".parse().expect("should parse fixture IP"));
         if geo_request.is_none() {
             values.client_info = ClientInfo {
