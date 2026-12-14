@@ -111,6 +111,24 @@ describe('first-party relay TCF configuration', () => {
     expect(setConfig).not.toHaveBeenCalled();
   });
 
+  it('keeps a publisher-written relay exception when a GVL identity is configured', () => {
+    const basicAds = {
+      purpose: 'basicAds',
+      enforcePurpose: true,
+      enforceVendor: true,
+      softVendorExceptions: ['trustedServer'],
+    };
+    const { prepare, setConfig, consent } = setup(
+      { gdpr: { cmpApi: 'iab', rules: [basicAds] } },
+      { trustedServer: 1 }
+    );
+
+    prepare();
+
+    expect(setConfig).not.toHaveBeenCalled();
+    expect(consent()).toEqual({ gdpr: { cmpApi: 'iab', rules: [basicAds] } });
+  });
+
   it('prepares new publisher rules again before a later auction', () => {
     const { prepare, replaceConsent, consent } = setup({ gdpr: { cmpApi: 'iab' } });
     prepare();
