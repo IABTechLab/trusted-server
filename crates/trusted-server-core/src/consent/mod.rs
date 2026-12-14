@@ -140,48 +140,58 @@ pub fn build_consent_context(input: &ConsentPipelineInput<'_>) -> ConsentContext
 
     let mut ctx = build_context_from_signals(&signals);
     ctx.jurisdiction = jurisdiction::detect_jurisdiction(input.geo, input.config);
-    apply_tcf_conflict_resolution(&mut ctx, input.config);
-    apply_expiration_check(&mut ctx, input.config);
+    settle_tcf_sources(&mut ctx, input.config);
     apply_gpc_us_privacy(&mut ctx, input.config);
 
     log_consent_context(&ctx);
     ctx
 }
 
+/// Settles the standalone and GPP-embedded TCF sources into one effective TCF.
+///
+/// Expired sources are dropped first, so conflict resolution only ever
+/// chooses between fresh sources and an expired string can never replace a
+/// fresh one.
+fn settle_tcf_sources(ctx: &mut ConsentContext, config: &ConsentConfig) {
+    apply_expiration_check(ctx, config);
+    apply_tcf_conflict_resolution(ctx, config);
+}
+
 /// Drops each decoded TCF source older than the configured maximum age.
 ///
-/// The standalone `tcf` and the GPP-embedded `gpp.eu_tcf` expire separately,
-/// so a fresh source still governs when only the other one is too old. The
-/// context is marked expired only when the effective TCF was expired and no
-/// fresh source remains. Raw strings are preserved for proxy-mode forwarding.
+/// The standalone `tcf` and the GPP-embedded `gpp.eu_tcf` expire separately:
+/// each expired source is dropped whether or not the other is fresh, so a
+/// fresh source still governs when only the other one is too old. The context
+/// is marked expired only when a source was dropped and no fresh source
+/// remains. Raw strings are preserved for proxy-mode forwarding.
 fn apply_expiration_check(ctx: &mut ConsentContext, config: &ConsentConfig) {
     if !config.check_expiration {
         return;
     }
-    let Some(age_days) = effective_tcf(ctx)
-        .filter(|tcf| is_consent_expired(tcf, config.max_consent_age_days))
-        .map(consent_age_days)
-    else {
+    let max_age_days = config.max_consent_age_days;
+    let standalone_age_days = take_if_expired(&mut ctx.tcf, max_age_days);
+    let gpp_age_days = ctx
+        .gpp
+        .as_mut()
+        .and_then(|gpp| take_if_expired(&mut gpp.eu_tcf, max_age_days));
+    if standalone_age_days.is_none() && gpp_age_days.is_none() {
         return;
-    };
-
-    let expired = |tcf: &types::TcfConsent| is_consent_expired(tcf, config.max_consent_age_days);
-    if ctx.tcf.as_ref().is_some_and(expired) {
-        ctx.tcf = None;
-    }
-    if let Some(gpp) = &mut ctx.gpp
-        && gpp.eu_tcf.as_ref().is_some_and(expired)
-    {
-        gpp.eu_tcf = None;
     }
 
     if effective_tcf(ctx).is_some() {
+        let governing = if ctx.tcf.is_some() {
+            "standalone"
+        } else {
+            "gpp"
+        };
         log::info!(
-            "Standalone or GPP TCF consent expired (age_days={age_days}); using the fresh source"
+            "Dropping expired TCF consent (standalone_age_days={standalone_age_days:?}, gpp_age_days={gpp_age_days:?}); the fresh {governing} source governs"
         );
         return;
     }
-    log::warn!("TCF consent expired: age_days={age_days}");
+    log::warn!(
+        "TCF consent expired (standalone_age_days={standalone_age_days:?}, gpp_age_days={gpp_age_days:?})"
+    );
     ctx.expired = true;
     ctx.gdpr_applies =
         has_eu_tcf_signal(ctx.raw_tc_string.is_some(), ctx.gpp_section_ids.as_deref());
@@ -405,7 +415,39 @@ fn allows_eid_transmission(tcf: &types::TcfConsent) -> bool {
     tcf.has_storage_consent() && tcf.has_personalized_ads_consent()
 }
 
+/// What a TCF string permits for the identity purposes Trusted Server enforces,
+/// ordered from most to least restrictive.
+///
+/// EID transmission requires storage (Purposes 1 and 4), so these are the only
+/// combinations that matter and they are totally ordered: two strings can
+/// never disagree in opposite directions on storage and EIDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TcfConsentLevel {
+    /// Purpose 1 refused: no storage and no EIDs.
+    RefusesStorage,
+    /// Purpose 1 granted and Purpose 4 refused: storage only.
+    StorageOnly,
+    /// Purposes 1 and 4 granted: storage and EID transmission.
+    StorageAndEids,
+}
+
+/// Classifies a TCF string by the storage and EID consent it grants.
+#[must_use]
+fn tcf_consent_level(tcf: &types::TcfConsent) -> TcfConsentLevel {
+    if !tcf.has_storage_consent() {
+        TcfConsentLevel::RefusesStorage
+    } else if tcf.has_personalized_ads_consent() {
+        TcfConsentLevel::StorageAndEids
+    } else {
+        TcfConsentLevel::StorageOnly
+    }
+}
+
 /// Resolves conflicts between standalone TC and GPP EU TCF consents.
+///
+/// The two strings conflict when they disagree on storage (Purpose 1) or on
+/// EID transmission (Purposes 1 and 4). Run after [`apply_expiration_check`]
+/// so only fresh sources are compared.
 fn apply_tcf_conflict_resolution(ctx: &mut ConsentContext, config: &ConsentConfig) {
     let Some(standalone_tcf) = ctx.tcf.as_ref() else {
         return;
@@ -414,29 +456,29 @@ fn apply_tcf_conflict_resolution(ctx: &mut ConsentContext, config: &ConsentConfi
         return;
     };
 
-    let standalone_allows = allows_eid_transmission(standalone_tcf);
-    let gpp_allows = allows_eid_transmission(gpp_tcf);
-
-    if standalone_allows == gpp_allows {
+    let standalone_level = tcf_consent_level(standalone_tcf);
+    let gpp_level = tcf_consent_level(gpp_tcf);
+    if standalone_level == gpp_level {
         return;
     }
+    let gpp_is_stricter = gpp_level < standalone_level;
 
     let select_gpp = match config.conflict_resolution.mode {
-        ConflictMode::Restrictive => !gpp_allows,
-        ConflictMode::Permissive => gpp_allows,
+        ConflictMode::Restrictive => gpp_is_stricter,
+        ConflictMode::Permissive => !gpp_is_stricter,
         ConflictMode::Newest => select_newest_signal(
             standalone_tcf,
             gpp_tcf,
             config.conflict_resolution.freshness_threshold_days,
         )
         // When both signals are within the freshness threshold, fall back
-        // to the restrictive choice (prefer whichever denies consent).
-        .unwrap_or(!gpp_allows),
+        // to the restrictive choice (prefer whichever grants less).
+        .unwrap_or(gpp_is_stricter),
     };
 
     let source = if select_gpp { "gpp" } else { "standalone" };
     log::info!(
-        "TCF conflict detected; mode={:?}, selected={source}",
+        "TCF conflict detected; mode={:?}, standalone={standalone_level:?}, gpp={gpp_level:?}, selected={source}",
         config.conflict_resolution.mode
     );
 
@@ -483,6 +525,16 @@ pub(crate) fn now_deciseconds() -> u64 {
 /// Returns the age of a TCF consent string in days.
 fn consent_age_days(tcf: &types::TcfConsent) -> u64 {
     now_deciseconds().saturating_sub(tcf.last_updated_ds) / DECISECONDS_PER_DAY
+}
+
+/// Clears `tcf` when it is older than `max_age_days` and returns its age in days.
+fn take_if_expired(tcf: &mut Option<types::TcfConsent>, max_age_days: u32) -> Option<u64> {
+    let age_days = tcf
+        .as_ref()
+        .filter(|tcf| is_consent_expired(tcf, max_age_days))
+        .map(consent_age_days)?;
+    *tcf = None;
+    Some(age_days)
 }
 
 /// Checks whether a TCF consent string has expired.
@@ -803,7 +855,7 @@ mod tests {
         allows_proxy_ec_disclosure, apply_expiration_check, apply_tcf_conflict_resolution,
         build_consent_context, build_context_from_signals, consent_allows_server_side_auction,
         forwarded_gpp_fields, gate_eids_by_consent, has_explicit_ec_withdrawal,
-        has_tcf_vendor_consent,
+        has_tcf_vendor_consent, settle_tcf_sources,
     };
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{
@@ -1597,8 +1649,7 @@ mod tests {
         let config = ConsentConfig::default();
 
         // Act
-        apply_tcf_conflict_resolution(&mut ctx, &config);
-        apply_expiration_check(&mut ctx, &config);
+        settle_tcf_sources(&mut ctx, &config);
 
         // Assert
         assert!(
@@ -1609,6 +1660,244 @@ mod tests {
             allows_ec_creation(&ctx),
             "should allow EC creation from the fresh GPP-embedded TCF storage consent"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // #1823: conflicts on storage consent, and per-source expiry
+    // -----------------------------------------------------------------------
+
+    const EXPIRED_DS: u64 = 0;
+
+    fn tcf_with(storage: bool, personalized_ads: bool, last_updated_ds: u64) -> TcfConsent {
+        TcfBuilder::new()
+            .with_storage(storage)
+            .with_personalized_ads(personalized_ads)
+            .with_last_updated(last_updated_ds)
+            .build()
+    }
+
+    /// A GDPR-jurisdiction context with both a standalone and a GPP TCF source.
+    fn two_source_context(standalone: TcfConsent, gpp: TcfConsent) -> ConsentContext {
+        ConsentContext {
+            raw_tc_string: Some("standalone".to_owned()),
+            raw_gpp_string: Some("gpp".to_owned()),
+            gpp_section_ids: Some(vec![2]),
+            gdpr_applies: true,
+            jurisdiction: Jurisdiction::Gdpr,
+            tcf: Some(standalone),
+            gpp: Some(GppConsent {
+                version: 1,
+                section_ids: vec![2],
+                eu_tcf: Some(gpp),
+                us_opt_out: None,
+            }),
+            ..ConsentContext::default()
+        }
+    }
+
+    fn config_with_mode(mode: ConflictMode) -> ConsentConfig {
+        let mut config = ConsentConfig::default();
+        config.conflict_resolution.mode = mode;
+        config
+    }
+
+    fn effective_storage(ctx: &ConsentContext) -> Option<bool> {
+        super::effective_tcf(ctx).map(TcfConsent::has_storage_consent)
+    }
+
+    #[test]
+    fn tcf_consent_level_orders_every_purpose_combination() {
+        use super::TcfConsentLevel::{RefusesStorage, StorageAndEids, StorageOnly};
+
+        let cases = [
+            (false, false, RefusesStorage),
+            (false, true, RefusesStorage),
+            (true, false, StorageOnly),
+            (true, true, StorageAndEids),
+        ];
+        for (storage, personalized_ads, expected) in cases {
+            assert_eq!(
+                super::tcf_consent_level(&tcf_with(storage, personalized_ads, 0)),
+                expected,
+                "should classify P1={storage} P4={personalized_ads}"
+            );
+        }
+        assert!(
+            RefusesStorage < StorageOnly && StorageOnly < StorageAndEids,
+            "should order levels from most to least restrictive"
+        );
+    }
+
+    #[test]
+    fn restrictive_conflict_picks_gpp_storage_refusal_over_standalone_storage_only() {
+        let now = super::now_deciseconds();
+        let mut ctx = two_source_context(tcf_with(true, false, now), tcf_with(false, false, now));
+
+        settle_tcf_sources(&mut ctx, &ConsentConfig::default());
+
+        assert_eq!(
+            effective_storage(&ctx),
+            Some(false),
+            "should treat a storage disagreement as a conflict and pick the GPP refusal"
+        );
+        assert!(
+            !allows_ec_creation(&ctx),
+            "should refuse EC creation when the GPP string refuses storage"
+        );
+        assert!(
+            has_explicit_ec_withdrawal(&ctx),
+            "should withdraw a held EC when the GPP string refuses storage"
+        );
+        assert!(
+            !consent_allows_server_side_auction(&ctx),
+            "should block the server-side auction when the GPP string refuses storage"
+        );
+    }
+
+    #[test]
+    fn permissive_conflict_picks_gpp_storage_only_over_standalone_refusal() {
+        let now = super::now_deciseconds();
+        let mut ctx = two_source_context(tcf_with(false, false, now), tcf_with(true, false, now));
+
+        settle_tcf_sources(&mut ctx, &config_with_mode(ConflictMode::Permissive));
+
+        assert_eq!(
+            effective_storage(&ctx),
+            Some(true),
+            "should treat a storage disagreement as a conflict and pick the GPP grant"
+        );
+        assert!(
+            allows_ec_creation(&ctx),
+            "should allow EC creation from the granting GPP string"
+        );
+    }
+
+    #[test]
+    fn newest_conflict_within_threshold_falls_back_to_storage_refusal() {
+        let now = super::now_deciseconds();
+        let mut ctx = two_source_context(tcf_with(true, false, now), tcf_with(false, false, now));
+
+        settle_tcf_sources(&mut ctx, &config_with_mode(ConflictMode::Newest));
+
+        assert_eq!(
+            effective_storage(&ctx),
+            Some(false),
+            "should fall back to the storage refusal inside the freshness threshold"
+        );
+    }
+
+    #[test]
+    fn newest_conflict_outside_threshold_picks_newer_storage_refusal() {
+        let now = super::now_deciseconds();
+        let older = now - 60 * super::DECISECONDS_PER_DAY;
+        let mut ctx = two_source_context(tcf_with(true, false, older), tcf_with(false, false, now));
+
+        settle_tcf_sources(&mut ctx, &config_with_mode(ConflictMode::Newest));
+
+        assert_eq!(
+            effective_storage(&ctx),
+            Some(false),
+            "should pick the newer GPP refusal outside the freshness threshold"
+        );
+    }
+
+    #[test]
+    fn newest_conflict_outside_threshold_picks_newer_storage_grant() {
+        let now = super::now_deciseconds();
+        let older = now - 60 * super::DECISECONDS_PER_DAY;
+        let mut ctx = two_source_context(tcf_with(false, false, older), tcf_with(true, false, now));
+
+        settle_tcf_sources(&mut ctx, &config_with_mode(ConflictMode::Newest));
+
+        assert_eq!(
+            effective_storage(&ctx),
+            Some(true),
+            "should pick the newer GPP grant outside the freshness threshold"
+        );
+    }
+
+    #[test]
+    fn expired_gpp_tcf_never_replaces_fresh_standalone() {
+        let now = super::now_deciseconds();
+        let mut ctx = two_source_context(
+            tcf_with(true, true, now),
+            tcf_with(false, false, EXPIRED_DS),
+        );
+
+        settle_tcf_sources(&mut ctx, &ConsentConfig::default());
+
+        assert!(
+            ctx.tcf
+                .as_ref()
+                .is_some_and(TcfConsent::has_personalized_ads_consent),
+            "should keep the fresh standalone string as the effective TCF"
+        );
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|gpp| gpp.eu_tcf.is_none()),
+            "should drop the expired GPP string"
+        );
+        assert!(!ctx.expired, "should not mark the context expired");
+        assert!(
+            allows_proxy_ec_disclosure(&ctx),
+            "should keep proxy disclosure available from the fresh standalone string"
+        );
+    }
+
+    #[test]
+    fn expired_standalone_tcf_never_replaces_fresh_gpp() {
+        let now = super::now_deciseconds();
+        let mut ctx = two_source_context(
+            tcf_with(false, false, EXPIRED_DS),
+            tcf_with(true, true, now),
+        );
+
+        settle_tcf_sources(&mut ctx, &ConsentConfig::default());
+
+        assert!(
+            super::effective_tcf(&ctx).is_some_and(TcfConsent::has_personalized_ads_consent),
+            "should use the fresh GPP string as the effective TCF"
+        );
+        assert!(!ctx.expired, "should not mark the context expired");
+        assert!(
+            allows_proxy_ec_disclosure(&ctx),
+            "should keep proxy disclosure available from the fresh GPP string"
+        );
+    }
+
+    #[test]
+    fn both_tcf_sources_expired_marks_context_expired() {
+        let mut ctx = two_source_context(
+            tcf_with(true, true, EXPIRED_DS),
+            tcf_with(true, true, EXPIRED_DS),
+        );
+
+        settle_tcf_sources(&mut ctx, &ConsentConfig::default());
+
+        assert!(
+            super::effective_tcf(&ctx).is_none(),
+            "should drop both expired sources"
+        );
+        assert!(ctx.expired, "should mark the context expired");
+        assert!(
+            ctx.gdpr_applies,
+            "should keep gdpr_applies while the raw EU TCF signals remain"
+        );
+    }
+
+    #[test]
+    fn expiration_check_drops_expired_gpp_beside_fresh_standalone() {
+        let now = super::now_deciseconds();
+        let mut ctx =
+            two_source_context(tcf_with(true, true, now), tcf_with(true, true, EXPIRED_DS));
+
+        apply_expiration_check(&mut ctx, &ConsentConfig::default());
+
+        assert!(
+            ctx.gpp.as_ref().is_some_and(|gpp| gpp.eu_tcf.is_none()),
+            "should drop the expired GPP string even when the standalone string is fresh"
+        );
+        assert!(ctx.tcf.is_some(), "should keep the fresh standalone string");
+        assert!(!ctx.expired, "should not mark the context expired");
     }
 
     // -----------------------------------------------------------------------

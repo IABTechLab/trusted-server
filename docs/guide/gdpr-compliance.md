@@ -119,8 +119,11 @@ gates and their fail-closed defaults are built in.
 - Consent checks run before consent-gated activities (EC creation,
   EID forwarding).
 - Missing signals fail closed in regulated and unknown jurisdictions.
-  Resolution of conflicting signals is configurable (restrictive,
-  newest, or permissive).
+  When a request carries both a standalone TC string and a GPP EU TCF
+  section, they conflict if they disagree on storage (Purpose 1) or on EID
+  transmission (Purposes 1 and 4). Resolution of conflicting signals is
+  configurable (restrictive, newest, or permissive). An expired string never
+  takes part: it is dropped first, so a fresh string always beats it.
 - A request with country `US` and a missing or unreadable region uses the
   strict US rules (`UsState("US")`). Without a consent signal, no new EC is
   created. A valid US GPP non-opt-out signal can permit creation; GPC and
@@ -142,8 +145,9 @@ gates and their fail-closed defaults are built in.
   refusal, GPC, decoded GPP US opt-out, or US Privacy sale opt-out blocks EC
   creation and expires a held EC there. These explicit refusals also withdraw a
   held EC when jurisdiction is unknown; missing signals alone do not.
-- TCF refusals use the effective decoded consent after conflict resolution and
-  expiration checks. Proxy mode skips decoding, so these decoded refusals cannot
+- TCF refusals use the effective decoded consent after expiration checks and
+  conflict resolution: expired strings are dropped first, then conflict
+  resolution chooses between the fresh ones. Proxy mode skips decoding, so these decoded refusals cannot
   be inferred from raw strings in that mode; GPC remains directly available.
 
 ## Best Practices
