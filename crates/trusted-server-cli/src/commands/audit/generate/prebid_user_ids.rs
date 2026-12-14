@@ -428,7 +428,7 @@ mod tests {
 
         assert!(
             matches!(detection.outcome, UserIdModuleOutcome::Inconclusive(_)),
-            "an empty mapped set must not become an empty user_id array: {detection:?}"
+            "an empty mapped set must not become an empty user_id array"
         );
         assert_eq!(detection.unmapped, ["exampleId"]);
     }
@@ -446,7 +446,7 @@ mod tests {
             assert!(
                 matches!(detection.outcome, UserIdModuleOutcome::Inconclusive(_)),
                 "Prebid.js ignores an empty list even with retainConfig {retain_config}, so \
-                 earlier modules may still run: {detection:?}"
+                 earlier modules may still run"
             );
         }
     }

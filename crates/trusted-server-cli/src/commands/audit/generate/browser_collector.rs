@@ -2593,7 +2593,7 @@ mod tests {
     fn single_instance(collected: &CollectedPage) -> &PrebidInstanceUserIds {
         match &collected.prebid_user_ids {
             PrebidUserIdEvidence::Read { instances } if instances.len() == 1 => &instances[0],
-            other => panic!("should read exactly one Prebid global, got {other:?}"),
+            _ => panic!("should read exactly one Prebid global"),
         }
     }
 
