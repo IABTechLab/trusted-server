@@ -129,8 +129,9 @@ The draft therefore never writes `user_id = []`. `[sharedId]` followed by
 empty list is still reported distinctly from an unreadable configuration. A
 non-empty mapped list is written even though earlier calls might have
 configured more modules, because the usual page calls `setConfig` once. The
-draft comment says the list is complete when every global was read and set
-`retainConfig: false`, and otherwise that modules configured only by an
+draft comment says earlier modules are replaced when every global was read
+and set `retainConfig: false`, noting that unmapped names may still run
+unbundled, and otherwise says that modules configured only by an
 earlier call are not listed.
 
 ### Draft output
@@ -251,3 +252,9 @@ deserialize with `NotCollected`.
   `updateSubmodules` returns early for an empty list. The audit now never
   writes `[]` and reports an empty list as inconclusive; `retainConfig: false`
   only marks a non-empty selection as complete.
+
+- Round 4 (Claude Code, Sonnet): no blocking findings. Confirmed against the
+  pinned `updateSubmodules` that no path writes `user_id = []` and that the
+  spec, guide and draft comments agree with the code. Softened the
+  `retainConfig: false` draft comment, because Prebid.js also keeps earlier
+  modules when every entry of the new list is invalid.

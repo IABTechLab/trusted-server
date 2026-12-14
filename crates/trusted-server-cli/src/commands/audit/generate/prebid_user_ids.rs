@@ -40,9 +40,10 @@ pub(super) struct UserIdModuleDetection {
     pub(super) unmapped: Vec<String>,
     /// Problems with individual Prebid globals that did not block the outcome.
     pub(super) notes: Vec<String>,
-    /// Whether a selection is the complete set of running modules: every
-    /// global was read and set `retainConfig: false`, so Prebid.js dropped any
-    /// module configured by an earlier `setConfig` call.
+    /// Whether a selection excludes modules from earlier `setConfig` calls:
+    /// every global was read and set `retainConfig: false` with a non-empty
+    /// list, so Prebid.js replaced its earlier submodules. Unmapped names can
+    /// still name running modules the bundle will not include.
     pub(super) complete: bool,
 }
 
@@ -253,7 +254,9 @@ fn render_block(detection: &UserIdModuleDetection) -> String {
             );
             if detection.complete {
                 block.push_str(
-                    "# The page set retainConfig: false, so this is every running module.\n",
+                    "# The page set retainConfig: false, which replaces modules from earlier\n\
+                     # setConfig calls when its entries are valid; unmapped names below may\n\
+                     # still run unbundled.\n",
                 );
             } else {
                 block.push_str(
