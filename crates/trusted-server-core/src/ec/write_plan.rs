@@ -194,8 +194,9 @@ fn apply_lookups(
             }
         }
         // Only an opt-out the vendor's server reported in this navigation
-        // starts the memory period; a remembered one keeps its end time, and
-        // a cookie opt-out is re-read on every navigation instead.
+        // starts the memory period; a remembered one keeps its end time unless
+        // this report knows a UID it did not, and a cookie opt-out is re-read
+        // on every navigation instead.
         if lookup.opt_out == OptOutMemory::Remember {
             entry.remember_opt_out(&lookup.provider, now, lookups.known_uids(&lookup.provider));
         }

@@ -104,7 +104,8 @@ pub struct KvEntry {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub opt_outs: BTreeMap<ProviderId, u64>,
     /// Provider ID → hashes ([`opt_out_uid_hash`]) of the UIDs known for the
-    /// provider when its server reported the remembered opt-out. Cookies
+    /// provider when its server reported the remembered opt-out, and, after a
+    /// newer report restarted it, those that report knew first. Cookies
     /// holding only these UIDs are not an opt-back-in.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub opt_out_uids: BTreeMap<ProviderId, Vec<String>>,
@@ -731,16 +732,21 @@ impl KvEntry {
     /// provider skipped because of it is asked again once the time passes,
     /// unless `uid_hashes` holds a UID it did not know. That opt-out is a
     /// newer one, such as one reported after the visitor opted back in with
-    /// a renewed UID, so the memory restarts with the new hashes added to the earlier
-    /// ones (new first, at most [`MAX_OPT_OUT_UID_HASHES`]) and an end time
-    /// that always changes, even within one second, so a lookup dispatched
-    /// before it is still discarded.
+    /// a renewed UID, so the memory restarts with an end time that always
+    /// changes, even within one second, so a lookup dispatched before it is
+    /// still discarded. Its hashes go first and the earlier ones follow, at
+    /// most [`MAX_OPT_OUT_UID_HASHES`] in all, so the oldest drop first.
+    ///
+    /// Only the first [`MAX_OPT_OUT_UID_HASHES`] of `uid_hashes` count, as
+    /// only they are kept, so a report repeating more UIDs than that is still
+    /// a repeat.
     pub fn remember_opt_out(
         &mut self,
         provider: &ProviderId,
         now: UnixSeconds,
         uid_hashes: &[String],
     ) {
+        let uid_hashes = &uid_hashes[..uid_hashes.len().min(MAX_OPT_OUT_UID_HASHES)];
         let remembered = self
             .opt_outs
             .get(provider)
@@ -1144,6 +1150,32 @@ mod tests {
             entry.repeats_opted_out_uids(&provider, &renewed)
                 && entry.repeats_opted_out_uids(&provider, &held),
             "should know the UIDs of both the newer and the earlier opt-out"
+        );
+    }
+
+    #[test]
+    fn an_opt_out_reported_again_with_more_uids_than_kept_keeps_its_end_time() {
+        // Arrange: the provider knew more UIDs than the row keeps hashes for.
+        let provider = ProviderId::new("example-provider");
+        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1000);
+        let known: Vec<String> = (0..=MAX_OPT_OUT_UID_HASHES)
+            .map(|index| opt_out_uid_hash(&format!("held-id-{index}")))
+            .collect();
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &known);
+        let first_until = entry.opt_outs[&provider];
+        let first_hashes = entry.opt_out_uids[&provider].clone();
+
+        // Act: the same identity is reported again later.
+        entry.remember_opt_out(&provider, UnixSeconds::new(1500), &known);
+
+        // Assert
+        assert_eq!(
+            entry.opt_outs[&provider], first_until,
+            "should not extend the memory for a repeated report of the same UIDs"
+        );
+        assert_eq!(
+            entry.opt_out_uids[&provider], first_hashes,
+            "should keep the hashes of the repeated report"
         );
     }
 
