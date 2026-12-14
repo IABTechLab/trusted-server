@@ -198,14 +198,15 @@ pub struct ReadSkips {
     pub records: usize,
     /// Source domains of the removed partner records, in key order.
     pub removed: Vec<String>,
-    /// Provider EID entries that could not be read. An entry left empty
-    /// because every UID in it was skipped is removed too, but counted only
-    /// in [`Self::uids`].
+    /// Provider EID entries that could not be read or arrived with no UIDs.
+    /// An entry left empty because every UID in it was skipped is removed
+    /// too, but counted only in [`Self::uids`].
     pub eids: usize,
     /// UIDs that could not be read, including any over
     /// [`MAX_STORED_UID_LENGTH`].
     pub uids: usize,
-    /// Invalid `mm`, `ext`, `inserter` or `matcher` values read as absent.
+    /// Invalid `mm`, `ext`, `inserter`, `matcher` or `refresh` values read as
+    /// absent.
     pub fields: usize,
 }
 
@@ -227,9 +228,13 @@ impl<'de> Deserialize<'de> for KvPartnerId {
 
 /// Stored shape of [`KvPartnerId`], with each entry kept raw so one invalid
 /// entry is skipped alone.
+///
+/// `uid` is kept raw too: a provider record derives it from `eids`, so an
+/// invalid mirror there must not cost the record its provider UIDs.
 #[derive(Deserialize)]
 struct StoredPartnerId {
-    uid: String,
+    #[serde(default)]
+    uid: Option<Box<RawValue>>,
     #[serde(default)]
     eids: Vec<Box<RawValue>>,
 }
@@ -242,11 +247,22 @@ impl StoredPartnerId {
             .iter()
             .filter_map(|raw| read_eid(raw, &mut skipped))
             .collect();
+        let uid = self
+            .uid
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+        // A legacy record has only its `uid`, so it needs a valid one. A
+        // provider record rebuilds `uid` from its surviving entries, and one
+        // whose entries all failed would otherwise read as a single-UID record
+        // holding its stale `uid`.
+        let unreadable = if self.eids.is_empty() {
+            uid.is_none()
+        } else {
+            eids.is_empty()
+        };
         KvPartnerId {
-            uid: self.uid,
-            // A provider record whose entries all failed would otherwise read
-            // as a single-UID record holding its stale `uid`.
-            unreadable: !self.eids.is_empty() && eids.is_empty(),
+            uid: uid.unwrap_or_default(),
+            unreadable,
             eids,
             skipped,
         }
@@ -285,7 +301,7 @@ struct StoredUid {
     )]
     expiry: Expiry,
     #[serde(default)]
-    refresh: Option<KvRefresh>,
+    refresh: Option<Box<RawValue>>,
 }
 
 /// Reads one stored EID entry, or `None` when it cannot be read or holds no
@@ -295,6 +311,10 @@ fn read_eid(raw: &RawValue, skipped: &mut ReadSkips) -> Option<KvEid> {
         skipped.eids += 1;
         return None;
     };
+    if stored.uids.is_empty() {
+        skipped.eids += 1;
+        return None;
+    }
     let uids: Vec<KvUid> = stored
         .uids
         .iter()
@@ -324,7 +344,9 @@ fn read_uid(raw: &RawValue, skipped: &mut ReadSkips) -> Option<KvUid> {
         ext: read_optional(stored.ext.as_deref(), skipped),
         owner: stored.owner,
         expiry: stored.expiry,
-        refresh: stored.refresh,
+        // An invalid refresh state drops only that state and keeps the UID
+        // (§6.3).
+        refresh: read_optional(stored.refresh.as_deref(), skipped),
     })
 }
 
@@ -2281,10 +2303,6 @@ mod tests {
                 "non-numeric exp",
                 serde_json::json!({ "id": "x", "atype": 1, "exp": "soon" }),
             ),
-            (
-                "malformed refresh",
-                serde_json::json!({ "id": "x", "atype": 1, "refresh": { "state": "s" } }),
-            ),
         ];
 
         for (name, uid) in cases {
@@ -2353,6 +2371,89 @@ mod tests {
             );
             assert_valid_record_kept(&entry);
         }
+    }
+
+    #[test]
+    fn invalid_refresh_state_drops_only_the_refresh() {
+        let cases = [
+            ("missing from", serde_json::json!({ "state": "s" })),
+            ("non-object refresh", serde_json::json!("s")),
+        ];
+
+        for (name, refresh) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+                "uid": "x",
+                "eids": [{ "uids": [{ "id": "x", "atype": 1, "refresh": refresh }] }]
+            })));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    fields: 1,
+                    ..ReadSkips::default()
+                },
+                "should count one skipped field for {name}"
+            );
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the record with {name}"));
+            let uid = &bad.eids()[0].uids()[0];
+            assert_eq!(uid.id().as_str(), "x", "should keep the UID with {name}");
+            assert!(
+                uid.refresh().is_none(),
+                "should drop the refresh with {name}"
+            );
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn invalid_legacy_uid_mirror_keeps_provider_eids() {
+        let eids = serde_json::json!([{ "uids": [{ "id": "kept", "atype": 1 }] }]);
+        let cases = [
+            ("missing uid", serde_json::json!({ "eids": eids })),
+            (
+                "non-string uid",
+                serde_json::json!({ "uid": 5, "eids": eids }),
+            ),
+        ];
+
+        for (name, record) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&record));
+
+            assert!(skipped.is_empty(), "should skip nothing for {name}");
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the provider record with {name}"));
+            assert_eq!(bad.uid, "kept", "should rebuild uid from eids with {name}");
+            assert!(entry.validate().is_ok(), "should write back with {name}");
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn eid_with_empty_uids_is_counted() {
+        let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+            "uid": "x",
+            "eids": [{ "uids": [] }, { "uids": [{ "id": "x", "atype": 1 }] }]
+        })));
+
+        assert_eq!(
+            skipped,
+            ReadSkips {
+                eids: 1,
+                ..ReadSkips::default()
+            },
+            "should count the EID that arrived with no UIDs"
+        );
+        let bad = entry
+            .ids
+            .get("bad.example.com")
+            .expect("should keep the record beside the empty EID");
+        assert_eq!(bad.eids().len(), 1, "should drop only the empty EID");
+        assert_valid_record_kept(&entry);
     }
 
     #[test]
