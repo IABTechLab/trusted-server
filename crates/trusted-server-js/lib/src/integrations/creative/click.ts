@@ -302,7 +302,11 @@ const REBUILD_PATH = '/first-party/proxy-rebuild';
 // `allow-forms`, and the endpoint answers a form-encoded POST with the same 302
 // it gives a GET. Only ever called from a click handler: submitting outside a
 // user gesture would navigate the frame on its own.
-function submitRebuildNavigation(rebuildUrl: string, target: string): boolean {
+function submitRebuildNavigation(
+  rebuildUrl: string,
+  target: string,
+  severOpener: boolean
+): boolean {
   try {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
       return false;
@@ -312,6 +316,8 @@ function submitRebuildNavigation(rebuildUrl: string, target: string): boolean {
     form.method = 'POST';
     form.action = parsed.origin + parsed.pathname;
     form.target = target || '_self';
+    if (severOpener && opensAuxiliaryContext(target))
+      form.setAttribute('rel', 'noopener noreferrer');
     form.style.display = 'none';
     for (const field of ['tsclick', 'add', 'del']) {
       const value = parsed.searchParams.get(field);
@@ -340,6 +346,23 @@ const RESERVED_TARGETS = new Set(['_blank', '_self', '_parent', '_top']);
 function normalizeTarget(target: string): string {
   const lower = target.replace(/[A-Z]/g, (c) => c.toLowerCase());
   return RESERVED_TARGETS.has(lower) ? lower : target;
+}
+
+// Whether a target can name a new or auxiliary browsing context, rather than
+// the current one or an ancestor.
+function opensAuxiliaryContext(target: string): boolean {
+  return target !== '' && target !== '_self' && target !== '_top' && target !== '_parent';
+}
+
+// Whether the anchor's `rel` asks the browser to sever the opener, as
+// `noopener` and `noreferrer` both do for a native navigation.
+function relSeversOpener(anchor: AnchorLike): boolean {
+  const rel = anchor.getAttribute('rel');
+  if (!rel) return false;
+  return rel
+    .split(/\s+/)
+    .map((token) => token.replace(/[A-Z]/g, (c) => c.toLowerCase()))
+    .some((token) => token === 'noopener' || token === 'noreferrer');
 }
 
 // The target a primary click on `anchor` would navigate, as the browser picks
@@ -372,6 +395,10 @@ function effectiveTarget(anchor: AnchorLike): string {
 // `window.top.location` and `window.parent.location` setters would throw
 // instead. A failure is logged and never rethrown, so the caller's fallback
 // cannot navigate a second time.
+//
+// A named target honors the anchor's `rel="noopener"` or `rel="noreferrer"`
+// as a native navigation would, so the opened page gets no `window.opener`.
+// `window.open` then always returns `null`, which is not a failure.
 function navigate(a: AnchorLike, url: string, isMiddle: boolean): void {
   const resolved = resolveSafeNavigationUrl(url);
   if (!resolved) return;
@@ -383,7 +410,7 @@ function navigate(a: AnchorLike, url: string, isMiddle: boolean): void {
       !isMiddle &&
       resolved.length > MAX_REBUILD_URL_LENGTH &&
       resolved.includes(REBUILD_PATH) &&
-      submitRebuildNavigation(resolved, target)
+      submitRebuildNavigation(resolved, target, relSeversOpener(a))
     ) {
       return;
     }
@@ -391,6 +418,8 @@ function navigate(a: AnchorLike, url: string, isMiddle: boolean): void {
       location.href = resolved;
     } else if (target === '_blank') {
       window.open(resolved, '_blank', 'noopener,noreferrer');
+    } else if (opensAuxiliaryContext(target) && relSeversOpener(a)) {
+      window.open(resolved, target, 'noopener,noreferrer');
     } else if (!window.open(resolved, target)) {
       log.warn('tsjs-creative:click: navigation to target was blocked', target);
     }

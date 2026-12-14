@@ -372,3 +372,15 @@ navigation empirically in headless Chromium. Accepted findings:
   `setContent` document and removed the iframe (React errors #418 and #423 in
   the trace). The helper asserts that the parent's `window.origin` is the
   runtime origin, so the frame's `"null"` still proves the CSP sandbox.
+
+### Late round: Gemini 4 Neon (agy CLI, against the round-1 spec), 2026-12-14
+
+A run started before the Pi bridge switch returned after the PR opened. Most
+of its findings duplicate round 2. One was newly accepted:
+
+- [minor] A named target now honors the anchor's `rel="noopener"` or
+  `rel="noreferrer"`, as a native navigation would. `window.open` gets
+  `'noopener,noreferrer'`, and the over-long rebuild form gets
+  `rel="noopener noreferrer"`, so the opened page has no `window.opener`.
+  `_top` and `_parent` are unaffected. Named targets without `rel` keep
+  `window.open(url, name)`, so an existing named frame can still be reused.

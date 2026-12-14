@@ -396,6 +396,27 @@ describe('creative/click.ts', () => {
       expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), expected);
     });
 
+    it.each([
+      ['noopener', 'AdFrame', 'noopener,noreferrer'],
+      ['NoReferrer external', 'AdFrame', 'noopener,noreferrer'],
+      ['noopener', '_top', undefined],
+      ['noopener', '_parent', undefined],
+      ['external', 'AdFrame', undefined],
+    ])('with rel="%s" opens target %s with features %s', async (rel, target, features) => {
+      const anchor = guardedAnchor(target);
+      anchor.setAttribute('rel', rel);
+      await importCreativeModule();
+
+      await clickAndSettle(anchor);
+
+      expect(openMock).toHaveBeenCalledTimes(1);
+      if (features) {
+        expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), target, features);
+      } else {
+        expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), target);
+      }
+    });
+
     it('honors <base target> when the anchor has no target', async () => {
       addBaseTarget('_top');
       const anchor = guardedAnchor();
@@ -460,12 +481,21 @@ describe('creative/click.ts', () => {
     });
 
     it.each([
-      ['<base target="_top">', undefined, '_top', '_top'],
-      ['a named anchor target', 'AdFrame', undefined, 'AdFrame'],
-      ['a mixed-case keyword', '_Parent', undefined, '_parent'],
+      ['<base target="_top">', undefined, '_top', '_top', undefined, null],
+      ['a named anchor target', 'AdFrame', undefined, 'AdFrame', undefined, null],
+      [
+        'a named target with rel="noopener"',
+        'AdFrame',
+        undefined,
+        'AdFrame',
+        'noopener',
+        'noopener noreferrer',
+      ],
+      ['_top with rel="noopener"', '_top', undefined, '_top', 'noopener', null],
+      ['a mixed-case keyword', '_Parent', undefined, '_parent', undefined, null],
     ])(
       'submits an over-long rebuild form to %s',
-      async (_label, anchorTarget, baseTarget, expected) => {
+      async (_label, anchorTarget, baseTarget, expected, rel, expectedRel) => {
         const originDescriptor = Object.getOwnPropertyDescriptor(window, 'origin');
         Object.defineProperty(window, 'origin', { value: 'null', configurable: true });
         const submits: HTMLFormElement[] = [];
@@ -480,6 +510,7 @@ describe('creative/click.ts', () => {
           const filler = 'a'.repeat(6800);
           const longClick = `/first-party/click?tsurl=https%3A%2F%2Fexample.com%2Flanding&foo=1&pad=${filler}&tstoken=token123`;
           const anchor = guardedAnchor(anchorTarget, longClick);
+          if (rel) anchor.setAttribute('rel', rel);
           await importCreativeModule();
 
           anchor.setAttribute('href', `https://example.com/landing?pad=${filler}&bar=2`);
@@ -489,6 +520,7 @@ describe('creative/click.ts', () => {
 
           expect(submits).toHaveLength(1);
           expect(submits[0].target).toBe(expected);
+          expect(submits[0].getAttribute('rel')).toBe(expectedRel);
           expect(openMock).not.toHaveBeenCalled();
         } finally {
           if (originDescriptor) {
