@@ -283,9 +283,12 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --package trusted-server-adapter-fastly --release --target wasm32-wasip1
+          # Cargo can hard-link its build output. Stage a fresh file as the release build does.
+          package_dir=$(mktemp -d "$RUNNER_TEMP/fastly-package.XXXXXX")
+          cp target/wasm32-wasip1/release/trusted-server-adapter-fastly.wasm "$package_dir/trusted-server-fastly.wasm"
           cargo run --locked --package trusted-server-release --target x86_64-unknown-linux-gnu -- \
-            pack-fastly-package --wasm target/wasm32-wasip1/release/trusted-server-adapter-fastly.wasm \
-            --output "$RUNNER_TEMP/trusted-server-fastly.tar.gz"
+            pack-fastly-package --wasm "$package_dir/trusted-server-fastly.wasm" \
+            --output "$package_dir/trusted-server-fastly.tar.gz"
 
   test-cloudflare:
     name: cargo check (cloudflare native + wasm32-unknown-unknown)
