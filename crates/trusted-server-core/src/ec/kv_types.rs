@@ -247,19 +247,21 @@ impl StoredPartnerId {
             .iter()
             .filter_map(|raw| read_eid(raw, &mut skipped))
             .collect();
-        let uid = self
-            .uid
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
-        // A legacy record has only its `uid`, so it needs a valid one. A
-        // provider record rebuilds `uid` from its surviving entries, and one
-        // whose entries all failed would otherwise read as a single-UID record
-        // holding its stale `uid`.
-        let unreadable = if self.eids.is_empty() {
-            uid.is_none()
+        // A provider record derives `uid` from its first surviving UID, so an
+        // invalid stored mirror never leaves it empty.
+        let uid = if self.eids.is_empty() {
+            self.uid
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
         } else {
-            eids.is_empty()
+            eids.first()
+                .and_then(|eid| eid.uids.first())
+                .map(|uid| uid.id().as_str().to_owned())
         };
+        // A legacy record without a valid `uid`, or a provider record whose
+        // entries all failed, is unreadable: the latter must not fall back to
+        // its stale stored mirror.
+        let unreadable = uid.is_none();
         KvPartnerId {
             uid: uid.unwrap_or_default(),
             unreadable,
@@ -2431,6 +2433,16 @@ mod tests {
             assert!(entry.validate().is_ok(), "should write back with {name}");
             assert_valid_record_kept(&entry);
         }
+    }
+
+    #[test]
+    fn provider_record_rebuilds_uid_before_cleanup() {
+        let record: KvPartnerId = serde_json::from_value(serde_json::json!({
+            "eids": [{ "uids": [{ "id": "kept", "atype": 1 }] }]
+        }))
+        .expect("should read the record");
+
+        assert_eq!(record.uid, "kept", "should derive uid while reading");
     }
 
     #[test]
