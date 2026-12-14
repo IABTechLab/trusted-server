@@ -29,6 +29,7 @@ use trusted_server_core::health::{
 use trusted_server_core::integrations::RequestFilterEffects;
 use trusted_server_core::platform::ClientInfo;
 use trusted_server_core::proxy::AssetProxyCachePolicy;
+#[cfg(test)]
 use trusted_server_core::response_privacy::TerminalPrivateResponse;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceTerminalResponse, is_trace_path};
@@ -748,22 +749,7 @@ async fn apply_edgezero_ec_finalize(
 /// Restores privacy and proxied-document isolation after identity finalization
 /// and request-filter effects.
 fn apply_terminal_response_effects(response: &mut HttpResponse) {
-    let must_remain_private = response
-        .extensions()
-        .get::<TerminalPrivateResponse>()
-        .is_some();
-    if must_remain_private {
-        trusted_server_core::response_privacy::enforce_private_no_store(response);
-    }
-    // Request-filter effects run after the operator headers and may replace the
-    // sandbox CSP or `nosniff` on a `/first-party/proxy` response.
-    trusted_server_core::response_privacy::enforce_creative_document_isolation(response);
-
-    // Final cache guards: EC finalization and request-filter effects may have
-    // added a per-user Set-Cookie or a private/no-store directive after
-    // `apply_finalize_headers` and normalized asset policy reapplication ran.
-    crate::middleware::enforce_set_cookie_cache_privacy(response);
-    crate::middleware::enforce_uncacheable_cache_privacy(response);
+    trusted_server_core::response_privacy::enforce_terminal_response_invariants(response);
 }
 
 const FALLBACK_UNAVAILABLE: &str = "unavailable";
@@ -1808,75 +1794,6 @@ mod tests {
         assert!(response.headers().get("surrogate-control").is_none());
         assert!(response.headers().get("cdn-cache-control").is_none());
         assert!(response.headers().get("etag").is_none());
-    }
-
-    #[test]
-    fn late_filter_effects_cannot_strip_proxied_document_isolation() {
-        let sandbox = trusted_server_core::proxy::CREATIVE_DOCUMENT_SANDBOX;
-        let mut response = response_builder()
-            .header("content-security-policy", sandbox)
-            .header("x-content-type-options", "nosniff")
-            .body(EdgeBody::empty())
-            .expect("should build response");
-        response
-            .extensions_mut()
-            .insert(trusted_server_core::response_privacy::CreativeDocumentIsolation);
-        let effects = RequestFilterEffects {
-            request_headers: Vec::new(),
-            response_headers: vec![
-                HeaderMutation::set("content-security-policy", "default-src *"),
-                HeaderMutation::set("x-content-type-options", "sniff"),
-            ],
-        };
-
-        effects.apply_to_response(&mut response);
-        apply_terminal_response_effects(&mut response);
-
-        let policies: Vec<_> = response
-            .headers()
-            .get_all("content-security-policy")
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect();
-        assert_eq!(
-            policies,
-            ["default-src *", sandbox],
-            "should restore the sandbox beside the filter policy"
-        );
-        let options: Vec<_> = response
-            .headers()
-            .get_all("x-content-type-options")
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect();
-        assert_eq!(options, ["nosniff"], "should restore nosniff");
-    }
-
-    #[test]
-    fn late_filter_effects_leave_unmarked_responses_alone() {
-        let mut response = response_builder()
-            .body(EdgeBody::empty())
-            .expect("should build response");
-        let effects = RequestFilterEffects {
-            request_headers: Vec::new(),
-            response_headers: vec![HeaderMutation::set("x-content-type-options", "sniff")],
-        };
-
-        effects.apply_to_response(&mut response);
-        apply_terminal_response_effects(&mut response);
-
-        assert!(
-            response.headers().get("content-security-policy").is_none(),
-            "should not add a sandbox to an unmarked response"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("x-content-type-options")
-                .and_then(|value| value.to_str().ok()),
-            Some("sniff"),
-            "should keep the filter value on an unmarked response"
-        );
     }
 
     #[test]

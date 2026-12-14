@@ -1665,7 +1665,7 @@ async fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
         header_values(&response, "content-security-policy"),
         [
             operator_policy,
-            trusted_server_core::proxy::CREATIVE_DOCUMENT_SANDBOX
+            trusted_server_core::response_privacy::CREATIVE_DOCUMENT_SANDBOX
         ],
         "should keep the sandbox beside the operator policy"
     );

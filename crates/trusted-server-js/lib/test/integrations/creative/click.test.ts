@@ -382,96 +382,109 @@ describe('creative/click.ts', () => {
     }
 
     it.each([
-      ['_top', '_top'],
-      ['_parent', '_parent'],
-      ['_TOP', '_top'],
-      ['AdFrame', 'AdFrame'],
-    ])('opens anchor target %s as %s without noopener', async (target, expected) => {
-      const anchor = guardedAnchor(target);
+      ['anchor _top', '_top', undefined, undefined, false, '_top', undefined],
+      ['anchor _parent', '_parent', undefined, undefined, false, '_parent', undefined],
+      ['mixed-case _TOP', '_TOP', undefined, undefined, false, '_top', undefined],
+      ['named target', 'AdFrame', undefined, undefined, false, 'AdFrame', undefined],
+      [
+        'named target with rel=noopener',
+        'AdFrame',
+        undefined,
+        'noopener',
+        false,
+        'AdFrame',
+        'noopener',
+      ],
+      [
+        'named target with rel=noreferrer',
+        'AdFrame',
+        undefined,
+        'NoReferrer external',
+        false,
+        'AdFrame',
+        'noopener,noreferrer',
+      ],
+      ['_top ignores rel=noopener', '_top', undefined, 'noopener', false, '_top', undefined],
+      [
+        '_parent ignores rel=noopener',
+        '_parent',
+        undefined,
+        'noopener',
+        false,
+        '_parent',
+        undefined,
+      ],
+      [
+        'named target with unrelated rel',
+        'AdFrame',
+        undefined,
+        'external',
+        false,
+        'AdFrame',
+        undefined,
+      ],
+      ['<base target="_top">', undefined, '_top', undefined, false, '_top', undefined],
+      [
+        'anchor overrides <base target>',
+        '_blank',
+        '_top',
+        undefined,
+        false,
+        '_blank',
+        'noopener,noreferrer',
+      ],
+      [
+        'middle click on _top opens _blank',
+        '_top',
+        '_top',
+        undefined,
+        true,
+        '_blank',
+        'noopener,noreferrer',
+      ],
+    ])(
+      'navigates %s',
+      async (_label, anchorTarget, baseTarget, rel, middle, expectedTarget, expectedFeatures) => {
+        if (baseTarget !== undefined) addBaseTarget(baseTarget);
+        const anchor = guardedAnchor(anchorTarget);
+        if (rel !== undefined) anchor.setAttribute('rel', rel);
+        await importCreativeModule();
+
+        await clickAndSettle(anchor, middle);
+
+        expect(openMock).toHaveBeenCalledTimes(1);
+        if (expectedFeatures) {
+          expect(openMock).toHaveBeenCalledWith(
+            absolute(FIRST_PARTY_CLICK),
+            expectedTarget,
+            expectedFeatures
+          );
+        } else {
+          expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), expectedTarget);
+        }
+      }
+    );
+
+    it('lets an empty anchor target override <base target>', async () => {
+      addBaseTarget('_top');
+      const anchor = guardedAnchor('');
       await importCreativeModule();
 
       await clickAndSettle(anchor);
 
-      expect(openMock).toHaveBeenCalledTimes(1);
-      expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), expected);
+      expect(openMock).not.toHaveBeenCalled();
     });
 
     it.each([
-      ['noopener', 'AdFrame', 'noopener,noreferrer'],
-      ['NoReferrer external', 'AdFrame', 'noopener,noreferrer'],
-      ['noopener', '_top', undefined],
-      ['noopener', '_parent', undefined],
-      ['external', 'AdFrame', undefined],
-    ])('with rel="%s" opens target %s with features %s', async (rel, target, features) => {
-      const anchor = guardedAnchor(target);
-      anchor.setAttribute('rel', rel);
-      await importCreativeModule();
-
-      await clickAndSettle(anchor);
-
-      expect(openMock).toHaveBeenCalledTimes(1);
-      if (features) {
-        expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), target, features);
-      } else {
-        expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), target);
-      }
-    });
-
-    it('honors <base target> when the anchor has no target', async () => {
-      addBaseTarget('_top');
-      const anchor = guardedAnchor();
-      await importCreativeModule();
-
-      await clickAndSettle(anchor);
-
-      expect(openMock).toHaveBeenCalledTimes(1);
-      expect(openMock).toHaveBeenCalledWith(absolute(FIRST_PARTY_CLICK), '_top');
-    });
-
-    it('lets the anchor target override <base target>', async () => {
-      addBaseTarget('_top');
-      const anchor = guardedAnchor('_blank');
-      await importCreativeModule();
-
-      await clickAndSettle(anchor);
-
-      expect(openMock).toHaveBeenCalledTimes(1);
-      expect(openMock).toHaveBeenCalledWith(
-        absolute(FIRST_PARTY_CLICK),
-        '_blank',
-        'noopener,noreferrer'
-      );
-    });
-
-    it('opens a middle click on a _top anchor in a new tab', async () => {
-      addBaseTarget('_top');
-      const anchor = guardedAnchor('_top');
-      await importCreativeModule();
-
-      await clickAndSettle(anchor, true);
-
-      expect(openMock).toHaveBeenCalledTimes(1);
-      expect(openMock).toHaveBeenCalledWith(
-        absolute(FIRST_PARTY_CLICK),
-        '_blank',
-        'noopener,noreferrer'
-      );
-    });
-
-    it('does not navigate twice when the target navigation is blocked', async () => {
-      openMock.mockImplementation(() => null);
-      const anchor = guardedAnchor('_top');
-      await importCreativeModule();
-
-      await clickAndSettle(anchor);
-
-      expect(openMock).toHaveBeenCalledTimes(1);
-    });
-
-    it('does not navigate twice when the target navigation throws', async () => {
-      openMock.mockImplementation(() => {
-        throw new DOMException('blocked', 'SecurityError');
-      });
+      ['blocked (returns null)', () => null],
+      [
+        'throws SecurityError',
+        () => {
+          throw new DOMException('blocked', 'SecurityError');
+        },
+      ],
+    ])('does not navigate twice when window.open %s', async (_label, impl) => {
+      openMock.mockImplementation(impl);
       const anchor = guardedAnchor('_top');
       await importCreativeModule();
 
@@ -482,6 +495,14 @@ describe('creative/click.ts', () => {
 
     it.each([
       ['<base target="_top">', undefined, '_top', '_top', undefined, null],
+      [
+        'a _blank anchor without rel',
+        '_blank',
+        undefined,
+        '_blank',
+        undefined,
+        'noopener noreferrer',
+      ],
       ['a named anchor target', 'AdFrame', undefined, 'AdFrame', undefined, null],
       [
         'a named target with rel="noopener"',
@@ -489,6 +510,14 @@ describe('creative/click.ts', () => {
         undefined,
         'AdFrame',
         'noopener',
+        'noopener',
+      ],
+      [
+        'a named target with rel="noreferrer"',
+        'AdFrame',
+        undefined,
+        'AdFrame',
+        'NoReferrer',
         'noopener noreferrer',
       ],
       ['_top with rel="noopener"', '_top', undefined, '_top', 'noopener', null],

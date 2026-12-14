@@ -135,14 +135,14 @@ async function embedInRuntimeParent(
 ): Promise<Response> {
   const runtimeOrigin = new URL(runtimeUrl("/")).origin;
   await page.goto(runtimeUrl("/health"), { waitUntil: "load" });
-  const documentResponse = page.waitForResponse(
-    (response) => response.url() === signed,
-  );
-  await page.setContent(
-    `<!doctype html><html><head><title>Publisher</title></head><body>
+  const [documentResponse] = await Promise.all([
+    page.waitForResponse((response) => response.url() === signed),
+    page.setContent(
+      `<!doctype html><html><head><title>Publisher</title></head><body>
 <iframe id="proxied" src="${signed}" width="320" height="200"></iframe>
 </body></html>`,
-  );
+    ),
+  ]);
   // The parent must be same-origin with the proxy, or an opaque frame proves
   // nothing about the sandbox.
   expect(await page.evaluate(() => String(window.origin))).toBe(runtimeOrigin);

@@ -16,17 +16,24 @@ use crate::cache_policy::{
     cache_control_headers_forbid_shared_storage, is_edge_cache_header_name,
     remove_edge_cache_headers,
 };
-use crate::proxy::CREATIVE_DOCUMENT_SANDBOX;
 use crate::settings::Settings;
 
-/// Marks a `/first-party/proxy` response that must stay isolated from the publisher origin.
+/// The `Content-Security-Policy` value appended to every `/first-party/proxy` response.
 ///
-/// Late header passes, such as operator `[response_headers]` and request-filter
-/// effects, may replace `Content-Security-Policy` or `X-Content-Type-Options`.
-/// [`enforce_creative_document_isolation`] restores both on a response that
-/// carries this marker and leaves every other response alone.
+/// A proxied document is served from the publisher's own origin. The `sandbox`
+/// directive without `allow-same-origin` runs it in an opaque origin, so its
+/// scripts cannot read the publisher's cookies or storage or make same-origin
+/// requests, whether it is opened directly or embedded by an unsandboxed frame.
+/// Subresource loads ignore the directive.
+///
+/// The tokens match `CREATIVE_SANDBOX_TOKENS` in
+/// `crates/trusted-server-js/lib/src/core/render.ts`, the sandbox of the creative
+/// frames the runtime renders. Change both lists together.
+pub const CREATIVE_DOCUMENT_SANDBOX: &str = "sandbox allow-forms allow-popups allow-popups-to-escape-sandbox allow-scripts allow-top-navigation-by-user-activation";
+
+/// Marks a `/first-party/proxy` response that must stay isolated from the publisher origin.
 #[derive(Clone, Copy, Debug)]
-pub struct CreativeDocumentIsolation;
+struct CreativeDocumentIsolation;
 
 /// Marks a response whose `no-store, private` policy belongs to Trusted Server.
 ///
@@ -184,38 +191,17 @@ pub fn enforce_terminal_private_cache_privacy(response: &mut Response) {
 }
 
 /// Marks a proxied creative response for isolation and applies its headers.
-///
-/// See [`enforce_creative_document_isolation`] for the headers.
 pub(crate) fn isolate_creative_document(response: &mut Response) {
     response.extensions_mut().insert(CreativeDocumentIsolation);
     enforce_creative_document_isolation(response);
 }
 
-/// Reasserts the isolation headers of a proxied creative response.
+/// Reasserts the isolation headers on a response marked with [`CreativeDocumentIsolation`].
 ///
-/// Returns immediately unless the response carries the
-/// [`CreativeDocumentIsolation`] marker. With it, one `Content-Security-Policy`
-/// value equals [`CREATIVE_DOCUMENT_SANDBOX`]: the value is appended when no
-/// field carries it, and other policies are kept, because the browser enforces
-/// each one and they can only tighten the result. `X-Content-Type-Options` is
-/// set to `nosniff`, replacing every other value.
-///
-/// Call this after every late response-header mutation.
-///
-/// # Examples
-///
-/// ```
-/// use edgezero_core::body::Body;
-/// use edgezero_core::http::Response;
-/// use trusted_server_core::response_privacy::{
-///     CreativeDocumentIsolation, enforce_creative_document_isolation,
-/// };
-/// let mut response = Response::new(Body::empty());
-/// response.extensions_mut().insert(CreativeDocumentIsolation);
-/// enforce_creative_document_isolation(&mut response);
-/// assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-/// ```
-pub fn enforce_creative_document_isolation(response: &mut Response) {
+/// Appends [`CREATIVE_DOCUMENT_SANDBOX`] when no `Content-Security-Policy`
+/// field already equals it (keeping other policies, since browsers enforce each
+/// independently) and sets `X-Content-Type-Options: nosniff`.
+fn enforce_creative_document_isolation(response: &mut Response) {
     if response
         .extensions()
         .get::<CreativeDocumentIsolation>()
@@ -238,6 +224,25 @@ pub fn enforce_creative_document_isolation(response: &mut Response) {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+}
+
+/// Reasserts all terminal response privacy and isolation invariants.
+///
+/// Call this after every late response-header mutation (operator overrides,
+/// identity finalization, or integration request-filter effects) so a late
+/// mutation cannot make a cookie-bearing or terminal-private response
+/// shared-cacheable or strip isolation from a `/first-party/proxy` document.
+pub fn enforce_terminal_response_invariants(response: &mut Response) {
+    enforce_uncacheable_cache_privacy(response);
+    enforce_set_cookie_cache_privacy(response);
+    if response
+        .extensions()
+        .get::<TerminalPrivateResponse>()
+        .is_some()
+    {
+        enforce_private_no_store(response);
+    }
+    enforce_creative_document_isolation(response);
 }
 
 /// Forces synthesized HTML to be private and non-storable.
@@ -385,21 +390,9 @@ fn apply_operator_response_headers(
         }
     }
 
-    enforce_uncacheable_cache_privacy(response);
-
-    // Operator headers can themselves introduce Set-Cookie (alongside public
-    // edge-cache headers) onto a previously cookieless response, which the
-    // pre-apply pass could not see. Re-run the downgrade so the final response
-    // can never pair Set-Cookie with shared cacheability.
-    enforce_set_cookie_cache_privacy(response);
-    if response
-        .extensions()
-        .get::<TerminalPrivateResponse>()
-        .is_some()
-    {
-        enforce_private_no_store(response);
-    }
-    enforce_creative_document_isolation(response);
+    // Operator headers can introduce Set-Cookie (alongside public edge-cache
+    // headers) or replace CSP/nosniff, so reassert every terminal invariant.
+    enforce_terminal_response_invariants(response);
 }
 
 /// Logs one warning for each configured response header that
@@ -676,7 +669,7 @@ mod tests {
             .expect("should build response");
 
         apply_response_headers_with_cache_privacy(&settings, &mut response);
-        enforce_creative_document_isolation(&mut response);
+        enforce_terminal_response_invariants(&mut response);
 
         assert_eq!(
             isolation_header_values(&response, &header::CONTENT_SECURITY_POLICY),

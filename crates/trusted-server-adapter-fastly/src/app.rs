@@ -5404,27 +5404,7 @@ mod tests {
         request.extensions_mut().insert(ClientInfo::default());
         // Admission must use the scripted client's clock: its deliberate
         // process-clock offset rejects deadlines from unadmitted oneshot calls.
-        let mut app = edgezero_core::app::App::new(router.clone());
-        app.set_monotonic_clock(clock.monotonic_clock());
-        let resolved = router.resolve(request.method(), request.uri().path());
-        let head = edgezero_core::IngressHead::from_request(
-            &request,
-            app.monotonic_now(),
-            resolved.resolution().clone(),
-            edgezero_core::IngressHeadAccounting::HostManaged,
-            edgezero_core::IngressFraming::HostManaged,
-        );
-        let edgezero_core::IngressAdmissionOutcome::Admitted {
-            completion: _completion,
-            ingress,
-        } = app
-            .admit_ingress(&head)
-            .expect("should admit the signed creative request")
-        else {
-            panic!("should admit the signed creative request");
-        };
-        let mut response = block_on(router.dispatch_resolved(resolved, request, ingress))
-            .expect("should route signed creative request on the scripted clock");
+        let mut response = dispatch_on_scripted_clock(&router, &clock, request);
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -5481,9 +5461,40 @@ mod tests {
         }
     }
 
+    /// Dispatches `request` through `router` using `clock` for ingress admission.
+    fn dispatch_on_scripted_clock(
+        router: &RouterService,
+        clock: &TestClock,
+        request: Request,
+    ) -> Response {
+        let mut app = edgezero_core::app::App::new(router.clone());
+        app.set_monotonic_clock(clock.monotonic_clock());
+        let resolved = router.resolve(request.method(), request.uri().path());
+        let head = edgezero_core::IngressHead::from_request(
+            &request,
+            app.monotonic_now(),
+            resolved.resolution().clone(),
+            edgezero_core::IngressHeadAccounting::HostManaged,
+            edgezero_core::IngressFraming::HostManaged,
+        );
+        let edgezero_core::IngressAdmissionOutcome::Admitted {
+            completion: _completion,
+            ingress,
+        } = app
+            .admit_ingress(&head)
+            .expect("should admit the signed creative request")
+        else {
+            panic!("should admit the signed creative request");
+        };
+        block_on(router.dispatch_resolved(resolved, request, ingress))
+            .expect("should route signed creative request on the scripted clock")
+    }
+
     #[test]
-    fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
+    fn first_party_proxy_keeps_document_isolation_after_operator_headers_and_filters() {
         let operator_policy = "default-src 'self'";
+        let filter_policy = "default-src *";
+        let sandbox = trusted_server_core::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
         let mut settings = test_settings();
         settings.response_headers.insert(
             "content-security-policy".to_owned(),
@@ -5514,29 +5525,40 @@ mod tests {
         insert_outbound_client(&mut request, HttpClient::with_client(origin.clone()));
         request.extensions_mut().insert(RequestGeo::new(None, None));
         request.extensions_mut().insert(ClientInfo::default());
-        // Admission must use the scripted client's clock: its deliberate
-        // process-clock offset rejects deadlines from unadmitted oneshot calls.
-        let mut app = edgezero_core::app::App::new(router.clone());
-        app.set_monotonic_clock(clock.monotonic_clock());
-        let resolved = router.resolve(request.method(), request.uri().path());
-        let head = edgezero_core::IngressHead::from_request(
-            &request,
-            app.monotonic_now(),
-            resolved.resolution().clone(),
-            edgezero_core::IngressHeadAccounting::HostManaged,
-            edgezero_core::IngressFraming::HostManaged,
+        let mut response = dispatch_on_scripted_clock(&router, &clock, request);
+
+        fn header_values(resp: &Response, name: header::HeaderName) -> Vec<&str> {
+            resp.headers()
+                .get_all(name)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect()
+        }
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should proxy the creative"
         );
-        let edgezero_core::IngressAdmissionOutcome::Admitted {
-            completion: _completion,
-            ingress,
-        } = app
-            .admit_ingress(&head)
-            .expect("should admit the signed creative request")
-        else {
-            panic!("should admit the signed creative request");
-        };
-        let mut response = block_on(router.dispatch_resolved(resolved, request, ingress))
-            .expect("should route signed creative request on the scripted clock");
+        assert_eq!(origin.requests().len(), 1, "should fetch the creative once");
+        assert_eq!(
+            header_values(&response, header::CONTENT_SECURITY_POLICY),
+            [operator_policy, sandbox],
+            "should keep the sandbox beside the operator policy"
+        );
+        assert_eq!(
+            header_values(&response, header::X_CONTENT_TYPE_OPTIONS),
+            ["nosniff"],
+            "should not let the operator weaken nosniff"
+        );
+
+        response.extensions_mut().insert(RequestFilterEffects {
+            request_headers: Vec::new(),
+            response_headers: vec![
+                HeaderMutation::set("content-security-policy", filter_policy),
+                HeaderMutation::set("x-content-type-options", "sniff"),
+            ],
+        });
         let counters = crate::sandbox::SandboxCounters {
             ordinal: 1,
             builds: 1,
@@ -5552,35 +5574,14 @@ mod tests {
         );
 
         assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "should proxy the creative"
+            header_values(&response, header::CONTENT_SECURITY_POLICY),
+            [filter_policy, sandbox],
+            "should restore the sandbox beside late request-filter policies"
         );
-        assert_eq!(origin.requests().len(), 1, "should fetch the creative once");
-        let policies: Vec<_> = response
-            .headers()
-            .get_all(header::CONTENT_SECURITY_POLICY)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect();
         assert_eq!(
-            policies,
-            [
-                operator_policy,
-                trusted_server_core::proxy::CREATIVE_DOCUMENT_SANDBOX
-            ],
-            "should keep the sandbox beside the operator policy"
-        );
-        let options: Vec<_> = response
-            .headers()
-            .get_all(header::X_CONTENT_TYPE_OPTIONS)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect();
-        assert_eq!(
-            options,
+            header_values(&response, header::X_CONTENT_TYPE_OPTIONS),
             ["nosniff"],
-            "should not let the operator weaken nosniff"
+            "should restore nosniff after late request-filter effects"
         );
     }
 

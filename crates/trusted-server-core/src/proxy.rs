@@ -100,19 +100,6 @@ const ASSET_PROXY_FORWARD_HEADERS: [header::HeaderName; 11] = [
 pub(crate) const FIRST_PARTY_PASSTHROUGH_STRIP_HEADERS: [&str; 3] =
     ["set-cookie", "strict-transport-security", "clear-site-data"];
 
-/// The `Content-Security-Policy` value appended to every `/first-party/proxy` response.
-///
-/// A proxied document is served from the publisher's own origin. The `sandbox`
-/// directive without `allow-same-origin` runs it in an opaque origin, so its
-/// scripts cannot read the publisher's cookies or storage or make same-origin
-/// requests, whether it is opened directly or embedded by an unsandboxed frame.
-/// Subresource loads ignore the directive.
-///
-/// The tokens match `CREATIVE_SANDBOX_TOKENS` in
-/// `crates/trusted-server-js/lib/src/core/render.ts`, the sandbox of the creative
-/// frames the runtime renders. Change both lists together.
-pub const CREATIVE_DOCUMENT_SANDBOX: &str = "sandbox allow-forms allow-popups allow-popups-to-escape-sandbox allow-scripts allow-top-navigation-by-user-activation";
-
 /// Fixed upstream CORS handling for proxied responses.
 #[derive(Debug, Clone, Copy, Serialize, derive_more::Display)]
 pub enum ProxyCorsPolicy {
@@ -2394,13 +2381,13 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AssetProxyCachePolicy, AssetProxyResponse, CREATIVE_DOCUMENT_SANDBOX,
-        IMAGE_FALLBACK_CONTENT_TYPE, MAX_REDIRECTS, ProxyRequestConfig, REBUILD_MAX_BODY_BYTES,
-        SIGN_MAX_BODY_BYTES, SUPPORTED_ENCODINGS, asset_origin_host_header,
-        asset_path_skips_image_optimizer, build_asset_proxy_target_url, handle_asset_proxy_request,
-        handle_first_party_click, handle_first_party_proxy, handle_first_party_proxy_rebuild,
-        handle_first_party_proxy_sign, is_host_allowed, is_host_permitted, is_proxy_host_permitted,
-        proxy_request, rebuild_response_with_body, reconstruct_and_validate_signed_target,
+        AssetProxyCachePolicy, AssetProxyResponse, IMAGE_FALLBACK_CONTENT_TYPE, MAX_REDIRECTS,
+        ProxyRequestConfig, REBUILD_MAX_BODY_BYTES, SIGN_MAX_BODY_BYTES, SUPPORTED_ENCODINGS,
+        asset_origin_host_header, asset_path_skips_image_optimizer, build_asset_proxy_target_url,
+        handle_asset_proxy_request, handle_first_party_click, handle_first_party_proxy,
+        handle_first_party_proxy_rebuild, handle_first_party_proxy_sign, is_host_allowed,
+        is_host_permitted, is_proxy_host_permitted, proxy_request, rebuild_response_with_body,
+        reconstruct_and_validate_signed_target,
     };
     use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
     use crate::consent::ConsentContext;
@@ -2420,6 +2407,7 @@ mod tests {
     };
     use crate::proxy_policy::ProxyIdentityEndpoint;
     use crate::redacted::Redacted;
+    use crate::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
     use crate::settings::{
         AssetImageOptimizerConfig, AssetOriginAuth, ImageOptimizerAspectRatioConfig,
         ImageOptimizerCropOffsetsConfig, ImageOptimizerProfileSet, ImageOptimizerSettings,
@@ -4629,8 +4617,12 @@ mod tests {
             .collect()
     }
 
-    /// Asserts both isolation headers and the late-pass marker on a proxied response.
+    /// Asserts both isolation headers on a proxied creative response.
     fn assert_creative_document_isolation(response: &Response<EdgeBody>, label: &str) {
+        assert!(
+            !CREATIVE_DOCUMENT_SANDBOX.contains("allow-same-origin"),
+            "should never grant the publisher origin to a proxied document"
+        );
         let policies = header_values(response, &header::CONTENT_SECURITY_POLICY);
         assert_eq!(
             policies
@@ -4644,13 +4636,6 @@ mod tests {
             header_values(response, &header::X_CONTENT_TYPE_OPTIONS),
             ["nosniff"],
             "{label}: should carry a single nosniff"
-        );
-        assert!(
-            response
-                .extensions()
-                .get::<crate::response_privacy::CreativeDocumentIsolation>()
-                .is_some(),
-            "{label}: should mark the response for late isolation passes"
         );
     }
 
@@ -4684,23 +4669,10 @@ mod tests {
     }
 
     #[test]
-    fn creative_document_sandbox_matches_the_creative_frame_tokens() {
-        assert_eq!(
-            CREATIVE_DOCUMENT_SANDBOX,
-            "sandbox allow-forms allow-popups allow-popups-to-escape-sandbox allow-scripts allow-top-navigation-by-user-activation",
-            "should match CREATIVE_SANDBOX_TOKENS in render.ts"
-        );
-        assert!(
-            !CREATIVE_DOCUMENT_SANDBOX.contains("allow-same-origin"),
-            "should never grant the publisher origin to a proxied document"
-        );
-    }
-
-    #[test]
     fn first_party_proxy_isolates_every_response_type() {
-        let html = r#"<html><body><a href="https://landing.example.com/">Ad</a></body></html>"#;
+        let html = r#"<html><body><img src="https://cdn.example.com/a.png"><a href="https://landing.example.com/">Ad</a></body></html>"#;
         let cases: [(&str, StatusCode, Option<&str>, &str); 10] = [
-            ("html", StatusCode::OK, Some("text/html"), html),
+            ("rewritten html", StatusCode::OK, Some("text/html"), html),
             (
                 "svg",
                 StatusCode::OK,
@@ -4762,34 +4734,39 @@ mod tests {
                 [CREATIVE_DOCUMENT_SANDBOX],
                 "{label}: should carry exactly the sandbox policy"
             );
+            if label == "rewritten html" {
+                assert_eq!(
+                    response_header(&response, header::CONTENT_TYPE),
+                    Some("text/html; charset=utf-8"),
+                    "should take the creative rewrite path"
+                );
+                assert!(
+                    response_body_string(response).contains("/first-party/proxy?tsurl="),
+                    "should rewrite the document"
+                );
+            }
         }
     }
 
     #[test]
-    fn first_party_proxy_isolates_rewritten_html() {
-        let html = r#"<html><body><img src="https://cdn.example.com/a.png"></body></html>"#;
+    fn first_party_proxy_appends_sandbox_and_normalizes_upstream_isolation_headers() {
+        let upstream_csp = "sandbox allow-same-origin allow-scripts";
         let (_client, response) = proxy_creative_with_replies(vec![(
             "https://cdn.example.com/creative.html",
             ScriptedReply::status(StatusCode::OK)
                 .header("content-type", "text/html")
-                .body(html),
+                .header("content-security-policy", upstream_csp)
+                .header("x-content-type-options", "sniff")
+                .header("x-content-type-options", "nosniff")
+                .body("<p>ad</p>"),
         )]);
 
-        assert_creative_document_isolation(&response, "rewritten html");
         assert_eq!(
-            response_header(&response, header::CONTENT_SECURITY_POLICY),
-            Some(CREATIVE_DOCUMENT_SANDBOX),
-            "should serve the sandbox policy on the rewritten document"
+            header_values(&response, &header::CONTENT_SECURITY_POLICY),
+            [upstream_csp, CREATIVE_DOCUMENT_SANDBOX],
+            "should keep the upstream policy and append the sandbox as a separate value"
         );
-        assert_eq!(
-            response_header(&response, header::CONTENT_TYPE),
-            Some("text/html; charset=utf-8"),
-            "should take the creative rewrite path"
-        );
-        assert!(
-            response_body_string(response).contains("/first-party/proxy?tsurl="),
-            "should rewrite the document"
-        );
+        assert_creative_document_isolation(&response, "upstream isolation headers");
     }
 
     #[test]
@@ -4821,39 +4798,6 @@ mod tests {
             "should relay the final hop"
         );
         assert_creative_document_isolation(&response, "redirect terminal");
-    }
-
-    #[test]
-    fn first_party_proxy_appends_the_sandbox_beside_an_upstream_policy() {
-        let upstream = "sandbox allow-same-origin allow-scripts";
-        let (_client, response) = proxy_creative_with_replies(vec![(
-            "https://cdn.example.com/creative.html",
-            ScriptedReply::status(StatusCode::OK)
-                .header("content-type", "text/html")
-                .header("content-security-policy", upstream)
-                .body("<p>ad</p>"),
-        )]);
-
-        assert_eq!(
-            header_values(&response, &header::CONTENT_SECURITY_POLICY),
-            [upstream, CREATIVE_DOCUMENT_SANDBOX],
-            "should keep the upstream policy and add the sandbox as a separate value"
-        );
-        assert_creative_document_isolation(&response, "upstream policy");
-    }
-
-    #[test]
-    fn first_party_proxy_replaces_every_upstream_content_type_option() {
-        let (_client, response) = proxy_creative_with_replies(vec![(
-            "https://cdn.example.com/creative.js",
-            ScriptedReply::status(StatusCode::OK)
-                .header("content-type", "text/plain")
-                .header("x-content-type-options", "sniff")
-                .header("x-content-type-options", "nosniff")
-                .body("void 0;"),
-        )]);
-
-        assert_creative_document_isolation(&response, "multiple upstream values");
     }
 
     #[test]
@@ -4919,13 +4863,6 @@ mod tests {
                     .headers()
                     .contains_key(header::X_CONTENT_TYPE_OPTIONS),
                 "should not add nosniff to integration responses"
-            );
-            assert!(
-                response
-                    .extensions()
-                    .get::<crate::response_privacy::CreativeDocumentIsolation>()
-                    .is_none(),
-                "should not mark integration responses for isolation"
             );
         });
     }
