@@ -2912,7 +2912,7 @@ module uses the same vendor-neutral surface. The managed `name` must match a
 | `storage.refresh_in_seconds` | Integer | Prebid's own default           | Seconds before the module may refresh the stored value; must be at least 1           |
 
 The module must be present in the built bundle. Name it under
-`[integrations.prebid.bundle].user_id_modules`, or omit that list to take the
+`[integrations.prebid.bundle.modules].user_id`, or omit that list to take the
 generator's default preset. `ts prebid client` resolves each managed `name`
 through the checked-in `user_id_modules.json` registry, rejects unknown names,
 ambiguous names, and two names that resolve to the same module, and confirms the
