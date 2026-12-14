@@ -680,6 +680,7 @@ impl PublisherBodyProcessor {
                 suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
                 gpt_diagnostics: params.gpt_diagnostics.clone(),
                 trace_bootstrap: params.trace_bootstrap.clone(),
+                gpc_honored: params.gpc_honored,
                 shared_template_authorized: params.template_cache_key.is_some(),
                 csp_nonce_observed: params.csp_nonce_observed.clone(),
                 deferred_inline_marker: inline_seam_token
@@ -1261,6 +1262,8 @@ struct HtmlStreamProcessorParams<'a> {
     suppress_datadome_client_side_tag: bool,
     gpt_diagnostics: Option<crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
     trace_bootstrap: Option<String>,
+    /// Whether this reader's GPC signal was honored. Request-only, like `trace_bootstrap`.
+    gpc_honored: bool,
     /// Whether a shared template was authorized for this response.
     ///
     /// Carried rather than re-derived so both seams see the same answer. See
@@ -1480,6 +1483,11 @@ fn create_html_stream_processor_with_document_state(
             AssemblyMode::Inline => params.trace_bootstrap,
             AssemblyMode::Esi => None,
         })
+        // A shared template receives the decision through its per-reader seam instead.
+        .with_gpc_honored(match assembly_mode {
+            AssemblyMode::Inline => params.gpc_honored,
+            AssemblyMode::Esi => false,
+        })
         .with_body_close(body_close)
         .with_csp_nonce_observer(csp_nonce_observed)
         .with_datadome_client_tag_suppression(params.suppress_datadome_client_side_tag);
@@ -1681,6 +1689,11 @@ pub struct OwnedProcessResponseParams {
         Option<crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
     /// Request-only trace bootstrap, excluded from shared templates and ESI.
     pub(crate) trace_bootstrap: Option<String>,
+    /// Whether this reader's `Sec-GPC: 1` was honored as a sale/sharing opt-out.
+    ///
+    /// Delivered at the head of an inline document and through the per-reader seam of a
+    /// shared template, never inside the stored template.
+    pub(crate) gpc_honored: bool,
     /// Set by the transform when the document carries a response-bound CSP nonce.
     ///
     /// `None` wherever no transform runs. Recorded by the HTML parser rather than
@@ -2149,12 +2162,20 @@ fn response_carries_a_seam_marker(was_authorized: bool, settings: &Settings) -> 
 /// Shared by the miss path and by **both** hit finalizers. They previously each spelled
 /// the decision out, and the two hit paths spelled it `unwrap_or("[]")` — so the gate
 /// held on a cache miss and was ignored on every cache hit.
+///
+/// The GPC-honored script is independent of the ad stack: a reader whose opt-out was
+/// honored may well be one the ad stack skipped, and a shared template never carries
+/// the value itself.
 fn seam_script_for(params: &OwnedProcessResponseParams) -> String {
-    params
+    let mut seam = params
         .seam_ad_slots
         .as_deref()
         .map(|slots| params.ad_bids_state.build_seam_script(slots))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if params.gpc_honored {
+        seam.push_str(crate::html_processor::GPC_HONORED_SCRIPT);
+    }
+    seam
 }
 
 /// Builds the injection state a cached template needs on the way out.
@@ -2193,6 +2214,7 @@ fn build_template_assembly_params(
         price_granularity,
         gpt_diagnostics: None,
         trace_bootstrap: None,
+        gpc_honored: false,
         suppress_datadome_client_side_tag: false,
     }
 }
@@ -3182,6 +3204,7 @@ pub async fn stream_publisher_body_async<W: Write>(
         suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
         gpt_diagnostics: params.gpt_diagnostics.clone(),
         trace_bootstrap: params.trace_bootstrap.clone(),
+        gpc_honored: params.gpc_honored,
         shared_template_authorized: params.template_cache_key.is_some(),
         csp_nonce_observed: params.csp_nonce_observed.clone(),
         deferred_inline_marker: inline_seam_token
@@ -4627,6 +4650,8 @@ pub async fn handle_publisher_request(
     );
 
     let consent_context = ec_context.consent().clone();
+    // Request-scoped: exposed to this reader only, never stored in a shared template.
+    let gpc_honored = crate::consent::gpc_honored(&consent_context, &settings.consent);
     // The active EC ID drives the internal snapshot preload and finalization —
     // including consent-withdrawal tombstoning — so it must NOT be filtered by
     // consent. The auction/EID identity is the consent-filtered view: under an
@@ -5320,6 +5345,7 @@ pub async fn handle_publisher_request(
                         ad_bids_state.clone(),
                     );
                     params.seam_ad_slots = seam_ad_slots.clone();
+                    params.gpc_honored = gpc_honored;
                     params.dispatched_auction = dispatched_auction.take();
                     params.auction_observation = auction_observation.take();
                     params.auction_request = auction_request_for_telemetry.clone();
@@ -5575,7 +5601,9 @@ pub async fn handle_publisher_request(
     if !range_associated_html_bypass
         && (is_html_content_type(&origin_content_type) || is_not_modified)
     {
-        if should_run_ad_stack || assembled_response_must_be_private {
+        // A GPC-honored document carries a reader-specific value; a shared cache must
+        // not serve it to a reader whose signal was not honored.
+        if should_run_ad_stack || assembled_response_must_be_private || gpc_honored {
             enforce_synthesized_html_cache_privacy(&mut response);
         } else if is_server_side_ad_eligible_navigation(
             is_get,
@@ -5772,6 +5800,7 @@ pub async fn handle_publisher_request(
                     price_granularity,
                     gpt_diagnostics: Some(gpt_diagnostics),
                     trace_bootstrap,
+                    gpc_honored,
                 }),
             }
         }
@@ -9605,6 +9634,7 @@ mod tests {
             price_granularity: Default::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -10721,6 +10751,7 @@ mod tests {
                     None,
                     fixed_clock(),
                 )),
+                gpc_honored: false,
                 shared_template_authorized: true,
                 csp_nonce_observed: None,
                 deferred_inline_marker: None,
@@ -10875,6 +10906,7 @@ mod tests {
                 max_buffered_body_bytes: 16 * 1024 * 1024,
                 gpt_diagnostics,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 body_close,
                 suppress_datadome_client_side_tag: false,
             };
@@ -12319,13 +12351,33 @@ mod tests {
             orchestrator: AuctionOrchestrator,
             finalizer: Finalizer,
         ) -> Response<EdgeBody> {
-            let orchestrator = Arc::new(orchestrator);
-            let registry =
-                IntegrationRegistry::new(settings).expect("should create integration registry");
             let consent = crate::consent::ConsentContext {
                 jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
                 ..Default::default()
             };
+            run_with_consent(
+                settings,
+                services,
+                request,
+                consent,
+                orchestrator,
+                finalizer,
+            )
+            .await
+        }
+
+        /// [`run_with_orchestrator`], for a reader with the given consent context.
+        async fn run_with_consent(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
+            orchestrator: AuctionOrchestrator,
+            finalizer: Finalizer,
+        ) -> Response<EdgeBody> {
+            let orchestrator = Arc::new(orchestrator);
+            let registry =
+                IntegrationRegistry::new(settings).expect("should create integration registry");
             let mut ec_context = EcContext::new_for_test(None, consent);
             let (publisher_response, owner) = handle_publisher_request(
                 settings,
@@ -12360,6 +12412,318 @@ mod tests {
             owner
                 .attach(response)
                 .expect("should attach the owner once, as the adapters do")
+        }
+
+        /// A reader with the given jurisdiction and `Sec-GPC` state.
+        fn gpc_reader(
+            jurisdiction: crate::consent::jurisdiction::Jurisdiction,
+            gpc: bool,
+        ) -> crate::consent::ConsentContext {
+            crate::consent::ConsentContext {
+                jurisdiction,
+                gpc,
+                ..Default::default()
+            }
+        }
+
+        /// Runs one reader through both phases and returns the headers with the body text.
+        async fn run_gpc_reader(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
+            finalizer: Finalizer,
+        ) -> (Response<EdgeBody>, String) {
+            let response = run_with_consent(
+                settings,
+                services,
+                request,
+                consent,
+                crate::auction::build_orchestrator(settings)
+                    .expect("should build the auction orchestrator"),
+                finalizer,
+            )
+            .await;
+            let (parts, body) = response.into_parts();
+            let html = String::from_utf8(body_of(Response::from_parts(parts.clone(), body)).await)
+                .expect("should emit example UTF-8 HTML");
+            (Response::from_parts(parts, EdgeBody::empty()), html)
+        }
+
+        /// The response's `Cache-Control` value, or empty when absent.
+        fn cache_control(response: &Response<EdgeBody>) -> String {
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        #[tokio::test]
+        async fn a_shared_template_exposes_gpc_honored_only_to_honored_readers() {
+            use crate::consent::jurisdiction::Jurisdiction;
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let settings = Arc::new(settings_with_mode("esi"));
+                let services = services(&stub, Arc::clone(&cache));
+                let california = || Jurisdiction::UsState("CA".to_owned());
+                queue_shareable_html(&stub);
+
+                let (miss, miss_html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    navigation_request(),
+                    gpc_reader(california(), true),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    miss.headers()
+                        .get(HEADER_X_TS_TEMPLATE_CACHE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("miss-stored"),
+                    "should build the shared template on the first request"
+                );
+                assert_eq!(
+                    miss_html
+                        .matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                        .count(),
+                    1,
+                    "should expose the decision to the honored reader that built the template: \
+                     {miss_html}"
+                );
+                {
+                    let entries = cache.entries.lock().expect("should lock entries");
+                    let stored = entries.values().next().expect("should store a template");
+                    let template =
+                        core::str::from_utf8(&stored.body).expect("should store UTF-8 template");
+                    assert!(
+                        !template.contains("gpcHonored"),
+                        "should keep the reader-specific decision out of the shared template: \
+                         {template}"
+                    );
+                }
+
+                for (request, consent, expected, case) in [
+                    (
+                        navigation_request(),
+                        gpc_reader(california(), false),
+                        0,
+                        "a listed-state reader without GPC",
+                    ),
+                    (
+                        navigation_request(),
+                        gpc_reader(Jurisdiction::NonRegulated, true),
+                        0,
+                        "a GPC reader outside a regulated state",
+                    ),
+                    (
+                        navigation_request(),
+                        gpc_reader(california(), true),
+                        1,
+                        "a listed-state GPC reader",
+                    ),
+                    (
+                        prefetch_navigation_request(),
+                        gpc_reader(california(), true),
+                        1,
+                        "a listed-state GPC reader the ad stack skipped",
+                    ),
+                ] {
+                    let (hit, html) =
+                        run_gpc_reader(&settings, &services, request, consent, finalizer).await;
+                    assert_eq!(
+                        hit.headers()
+                            .get(HEADER_X_TS_TEMPLATE_CACHE)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("hit"),
+                        "should serve {case} from the shared template"
+                    );
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        expected,
+                        "should expose the decision {expected} time(s) to {case}: {html}"
+                    );
+                    assert!(
+                        html.find("</body>").is_some_and(|body_end| {
+                            html.find("gpcHonored").is_none_or(|at| at < body_end)
+                        }),
+                        "should splice the decision before the structural body end for {case}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_inline_document_exposes_gpc_honored_in_the_head() {
+            use crate::consent::jurisdiction::Jurisdiction;
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let settings = Arc::new(settings_with_mode("inline"));
+                for (consent, expected, case) in [
+                    (
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                        1,
+                        "a listed-state GPC reader",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::UsState("US".to_owned()), true),
+                        1,
+                        "a GPC reader whose US state is unresolved",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), false),
+                        0,
+                        "a listed-state reader without GPC",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::Unknown, true),
+                        0,
+                        "a GPC reader without geolocation",
+                    ),
+                ] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    queue_shareable_html(&stub);
+                    let (_, html) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        navigation_request(),
+                        consent,
+                        finalizer,
+                    )
+                    .await;
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        expected,
+                        "should expose the decision {expected} time(s) to {case}: {html}"
+                    );
+                    if expected == 1 {
+                        let head_end = html.find("</head>").expect("should keep the head");
+                        assert!(
+                            html.find("gpcHonored").is_some_and(|at| at < head_end),
+                            "should expose the decision in the head for {case}: {html}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_transformed_template_bypass_delivers_gpc_honored_through_the_seam() {
+            use crate::consent::jurisdiction::Jurisdiction;
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let settings = Arc::new(settings_with_mode("esi"));
+                let services = services(&stub, Arc::clone(&cache));
+                // Publisher-authored ESI is detected only after the transform, so the
+                // shared reservation is revoked and this reader receives its own seam.
+                stub.queue_origin(
+                    200,
+                    b"<html><head></head><body><!--ESI publisher--></body></html>".to_vec(),
+                    vec![
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("cache-control", "public, max-age=300"),
+                    ],
+                );
+                let (response, html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    navigation_request(),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(HEADER_X_TS_TEMPLATE_CACHE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("bypass-response"),
+                    "should bypass the shared template after the transform"
+                );
+                assert_eq!(
+                    html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                        .count(),
+                    1,
+                    "should deliver the decision once through the bypassed seam: {html}"
+                );
+                assert!(
+                    cache
+                        .entries
+                        .lock()
+                        .expect("should lock entries")
+                        .is_empty(),
+                    "should store nothing for a bypassed response"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn gpc_is_not_exposed_when_the_operator_disables_the_gpc_opt_out() {
+            use crate::consent::jurisdiction::Jurisdiction;
+            let mut settings = settings_with_mode("inline");
+            settings.consent.us_privacy_defaults.gpc_implies_optout = false;
+            let settings = Arc::new(settings);
+            let stub = PublisherUpstream::new();
+            let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+            queue_shareable_html(&stub);
+            let (_, html) = run_gpc_reader(
+                &settings,
+                &services,
+                navigation_request(),
+                gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                Finalizer::Buffered,
+            )
+            .await;
+            assert!(
+                !html.contains("gpcHonored"),
+                "should not claim a sale opt-out the operator disabled: {html}"
+            );
+            assert!(
+                html.contains("window.tsjs"),
+                "should still rewrite the document, so absence is meaningful: {html}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_document_is_private_even_when_the_ad_stack_is_off() {
+            use crate::consent::jurisdiction::Jurisdiction;
+            let settings = Arc::new(settings_with_mode("inline"));
+            for (gpc, expect_private, finalizer) in [
+                (true, true, Finalizer::Buffered),
+                (false, false, Finalizer::Buffered),
+                (true, true, Finalizer::Streaming),
+                (false, false, Finalizer::Streaming),
+            ] {
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                queue_shareable_html(&stub);
+                let (response, html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    prefetch_navigation_request(),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    html.contains("gpcHonored"),
+                    gpc,
+                    "should expose the decision only with GPC: {html}"
+                );
+                let cache_control = cache_control(&response);
+                assert_eq!(
+                    cache_control.contains("private") && cache_control.contains("no-store"),
+                    expect_private,
+                    "should make the document private exactly when it carries the decision \
+                     (gpc={gpc}): {cache_control}"
+                );
+            }
         }
 
         async fn finalize_test_publisher_response(
@@ -22439,6 +22803,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let orchestrator = crate::auction::build_orchestrator(&settings)
@@ -22571,6 +22936,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: crate::price_bucket::PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             };
             let body = EdgeBody::stream(futures::stream::iter(vec![
@@ -22640,6 +23006,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: crate::price_bucket::PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             };
             let compressed =
@@ -22712,6 +23079,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: crate::price_bucket::PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             };
             let compressed =
@@ -22784,6 +23152,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: crate::price_bucket::PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             };
             let compressed =
@@ -22856,6 +23225,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: crate::price_bucket::PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             };
             let compressed =
@@ -22909,6 +23279,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -23140,6 +23511,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: crate::price_bucket::PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             };
             let body = EdgeBody::stream(futures::stream::iter(vec![
@@ -23220,6 +23592,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: crate::price_bucket::PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             };
             // The `</body>` that triggers bid injection lives in the SECOND gzip
@@ -23303,6 +23676,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: crate::price_bucket::PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             };
             let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
@@ -23378,6 +23752,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let publisher_response = PublisherResponse::Stream {
@@ -23872,6 +24247,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         let mut params = html_stream_params("", None);
         params.content_type = "text/html".to_owned();
         params.trace_bootstrap = Some("<script>window.__example_trace=1</script>".to_owned());
+        params.gpc_honored = true;
         let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
             b"<html><head><title>Example</title></head><body>publisher</body></html>",
         )]));
@@ -23898,6 +24274,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         assert!(
             html.contains("window.__example_trace=1"),
             "should keep the trace bootstrap on the async EOF path"
+        );
+        assert_eq!(
+            html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                .count(),
+            1,
+            "should keep the GPC-honored decision on the async EOF path"
         );
     }
 
@@ -24696,6 +25078,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             suppress_datadome_client_side_tag: false,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             shared_template_authorized: false,
             csp_nonce_observed: None,
             deferred_inline_marker: None,
@@ -25360,6 +25743,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -25982,6 +26366,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             }
         };
@@ -26181,6 +26566,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let publisher_response = PublisherResponse::Stream {
@@ -26263,6 +26649,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut output = Vec::new();
@@ -26328,6 +26715,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
 
@@ -26413,6 +26801,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut output = Vec::new();
@@ -26484,6 +26873,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
 

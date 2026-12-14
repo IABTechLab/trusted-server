@@ -379,6 +379,21 @@ pub(crate) fn tcf_vendor_consent_denied(ctx: &ConsentContext, vendor_id: NonZero
     (ctx.gdpr_applies || effective_tcf(ctx).is_some()) && !has_tcf_vendor_consent(ctx, vendor_id)
 }
 
+/// Returns whether this request's `Sec-GPC: 1` was processed as a valid
+/// opt-out of sale/sharing.
+///
+/// True only for a US-state jurisdiction (including an unresolved US state)
+/// when the operator treats GPC as a sale opt-out
+/// (`us_privacy_defaults.gpc_implies_optout`). Publishers use the exposed
+/// result to display that the opt-out preference signal was honored, as
+/// required by 11 CCR §7025(c)(6).
+#[must_use]
+pub fn gpc_honored(ctx: &ConsentContext, config: &ConsentConfig) -> bool {
+    ctx.gpc
+        && config.us_privacy_defaults.gpc_implies_optout
+        && matches!(ctx.jurisdiction, jurisdiction::Jurisdiction::UsState(_))
+}
+
 /// Returns whether a server-side auction may be dispatched for this request.
 ///
 /// Fails closed for GDPR-relevant traffic: when an EU TCF signal is present
@@ -802,7 +817,7 @@ mod tests {
         ConsentPipelineInput, allows_ec_creation, allows_eid_persistence,
         allows_proxy_ec_disclosure, apply_expiration_check, apply_tcf_conflict_resolution,
         build_consent_context, build_context_from_signals, consent_allows_server_side_auction,
-        forwarded_gpp_fields, gate_eids_by_consent, has_explicit_ec_withdrawal,
+        forwarded_gpp_fields, gate_eids_by_consent, gpc_honored, has_explicit_ec_withdrawal,
         has_tcf_vendor_consent,
     };
     use crate::consent::jurisdiction::Jurisdiction;
@@ -1746,6 +1761,78 @@ mod tests {
         assert!(
             !allows_ec_creation(&ctx),
             "US state + opt-out should block EC"
+        );
+    }
+
+    #[test]
+    fn gpc_honored_only_for_us_state_opt_out_requests() {
+        let config = ConsentConfig::default();
+        let cases = [
+            (Jurisdiction::UsState("CA".to_owned()), true, true),
+            (Jurisdiction::UsState("US".to_owned()), true, true),
+            (Jurisdiction::UsState("CA".to_owned()), false, false),
+            (Jurisdiction::NonRegulated, true, false),
+            (Jurisdiction::Gdpr, true, false),
+            (Jurisdiction::Unknown, true, false),
+        ];
+        for (jurisdiction, gpc, expected) in cases {
+            let ctx = ConsentContext {
+                jurisdiction: jurisdiction.clone(),
+                gpc,
+                ..ConsentContext::default()
+            };
+            assert_eq!(
+                gpc_honored(&ctx, &config),
+                expected,
+                "should report GPC honored={expected} for {jurisdiction:?} with gpc={gpc}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpc_honored_in_proxy_mode_and_with_an_existing_us_privacy_string() {
+        let geo = GeoInfo::country_region("US", Some("CA".to_owned()));
+        let mut req = build_request();
+        req.headers_mut()
+            .insert("sec-gpc", "1".parse().expect("should parse GPC header"));
+        for (mode, cookie) in [
+            (ConsentMode::Proxy, ""),
+            (ConsentMode::Interpreter, "us_privacy=1YNN"),
+        ] {
+            let config = ConsentConfig {
+                mode,
+                ..ConsentConfig::default()
+            };
+            let jar = parse_cookies_to_jar(cookie);
+            let ctx = build_consent_context(&ConsentPipelineInput {
+                jar: Some(&jar),
+                req: &req,
+                config: &config,
+                geo: Some(&geo),
+            });
+            assert!(
+                gpc_honored(&ctx, &config),
+                "should report GPC honored for {mode:?} with cookie {cookie:?}"
+            );
+            assert!(
+                !allows_ec_creation(&ctx) && has_explicit_ec_withdrawal(&ctx),
+                "should still apply the EC refusals the honored value reports for {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpc_not_honored_when_operator_disables_gpc_opt_out() {
+        let mut config = ConsentConfig::default();
+        config.us_privacy_defaults.gpc_implies_optout = false;
+        let ctx = ConsentContext {
+            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+            gpc: true,
+            ..ConsentContext::default()
+        };
+        assert!(
+            !gpc_honored(&ctx, &config),
+            "should not claim GPC was honored as a sale opt-out when the operator disables that"
         );
     }
 

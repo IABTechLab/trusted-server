@@ -99,6 +99,17 @@ pub enum BodyCloseInjection {
     Marker(String),
 }
 
+/// Exposes `window.tsjs.privacy.gpcHonored = true` to the page.
+///
+/// Emitted only for a reader whose `Sec-GPC: 1` was honored as a sale/sharing opt-out
+/// (11 CCR §7025(c)(6)), so publishers can display that the signal was processed. It
+/// merges into any existing `tsjs` and `tsjs.privacy` objects; the core bundle keeps
+/// properties set before it loads.
+pub(crate) const GPC_HONORED_SCRIPT: &str = "<script>(function(){\
+var t=window.tsjs=window.tsjs||{};\
+(t.privacy=t.privacy||{}).gpcHonored=true;\
+})();</script>";
+
 /// Configuration for HTML processing
 #[derive(Clone)]
 pub struct HtmlProcessorConfig {
@@ -126,6 +137,11 @@ pub struct HtmlProcessorConfig {
     ///
     /// The publisher supplies script-safe bytes only for an eligible document.
     pub trace_bootstrap: Option<String>,
+    /// Whether this reader's `Sec-GPC: 1` was honored as a sale/sharing opt-out.
+    ///
+    /// Request-scoped like [`Self::trace_bootstrap`]: the publisher clears it for a
+    /// shared template, which receives the value through its per-reader seam instead.
+    pub gpc_honored: bool,
     /// What the `</body>` seam injects. Decided by the caller rather than inferred
     /// from [`Self::ad_slots_script`].
     pub body_close: BodyCloseInjection,
@@ -159,6 +175,7 @@ impl HtmlProcessorConfig {
             max_buffered_body_bytes: settings.publisher.max_buffered_body_bytes,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             body_close: BodyCloseInjection::None,
             suppress_datadome_client_side_tag: false,
             csp_nonce_observed: None,
@@ -205,6 +222,13 @@ impl HtmlProcessorConfig {
     #[must_use]
     pub(crate) fn with_trace_bootstrap(mut self, bootstrap: Option<String>) -> Self {
         self.trace_bootstrap = bootstrap;
+        self
+    }
+
+    /// Attach the already gated, request-only GPC-honored decision.
+    #[must_use]
+    pub(crate) fn with_gpc_honored(mut self, gpc_honored: bool) -> Self {
+        self.gpc_honored = gpc_honored;
         self
     }
 
@@ -330,6 +354,7 @@ pub(crate) fn create_html_processor_with_document_state(
     let ad_bids_state = config.ad_bids_state.clone();
     let gpt_diagnostics = config.gpt_diagnostics.clone();
     let trace_bootstrap = config.trace_bootstrap.clone();
+    let gpc_honored = config.gpc_honored;
 
     // No source-comment neutralization here: rewriting a publisher comment that happens
     // to match the reserved marker would change publisher content bytes. Collisions are
@@ -388,6 +413,9 @@ pub(crate) fn create_html_processor_with_document_state(
                     }
                     if let Some(bootstrap) = &trace_bootstrap {
                         snippet.push_str(bootstrap);
+                    }
+                    if gpc_honored {
+                        snippet.push_str(GPC_HONORED_SCRIPT);
                     }
                     // Main bundle: core + non-deferred integrations (synchronous).
                     let immediate_ids = integrations.js_module_ids_immediate();
@@ -849,6 +877,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -1876,6 +1905,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -2007,6 +2037,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -2048,6 +2079,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -2088,6 +2120,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -2146,6 +2179,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -2178,6 +2212,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -2205,6 +2240,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -2468,6 +2504,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let source =
