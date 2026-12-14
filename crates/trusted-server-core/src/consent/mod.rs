@@ -379,6 +379,33 @@ pub(crate) fn tcf_vendor_consent_denied(ctx: &ConsentContext, vendor_id: NonZero
     (ctx.gdpr_applies || effective_tcf(ctx).is_some()) && !has_tcf_vendor_consent(ctx, vendor_id)
 }
 
+/// Whether the consent strings stored with an EC row withhold vendor consent
+/// from any of `vendor_ids`.
+///
+/// Decodes `tcf` and `gpp` as a request's consent cookies would be decoded
+/// and applies [`tcf_vendor_consent_denied`] to each vendor. A row that
+/// stored neither string is not governed by TCF and denies no vendor; a
+/// stored TC string that no longer decodes still marks the row as TCF
+/// governed, so every vendor is denied.
+#[must_use]
+pub(crate) fn stored_consent_denies_any_vendor(
+    tcf: Option<&str>,
+    gpp: Option<&str>,
+    vendor_ids: &[NonZeroU16],
+) -> bool {
+    if vendor_ids.is_empty() || (tcf.is_none() && gpp.is_none()) {
+        return false;
+    }
+    let context = build_context_from_signals(&RawConsentSignals {
+        raw_tc_string: tcf.map(ToOwned::to_owned),
+        raw_gpp_string: gpp.map(ToOwned::to_owned),
+        ..RawConsentSignals::default()
+    });
+    vendor_ids
+        .iter()
+        .any(|vendor| tcf_vendor_consent_denied(&context, *vendor))
+}
+
 /// Returns whether a server-side auction may be dispatched for this request.
 ///
 /// Fails closed for GDPR-relevant traffic: when an EU TCF signal is present
@@ -803,9 +830,10 @@ mod tests {
         allows_proxy_ec_disclosure, apply_expiration_check, apply_tcf_conflict_resolution,
         build_consent_context, build_context_from_signals, consent_allows_server_side_auction,
         forwarded_gpp_fields, gate_eids_by_consent, has_explicit_ec_withdrawal,
-        has_tcf_vendor_consent,
+        has_tcf_vendor_consent, stored_consent_denies_any_vendor,
     };
     use crate::consent::jurisdiction::Jurisdiction;
+    use crate::consent::tcf::tests::encode_tc_string;
     use crate::consent::types::{
         ConsentContext, GppConsent, PrivacyFlag, RawConsentSignals, TcfConsent, UsPrivacy,
     };
@@ -2457,6 +2485,47 @@ mod tests {
         assert!(
             !consent_allows_server_side_auction(&ctx),
             "Gdpr geo with no applicable TCF should block auction"
+        );
+    }
+
+    #[test]
+    fn stored_consent_denies_a_vendor_whose_bit_is_zero() {
+        let vendor = std::num::NonZeroU16::new(7).expect("should be nonzero");
+        let refused = encode_tc_string(&[1, 4], &[3]);
+        let granted = encode_tc_string(&[1, 4], &[3, 7]);
+
+        assert!(
+            stored_consent_denies_any_vendor(Some(&refused), None, &[vendor]),
+            "should deny the vendor the stored TC string refuses"
+        );
+        assert!(
+            !stored_consent_denies_any_vendor(Some(&granted), None, &[vendor]),
+            "should allow the vendor the stored TC string grants"
+        );
+    }
+
+    #[test]
+    fn stored_consent_without_strings_or_vendors_denies_nothing() {
+        let vendor = std::num::NonZeroU16::new(7).expect("should be nonzero");
+        let refused = encode_tc_string(&[1, 4], &[3]);
+
+        assert!(
+            !stored_consent_denies_any_vendor(None, None, &[vendor]),
+            "should not gate a row that TCF never governed"
+        );
+        assert!(
+            !stored_consent_denies_any_vendor(Some(&refused), None, &[]),
+            "should not gate a partner without vendors"
+        );
+    }
+
+    #[test]
+    fn stored_consent_that_no_longer_decodes_denies_every_vendor() {
+        let vendor = std::num::NonZeroU16::new(7).expect("should be nonzero");
+
+        assert!(
+            stored_consent_denies_any_vendor(Some("!!!not-a-tc-string!!!"), None, &[vendor]),
+            "should fail closed on an undecodable stored TC string"
         );
     }
 }

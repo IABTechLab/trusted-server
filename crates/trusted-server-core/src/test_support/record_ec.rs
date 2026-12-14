@@ -34,8 +34,8 @@ pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(stor
         .await
         .expect("should create graph root");
     let (first, second) = futures::join!(
-        graph.upsert_partner_id_if_exists(ec, "first.example", "first-uid"),
-        graph.upsert_partner_id_if_exists(ec, "second.example", "second-uid"),
+        graph.upsert_partner_id_if_exists(ec, "first.example", "first-uid", &[]),
+        graph.upsert_partner_id_if_exists(ec, "second.example", "second-uid", &[]),
     );
     assert_eq!(
         first.expect("should merge first concurrent UID"),
@@ -100,7 +100,7 @@ pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(stor
             &finalize_request,
             &mut response
         ),
-        graph.upsert_partner_id_if_exists(ec, "late.example", "late-uid"),
+        graph.upsert_partner_id_if_exists(ec, "late.example", "late-uid", &[]),
     );
     assert!(
         matches!(
@@ -124,7 +124,7 @@ pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(stor
     );
     assert_eq!(
         graph
-            .upsert_partner_id_if_exists(ec, "late.example", "retry-uid")
+            .upsert_partner_id_if_exists(ec, "late.example", "retry-uid", &[])
             .await
             .expect("should reject post-withdrawal UID"),
         UpsertResult::ConsentWithdrawn,

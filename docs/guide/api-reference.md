@@ -436,7 +436,8 @@ missing. Disclosure requires both EC consent and EID-persistence consent
 provider, disclosure also requires that provider's TCF vendor consent and no
 opt-out from that provider, whether this request's cookies carry it or the EC
 record remembers it; otherwise identify answers `403`, as Trusted Server makes
-no lookup to that provider either. A source its
+no lookup to that provider either. When the partner sets `tcf_vendor_id`,
+disclosure also requires that vendor's consent wherever TCF applies. A source its
 provider excludes where GDPR applies still answers `200` for a GDPR visitor,
 without `uid` and `eid`. Consent and record denials return `{"consent":"denied"}`
 without `ec`. A KV read failure returns `503` with `{"error":"kv_unavailable"}`
@@ -517,7 +518,11 @@ request on this path is proxied to the publisher origin.
   never replaces a group's final UID.
 - A successful or unchanged update accepts every valid mapping in its group.
   Missing and withdrawn EC entries reject every valid mapping in their group as
-  `ineligible`.
+  `ineligible`. So does an entry whose stored consent withholds TCF vendor
+  consent from the partner's `tcf_vendor_id` or from a provider vendor that
+  gates its source. The request carries no reader consent, so the TCF or GPP
+  string stored when the entry was created decides; an entry stored without
+  either string is not gated.
 - If a KV infrastructure failure occurs, every valid mapping in the failing
   group and each unprocessed valid group is rejected as `kv_unavailable`; no
   later group is updated. Already processed groups keep their outcomes, and

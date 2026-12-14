@@ -248,6 +248,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -380,6 +381,34 @@ mod tests {
                 .count(),
             1,
             "should serve the provider's UIDs with its vendor consent"
+        );
+    }
+
+    #[test]
+    fn live_eids_withhold_a_source_whose_partner_vendor_lacks_consent() {
+        // Arrange: no provider claims the source; the partner's own vendor
+        // gates it.
+        let mut partner = make_test_partner("ids.example.com");
+        partner.tcf_vendor_id = NonZeroU16::new(9999);
+        let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let entry = KvEntry::minimal("ids.example.com", "partner-uid", 1);
+        let denied = consent_granting_vendors(vec![1]);
+        let granted = consent_granting_vendors(vec![9999]);
+
+        // Act + Assert
+        assert_eq!(
+            entry
+                .live_eids(&registry, &denied, UnixSeconds::new(0))
+                .count(),
+            0,
+            "should withhold the partner's UIDs without its vendor consent"
+        );
+        assert_eq!(
+            entry
+                .live_eids(&registry, &granted, UnixSeconds::new(0))
+                .count(),
+            1,
+            "should serve the partner's UIDs with its vendor consent"
         );
     }
 

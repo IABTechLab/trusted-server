@@ -151,6 +151,11 @@ store = "trusted_server_kv"
 # a sharedid source or a pull-sync partner uses 365 days and any other source
 # follows its provider, up to 30 days.
 # uid_lifetime_days = 365
+# The partner's IAB Global Vendor List ID. Wherever TCF applies, a reader who
+# refuses this vendor withholds the partner: no pull sync, no EC from identify,
+# no batch-sync writes and none of its UIDs in user.eids or the mirror.
+# `ts config validate` warns about a partner that sets none.
+# tcf_vendor_id = 1234
 # Only for inbound identify or batch-sync API access:
 # api_token = "partner_api_token"
 # Required when pull sync is enabled:

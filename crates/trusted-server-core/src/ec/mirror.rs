@@ -875,6 +875,49 @@ mod tests {
     }
 
     #[test]
+    fn withholds_uids_whose_partner_vendor_lacks_consent() {
+        let entry = row(vec![uid("live", Expiry::Never)]);
+        let partner = serde_json::from_value(json!({
+            "name": "ids", "source_domain": "ids.example.com",
+            "bidstream_enabled": true, "mirror_enabled": true, "tcf_vendor_id": 9999
+        }))
+        .expect("should build partner");
+        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        assert!(
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                None
+            ),
+            "should mark the source"
+        );
+        let now = UnixSeconds::new(1000);
+
+        let denied = build_mirror(
+            Some(&entry),
+            &context(consent_granting_vendors(vec![1])),
+            &registry,
+            now,
+        );
+        let granted = build_mirror(
+            Some(&entry),
+            &context(consent_granting_vendors(vec![9999])),
+            &registry,
+            now,
+        );
+
+        assert_eq!(
+            denied,
+            MirrorCookie::Expire,
+            "should not mirror a UID whose partner's vendor consent is denied"
+        );
+        assert!(
+            matches!(granted, MirrorCookie::Set(_)),
+            "should mirror the UID once the partner's vendor has consent"
+        );
+    }
+
+    #[test]
     fn withholds_uids_of_a_source_excluded_where_gdpr_applies() {
         let entry = row(vec![uid("live", Expiry::Never)]);
         let mut registry = partners(true);

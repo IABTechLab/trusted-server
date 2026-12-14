@@ -590,6 +590,14 @@ pub struct EcPartner {
     /// Outbound bearer token for pull sync requests.
     #[serde(default)]
     pub ts_pull_token: Option<Redacted<String>>,
+    /// The partner's TCF vendor ID, when it has one.
+    ///
+    /// While TCF applies and the reader withholds consent from this vendor,
+    /// the partner is withheld: pull sync skips it, identify answers it
+    /// without the EC, batch sync refuses its writes as `ineligible`, and its
+    /// source's UIDs are left out of the bidstream and the mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcf_vendor_id: Option<NonZeroU16>,
 }
 
 impl EcPartner {
@@ -612,6 +620,7 @@ impl EcPartner {
             pull_sync_rate_limit: Self::default_pull_sync_rate_limit(),
             ts_pull_token: None,
             uid_lifetime_days: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -5815,6 +5824,46 @@ mod tests {
     }
 
     #[test]
+    fn partner_tcf_vendor_id_round_trips_and_is_omitted_when_unset() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        let unset: EcPartner = toml::from_str(base).expect("should parse a partner without it");
+        assert!(unset.tcf_vendor_id.is_none(), "should default to no vendor");
+        assert!(
+            serde_json::to_value(&unset)
+                .expect("should serialize partner")
+                .get("tcf_vendor_id")
+                .is_none(),
+            "should omit an unset vendor so older readers accept the config"
+        );
+
+        let set: EcPartner = toml::from_str(&format!("{base}\ntcf_vendor_id = 755"))
+            .expect("should accept a vendor ID");
+        assert_eq!(
+            set.tcf_vendor_id.map(NonZeroU16::get),
+            Some(755),
+            "should keep the configured vendor"
+        );
+        assert_eq!(
+            serde_json::to_value(&set).expect("should serialize partner")["tcf_vendor_id"],
+            json!(755),
+            "should serialize the configured vendor"
+        );
+    }
+
+    #[test]
+    fn partner_tcf_vendor_id_rejects_values_outside_one_to_65535() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        for invalid in ["0", "65536", "-1", "\"7\""] {
+            let error = toml::from_str::<EcPartner>(&format!("{base}\ntcf_vendor_id = {invalid}"))
+                .expect_err("should reject an invalid vendor ID");
+            assert!(
+                error.to_string().contains("tcf_vendor_id"),
+                "should identify the vendor field for {invalid}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn enabled_mirror_serializes_and_round_trips() {
         let partner: EcPartner = serde_json::from_value(json!({
             "name": "ids",
@@ -6263,6 +6312,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: Some(Redacted::new(CANARY_EC_PARTNER_TS_PULL_TOKEN.to_string())),
+            tcf_vendor_id: None,
         }];
 
         settings.trusted_client_ip = Some(TrustedClientIpConfig {
@@ -8423,6 +8473,7 @@ source_domain = "partner.example.com"
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: Some(Redacted::new(ts_pull_token.to_owned())),
+            tcf_vendor_id: None,
         }
     }
 

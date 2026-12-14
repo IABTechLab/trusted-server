@@ -978,6 +978,21 @@ only for an origin that reads `ts-eids` itself.
 `source_domain` is the canonical partner key. It matches incoming OpenRTB EID `source` values and is also used as the EC KV `ids` map key.
 :::
 
+`tcf_vendor_id` is the partner's IAB Global Vendor List ID, from 1 to 65535.
+Wherever TCF applies to a reader who refuses that vendor, the partner is
+withheld: pull sync skips it, `/_ts/api/v1/identify` answers it `403` without
+the EC, batch sync rejects its mappings as `ineligible`, and its source's UIDs
+are left out of auction `user.eids`, `x-ts-eids` and the
+`__Host-ts-eids-mirror` cookie. Batch sync carries no reader consent, so it
+checks the TCF or GPP string stored when the EC row was created. Without
+`tcf_vendor_id`, a partner is gated only by the EID-persistence purposes and
+by the vendor of any identity provider that claims its source. `ts config
+validate` warns about each partner that sets none, unless a provider's vendor
+already gates its source and it does not run pull sync, or its source is
+withheld wherever GDPR applies. An older Trusted Server rejects a config that
+sets the field, so deploy the release that reads it before pushing such a
+config.
+
 `api_token` is optional. Set it to a key in `trusted_server_secrets` only when
 the partner calls the inbound identify or batch-sync APIs. A partner without
 `api_token` remains available for source-domain lookup, bidstream EIDs, and
@@ -999,6 +1014,7 @@ source_domain = "mocktioneer.example"
 bidstream_enabled = true
 # mirror_enabled = true  # mirror provider-written UIDs to a JS-readable cookie (default false)
 # uid_lifetime_days = 365  # keep each provider-written UID this many days (1-365)
+# tcf_vendor_id = 1234  # the partner's IAB Global Vendor List ID
 # api_token = "partner_api_token"  # only for inbound identify or batch sync
 # ts_pull_token = "partner_ts_pull_token"  # required when pull sync is enabled
 ```
@@ -1103,7 +1119,8 @@ partner `403` without the EC. Removing the provider's
 entry removes that gate, so keep a provider with `enabled = false` while its
 stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
 the EID-persistence purposes alone, so set it for any provider that has a TCF
-vendor ID.
+vendor ID, and set the partner's own `tcf_vendor_id` on its `[[ec.partners]]`
+entry.
 
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
