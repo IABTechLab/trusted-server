@@ -762,8 +762,8 @@ async fn collect_open_page(
     }
 
     // Read after GPT polling so publisher `pbjs.que` callbacks, which usually
-    // call `setConfig`, have run. Names are mapped inside the page so module
-    // parameters and stored IDs never reach the audit.
+    // call `setConfig`, have run. Entries are reduced to their names inside
+    // the page so module parameters and stored IDs never reach the audit.
     let prebid_user_ids =
         match timeout(CDP_OPERATION_TIMEOUT, page.evaluate(PREBID_USER_IDS_SCRIPT)).await {
             Ok(Ok(result)) => match result.into_value::<Vec<PrebidInstanceUserIds>>() {

@@ -381,21 +381,22 @@ and the summary prints a `Prebid User ID modules` line. Only entry names are
 read; ID values, `params`, and `storage` settings stay in the page. A vendor
 script or an EID source alone does not select a module.
 
-| Page state                                                       | Draft `user_id`                                |
-| ---------------------------------------------------------------- | ---------------------------------------------- |
-| At least one configured name is in the registry                  | Mapped stems; other names listed in a comment  |
-| Every Prebid global sets an empty list and `retainConfig: false` | `[]`, which selects no User ID modules         |
-| An empty list without `retainConfig: false`                      | Not written; earlier modules may still run     |
-| Only unregistered names are configured                           | Not written; the names are listed in a comment |
-| Prebid not initialized, unreadable, or `userIds` not yet set     | Not written; a comment and the summary say why |
+| Page state                                                   | Draft `user_id`                                |
+| ------------------------------------------------------------ | ---------------------------------------------- |
+| At least one configured name is in the registry              | Mapped stems; other names listed in a comment  |
+| `userSync.userIds` is an empty list                          | Not written; reported as an empty list         |
+| Only unregistered names are configured                       | Not written; the names are listed in a comment |
+| Prebid not initialized, unreadable, or `userIds` not yet set | Not written; a comment and the summary say why |
 
 When `user_id` is not written, `ts prebid client` uses its curated default
 preset. The audit does not enable Prebid, add `managed_user_ids`, or fill the
 required `bidder` list; add the publisher's bidder adapters before running
 `ts prebid client`. The audit reads only the main frame, and configuration set
-only after a later user action is not observed. Prebid.js keeps modules from
-earlier `setConfig` calls unless `retainConfig` is `false`, and the audit sees
-only the latest call, so check the written list against the publisher's setup.
+only after a later user action is not observed. The audit never writes
+`user_id = []`: Prebid.js ignores an empty list and keeps modules from earlier
+`setConfig` calls running. A non-empty list also keeps earlier modules unless
+it sets `retainConfig: false`, and the audit sees only the latest call, so check
+the written list against the publisher's setup.
 
 While `[integrations.prebid]` is enabled, an entry whose URL matches Prebid
 `script_patterns` cannot be `"enabled"`; keep it `"disabled"` so Prebid

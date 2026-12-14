@@ -84,10 +84,14 @@ keeps it out of the bundle rather than guessing.
 
 In the same version, `setConfig` replaces the whole `userSync` topic
 (`src/config.ts`), and the userId listener keeps submodules from earlier calls
-unless that call set `retainConfig: false`, which defaults to `true`. The live
+unless that call set `retainConfig: false`, which defaults to `true`. Because
+the topic is replaced, the live `retainConfig` belongs to the same call as the
+live list. An empty list is a special case: `updateSubmodules` returns before
+replacing anything when the new list has no valid entries, so an empty list
+never removes a running module, whatever `retainConfig` says. A non-empty live
 list is therefore the complete set of running modules only when
-`retainConfig` is `false`; otherwise it is a lower bound. Because the topic is
-replaced, the live `retainConfig` belongs to the same call as the live list.
+`retainConfig` is `false`; otherwise it is a lower bound, and an empty live
+list says nothing about which modules run.
 
 ### Registry
 
@@ -107,8 +111,7 @@ Unknown and ambiguous names are unmapped. The result is:
 | Observation                                                                | `user_id` in the draft            |
 | -------------------------------------------------------------------------- | --------------------------------- |
 | At least one name maps to a module                                         | Sorted, deduplicated stems        |
-| Every global lists an empty array with `retainConfig: false`               | `[]`                              |
-| An empty list on a global that retains earlier modules                     | Not written                       |
+| Every global lists an empty array                                          | Not written; reported as empty    |
 | Names exist but none maps                                                  | Not written                       |
 | `not_initialized`, `unreadable`, `absent`, `malformed`, or unnamed entries | Not written                       |
 | A read failure, or Prebid script evidence but no global                    | Not written                       |
@@ -120,12 +123,15 @@ time does not show that the publisher configures no modules. When at least
 one name maps, problems with other globals are reported but do not block the
 selection.
 
-An empty list that retains earlier modules is inconclusive for the same
-reason: `[sharedId]` followed by `[]` leaves SharedID running while the live
-list is empty, and writing `[]` would remove it from the bundle. A non-empty
-mapped list is written even though earlier calls might have configured more
-modules, because the usual page calls `setConfig` once; the draft comment says
-that modules configured only by an earlier call are not listed.
+The draft therefore never writes `user_id = []`. `[sharedId]` followed by
+`[]` leaves SharedID running while the live list is empty, with or without
+`retainConfig: false`, and writing `[]` would remove it from the bundle. An
+empty list is still reported distinctly from an unreadable configuration. A
+non-empty mapped list is written even though earlier calls might have
+configured more modules, because the usual page calls `setConfig` once. The
+draft comment says the list is complete when every global was read and set
+`retainConfig: false`, and otherwise that modules configured only by an
+earlier call are not listed.
 
 ### Draft output
 
@@ -141,7 +147,7 @@ The block is matched verbatim. A unit test asserts that
 fails a test instead of silently dropping the selection.
 
 The command summary prints a `Prebid User ID modules:` line with the stems,
-`none` for an explicit empty list, or the inconclusive reason, plus unmapped
+or the inconclusive reason, including an explicitly empty list, plus unmapped
 names. It prints nothing when the read succeeded and found no Prebid global
 and no Prebid script evidence.
 
@@ -196,9 +202,11 @@ deserialize with `NotCollected`.
 ## Testing
 
 - Unit tests for selection: names and aliases (`sharedId`, `pubCommonId`), a
-  case variant, unknown names, the explicit empty list, unnamed entries,
-  multiple globals, every unreadable state, and a page without Prebid.
-- Draft tests: the anchor exists once; written, empty and inconclusive drafts
+  case variant, unknown names, empty lists with and without retention,
+  completeness, unnamed entries, multiple globals, every unreadable state, and
+  a page without Prebid.
+- Draft tests: the anchor exists once; written and inconclusive drafts,
+  including an empty list,
   parse and pass deploy validation; a page-controlled name containing a
   newline and a table header stays inside a comment.
 - `run_generate` tests with a fake collector check the written draft, that
@@ -209,7 +217,10 @@ deserialize with `NotCollected`.
   list with and without retention, an absent key, a throwing `name` getter
   beside a healthy global, and a page without Prebid. They assert the reported
   states and that no sentinel reaches the collected evidence.
-- Runtime check against the generated Prebid.js 10.26.0 bundle on a local page.
+- Runtime check: `ts audit generate` against local pages that load the
+  generated Prebid.js 10.26.0 bundle, including `[sharedId]` followed by `[]`
+  with and without `retainConfig: false`, then `ts prebid client` on a draft
+  selection to confirm the manifest's User ID modules.
 
 ## Review log
 
@@ -233,3 +244,10 @@ deserialize with `NotCollected`.
   live list, that `setDefaults` and `mergeConfig` cannot fake either, and that
   no path writes `[]` while modules may run. Added a unit test for an empty
   non-retaining list beside an absent global.
+
+- Runtime check after round 3: against the real Prebid.js 10.26.0 bundle,
+  `[sharedId]` followed by `[]` with `retainConfig: false` still resolved a
+  SharedID, so the round 2 rule wrote `[]` while a module ran. The pinned
+  `updateSubmodules` returns early for an empty list. The audit now never
+  writes `[]` and reports an empty list as inconclusive; `retainConfig: false`
+  only marks a non-empty selection as complete.

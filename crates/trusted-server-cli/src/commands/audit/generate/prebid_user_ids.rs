@@ -8,7 +8,9 @@
 //! Omitting `[integrations.prebid.bundle.modules].user_id` selects the curated
 //! default preset, while an empty array selects no User ID modules. The draft
 //! therefore writes an array only when the page's configuration was read and
-//! produced a conclusive selection.
+//! named at least one registered module. It never writes an empty array:
+//! Prebid.js ignores an empty `userSync.userIds` list, so modules configured by
+//! an earlier `setConfig` call keep running.
 
 use std::collections::BTreeSet;
 
@@ -38,6 +40,10 @@ pub(super) struct UserIdModuleDetection {
     pub(super) unmapped: Vec<String>,
     /// Problems with individual Prebid globals that did not block the outcome.
     pub(super) notes: Vec<String>,
+    /// Whether a selection is the complete set of running modules: every
+    /// global was read and set `retainConfig: false`, so Prebid.js dropped any
+    /// module configured by an earlier `setConfig` call.
+    pub(super) complete: bool,
 }
 
 /// What the draft config writes for `[integrations.prebid.bundle.modules].user_id`.
@@ -45,8 +51,7 @@ pub(super) struct UserIdModuleDetection {
 pub(super) enum UserIdModuleOutcome {
     /// The page shows no Prebid.js, so there is nothing to report.
     NotApplicable,
-    /// Write these sorted, deduplicated stems. Empty only when every Prebid
-    /// global explicitly configured an empty `userSync.userIds` list.
+    /// Write these sorted, deduplicated stems; never empty.
     Selected(Vec<String>),
     /// Leave `user_id` unset, keeping the curated preset, for this reason.
     Inconclusive(String),
@@ -58,6 +63,7 @@ impl UserIdModuleDetection {
             outcome: UserIdModuleOutcome::Inconclusive(reason.into()),
             unmapped: Vec::new(),
             notes: Vec::new(),
+            complete: false,
         }
     }
 
@@ -66,6 +72,7 @@ impl UserIdModuleDetection {
             outcome: UserIdModuleOutcome::NotApplicable,
             unmapped: Vec::new(),
             notes: Vec::new(),
+            complete: false,
         }
     }
 
@@ -73,9 +80,6 @@ impl UserIdModuleDetection {
     pub(super) fn summary(&self) -> Option<String> {
         let mut line = match &self.outcome {
             UserIdModuleOutcome::NotApplicable => return None,
-            UserIdModuleOutcome::Selected(stems) if stems.is_empty() => {
-                "none (the page configured an empty userSync.userIds list)".to_string()
-            }
             UserIdModuleOutcome::Selected(stems) => stems.join(", "),
             UserIdModuleOutcome::Inconclusive(reason) => {
                 format!("not written, curated preset kept ({reason})")
@@ -187,12 +191,12 @@ pub(super) fn detect_user_id_modules(
         UserIdModuleOutcome::Inconclusive(
             "no configured User ID name maps to a module in the User ID registry".to_string(),
         )
-    } else if listed_instances > 0 && problems.is_empty() && retaining_instances == 0 {
-        UserIdModuleOutcome::Selected(Vec::new())
     } else if listed_instances > 0 && problems.is_empty() {
+        // Prebid.js returns early from its submodule update when the new list
+        // has no entries, so an empty list never removes a running module.
         UserIdModuleOutcome::Inconclusive(
-            "the page's userSync.userIds list is empty, but without retainConfig: false \
-             Prebid.js keeps modules configured by earlier setConfig calls"
+            "the page configured an empty userSync.userIds list; Prebid.js ignores an \
+             empty list, so modules configured by an earlier setConfig call keep running"
                 .to_string(),
         )
     } else {
@@ -200,13 +204,18 @@ pub(super) fn detect_user_id_modules(
             outcome: UserIdModuleOutcome::Inconclusive(problems.join("; ")),
             unmapped,
             notes: Vec::new(),
+            complete: false,
         };
     };
 
+    let complete = matches!(outcome, UserIdModuleOutcome::Selected(_))
+        && problems.is_empty()
+        && retaining_instances == 0;
     UserIdModuleDetection {
         outcome,
         unmapped,
         notes: problems,
+        complete,
     }
 }
 
@@ -239,19 +248,19 @@ fn render_block(detection: &UserIdModuleDetection) -> String {
                  # bidder adapter stems.\n\
                  # bidder = [\"rubiconBidAdapter\"]\n",
             );
-            if stems.is_empty() {
+            block.push_str(
+                "# ts audit: mapped from the page's Prebid userSync.userIds configuration.\n",
+            );
+            if detection.complete {
                 block.push_str(
-                    "# ts audit: the page configured an empty userSync.userIds list with\n\
-                     # retainConfig: false. `[]` selects no User ID modules; delete the line\n\
-                     # to use the curated preset.\n",
+                    "# The page set retainConfig: false, so this is every running module.\n",
                 );
             } else {
                 block.push_str(
-                    "# ts audit: mapped from the page's Prebid userSync.userIds configuration.\n\
-                     # Modules configured only by an earlier setConfig call are not listed.\n\
-                     # Delete the line to use the curated preset; use [] to select none.\n",
+                    "# Modules configured only by an earlier setConfig call are not listed.\n",
                 );
             }
+            block.push_str("# Delete the line to use the curated preset; use [] to select none.\n");
             let quoted = stems
                 .iter()
                 .map(|stem| toml_string(stem))
@@ -425,34 +434,52 @@ mod tests {
     }
 
     #[test]
-    fn empty_list_without_retained_modules_selects_no_modules() {
-        let detection = detect(&read(vec![listed_with_retention("pbjs", &[], 0, false)]));
+    fn empty_lists_never_select_no_modules() {
+        for retain_config in [true, false] {
+            let detection = detect(&read(vec![listed_with_retention(
+                "pbjs",
+                &[],
+                0,
+                retain_config,
+            )]));
 
-        assert_eq!(detection.outcome, UserIdModuleOutcome::Selected(Vec::new()));
+            assert!(
+                matches!(detection.outcome, UserIdModuleOutcome::Inconclusive(_)),
+                "Prebid.js ignores an empty list even with retainConfig {retain_config}, so \
+                 earlier modules may still run: {detection:?}"
+            );
+        }
     }
 
     #[test]
-    fn empty_list_that_retains_earlier_modules_is_inconclusive() {
-        let detection = detect(&read(vec![listed("pbjs", &[], 0)]));
+    fn non_retaining_list_is_complete() {
+        let complete = detect(&read(vec![listed_with_retention(
+            "pbjs",
+            &["sharedId"],
+            0,
+            false,
+        )]));
+        let lower_bound = detect(&read(vec![listed("pbjs", &["sharedId"], 0)]));
 
+        assert!(complete.complete, "retainConfig false lists every module");
         assert!(
-            matches!(detection.outcome, UserIdModuleOutcome::Inconclusive(_)),
-            "Prebid.js keeps earlier modules by default, so an empty live list is not \
-             proof that none run: {detection:?}"
+            !lower_bound.complete,
+            "a retaining list may omit earlier modules"
         );
     }
 
     #[test]
-    fn one_retaining_empty_global_blocks_an_empty_selection() {
+    fn one_unreadable_global_keeps_a_selection_incomplete() {
         let detection = detect(&read(vec![
-            listed_with_retention("pbjs", &[], 0, false),
-            listed("otherPbjs", &[], 0),
+            listed_with_retention("pbjs", &["sharedId"], 0, false),
+            instance("otherPbjs", PrebidUserIdConfig::Absent),
         ]));
 
-        assert!(
-            matches!(detection.outcome, UserIdModuleOutcome::Inconclusive(_)),
-            "every global must rule out retained modules before writing []"
+        assert_eq!(
+            detection.outcome,
+            UserIdModuleOutcome::Selected(vec!["sharedIdSystem".to_string()])
         );
+        assert!(!detection.complete, "an absent global may run more modules");
     }
 
     #[test]
@@ -470,19 +497,6 @@ mod tests {
                 "{config:?} should not produce a selection"
             );
         }
-    }
-
-    #[test]
-    fn non_retaining_empty_list_beside_an_absent_global_is_inconclusive() {
-        let detection = detect(&read(vec![
-            listed_with_retention("pbjs", &[], 0, false),
-            instance("otherPbjs", PrebidUserIdConfig::Absent),
-        ]));
-
-        assert!(
-            matches!(detection.outcome, UserIdModuleOutcome::Inconclusive(_)),
-            "an absent global may still run modules, so [] is unprovable"
-        );
     }
 
     #[test]
@@ -584,16 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn explicitly_empty_selection_writes_an_empty_array() {
-        let detection = detect(&read(vec![listed_with_retention("pbjs", &[], 0, false)]));
-
-        let draft = apply_to_draft(&publisher_draft(), &detection).expect("should fill the draft");
-
-        assert_eq!(user_id_of(&draft), Some(Vec::new()));
-        assert_draft_loads(&draft);
-    }
-
-    #[test]
     fn inconclusive_detection_leaves_user_id_unset() {
         let detection = detect(&read(vec![listed("pbjs", &["exampleId"], 0)]));
 
@@ -608,8 +612,8 @@ mod tests {
     }
 
     #[test]
-    fn retained_empty_list_leaves_user_id_unset() {
-        let detection = detect(&read(vec![listed("pbjs", &[], 0)]));
+    fn empty_list_leaves_user_id_unset() {
+        let detection = detect(&read(vec![listed_with_retention("pbjs", &[], 0, false)]));
 
         let draft = apply_to_draft(&publisher_draft(), &detection).expect("should fill the draft");
 
