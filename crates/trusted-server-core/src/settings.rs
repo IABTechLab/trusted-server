@@ -5132,6 +5132,34 @@ where
     }
 }
 
+/// Deserializes one entry of a list field, naming the entry and the field
+/// that failed.
+///
+/// [`vec_from_seq_or_map`] re-parses each buffered entry on its own, which
+/// drops the path serde would otherwise report, so a bad value inside
+/// `[[ec.partners]]` would name only the list. The error now reads, for
+/// example, ``entry 2 (`Example SSP`): tcf_vendor_id: invalid value: ...``,
+/// using the entry's `name` or `id` when it has one.
+fn deserialize_list_entry<T: DeserializeOwned>(
+    index: usize,
+    entry: JsonValue,
+) -> Result<T, String> {
+    let label = ["name", "id"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(JsonValue::as_str))
+        .map(|label| format!(" (`{label}`)"))
+        .unwrap_or_default();
+    serde_path_to_error::deserialize(entry).map_err(|error| {
+        let path = error.path().to_string();
+        let field = if path == "." {
+            String::new()
+        } else {
+            format!("{path}: ")
+        };
+        format!("entry {index}{label}: {field}{}", error.into_inner())
+    })
+}
+
 pub(crate) fn vec_from_seq_or_map<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -5141,7 +5169,10 @@ where
     match v {
         JsonValue::Array(arr) => arr
             .into_iter()
-            .map(|item| serde_json::from_value(item).map_err(serde::de::Error::custom))
+            .enumerate()
+            .map(|(index, item)| {
+                deserialize_list_entry(index, item).map_err(serde::de::Error::custom)
+            })
             .collect(),
         JsonValue::Object(map) => {
             let mut items: Vec<(usize, T)> = Vec::with_capacity(map.len());
@@ -5149,7 +5180,8 @@ where
                 let idx = k.parse::<usize>().map_err(|_| {
                     serde::de::Error::custom(format!("Invalid index '{}' in map for Vec field", k))
                 })?;
-                let parsed: T = serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                let parsed: T =
+                    deserialize_list_entry(idx, val).map_err(serde::de::Error::custom)?;
                 items.push((idx, parsed));
             }
             items.sort_by_key(|(idx, _)| *idx);
@@ -5861,6 +5893,35 @@ mod tests {
                 "should identify the vendor field for {invalid}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn list_entry_errors_name_the_entry_and_field() {
+        // Arrange: the second partner carries an invalid vendor ID, and a
+        // provider without a `name` carries one too.
+        let partners = "[[ec.partners]]\nname = \"Example SSP\"\nsource_domain = \"ssp.example.com\"\n\
+            [[ec.partners]]\nname = \"Example DSP\"\nsource_domain = \"dsp.example.com\"\ntcf_vendor_id = 0";
+        let providers = "[[ec.identity_providers]]\nid = \"example-ids\"\nkind = \"example\"\ntcf_vendor_id = 70000";
+
+        // Act
+        let partner_error =
+            Settings::from_toml(&format!("{}\n{partners}\n", crate_test_settings_str()))
+                .expect_err("should reject a zero partner vendor");
+        let provider_error =
+            Settings::from_toml(&format!("{}\n{providers}\n", crate_test_settings_str()))
+                .expect_err("should reject an out-of-range provider vendor");
+
+        // Assert
+        let partner_message = format!("{partner_error:?}");
+        assert!(
+            partner_message.contains("entry 1 (`Example DSP`): tcf_vendor_id: invalid value"),
+            "should name the partner entry and field: {partner_message}"
+        );
+        let provider_message = format!("{provider_error:?}");
+        assert!(
+            provider_message.contains("entry 0 (`example-ids`): tcf_vendor_id: invalid value"),
+            "should name the provider entry by id and the field: {provider_message}"
+        );
     }
 
     #[test]
