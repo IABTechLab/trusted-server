@@ -40,22 +40,25 @@ misclassify them.
 
 ## Access data path
 
-Fastly attaches one request clock, records phases, and stamps the headers-ready
-boundary after applying terminal response effects. Access sampling is uniform per
-response: one random draw is made before constructing the snapshot, using the
-configured `access_sample_rate`. Each selected response emits one row after its
-buffered response has been handed to the client transport or its stream has been
-finished. The row stores the same sample rate; joins to auction rows therefore
-represent only the sampled access population.
+Fastly attaches one request clock, records phases, and freezes it in the entry
+point's `finalize` step, after terminal response effects and before the response
+head commits. The freeze stamps headers-ready, appends `Server-Timing` when
+allowed, and samples the response: one random draw against the configured
+`access_sample_rate`, made before constructing the snapshot. `EdgeZero` then
+delivers the response. After a committed application body, the entry point
+completes the row from `EdgeZero`'s delivery report and queues it with the
+request's auction batches. The row stores the same sample rate; joins to auction
+rows therefore represent only the sampled access population.
 
 ```mermaid
 flowchart TB
-    A[Request clock and recorded phases] --> B[Terminal response effects]
-    B --> C[Headers-ready boundary and sampling]
+    A[Request clock and recorded phases] --> B[finalize: terminal response effects]
+    B --> C[Headers-ready, Server-Timing and sampling]
     C --> D[Capture selected response dimensions]
-    D --> E[Send or finish client response]
-    E --> F[Dispatch one access row]
-    F --> G[Fastly host continues ingest after callback return]
+    D --> E[EdgeZero delivers the response]
+    E --> F[Complete the row from the delivery report]
+    F --> G[Post-delivery: send auction batches, then the access row]
+    G --> H[After-response identity lookups]
 ```
 
 Auction-wait duration measures the actual collection interval after a provider or
@@ -65,27 +68,27 @@ to where collection runs. A measured wait under one millisecond is `0`, with its
 placement retained. Empty plans, routing-only or immediate outcomes with no network
 work, and failures before collection leave wait timing null with `none` placement.
 
-`auction_dispatched_ms` records provider dispatch only. Mediator-only collection
-can therefore have a wait, `auction_collected_ms` and commit offset while provider
-dispatch is null. A configured mediator alone is not launch evidence; a pending
-request or explicit started-request error is required. Instrumentation does not
-start new mediator requests on paths that otherwise return without dispatch.
+`auction_dispatched_ms` records bidder dispatch only: at least one bidder request
+left the edge when the bidder batch started. Mediator-only collection can
+therefore have a wait, `auction_collected_ms` and commit offset while bidder
+dispatch is null. A configured mediator alone is not launch evidence; the mediator
+request must have been sent, whether it answered or failed in transport. An
+immediate mediator result or a request that failed to launch is not network work.
+Instrumentation does not start new mediator requests on paths that otherwise
+return without dispatch.
 Page-bids browser diagnostics use the same measured wait, not R minus D. Browser
 wire fields retain the name `auctionResolvedMs`; the persisted access column is
 `auction_collected_ms` to describe the collection-return point accurately.
 
-Emission is best effort. Serialization, body-size, backend-registration and request
-start failures are logged without changing the delivered response. Like the auction
-sink, access telemetry starts `send_async` and drops the pending handle. Fastly's
-host continues transmission after the callback returns, so a reusable sandbox does
-not wait for the ingest reply. Dispatch preparation still costs work. Ingest is not
-included in `request_elapsed_ms`.
-
-Successful dispatch is not confirmed ingestion. Later transport/TLS failures,
-non-2xx responses and quarantined rows are unobserved by the emitter; there is no
-retry or durability guarantee. Check workspace ingestion and quarantine during
-rollout. The SDK lifetime contract was exercised with delayed local Viceroy backends,
-including sandbox reuse, not a production Tinybird deployment.
+Emission is best effort and uses the auction sink's post-delivery path. The access
+row is sent after the request's auction batches and before after-response identity
+lookups, as one Events API request with the same 2 s timeout, to the access
+datasource with the access token. The client already has its response; the send
+only extends the sandbox's work for this callback, and in a reusable sandbox it
+delays the next request by up to that timeout. Ingest is not included in
+`request_elapsed_ms`. A failed send or a non-2xx answer is logged once and not
+retried. Accepted requests are not confirmed ingestion: check workspace ingestion
+and quarantine during rollout.
 
 ## Access privacy boundary
 
@@ -102,29 +105,35 @@ contain:
 - Coarse route class and bounded route template, body mode, and template-cache
   state. Publisher paths collapse to `/`, `/other/*`, or an operator-allowlisted
   section such as `/news/*`; named routes retain parameter placeholders. Asset
-  routes report `<configured prefix>/*`; responses without route metadata report
-  `unknown`.
+  routes report `<configured prefix>/*`. A response without Trusted Server route
+  metadata, such as a handler error or an `EdgeZero` 404 or 405, reports class
+  `other` with the matched `EdgeZero` route pattern, or `unknown` when no route
+  matched.
 - App-build, filter, geo, KV, origin, template-cache, auction-wait, and stream
   durations, plus headers-ready and request-completion offsets and response bytes
   accepted by the transport. When origin dispatch overlaps other work, `origin_ms`
   measures only the remaining origin wait after overlap, not full origin latency.
   A template-cache hit skips the origin span. Unrecorded timings are null.
-- `delivery_result` is `complete`, `partial`, or `error`. It describes local body
-  handoff to the transport, not confirmed client receipt. `partial` means bytes
-  were accepted before a drive error, or transport finish failed; `error` means a
-  drive failed before any body byte was accepted. A status of 200 can accompany
-  either failure result.
+- `delivery_result` is `complete`, `partial`, or `error`, from `EdgeZero`'s
+  delivery report for the committed application body. It describes local body
+  handoff to the transport, not confirmed client receipt. `partial` means body
+  bytes went out before the delivery failed; `error` means it failed before any
+  body byte. A status of 200 can accompany either failure result. A response whose
+  head never committed emits no row.
 - Auction wait placement, dispatch/collection/commit offsets, and a random auction
   UUID. The UUID joins to `auction_events_raw.auction_id`, where coarse device
   class and browser family can also be present. Disabled auctions have no access
   UUID; active consent-denied observations retain their join key without launch
   milestones.
 
-`appbuild_ms` measures Fastly per-request setup, including config-store opening and,
-on cold requests, application construction. A warm sample can be non-null; this is
-not a cold-start flag. Axum builds its state at startup and records no per-request
-app-build phase. Adapter entry points start their clocks at different boundaries,
-so compare timings within one adapter rather than treating their T0 values as equal.
+`appbuild_ms` measures the Fastly callback's application initialization: the
+sandbox check on warm requests and, on cold requests, settings loading and
+application construction. A warm sample can be non-null; this is not a cold-start
+flag. Axum builds its state at startup and records no per-request app-build phase.
+Adapter clocks start at different boundaries: Fastly after its health and debug
+probes, before initialization; Axum in its timing middleware, after request
+sanitization. Compare timings within one adapter rather than treating their T0
+values as equal.
 
 Access rows contain no raw path, query string, IP address, User-Agent, cookie,
 EC ID, or creative content. Configuring a route section preserves that operator

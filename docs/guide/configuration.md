@@ -3992,11 +3992,6 @@ no effect there.
 server_timing_enabled = true
 ```
 
-::: tip The Axum dev server reads this flag once at startup
-The Axum dev server bakes `server_timing_enabled` into its service when it starts.
-Flipping the flag there requires a restart to take effect.
-:::
-
 ::: warning Client-visible latency disclosure
 The `Server-Timing` header is sent to every client on eligible responses,
 not only to operators: browsers expose the values to same-origin JavaScript
@@ -4069,11 +4064,10 @@ The example's Tinybird block is commented out; uncomment and configure it first.
 Keep `access_sample_rate` as a TOML float, such as `0.05` or `0.0`, since overlay
 coercion uses the existing leaf's type.
 
-A sampled request dispatches one access-telemetry row to `access_dataset` after
-client delivery. Fastly starts the host-owned request and drops its pending handle,
-without awaiting the ingest reply or retrying. Local serialization/setup/start
-failures are logged; later transport errors, non-2xx responses and ingestion
-acceptance are not observed. The row records the configured sample rate and has a
+A sampled request sends one access-telemetry row to `access_dataset` after
+client delivery, with the request's auction batches and the same 2 s timeout, and
+without retrying. Send failures and non-2xx answers are logged; ingestion
+acceptance is not observed. The row records the configured sample rate and has a
 30-day TTL. See [Telemetry](/guide/telemetry#access-data-path) for limits, the
 collection-time and delivery-result contracts, and privacy.
 

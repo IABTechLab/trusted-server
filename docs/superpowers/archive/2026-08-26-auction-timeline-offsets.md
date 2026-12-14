@@ -1,5 +1,11 @@
 # Auction Timeline Offsets Implementation Plan
 
+> **HISTORICAL RECORD — NOT THE CURRENT IMPLEMENTATION.** This document preserves the
+> design and plan history of the request-timing work in PR #1261. Its tasks, statuses and
+> adapter wiring predate the move onto EdgeZero-owned delivery and are not maintained. The
+> shipped contracts are in [the telemetry guide](../../guide/telemetry.md) and
+> [configuration](../../guide/configuration.md#observability-and-access-telemetry-configuration).
+
 > PR #1261 contract update: the persisted collection field is `auction_collected_ms`.
 > Internal Rust and browser `resolved` names remain unchanged. Collection wait uses
 > actual provider or mediator launch evidence, while provider dispatch stays null

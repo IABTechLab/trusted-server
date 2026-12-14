@@ -1,5 +1,11 @@
 # Request phase timing: Server-Timing subtimings and access telemetry
 
+> **HISTORICAL RECORD — NOT THE CURRENT IMPLEMENTATION.** This document preserves the
+> design and plan history of the request-timing work in PR #1261. Its tasks, statuses and
+> adapter wiring predate the move onto EdgeZero-owned delivery and are not maintained. The
+> shipped contracts are in [the telemetry guide](../../guide/telemetry.md) and
+> [configuration](../../guide/configuration.md#observability-and-access-telemetry-configuration).
+
 **Date:** 2026-08-24
 **Status:** Approved design, revised for review rounds 1 and 2, pending implementation
 plan.

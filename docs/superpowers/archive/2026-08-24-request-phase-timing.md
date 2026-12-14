@@ -1,5 +1,11 @@
 # Request Phase Timing Implementation Plan
 
+> **HISTORICAL RECORD — NOT THE CURRENT IMPLEMENTATION.** This document preserves the
+> design and plan history of the request-timing work in PR #1261. Its tasks, statuses and
+> adapter wiring predate the move onto EdgeZero-owned delivery and are not maintained. The
+> shipped contracts are in [the telemetry guide](../../guide/telemetry.md) and
+> [configuration](../../guide/configuration.md#observability-and-access-telemetry-configuration).
+
 > PR #1261 contract update: access v2 has 31 columns, including `delivery_result`
 > and `auction_collected_ms`. `ts_version` is the compiled TS build identifier.
 > Access ingestion is best-effort dispatch/drop, not a confirmed-ingest wait.
