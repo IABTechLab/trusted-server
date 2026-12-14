@@ -84,13 +84,15 @@ TOML file.
 **Error Message:**
 
 ```
-provider `pbs-main` endpoint must be an absolute HTTPS URL
+provider `pbs-main` endpoint must be absolute HTTPS, or plain HTTP to 127.0.0.1 or [::1] or to any host when allow_insecure_http is set, with a host and no credentials or fragment
 ```
 
 **Cause:** Malformed auction provider endpoint.
 
 **Solution:** Configure an absolute HTTPS endpoint with a host and no embedded
-credentials or fragment:
+credentials or fragment. Plain HTTP is accepted only for `127.0.0.1` and
+`[::1]`, which local test bidders use, or when that provider sets
+`allow_insecure_http = true` for an approved demo or test endpoint:
 
 ```toml
 # ❌ Wrong
@@ -105,6 +107,42 @@ protocol = "openrtb-2.6"
 profile = "prebid-server"
 endpoint = "https://prebid.example.com/openrtb2/auction"
 ```
+
+---
+
+### mTLS provider endpoint is not HTTPS
+
+**Error Message:**
+
+```
+provider `pbs-main` sets mtls but its endpoint is not https
+```
+
+**Cause:** A provider with `mtls = true` has a plain HTTP endpoint, through the
+loopback exception or `allow_insecure_http`. A client certificate can only be
+presented over TLS.
+
+**Solution:** Use the provider's `https` endpoint, or remove `mtls`. See
+[Provider mTLS](./auction-orchestration.md#provider-mtls).
+
+---
+
+### Adapter cannot present client certificates
+
+**Error Message:**
+
+```
+auction providers `pbs-main` set mtls, but the Axum adapter cannot present client certificates
+```
+
+**Cause:** A provider sets `mtls = true` and the target adapter is Axum,
+Cloudflare or Spin. Only the Fastly adapter presents client certificates. The
+adapter refuses to start with such a config, even with the auction disabled,
+and `ts config push` and `ts config diff` report it as `target` for those
+adapters.
+
+**Solution:** Remove `mtls` from those providers for this adapter, or deploy on
+Fastly.
 
 ---
 
@@ -168,24 +206,46 @@ TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
 
 ---
 
-### Backend not found
+### Provider request failed
 
 **Error Message:**
 
 ```
-Backend not found: prebid-server
+Planned provider 'pbs-main' request failed: ...
 ```
 
-**Cause:** Dynamic backend creation for a configured provider endpoint failed.
-Provider backends are derived from `[auction.providers.<id>]`; they are not
-manually named static Fastly backends.
+**Cause:** The bidder request did not complete: the connection or TLS
+handshake failed, the provider answered with a protocol error, Fastly could not
+register the provider's backend, or the Spin or Cloudflare adapter could not
+prepare the request. EdgeZero derives Fastly backends from the provider
+endpoint; they are not static Fastly backends. A registration or preparation
+failure records `launch_failed` for the provider, and other failures record
+`transport`. The report in this warning carries the outbound status and kind,
+such as `outbound failure: 502 Bad Gateway (response_too_large)`, never the
+error's message, and, when EdgeZero reports one, the provider
+failure detail (`outbound provider failure detail: ...`), which holds closed
+failure codes and no URL. For a provider with `mtls = true`, a client identity
+that EdgeZero refuses before sending, because an entry is missing or invalid or
+the origin is not in its hosts list, records `transport` and adds
+`outbound client identity auction-providers-<slot>: <reason>`, such as
+`private key is missing`; the reason names a store entry or the provider's
+origin, never certificate or key contents. A key that does not match the
+certificate fails later, as `launch_failed` if Fastly rejects the backend
+registration or `transport` if the handshake fails.
 
 **Solution:**
 
-- Verify the provider endpoint is canonical HTTPS and reachable from the edge
-- Check the provider ID and target-specific backend-name validation error
-- Check platform backend-count limits
-- Run `ts config validate`, then verify target-aware startup validation on the selected adapter
+- Verify the provider endpoint is HTTPS, reachable from the edge, and serves a
+  valid certificate under the selected adapter and platform's TLS policy;
+  `proxy.certificate_check` does not change that policy
+- For an `outbound client identity` reason, fix the entry it names; see
+  [Provider mTLS](./auction-orchestration.md#provider-mtls)
+- Read the outbound status and kind in the warning's report, and its
+  `outbound provider failure detail` line when it has one
+- On Fastly, check the service's dynamic backend use. Fastly allows 200
+  dynamic backends per service; the auction may use up to 160, and the
+  publisher origin, integrations, and other outbound sites share the rest
+- Run `ts config validate`, then restart the adapter and check its startup log
 
 ---
 
@@ -220,19 +280,34 @@ curl "https://edge.example.com/first-party/sign?url=https://external.com/pixel.g
 **Error Message:**
 
 ```
-Upstream request timeout after 1000ms
+Planned provider 'pbs-main' exhausted its response budget
+Planned provider 'pbs-main' exhausted its dispatched auction collection budget
 ```
 
-**Cause:** Upstream service (Prebid Server, Permutive, etc.) didn't respond in time
+Both lines log at `debug`, and the auction response reports the provider as
+timed out.
+
+**Cause:** An auction provider didn't answer in time:
+
+- `exhausted its response budget`: the provider's own `timeout_ms` passed
+  before it answered.
+- `exhausted its dispatched auction collection budget`: the auction deadline,
+  `[auction].timeout_ms` from auction start, passed before it answered.
 
 **Solution:**
 
-1. Increase the affected server provider timeout:
+1. Match the remedy to the log line:
+   - For `exhausted its response budget`, raise that provider's timeout:
 
-```toml
-[auction.providers.pbs-main]
-timeout_ms = 2000
-```
+     ```toml
+     [auction.providers.pbs-main]
+     timeout_ms = 2000
+     ```
+
+   - For `exhausted its dispatched auction collection budget`, raise
+     `[auction].timeout_ms` or check the bidder's latency. A provider timeout
+     longer than the auction timeout does not help, because the auction
+     deadline ends collection first.
 
 Browser `[integrations.prebid].timeout_ms` is independent and does not control
 Prebid Server transport.
@@ -243,7 +318,10 @@ Prebid Server transport.
 curl -w "%{time_total}\n" https://upstream-service.example.com
 ```
 
-3. Check Fastly backend timeout settings
+3. Integration proxies such as Permutive use fixed timeouts that settings do
+   not change: a 1 s connect timeout, and a 15 s total timeout for a buffered
+   call or 60 s for a streamed one. Fastly backends have no timeout settings
+   of their own to tune.
 
 ---
 
@@ -580,7 +658,6 @@ fastly profile create
 **Service validation errors:**
 
 - Check Fastly dashboard for validation messages
-- Verify all required backends are configured
 - Ensure KV/Config/Secret stores are linked
 
 ---
@@ -624,11 +701,8 @@ TSJS_PREBUILT_DIR="$PWD/crates/trusted-server-js/dist" cargo build-fastly
 ```
 
 `TSJS_PREBUILT_DIR` is checked the same way as a normal build: every expected
-bundle must be present and non-empty. Inventory-absent development builds keep
-unrelated non-bundle entries such as an external Prebid directory. Rust Cargo
-builds reject ANY presence of `TSJS_SKIP_BUILD`, including empty, `0` and `1`.
-Node development build/Vitest entry points preserve development behavior when
-`TRUSTED_SERVER__RELEASE_BUILD` is absent.
+bundle must be present and non-empty. Development builds ignore unrelated entries
+such as an external Prebid directory.
 
 ---
 
@@ -639,49 +713,27 @@ directory under Cargo's `OUT_DIR` and fails rather than embed an incomplete
 set. It never reads `crates/trusted-server-js/dist`, which only `npm run build`
 writes.
 
-| Error message contains                                           | Cause and fix                                                                                                                                                                                                                      |
-| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tsjs: npm not found on PATH`                                    | Node.js is not installed or not on `PATH`. Install Node.js, or set `TSJS_PREBUILT_DIR` as shown above.                                                                                                                             |
-| `tsjs: TSJS_PREBUILT_DIR must be an absolute path`               | Cargo runs build scripts from `crates/trusted-server-js`, so a relative path would resolve there. Pass an absolute path, for example `"$PWD/crates/trusted-server-js/dist"`.                                                       |
-| `tsjs: TSJS_SKIP_BUILD is no longer supported whenever present`  | Any present value, including empty, `0` or `1`, fails Rust Cargo builds. Unset it and use `TSJS_PREBUILT_DIR` instead.                                                                                                             |
-| `tsjs: node_modules is out of date with package-lock.json`       | Dependencies changed, for example after switching branches. Run `npm ci` in `crates/trusted-server-js/lib`. The check compares file times, so a checkout that rewrites an unchanged lockfile also triggers it; `npm ci` clears it. |
-| `tsjs: npm ci failed`                                            | `node_modules` was missing and the automatic install failed. Run `npm ci` in `crates/trusted-server-js/lib` to see the error.                                                                                                      |
-| `tsjs: invalid bundle set ... missing bundles` / `empty bundles` | The Node build or the `TSJS_PREBUILT_DIR` directory did not produce one `tsjs-<id>.js` per `core` and `lib/src/integrations/<id>/index.ts`.                                                                                        |
-| `tsjs: invalid bundle set ... unexpected bundles`                | `TSJS_PREBUILT_DIR` holds bundles from a different source tree. Rebuild it with `npm run build`.                                                                                                                                   |
+| Error message contains                                                                                       | Cause and fix                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tsjs: npm not found on PATH`                                                                                | Node.js is not installed or not on `PATH`. Install Node.js, or set `TSJS_PREBUILT_DIR` as shown above.                                                                                                                             |
+| `tsjs: TSJS_PREBUILT_DIR must be an absolute path`                                                           | Cargo runs build scripts from `crates/trusted-server-js`, so a relative path would resolve there. Pass an absolute path, for example `"$PWD/crates/trusted-server-js/dist"`.                                                       |
+| `tsjs: TSJS_SKIP_BUILD is no longer supported`                                                               | A development build set `TSJS_SKIP_BUILD=1` while asking Cargo to run npm. Unset it, or explicitly select a prebuilt directory for a development build.                                                                            |
+| `tsjs: node_modules is out of date with package-lock.json`                                                   | Dependencies changed, for example after switching branches. Run `npm ci` in `crates/trusted-server-js/lib`. The check compares file times, so a checkout that rewrites an unchanged lockfile also triggers it; `npm ci` clears it. |
+| `tsjs: npm ci failed`                                                                                        | `node_modules` was missing and the automatic install failed. Run `npm ci` in `crates/trusted-server-js/lib` to see the error.                                                                                                      |
+| `tsjs: invalid bundle set` or `tsjs: invalid prebuilt bundle set`, with `missing bundles` or `empty bundles` | The Node build or prebuilt directory did not produce one `tsjs-<id>.js` per expected module.                                                                                                                                       |
+| `tsjs: invalid prebuilt bundle set: unexpected bundles`                                                      | `TSJS_PREBUILT_DIR` holds bundles from a different source tree. Rebuild it with `npm run build`.                                                                                                                                   |
 
 When `TRUSTED_SERVER__RELEASE_BUILD=1`, the source must be a full lowercase
 40-character `TRUSTED_SERVER__GIT_VERSION`; missing/malformed source and other
-present release-control values fail without Git fallback. Ordinary release builds run npm and generate fresh private bundles; their release
-script refuses prebuilt overrides. An explicitly selected prebuilt release path
-requires both absolute `TSJS_PREBUILT_DIR` and
-`TRUSTED_SERVER__TSJS_PREBUILT_INVENTORY` paths and does not run npm.
+present release-control values fail without Git fallback. Release builds generate
+fresh private bundles. Unset `TSJS_PREBUILT_DIR` and `TSJS_SKIP_BUILD` when
+building a release.
 
 Canonical `x-ts-version` reports that full source commit, while the external
-release tag belongs to immutable release metadata. Development builds retain the
-override/tag/branch/short-commit display fallback. The header alone does not
-authenticate executable bytes; use [release verification](/guide/release-verification).
+release tag belongs to immutable release metadata. The header alone does not
+authenticate executable bytes. See [release verification](/guide/release-verification).
 
-| Error message contains                                                                       | Cause and fix                                                                                                                                                   |
-| -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tsjs: release builds require TSJS_PREBUILT_DIR` / `TRUSTED_SERVER__TSJS_PREBUILT_INVENTORY` | Supply both absolute paths from the checked producer output.                                                                                                    |
-| `tsjs: TRUSTED_SERVER__TSJS_PREBUILT_INVENTORY requires TSJS_PREBUILT_DIR`                   | An inventory cannot select bundles without a prebuilt directory.                                                                                                |
-| `tsjs: TRUSTED_SERVER__TSJS_PREBUILT_INVENTORY must be an absolute path`                     | Pass the absolute sibling inventory pathname.                                                                                                                   |
-| `tsjs: invalid inventory path`                                                               | Inventory must be outside the exact bundle directory and a regular single-link file.                                                                            |
-| `tsjs: invalid inventory` / `invalid prebuilt inventory inputs`                              | Fix source/module order, byte sizes/digests or unsafe entries. The checked path rejects bundle links, hard links, empty/extra entries and changed copied bytes. |
-
-Inventory-present development builds use the same strict checked path; the
-inventory validates its own source syntax/hash, while the development source
-display label is not compared with its commit. Strict checked-copy support is
-Linux/macOS; inventory-absent development follows the existing portable path.
-The exact raw inventory digest is exposed as
-`TRUSTED_SERVER__TSJS_INVENTORY_SHA256` for composition evidence.
-
-Set `TSJS_TEST=1` to run the TypeScript tests before the build; a failing test
-fails the build. Controlled JS preparation still pins esbuild 0.27.3 while the
-current lock selects 0.28.2. Its full collector fixture is visibly disabled, and
-`TRUSTED_SERVER__RELEASE_JS_TESTS=1` fails against the unsupported lock. Ordinary
-release builds and the Gate 1 Fastly A/B adapter do not use that observer. See the
-[compatibility gap](https://github.com/IABTechLab/trusted-server/blob/main/docs/superpowers/plans/binary-attestations-phase2-fastly-integration.md#controlled-js-observer-gap).
+Set `TSJS_TEST=1` to run the TypeScript tests before the build.
 
 ---
 
@@ -698,7 +750,7 @@ Warning: viceroy version mismatch
 **Solution:**
 
 ```bash
-cargo install viceroy --version 0.21.0 --locked --force
+cargo install viceroy --version 0.22.0 --locked --force
 ```
 
 ---
@@ -730,6 +782,9 @@ fastly log-tail
 ---
 
 ### Test Endpoints Locally
+
+The auction call below needs `[auction].enabled = true`. Otherwise
+`POST /auction` is turned off and answers `404`.
 
 ```bash
 # Start local server
@@ -789,15 +844,18 @@ If you encounter an error not listed here:
 
 ## Common HTTP Status Codes
 
-| Code    | Meaning         | Common Causes                    | Quick Fix            |
-| ------- | --------------- | -------------------------------- | -------------------- |
-| **400** | Bad Request     | Missing parameters, invalid JSON | Check request format |
-| **401** | Unauthorized    | Missing/invalid auth             | Check credentials    |
-| **403** | Forbidden       | Invalid token, disabled feature  | Verify token/config  |
-| **404** | Not Found       | Unknown endpoint                 | Check URL path       |
-| **500** | Internal Error  | Configuration error, bug         | Check logs           |
-| **502** | Bad Gateway     | Backend unavailable              | Verify backend       |
-| **504** | Gateway Timeout | Backend slow                     | Increase timeout     |
+| Code    | Meaning                         | Common Causes                                                                          | Quick Fix                                                                       |
+| ------- | ------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| **400** | Bad Request                     | Missing parameters, invalid JSON                                                       | Check request format                                                            |
+| **401** | Unauthorized                    | Missing/invalid auth                                                                   | Check credentials                                                               |
+| **403** | Forbidden                       | Invalid token, disabled feature                                                        | Verify token/config                                                             |
+| **404** | Not Found                       | Unknown endpoint, or the endpoint's switch is off (body `This endpoint is turned off`) | Check URL path; see [Route availability](./api-reference.md#route-availability) |
+| **408** | Request Timeout                 | Request body still unread 30 s after the request arrived                               | Check the client's upload                                                       |
+| **413** | Payload Too Large               | Body over the endpoint's cap, or a publisher upload over 16 MiB                        | Reduce the body size                                                            |
+| **414** | URI Too Long                    | Request target over 8192 bytes                                                         | Shorten the URL or query                                                        |
+| **431** | Request Header Fields Too Large | More than 100 header fields or 64 KiB of headers                                       | Trim headers and cookies                                                        |
+| **500** | Internal Error                  | Configuration error, bug                                                               | Check logs                                                                      |
+| **502** | Bad Gateway                     | Backend unavailable or timed out; Trusted Server has no 504                            | Verify the backend and its latency                                              |
 
 ---
 

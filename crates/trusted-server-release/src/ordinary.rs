@@ -88,7 +88,7 @@ pub(crate) fn compare(
         let size = u64::try_from(bytes.len())
             .map_err(|_| Report::new(ReleaseError::Document).attach("ordinary size overflow"))?;
         require_as(
-            ReleaseError::RebuildMismatch,
+            ReleaseError::RebuildIdentity,
             size > 0 && size <= Role::Executable.limit() && size == observed.facts.artifact.size,
             "ordinary executable changed after observation: size or byte bound rejected",
         )
@@ -99,7 +99,7 @@ pub(crate) fn compare(
         })?;
         let digest = hex::encode(Sha256::digest(bytes));
         require_as(
-            ReleaseError::RebuildMismatch,
+            ReleaseError::RebuildIdentity,
             digest == observed.facts.artifact.sha256,
             "ordinary executable changed after observation",
         )

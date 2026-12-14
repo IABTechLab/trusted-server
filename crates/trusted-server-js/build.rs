@@ -1,3 +1,5 @@
+// Build inputs are outside the serving runtime environment policy.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![allow(
     clippy::expect_used,
     clippy::panic,
@@ -10,11 +12,6 @@ mod bundle_set;
 #[allow(dead_code, reason = "only the shared release guard is needed here")]
 #[path = "../trusted-server-core/build_support/git_version.rs"]
 mod git_version;
-#[path = "build/inventory.rs"]
-mod inventory;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "build/prebuilt.rs"]
-mod prebuilt;
 #[path = "build/trace_sources.rs"]
 pub(crate) mod trace_sources;
 
@@ -31,18 +28,12 @@ use self::bundle_set::{bundle_file_name, check_bundle_set, expected_module_ids, 
 use self::trace_sources::trace_source_digest;
 
 const PREBUILT_DIR_VAR: &str = "TSJS_PREBUILT_DIR";
-const INVENTORY_VAR: &str = "TRUSTED_SERVER__TSJS_PREBUILT_INVENTORY";
 const RELEASE_VAR: &str = "TRUSTED_SERVER__RELEASE_BUILD";
 const SOURCE_VAR: &str = "TRUSTED_SERVER__GIT_VERSION";
 const SKIP_BUILD_VAR: &str = "TSJS_SKIP_BUILD";
 const TEST_VAR: &str = "TSJS_TEST";
 
-fn main() {
-    run_with_hook(|_, _| {});
-}
-
-/// Run the actual build script with a crate-private post-copy race fixture.
-pub(crate) fn run_with_hook(hook: impl FnMut(&Path, &Path)) {
+pub(crate) fn main() {
     // Cargo scans directories recursively, so these cover every TS source.
     // Every path must exist: a missing entry makes Cargo rerun this script on
     // every build, the opposite of the intent.
@@ -57,7 +48,6 @@ pub(crate) fn run_with_hook(hook: impl FnMut(&Path, &Path)) {
         "lib/trace-assets-manifest.json",
         "lib/trace-assets",
         "lib/build-prebid-external.mjs",
-        "lib/release-composition.mjs",
         "lib/vitest.config.ts",
         "lib/package.json",
         "lib/package-lock.json",
@@ -68,7 +58,6 @@ pub(crate) fn run_with_hook(hook: impl FnMut(&Path, &Path)) {
     }
     for var in [
         PREBUILT_DIR_VAR,
-        INVENTORY_VAR,
         SKIP_BUILD_VAR,
         TEST_VAR,
         RELEASE_VAR,
@@ -77,40 +66,20 @@ pub(crate) fn run_with_hook(hook: impl FnMut(&Path, &Path)) {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
-    assert!(
-        env::var_os(SKIP_BUILD_VAR).is_none(),
-        "tsjs: {SKIP_BUILD_VAR} is no longer supported whenever present; run `npm run build` \
-         in crates/trusted-server-js/lib and set {PREBUILT_DIR_VAR} to embed prebuilt bundles \
-         instead"
-    );
     let source = env::var_os(SOURCE_VAR);
     let release =
         git_version::release_source(env::var_os(RELEASE_VAR).as_deref(), source.as_deref())
             .unwrap_or_else(|error| panic!("tsjs: {error}"));
     let prebuilt_dir = env::var_os(PREBUILT_DIR_VAR).map(PathBuf::from);
-    let inventory_path = env::var_os(INVENTORY_VAR).map(PathBuf::from);
-    // Ordinary releases build fresh private bundles. Selecting prebuilt release
-    // inputs instead requires the complete checked pair, never a loose folder.
-    if release.is_some() && (prebuilt_dir.is_some() || inventory_path.is_some()) {
+    if release.is_some() {
         assert!(
-            prebuilt_dir.is_some(),
-            "tsjs: release builds require {PREBUILT_DIR_VAR}"
+            prebuilt_dir.is_none(),
+            "tsjs: release builds require fresh bundles; {PREBUILT_DIR_VAR} is forbidden"
         );
         assert!(
-            inventory_path.is_some(),
-            "tsjs: release builds require {INVENTORY_VAR}"
+            env::var_os(SKIP_BUILD_VAR).is_none(),
+            "tsjs: {SKIP_BUILD_VAR} is forbidden in release builds"
         );
-    }
-    assert!(
-        inventory_path.is_none() || prebuilt_dir.is_some(),
-        "tsjs: {INVENTORY_VAR} requires {PREBUILT_DIR_VAR}"
-    );
-    if let Some(path) = &inventory_path {
-        assert!(
-            path.is_absolute(),
-            "tsjs: {INVENTORY_VAR} must be an absolute path"
-        );
-        println!("cargo:rerun-if-changed={}", path.display());
     }
 
     let crate_dir = PathBuf::from(
@@ -137,41 +106,7 @@ pub(crate) fn run_with_hook(hook: impl FnMut(&Path, &Path)) {
             "tsjs: Using prebuilt bundles from {}",
             prebuilt_dir.display()
         );
-        if let Some(path) = inventory_path {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                prebuilt::inventory_outside(&prebuilt_dir, &path).unwrap_or_else(|error| {
-                    panic!("tsjs: invalid inventory path {}: {error}", path.display())
-                });
-                let inventory = inventory::read_inventory(&path, &expected, release.as_deref())
-                    .unwrap_or_else(|error| {
-                        panic!("tsjs: invalid inventory {}: {error}", path.display())
-                    });
-                prebuilt::copy_checked(
-                    &expected,
-                    &prebuilt_dir,
-                    &bundle_dir,
-                    &inventory.inventory,
-                    hook,
-                )
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "tsjs: invalid prebuilt inventory inputs in {}: {error}",
-                        prebuilt_dir.display()
-                    )
-                });
-                // Cargo JSON build-script messages expose the prepared input
-                // identity to the later release evidence collector.
-                println!(
-                    "cargo:rustc-env=TRUSTED_SERVER__TSJS_INVENTORY_SHA256={}",
-                    inventory.raw_sha256
-                );
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            panic!("tsjs: checked prebuilt copying requires a supported Linux or macOS build host");
-        } else {
-            copy_prebuilt(&expected, &prebuilt_dir, &bundle_dir);
-        }
+        copy_prebuilt(&expected, &prebuilt_dir, &bundle_dir);
     } else {
         build_bundles(&ts_dir, &bundle_dir);
         move_rebuilt_trace(&bundle_dir, &trace_dir);
@@ -217,6 +152,11 @@ fn build_bundles(ts_dir: &Path, bundle_dir: &Path) {
         ts_dir.with_file_name("dist").display()
     );
 
+    assert!(
+        !env::var(SKIP_BUILD_VAR).is_ok_and(|value| value == "1"),
+        "tsjs: {SKIP_BUILD_VAR} is no longer supported because it embedded whatever \
+         dist/ held. {how_to_prebuild}"
+    );
     assert!(
         ts_dir.join("package.json").is_file(),
         "tsjs: {} not found. {how_to_prebuild}",

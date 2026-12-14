@@ -55,6 +55,19 @@ fn reviewed_fastly_async_io_imports_are_recorded() {
 }
 
 #[test]
+fn fastly_abi_initialization_import_is_accepted() {
+    let bytes = wasm_module(&[("fastly_abi", "init")]);
+
+    let facts = inspect_wasm(&bytes).expect("should accept the Fastly SDK initialization import");
+
+    assert_eq!(
+        facts.import_modules(),
+        ["fastly_abi"],
+        "should record the exact SDK initialization module"
+    );
+}
+
+#[test]
 fn import_free_module_is_accepted() {
     let facts = inspect_wasm(&wasm_module(&[])).expect("should accept an empty module");
 
@@ -75,7 +88,7 @@ fn unknown_import_module_is_rejected() {
         "FASTLY_ASYNC_IO",
         "fastly_async_io/v1",
         "fastly_backend",
-        "fastly_abi",
+        "fastly_abi_extra",
     ] {
         let bytes = wasm_module(&[("wasi_snapshot_preview1", "fd_write"), (module, "call")]);
 
@@ -89,7 +102,7 @@ fn unknown_import_module_is_rejected() {
 
 #[test]
 fn non_function_import_is_rejected() {
-    for module in ["fastly_log", "fastly_async_io"] {
+    for module in ["fastly_log", "fastly_async_io", "fastly_abi"] {
         let mut bytes = b"\0asm\x01\0\0\0".to_vec();
         let mut body = vec![1];
         for name in [module, "memory"] {

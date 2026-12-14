@@ -171,7 +171,7 @@ pub(super) fn check(
         (&equality.reproduction, &right[PACKAGE]),
     ] {
         require_as(
-            ReleaseError::RebuildMismatch,
+            ReleaseError::RebuildIdentity,
             observed.facts.package.size == bytes.len() as u64
                 && observed.facts.package.sha256 == hex::encode(Sha256::digest(bytes)),
             "ordinary deployment package changed after observation",

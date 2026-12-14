@@ -48,8 +48,13 @@ runs:
       uses: actions/setup-node@v4
       with:
         node-version: ${{ steps.node-version.outputs.node-version }}
-        cache: npm
-        cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+    # The only npm restore in integration jobs, browser jobs included; a second
+    # restore of the same key would download the archive again.
+    - name: Restore npm cache
+      uses: ./.github/actions/npm-cache
+      with:
+        lockfile: crates/trusted-server-js/lib/package-lock.json
 
     - name: Retrieve Viceroy version
       id: viceroy-version
@@ -62,17 +67,19 @@ runs:
       uses: ./.github/actions/setup-rust
       with:
         target: wasm32-wasip1
-        # Restore the axum job's main cache: it builds the same axum debug and
-        # Fastly release WASM artifacts. Restore only: test-axum owns this key,
-        # and rust-cache never replaces an exact-match key, so a partial cache
-        # saved by a workflow_dispatch run on main would stick.
-        cache-key: cargo-axum
+        # Restore the shared rust-native main cache that test-axum saves: it
+        # holds the same axum debug and Fastly release WASM artifacts. Restore
+        # only: rust-cache never replaces an exact-match key, so a partial
+        # cache saved by a workflow_dispatch run on main would stick.
+        cache-key: rust-native
         save-cache: "false"
 
-    - name: Cache Viceroy binary
+    # Restore-only: this action runs on PRs, which must not save caches. The
+    # binary is saved by main-branch runs under the same key.
+    - name: Restore Viceroy binary
       if: ${{ inputs.install-viceroy == 'true' }}
       id: cache-viceroy
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: ~/.cargo/bin/viceroy
         key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}
@@ -91,7 +98,6 @@ runs:
         TRUSTED_SERVER__EC__PASSPHRASE: integration-test-ec-secret-padded-32
         TRUSTED_SERVER__EC__PARTNERS: >-
           [{"name":"Integration Test Partner","source_domain":"inttest.example.com","bidstream_enabled":true,"api_token":"integration-test-token-alpha-32-bytes-ok"},{"name":"Integration Test Partner 2","source_domain":"inttest2.example.com","bidstream_enabled":true,"api_token":"integration-test-token-bravo-32-bytes-ok"}]
-        TRUSTED_SERVER__PROXY__CERTIFICATE_CHECK: "false"
       run: cargo build --package trusted-server-adapter-fastly --release --target wasm32-wasip1
 
     - name: Build Axum native binary
@@ -101,7 +107,6 @@ runs:
         TRUSTED_SERVER__PUBLISHER__ORIGIN_URL: http://127.0.0.1:${{ inputs.origin-port }}
         TRUSTED_SERVER__PUBLISHER__PROXY_SECRET: integration-test-proxy-secret
         TRUSTED_SERVER__EC__PASSPHRASE: integration-test-ec-secret-padded-32
-        TRUSTED_SERVER__PROXY__CERTIFICATE_CHECK: "false"
       run: cargo build -p trusted-server-adapter-axum
 
     - name: Build WordPress test container
@@ -132,5 +137,4 @@ runs:
         TRUSTED_SERVER__PUBLISHER__ORIGIN_URL: http://127.0.0.1:${{ inputs.origin-port }}
         TRUSTED_SERVER__PUBLISHER__PROXY_SECRET: integration-test-proxy-secret
         TRUSTED_SERVER__EC__PASSPHRASE: integration-test-ec-secret-padded-32
-        TRUSTED_SERVER__PROXY__CERTIFICATE_CHECK: "false"
       run: bash crates/trusted-server-adapter-cloudflare/build.sh

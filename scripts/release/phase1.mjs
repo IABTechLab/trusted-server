@@ -14,41 +14,6 @@ import {
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-/** Retains CI-only acquisition failure facts without environment or error text. */
-export function unavailableOrdinaryDiagnostic(directory) {
-  const facts = Object.fromEntries(
-    [
-      'canonical_artifact_id',
-      'canonical_observation_artifact_id',
-      'canonical_sha256',
-      'canonical_size',
-      'canonical_window',
-      'first_difference_offset',
-      'reproduction_artifact_id',
-      'reproduction_observation_artifact_id',
-      'reproduction_sha256',
-      'reproduction_size',
-      'reproduction_window',
-    ].map((key) => [key, 'unavailable'])
-  )
-  const bytes =
-    JSON.stringify({
-      code: 'transfer_unavailable',
-      facts,
-      kind: 'ordinary-comparison-diagnostic',
-      outcome: 'unavailable',
-      stage: 'transfer',
-      version: 1,
-    }) + '\n'
-  if (Buffer.byteLength(bytes) > 4096)
-    throw Error('Ordinary diagnostic exceeds cap')
-  mkdirSync(directory, { mode: 0o700 })
-  writeFileSync(join(directory, 'ordinary-comparison-diagnostic.json'), bytes, {
-    flag: 'wx',
-    mode: 0o600,
-  })
-}
-
 /** Waits before retrying an idempotent ordinary read. */
 const ordinaryRetryDelays = [1_000, 3_000]
 
@@ -584,7 +549,7 @@ export function mergeSboms(cargo, npm, binary, name) {
         {
           name: 'trusted-server:coverage',
           value:
-            'Selected Cargo packages plus the installed npm build tree used for this release build. Conservative inventory: components may be removed by linking, tree-shaking or minification. External Prebid is not bundled; its installed package is a build-tree entry only. The inventory does not record dependency relationships. Native C/assembly, system libraries, Rust standard library and compiler runtimes are not completely inventoried. Complete composition is Phase 2.',
+            'Selected Cargo packages plus the installed npm build tree used for this release build. Conservative inventory: components may be removed by linking, tree-shaking or minification. External Prebid is not bundled; its installed package is a build-tree entry only. The inventory does not record dependency relationships. Native C/assembly, system libraries, Rust standard library and compiler runtimes are not completely inventoried. This dependency inventory does not provide complete composition evidence.',
         },
       ],
     },
@@ -695,8 +660,6 @@ if (
     }
   } else if (command === 'smoke' && args.length === 2) {
     await smokeRelease(...args)
-  } else if (command === 'ordinary-diagnostic' && args.length === 1) {
-    unavailableOrdinaryDiagnostic(args[0])
   } else if (command === 'ordinary-fetch' && args.length === 3) {
     const [producer, input, archives] = args
     await acquireOrdinaryTransfers({
@@ -742,7 +705,7 @@ if (
     writeFileSync(file, JSON.stringify(document, null, 2) + '\n')
   } else {
     throw new Error(
-      'Expected check <binary...>, merge <cargo> <npm> <binary> <output>, or validate-spdx <spdx> <binary> <merged-cdx>'
+      'Expected check <binary...>, smoke <binary> <target>, merge <cargo> <npm> <binary> <output>, validate-spdx <spdx> <binary> <merged-cdx>, or ordinary-fetch <tool> <inputs> <archives>'
     )
   }
 }

@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use error_stack::Report;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 use super::transfer::Checked;
 use super::{Observation, require, root};
@@ -61,19 +60,7 @@ pub(super) fn companion(
     checked: &Checked,
     directory: &Path,
 ) -> Result<PathBuf, Report<ReleaseError>> {
-    let value = checked.receipt();
-    let (binary, spdx, package) = checked.inputs();
-    require(
-        value["outcome"] == "matched"
-            && value["release_qualification"] == false
-            && value["canonical_sha256"] == hex::encode(Sha256::digest(binary))
-            && value["canonical"]["size"].as_u64() == Some(binary.len() as u64)
-            && value["canonical"]["spdx_sha256"] == hex::encode(Sha256::digest(spdx))
-            && value["package"]["canonical_sha256"] == hex::encode(Sha256::digest(package))
-            && value["package"]["size"].as_u64() == Some(package.len() as u64),
-        "ordinary retained canonical inputs changed before companion handoff",
-    )?;
-    persist(directory, COMPANION, &value, Role::Companion)
+    persist(directory, COMPANION, &checked.receipt(), Role::Companion)
 }
 
 /// Retains the unpublished ordinary observation under its fixed transfer name.

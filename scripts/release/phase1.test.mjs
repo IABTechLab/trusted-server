@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { gzipSync, gunzipSync } from 'node:zlib'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { completeSpdx, checkReleaseFormat } from './phase1.mjs'
 import { test } from 'node:test'
@@ -14,7 +13,6 @@ import {
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as fs from 'node:fs'
-import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import {
@@ -706,7 +704,7 @@ test('merges independent inventories without colliding references', () => {
     output.metadata.properties.find(
       (entry) => entry.name === 'trusted-server:coverage'
     )?.value ?? '',
-    /Complete composition is Phase 2\./,
+    /does not provide complete composition evidence\./,
     'should carry the conservative coverage statement'
   )
 })
@@ -840,10 +838,7 @@ test('signing job shell refuses symlinked, extra, empty and changed inputs', () 
         GITHUB_RUN_ID: '17',
         GITHUB_RUN_ATTEMPT: '2',
         GITHUB_OUTPUT: join(root, 'github-output'),
-        // The step checks the pinned Node; pin whichever node PATH selects.
-        NODE_VERSION: execFileSync('node', ['--version'], { encoding: 'utf8' })
-          .trim()
-          .slice(1),
+
       }
       const run = (script, extra = {}) =>
         spawnSync('bash', ['-c', script], {
@@ -901,14 +896,7 @@ const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
 test('isolated signing accepts only bound 4/2 input sets and retains exact provenance subjects', () => {
   const workflow = readFileSync('.github/workflows/release-build.yml', 'utf8')
-  const match = workflow.match(
-    /          \/\/ BEGIN SIGNING INPUTS\n([\s\S]*?)          \/\/ END SIGNING INPUTS/
-  )
-  assert.ok(match, 'should exercise the actual inline signer validation')
-  const script = match[1]
-    .split('\n')
-    .map((line) => line.slice(10))
-    .join('\n')
+  const script = runBlock(workflow, 'Validate signing inputs and retain their digests')
   const canonical = (value) =>
     Array.isArray(value)
       ? value.map(canonical)
@@ -934,6 +922,8 @@ test('isolated signing accepts only bound 4/2 input sets and retains exact prove
           'binary',
           'spdx',
           'duplicate-key',
+          'multiple-documents',
+          'decimal-version',
           'earlier-attempt',
           'zero-attempt',
           'version',
@@ -1073,6 +1063,8 @@ test('isolated signing accepts only bound 4/2 input sets and retains exact prove
           let text =
             JSON.stringify(mode === 'unsorted' ? receipt : canonical(receipt)) +
             '\n'
+          if (mode === 'multiple-documents') text += text
+          if (mode === 'decimal-version') text = text.replace('"version":1', '"version":1.0')
           if (mode === 'duplicate-key') {
             assert.ok(text.startsWith('{'))
             text = '{"version":0,' + text.slice(1)
@@ -1102,35 +1094,18 @@ test('isolated signing accepts only bound 4/2 input sets and retains exact prove
             )
         } else if (mode === 'extra')
           writeFileSync(join(root, 'release-assets', 'unexpected'), 'extra')
-        const local = (path) => join(root, path)
-        const context = {
-          Buffer,
-          process: {
-            env: {
-              ASSET: mode === 'unknown-asset' ? 'ts-example-unknown' : asset,
-              SOURCE_COMMIT:
-                mode === 'bad-source' ? 'A'.repeat(40) : 'a'.repeat(40),
-              GITHUB_RUN_ID: mode === 'bad-run' ? '017' : '17',
-              GITHUB_RUN_ATTEMPT: mode === 'bad-attempt' ? '2x' : '2',
-              GITHUB_OUTPUT: 'outputs',
-            },
+        const result = spawnSync('bash', ['-c', script], {
+          cwd: root,
+          env: {
+            PATH: process.env.PATH,
+            ASSET: mode === 'unknown-asset' ? 'ts-example-unknown' : asset,
+            SOURCE_COMMIT: mode === 'bad-source' ? 'A'.repeat(40) : 'a'.repeat(40),
+            GITHUB_RUN_ID: mode === 'bad-run' ? '017' : '17',
+            GITHUB_RUN_ATTEMPT: mode === 'bad-attempt' ? '2x' : '2',
+            GITHUB_OUTPUT: 'outputs',
           },
-          require(name) {
-            if (name === 'node:crypto') return { createHash }
-            if (name === 'node:fs')
-              return {
-                readdirSync: (path) => fs.readdirSync(local(path)),
-                lstatSync: (path) => fs.lstatSync(local(path)),
-                readFileSync: (path) => fs.readFileSync(local(path)),
-                writeFileSync: (path, ...args) =>
-                  fs.writeFileSync(local(path), ...args),
-                appendFileSync: (path, ...args) =>
-                  fs.appendFileSync(local(path), ...args),
-              }
-            throw Error(`Unexpected signing module: ${name}`)
-          },
-        }
-        const execute = () => vm.runInNewContext(script, context)
+          encoding: 'utf8',
+        })
         if (mode !== 'success' && mode !== 'earlier-attempt') {
           // These modes must stop at their own guard, not a later check.
           const reason = {
@@ -1142,7 +1117,8 @@ test('isolated signing accepts only bound 4/2 input sets and retains exact prove
             'oversized-companion': /Invalid signing input/,
             'oversized-spdx': /Invalid signing input/,
           }[mode]
-          assert.throws(execute, reason, `${asset}: ${mode}`)
+          assert.equal(result.status, 1, `${asset}: ${mode}: ${result.stderr}`)
+          if (reason) assert.match(result.stderr, reason)
           assert.equal(
             fs.existsSync(join(root, 'inputs.sha256')),
             false,
@@ -1150,7 +1126,7 @@ test('isolated signing accepts only bound 4/2 input sets and retains exact prove
           )
           continue
         }
-        execute()
+        assert.equal(result.status, 0, `${asset}: ${mode}: ${result.stderr}`)
         const files = [
           asset,
           `${asset}.spdx.json`,
@@ -1996,7 +1972,7 @@ test('acquires the locked workspace graph before offline SBOM resolution', () =>
     'should acquire before offline generation'
   )
   // The Fastly ordinary capture reads the locked graph this step writes.
-  const metadata = script.match(/^ {4}ORDINARY_METADATA="([^"]+)" \\$/m)?.[1]
+  const metadata = script.match(/^ {4}--arg metadata "([^"]+)" --arg rustflags/m)?.[1]
   assert.ok(metadata, 'should pass the metadata file to the ordinary capture')
   assert.ok(
     script.slice(acquisition).split('\n')[0].endsWith(` > "${metadata}"`),
@@ -2404,19 +2380,6 @@ test('workflows build, sign and publish exactly the release assets and restrict 
     names,
     'should sign precisely the cohort'
   )
-  const allowed = sign.match(/const names = (\[[^;]+\]);/)[1]
-  assert.deepEqual(
-    Array.from(vm.runInNewContext(allowed)).sort(),
-    names,
-    'should validate the same exact input cohort'
-  )
-  assert.deepEqual(
-    JSON.parse(readFileSync('scripts/release/release-cohort.json', 'utf8'))
-      .artifacts.map((artifact) => artifact.name)
-      .sort(),
-    names,
-    'should keep the closed cohort selection on the published binaries'
-  )
   for (const prefix of ['release-', 'signed-'])
     assert.deepEqual(
       [
@@ -2524,7 +2487,7 @@ test('ordinary Fastly gate binds dedicated A and B uploads before isolated signi
     build.indexOf('ordinary-rustflags') < build.indexOf('npm --prefix'),
     'should seal arguments before dependency preparation and compilation'
   )
-  assert.match(build, /rustflags: env\.ORDINARY_RUSTFLAGS/)
+  assert.match(build, /rustflags: \$rustflags/)
   const workflow = readFileSync('.github/workflows/release-build.yml', 'utf8')
   const caller = readFileSync('.github/workflows/release.yml', 'utf8')
   const job = (name) =>
@@ -2572,7 +2535,8 @@ test('ordinary Fastly gate binds dedicated A and B uploads before isolated signi
     comparison,
     /- name: Upload the real Fastly rebuild check\n {8}if: steps\.comparison\.outcome == 'success'\n/
   )
-  assert.match(comparison, /if ! env -i/)
+  assert.match(comparison, /if ! env -i[\s\S]*?ordinary-compare[\s\S]*?; then[\s\S]*?exit 1\n +fi/)
+  assert.match(comparison, /name: fastly-rebuild-check[\s\S]*?if-no-files-found: error/)
   assert.doesNotMatch(
     comparison,
     /(?:test -[ef]|existsSync).*rebuild-check\.json/
@@ -2642,7 +2606,7 @@ test('canonical Fastly route verifies the pinned tool offline without credential
   for (const command of [
     'fastly compute pack --wasm-binary ./trusted-server-fastly.wasm',
     'fastly compute validate --package ./pkg/example-app.tar.gz',
-    'tar -tzf ./pkg/example-app.tar.gz',
+    'timeout 15 tar -tvzf ./pkg/example-app.tar.gz',
     'cmp trusted-server-fastly.wasm packaged.wasm',
     'cmp fastly.toml packaged.toml',
     'inspect-fastly-package',
@@ -2654,78 +2618,6 @@ test('canonical Fastly route verifies the pinned tool offline without credential
   assert.doesNotMatch(
     canonical.split('    steps:')[0],
     /write|id-token|attestations:/
-  )
-})
-
-test('Fastly route diagnostics preserve literal directory headers and reject malformed size fields', () => {
-  const workflow = readFileSync(
-    'scripts/release/validate-fastly-package.sh',
-    'utf8'
-  )
-  const match = workflow.match(
-    /timeout 15 "\$6" --input-type=commonjs <<'HEADERS'\n([\s\S]*?)HEADERS/
-  )
-  assert.ok(match, 'should inspect the actual bounded diagnostic program')
-  const script = match[1]
-  const bytes = Buffer.alloc(3 * 512)
-  for (const [index, path] of ['example-app', 'example-app/bin'].entries()) {
-    const header = bytes.subarray(index * 512, (index + 1) * 512)
-    header.write(path)
-    header.write('00000000000\0', 124)
-    header[156] = 53
-  }
-  const records = []
-  let compressed = gzipSync(bytes)
-  const context = {
-    console: {
-      log: (label, data) => {
-        assert.equal(label, 'Fastly raw TAR header:')
-        records.push(JSON.parse(data))
-      },
-    },
-    require(name) {
-      if (name === 'node:fs')
-        return {
-          lstatSync: () => ({ isFile: () => true, size: compressed.length }),
-          readFileSync: () => compressed,
-        }
-      if (name === 'node:zlib') return { gunzipSync }
-      throw Error(`Unexpected diagnostic module: ${name}`)
-    },
-  }
-  vm.runInNewContext(script, { ...context })
-  assert.deepEqual(
-    records,
-    ['example-app', 'example-app/bin'].map((path) => ({
-      path,
-      type: '5',
-      size: 0,
-      prefix: '',
-      link: '',
-      nonzero_padding: false,
-    }))
-  )
-  bytes[64] = 1
-  compressed = gzipSync(bytes)
-  vm.runInNewContext(script, { ...context })
-  assert.equal(
-    records.at(-2).nonzero_padding,
-    true,
-    'should expose hidden nonzero name padding'
-  )
-  bytes[64] = 0
-  bytes.write('invalid-size', 124)
-  compressed = gzipSync(bytes)
-  assert.throws(
-    () => vm.runInNewContext(script, { ...context }),
-    /Unsupported diagnostic size encoding/
-  )
-  assert.ok(
-    workflow.indexOf('Fastly raw TAR header:') <
-      workflow.indexOf(
-        'timeout 30 "$2" inspect-fastly-package --package-dir ./pkg'
-      ),
-    'should log literal headers before the unchanged strict inspector'
   )
 })
 
@@ -3259,33 +3151,10 @@ test('build checks refuse a tagged commit that is on no branch', () => {
       )
   }
 })
-test('signing step refuses a Node other than the pinned version before validating', () => {
+test('isolated signer runs fixed shell without checking out release sources', () => {
   const workflow = readFileSync('.github/workflows/release-build.yml', 'utf8')
-  const step = 'Validate signing inputs and retain their digests'
-  assert.match(
-    workflow.split(`- name: ${step}`)[1],
-    /\n {10}NODE_VERSION: \$\{\{ needs\.checks\.outputs\.node \}\}\n/,
-    'should compare against the Node version the checks job pinned'
-  )
-  for (const [installed, status] of [
-    ['v24.20.0', 0],
-    ['v20.20.2', 1],
-  ]) {
-    const result = runStep(
-      workflow,
-      step,
-      {
-        node: `if [ "$1" = --version ]; then echo ${installed}; else cat >/dev/null; echo validated; fi`,
-      },
-      { NODE_VERSION: '24.20.0' }
-    )
-    assert.equal(result.status, status, `${installed}: ${result.stderr}`)
-    assert.equal(
-      result.stdout.includes('validated'),
-      status === 0,
-      `${installed}: should validate signing inputs only on the pinned Node`
-    )
-  }
+  const signer = workflow.split('\n  sign:')[1]
+  assert.doesNotMatch(signer, /actions\/(setup-node|checkout)@/)
 })
 
 test('publisher step refuses a Node other than the pinned version before publishing', () => {

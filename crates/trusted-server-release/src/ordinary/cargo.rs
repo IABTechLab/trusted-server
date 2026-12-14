@@ -15,7 +15,6 @@ pub(crate) const REMAPPED_CHECKOUT: &str = "/trusted-server";
 pub(crate) const REMAPPED_CARGO_HOME: &str = "/cargo-home";
 /// Fixed build-output prefix in the final wasm.
 pub(crate) const REMAPPED_TARGET: &str = "/cargo-target";
-const EXECUTION_MOUNT_PREFIX: &str = "/boundary/";
 const MAX_FORBIDDEN: usize = 64;
 const MAX_PREFIX_BYTES: usize = 4096;
 fn recipe_error(detail: impl std::fmt::Display) -> Report<ReleaseError> {
@@ -106,7 +105,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 ///
 /// # Errors
 ///
-/// Rejects invalid prefix bounds or a matching physical/container path.
+/// Rejects invalid prefix bounds or a matching physical path.
 pub(crate) fn reject_execution_prefixes(
     bytes: &[u8],
     forbidden: &[&str],
@@ -114,7 +113,7 @@ pub(crate) fn reject_execution_prefixes(
     if forbidden.len() > MAX_FORBIDDEN {
         return Err(recipe_error("too many forbidden prefixes for one scan"));
     }
-    for prefix in forbidden.iter().copied().chain([EXECUTION_MOUNT_PREFIX]) {
+    for prefix in forbidden {
         if prefix.is_empty() || prefix.len() > MAX_PREFIX_BYTES {
             return Err(recipe_error("forbidden prefix is empty or too long"));
         }
