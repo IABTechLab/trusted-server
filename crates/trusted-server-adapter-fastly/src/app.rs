@@ -4379,11 +4379,14 @@ mod tests {
     fn unreachable_origin_answers_502_without_writing_identity() {
         // Arrange: the other identity tests get a normal origin response; this
         // one covers the origin-unreachable path on purpose.
-        let mut fixture = identity_fixture(false);
+        // Mirroring is on and the row holds a stored UID, so a successful
+        // navigation would set the mirror cookie.
+        let mut fixture = mirrored_page_identity_fixture(Duration::ZERO);
         fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        let origin_url = format!("{}/article", fixture.state.settings.publisher.origin_url);
         fixture.client.respond_to(
             Method::GET,
-            &format!("{}/article", fixture.state.settings.publisher.origin_url),
+            &origin_url,
             ScriptedReply::error(super::EdgeError::bad_gateway("example connection failure")),
         );
         fixture.client.respond_to(
@@ -4392,7 +4395,15 @@ mod tests {
             ScriptedReply::status(StatusCode::OK).body("p-1"),
         );
         let ec_id = format!("{}.pg0004", "a".repeat(64));
-        seed_live_row(&fixture.graph, &ec_id);
+        let mut entry = trusted_server_core::ec::kv_types::KvEntry::tombstone(
+            trusted_server_core::ec::current_timestamp(),
+        );
+        entry.consent.ok = true;
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            trusted_server_core::ec::kv_types::KvPartnerId::single("stored-uid"),
+        );
+        block_on(fixture.graph.create(&ec_id, &entry)).expect("should seed the row");
 
         // Act
         let (response, _, _) = finalized_response(
@@ -4407,9 +4418,21 @@ mod tests {
             "should answer 502 when the origin is unreachable"
         );
         assert_eq!(
-            owned_uid(&fixture, &ec_id),
-            None,
-            "should write no provider UID without an eligible document"
+            fixture
+                .client
+                .requests()
+                .iter()
+                .filter(
+                    |request| request.method == Method::GET && request.uri == origin_url.as_str()
+                )
+                .count(),
+            1,
+            "should send the navigation to the scripted failing origin"
+        );
+        assert_eq!(
+            owned_uid(&fixture, &ec_id).as_deref(),
+            Some("stored-uid"),
+            "should keep the stored UID without an eligible document"
         );
         assert_eq!(
             mirror_set_cookie(&response),
@@ -4920,6 +4943,16 @@ mod tests {
             stored.as_deref(),
             Some("id5-example-uid"),
             "should write the ID5 UID in the write that creates the record"
+        );
+        assert_eq!(
+            fixture
+                .client
+                .requests()
+                .iter()
+                .filter(|request| request.method == Method::POST && request.uri == ID5_LOOKUP_URL)
+                .count(),
+            1,
+            "should send exactly one lookup to ID5"
         );
         let decoded = decoded_mirror(&response)
             .expect("should set the mirror cookie on the same navigation response");
