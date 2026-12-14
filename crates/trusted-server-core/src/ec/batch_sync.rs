@@ -1485,9 +1485,11 @@ mod tests {
             ));
             kv.create(ec_id, &entry).await.expect("should create row");
         }
-        let body = format!(
-            r#"{{"mappings":[{{"ec_id":"{refused_id}","partner_uid":"one","timestamp":1}},{{"ec_id":"{granted_id}","partner_uid":"two","timestamp":2}}]}}"#
-        );
+        let body = serde_json::json!({"mappings": [
+            {"ec_id": refused_id, "partner_uid": "one", "timestamp": 1},
+            {"ec_id": granted_id, "partner_uid": "two", "timestamp": 2},
+        ]})
+        .to_string();
 
         // Act
         let response = handle_batch_sync_with_writer(
@@ -1535,8 +1537,10 @@ mod tests {
         };
         let writer = MockWriter::new(vec![Ok(UpsertResult::VendorConsentDenied)]);
         let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let body =
-            format!(r#"{{"mappings":[{{"ec_id":"{ec_id}","partner_uid":"one","timestamp":1}}]}}"#);
+        let body = serde_json::json!({"mappings": [
+            {"ec_id": ec_id, "partner_uid": "one", "timestamp": 1},
+        ]})
+        .to_string();
 
         let response = handle_batch_sync_with_writer(
             &writer,

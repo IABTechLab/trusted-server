@@ -2565,6 +2565,25 @@ mod tests {
     }
 
     #[test]
+    fn stored_gpp_only_consent_that_does_not_decode_denies_nothing() {
+        // A row that stored only a GPP string that no longer decodes has no
+        // governing section to read, so nothing marks it as TCF governed.
+        // Failing closed here would refuse every vendor for readers whose
+        // US GPP string fails to decode.
+        let vendor = std::num::NonZeroU16::new(7).expect("should be nonzero");
+
+        assert!(
+            !stored_consent_denies_any_vendor(
+                None,
+                Some("not-a-gpp-string"),
+                &[vendor],
+                &ConsentConfig::default()
+            ),
+            "should not gate a GPP-only row whose string does not decode"
+        );
+    }
+
+    #[test]
     fn stored_consent_that_no_longer_decodes_denies_every_vendor() {
         let vendor = std::num::NonZeroU16::new(7).expect("should be nonzero");
 
