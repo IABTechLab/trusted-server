@@ -3084,8 +3084,8 @@ async fn operational_probes_bypass_auth_and_response_overrides() {
 mod proxy_disclosure_parity {
     use edgezero_core::outbound::OutboundCachePolicy;
     use http::{StatusCode, header};
-    use trusted_server_core::http_util::compute_encrypted_sha256_token;
     use trusted_server_core::proxy_policy::ProxyIdentityEndpoint;
+    use trusted_server_core::signed_url::sign;
     use trusted_server_core::test_support::scripted_client::RecordedRequest;
 
     use super::*;
@@ -3171,12 +3171,12 @@ mod proxy_disclosure_parity {
     }
 
     fn signed(settings: &Settings, target: &str) -> String {
-        let token = compute_encrypted_sha256_token(settings, target);
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("tsurl", target)
-            .append_pair("tstoken", &token)
-            .finish();
-        format!("https://test-publisher.example.com/first-party/proxy?{query}")
+        sign(
+            settings,
+            "https://test-publisher.example.com/first-party/proxy",
+            target,
+            &[],
+        )
     }
 
     fn routers(
@@ -3334,7 +3334,7 @@ mod proxy_disclosure_parity {
                     "{adapter} should classify the later hop"
                 );
             }
-            for href in [signed(&settings, "https://cdn.example.com/loop"), "https://test-publisher.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com&token=invalid".to_owned()] {
+            for href in [signed(&settings, "https://cdn.example.com/loop"), "https://test-publisher.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2F&token=invalid".to_owned()] {
                 let request = request_builder().uri(href).body(edgezero_core::body::Body::empty()).expect("should build terminal request");
                 let response = RouterService::oneshot(&router, request).await.expect("should finalize proxy error");
                 assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{adapter} should reject terminal redirects and bad signatures");

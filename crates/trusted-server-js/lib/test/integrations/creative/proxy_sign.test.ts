@@ -68,7 +68,7 @@ describe('creative/proxy_sign.ts', () => {
 
   it('posts to /first-party/sign and returns signed href', async () => {
     const signed =
-      'https://ads.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example%2Fasset.js&tstoken=tok&tsexp=1';
+      'https://ads.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example%2Fasset.js&tsexp=1&tstoken=tok';
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({ href: signed }),

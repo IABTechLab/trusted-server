@@ -1,6 +1,5 @@
 use crate::http_util::{
-    RequestInfo, body_as_reader, compute_encrypted_sha256_token, ct_str_eq,
-    endpoint_turned_off_response, read_request_body,
+    RequestInfo, body_as_reader, endpoint_turned_off_response, read_request_body,
 };
 use core::net::{IpAddr, Ipv4Addr};
 use edgezero_core::body::Body as EdgeBody;
@@ -45,6 +44,7 @@ use crate::proxy_query::{location_path_allows_identity, rewrite_ec_query};
 use crate::response_privacy::enforce_terminal_private_cache_privacy;
 use crate::s3_sigv4::{self, S3Credentials};
 use crate::settings::{AssetOriginAuth, OriginQueryPolicy, ProxyAssetRoute, Settings};
+use crate::signed_url::{self, SignedTarget};
 use crate::streaming_processor::{Compression, PipelineConfig, StreamProcessor, StreamingPipeline};
 
 /// Chunk size used for streaming content through the rewrite pipeline.
@@ -1683,8 +1683,7 @@ pub async fn handle_first_party_proxy(
     }
 
     // Parse, reconstruct, and validate the signed target URL
-    let SignedTarget { target_url, .. } =
-        reconstruct_and_validate_signed_target(settings, &req.uri().to_string())?;
+    let SignedTarget { target_url, .. } = signed_url::verify(settings, &req.uri().to_string())?;
 
     proxy_request_with_mode(
         settings,
@@ -1754,7 +1753,7 @@ pub async fn handle_first_party_click(
         target_url: full_for_token,
         had_params,
         ..
-    } = reconstruct_and_validate_signed_target(settings, &req.uri().to_string())?;
+    } = signed_url::verify(settings, &req.uri().to_string())?;
 
     let ec_id = match get_ec_id(&req) {
         Ok(id) => id,
@@ -2089,24 +2088,17 @@ pub async fn handle_first_party_proxy_rebuild(
     // Validate the tstoken on the original click URL before applying any changes.
     // Without this, an attacker could submit an unsigned tsclick and mint valid
     // click redirects to arbitrary URLs.
-    reconstruct_and_validate_signed_target(settings, c_url.as_str())?;
+    let SignedTarget { tsurl, pairs, .. } = signed_url::verify(settings, c_url.as_str())?;
 
-    // Extract tsurl and original params (exclude tstoken if present)
-    let mut tsurl: Option<String> = None;
+    // Security invariant: insert the signed pairs in forward order so the last
+    // value of a key wins. The signer appends its own `tsexp` after the
+    // target's pairs, so a target-owned `tsexp` that precedes it is overwritten
+    // and a rebuild can never extend the expiry. A first-wins insert (such as
+    // `entry().or_insert()`) would let an earlier target `tsexp` replace it.
     let mut orig: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for (k, v) in c_url.query_pairs() {
-        let key = k.as_ref();
-        if key == "tsurl" {
-            tsurl = Some(v.into_owned());
-        } else if key != "tstoken" {
-            orig.insert(key.to_string(), v.into_owned());
-        }
+    for (key, value) in pairs {
+        orig.insert(key, value);
     }
-    let tsurl = tsurl.ok_or_else(|| {
-        Report::new(TrustedServerError::Proxy {
-            message: "missing tsurl".to_string(),
-        })
-    })?;
 
     // Do not apply `proxy.allowed_domains` to the click target here. That setting
     // governs server-side proxy *fetch* redirect-chain SSRF, not advertiser click
@@ -2114,7 +2106,7 @@ pub async fn handle_first_party_proxy_rebuild(
     // target without consulting it. Applying it only during rebuild would reject
     // signed targets that normal click redirects still allow, a cross-adapter
     // regression. The original signed click URL (including `tsurl`) is already
-    // validated above via `reconstruct_and_validate_signed_target`, and `tsurl`
+    // validated above via `signed_url::verify`, and `tsurl`
     // is a reserved signing parameter callers cannot alter, so the redirect host
     // is fixed by the validated original.
 
@@ -2156,29 +2148,17 @@ pub async fn handle_first_party_proxy_rebuild(
         }
     }
 
-    // Compute token over tsurl + updated params
-    let full_for_token = if orig.is_empty() {
-        tsurl.clone()
-    } else {
-        let mut s = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in &orig {
-            s.append_pair(k, v);
-        }
-        format!("{}?{}", tsurl, s.finish())
-    };
-    let token = compute_encrypted_sha256_token(settings, &full_for_token);
-
-    // Build final href
-    let mut qs = url::form_urlencoded::Serializer::new(String::new());
-    qs.append_pair("tsurl", &tsurl);
-    for (k, v) in &orig {
-        qs.append_pair(k, v);
-    }
-    qs.append_pair("tstoken", &token);
+    // Re-sign tsurl + updated params, in BTreeMap order.
+    let signed_pairs: Vec<(String, String)> = orig
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     let public_origin = settings.publisher.effective_public_origin();
-    let href = first_party_url(
-        &public_origin,
-        &format!("/first-party/click?{}", qs.finish()),
+    let href = signed_url::sign(
+        settings,
+        &first_party_url(&public_origin, "/first-party/click"),
+        &tsurl,
+        &signed_pairs,
     );
 
     // Compute diagnostics: added and removed
@@ -2234,13 +2214,6 @@ pub async fn handle_first_party_proxy_rebuild(
     }
 }
 
-// Shared: reconstruct and validate a signed target URL using tsurl + params + tstoken
-#[derive(Debug)]
-struct SignedTarget {
-    target_url: String,
-    had_params: bool,
-}
-
 /// Placeholder authority used to parse origin-form request targets.
 ///
 /// Only the path and query of the parsed value are ever read, so the authority
@@ -2259,7 +2232,7 @@ const REQUEST_TARGET_BASE: &str = "https://request.invalid";
 /// # Errors
 ///
 /// Returns [`TrustedServerError::Proxy`] when the target parses as neither form.
-fn parse_request_target(req_url: &str) -> Result<url::Url, Report<TrustedServerError>> {
+pub(crate) fn parse_request_target(req_url: &str) -> Result<url::Url, Report<TrustedServerError>> {
     match url::Url::parse(req_url) {
         Ok(url) => Ok(url),
         Err(url::ParseError::RelativeUrlWithoutBase) => url::Url::parse(REQUEST_TARGET_BASE)
@@ -2272,103 +2245,6 @@ fn parse_request_target(req_url: &str) -> Result<url::Url, Report<TrustedServerE
         })
         .attach(error.to_string())),
     }
-}
-
-/// Validate a `/first-party/proxy|click` request and reconstruct the clear target URL.
-///
-/// The first-party URL encodes the clear target in `tsurl=...` along with any
-/// original query params and a deterministic `tstoken` signature. This helper:
-///
-/// 1. Parses the incoming request URL and extracts `tsurl`, `tstoken`, and the
-///    remaining query parameters in their original order.
-/// 2. Rebuilds the clear-text URL (`target_url`) using the preserved parameter order
-///    so signature validation matches what the creative signed.
-/// 3. Verifies `tstoken` using the publisher secret. A mismatch yields
-///    `TrustedServerError::Proxy`.
-/// 4. Validates optional `tsexp` expirations to prevent replay of old signatures.
-/// 5. Returns the reconstructed target URL and a flag indicating whether the
-///    original clear URL had query params.
-fn reconstruct_and_validate_signed_target(
-    settings: &Settings,
-    req_url: &str,
-) -> Result<SignedTarget, Report<TrustedServerError>> {
-    let parsed = parse_request_target(req_url)?;
-
-    // Extract tsurl and tstoken while preserving original param order for others
-    let mut tsurl: Option<String> = None;
-    let mut sig: Option<String> = None;
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    let mut had_params = false;
-    let mut tsexp: Option<String> = None;
-    for (k, v) in parsed.query_pairs() {
-        let key = k.as_ref();
-        let value = v.into_owned();
-        if key == "tsurl" {
-            tsurl = Some(value);
-            continue;
-        }
-        if key == "tstoken" {
-            sig = Some(value);
-            continue;
-        }
-        if key == "tsexp" {
-            tsexp = Some(value.clone());
-            ser.append_pair(key, &value);
-            continue;
-        }
-        ser.append_pair(key, &value);
-        had_params = true;
-    }
-
-    let tsurl = tsurl.ok_or_else(|| {
-        Report::new(TrustedServerError::Proxy {
-            message: "missing tsurl parameter".to_string(),
-        })
-    })?;
-    let sig = sig.ok_or_else(|| {
-        Report::new(TrustedServerError::Proxy {
-            message: "missing tstoken parameter".to_string(),
-        })
-    })?;
-
-    let finished = ser.finish();
-    let full_for_token = if finished.is_empty() {
-        tsurl.clone()
-    } else {
-        format!("{}?{}", tsurl, finished)
-    };
-
-    let expected = compute_encrypted_sha256_token(settings, &full_for_token);
-    // Constant-time comparison to prevent timing side-channel attacks on the token.
-    // Length is not secret (always 43 bytes for base64url-encoded SHA-256),
-    // but we check explicitly to document the invariant.
-    if !ct_str_eq(&expected, &sig) {
-        return Err(Report::new(TrustedServerError::Forbidden {
-            message: "invalid tstoken".to_string(),
-        }));
-    }
-
-    if let Some(exp_str) = tsexp {
-        let exp = exp_str.parse::<u64>().map_err(|_| {
-            Report::new(TrustedServerError::Proxy {
-                message: "invalid tsexp".to_string(),
-            })
-        })?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_else(|_| Duration::from_secs(0))
-            .as_secs();
-        if exp < now {
-            return Err(Report::new(TrustedServerError::Proxy {
-                message: "expired tsexp".to_string(),
-            }));
-        }
-    }
-
-    Ok(SignedTarget {
-        target_url: full_for_token,
-        had_params,
-    })
 }
 
 #[cfg(test)]
@@ -2386,7 +2262,6 @@ mod tests {
         handle_asset_proxy_request, handle_first_party_click, handle_first_party_proxy,
         handle_first_party_proxy_rebuild, handle_first_party_proxy_sign, is_host_allowed,
         is_host_permitted, is_proxy_host_permitted, proxy_request, rebuild_response_with_body,
-        reconstruct_and_validate_signed_target,
     };
     use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
     use crate::consent::ConsentContext;
@@ -2411,6 +2286,7 @@ mod tests {
         ImageOptimizerCropOffsetsConfig, ImageOptimizerProfileSet, ImageOptimizerSettings,
         OriginQueryPolicy, ProxyAssetRoute, S3SigV4AuthConfig, Settings, UnknownProfilePolicy,
     };
+    use crate::signed_url::{self, sign, sign_str_pairs};
     use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::logging::{LogCapture, RecordCapture};
     use crate::test_support::scripted_client::{
@@ -3736,18 +3612,15 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_else(|_| Duration::from_secs(0))
             .as_secs();
-        let canonical = format!("{}?tsexp={}", tsurl, expired);
-        let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &canonical);
-        let tsurl_encoded =
-            url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>();
-        let url = format!(
-            "https://edge.example/first-party/proxy?tsurl={}&tsexp={}&tstoken={}",
-            tsurl_encoded, expired, sig
+        let url = sign_str_pairs(
+            &settings,
+            "https://edge.example/first-party/proxy",
+            tsurl,
+            &[("tsexp", &expired.to_string())],
         );
 
         let err: Report<TrustedServerError> =
-            reconstruct_and_validate_signed_target(&settings, &url)
-                .expect_err("expected expiration failure");
+            signed_url::verify(&settings, &url).expect_err("expected expiration failure");
         assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
     }
 
@@ -3765,8 +3638,7 @@ mod tests {
         );
 
         let err: Report<TrustedServerError> =
-            reconstruct_and_validate_signed_target(&settings, &url)
-                .expect_err("should reject tampered token");
+            signed_url::verify(&settings, &url).expect_err("should reject tampered token");
         assert_eq!(
             err.current_context().status_code(),
             StatusCode::FORBIDDEN,
@@ -3792,16 +3664,14 @@ mod tests {
         futures::executor::block_on(async {
             let settings = create_test_settings();
             let tsurl = "https://cdn.example/a.png";
-            let params = "foo=1&bar=2";
-            let full = format!("{}?{}", tsurl, params);
-            let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full);
+            let full = format!("{tsurl}?foo=1&bar=2");
             let req = build_http_request(
                 Method::GET,
-                format!(
-                    "https://edge.example/first-party/click?tsurl={}&{}&tstoken={}",
-                    url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                    params,
-                    sig
+                sign_str_pairs(
+                    &settings,
+                    "https://edge.example/first-party/click",
+                    tsurl,
+                    &[("foo", "1"), ("bar", "2")],
                 ),
             );
             let resp =
@@ -3822,17 +3692,13 @@ mod tests {
     fn click_appends_ec_id_when_present() {
         futures::executor::block_on(async {
             let settings = create_test_settings();
-            let tsurl = "https://cdn.example/a.png";
-            let params = "foo=1";
-            let full = format!("{}?{}", tsurl, params);
-            let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full);
             let mut req = build_http_request(
                 Method::GET,
-                format!(
-                    "https://edge.example/first-party/click?tsurl={}&{}&tstoken={}",
-                    url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                    params,
-                    sig
+                sign_str_pairs(
+                    &settings,
+                    "https://edge.example/first-party/click",
+                    "https://cdn.example/a.png",
+                    &[("foo", "1")],
                 ),
             );
             req.headers_mut().insert(
@@ -4090,15 +3956,7 @@ mod tests {
         futures::executor::block_on(async {
             let settings = create_test_settings();
             // Build a properly signed click URL — rebuild validates tstoken before mutating.
-            let tsurl = "https://cdn.example/landing.html";
-            let full_for_token = format!("{}?x=1", tsurl);
-            let token =
-                crate::http_util::compute_encrypted_sha256_token(&settings, &full_for_token);
-            let tsclick = format!(
-                "/first-party/click?tsurl={}&x=1&tstoken={}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                token,
-            );
+            let tsclick = signed_click_target(&settings);
             let body = serde_json::json!({
                 "tsclick": tsclick,
                 "add": {"y": "2"},
@@ -4135,11 +3993,11 @@ mod tests {
             let mut settings = create_test_settings();
             settings.publisher.public_origin =
                 Some("https://ads.publisher.example:8443".to_string());
-            let tsurl = "https://advertiser.example.com/landing";
-            let token = crate::http_util::compute_encrypted_sha256_token(&settings, tsurl);
-            let legacy = format!(
-                "/first-party/click?tsurl={}&tstoken={token}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>()
+            let legacy = sign(
+                &settings,
+                "/first-party/click",
+                "https://advertiser.example.com/landing",
+                &[],
             );
 
             for tsclick in [
@@ -4231,13 +4089,11 @@ mod tests {
 
     // Build a signed `/first-party/click` target with one extra param.
     fn signed_click_target(settings: &crate::settings::Settings) -> String {
-        let tsurl = "https://cdn.example/landing.html";
-        let full_for_token = format!("{}?x=1", tsurl);
-        let token = crate::http_util::compute_encrypted_sha256_token(settings, &full_for_token);
-        format!(
-            "/first-party/click?tsurl={}&x=1&tstoken={}",
-            url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-            token,
+        sign_str_pairs(
+            settings,
+            "/first-party/click",
+            "https://cdn.example/landing.html",
+            &[("x", "1")],
         )
     }
 
@@ -4376,11 +4232,11 @@ mod tests {
             let mut settings = create_test_settings();
             settings.auction.rewrite_creatives = false;
             settings.auction.rewrite_clicks = None;
-            let tsurl = "https://cdn.example/pixel.png";
-            let token = crate::http_util::compute_encrypted_sha256_token(&settings, tsurl);
-            let signed_proxy = format!(
-                "https://edge.example/first-party/proxy?tsurl={}&tstoken={token}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
+            let signed_proxy = sign(
+                &settings,
+                "https://edge.example/first-party/proxy",
+                "https://cdn.example/pixel.png",
+                &[],
             );
             let signed_rebuild = format!(
                 "https://edge.example/first-party/proxy-rebuild?tsclick={}",
@@ -4641,12 +4497,11 @@ mod tests {
         // must validate rather than fail as a relative URL.
         futures::executor::block_on(async {
             let settings = create_test_settings();
-            let tsurl = "https://cdn.example/pixel.png";
-            let token = crate::http_util::compute_encrypted_sha256_token(&settings, tsurl);
-            let uri = format!(
-                "/first-party/proxy?tsurl={}&tstoken={}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                token,
+            let uri = sign(
+                &settings,
+                "/first-party/proxy",
+                "https://cdn.example/pixel.png",
+                &[],
             );
             let req = HttpRequest::builder()
                 .method(Method::GET)
@@ -4677,15 +4532,7 @@ mod tests {
         // query and answer with the 302 recovery redirect.
         futures::executor::block_on(async {
             let settings = create_test_settings();
-            let tsurl = "https://cdn.example/landing.html";
-            let full_for_token = format!("{}?x=1", tsurl);
-            let token =
-                crate::http_util::compute_encrypted_sha256_token(&settings, &full_for_token);
-            let tsclick = format!(
-                "/first-party/click?tsurl={}&x=1&tstoken={}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                token,
-            );
+            let tsclick = signed_click_target(&settings);
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             query.append_pair("tsclick", &tsclick);
             query.append_pair("add", "{\"y\":\"2\"}");
@@ -4855,13 +4702,11 @@ mod tests {
             + 3600)
             .to_string();
         // Token is computed over tsurl + params in order, including tsexp.
-        let full_for_token = format!("{tsurl}?x=1&tsexp={tsexp}");
-        let token = crate::http_util::compute_encrypted_sha256_token(settings, &full_for_token);
-        let tsclick = format!(
-            "/first-party/click?tsurl={}&x=1&tsexp={}&tstoken={}",
-            url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-            tsexp,
-            token,
+        let tsclick = sign_str_pairs(
+            settings,
+            "/first-party/click",
+            tsurl,
+            &[("x", "1"), ("tsexp", &tsexp)],
         );
         (tsclick, tsexp)
     }
@@ -4921,6 +4766,122 @@ mod tests {
         });
     }
 
+    // POST a JSON rebuild request and return the rebuilt `href`.
+    async fn rebuild_href(settings: &Settings, body: serde_json::Value) -> String {
+        let req =
+            build_http_post_json_request("https://edge.example/first-party/proxy-rebuild", &body);
+        let resp = handle_first_party_proxy_rebuild(settings, &noop_services(), req)
+            .await
+            .expect("should rebuild a valid click");
+        let json: serde_json::Value =
+            serde_json::from_str(&response_body_string(resp)).expect("should return JSON");
+        json["href"]
+            .as_str()
+            .expect("should return href")
+            .to_owned()
+    }
+
+    #[test]
+    fn handler_signing_paths_produce_urls_that_verify() {
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+
+            let body = serde_json::json!({ "url": "https://cdn.example/asset.js?c=3&b=2" });
+            let req = build_http_post_json_request("https://edge.example/first-party/sign", &body);
+            let resp = handle_first_party_proxy_sign(&settings, &noop_services(), req)
+                .await
+                .expect("sign ok");
+            let json: serde_json::Value =
+                serde_json::from_str(&response_body_string(resp)).expect("should return JSON");
+            let href = json["href"].as_str().expect("should return href");
+            let signed = signed_url::verify(&settings, href).expect("sign output should verify");
+            assert_eq!(signed.tsurl, "https://cdn.example/asset.js");
+            assert_eq!(
+                signed.pairs.last().map(|(key, _)| key.as_str()),
+                Some("tsexp"),
+                "should append the signer's expiry last"
+            );
+
+            let rebuilt = rebuild_href(
+                &settings,
+                serde_json::json!({
+                    "tsclick": signed_click_target(&settings),
+                    "add": {"y": "2"},
+                }),
+            )
+            .await;
+            let signed = signed_url::verify(&settings, &rebuilt).expect("rebuild should verify");
+            assert_eq!(
+                signed.target_url,
+                "https://cdn.example/landing.html?x=1&y=2"
+            );
+        });
+    }
+
+    #[test]
+    fn proxy_rebuild_keeps_the_signer_tsexp_over_an_earlier_target_tsexp() {
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let signer_expiry = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("should compute unix time")
+                .as_secs()
+                + 30)
+                .to_string();
+            let tsclick = sign_str_pairs(
+                &settings,
+                "/first-party/click",
+                "https://cdn.example/landing.html",
+                &[("tsexp", "9999999999"), ("tsexp", &signer_expiry)],
+            );
+
+            let rebuilt = rebuild_href(
+                &settings,
+                serde_json::json!({ "tsclick": tsclick, "add": {"y": "2"} }),
+            )
+            .await;
+
+            let signed = signed_url::verify(&settings, &rebuilt).expect("rebuild should verify");
+            let expiries: Vec<&str> = signed
+                .pairs
+                .iter()
+                .filter(|(key, _)| key == "tsexp")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(
+                expiries,
+                [signer_expiry.as_str()],
+                "rebuild must keep the signer's (last) tsexp and never extend it"
+            );
+        });
+    }
+
+    #[test]
+    fn proxy_rebuild_keeps_target_owned_tsurl_and_tstoken_pairs() {
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let tsclick = creative::build_click_url(
+                &settings,
+                "https://advertiser.example/land?tsurl=x&a=1&tstoken=y",
+                "",
+            );
+            signed_url::verify(&settings, &tsclick).expect("click should verify");
+
+            let rebuilt = rebuild_href(
+                &settings,
+                serde_json::json!({ "tsclick": tsclick, "add": {"b": "2"} }),
+            )
+            .await;
+
+            let signed = signed_url::verify(&settings, &rebuilt).expect("rebuild should verify");
+            assert_eq!(signed.tsurl, "https://advertiser.example/land");
+            assert_eq!(
+                signed.target_url, "https://advertiser.example/land?a=1&b=2&tstoken=y&tsurl=x",
+                "should re-sign the target's own keys as middle pairs in BTreeMap order"
+            );
+        });
+    }
+
     // --- Additional tests covering helper + edge cases ---
 
     // Helper to compute canonical full clear URL (normalized query serialization)
@@ -4953,8 +4914,7 @@ mod tests {
             clear,
             &settings.publisher.effective_public_origin(),
         );
-        let st = reconstruct_and_validate_signed_target(&settings, &first_party)
-            .expect("reconstruct ok");
+        let st = signed_url::verify(&settings, &first_party).expect("reconstruct ok");
         assert!(st.had_params);
         assert_eq!(st.target_url, canonical_clear_url(clear));
     }
@@ -4968,8 +4928,7 @@ mod tests {
             clear,
             &settings.publisher.effective_public_origin(),
         );
-        let st = reconstruct_and_validate_signed_target(&settings, &first_party)
-            .expect("reconstruct ok");
+        let st = signed_url::verify(&settings, &first_party).expect("reconstruct ok");
         assert!(!st.had_params);
         assert_eq!(st.target_url, clear);
     }
@@ -4991,7 +4950,31 @@ mod tests {
                     .await
                     .expect_err("expected error");
             assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
+            assert!(
+                err.to_string().contains("non-canonical tsurl"),
+                "should reject the signed layout before the fetch: {err:?}"
+            );
         });
+    }
+
+    #[test]
+    fn proxy_request_refuses_unsupported_scheme() {
+        let upstream = ScriptedHttpClient::forbidding();
+        let services = build_services_with_outbound_client(&upstream, &TestClock::new());
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://edge.example/first-party/proxy");
+        let config =
+            ProxyRequestConfig::new("ftp://cdn.example/file.gif").without_forward_headers();
+
+        let err = futures::executor::block_on(proxy_request(&settings, req, config, &services))
+            .expect_err("should refuse an unsupported scheme before fetching");
+
+        assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
+        assert!(
+            err.to_string().contains("unsupported scheme"),
+            "should name the scheme refusal: {err:?}"
+        );
+        upstream.assert_no_requests();
     }
 
     #[test]
@@ -4999,14 +4982,11 @@ mod tests {
         futures::executor::block_on(async {
             let settings = create_test_settings();
             // Intentionally malformed target (host missing) but signed consistently
-            let tsurl = "https://"; // invalid URL
-            // Manually construct first-party URL matching creative's format
-            let full_for_token = tsurl.to_string();
-            let sig = crate::http_util::compute_encrypted_sha256_token(&settings, &full_for_token);
-            let url = format!(
-                "https://edge.example/first-party/proxy?tsurl={}&tstoken={}",
-                url::form_urlencoded::byte_serialize(tsurl.as_bytes()).collect::<String>(),
-                sig
+            let url = sign(
+                &settings,
+                "https://edge.example/first-party/proxy",
+                "https://",
+                &[],
             );
             let req = build_http_request(Method::GET, &url);
             let err: Report<TrustedServerError> =
@@ -5014,6 +4994,10 @@ mod tests {
                     .await
                     .expect_err("expected error");
             assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
+            assert!(
+                err.to_string().contains("non-canonical tsurl"),
+                "should reject the hostless tsurl before the fetch: {err:?}"
+            );
         });
     }
 
@@ -8248,17 +8232,15 @@ mod tests {
     #[test]
     fn proxy_initial_target_blocked_by_allowlist() {
         futures::executor::block_on(async {
-            use crate::http_util::compute_encrypted_sha256_token;
-
             let mut settings = create_test_settings();
             settings.proxy.allowed_domains = vec!["allowed.com".to_string()];
 
             let target = "https://blocked.com/pixel.gif";
-            let token = compute_encrypted_sha256_token(&settings, target);
-            let url = format!(
-                "https://edge.example/first-party/proxy?tsurl={}&tstoken={}",
-                urlencoding::encode(target),
-                token,
+            let url = sign(
+                &settings,
+                "https://edge.example/first-party/proxy",
+                target,
+                &[],
             );
             let req = build_http_request(Method::GET, url);
             let services = crate::platform::test_support::noop_services();
