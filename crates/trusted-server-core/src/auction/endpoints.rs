@@ -2490,7 +2490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auction_body_floor_reaches_pbs_and_aps_and_drops_a_lower_winner() {
+    async fn auction_body_floor_reaches_pbs_and_aps_and_keeps_a_lower_winner() {
         let (response, provider_bodies) =
             run_floored_auction(&json!({"bidfloor": 1.0, "bidfloorcur": "USD"})).await;
 
@@ -2509,10 +2509,13 @@ mod tests {
                 "should send imp.bidfloorcur to {endpoint}"
             );
         }
+        // Prebid.js enforces `/auction` floors on the bids it gets back, using
+        // each bid's own size, deal status and the publisher's enforcement
+        // settings, so the server only passes the floor to bidders.
         assert_eq!(
             delivered_prices(&response),
-            Vec::<f64>::new(),
-            "should drop the 0.50 winning bid below the 1.00 floor: {response}"
+            vec![0.5],
+            "should keep the 0.50 winning bid below the 1.00 floor for Prebid.js to judge: {response}"
         );
     }
 

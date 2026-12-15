@@ -843,9 +843,12 @@ unit it posts to `/auction`. For the ad unit's `trustedServer` bid:
    it logs at debug and sends no floor.
 
 The floor travels as the ad unit's `bidfloor` and `bidfloorcur`. The server
-sends it to every provider as `imp.bidfloor` and drops winning bids below it.
-Prebid.js still enforces its own floors on the bids that come back to the
-browser. Native browser bidders use the publisher's floors directly.
+sends it to every provider as `imp.bidfloor` but doesn't drop winning bids
+below it. Prebid.js enforces its floors on the bids that come back to the
+browser, using each bid's own size, the `enforcement` settings
+(`enforceJS`, `enforceBidders`, `floorDeals`) and bid adjustments, which a
+single server-side floor can't reproduce. Native browser bidders use the
+publisher's floors directly.
 
 Limits:
 
@@ -854,9 +857,14 @@ Limits:
   `trustedServer`, not the folded bidders, and per-bidder bid adjustments for
   the folded codes don't change the floor.
 - One floor goes with each ad unit, for banner only. When sizes have different
-  floors, the server enforces the lowest, and a unit with an unfloored size
-  gets no server floor. Per-format floors (`imp.banner.format[].ext.bidfloor`)
-  are not sent.
+  floors, bidders receive the lowest, and a unit with an unfloored size sends
+  bidders no floor. Per-format floors (`imp.banner.format[].ext.bidfloor`) are
+  not sent.
+- The server returns one winning bid per ad unit. If that bid fails the
+  floor for its own size in Prebid.js, the unit gets no `trustedServer` bid,
+  even when a lower bid of another size would have met that size's floor.
+- `/auction` doesn't return a bid's deal ID, so Prebid.js floors deal bids
+  from `trustedServer` even when `floorDeals` is false.
 - The shim asks for USD. With floor data in another currency, Prebid.js
   converts it only when its currency module can; otherwise it returns the
   original currency, and the shim sends no floor.

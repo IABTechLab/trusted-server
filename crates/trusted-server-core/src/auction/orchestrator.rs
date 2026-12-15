@@ -22,7 +22,9 @@ use super::provider::{
 };
 use super::routing::route_auction;
 use super::telemetry::AbandonedProviderCall;
-use super::types::{AuctionContext, AuctionRequest, AuctionResponse, Bid, BidStatus};
+use super::types::{
+    AuctionContext, AuctionRequest, AuctionResponse, Bid, BidStatus, FloorEnforcement,
+};
 use crate::request_signing::RequestSigner;
 use crate::trace::{
     TraceAuctionCarry, TraceAuctionTerminalReason, TraceAuctionTerminalStatus,
@@ -539,10 +541,13 @@ impl AuctionOrchestrator {
         winning_bids
     }
 
+    /// Floors the orchestrator enforces, by slot ID. Skips
+    /// [`FloorEnforcement::BiddersOnly`] floors, which only providers receive.
     fn floor_prices_by_slot(&self, request: &AuctionRequest) -> HashMap<String, f64> {
         request
             .slots
             .iter()
+            .filter(|slot| slot.floor_enforcement == FloorEnforcement::Enforced)
             .filter_map(|slot| slot.floor_price.map(|price| (slot.id.clone(), price)))
             .collect()
     }
@@ -1338,7 +1343,8 @@ mod tests {
     };
     use crate::auction::types::{
         AdFormat, AdSlot, ApsRendererV1, ApsTagType, AuctionContext, AuctionRequest,
-        AuctionResponse, Bid, BidRenderer, BidStatus, MediaType, PublisherInfo, UserInfo,
+        AuctionResponse, Bid, BidRenderer, BidStatus, FloorEnforcement, MediaType, PublisherInfo,
+        UserInfo,
     };
     use crate::consent::types::ConsentContext;
     use crate::ec::EcContext;
@@ -2074,6 +2080,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: Some(1.0),
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
@@ -4239,6 +4246,41 @@ mod tests {
         assert!(
             filtered.contains_key("slot-2"),
             "Filtered bids should include slot-2 winner"
+        );
+    }
+
+    #[test]
+    fn enforces_only_floors_marked_enforced() {
+        let orchestrator = empty_orchestrator(false);
+        let mut request = planned_request();
+        let template = request.slots[0].clone();
+        request.slots = vec![
+            AdSlot {
+                id: "configured-slot".to_string(),
+                floor_price: Some(1.0),
+                floor_enforcement: FloorEnforcement::Enforced,
+                ..template.clone()
+            },
+            AdSlot {
+                id: "prebid-unit".to_string(),
+                floor_price: Some(2.0),
+                floor_enforcement: FloorEnforcement::BiddersOnly,
+                ..template.clone()
+            },
+            AdSlot {
+                id: "unfloored-slot".to_string(),
+                floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
+                ..template
+            },
+        ];
+
+        let floor_prices = orchestrator.floor_prices_by_slot(&request);
+
+        assert_eq!(
+            floor_prices,
+            HashMap::from([("configured-slot".to_string(), 1.0)]),
+            "should enforce the configured floor and skip the bidders-only floor"
         );
     }
 

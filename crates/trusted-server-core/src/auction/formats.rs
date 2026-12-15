@@ -31,8 +31,8 @@ use crate::trace::{TraceAuctionCarry, TraceAuctionTransportV1, TraceClientSlotRe
 
 use super::orchestrator::OrchestrationResult;
 use super::types::{
-    AdFormat, AdSlot, AuctionRequest, BidRenderer, DeviceInfo, MediaType, OrchestratorExt,
-    ProviderSummary, PublisherInfo, SiteInfo, UserInfo, is_valid_floor_price,
+    AdFormat, AdSlot, AuctionRequest, BidRenderer, DeviceInfo, FloorEnforcement, MediaType,
+    OrchestratorExt, ProviderSummary, PublisherInfo, SiteInfo, UserInfo, is_valid_floor_price,
 };
 
 /// The only floor currency `/auction` accepts; providers price in USD.
@@ -272,6 +272,8 @@ pub fn convert_tsjs_to_auction_request(
                 id: unit.code.clone(),
                 formats,
                 floor_price: unit.floor_price(),
+                // Prebid.js enforces these floors on the returned bids.
+                floor_enforcement: FloorEnforcement::BiddersOnly,
                 targeting: HashMap::new(),
                 bidders,
             });
@@ -709,6 +711,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
@@ -1124,6 +1127,11 @@ mod tests {
                 auction_request.slots[0].floor_price,
                 Some(expected),
                 "should map {floor_fields} to the slot floor price"
+            );
+            assert_eq!(
+                auction_request.slots[0].floor_enforcement,
+                FloorEnforcement::BiddersOnly,
+                "should leave {floor_fields} for Prebid.js to enforce"
             );
         }
     }

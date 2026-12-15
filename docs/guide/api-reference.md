@@ -257,9 +257,10 @@ from it. See [Route availability](#route-availability).
 
 `bidfloor` and `bidfloorcur` are optional. A `bidfloor` that is a JSON number,
 `>= 0` and in USD becomes the slot floor: providers receive it as
-`imp.bidfloor` with `bidfloorcur: "USD"`, and winning bids below it are
-dropped. An absent or `null` `bidfloorcur` means USD, and a `null` `bidfloor`
-means no floor. Any other floor is ignored with a debug log, and the unit is
+`imp.bidfloor` with `bidfloorcur: "USD"`. Winning bids below it are not
+dropped, because Prebid.js enforces its floors on the bids it gets back. An
+absent or `null` `bidfloorcur` means USD, and a `null` `bidfloor` means no
+floor. Any other floor is ignored with a debug log, and the unit is
 auctioned without one: a negative `bidfloor`, one that isn't a JSON number
 (such as the string `"1.0"`, a boolean or an object), a currency other than
 `"USD"`, or a `bidfloorcur` that isn't a string. A bad floor never rejects the

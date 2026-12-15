@@ -23,6 +23,25 @@ pub(crate) fn is_valid_floor_price(floor_price: f64) -> bool {
     floor_price.is_finite() && floor_price >= 0.0
 }
 
+/// Whether the orchestrator enforces an [`AdSlot::floor_price`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloorEnforcement {
+    /// Providers receive the floor, and the orchestrator drops winning bids
+    /// below it. Used for floors the publisher configures on the server.
+    #[default]
+    Enforced,
+    /// Providers receive the floor as `imp.bidfloor`, but the orchestrator
+    /// keeps winning bids below it.
+    ///
+    /// Used for `/auction` ad unit floors. They come from Prebid.js, which
+    /// enforces its own floors on the returned bids using each bid's size,
+    /// deal status and the publisher's enforcement settings. One floor per
+    /// slot can't reproduce those rules, so enforcing it here would drop bids
+    /// Prebid.js accepts.
+    BiddersOnly,
+}
+
 /// Represents a unified auction request across all providers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuctionRequest {
@@ -53,6 +72,11 @@ pub struct AdSlot {
     ///
     /// Must satisfy [`is_valid_floor_price`].
     pub floor_price: Option<f64>,
+    /// Whether the orchestrator drops winning bids below
+    /// [`floor_price`](Self::floor_price). Providers receive the floor either
+    /// way.
+    #[serde(default)]
+    pub floor_enforcement: FloorEnforcement,
     /// Slot-specific targeting
     pub targeting: HashMap<String, serde_json::Value>,
     /// Bidder configurations (bidder name -> params)

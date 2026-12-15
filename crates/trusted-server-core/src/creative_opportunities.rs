@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use glob::Pattern;
 
-use crate::auction::types::{AdFormat, AdSlot, MediaType, is_valid_floor_price};
+use crate::auction::types::{AdFormat, AdSlot, FloorEnforcement, MediaType, is_valid_floor_price};
 use crate::price_bucket::PriceGranularity;
 use crate::settings::vec_from_seq_or_map;
 
@@ -940,6 +940,7 @@ impl CreativeOpportunitySlot {
                 .map(CreativeOpportunityFormat::to_ad_format)
                 .collect(),
             floor_price: self.floor_price,
+            floor_enforcement: FloorEnforcement::Enforced,
             targeting: self
                 .targeting
                 .iter()

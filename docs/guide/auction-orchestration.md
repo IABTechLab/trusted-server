@@ -1105,8 +1105,9 @@ complete migration, upgrade-sequencing, and rollback guidance.
 ## Floor Prices
 
 A slot's floor is a USD CPM. Every provider (standard OpenRTB, Prebid Server
-and APS) sends it as `imp.bidfloor` with `bidfloorcur: "USD"`, and the
-orchestrator enforces it after winner selection:
+and APS) sends it as `imp.bidfloor` with `bidfloorcur: "USD"`. The
+orchestrator enforces floors from configured slots after winner selection.
+`/auction` floors go to bidders only; see the table below:
 
 - In **parallel_only** mode: bids below the floor are dropped after selection
 - In **parallel_mediation** mode: the floor is sent to the mediator in `ext.config.price_floor`, and also enforced locally as a safety net
@@ -1114,14 +1115,14 @@ orchestrator enforces it after winner selection:
 
 ### Where a slot gets its floor
 
-| Auction path                                             | Floor source                                                                  | Reaches `imp.bidfloor` and enforced                   |
-| -------------------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Server-side auction on page navigation, `/_ts/page-bids` | `floor_price` on a `[[creative_opportunities.slot]]`                          | Yes                                                   |
-| `POST /auction`                                          | `bidfloor` and `bidfloorcur` on the ad unit                                   | Yes                                                   |
-| `POST /auction` from the TSJS Prebid shim                | Prebid.js floors: the `priceFloors` module, or `ortb2Imp.bidfloor` without it | Yes, sent as the ad unit's `bidfloor`                 |
-| `POST /auction`                                          | `floor_price` on a configured slot with the same ID as the ad unit            | No. `/auction` does not look up configured slots      |
-| Any path                                                 | A bidder's own floor param inside its bidder params                           | No. Forwarded to that bidder only, as a param         |
-| Browser bidders (`client_side_bidders`, unowned demand)  | The publisher's Prebid.js floors                                              | Not applicable. Prebid.js applies them in the browser |
+| Auction path                                             | Floor source                                                                  | Sent as `imp.bidfloor`                           | Enforced by the orchestrator               |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------ |
+| Server-side auction on page navigation, `/_ts/page-bids` | `floor_price` on a `[[creative_opportunities.slot]]`                          | Yes                                              | Yes                                        |
+| `POST /auction`                                          | `bidfloor` and `bidfloorcur` on the ad unit                                   | Yes                                              | No. Prebid.js enforces it on returned bids |
+| `POST /auction` from the TSJS Prebid shim                | Prebid.js floors: the `priceFloors` module, or `ortb2Imp.bidfloor` without it | Yes, sent as the ad unit's `bidfloor`            | No. Prebid.js enforces it on returned bids |
+| `POST /auction`                                          | `floor_price` on a configured slot with the same ID as the ad unit            | No. `/auction` does not look up configured slots | No                                         |
+| Any path                                                 | A bidder's own floor param inside its bidder params                           | No. Forwarded to that bidder only, as a param    | No                                         |
+| Browser bidders (`client_side_bidders`, unowned demand)  | The publisher's Prebid.js floors                                              | Not applicable                                   | Not applicable. Prebid.js applies them     |
 
 `/auction` applies an ad unit's `bidfloor` only when it is a JSON number,
 `>= 0`, and in USD. An absent `bidfloorcur` means USD, as in OpenRTB. A
@@ -1129,6 +1130,12 @@ negative or non-USD floor, a `bidfloor` that isn't a number, or a
 `bidfloorcur` that isn't a string is ignored with a debug log, and the unit is
 still auctioned without a floor; the request is not rejected. See the
 [`/auction` request body](/guide/api-reference#post-auction).
+
+The orchestrator doesn't drop `/auction` winners below the ad unit's floor.
+The floor comes from Prebid.js, which checks each returned bid against the
+floor for that bid's size and applies the publisher's `enforcement` settings,
+including deal and per-bidder exemptions. One floor per slot can't reproduce
+those rules, so enforcing it on the server would drop bids Prebid.js accepts.
 
 The Prebid shim computes floors for the `trustedServer` bidder, because it folds
 the server-side bidders into that one bid. Floor rules keyed on a bidder code,
