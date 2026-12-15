@@ -35,19 +35,9 @@ if (!prebidDirectory) {
     path.join(os.tmpdir(), "ts-initial-render-prebid-"),
   );
   execFileSync(
-    process.execPath,
-    [
-      "build-prebid-external.mjs",
-      "--modules-json",
-      JSON.stringify({
-        bidder: ["rubiconBidAdapter"],
-        userId: ["sharedIdSystem"],
-        analytics: [],
-      }),
-      "--out",
-      prebidDirectory,
-    ],
-    { cwd: path.join(repo, "crates/trusted-server-js/lib"), stdio: "inherit" },
+    "bash",
+    [path.join(repo, "scripts/build-prebid-browser-fixture.sh"), prebidDirectory],
+    { cwd: repo, stdio: "inherit" },
   );
 }
 const dist = path.join(repo, "crates/trusted-server-js/dist");
@@ -71,7 +61,6 @@ const scriptContents = new Map(
     ),
     path.join(dist, "tsjs-core.js"),
     path.join(dist, "tsjs-gpt.js"),
-    path.join(dist, "tsjs-prebid.js"),
     external,
   ].map((file) => [file, fs.readFileSync(file, "utf8")]),
 );
@@ -166,13 +155,13 @@ const scenarios = [
               "crates/trusted-server-core/src/integrations/gpt_bootstrap.js",
             ),
           );
-        scripts.push(
-          path.join(dist, "tsjs-gpt.js"),
-          external,
-          path.join(dist, "tsjs-prebid.js"),
-        );
+        await page.evaluate((protocol) => {
+          window.__tsjs_prebid.rehostProtocolVersion = protocol;
+        }, manifest.rehostProtocolVersion);
+        scripts.push(path.join(dist, "tsjs-gpt.js"), external);
         for (const file of scripts)
           await page.addScriptTag({ content: scriptContents.get(file) });
+        await page.waitForFunction(() => window.__tsjsPrebidShimInstalled === true);
         assert.equal(
           await page.evaluate(() => typeof pbjs.onEvent),
           "function",
@@ -464,7 +453,7 @@ const scenarios = [
             cwd: repo,
             encoding: "utf8",
           }),
-          externalPrebidVersion: manifest.prebidVersion,
+          publisherPrebidDigest: manifest.publisherSha256,
           pucVersion: require(
             path.join(
               repo,
@@ -478,7 +467,6 @@ const scenarios = [
             ),
             path.join(dist, "tsjs-core.js"),
             path.join(dist, "tsjs-gpt.js"),
-            path.join(dist, "tsjs-prebid.js"),
             external,
             __filename,
             path.join(__dirname, "pages.cjs"),
