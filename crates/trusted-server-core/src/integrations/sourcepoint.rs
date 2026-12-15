@@ -380,24 +380,21 @@ impl SourcepointIntegration {
             })
     }
 
-    /// Builds the upstream URL: the incoming query unchanged, plus
-    /// `geoOverride=<geo_override>` when one is given.
+    /// Builds the upstream URL from the incoming path and query.
+    ///
+    /// The URL library resolves `.` and `..` segments, percent-encoded ones
+    /// included, so [`Url::path`] of the result is the path Sourcepoint
+    /// receives and can differ from `target_path`.
     fn build_target_url(
         &self,
         target_path: &str,
         query: Option<&str>,
-        geo_override: Option<&str>,
-    ) -> Result<String, Report<TrustedServerError>> {
+    ) -> Result<Url, Report<TrustedServerError>> {
         let mut target = Url::parse(&self.config.cdn_origin)
             .change_context(Self::error("Invalid Sourcepoint CDN origin URL"))?;
         target.set_path(target_path);
         target.set_query(query);
-        if let Some(geo_override) = geo_override {
-            target
-                .query_pairs_mut()
-                .append_pair(GEO_OVERRIDE_PARAM, geo_override);
-        }
-        Ok(target.to_string())
+        Ok(target)
     }
 
     fn build_first_party_url(&self, source_url: &str) -> Option<String> {
@@ -978,19 +975,25 @@ impl IntegrationProxy for SourcepointIntegration {
             Report::new(Self::error(format!("Unknown Sourcepoint route: {path}")))
         })?;
 
+        let mut target_url = self
+            .build_target_url(target_path, req.uri().query())
+            .change_context(Self::error("Failed to build Sourcepoint target URL"))?;
+        // Classify the path Sourcepoint receives, not the incoming one:
+        // `/unified/../wrapper/v2/messages` arrives as a dynamic call.
+        let upstream_path = target_url.path().to_owned();
+
         // Dynamic calls carry the reader's location, since Sourcepoint would
         // otherwise locate the edge POP, and skip shared caches so one reader's
         // answer never reaches another.
-        let dynamic = Self::is_dynamic_path(target_path);
-        let query = req.uri().query();
-        let geo_override = if dynamic && !query_has_geo_override(query) {
-            Self::reader_geo_override(services)
-        } else {
-            None
-        };
-        let target_url = self
-            .build_target_url(target_path, query, geo_override.as_deref())
-            .change_context(Self::error("Failed to build Sourcepoint target URL"))?;
+        let dynamic = Self::is_dynamic_path(&upstream_path);
+        if dynamic
+            && !query_has_geo_override(target_url.query())
+            && let Some(geo_override) = Self::reader_geo_override(services)
+        {
+            target_url
+                .query_pairs_mut()
+                .append_pair(GEO_OVERRIDE_PARAM, &geo_override);
+        }
         let cache_policy = if dynamic {
             OutboundCachePolicy::Bypass
         } else {
@@ -998,7 +1001,13 @@ impl IntegrationProxy for SourcepointIntegration {
         };
 
         let mut response = self
-            .forward(services, req, target_path, &target_url, cache_policy)
+            .forward(
+                services,
+                req,
+                &upstream_path,
+                target_url.as_str(),
+                cache_policy,
+            )
             .await?;
         if dynamic {
             enforce_terminal_private_cache_privacy(&mut response);
@@ -1500,6 +1509,77 @@ mod tests {
                 response_decoding: ResponseDecoding::Original,
                 cache_policy,
             });
+        }
+    }
+
+    #[test]
+    fn handle_classifies_the_path_sourcepoint_receives() {
+        let settings = create_test_settings();
+        let integration = SourcepointIntegration::new(Arc::new(config(true)));
+        for (incoming, upstream, dynamic) in [
+            (
+                "/unified/../wrapper/v2/meta-data?accountId=1",
+                "/wrapper/v2/meta-data?accountId=1&geoOverride=DE-BE",
+                true,
+            ),
+            (
+                "/unified/%2e%2e/mms/v2/get_site_data",
+                "/mms/v2/get_site_data?geoOverride=DE-BE",
+                true,
+            ),
+            (
+                "/wrapper/v2/../../unified/messaging",
+                "/unified/messaging",
+                false,
+            ),
+        ] {
+            let cdn = Cdn::new();
+            cdn.respond(
+                Method::GET,
+                upstream,
+                200,
+                empty_json_body(),
+                &[("cache-control", "public, max-age=3600")],
+            );
+            let geo = GeoResult::Value(Some(GeoInfo::country_region("DE", Some("BE".into()))));
+
+            let response = futures::executor::block_on(integration.handle(
+                &settings,
+                &cdn.services_with_geo(geo),
+                make_req(
+                    Method::GET,
+                    &format!("https://publisher.example.com{SOURCEPOINT_CDN_PREFIX}{incoming}"),
+                ),
+            ))
+            .expect("should proxy the Sourcepoint request");
+
+            let requests = cdn.requests();
+            assert_eq!(requests.len(), 1, "should send one request for {incoming}");
+            assert_eq!(
+                requests[0].uri.to_string(),
+                format!("https://{SOURCEPOINT_CDN_HOST}{upstream}"),
+                "should send {incoming} upstream as {upstream}"
+            );
+            requests[0].assert_transport(ExpectedTransport {
+                timeout: STREAMED_TIMEOUT,
+                response_mode: ResponseMode::Streamed,
+                response_decoding: ResponseDecoding::Original,
+                cache_policy: if dynamic {
+                    OutboundCachePolicy::Bypass
+                } else {
+                    OutboundCachePolicy::PlatformDefault
+                },
+            });
+            assert_eq!(
+                get_header_str(&response, header::CACHE_CONTROL),
+                Some(if dynamic {
+                    NO_STORE_PRIVATE_CACHE_CONTROL
+                } else {
+                    "public, max-age=3600"
+                }),
+                "should apply the {} cache policy to {incoming}",
+                if dynamic { "dynamic" } else { "static" }
+            );
         }
     }
 
