@@ -2666,7 +2666,8 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       });
       // Same registry as core `requestAds`: providers in other bundles (such as
       // Permutive) register on a shared global map. The server keeps only
-      // `auction.allowed_context_keys` and doesn't forward `config` to bidders.
+      // `auction.allowed_context_keys` and forwards to bidders only the
+      // per-bidder `permutive_bidder_ortb2` value.
       const config = collectContext();
       if (Object.keys(config).length > 0) payload.config = config;
       const traceCarry = activeTracePending ? prepareTraceAuctionRequest(payload) : undefined;

@@ -601,6 +601,20 @@ pub(crate) fn allows_proxy_ec_disclosure(ctx: &ConsentContext) -> bool {
     !ctx.expired && !ctx.gpc && allows_ec_creation(ctx) && allows_eid_persistence(ctx)
 }
 
+/// Decide whether current-request consent permits sending audience data, such
+/// as Permutive cohorts, to bidders.
+///
+/// Matches the consent that lets EIDs leave `/auction`: identity consent
+/// ([`allows_ec_creation`], which refuses GPC, US opt-outs, unknown geo and
+/// regulated traffic without signals) and EID transmission consent
+/// ([`allows_eid_persistence`]: TCF Purposes 1 and 4 where TCF applies, and
+/// no GDPR without TCF). An expired TC string leaves no effective TCF, so GDPR
+/// traffic with only an expired string is refused.
+#[must_use]
+pub(crate) fn allows_bidder_audience_data(ctx: &ConsentContext) -> bool {
+    allows_ec_creation(ctx) && allows_eid_persistence(ctx)
+}
+
 // ---------------------------------------------------------------------------
 // EC consent gating
 // ---------------------------------------------------------------------------
@@ -799,11 +813,11 @@ mod tests {
     use http::Request;
 
     use super::{
-        ConsentPipelineInput, allows_ec_creation, allows_eid_persistence,
-        allows_proxy_ec_disclosure, apply_expiration_check, apply_tcf_conflict_resolution,
-        build_consent_context, build_context_from_signals, consent_allows_server_side_auction,
-        forwarded_gpp_fields, gate_eids_by_consent, has_explicit_ec_withdrawal,
-        has_tcf_vendor_consent,
+        ConsentPipelineInput, allows_bidder_audience_data, allows_ec_creation,
+        allows_eid_persistence, allows_proxy_ec_disclosure, apply_expiration_check,
+        apply_tcf_conflict_resolution, build_consent_context, build_context_from_signals,
+        consent_allows_server_side_auction, forwarded_gpp_fields, gate_eids_by_consent,
+        has_explicit_ec_withdrawal, has_tcf_vendor_consent,
     };
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{
@@ -872,6 +886,114 @@ mod tests {
             allows_proxy_ec_disclosure(&gdpr_allowed),
             "should honor affirmative storage and personalization consent"
         );
+    }
+
+    #[test]
+    fn bidder_audience_data_follows_eid_and_identity_consent() {
+        let tcf = |storage: bool, personalized_ads: bool| {
+            Some(
+                TcfBuilder::new()
+                    .with_storage(storage)
+                    .with_personalized_ads(personalized_ads)
+                    .build(),
+            )
+        };
+        let gdpr = |tcf: Option<TcfConsent>| ConsentContext {
+            jurisdiction: Jurisdiction::Gdpr,
+            gdpr_applies: true,
+            tcf,
+            ..ConsentContext::default()
+        };
+        let us_state = || ConsentContext {
+            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+            ..ConsentContext::default()
+        };
+        let usp = |opt_out_sale: PrivacyFlag| UsPrivacy {
+            version: 1,
+            notice_given: PrivacyFlag::Yes,
+            opt_out_sale,
+            lspa_covered: PrivacyFlag::No,
+        };
+        let cases = [
+            (
+                "non-regulated without signals",
+                ConsentContext {
+                    jurisdiction: Jurisdiction::NonRegulated,
+                    ..ConsentContext::default()
+                },
+                true,
+            ),
+            ("GDPR with Purposes 1 and 4", gdpr(tcf(true, true)), true),
+            ("GDPR with Purpose 1 only", gdpr(tcf(true, false)), false),
+            ("GDPR with Purpose 4 only", gdpr(tcf(false, true)), false),
+            ("GDPR without TCF", gdpr(None), false),
+            (
+                "GDPR with only an expired TC string",
+                ConsentContext {
+                    expired: true,
+                    raw_tc_string: Some("expired-tc-string".to_owned()),
+                    ..gdpr(None)
+                },
+                false,
+            ),
+            (
+                "US state without opt-out",
+                ConsentContext {
+                    us_privacy: Some(usp(PrivacyFlag::No)),
+                    ..us_state()
+                },
+                true,
+            ),
+            (
+                "US state with US Privacy opt-out",
+                ConsentContext {
+                    us_privacy: Some(usp(PrivacyFlag::Yes)),
+                    ..us_state()
+                },
+                false,
+            ),
+            (
+                "US state with GPP opt-out",
+                ConsentContext {
+                    gpp: Some(GppConsent {
+                        version: 1,
+                        section_ids: vec![7],
+                        eu_tcf: None,
+                        us_opt_out: Some(true),
+                    }),
+                    ..us_state()
+                },
+                false,
+            ),
+            (
+                "US state with GPC",
+                ConsentContext {
+                    gpc: true,
+                    us_privacy: Some(usp(PrivacyFlag::No)),
+                    ..us_state()
+                },
+                false,
+            ),
+            ("US state without signals", us_state(), false),
+            (
+                "non-regulated with GPC",
+                ConsentContext {
+                    jurisdiction: Jurisdiction::NonRegulated,
+                    gpc: true,
+                    ..ConsentContext::default()
+                },
+                false,
+            ),
+            ("unknown jurisdiction", ConsentContext::default(), false),
+        ];
+
+        for (label, ctx, expected) in cases {
+            assert_eq!(
+                allows_bidder_audience_data(&ctx),
+                expected,
+                "should decide bidder audience data for case: {label}"
+            );
+        }
     }
 
     fn build_request() -> Request<EdgeBody> {
