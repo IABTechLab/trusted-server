@@ -2856,6 +2856,195 @@ describe('prebid/installPrebidNpm', () => {
       ]);
     });
 
+    // RTD providers merge EIDs into the auction's `ortb2Fragments.global`, which
+    // adapters receive as `bidderRequest.ortb2`; `getConfig('ortb2')` never has them.
+    function bidderRequestWithEids(user: Record<string, unknown>): Record<string, unknown> {
+      return { bidderCode: 'trustedServer', ortb2: { user } };
+    }
+
+    const trustedServerBids = [
+      {
+        adUnitCode: 'div-gpt-1',
+        bidder: 'trustedServer',
+        mediaTypes: { banner: { sizes: [[300, 250]] } },
+        params: {},
+      },
+    ];
+
+    it('buildRequests sends auction FPD EIDs in forwardOnlyEids, not eids', () => {
+      const spec = getAdapterSpec();
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+
+      const result = spec.buildRequests(
+        trustedServerBids,
+        bidderRequestWithEids({
+          ext: { eids: [{ source: 'uidapi.com', uids: [{ id: 'rtd_token', atype: 3 }] }] },
+          eids: [{ source: 'rtd.example.com', uids: [{ id: 'rtd_uid', atype: 1, ext: { x: 1 } }] }],
+        })
+      );
+
+      const payload = JSON.parse(result.data);
+      expect(payload.eids).toEqual([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+      expect(payload.forwardOnlyEids).toEqual([
+        { source: 'uidapi.com', uids: [{ id: 'rtd_token', atype: 3 }] },
+        { source: 'rtd.example.com', uids: [{ id: 'rtd_uid', atype: 1, ext: { x: 1 } }] },
+      ]);
+    });
+
+    it('buildRequests does not repeat a uid already in eids in forwardOnlyEids', () => {
+      const spec = getAdapterSpec();
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+      configureOrtb2Eids([{ source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] }]);
+
+      // Prebid copies User ID Module and configured EIDs into the auction FPD too.
+      const result = spec.buildRequests(
+        trustedServerBids,
+        bidderRequestWithEids({
+          ext: {
+            eids: [
+              { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+              {
+                source: 'liveramp.com',
+                uids: [
+                  { id: 'envelope_abc', atype: 3 },
+                  { id: 'envelope_rtd', atype: 3 },
+                ],
+              },
+              { source: 'uidapi.com', uids: [{ id: 'rtd_token' }, { id: 'rtd_token' }] },
+            ],
+          },
+          eids: [{ source: 'uidapi.com', uids: [{ id: 'rtd_token', atype: 3 }] }],
+        })
+      );
+
+      const payload = JSON.parse(result.data);
+      expect(payload.eids).toEqual([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+        { source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] },
+      ]);
+      expect(payload.forwardOnlyEids).toEqual([
+        { source: 'liveramp.com', uids: [{ id: 'envelope_rtd', atype: 3 }] },
+        { source: 'uidapi.com', uids: [{ id: 'rtd_token' }] },
+      ]);
+    });
+
+    it('buildRequests omits forwardOnlyEids when the auction FPD adds nothing new', () => {
+      const spec = getAdapterSpec();
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+
+      const result = spec.buildRequests(
+        trustedServerBids,
+        bidderRequestWithEids({
+          ext: { eids: [{ source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] }] },
+        })
+      );
+
+      expect(JSON.parse(result.data)).not.toHaveProperty('forwardOnlyEids');
+    });
+
+    it.each([
+      ['absent', undefined],
+      ['null', null],
+      ['a string', 'not-a-bidder-request'],
+      ['without ortb2', { bidderCode: 'trustedServer' }],
+      ['with malformed ortb2', { ortb2: 'not-ortb2' }],
+      ['with malformed user EIDs', { ortb2: { user: { eids: 'x', ext: { eids: [null, 42] } } } }],
+      [
+        'with a throwing ortb2 getter',
+        Object.defineProperty({}, 'ortb2', {
+          get() {
+            throw new Error('unreadable');
+          },
+        }),
+      ],
+    ])('buildRequests keeps User ID Module EIDs when bidderRequest is %s', (_, bidderRequest) => {
+      const spec = getAdapterSpec();
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+
+      const result = spec.buildRequests(
+        trustedServerBids,
+        bidderRequest as Record<string, unknown> | undefined
+      );
+
+      const payload = JSON.parse(result.data);
+      expect(payload.eids).toEqual([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+      expect(payload).not.toHaveProperty('forwardOnlyEids');
+      expect(payload.adUnits).toHaveLength(1);
+    });
+
+    it('buildRequests sends forwardOnlyEids when the User ID Module is not installed', () => {
+      const spec = getAdapterSpec();
+      delete (mockPbjs as { getUserIdsAsEids?: unknown }).getUserIdsAsEids;
+
+      try {
+        const result = spec.buildRequests(
+          trustedServerBids,
+          bidderRequestWithEids({
+            ext: { eids: [{ source: 'uidapi.com', uids: [{ id: 'rtd_token', atype: 3 }] }] },
+          })
+        );
+
+        const payload = JSON.parse(result.data);
+        expect(payload.eids).toBeUndefined();
+        expect(payload.forwardOnlyEids).toEqual([
+          { source: 'uidapi.com', uids: [{ id: 'rtd_token', atype: 3 }] },
+        ]);
+      } finally {
+        mockPbjs.getUserIdsAsEids = mockGetUserIdsAsEids;
+      }
+    });
+
+    it.each(['cookie', 'localStorage'])(
+      'buildRequests clears eids and forwardOnlyEids under a Prebid opt-out in %s',
+      (storage) => {
+        const spec = getAdapterSpec();
+        mockGetUserIdsAsEids.mockReturnValue([
+          { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+        ]);
+        try {
+          if (storage === 'cookie') document.cookie = '_pbjs_id_optout=1; Path=/';
+          else localStorage.setItem('_pbjs_id_optout', '1');
+
+          const result = spec.buildRequests(
+            trustedServerBids,
+            bidderRequestWithEids({
+              ext: { eids: [{ source: 'uidapi.com', uids: [{ id: 'rtd_token', atype: 3 }] }] },
+            })
+          );
+
+          const payload = JSON.parse(result.data);
+          expect(payload).not.toHaveProperty('eids');
+          expect(payload).not.toHaveProperty('forwardOnlyEids');
+        } finally {
+          document.cookie = '_pbjs_id_optout=; Path=/; Max-Age=0';
+          localStorage.removeItem('_pbjs_id_optout');
+        }
+      }
+    );
+
+    it('buildRequests sends nothing, including auction FPD EIDs, while the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const spec = getAdapterSpec();
+      const bidderRequest = bidderRequestWithEids({
+        ext: { eids: [{ source: 'uidapi.com', uids: [{ id: 'rtd_token', atype: 3 }] }] },
+      });
+
+      expect(spec.buildRequests(trustedServerBids, bidderRequest)).toEqual([]);
+      expect(mockGetUserIdsAsEids).not.toHaveBeenCalled();
+    });
+
     it('buildRequests clears stale ts-eids cookie when current Prebid EIDs are absent', () => {
       const spec = getAdapterSpec();
       document.cookie = 'ts-eids=stale-value';
