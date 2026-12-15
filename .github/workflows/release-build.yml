@@ -20,6 +20,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.tools.outputs.node }}
+      - run: bash scripts/release/test-companion-workflow.sh
       - run: node --test scripts/release/phase1.test.mjs
       # Refuse a tag the publisher would reject before building and signing.
       - name: Refuse non-SemVer release tags

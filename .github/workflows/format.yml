@@ -88,7 +88,13 @@ jobs:
 
       - name: Run shellcheck (release scripts)
         if: ${{ !cancelled() }}
-        run: shellcheck scripts/release/phase1-build.sh scripts/release/validate-fastly-package.sh
+        run: |
+          shellcheck scripts/release/phase1-build.sh scripts/release/validate-fastly-package.sh \
+            scripts/release/test-companion-workflow.sh
+
+      - name: Test that Fastly companion creation fails closed
+        if: ${{ !cancelled() }}
+        run: bash scripts/release/test-companion-workflow.sh
 
       - name: Test release producer scripts
         if: ${{ !cancelled() }}

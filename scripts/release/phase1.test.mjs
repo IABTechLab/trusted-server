@@ -2529,14 +2529,6 @@ test('ordinary Fastly gate binds dedicated A and B uploads before isolated signi
   assert.match(comparison, /ordinary-fetch/)
   assert.match(comparison, /ordinary-compare/)
   assert.match(comparison, /id: comparison/)
-  // Without a status function GitHub adds success(), so the companion uploads
-  // only after every earlier step and the comparison itself succeed.
-  assert.match(
-    comparison,
-    /- name: Upload the real Fastly rebuild check\n {8}if: steps\.comparison\.outcome == 'success'\n/
-  )
-  assert.match(comparison, /if ! env -i[\s\S]*?ordinary-compare[\s\S]*?; then[\s\S]*?exit 1\n +fi/)
-  assert.match(comparison, /name: fastly-rebuild-check[\s\S]*?if-no-files-found: error/)
   assert.doesNotMatch(
     comparison,
     /(?:test -[ef]|existsSync).*rebuild-check\.json/

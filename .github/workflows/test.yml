@@ -261,8 +261,6 @@ jobs:
       - name: Run release producer primitive and process tests
         run: |
           set -euo pipefail
-          cargo test --package trusted-server-release --target x86_64-unknown-linux-gnu --locked --test commands -- --list > "$RUNNER_TEMP/ordinary-command-tests.txt"
-          grep -Fx 'ordinary_compare_mismatch_writes_no_companion: test' "$RUNNER_TEMP/ordinary-command-tests.txt"
           cargo test --package trusted-server-release --target x86_64-unknown-linux-gnu --locked
           cargo test --package trusted-server-release --target x86_64-unknown-linux-gnu --locked --test commands ordinary_compare_mismatch_writes_no_companion -- --exact > "$RUNNER_TEMP/ordinary-negative-result.txt"
           cat "$RUNNER_TEMP/ordinary-negative-result.txt"
