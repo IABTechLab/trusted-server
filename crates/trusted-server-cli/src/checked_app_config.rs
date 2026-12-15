@@ -82,7 +82,6 @@ pub(crate) enum AdapterSupport {
 }
 
 /// What the named target adapter runs.
-///
 pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
     match adapter.to_ascii_lowercase().as_str() {
         "fastly" => AdapterSupport::ProvidersAndMtls,
