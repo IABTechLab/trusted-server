@@ -1,4 +1,4 @@
-//! Group kill, reaping, deadlines, cancellation, caps and escapes.
+//! Group kill, reaping, deadlines, caps and escapes.
 
 use super::*;
 
@@ -12,7 +12,7 @@ fn timeout_kills_and_reaps_leader() {
         .expect("should supervise a timed-out child");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::TimedOut,
         "should report a timeout outcome rather than an errno"
     );
@@ -41,7 +41,7 @@ fn normal_exit_kills_lingering_group_descendant() {
         .expect("should run a child with a descendant");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::Exited { code: 0 },
         "should report the leader exit"
     );
@@ -61,7 +61,7 @@ fn timeout_kills_leader_and_grandchild() {
         .expect("should supervise a timed-out group");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::TimedOut,
         "should report a timeout"
     );
@@ -90,14 +90,14 @@ fn stdout_cap_with_stderr_flood_does_not_deadlock() {
         .expect("should supervise a flooding child");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::OutputLimit {
             stream: Stream::Stdout
         },
         "should report the stdout cap"
     );
     assert!(
-        result.stdout().len() <= 64 * 1024,
+        result.stdout.len() <= 64 * 1024,
         "should keep stdout within its cap"
     );
     assert!(
@@ -124,68 +124,15 @@ fn stderr_cap_reports_stderr() {
         .expect("should supervise a flooding child");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::OutputLimit {
             stream: Stream::Stderr
         },
         "should report the stderr cap"
     );
     assert!(
-        result.stderr().len() <= 4096,
+        result.stderr.len() <= 4096,
         "should keep stderr within its cap"
-    );
-}
-
-#[test]
-fn cancellation_from_another_thread_stops_group() {
-    let dir = workspace();
-    let cancellation = Cancellation::default();
-    let command = helper(&dir, "group-sleep", limits(SLACK * 3)).cancellation(cancellation.clone());
-    let grandchild_file = dir.path().join("grandchild.pid");
-    let canceller = thread::spawn(move || {
-        let grandchild = read_pid(&grandchild_file);
-        cancellation.cancel();
-        grandchild
-    });
-    let started = Instant::now();
-
-    let result = command.run().expect("should supervise a cancelled child");
-    let grandchild = canceller.join().expect("should join the cancelling thread");
-
-    assert_eq!(
-        result.outcome(),
-        ProcessOutcome::Cancelled,
-        "should report cancellation"
-    );
-    assert!(
-        started.elapsed() < supervision_bound(Duration::ZERO),
-        "should stop promptly after cancellation"
-    );
-    assert!(
-        is_dead_soon(grandchild),
-        "should kill the grandchild on cancellation"
-    );
-}
-
-#[test]
-fn cancellation_before_spawn_starts_nothing() {
-    let dir = workspace();
-    let cancellation = Cancellation::default();
-    cancellation.cancel();
-
-    let result = helper(&dir, "sleep", limits(SLACK))
-        .cancellation(cancellation)
-        .run()
-        .expect("should report a pre-cancelled run");
-
-    assert_eq!(
-        result.outcome(),
-        ProcessOutcome::Cancelled,
-        "should report cancellation"
-    );
-    assert!(
-        !dir.path().join("leader.pid").exists(),
-        "should not spawn a child after cancellation"
     );
 }
 
@@ -226,7 +173,7 @@ fn closed_stdio_daemon_escape_is_not_detected_here() {
     force_kill(daemon);
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::Exited { code: 0 },
         "should report only the leader exit"
     );
@@ -307,7 +254,7 @@ fn auto_reaping_sigchld_refuses_spawn_until_the_default_is_restored() {
             .expect("should supervise the isolated supervisor helper");
 
         assert_eq!(
-            result.outcome(),
+            result.outcome,
             ProcessOutcome::Exited { code: 0 },
             "{mode}: should refuse spawning under an auto-reaping SIGCHLD \
              ({SIGCHLD_NOT_REFUSED}), restore the default ({SIGCHLD_NOT_RESTORED}) and then \

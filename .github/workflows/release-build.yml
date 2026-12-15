@@ -8,31 +8,21 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    outputs:
-      node: ${{ steps.tools.outputs.node }}
     steps:
       # Full history, so the branch check below can see every branch.
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Read pinned Node version
-        id: tools
-        run: echo "node=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ steps.tools.outputs.node }}
-      - run: node --test scripts/release/phase1.test.mjs
+      - run: bash scripts/release/test-companion-workflow.sh
+      - run: bash scripts/release/test-release-workflow.sh
+      - run: bash scripts/release/test-publish.sh
       # Refuse a tag the publisher would reject before building and signing.
       - name: Refuse non-SemVer release tags
         if: startsWith(github.ref, 'refs/tags/')
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          node --input-type=module -e "
-          import { isReleaseTag } from './scripts/release/publish.mjs'
-          if (!isReleaseTag(process.env.RELEASE_TAG)) throw Error('Release tags must be vMAJOR.MINOR.PATCH[-PRERELEASE]')
-          "
+        run: bash scripts/release/release-tag.sh "$RELEASE_TAG"
       # The publisher requires a lightweight tag at the built commit. Refuse an
       # annotated tag here, before signing writes public attestations for it.
       - name: Refuse annotated release tags
@@ -104,16 +94,19 @@ jobs:
         env:
           SOURCE_COMMIT: ${{ github.sha }}
           RELEASE_ASSET: trusted-server-fastly.wasm
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release
         run: |
           set -euo pipefail
           env -i PATH="$PATH" HOME="$HOME" \
             RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$RUNNER_TEMP" \
             SOURCE_COMMIT="$SOURCE_COMMIT" \
-            ORDINARY_RELEASE_PRODUCER="$RUNNER_TEMP/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release" \
+            ORDINARY_RELEASE_PRODUCER="$ORDINARY_RELEASE_PRODUCER" \
             bash scripts/release/phase1-build.sh trusted-server-adapter-fastly wasm32-wasip1 "$RELEASE_ASSET" canonical
       - name: Verify the pinned manual Fastly route offline
         timeout-minutes: 5
+        env:
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release
         run: bash scripts/release/validate-fastly-package.sh
       - name: Upload canonical release artifact
         id: artifact
@@ -180,16 +173,19 @@ jobs:
         env:
           SOURCE_COMMIT: ${{ github.sha }}
           RELEASE_ASSET: trusted-server-fastly.wasm
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release
         run: |
           set -euo pipefail
           env -i PATH="$PATH" HOME="$HOME" \
             RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$RUNNER_TEMP" \
             SOURCE_COMMIT="$SOURCE_COMMIT" \
-            ORDINARY_RELEASE_PRODUCER="$RUNNER_TEMP/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release" \
+            ORDINARY_RELEASE_PRODUCER="$ORDINARY_RELEASE_PRODUCER" \
             bash scripts/release/phase1-build.sh trusted-server-adapter-fastly wasm32-wasip1 "$RELEASE_ASSET" reproduction
       - name: Verify the pinned manual Fastly route offline
         timeout-minutes: 5
+        env:
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release
         run: bash scripts/release/validate-fastly-package.sh
       - name: Upload reproduction release artifact
         id: artifact
@@ -250,6 +246,14 @@ jobs:
           RUST_VERSION: ${{ steps.tools.outputs.rust }}
           BUILD_TARGET: ${{ matrix.target }}
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "$BUILD_TARGET"
+      - name: Build the release producer separately
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/release-producer-target
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo build --package trusted-server-release --release --target "$BUILD_TARGET" --locked
       - name: Build and generate the build inventory in a clean environment
         shell: bash
         env:
@@ -257,13 +261,14 @@ jobs:
           BUILD_TARGET: ${{ matrix.target }}
           RELEASE_ASSET: ${{ matrix.asset }}
           SOURCE_COMMIT: ${{ github.sha }}
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/release-producer-target/${{ matrix.target }}/release/trusted-server-release
         run: |
           set -euo pipefail
           env -i PATH="$PATH" HOME="$HOME" \
             CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$RUNNER_TEMP" \
-            SOURCE_COMMIT="$SOURCE_COMMIT" \
+            SOURCE_COMMIT="$SOURCE_COMMIT" ORDINARY_RELEASE_PRODUCER="$ORDINARY_RELEASE_PRODUCER" \
             bash scripts/release/phase1-build.sh "$BUILD_PACKAGE" "$BUILD_TARGET" "$RELEASE_ASSET"
       # Only the tag-triggered signing job reads these; a main push is a build
       # and smoke check.
@@ -329,31 +334,28 @@ jobs:
           B_OBSERVATION_DIGEST: ${{ needs.fastly-reproduction.outputs.observation-digest }}
         run: |
           set -euo pipefail
-          node <<'JAVASCRIPT'
-          const fs = require('node:fs'), path = require('node:path'), e = process.env;
-          const directory = path.join(e.RUNNER_TEMP, 'ordinary-inputs');
-          fs.mkdirSync(directory, { mode: 0o700 });
-          const upload = prefix => ({
-            artifact_id: Number(e[`${prefix}_ARTIFACT_ID`]),
-            artifact_digest: e[`${prefix}_ARTIFACT_DIGEST`],
-            observation_id: Number(e[`${prefix}_OBSERVATION_ID`]),
-            observation_digest: e[`${prefix}_OBSERVATION_DIGEST`],
-          });
-          fs.writeFileSync(path.join(directory, 'context.json'), JSON.stringify({
-            repository: e.GITHUB_REPOSITORY, repository_id: Number(e.REPOSITORY_ID),
-            head_repository_id: Number(e.HEAD_REPOSITORY_ID), source_commit: e.SOURCE_COMMIT,
-            run_id: Number(e.GITHUB_RUN_ID), run_attempt: Number(e.GITHUB_RUN_ATTEMPT),
-            canonical: upload('A'), reproduction: upload('B'),
-          }) + '\n', { flag: 'wx', mode: 0o600 });
-          JAVASCRIPT
+          mkdir -m 700 "$RUNNER_TEMP/ordinary-inputs"
+          (set -o noclobber; umask 077; jq -nc \
+            --arg repository "$GITHUB_REPOSITORY" --argjson repository_id "$REPOSITORY_ID" \
+            --argjson head_repository_id "$HEAD_REPOSITORY_ID" --arg source_commit "$SOURCE_COMMIT" \
+            --argjson run_id "$GITHUB_RUN_ID" --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson a_id "$A_ARTIFACT_ID" --arg a_digest "$A_ARTIFACT_DIGEST" \
+            --argjson a_obs "$A_OBSERVATION_ID" --arg a_obs_digest "$A_OBSERVATION_DIGEST" \
+            --argjson b_id "$B_ARTIFACT_ID" --arg b_digest "$B_ARTIFACT_DIGEST" \
+            --argjson b_obs "$B_OBSERVATION_ID" --arg b_obs_digest "$B_OBSERVATION_DIGEST" \
+            '{$repository, $repository_id, $head_repository_id, $source_commit, $run_id, $run_attempt,
+              canonical: {artifact_id: $a_id, artifact_digest: $a_digest, observation_id: $a_obs, observation_digest: $a_obs_digest},
+              reproduction: {artifact_id: $b_id, artifact_digest: $b_digest, observation_id: $b_obs, observation_digest: $b_obs_digest}}' \
+            > "$RUNNER_TEMP/ordinary-inputs/context.json")
       - name: Acquire only current-run bound archives through read-only APIs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          node scripts/release/phase1.mjs ordinary-fetch \
+          env -i GH_TOKEN="$GH_TOKEN" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" LC_ALL=C TZ=UTC \
             "$RUNNER_TEMP/ordinary-compare-tool/x86_64-unknown-linux-gnu/release/trusted-server-release" \
-            "$RUNNER_TEMP/ordinary-inputs" "$RUNNER_TEMP/ordinary-archives"
+            ordinary-fetch --input "$RUNNER_TEMP/ordinary-inputs" --archives "$RUNNER_TEMP/ordinary-archives"
       - name: Compare every final byte and seal only a real matched companion
         id: comparison
         run: |
@@ -382,10 +384,8 @@ jobs:
           set -euo pipefail
           diagnostic="$RUNNER_TEMP/ordinary-diagnostics/ordinary-comparison-diagnostic.json"
           if ! test -f "$diagnostic"; then
-            if ! node scripts/release/phase1.mjs ordinary-diagnostic "$RUNNER_TEMP/ordinary-diagnostics"; then
-              echo 'outcome=failed: ordinary diagnostic writer failed; job remains failed' >&2
-              exit 1
-            fi
+            (umask 077; mkdir -p "$RUNNER_TEMP/ordinary-diagnostics")
+            (set -o noclobber; umask 077; printf '%s\n' '{"code":"transfer_unavailable","facts":{"canonical_artifact_id":"unavailable","canonical_observation_artifact_id":"unavailable","canonical_sha256":"unavailable","canonical_size":"unavailable","canonical_window":"unavailable","first_difference_offset":"unavailable","reproduction_artifact_id":"unavailable","reproduction_observation_artifact_id":"unavailable","reproduction_sha256":"unavailable","reproduction_size":"unavailable","reproduction_window":"unavailable"},"kind":"ordinary-comparison-diagnostic","outcome":"unavailable","stage":"transfer","version":1}' > "$diagnostic")
           fi
           if test -f "$RUNNER_TEMP/ordinary-comparison-failure.txt"; then
             head -c 16384 "$RUNNER_TEMP/ordinary-comparison-failure.txt" > "$RUNNER_TEMP/ordinary-comparison-diagnostic.txt"
@@ -423,12 +423,8 @@ jobs:
             ts-x86_64-unknown-linux-gnu,
           ]
     steps:
-      # Only fixed inline checks execute here, on the pinned hosted Node; never
-      # checkout or execute build inputs.
-      # The checks job reads the pinned Node version, since this job has no checkout.
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ needs.checks.outputs.node }}
+      # Only fixed inline checks execute here. The job does not check out or
+      # execute build inputs.
       - uses: actions/download-artifact@v7
         with:
           name: release-${{ matrix.asset }}
@@ -443,47 +439,82 @@ jobs:
         env:
           ASSET: ${{ matrix.asset }}
           SOURCE_COMMIT: ${{ github.sha }}
-          NODE_VERSION: ${{ needs.checks.outputs.node }}
         run: |
           set -euo pipefail
-          # Validate only on the pinned Node that setup-node installed.
-          test "$(node --version)" = "v$NODE_VERSION"
-          node <<'NODE'
-          // BEGIN SIGNING INPUTS
-          const fs = require('node:fs');
-          const { createHash } = require('node:crypto');
-          const { ASSET: asset, SOURCE_COMMIT: source, GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: attempt } = process.env;
-          const names = ['trusted-server-fastly.wasm', 'ts-aarch64-apple-darwin', 'ts-x86_64-apple-darwin', 'ts-x86_64-unknown-linux-gnu'];
-          if (!names.includes(asset) || !/^[a-f0-9]{40}$/.test(source) || !/^[1-9][0-9]*$/.test(run) || !/^[1-9][0-9]*$/.test(attempt)) throw Error('Invalid signing identity');
-          const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-          const regular = (path, limit) => { const stat = fs.lstatSync(path); if (!stat.isFile() || !stat.size || stat.size > limit) throw Error('Invalid signing input'); return fs.readFileSync(path); };
-          const exact = (dir, files) => { if (JSON.stringify(fs.readdirSync(dir).sort()) !== JSON.stringify([...files].sort())) throw Error('Unexpected signing inputs'); };
-          const inputs = [asset, `${asset}.spdx.json`];
-          const packageName = 'trusted-server-fastly.tar.gz';
-          if (asset === 'trusted-server-fastly.wasm') inputs.push(packageName);
-          exact('release-assets', inputs);
-          const binary = regular(`release-assets/${asset}`, 512 * 1024 * 1024), spdx = regular(`release-assets/${asset}.spdx.json`, 32 * 1024 * 1024);
-          if (asset === 'trusted-server-fastly.wasm') {
-            const companion = `${asset}.rebuild-check.json`;
-            exact('comparison', [companion]);
-            const bytes = regular(`comparison/${companion}`, 32 * 1024 * 1024), receipt = JSON.parse(bytes.toString('utf8'));
-            const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
-            if (!bytes.equals(Buffer.from(JSON.stringify(canonical(receipt)) + '\n'))) throw Error('Noncanonical or ambiguous rebuild check');
-            if (receipt.version !== 1 || receipt.profile !== 'ordinary-release-fastly-byte-equality-v1' || receipt.release_qualification !== false || receipt.source_commit !== source || receipt.asset !== asset || receipt.target !== 'wasm32-wasip1' || receipt.variant !== 'default' || receipt.outcome !== 'matched' || receipt.canonical_sha256 !== hash(binary) || receipt.reproduction_sha256 !== hash(binary)) throw Error('Rebuild check identity or equality mismatch');
-            for (const build of [receipt.canonical, receipt.reproduction]) if (!build || build.run_id !== Number(run) || !Number.isSafeInteger(build.run_attempt) || build.run_attempt < 1 || build.run_attempt > Number(attempt) || !Number.isSafeInteger(build.job_id) || build.job_id <= 0 || build.size !== binary.length || build.sha256 !== hash(binary)) throw Error('Rebuild check run or binary mismatch');
-            if (receipt.canonical.job_id === receipt.reproduction.job_id || receipt.canonical.spdx_sha256 !== hash(spdx)) throw Error('Rebuild check job or SPDX mismatch');
-            const packageBytes = regular(`release-assets/${packageName}`, 768 * 1024 * 1024), packaged = receipt.package;
-            if (!packaged || packaged.asset !== packageName || packaged.size !== packageBytes.length || packaged.canonical_sha256 !== hash(packageBytes) || packaged.reproduction_sha256 !== hash(packageBytes) || packaged.manifest_sha256 !== hash(Buffer.from('manifest_version = 3\nname = "trusted-server-fastly"\n'))) throw Error('Rebuild check package identity or equality mismatch');
-            for (const build of [receipt.canonical, receipt.reproduction]) if (build.package?.size !== packageBytes.length || build.package?.sha256 !== hash(packageBytes)) throw Error('Rebuild check observed package mismatch');
-            fs.writeFileSync(`release-assets/${companion}`, bytes, {flag:'wx'});
-            inputs.push(companion);
+          fail() { echo "$1" >&2; exit 1; }
+          fastly=trusted-server-fastly.wasm
+          package=trusted-server-fastly.tar.gz
+          case "$ASSET" in
+            "$fastly" | ts-aarch64-apple-darwin | ts-x86_64-apple-darwin | ts-x86_64-unknown-linux-gnu) ;;
+            *) fail 'Invalid signing identity' ;;
+          esac
+          [[ "$SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid signing identity'
+          size() { wc -c < "$1" | tr -d '[:space:]'; }
+          regular() {
+            [[ -f "$1" && ! -L "$1" ]] || fail 'Invalid signing input'
+            (($(size "$1") > 0 && $(size "$1") <= $2)) || fail 'Invalid signing input'
           }
-          exact('release-assets', inputs);
-          fs.writeFileSync('inputs.sha256', inputs.map(file => `${hash(regular(`release-assets/${file}`, 768 * 1024 * 1024))}  ${file}\n`).join(''), {flag:'wx'});
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `subjects<<PROVENANCE_SUBJECTS\n${inputs.map(file => `release-assets/${file}`).join('\n')}\nPROVENANCE_SUBJECTS\n`);
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `sbom_subjects<<SBOM_SUBJECTS\nrelease-assets/${asset}\n${asset === 'trusted-server-fastly.wasm' ? `release-assets/${packageName}\n` : ''}SBOM_SUBJECTS\n`);
-          // END SIGNING INPUTS
-          NODE
+          exact() {
+            local dir=$1 name
+            shift
+            [[ -d "$dir" && ! -L "$dir" ]] || fail 'Unexpected signing inputs'
+            local entries
+            shopt -s nullglob dotglob
+            entries=("$dir"/*)
+            (( ${#entries[@]} == $# )) || fail 'Unexpected signing inputs'
+            for name in "$@"; do
+              [[ -e "$dir/$name" || -L "$dir/$name" ]] || fail 'Unexpected signing inputs'
+            done
+          }
+          sha() { sha256sum "$1" | cut -d' ' -f1; }
+          inputs=("$ASSET" "$ASSET.spdx.json")
+          [[ "$ASSET" != "$fastly" ]] || inputs+=("$package")
+          exact release-assets "${inputs[@]}"
+          regular "release-assets/$ASSET" $((512 * 1024 * 1024))
+          regular "release-assets/$ASSET.spdx.json" $((32 * 1024 * 1024))
+          if [[ "$ASSET" == "$fastly" ]]; then
+            companion="$ASSET.rebuild-check.json"
+            exact comparison "$companion"
+            regular "comparison/$companion" $((32 * 1024 * 1024))
+            # jq -cS re-serializes with sorted keys; any other byte form (or a duplicate key) differs.
+            jq -csS 'if length == 1 then .[0] else error("Expected one receipt") end' "comparison/$companion" | cmp -s - "comparison/$companion" || fail 'Noncanonical or ambiguous rebuild check'
+            # Every receipt number is an unsigned integer; jq 1.7 keeps literals such as 1.0 that Node would rewrite.
+            jq -e 'all(.. | numbers; tojson | test("^(0|[1-9][0-9]*)$"))' "comparison/$companion" > /dev/null || fail 'Noncanonical or ambiguous rebuild check'
+            regular "release-assets/$package" $((768 * 1024 * 1024))
+            jq -e \
+              --arg source "$SOURCE_COMMIT" --arg asset "$ASSET" \
+              --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+              --arg wasm "$(sha "release-assets/$ASSET")" --argjson wasm_size "$(size "release-assets/$ASSET")" \
+              --arg spdx "$(sha "release-assets/$ASSET.spdx.json")" \
+              --arg pkg "$(sha "release-assets/$package")" --argjson pkg_size "$(size "release-assets/$package")" \
+              --arg manifest "$(printf 'manifest_version = 3\nname = "trusted-server-fastly"\n' | sha256sum | cut -d' ' -f1)" '
+              def id: type == "number" and . == floor and . > 0 and . <= 9007199254740991;
+              .version == 1 and .profile == "ordinary-release-fastly-byte-equality-v1"
+              and .release_qualification == false and .source_commit == $source and .asset == $asset
+              and .target == "wasm32-wasip1" and .variant == "default" and .outcome == "matched"
+              and .canonical_sha256 == $wasm and .reproduction_sha256 == $wasm
+              and ([.canonical, .reproduction] | all(
+                type == "object" and .run_id == $run and (.run_attempt | id and . <= $attempt)
+                and (.job_id | id) and .size == $wasm_size and .sha256 == $wasm
+                and .package.size == $pkg_size and .package.sha256 == $pkg))
+              and .canonical.job_id != .reproduction.job_id and .canonical.spdx_sha256 == $spdx
+              and (.package | type == "object" and .asset == "trusted-server-fastly.tar.gz" and .size == $pkg_size
+                and .canonical_sha256 == $pkg and .reproduction_sha256 == $pkg and .manifest_sha256 == $manifest)
+            ' "comparison/$companion" > /dev/null || fail 'Rebuild check identity or equality mismatch'
+            (set -o noclobber; cat "comparison/$companion" > "release-assets/$companion")
+            inputs+=("$companion")
+          fi
+          exact release-assets "${inputs[@]}"
+          (set -o noclobber; (cd release-assets && sha256sum -- "${inputs[@]}") > inputs.sha256)
+          {
+            echo 'subjects<<PROVENANCE_SUBJECTS'
+            printf 'release-assets/%s\n' "${inputs[@]}"
+            echo PROVENANCE_SUBJECTS
+            echo 'sbom_subjects<<SBOM_SUBJECTS'
+            echo "release-assets/$ASSET"
+            [[ "$ASSET" != "$fastly" ]] || echo "release-assets/$package"
+            echo SBOM_SUBJECTS
+          } >> "$GITHUB_OUTPUT"
       - name: Attest SLSA build provenance
         id: provenance
         uses: actions/attest@v4

@@ -1,16 +1,37 @@
-# Build context for crates/trusted-server-adapter-axum/Dockerfile. Keep the
-# workspace sources; drop history, build output, local secrets and docs.
-.git
+# Allow only build inputs, never the entire operator checkout.
+**
+!Cargo.toml
+!Cargo.lock
+!.tool-versions
+!rust-toolchain.toml
+!edgezero.toml
+!.cargo/
+!.cargo/config.toml
+!crates/
+!crates/**
+# Exclude operator TOMLs even if placed below a crate.
+**/*.toml
+!**/Cargo.toml
+!rust-toolchain.toml
+!edgezero.toml
+!.cargo/config.toml
+!trusted-server.example.toml
+**/.git
 **/target
 **/node_modules
 **/dist
-.env*
-!.env.example
-trusted-server.toml
-.ts-write-*
-js-assets.toml
-.edgezero
-.claude
-.wolf
-docs
-tinybird
+crates/trusted-server-adapter-cloudflare/build
+crates/trusted-server-adapter-cloudflare/pkg
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/keys
+**/secrets
+**/.aws
+**/.npmrc
+**/.cargo/credentials*
+**/.ts-tmp
+**/.tsjs-npm-ci.lock

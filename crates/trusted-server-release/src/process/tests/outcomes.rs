@@ -6,28 +6,25 @@ use super::*;
 fn success_captures_stdout_and_stderr_exactly() {
     let dir = workspace();
 
+    let started = Instant::now();
     let result = helper(&dir, "print", limits(SLACK))
         .run()
         .expect("should run a successful child");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::Exited { code: 0 },
         "should exit zero"
     );
     assert_eq!(
-        payload(result.stdout()),
+        payload(&result.stdout),
         b"out\nline",
         "should capture stdout exactly"
     );
-    assert_eq!(
-        result.stderr(),
-        b"err text",
-        "should capture stderr exactly"
-    );
+    assert_eq!(result.stderr, b"err text", "should capture stderr exactly");
     assert!(
-        result.elapsed() < SLACK,
-        "should report a bounded elapsed time"
+        started.elapsed() < SLACK,
+        "should finish within the expected wall time"
     );
     let stdout = result.require_success().expect("should accept exit zero");
     assert_eq!(payload(&stdout), b"out\nline", "should return stdout");
@@ -42,7 +39,7 @@ fn nonzero_exit_reports_code_and_bounded_stderr() {
         .expect("should run a failing child");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::Exited { code: 7 },
         "should report the exit code"
     );
@@ -92,16 +89,16 @@ fn large_stderr_before_stdout_drains_concurrently() {
         .expect("should run a child that fills stderr first");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::Exited { code: 0 },
         "should exit zero without blocking on a full stderr pipe"
     );
     assert_eq!(
-        result.stderr().len(),
+        result.stderr.len(),
         LARGE_STDERR,
         "should capture every stderr byte"
     );
-    assert_eq!(payload(result.stdout()), b"small", "should capture stdout");
+    assert_eq!(payload(&result.stdout), b"small", "should capture stdout");
 }
 
 #[test]
@@ -113,7 +110,7 @@ fn signaled_child_reports_signal() {
         .expect("should run a signaled child");
 
     assert_eq!(
-        result.outcome(),
+        result.outcome,
         ProcessOutcome::Signaled {
             signal: libc::SIGTERM
         },
@@ -146,24 +143,6 @@ fn nonexistent_program_reports_real_errno() {
     assert!(
         format!("{report:?}").contains(&format!("os error {}", libc::ENOENT)),
         "should carry the operating system error text"
-    );
-}
-
-#[test]
-fn bounded_stdin_reaches_child() {
-    let dir = workspace();
-    let command = helper(&dir, "cat", limits(SLACK)).stdin_bytes(b"from stdin".to_vec());
-
-    let stdout = command
-        .run()
-        .expect("should run the cat helper")
-        .require_success()
-        .expect("should exit zero");
-
-    assert_eq!(
-        payload(&stdout),
-        b"from stdin|done",
-        "should deliver stdin bytes"
     );
 }
 

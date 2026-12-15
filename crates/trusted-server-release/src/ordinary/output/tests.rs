@@ -1,10 +1,28 @@
 use std::fs;
+use std::io;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
 use serde_json::Value;
 
 use super::{COMPANION, companion, observation};
+use crate::error::ReleaseError;
 use crate::ordinary::transfer::tests::checked_fixture;
+
+#[test]
+fn output_directory_error_keeps_the_os_cause() {
+    let temporary = tempfile::tempdir().expect("should create an output parent");
+    let error = super::directory(&temporary.path().join("absent"))
+        .expect_err("should reject a missing output directory");
+    assert!(
+        matches!(error.current_context(), ReleaseError::Output),
+        "should report an output failure"
+    );
+    assert_eq!(
+        error.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound),
+        "should retain the original filesystem error"
+    );
+}
 
 #[test]
 fn failed_post_persist_or_final_verification_leaves_no_matched_companion() {

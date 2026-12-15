@@ -329,3 +329,24 @@ fn rejects_duplicate_json_keys_before_service_or_context_interpretation() {
         "should reject duplicate context keys before selecting identities"
     );
 }
+
+#[test]
+fn rejects_upload_ids_bound_to_another_roles_artifact_name() {
+    let mut request = request();
+    let canonical = request["canonical"].clone();
+    request["canonical"]["artifact_id"] = request["reproduction"]["artifact_id"].clone();
+    request["canonical"]["artifact_digest"] = request["reproduction"]["artifact_digest"].clone();
+    request["reproduction"]["artifact_id"] = canonical["artifact_id"].clone();
+    request["reproduction"]["artifact_digest"] = canonical["artifact_digest"].clone();
+    let mut jobs = jobs();
+    for job in jobs["jobs"].as_array_mut().expect("should list jobs") {
+        job["started_at"] = json!("2023-11-14T22:13:00Z");
+        job["completed_at"] = json!("2023-11-14T22:29:00Z");
+    }
+    let error = bind(&encoded(&request), &encoded(&jobs), &encoded(&artifacts()))
+        .expect_err("should reject an upload ID bound to the other role's artifact");
+    assert!(
+        format!("{error:?}").contains("upload service identity does not match its direct output"),
+        "should reach the artifact name binding"
+    );
+}

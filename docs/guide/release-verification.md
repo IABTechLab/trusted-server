@@ -12,9 +12,9 @@ The tag caller is `.github/workflows/release.yml`. Its local reusable
 revision. The reusable workflow is the certificate signer and provenance builder;
 the caller remains the publication owner. Build jobs have no signing authority,
 and signing jobs do not check out, compile or execute the downloaded binaries.
-The caller's publication job checks out only `scripts/release/publish.mjs`, its
-release-notes template and `.tool-versions` from the tagged commit, and runs
-them with the pinned Node and a checksum-verified GitHub CLI 2.102.0.
+The caller's publication job checks out only the Bash publisher, shared tag
+validator and release-notes template from the tagged commit. It invokes the
+GitHub release API and a checksum-verified GitHub CLI 2.102.0.
 
 ## Platforms and coverage
 
@@ -119,7 +119,7 @@ shasum -a 256 --check SHA256SUMS
 <!-- release-verification:end -->
 
 Provenance covers the binary and its SPDX document, plus the rebuild check for
-Fastly. Fastly provenance also covers `trusted-server-fastly.tar.gz`; its SBOM attestation covers both the wasm and package. Other SBOM attestations cover their binary. The verified SBOM predicate must equal the shipped SPDX document.
+Fastly. Fastly provenance also covers `trusted-server-fastly.tar.gz`. The Fastly SBOM attestation names the package as a subject. Its SPDX document describes the Wasm inside the package. The verified SBOM predicate must equal the shipped SPDX document.
 `--signer-workflow` pins the reusable signer; with the source ref and both
 digests pinned to the reviewed tag and commit, it identifies the exact signing
 workflow run's source.
@@ -154,8 +154,8 @@ hosted image. This is ordinary equality between two jobs, not an independently
 reproducible build recipe, with `release_qualification:false`; controlled
 material/tool/boundary closure and an alternate user remain unqualified.
 
-`trusted-server-fastly.wasm.rebuild-check.json` is a third subject in the
-existing Fastly provenance bundle. Existing binary/SPDX commands and signer
+`trusted-server-fastly.wasm.rebuild-check.json` is one of four subjects in the
+Fastly provenance bundle, alongside the Wasm, its SPDX document, and the package. Existing binary/SPDX commands and signer
 identity stay unchanged. Consumers must check the companion's `version` and
 `profile`, not infer controlled qualification from `outcome:"matched"`. Phase 3
 will index this same filename; later controlled evidence uses a different
@@ -372,7 +372,7 @@ gh attestation verify "oci://$image@$digest" --repo "$REPO" \
 echo "Run $image@$digest"
 ```
 
-See [Axum development server](./axum-dev#run-the-container-image) for running it.
+The published image uses the workspace-root Dockerfile and listens on container port `8787`. See [Native container](./native-container.md) for the `/config` and `/data` mounts and the writable paths needed with a read-only root filesystem.
 
 ## Deploy the verified Fastly package
 
@@ -415,13 +415,12 @@ and actual configuration are runtime resources. This manual route does not
 create links, push configuration, implement staging, or supply recovery
 guarantees.
 
-The canonical Fastly CI job validates and inspects the generated release package and also exercises this fallback route on its freshly built wasm,
+Both Fastly release jobs validate and inspect their generated package and exercise this fallback route on their freshly built Wasm,
 using the `.tool-versions` CLI version and a source-pinned archive checksum.
 After downloading the CLI, it clears inherited credentials and runs in a
 network namespace with no active interfaces or retained capabilities. CLI
 configuration and caches live only in the job's fresh temporary directory.
-The job logs pack, validation, strict archive inspection and both byte comparisons;
-the rehearsal transcript links that job. No deployment command is run.
+The jobs log packaging, validation, strict archive inspection, and both byte comparisons.
 
 From the private directory:
 
@@ -514,7 +513,8 @@ maintainer decision; Phase 1 requires the tagged commit to be on some branch but
 does not check which one, and does not read rulesets.
 
 Before creating anything, the publisher runs `gh attestation verify` for every
-binary and predicate, and for the Fastly rebuild check, against the signing
+binary and predicate, the Fastly rebuild check, and the Fastly package (provenance
+and SBOM), against the signing
 bundles it is about to publish, with the same pins as the commands above, and
 requires each signed SBOM predicate to equal the shipped SPDX document. A failure there creates nothing.
 

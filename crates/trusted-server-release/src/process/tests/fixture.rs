@@ -5,8 +5,9 @@
 //! call only async-signal-safe functions.
 
 use std::io::Read as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::process::Command as StdCommand;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use tempfile::TempDir;
@@ -29,13 +30,6 @@ pub(super) const HELPER_PIDS: &str = "TRUSTED_SERVER__RELEASE_PROCESS_PIDS";
 pub(super) const HELPER_SLEEP: Duration = Duration::from_secs(30);
 /// Marks the start of helper stdout after the test harness preamble.
 pub(super) const SENTINEL: &[u8] = b"\x1eTS-PROCESS-HELPER\x1e";
-pub(super) const SECRET: &str = "fixture-secret-value-0451";
-pub(super) const CUT_SECRET: &str = "Qz7-secret-Wq9";
-pub(super) const CUT_PADDING: usize = 100;
-pub(super) const CUT_KEPT: usize = 6;
-pub(super) const OVERLAP_FIRST: &str = "Kq1Vv8Mm";
-pub(super) const OVERLAP_SECOND: &str = "Vv8MmJx3";
-const OVERLAP_TEXT: &str = "Kq1Vv8MmJx3";
 /// Stderr written before any stdout; far above a pipe buffer.
 pub(super) const LARGE_STDERR: usize = 1024 * 1024 + 17;
 /// Headroom for harness startup and scheduling in wall-time assertions.
@@ -65,7 +59,6 @@ pub(super) fn authorized_mode(
 pub(super) fn run_helper(mode: &str) -> i32 {
     output_mode(mode)
         .or_else(|| group_mode(mode))
-        .or_else(|| secret_mode(mode))
         .or_else(|| supervisor_mode(mode))
         .unwrap_or(HELPER_UNKNOWN_MODE)
 }
@@ -194,40 +187,10 @@ fn supervisor_mode(mode: &str) -> Option<i32> {
             return Some(SIGCHLD_NOT_RESTORED);
         }
         match helper(&nested, "print", limits(SLACK)).run() {
-            Ok(result) if result.outcome() == (ProcessOutcome::Exited { code: 0 }) => 0,
+            Ok(result) if result.outcome == (ProcessOutcome::Exited { code: 0 }) => 0,
             _ => SIGCHLD_RESTORED_RUN_FAILED,
         }
     })
-}
-
-/// Modes that echo secret-classified environment values.
-fn secret_mode(mode: &str) -> Option<i32> {
-    match mode {
-        "secret" => {
-            let secret = read_secret();
-            write_stream(2, &[b"leak:", secret.as_slice(), b":"].concat());
-            write_stream(1, &secret);
-            Some(3)
-        }
-        "secret-cut" => {
-            write_stream(
-                2,
-                &[&b"x".repeat(CUT_PADDING), read_secret().as_slice()].concat(),
-            );
-            Some(1)
-        }
-        "overlap" => {
-            write_stream(2, OVERLAP_TEXT.as_bytes());
-            Some(1)
-        }
-        _ => None,
-    }
-}
-
-fn read_secret() -> Vec<u8> {
-    std::env::var_os("TOKEN")
-        .map(|value| value.as_bytes().to_vec())
-        .unwrap_or_default()
 }
 
 fn write_stream(fd: libc::c_int, bytes: &[u8]) {

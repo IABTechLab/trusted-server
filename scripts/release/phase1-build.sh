@@ -19,6 +19,8 @@ for variable in TSJS_SKIP_BUILD TSJS_PREBUILT_DIR TSJS_TEST; do
     exit 1
   fi
 done
+: "${ORDINARY_RELEASE_PRODUCER:?}"
+[[ -x "$ORDINARY_RELEASE_PRODUCER" ]] || { echo "Release producer is not executable" >&2; exit 1; }
 ordinary_role=${4:-}
 if [[ "$build_target" == wasm32-wasip1 ]]; then
   case "$ordinary_role" in
@@ -26,8 +28,6 @@ if [[ "$build_target" == wasm32-wasip1 ]]; then
     reproduction) ordinary_jobs=2; umask 027 ;;
     *) echo 'Fastly requires its fixed ordinary build role' >&2; exit 1 ;;
   esac
-  : "${ORDINARY_RELEASE_PRODUCER:?}"
-  [[ -x "$ORDINARY_RELEASE_PRODUCER" ]] || { echo "Ordinary release producer is not executable" >&2; exit 1; }
   [[ "$(pwd -P)" == "$PWD" ]] || { echo "Checkout path must not contain symlinks" >&2; exit 1; }
   export LC_ALL=C TZ=UTC CARGO_BUILD_JOBS="$ordinary_jobs"
   # Each role fetches its dependency sources into its own fresh Cargo home,
@@ -38,7 +38,7 @@ if [[ "$build_target" == wasm32-wasip1 ]]; then
   ordinary_started_at=$(date +%s)
   ordinary_umask=$(umask)
   ordinary_rustc=$(rustup which rustc)
-  ordinary_node=$(node -p 'require("node:fs").realpathSync(process.execPath)')
+  ordinary_node=$(realpath "$(command -v node)")
   ordinary_messages="$RUNNER_TEMP/ordinary-cargo.jsonl"
   [[ ! -e "$ordinary_messages" ]] || { echo "Refusing existing $ordinary_messages" >&2; exit 1; }
 elif [[ -n "$ordinary_role" ]]; then
@@ -110,7 +110,7 @@ DOCKERFILE
   docker run --rm --name "$build_container" --workdir /source \
     --mount "type=bind,src=$PWD,dst=/source" \
     --mount "type=bind,src=$CARGO_TARGET_DIR,dst=/target" \
-    --mount "type=bind,src=$(dirname "$(dirname "$(node -p process.execPath)")"),dst=/opt/node,readonly" \
+    --mount "type=bind,src=$(dirname "$(dirname "$(realpath "$(command -v node)")")"),dst=/opt/node,readonly" \
     --mount "type=bind,src=$(readlink -f "$(command -v rustup)"),dst=/usr/local/bin/rustup,readonly" \
     --env TRUSTED_SERVER__RELEASE_BUILD --env TRUSTED_SERVER__GIT_VERSION --env TRUSTED_SERVER__PUBLISHER__ORIGIN_URL \
     --env TRUSTED_SERVER__PUBLISHER__PROXY_SECRET --env EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME \
@@ -139,8 +139,9 @@ if [[ "$build_target" == wasm32-wasip1 ]]; then
     --output release-assets/trusted-server-fastly.tar.gz
 fi
 shasum -a 256 "release-assets/$release_asset" > "$RUNNER_TEMP/binary.sha256"
-node scripts/release/phase1.mjs check "release-assets/$release_asset"
-node scripts/release/phase1.mjs smoke "release-assets/$release_asset" "$build_target"
+"$ORDINARY_RELEASE_PRODUCER" check "release-assets/$release_asset"
+"$ORDINARY_RELEASE_PRODUCER" smoke "release-assets/$release_asset" "$build_target" \
+  --source "$SOURCE_COMMIT" --manifest Cargo.toml
 # Pin and checksum the generator source before extraction or execution. Cargo's
 # --locked installation authenticates its transitive crates via its shipped lock.
 tool_root="$RUNNER_TEMP/phase1-cyclonedx"
@@ -161,7 +162,7 @@ CARGO_NET_OFFLINE=true "$tool_root/install/bin/cargo-cyclonedx" cyclonedx \
   --manifest-path "crates/$build_package/Cargo.toml" --target "$build_target" \
   --format json --spec-version 1.5 --override-filename phase1
 npm --prefix crates/trusted-server-js/lib sbom --sbom-format cyclonedx > "$tool_root/npm.cdx.json"
-node scripts/release/phase1.mjs merge \
+"$ORDINARY_RELEASE_PRODUCER" merge \
   "$inventory" "$tool_root/npm.cdx.json" \
   "release-assets/$release_asset" "$tool_root/combined.cdx.json"
 # Convert the internal dependency graph into real SPDX 2.3 before publication.
@@ -184,43 +185,26 @@ chmod +x "$tool_root/converter"
 "$tool_root/converter" convert --input-file "$tool_root/combined.cdx.json" \
   --input-format json --output-format spdxjson \
   --output-file "release-assets/$release_asset.spdx.json"
-node scripts/release/phase1.mjs validate-spdx \
+npm_version=$(npm --version)
+"$ORDINARY_RELEASE_PRODUCER" validate-spdx \
   "release-assets/$release_asset.spdx.json" "release-assets/$release_asset" \
-  "$tool_root/combined.cdx.json"
+  "$tool_root/combined.cdx.json" --npm-version "$npm_version"
 shasum -a 256 --check "$RUNNER_TEMP/binary.sha256"
 git diff --exit-code -- Cargo.lock crates/trusted-server-js/lib/package-lock.json edgezero.toml
 if [[ "$build_target" == wasm32-wasip1 ]]; then
-  ORDINARY_ROLE="$ordinary_role" ORDINARY_STARTED_AT="$ordinary_started_at" \
-    ORDINARY_UMASK="$ordinary_umask" ORDINARY_RUSTC="$ordinary_rustc" \
-    ORDINARY_NODE="$ordinary_node" ORDINARY_MESSAGES="$ordinary_messages" \
-    ORDINARY_METADATA="$tool_root/cargo-metadata.json" \
-    ORDINARY_RUSTFLAGS="$RUNNER_TEMP/ordinary-rustflags/rustflags.json" \
-    node - "$RUNNER_TEMP/ordinary-capture.json" <<'JAVASCRIPT'
-const fs = require('node:fs')
-const env = process.env
-const capture = {
-  role: env.ORDINARY_ROLE,
-  source_commit: env.SOURCE_COMMIT,
-  environment: {
-    checkout_root: fs.realpathSync(process.cwd()),
-    target_root: fs.realpathSync(env.CARGO_TARGET_DIR),
-    cargo_home: fs.realpathSync(env.CARGO_HOME),
-    started_at_seconds: Number(env.ORDINARY_STARTED_AT),
-    umask: parseInt(env.ORDINARY_UMASK, 8),
-    jobs: Number(env.CARGO_BUILD_JOBS),
-    locale: env.LC_ALL, timezone: env.TZ, uid: process.getuid(),
-  },
-  rustc: env.ORDINARY_RUSTC, node: env.ORDINARY_NODE,
-  cargo_messages: env.ORDINARY_MESSAGES, cargo_metadata: env.ORDINARY_METADATA,
-  rustflags: env.ORDINARY_RUSTFLAGS,
-}
-if (
-  capture.environment.target_root !== env.CARGO_TARGET_DIR ||
-  capture.environment.cargo_home !== env.CARGO_HOME
-)
-  throw Error('Compiler-visible ordinary roots must be canonical')
-fs.writeFileSync(process.argv[2], JSON.stringify(capture) + '\n', { flag: 'wx', mode: 0o600 })
-JAVASCRIPT
+  [[ "$(realpath "$CARGO_TARGET_DIR")" == "$CARGO_TARGET_DIR" && "$(realpath "$CARGO_HOME")" == "$CARGO_HOME" ]] || { echo 'Compiler-visible ordinary roots must be canonical' >&2; exit 1; }
+  (set -o noclobber; umask 077; jq -nc \
+    --arg role "$ordinary_role" --arg source "$SOURCE_COMMIT" --arg checkout "$(pwd -P)" \
+    --arg target "$CARGO_TARGET_DIR" --arg home "$CARGO_HOME" \
+    --argjson started "$ordinary_started_at" --argjson umask "$((8#$ordinary_umask))" \
+    --argjson jobs "$CARGO_BUILD_JOBS" --arg locale "$LC_ALL" --arg timezone "$TZ" --argjson uid "$(id -u)" \
+    --arg rustc "$ordinary_rustc" --arg node "$ordinary_node" --arg messages "$ordinary_messages" \
+    --arg metadata "$tool_root/cargo-metadata.json" --arg rustflags "$RUNNER_TEMP/ordinary-rustflags/rustflags.json" \
+    '{role: $role, source_commit: $source,
+      environment: {checkout_root: $checkout, target_root: $target, cargo_home: $home,
+        started_at_seconds: $started, umask: $umask, jobs: $jobs, locale: $locale, timezone: $timezone, uid: $uid},
+      rustc: $rustc, node: $node, cargo_messages: $messages, cargo_metadata: $metadata, rustflags: $rustflags}' \
+    > "$RUNNER_TEMP/ordinary-capture.json")
   "$ORDINARY_RELEASE_PRODUCER" ordinary-measure \
     --request "$RUNNER_TEMP/ordinary-capture.json" \
     --output "$RUNNER_TEMP/fastly-observation"

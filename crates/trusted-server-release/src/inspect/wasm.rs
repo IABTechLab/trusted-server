@@ -14,10 +14,11 @@ use crate::error::ReleaseError;
 /// Reviewed import modules of the Fastly Compute host ABI.
 ///
 /// Observed in release builds of `trusted-server-adapter-fastly`: WASI
-/// preview 1 plus these `fastly_*` hostcall modules. The locked SDK 0.13.1
-/// also uses the reviewed asynchronous I/O module supported by Viceroy 0.21.0.
+/// preview 1 plus these `fastly_*` hostcall modules. `EdgeZero` initializes
+/// the SDK through `fastly_abi`, and the SDK also uses asynchronous I/O.
 /// Adding a module changes the host ABI policy and requires review.
 pub(crate) const FASTLY_IMPORT_MODULES: &[&str] = &[
+    "fastly_abi",
     "fastly_async_io",
     "fastly_cache",
     "fastly_compute_runtime",

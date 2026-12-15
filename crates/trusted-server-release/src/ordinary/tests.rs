@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
 
-use super::{Observation, compare, observation, pair};
+use super::{Observation, compare, diagnostic, observation, pair};
+use crate::error::ReleaseError;
 
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
 
@@ -190,7 +191,6 @@ fn rejects_equal_artifact_claims_over_different_build_inputs() {
         "recipe_sha256",
         "cargo_lock_sha256",
         "npm_lock_sha256",
-        "js_inventory_sha256",
     ] {
         let mut changed = reproduction();
         changed[field] = json!("3".repeat(if field == "source_commit" { 40 } else { 64 }));
@@ -209,6 +209,39 @@ fn rejects_equal_artifact_claims_over_different_build_inputs() {
             "should reject a changed tool identity"
         );
     }
+}
+
+#[test]
+fn js_inventory_mismatch_preserves_final_byte_diagnostics() {
+    let mut changed = reproduction();
+    changed["js_inventory_sha256"] = json!("3".repeat(64));
+    let error = compare(parse(&fixture()), parse(&changed), WASM, WASM)
+        .err()
+        .expect("should reject different JavaScript inventories even when wasm matches");
+    assert!(
+        matches!(error.current_context(), ReleaseError::RebuildInputs),
+        "should identify the inventory mismatch"
+    );
+    let different = [WASM, b"\0\x02\x01x"].concat();
+    changed["artifact"] = json!({
+        "size": different.len(), "sha256": hex::encode(Sha256::digest(&different))
+    });
+    let error = compare(parse(&fixture()), parse(&changed), WASM, &different)
+        .err()
+        .expect("should reject actual different wasm bytes");
+    let failure = error
+        .downcast_ref::<diagnostic::Failure>()
+        .expect("should retain measured byte diagnostics")
+        .value();
+    assert_eq!(
+        failure["code"], "final_bytes_mismatch",
+        "should report actual nondeterminism"
+    );
+    assert_eq!(
+        failure["facts"]["first_difference_offset"],
+        WASM.len(),
+        "should retain the first measured difference"
+    );
 }
 
 #[test]

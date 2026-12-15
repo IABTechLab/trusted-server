@@ -1,0 +1,5 @@
+# Dedicated clippy config for scripts/lint-core-block-on.sh. Core production
+# code awaits; only adapter entry points may bridge with a blocking executor.
+disallowed-methods = [
+    { path = "futures::executor::block_on", reason = "core runs inside adapter executors, where a nested `block_on` panics on Fastly; await instead" },
+]

@@ -3,7 +3,7 @@
 //! The denylists are a backstop; the Task 7 boundary and preparation callers
 //! supply per-tool allowlists.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 
 use error_stack::Report;
@@ -66,14 +66,14 @@ const INJECTION_EXACT: [&str; 42] = [
     "VISUAL",
     "_JAVA_OPTIONS",
 ];
-/// Uppercased credential name prefixes accepted only as secrets.
+/// Uppercased credential name prefixes blocked from subprocess environments.
 const CREDENTIAL_PREFIXES: [&str; 2] = ["AWS_", "FASTLY_"];
 /// Uppercased `aws-lc-sys` system-library switch, also per target as
 /// `<name>_<triple>`. It shares the `AWS_` prefix but carries no credential.
 const BUILD_SWITCH: &str = "AWS_LC_SYS_USE_SYSTEM";
 /// Uppercased `CARGO_REGISTRIES_<name>_TOKEN` registry credential affixes.
 const CARGO_REGISTRIES_TOKEN: (&str, &str) = ("CARGO_REGISTRIES_", "_TOKEN");
-/// Uppercased credential names accepted only as secrets.
+/// Uppercased credential names blocked from subprocess environments.
 const CREDENTIAL_EXACT: [&str; 8] = [
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     "ACTIONS_RUNTIME_TOKEN",
@@ -84,13 +84,6 @@ const CREDENTIAL_EXACT: [&str; 8] = [
     "NPM_TOKEN",
     "SIGSTORE_ID_TOKEN",
 ];
-
-/// One explicit child environment entry.
-#[derive(Clone)]
-pub(super) struct EnvironmentValue {
-    pub(super) value: OsString,
-    pub(super) secret: bool,
-}
 
 fn upper_name(name: &OsStr) -> String {
     name.to_string_lossy().to_ascii_uppercase()
@@ -109,7 +102,7 @@ fn is_injection(name: &OsStr) -> bool {
         || INJECTION_EXACT.contains(&upper.as_str())
 }
 
-pub(super) fn is_credential(name: &OsStr) -> bool {
+fn is_credential(name: &OsStr) -> bool {
     let upper = upper_name(name);
     let (registries, token) = CARGO_REGISTRIES_TOKEN;
     let registry_token = upper.starts_with(registries) && upper.ends_with(token);
@@ -133,55 +126,24 @@ pub(super) fn is_credential(name: &OsStr) -> bool {
         || CREDENTIAL_EXACT.contains(&upper.as_str())
 }
 
-/// Exact names an orchestrator may set explicitly through
-/// [`BoundedCommand::tool_selector_environment`] despite the injection denylist.
-const TOOL_SELECTORS: [&str; 1] = ["RUSTC"];
-
 impl BoundedCommand {
-    pub(super) fn insert_environment(
-        self,
-        name: &OsStr,
-        value: &OsStr,
-        secret: bool,
-    ) -> Result<Self, Report<ReleaseError>> {
-        self.insert_checked(name, value, secret, false)
-    }
-
-    /// Adds one explicitly selected tool path, such as the compiler.
-    ///
-    /// The generic [`Self::environment`] keeps rejecting every tool selector,
-    /// because an inherited or attacker-chosen `RUSTC` swaps the compiler.
-    /// This method accepts only the names in [`TOOL_SELECTORS`], only with an
-    /// absolute path, and only once.
+    /// Adds one non-secret variable to the explicit child environment.
     ///
     /// # Errors
     ///
-    /// Returns [`ReleaseError::Process`] for any other name, a relative or
-    /// empty value, or a repeated name.
-    pub(crate) fn tool_selector_environment(
-        self,
+    /// Returns [`ReleaseError::Process`] for malformed or duplicate variables,
+    /// for credentials, and for settings that inject code or configuration.
+    pub(crate) fn environment(
+        mut self,
         name: impl AsRef<OsStr>,
         value: impl AsRef<OsStr>,
     ) -> Result<Self, Report<ReleaseError>> {
         let (name, value) = (name.as_ref(), value.as_ref());
-        let selectable = TOOL_SELECTORS
-            .iter()
-            .any(|selector| name == OsStr::new(selector));
-        if !selectable || !value.as_bytes().starts_with(b"/") {
+        if is_credential(name) {
             return Err(invalid(format!(
-                "{name:?} is not an explicitly selectable tool with an absolute path"
+                "credential variable {name:?} is not allowed in subprocess environments"
             )));
         }
-        self.insert_checked(name, value, false, true)
-    }
-
-    fn insert_checked(
-        mut self,
-        name: &OsStr,
-        value: &OsStr,
-        secret: bool,
-        tool_selector: bool,
-    ) -> Result<Self, Report<ReleaseError>> {
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || name_bytes.contains(&b'=') || name_bytes.contains(&0) {
             return Err(invalid(format!(
@@ -193,7 +155,7 @@ impl BoundedCommand {
                 "environment variable {name:?} value contains NUL"
             )));
         }
-        if !tool_selector && is_injection(name) {
+        if is_injection(name) {
             return Err(invalid(format!(
                 "environment variable {name:?} injects code or configuration"
             )));
@@ -212,16 +174,8 @@ impl BoundedCommand {
                 "environment variable {name:?} is set twice"
             )));
         }
-        self.environment.insert(
-            name.to_os_string(),
-            EnvironmentValue {
-                value: value.to_os_string(),
-                secret,
-            },
-        );
+        self.environment
+            .insert(name.to_os_string(), value.to_os_string());
         Ok(self)
     }
 }
-
-#[cfg(test)]
-mod selector_tests;

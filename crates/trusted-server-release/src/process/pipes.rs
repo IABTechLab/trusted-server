@@ -1,6 +1,6 @@
 //! Bounded concurrent draining of child pipes.
 
-use std::io::{self, Read, Write as _};
+use std::io::{self, Read};
 use std::process::Child;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -22,52 +22,35 @@ struct Drained {
 }
 
 /// Captured output of both streams after every pipe thread finished.
-#[derive(Default)]
 pub(super) struct DrainedOutput {
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
     pub(super) overflowed: Option<Stream>,
-    pub(super) stderr_truncated: bool,
 }
 
-/// Drain and stdin-writer threads attached to one child.
+/// Drain threads attached to one child.
 pub(super) struct Pipes {
     stdout: JoinHandle<io::Result<Drained>>,
     stderr: JoinHandle<io::Result<Drained>>,
-    stdin: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Pipes {
     pub(super) fn start(
         child: &mut Child,
-        stdin_bytes: Option<Vec<u8>>,
         limits: &ProcessLimits,
     ) -> Option<(Self, Receiver<Stream>)> {
         let stdout = child.stdout.take()?;
         let stderr = child.stderr.take()?;
-        let stdin = match stdin_bytes {
-            Some(bytes) => Some((child.stdin.take()?, bytes)),
-            None => None,
-        };
         let (sender, overflow) = mpsc::channel();
         let pipes = Self {
             stdout: drain(stdout, Stream::Stdout, limits.stdout_max, sender.clone()),
             stderr: drain(stderr, Stream::Stderr, limits.stderr_max, sender),
-            stdin: stdin.map(|(mut pipe, bytes)| {
-                thread::spawn(move || match pipe.write_all(&bytes) {
-                    // A child that stops reading early is not a pipe failure.
-                    Err(source) if source.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-                    other => other,
-                })
-            }),
         };
         Some((pipes, overflow))
     }
 
     fn finished(&self) -> bool {
-        self.stdout.is_finished()
-            && self.stderr.is_finished()
-            && self.stdin.as_ref().is_none_or(JoinHandle::is_finished)
+        self.stdout.is_finished() && self.stderr.is_finished()
     }
 
     /// Joins every pipe thread within [`KILL_GRACE`].
@@ -86,9 +69,6 @@ impl Pipes {
             }
             thread::sleep(POLL_INTERVAL);
         }
-        if let Some(stdin) = self.stdin {
-            joined(stdin)?;
-        }
         let stdout = joined(self.stdout)?;
         let stderr = joined(self.stderr)?;
         let overflowed = if stdout.overflowed {
@@ -102,7 +82,6 @@ impl Pipes {
             stdout: stdout.bytes,
             stderr: stderr.bytes,
             overflowed,
-            stderr_truncated: stderr.overflowed,
         })
     }
 }

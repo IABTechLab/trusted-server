@@ -73,6 +73,22 @@ fn release_archive_has_only_fixed_paths_bytes_and_metadata() {
     assert_eq!(count, 4, "should contain exactly four members");
 }
 
+#[test]
+fn release_archive_bytes_are_pinned() {
+    let bytes = release_bytes(WASM).expect("should build normalized archive");
+
+    assert_eq!(
+        bytes.get(..10),
+        Some(&b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"[..]),
+        "should fix the gzip header"
+    );
+    assert_eq!(
+        digest(&bytes),
+        "ea2d7e2a7e706596632994e2053d2308b093d6c0e5b1cb6f329267648bc1cf07",
+        "should keep normalized package bytes stable for the fixture"
+    );
+}
+
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -415,9 +431,16 @@ fn rejects_oversized_members_and_nonzero_directories_before_allocation() {
     for (offset, size) in [(0, 1), (1024, MODULE_LIMIT + 1), (2048, MANIFEST_LIMIT + 1)] {
         let mut tar = tar_bytes();
         change_header(&mut tar, offset, |header| header.set_size(size));
+        let error = check_archive(&compress(&tar), &digest(WASM))
+            .expect_err("should reject an oversized declared member");
+        let expected = if offset == 0 {
+            "nonzero size"
+        } else {
+            "exceeds its byte bound"
+        };
         assert!(
-            check_archive(&compress(&tar), &digest(WASM)).is_err(),
-            "should reject declared size {size} at header {offset}"
+            format!("{error:?}").contains(expected),
+            "should reject declared size {size} at header {offset} before reading: {error:?}"
         );
     }
     let mut expanded = Expanded {

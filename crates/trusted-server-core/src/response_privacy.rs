@@ -9,11 +9,12 @@
 //! cache such as Cloudflare would otherwise serve an operator/origin
 //! `Cache-Control: public` on a cookie-bearing response as-is.
 
-use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Response, header};
+use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, Uri, header};
 
 use crate::cache_policy::{
     CacheControlPolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
-    is_edge_cache_header_name, remove_edge_cache_headers,
+    cache_control_headers_forbid_shared_storage, is_edge_cache_header_name,
+    remove_edge_cache_headers,
 };
 use crate::settings::Settings;
 
@@ -24,7 +25,80 @@ use crate::settings::Settings;
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalPrivateResponse;
 
+/// Error privacy selected before a creative request is dispatched.
+#[derive(Debug, Clone, Copy)]
+pub struct CreativeProxyErrorPrivacy {
+    applies: bool,
+}
+
+impl CreativeProxyErrorPrivacy {
+    /// Capture whether this is the signed creative GET route.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use edgezero_core::http::{Method, Uri};
+    /// use trusted_server_core::response_privacy::CreativeProxyErrorPrivacy;
+    /// let policy = CreativeProxyErrorPrivacy::for_request(&Method::GET, &Uri::from_static("/first-party/proxy"));
+    /// ```
+    #[must_use]
+    pub fn for_request(method: &Method, uri: &Uri) -> Self {
+        Self {
+            applies: method == Method::GET && uri.path() == "/first-party/proxy",
+        }
+    }
+
+    /// Mark creative client/server errors before adapter finalization.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use edgezero_core::{body::Body, http::{Method, Uri, response_builder}};
+    /// use trusted_server_core::response_privacy::CreativeProxyErrorPrivacy;
+    /// let policy = CreativeProxyErrorPrivacy::for_request(&Method::GET, &Uri::from_static("/first-party/proxy"));
+    /// let mut response = response_builder().status(502).body(Body::empty()).expect("should build response");
+    /// policy.apply(&mut response);
+    /// assert_eq!(response.headers()["cache-control"], "no-store, private");
+    /// ```
+    pub fn apply(self, response: &mut Response) {
+        if self.applies
+            && (response.status().is_client_error() || response.status().is_server_error())
+        {
+            enforce_terminal_private_cache_privacy(response);
+        }
+    }
+}
+
 const INACTIVE_AD_STACK_BROWSER_CACHE_CONTROL: &str = "private, max-age=60";
+
+/// Operator `response_headers` names that Trusted Server never sends.
+///
+/// Response egress owns message framing: it refuses a response that declares
+/// `Trailer`, frames the body itself, and strips the hop-by-hop fields. A
+/// `Connection` value also removes the fields it names, and a malformed one
+/// fails the response with a 500 before commit.
+const FORBIDDEN_OPERATOR_RESPONSE_HEADERS: [&str; 11] = [
+    "trailer",
+    "content-length",
+    "connection",
+    "keep-alive",
+    "te",
+    "transfer-encoding",
+    "upgrade",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "http2-settings",
+];
+
+/// Whether `name` is an operator response header that Trusted Server never sends.
+///
+/// Matches [`FORBIDDEN_OPERATOR_RESPONSE_HEADERS`] case-insensitively.
+pub(crate) fn is_forbidden_operator_response_header(name: &str) -> bool {
+    FORBIDDEN_OPERATOR_RESPONSE_HEADERS
+        .iter()
+        .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
+}
 
 #[derive(Debug, Clone, Copy)]
 struct GeneratedInactiveAdStackBrowserCachePolicy;
@@ -35,7 +109,7 @@ fn cache_control_is_private_or_no_store(response: &Response) -> bool {
 
 /// Returns whether `Cache-Control` prohibits storage by shared caches.
 pub(crate) fn cache_control_forbids_shared_storage(headers: &HeaderMap) -> bool {
-    cache_control_headers_are_private_or_no_store(headers)
+    cache_control_headers_forbid_shared_storage(headers)
 }
 
 fn has_generated_inactive_ad_stack_browser_cache_policy(response: &Response) -> bool {
@@ -84,7 +158,17 @@ pub fn enforce_private_no_store(response: &mut Response) {
 }
 
 /// Marks a Trusted Server response as terminal-private and applies its cache policy.
-pub(crate) fn enforce_terminal_private_cache_privacy(response: &mut Response) {
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::body::Body;
+/// use edgezero_core::http::Response;
+/// use trusted_server_core::response_privacy::enforce_terminal_private_cache_privacy;
+/// let mut response = Response::new(Body::empty());
+/// enforce_terminal_private_cache_privacy(&mut response);
+/// ```
+pub fn enforce_terminal_private_cache_privacy(response: &mut Response) {
     enforce_private_no_store(response);
     response.extensions_mut().insert(TerminalPrivateResponse);
 }
@@ -115,7 +199,8 @@ pub fn enforce_uncacheable_cache_privacy(response: &mut Response) {
 /// must never be shared-cached, or a shared cache could replay one user's
 /// `Set-Cookie` to others.
 ///
-/// Origin `private`/`no-store` policies remain unchanged, but the generated
+/// Whole-response origin `private`/`no-store` policies remain unchanged.
+/// Field-qualified `private` is insufficient for cookie privacy. The generated
 /// inactive-stack browser policy is downgraded to `private, max-age=0`. CDN
 /// cache headers are always stripped so a cookie response cannot retain shared
 /// cacheability.
@@ -144,6 +229,15 @@ pub fn enforce_set_cookie_cache_privacy(response: &mut Response) {
         .remove::<GeneratedInactiveAdStackBrowserCachePolicy>();
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OperatorResponseHeadersApplied;
+
+#[derive(Clone, Copy, Debug)]
+enum OperatorHeaderScope {
+    Identity,
+    All,
+}
+
 /// Applies operator-configured `settings.response_headers` with cookie-privacy
 /// hardening.
 ///
@@ -153,39 +247,75 @@ pub fn enforce_set_cookie_cache_privacy(response: &mut Response) {
 /// (`Cache-Control` and runtime edge-cache headers) are skipped so operators
 /// cannot re-enable shared caching for per-user payloads. After the operator
 /// headers are applied the cookie-privacy downgrade runs once more, so a
-/// configured `Set-Cookie` combined with public edge-cache headers cannot
+/// configured `Set-Cookie` is appended once without replacing existing cookies.
+/// A configured cookie combined with public edge-cache headers cannot
 /// produce a shared-cacheable cookie-bearing response.
 ///
-/// Invalid header names/values are logged and skipped rather than panicking, so
-/// a misconfigured operator header can never take down a request.
+/// The entries [`warn_skipped_operator_response_headers`] reports are skipped
+/// here without a log, so a misconfigured operator header never takes down a
+/// request and a request that applies the headers twice still warns once.
 pub fn apply_response_headers_with_cache_privacy(settings: &Settings, response: &mut Response) {
+    apply_operator_response_headers(settings, response, OperatorHeaderScope::All);
+}
+
+/// Settles operator content type and cookies before identity eligibility is checked.
+///
+/// Shares the one-time representation and cookie marker with the adapter's full
+/// header pass, so that pass cannot restore a cookie removed by identity filtering.
+/// Ordinary overrides remain the responsibility of the full adapter pass.
+pub(crate) fn apply_identity_response_headers_with_cache_privacy(
+    settings: &Settings,
+    response: &mut Response,
+) {
+    apply_operator_response_headers(settings, response, OperatorHeaderScope::Identity);
+}
+
+fn apply_operator_response_headers(
+    settings: &Settings,
+    response: &mut Response,
+    scope: OperatorHeaderScope,
+) {
     enforce_set_cookie_cache_privacy(response);
 
-    let response_is_uncacheable = cache_control_forbids_shared_storage(response.headers());
+    // Preserve field-level origin privacy too: operator overrides must not
+    // remove restrictions even when they allow storage of the remaining fields.
+    let response_is_uncacheable = cache_control_is_private_or_no_store(response);
     enforce_uncacheable_cache_privacy(response);
 
+    // Representation and cookie provenance settle before identity finalization.
+    // Ordinary overrides still run after adapters emit standard geo/version headers.
+    let repeated = response
+        .extensions_mut()
+        .insert(OperatorResponseHeadersApplied)
+        .is_some();
     for (key, value) in &settings.response_headers {
+        let Ok((name, value)) = operator_response_header(key, value) else {
+            continue;
+        };
+        let identity_header = name == header::CONTENT_TYPE || name == header::SET_COOKIE;
+        if matches!(scope, OperatorHeaderScope::Identity) && !identity_header {
+            continue;
+        }
+        if repeated && identity_header {
+            continue;
+        }
         if response_is_uncacheable
-            && (key.eq_ignore_ascii_case(header::CACHE_CONTROL.as_str())
-                || is_edge_cache_header_name(key))
+            && (name == header::CACHE_CONTROL || is_edge_cache_header_name(name.as_str()))
         {
             continue;
         }
-        let header_name = match HeaderName::from_bytes(key.as_bytes()) {
-            Ok(name) => name,
-            Err(_) => {
-                log::warn!("Skipping invalid configured response header name {key}");
-                continue;
+        if name == header::SET_COOKIE {
+            if !response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|existing| existing == value)
+            {
+                response.headers_mut().append(name, value);
             }
-        };
-        let header_value = match HeaderValue::from_str(value) {
-            Ok(value) => value,
-            Err(_) => {
-                log::warn!("Skipping invalid configured response header value for {key}");
-                continue;
-            }
-        };
-        response.headers_mut().insert(header_name, header_value);
+        } else {
+            response.headers_mut().insert(name, value);
+        }
     }
 
     enforce_uncacheable_cache_privacy(response);
@@ -195,6 +325,62 @@ pub fn apply_response_headers_with_cache_privacy(settings: &Settings, response: 
     // pre-apply pass could not see. Re-run the downgrade so the final response
     // can never pair Set-Cookie with shared cacheability.
     enforce_set_cookie_cache_privacy(response);
+    if response
+        .extensions()
+        .get::<TerminalPrivateResponse>()
+        .is_some()
+    {
+        enforce_private_no_store(response);
+    }
+}
+
+/// Logs one warning for each configured response header that
+/// [`apply_response_headers_with_cache_privacy`] skips.
+///
+/// `Trailer`, `Content-Length`, and the hop-by-hop fields are skipped because
+/// response egress owns them, and an invalid name or value because it cannot be
+/// sent. Validation rejects them all, but a config that predates the rejection
+/// can still carry them. Each adapter calls this once per request, so a skipped
+/// entry warns once however often the request applies the operator headers.
+pub fn warn_skipped_operator_response_headers(settings: &Settings) {
+    for (key, value) in &settings.response_headers {
+        match operator_response_header(key, value) {
+            Ok(_) => {}
+            Err(SkippedOperatorHeader::Forbidden) => log::warn!(
+                "Skipping configured response header `{key}`: framing and hop-by-hop fields belong to response egress"
+            ),
+            Err(SkippedOperatorHeader::InvalidName) => {
+                log::warn!("Skipping invalid configured response header name {key}");
+            }
+            Err(SkippedOperatorHeader::InvalidValue) => {
+                log::warn!("Skipping invalid configured response header value for {key}");
+            }
+        }
+    }
+}
+
+/// Why a configured response header entry is never sent.
+enum SkippedOperatorHeader {
+    /// A framing or hop-by-hop field, which response egress owns.
+    Forbidden,
+    /// A name that is not a valid header name.
+    InvalidName,
+    /// A value that is not a valid header value.
+    InvalidValue,
+}
+
+/// Parses the configured response header entry `key: value`, or says why it is skipped.
+fn operator_response_header(
+    key: &str,
+    value: &str,
+) -> Result<(HeaderName, HeaderValue), SkippedOperatorHeader> {
+    if is_forbidden_operator_response_header(key) {
+        return Err(SkippedOperatorHeader::Forbidden);
+    }
+    let name =
+        HeaderName::from_bytes(key.as_bytes()).map_err(|_| SkippedOperatorHeader::InvalidName)?;
+    let value = HeaderValue::from_str(value).map_err(|_| SkippedOperatorHeader::InvalidValue)?;
+    Ok((name, value))
 }
 
 #[cfg(test)]
@@ -204,6 +390,153 @@ mod tests {
     use edgezero_core::http::response_builder;
 
     use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
+    use crate::test_support::logging::LogCapture;
+
+    #[test]
+    fn identity_then_adapter_pass_shares_cookie_and_representation_provenance() {
+        let settings = settings_with_response_headers(&[
+            ("content-type", "application/json"),
+            ("set-cookie", "ts-ec=external"),
+            ("x-ts-version", "operator-version"),
+        ]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+
+        apply_identity_response_headers_with_cache_privacy(&settings, &mut response);
+
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "should settle content type before identity eligibility"
+        );
+        assert!(
+            response.headers().contains_key(header::SET_COOKIE),
+            "should expose the external cookie before core provenance filtering"
+        );
+        assert!(
+            !response.headers().contains_key("x-ts-version"),
+            "should leave ordinary operator overrides for the adapter's stage"
+        );
+        response.headers_mut().remove(header::SET_COOKIE);
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        response
+            .headers_mut()
+            .insert("x-ts-version", HeaderValue::from_static("adapter-version"));
+
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should not reintroduce the externally filtered managed cookie"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain",
+            "should not reapply operator content type after the identity stage"
+        );
+        assert_eq!(
+            response.headers()["x-ts-version"],
+            "operator-version",
+            "should preserve ordinary operator overrides at the adapter stage"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, max-age=0",
+            "should retain cookie cache privacy after the cookie is filtered"
+        );
+    }
+
+    #[test]
+    fn configured_cookie_preserves_existing_cookies_without_duplicates() {
+        let settings =
+            settings_with_response_headers(&[("set-cookie", "operator=present; Path=/")]);
+        let mut response = response_builder()
+            .header(header::SET_COOKIE, "ts-ec=held; Path=/")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build cookie response");
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().expect("should encode cookie"))
+            .collect();
+        assert_eq!(
+            cookies,
+            ["ts-ec=held; Path=/", "operator=present; Path=/"],
+            "should preserve both cookies exactly once across repeated finalization"
+        );
+    }
+
+    #[test]
+    fn repeated_operator_pass_preserves_cookie_provenance_and_ordinary_overrides() {
+        let settings = settings_with_response_headers(&[
+            ("content-type", "application/json"),
+            ("set-cookie", "ts-ec=external"),
+            ("x-ts-version", "operator-version"),
+        ]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        assert!(
+            response.headers().contains_key(header::SET_COOKIE),
+            "should apply external cookie before core filtering"
+        );
+        response.headers_mut().remove(header::SET_COOKIE);
+        response
+            .headers_mut()
+            .insert("x-ts-version", HeaderValue::from_static("adapter-version"));
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "should not reintroduce externally filtered cookie"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "should retain settled representation"
+        );
+        assert_eq!(
+            response.headers()["x-ts-version"],
+            "operator-version",
+            "should retain ordinary operator precedence after platform headers"
+        );
+    }
+
+    #[test]
+    fn proxy_policy_terminal_privacy_survives_operator_validators() {
+        let settings = settings_with_response_headers(&[
+            ("cache-control", "public, max-age=3600"),
+            ("etag", "reader-specific"),
+            ("expires", "Wed, 01 Jan 2031 00:00:00 GMT"),
+        ]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+        enforce_terminal_private_cache_privacy(&mut response);
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, private"),
+            "should not restore public caching"
+        );
+        assert!(
+            !response.headers().contains_key(header::ETAG),
+            "should not restore identity response validators"
+        );
+        assert!(
+            !response.headers().contains_key(header::EXPIRES),
+            "should not restore identity response expiry"
+        );
+    }
 
     fn settings_with_response_headers(headers: &[(&str, &str)]) -> Settings {
         let mut s = Settings::from_toml(
@@ -278,7 +611,9 @@ mod tests {
             ("public, x=\"private, no-store\"", false),
             (r#"public, x="private\", no-store", max-age=60"#, false),
             (r#"public, x="private\\", no-store"#, true),
-            ("Private=\"set-cookie\", max-age=60", true),
+            ("Private=\"set-cookie\", max-age=60", false),
+            ("private=\"X-Reader-Hint, no-store\", max-age=60", false),
+            ("Private, max-age=60", true),
             ("No-Store", true),
         ] {
             let response = response_builder()
@@ -475,6 +810,62 @@ mod tests {
     }
 
     #[test]
+    fn preserves_field_qualified_private_against_operator_cache_headers_without_cookie() {
+        let mut settings = settings_with_response_headers(&[
+            ("cache-control", "public, max-age=3600"),
+            ("x-operator", "present"),
+        ]);
+        for name in EDGE_CACHE_HEADER_NAMES {
+            settings
+                .response_headers
+                .insert((*name).to_string(), "max-age=3600".to_string());
+        }
+        let origin_policy = "max-age=600, private=\"X-Reader-Hint\"";
+        let mut response = response_builder()
+            .header(header::CACHE_CONTROL, origin_policy)
+            .header("x-reader-hint", "reader-specific")
+            .header(header::ETAG, "\"origin\"")
+            .header("surrogate-control", "max-age=600")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build cookieless origin response");
+
+        for _ in 0..2 {
+            apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                origin_policy,
+                "should preserve the origin's field-level privacy across operator passes"
+            );
+            for name in EDGE_CACHE_HEADER_NAMES {
+                assert!(
+                    !response.headers().contains_key(*name),
+                    "should prevent shared-cache overrides through {name}"
+                );
+            }
+            assert_eq!(
+                response.headers()["x-reader-hint"],
+                "reader-specific",
+                "should retain the field protected by the origin policy"
+            );
+            assert_eq!(
+                response.headers()[header::ETAG],
+                "\"origin\"",
+                "should retain origin revalidation metadata"
+            );
+            assert_eq!(
+                response.headers()["x-operator"],
+                "present",
+                "should still apply unrelated operator headers"
+            );
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "should exercise the cookieless operator guard"
+            );
+        }
+    }
+
+    #[test]
     fn preserves_private_no_store_against_operator_cache_headers_without_cookie() {
         let settings = settings_with_response_headers(&[
             ("cache-control", "public, max-age=600"),
@@ -608,6 +999,85 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("value"),
             "operator headers should still apply to cacheable responses"
+        );
+    }
+
+    #[test]
+    fn skips_operator_framing_and_hop_by_hop_entries_and_warns_once_each() {
+        let forbidden = [
+            "Trailer",
+            "Content-Length",
+            "Connection",
+            "Keep-Alive",
+            "TE",
+            "Transfer-Encoding",
+            "Upgrade",
+            "Proxy-Connection",
+            "Proxy-Authenticate",
+            "Proxy-Authorization",
+            "HTTP2-Settings",
+        ];
+        let mut entries: Vec<(&str, &str)> = forbidden
+            .iter()
+            .map(|name| (*name, "example-value"))
+            .collect();
+        entries.push(("x-example", "example-value"));
+        entries.push(("x example", "example-value"));
+        entries.push(("x-invalid-value", "example\nvalue"));
+        let settings = settings_with_response_headers(&entries);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+        let capture = LogCapture::start();
+
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        let applying = capture.take_all();
+        warn_skipped_operator_response_headers(&settings);
+        let warnings = capture.take_warnings();
+
+        assert!(
+            applying.is_empty(),
+            "should skip the entries without logging while applying them"
+        );
+        for name in forbidden {
+            assert!(
+                !response.headers().contains_key(name),
+                "should skip the operator {name} entry"
+            );
+            assert_eq!(
+                warnings
+                    .iter()
+                    .filter(|warning| warning.message.contains(&format!("`{name}`")))
+                    .count(),
+                1,
+                "should warn once that the operator {name} entry is skipped"
+            );
+        }
+        assert!(
+            !response.headers().contains_key("x-invalid-value"),
+            "should skip the operator entry with an invalid value"
+        );
+        for message in [
+            "Skipping invalid configured response header name x example",
+            "Skipping invalid configured response header value for x-invalid-value",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.message == message),
+                "should warn `{message}`"
+            );
+        }
+        assert_eq!(
+            warnings.len(),
+            forbidden.len() + 2,
+            "should warn about the skipped entries only"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-example")
+                .and_then(|value| value.to_str().ok()),
+            Some("example-value"),
+            "should still apply the other operator entries"
         );
     }
 }

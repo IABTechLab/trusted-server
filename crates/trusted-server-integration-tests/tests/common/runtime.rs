@@ -52,6 +52,9 @@ pub enum TestError {
     #[display("JSON field assertion failed: {field}")]
     JsonFieldMismatch { field: String },
 
+    #[display("Response header `{name}` is missing or empty")]
+    MissingHeader { name: String },
+
     // Resource/config errors
     #[display("Failed to generate runtime configuration")]
     ConfigGeneration,
@@ -81,9 +84,10 @@ pub trait RuntimeProcessHandle: Send + Sync {}
 
 /// Trait defining how to run the trusted-server on different platforms.
 ///
-/// Runtime fixtures supply application configuration (origin URL, integrations,
-/// etc.) separately from the WASM binary, alongside platform-specific resources
-/// (e.g. Viceroy's `fastly.toml` config, KV and secret stores).
+/// The application configuration (origin URL, integrations, etc.) is baked
+/// into the WASM binary at build time via `build.rs`. The runtime environment
+/// only needs the WASM binary path and its own platform-specific config
+/// (e.g. Viceroy's `fastly.toml` for KV stores and secret stores).
 pub trait RuntimeEnvironment: Send + Sync {
     /// Platform identifier (e.g., "fastly", "cloudflare")
     fn id(&self) -> &'static str;
@@ -95,11 +99,6 @@ pub trait RuntimeEnvironment: Send + Sync {
     /// Returns [`TestError::RuntimeSpawn`] if the process cannot be started.
     /// Returns [`TestError::RuntimeNotReady`] if the health check times out.
     fn spawn(&self, wasm_path: &Path) -> TestResult<RuntimeProcess>;
-
-    /// Health check endpoint (may differ by platform)
-    fn health_check_path(&self) -> &str {
-        "/health"
-    }
 
     /// Platform-specific environment variables
     // Provided for future runtime implementations; not yet called in-tree.
@@ -121,8 +120,8 @@ pub fn wasm_binary_path() -> PathBuf {
 
 /// Get the fixed origin port used for Docker container port mapping.
 ///
-/// This must match the origin port in the generated runtime application
-/// configuration and the container host-port mapping.
+/// This must match the port baked into the WASM binary via
+/// `TRUSTED_SERVER__PUBLISHER__ORIGIN_URL` at build time.
 pub fn origin_port() -> u16 {
     match std::env::var("INTEGRATION_ORIGIN_PORT") {
         Ok(value) => value

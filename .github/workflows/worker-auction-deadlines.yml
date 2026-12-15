@@ -2,11 +2,20 @@ name: Worker auction deadline runtime regressions
 
 on:
   pull_request:
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!*.md"
+      - "docs/guide/integration-guide.md"
   push:
     branches: [main]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
   worker-deadlines:
@@ -30,12 +39,25 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.versions.outputs.node }}
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
+      - name: Check Cloudflare smoke tool selection
+        if: matrix.adapter == 'cloudflare'
+        run: node --test scripts/smoke-cloudflare.test.mjs
+      - name: Check runtime-store harness cleanup
+        run: node --test scripts/test-runtime-stores.test.mjs
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
           target: ${{ matrix.adapter == 'cloudflare' && 'wasm32-unknown-unknown' || 'wasm32-wasip1' }}
           components: clippy
-          cache-key: worker-deadline-${{ matrix.adapter }}
+          # Restore-only: spin builds a debug wasm32-wasip1 example (saved by
+          # test-rust as rust-wasip1); cloudflare restores rust-wasm-unknown
+          # (saved by test-cloudflare).
+          cache-key: ${{ matrix.adapter == 'cloudflare' && 'rust-wasm-unknown' || 'rust-wasip1' }}
+          save-cache: "false"
       - name: Install JS dependencies
         working-directory: crates/trusted-server-js/lib
         run: npm ci
@@ -55,11 +77,27 @@ jobs:
           else
             cargo clippy --locked -p trusted-server-adapter-spin --example deadline-runtime --target wasm32-wasip1 --features spin -- -D warnings
           fi
+      - name: Build actual request-store fixture
+        shell: bash
+        run: |
+          if [ "${{ matrix.adapter }}" = cloudflare ]; then
+            cargo build --locked -p trusted-server-adapter-cloudflare --example store-runtime --target wasm32-unknown-unknown --features cloudflare
+          else
+            cargo build --locked -p trusted-server-adapter-spin --example store-runtime --target wasm32-wasip1 --features spin
+          fi
+      - name: Lint request-store fixture
+        shell: bash
+        run: |
+          if [ "${{ matrix.adapter }}" = cloudflare ]; then
+            cargo clippy --locked -p trusted-server-adapter-cloudflare --example store-runtime --target wasm32-unknown-unknown --features cloudflare -- -D warnings
+          else
+            cargo clippy --locked -p trusted-server-adapter-spin --example store-runtime --target wasm32-wasip1 --features spin -- -D warnings
+          fi
       - name: Install local Cloudflare tools
         if: matrix.adapter == 'cloudflare'
         shell: bash
         run: |
-          npm install --global wrangler@4.83.0
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
           mkdir -p "$RUNNER_TEMP/bindgen"
           # Digests are published with the upstream GitHub release assets.
           # Update the digest alongside the pinned version.
@@ -90,4 +128,14 @@ jobs:
             node scripts/test-worker-auction-deadlines.mjs cloudflare --runtime "$(command -v wrangler)"
           else
             node scripts/test-worker-auction-deadlines.mjs spin --runtime "$(command -v spin)"
+          fi
+      - name: Exercise actual request stores
+        shell: bash
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          if [ "${{ matrix.adapter }}" = cloudflare ]; then
+            node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)"
+          else
+            node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"
           fi

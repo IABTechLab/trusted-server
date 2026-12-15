@@ -1,9 +1,8 @@
 # Release packages on GHCR
 
 - **Issues:** part of [#1235](https://github.com/IABTechLab/trusted-server/issues/1235)
-  (attested releases); implements the image and bind items proposed in
-  [#1236](https://github.com/IABTechLab/trusted-server/issues/1236) ahead of its
-  spec
+  (attested releases); publishes the native Axum image described in
+  [#1236](https://github.com/IABTechLab/trusted-server/issues/1236)
 - **Date:** 2026-11-11
 - **Status:** proposed, in review with its implementation PR
 - **Stacked on:** #1449 (Phase 2 attested releases)
@@ -11,9 +10,9 @@
 ## Problem
 
 A rehearsal release publishes 19 assets, and each run also lists 12 internal
-workflow artifacts. Operators could not tell which files to use. There was also
-no way to run the Axum server as a container: it only listened on loopback, and
-no image existed.
+workflow artifacts. Operators could not tell which files to use. The workspace
+has a native Axum container recipe, and release tags need a published image
+built from that same recipe.
 
 ## Goals
 
@@ -25,7 +24,7 @@ no image existed.
   `SHA256SUMS` is in exactly one package, and every file is one OCI layer whose
   digest is its `SHA256SUMS` entry.
 - Publish the Axum server as `trusted-server-axum:<tag>`, a container image with
-  GitHub build provenance, built to the image contract proposed in #1236.
+  GitHub build provenance, using the existing native container runtime contract.
 - Link each package to the source repository.
 - Keep the release itself unchanged: packages add no trust, and verification
   stays the release verification procedure.
@@ -35,9 +34,8 @@ no image existed.
 - Changing the internal workflow artifacts.
 - Making Axum a supported production target. Axum stays development status, and
   the image says so.
-- The rest of #1236: Edge Cookie KV, client IP and geo, SIGTERM drain and
-  readiness, key rotation, and the decisions its spec must settle. That spec may
-  still change the image and bind choices made here.
+- Changes to the native container’s configuration, storage, listener or
+  lifecycle behavior.
 - A `linux/arm64` image.
 - Adding the image to the reproducible release cohort: no rebuild check or SBOM
   covers it.
@@ -67,10 +65,9 @@ chooses another recipe, the `axum-image` job is the one place to change.
 - `PACKAGE_PUBLICATION_ENABLED=true` gates both new jobs, separately from
   `RELEASE_PUBLICATION_ENABLED`. Both need the `release` job to succeed.
 - The `packages` job has only `contents: read` and `packages: write`. It
-  sparse-checks out `.tool-versions`, `publish.mjs`, `packages.mjs` and the notes
-  template.
-- `packages.mjs`:
-  - refuses drafts;
+  sparse-checks out the Bash package publisher and shared release tag validator.
+- `packages.sh`:
+  - requires a published immutable release;
   - authenticates `SHA256SUMS` with `gh release verify-asset`;
   - requires the download to equal `SHA256SUMS` exactly;
   - refuses a release file that no package carries, so a new release asset
@@ -90,38 +87,16 @@ chooses another recipe, the `axum-image` job is the one place to change.
 
 ### Axum image
 
-- **Build.** It builds from the tagged source with `--locked`. It uses the
-  pinned Rust image and copies Node from the `.tool-versions` Node image (both
-  pinned by digest). `RUSTUP_TOOLCHAIN` pins the installed channel, so rustup
-  downloads nothing.
-- **JS bundles.** #1236 proposes a separate Node stage that builds the JS
-  before Cargo. Here Node is copied into the Rust stage, and the existing tsjs
-  build script runs `npm ci` and the bundle build. The effect is the same, and
-  Node does not reach the final image.
-- **Runtime.**
-  - Debian slim with CA certificates, UID `10001`, and an exec-form
-    entrypoint. Nothing runs a shell at runtime.
-  - No config, secrets or keys are baked in. Runtime inputs are the documented
-    `TRUSTED_SERVER_CONFIG_*` and `TRUSTED_SERVER_SECRET_*` environment
-    variables.
-  - The process writes nothing and needs no writable mounts, so it runs with a
-    read-only root filesystem.
-- **TLS roots.** Trusted Server's origin fetches use compiled-in webpki roots.
-  Only EdgeZero's own client reads the system CA store. Switching to native
-  roots is left to #1236.
-- **Shutdown.** `STOPSIGNAL SIGINT`, because EdgeZero v0.0.11 shuts down on
-  SIGINT only, and PID 1 ignores an unhandled SIGTERM. Drain and readiness wait
-  for stackpop/edgezero#392 and #1142.
-- **Bind address.** Axum now reads EdgeZero's `EDGEZERO__ADAPTER__HOST` and
-  `EDGEZERO__ADAPTER__PORT` through `edgezero_core::addr::resolve_bind_addr`.
-  `PORT` is the port fallback, and the default stays `127.0.0.1:8787`.
-  - `PORT` is read only when no valid EdgeZero port is set. The image sets
-    `0.0.0.0:8080`, so a platform-injected `PORT`, valid or not, is ignored
-    there.
-  - Natively, `PORT` with `EDGEZERO__ADAPTER__HOST` now binds that host.
-  - `PORT=0` used to bind a random port. It is now rejected, as EdgeZero
-    rejects port 0; nothing in the repository used it.
-- **Embedded version.** The source commit, as for the release binaries.
+- **Build.** The job builds the tagged source with the workspace-root
+  Dockerfile and `--locked`. The pinned Rust and Node build stages produce the
+  native binary and fresh JS bundles. The `TRUSTED_SERVER__GIT_VERSION` build
+  argument embeds the release source commit.
+- **Runtime.** The Debian slim image runs as UID and GID `10001`, listens on
+  container port `8787`, and uses `/config` and `/data` for prepared runtime
+  inputs and data. A read-only root uses writable `/data` and `/tmp`. The
+  entrypoint handles SIGTERM through EdgeZero’s graceful shutdown.
+- **Configuration.** Supply operator configuration and secrets at runtime as
+  described in the [native container guide](../../guide/native-container.md).
 - **Publishing job.** `axum-image` refuses an existing tag at publish time. It
   checks the pushed digest, then attaches build provenance to it with
   `actions/attest`.
@@ -129,34 +104,19 @@ chooses another recipe, the `axum-image` job is the one place to change.
     BuildKit runs the build. BuildKit does not expose those credentials to
     build steps.
   - Splitting the build from the push is a possible hardening.
-- **Recipe drift.** The Dockerfile is not generated from the
-  stackpop/edgezero#401 recipe. A test keeps its Node and Rust tags equal to
-  the repository pins, and #1236's spec decides how it tracks that recipe.
+- **Shared recipe.** The native-container CI workflow runs the same image
+  recipe used by the package job.
 
 ## Test plan
 
-- **`packages.test.mjs`:**
-  - mapping and plan;
-  - the exact `SHA256SUMS` check;
-  - the manifest check;
-  - first publish, re-run and partial-publish completion;
-  - refusal of differing tags;
-  - failing closed on registry errors;
-  - drafts;
-  - Dockerfile pins.
-- **`phase1.test.mjs`:** each job is checked on its own:
-  - the publisher's checkout;
-  - the `packages` job's sparse checkout, pinned oras and lack of release-write
-    permission;
-  - the `axum-image` gate.
-- **Axum unit tests:** bind precedence, fallback warnings and invalid `PORT`.
-- **`test.yml` `axum-image` job** (every PR and push to `main`):
-  - builds the image;
-  - runs `scripts/smoke-axum.sh` against it with a read-only root and no
-    capabilities, covering the four missing-input cases and the positive
-    origin request;
-  - runs one case with the image's own listen defaults on a bridge network;
-  - checks the image user.
+- **`test-packages.sh`:** exact package mapping, authenticated checksums,
+  manifest verification, first publish, partial-publish completion and
+  rejection of conflicting tags, registry errors and unpublished releases.
+- **`test-release-workflow.sh`:** verify the publisher checkout, the package
+  publisher’s sparse inputs and pinned ORAS, the package job’s permissions,
+  and the publication gates.
+- **Native-container CI:** build and smoke the shared Axum image with prepared
+  configuration, a read-only root, non-root execution and SIGTERM draining.
 - **A fork rehearsal of a release tag.**
   - It publishes all packages and the image.
   - Each layer digest matches `SHA256SUMS`, and the packages are pullable

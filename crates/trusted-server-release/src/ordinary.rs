@@ -15,6 +15,7 @@ use std::path::{Component, Path};
 use crate::documents::{self, Role};
 use crate::error::ReleaseError;
 
+mod acquire;
 mod archive;
 mod cargo;
 mod commands;
@@ -25,6 +26,7 @@ mod output;
 mod run;
 mod transfer;
 
+pub(crate) use acquire::acquire_transfers;
 pub(crate) use commands::{compare_transfers, measure_build, prepare_rustflags, transfer_plan};
 
 const PROFILE: &str = "ordinary-release-fastly-byte-equality-v1";
@@ -88,7 +90,7 @@ pub(crate) fn compare(
         let size = u64::try_from(bytes.len())
             .map_err(|_| Report::new(ReleaseError::Document).attach("ordinary size overflow"))?;
         require_as(
-            ReleaseError::RebuildMismatch,
+            ReleaseError::RebuildIdentity,
             size > 0 && size <= Role::Executable.limit() && size == observed.facts.artifact.size,
             "ordinary executable changed after observation: size or byte bound rejected",
         )
@@ -99,7 +101,7 @@ pub(crate) fn compare(
         })?;
         let digest = hex::encode(Sha256::digest(bytes));
         require_as(
-            ReleaseError::RebuildMismatch,
+            ReleaseError::RebuildIdentity,
             digest == observed.facts.artifact.sha256,
             "ordinary executable changed after observation",
         )
@@ -136,6 +138,16 @@ pub(crate) fn compare(
             ))
             .attach(diagnostic::Failure::mismatch(left, right, offset)));
     }
+    require_as(
+        ReleaseError::RebuildInputs,
+        canonical.facts.js_inventory_sha256 == reproduction.facts.js_inventory_sha256,
+        "ordinary JavaScript bundle inventory digests differ",
+    )
+    .map_err(|report| {
+        report.attach(
+            diagnostic::Failure::new(diagnostic::Code::InputsRejected).binaries(left, right),
+        )
+    })?;
     Ok(Equality {
         sha256: canonical.facts.artifact.sha256.clone(),
         size: canonical.facts.artifact.size,
@@ -160,7 +172,6 @@ pub(crate) fn pair(
             && canonical.recipe_sha256 == reproduction.recipe_sha256
             && canonical.cargo_lock_sha256 == reproduction.cargo_lock_sha256
             && canonical.npm_lock_sha256 == reproduction.npm_lock_sha256
-            && canonical.js_inventory_sha256 == reproduction.js_inventory_sha256
             && canonical.tools == reproduction.tools,
         "ordinary build inputs differ",
     )?;

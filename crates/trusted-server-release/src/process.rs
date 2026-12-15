@@ -9,8 +9,8 @@
 //! The supervisor observes the leader's exit with
 //! `waitid(WEXITED | WNOHANG | WNOWAIT)`, which leaves the leader as an
 //! unreaped zombie. While that zombie pins the process-group ID, the group is
-//! sent `SIGKILL` — after a normal exit as well as on deadline, cancellation
-//! or output cap — so the signal cannot reach a recycled group. Only then is
+//! sent `SIGKILL` — after a normal exit as well as on deadline or
+//! output cap — so the signal cannot reach a recycled group. Only then is
 //! the leader reaped (polling, bounded by the kill grace, never a blocking
 //! wait), and read-only `killpg(pgid, 0)` probes confirm disappearance.
 //!
@@ -84,26 +84,20 @@
 
 mod environment;
 mod pipes;
-mod redact;
 mod supervise;
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt;
-use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use error_stack::Report;
 
-use self::environment::{EnvironmentValue, is_credential};
 use self::pipes::{DrainedOutput, Pipes};
-use self::redact::{REDACTED, redact, redact_cut_tail, redacted_text};
 pub(crate) use self::supervise::establish_waitable_children;
 use self::supervise::{KILL_GRACE, Watch, observe, reap_within, require_waitable_children, settle};
 use crate::error::ReleaseError;
@@ -120,23 +114,6 @@ pub(crate) struct ProcessLimits {
     pub(crate) stdout_max: u64,
     /// Maximum captured stderr bytes; exceeding it kills the group.
     pub(crate) stderr_max: u64,
-}
-
-/// A cancellation flag shared between the caller and running children.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Cancellation(Arc<AtomicBool>);
-
-impl Cancellation {
-    /// Requests cancellation of every child observing this flag.
-    pub(crate) fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    /// Returns whether cancellation was requested.
-    #[must_use]
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
 }
 
 /// A captured child output stream.
@@ -160,9 +137,6 @@ pub(crate) enum ProcessOutcome {
     /// The wall-clock deadline expired and the group was killed.
     #[display("exceeded its wall-clock deadline")]
     TimedOut,
-    /// Cancellation was requested and the group was killed (or never started).
-    #[display("was cancelled")]
-    Cancelled,
     /// A stream exceeded its byte cap and the group was killed.
     #[display("exceeded the {stream} byte cap")]
     OutputLimit { stream: Stream },
@@ -205,10 +179,8 @@ pub(crate) struct BoundedCommand {
     program: PathBuf,
     arguments: Vec<OsString>,
     working_directory: PathBuf,
-    environment: BTreeMap<OsString, EnvironmentValue>,
-    stdin: Option<Vec<u8>>,
+    environment: BTreeMap<OsString, OsString>,
     limits: ProcessLimits,
-    cancellation: Option<Cancellation>,
 }
 
 fn process_error(failure: ProcessFailure, message: impl fmt::Display) -> Report<ReleaseError> {
@@ -247,9 +219,7 @@ impl BoundedCommand {
             arguments: Vec::new(),
             working_directory: working_directory.to_path_buf(),
             environment: BTreeMap::new(),
-            stdin: None,
             limits,
-            cancellation: None,
         })
     }
 
@@ -263,118 +233,19 @@ impl BoundedCommand {
         self
     }
 
-    /// Adds a non-secret environment variable.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessFailure::InvalidCommand`] for an empty or malformed
-    /// name, a value containing NUL, a duplicate name, a code or configuration
-    /// injection variable (`LD_*`, `DYLD_*`, `NODE_OPTIONS`, `npm_config_*`,
-    /// Git configuration and interpreter search paths), or a known credential
-    /// name, which only [`Self::secret_environment`] may carry.
-    pub(crate) fn environment(
-        self,
-        name: impl AsRef<OsStr>,
-        value: impl AsRef<OsStr>,
-    ) -> Result<Self, Report<ReleaseError>> {
-        if is_credential(name.as_ref()) {
-            return Err(invalid(format!(
-                "credential variable {:?} must be classified as secret",
-                name.as_ref()
-            )));
-        }
-        self.insert_environment(name.as_ref(), value.as_ref(), false)
-    }
-
-    /// Adds an environment variable whose value is redacted from all
-    /// diagnostics, including captured stderr excerpts.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessFailure::InvalidCommand`] for the same reasons as
-    /// [`Self::environment`] except the credential rule, or for an empty
-    /// secret value.
-    pub(crate) fn secret_environment(
-        self,
-        name: impl AsRef<OsStr>,
-        value: impl AsRef<OsStr>,
-    ) -> Result<Self, Report<ReleaseError>> {
-        if value.as_ref().is_empty() {
-            return Err(invalid(format!(
-                "secret environment variable {:?} is empty",
-                name.as_ref()
-            )));
-        }
-        self.insert_environment(name.as_ref(), value.as_ref(), true)
-    }
-
-    /// Supplies fixed in-memory bytes on stdin instead of `/dev/null`.
-    #[must_use]
-    pub(crate) fn stdin_bytes(mut self, bytes: Vec<u8>) -> Self {
-        self.stdin = Some(bytes);
-        self
-    }
-
-    /// Observes `cancellation`; setting it kills and reaps the child group,
-    /// and a flag set before [`Self::run`] prevents spawning at all.
-    #[must_use]
-    pub(crate) fn cancellation(mut self, cancellation: Cancellation) -> Self {
-        self.cancellation = Some(cancellation);
-        self
-    }
-
-    fn secrets(&self) -> Vec<Vec<u8>> {
-        self.environment
-            .values()
-            .filter(|entry| entry.secret)
-            .map(|entry| entry.value.as_bytes().to_vec())
-            .collect()
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancellation
-            .as_ref()
-            .is_some_and(Cancellation::is_cancelled)
-    }
-
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command
             .args(&self.arguments)
             .current_dir(&self.working_directory)
             .env_clear()
-            .envs(
-                self.environment
-                    .iter()
-                    .map(|(name, entry)| (name, &entry.value)),
-            )
-            .stdin(if self.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .envs(&self.environment)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
 
         command
-    }
-
-    fn result(
-        &self,
-        outcome: ProcessOutcome,
-        output: DrainedOutput,
-        started: Instant,
-    ) -> ProcessResult {
-        ProcessResult {
-            program: self.program.clone(),
-            outcome,
-            stdout: output.stdout,
-            stderr: output.stderr,
-            stderr_truncated: output.stderr_truncated,
-            elapsed: started.elapsed(),
-            secrets: self.secrets(),
-        }
     }
 
     /// Spawns the child and returns it with its usable process-group ID.
@@ -412,9 +283,9 @@ impl BoundedCommand {
 
     /// Runs the child to an outcome under the configured limits.
     ///
-    /// Deadlines, cancellation and output caps are outcomes, not errors: the
-    /// group is killed while the leader pins its ID, the leader is reaped and
-    /// the group confirmed gone before returning. After a normal leader exit
+    /// Deadlines and output caps report a bounded outcome after the
+    /// group is killed while the leader pins its ID, the leader is reaped, and
+    /// the group is confirmed gone. After a normal leader exit
     /// the group is killed as well so no same-group descendant outlives the
     /// run.
     ///
@@ -426,14 +297,9 @@ impl BoundedCommand {
     /// fails, or a descendant escaped the group while holding the child
     /// pipes.
     pub(crate) fn run(&self) -> Result<ProcessResult, Report<ReleaseError>> {
-        let started = Instant::now();
-        if self.is_cancelled() {
-            return Ok(self.result(ProcessOutcome::Cancelled, DrainedOutput::default(), started));
-        }
-        let deadline = started + self.limits.wall;
+        let deadline = Instant::now() + self.limits.wall;
         let (mut child, process_group) = self.spawn_group()?;
-        let Some((pipes, overflow)) = Pipes::start(&mut child, self.stdin.clone(), &self.limits)
-        else {
+        let Some((pipes, overflow)) = Pipes::start(&mut child, &self.limits) else {
             settle(&mut child, process_group)?;
             return Err(process_error(
                 ProcessFailure::Pipe { errno: None },
@@ -443,13 +309,17 @@ impl BoundedCommand {
         let watch = Watch {
             overflow: &overflow,
             deadline,
-            cancellation: self.cancellation.as_ref(),
         };
         let stop = observe(&mut child, process_group, &watch)?;
         let status = settle(&mut child, process_group)?;
         let drained = pipes.join()?;
         let outcome = final_outcome(stop, &overflow, &drained, status)?;
-        Ok(self.result(outcome, drained, started))
+        Ok(ProcessResult {
+            program: self.program.clone(),
+            outcome,
+            stdout: drained.stdout,
+            stderr: drained.stderr,
+        })
     }
 }
 
@@ -474,37 +344,16 @@ fn final_outcome(
 
 impl fmt::Debug for BoundedCommand {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secrets = self.secrets();
-        let text = |bytes: &[u8]| redacted_text(bytes, &secrets);
-        let arguments: Vec<String> = self
-            .arguments
-            .iter()
-            .map(|argument| text(argument.as_bytes()))
-            .collect();
-        let environment: BTreeMap<String, String> = self
-            .environment
-            .iter()
-            .map(|(name, entry)| {
-                let value = if entry.secret {
-                    String::from_utf8_lossy(REDACTED).into_owned()
-                } else {
-                    text(entry.value.as_bytes())
-                };
-                (text(name.as_bytes()), value)
-            })
-            .collect();
         formatter
             .debug_struct("BoundedCommand")
-            .field("program", &text(self.program.as_os_str().as_bytes()))
-            .field("arguments", &arguments)
+            .field("program", &self.program)
+            .field("arguments", &self.arguments)
+            .field("working_directory", &self.working_directory)
             .field(
-                "working_directory",
-                &text(self.working_directory.as_os_str().as_bytes()),
+                "environment_names",
+                &self.environment.keys().collect::<Vec<_>>(),
             )
-            .field("environment", &environment)
-            .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
             .field("limits", &self.limits)
-            .field("cancellable", &self.cancellation.is_some())
             .finish()
     }
 }
@@ -515,67 +364,29 @@ pub(crate) struct ProcessResult {
     outcome: ProcessOutcome,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    /// Whether the stderr drain stopped at its cap, whatever the reported outcome.
-    stderr_truncated: bool,
-    elapsed: Duration,
-    secrets: Vec<Vec<u8>>,
 }
 
 impl ProcessResult {
-    /// Returns how the run ended.
-    #[must_use]
-    pub(crate) fn outcome(&self) -> ProcessOutcome {
-        self.outcome
-    }
-
-    /// Returns captured stdout, at most the configured cap.
-    #[must_use]
-    pub(crate) fn stdout(&self) -> &[u8] {
-        &self.stdout
-    }
-
-    /// Returns captured stderr, at most the configured cap.
-    #[must_use]
-    pub(crate) fn stderr(&self) -> &[u8] {
-        &self.stderr
-    }
-
-    /// Returns wall-clock time from spawn to a confirmed-gone group.
-    #[must_use]
-    pub(crate) fn elapsed(&self) -> Duration {
-        self.elapsed
-    }
-
     /// Returns stdout only when the child exited with status zero.
     ///
     /// # Errors
     ///
     /// Returns [`ReleaseError::Process`] with [`ProcessFailure::Unsuccessful`]
-    /// for any other outcome, carrying a bounded, lossy stderr tail with every
-    /// secret environment value redacted, including a secret prefix cut off by
-    /// the stderr cap.
+    /// for any other outcome, carrying a bounded, lossy stderr tail.
     pub(crate) fn require_success(self) -> Result<Vec<u8>, Report<ReleaseError>> {
         if self.outcome == (ProcessOutcome::Exited { code: 0 }) {
             return Ok(self.stdout);
         }
-        let redacted = redact(&self.stderr, &self.secrets);
-        // Only a stderr cut by its cap can end inside a secret; the cut is
-        // tracked per stream because another stream may have overflowed first.
-        let redacted = if self.stderr_truncated {
-            redact_cut_tail(redacted, &self.secrets)
-        } else {
-            redacted
-        };
-        let start = redacted.len().saturating_sub(STDERR_EXCERPT_BYTES);
-        let excerpt = String::from_utf8_lossy(redacted.get(start..).unwrap_or_default());
+        let start = self.stderr.len().saturating_sub(STDERR_EXCERPT_BYTES);
+        let excerpt = String::from_utf8_lossy(self.stderr.get(start..).unwrap_or_default());
         Err(process_error(
             ProcessFailure::Unsuccessful,
             format!(
                 "{} {}; stderr tail ({} of {} bytes): {excerpt}",
-                redacted_text(self.program.as_os_str().as_bytes(), &self.secrets),
+                self.program.display(),
                 self.outcome,
-                redacted.len() - start,
-                redacted.len()
+                self.stderr.len() - start,
+                self.stderr.len()
             ),
         ))
     }
@@ -585,14 +396,10 @@ impl fmt::Debug for ProcessResult {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ProcessResult")
-            .field(
-                "program",
-                &redacted_text(self.program.as_os_str().as_bytes(), &self.secrets),
-            )
+            .field("program", &self.program)
             .field("outcome", &self.outcome)
             .field("stdout_bytes", &self.stdout.len())
             .field("stderr_bytes", &self.stderr.len())
-            .field("elapsed", &self.elapsed)
             .finish_non_exhaustive()
     }
 }
