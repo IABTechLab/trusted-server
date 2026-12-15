@@ -9,11 +9,20 @@ import {
  * GPT Script Interception Guard
  *
  * Intercepts script elements whose URLs point at Google's ad-serving domains
- * and synchronously rewrites them to the first-party proxy, preserving the
- * original path. This guard performs a *host swap*:
+ * and synchronously rewrites them to the first-party proxy. Cascade scripts
+ * keep their original path (a *host swap*):
  *
  *   securepubads.g.doubleclick.net/pagead/managed/js/gpt/…/pubads_impl.js
- *   → publisher.com/integrations/gpt/pagead/managed/js/gpt/…/pubads_impl.js
+ *   → publisher.example.com/integrations/gpt/pagead/managed/js/gpt/…/pubads_impl.js
+ *
+ * The bootstrap, `/tag/js/gpt.js`, maps to the same fixed route the server's
+ * HTML rewriter uses, keeping its query, so an HTML preload and a
+ * runtime-inserted script share one URL:
+ *
+ *   securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123
+ *   → publisher.example.com/integrations/gpt/script?network-code=123
+ *
+ * Browser/Rust bootstrap cases live in test/fixtures/sdk-url-ownership.json.
  *
  * The server-side proxy serves script bodies verbatim, so this guard is
  * the sole mechanism that routes GPT's cascaded script loads (pubads_impl,
@@ -49,6 +58,12 @@ const GPT_DOMAIN = 'securepubads.g.doubleclick.net';
 
 /** Integration route prefix on the first-party domain. */
 const PROXY_PREFIX = '/integrations/gpt';
+
+/** Upstream path of the GPT bootstrap script, compared case-insensitively. */
+const BOOTSTRAP_PATH = '/tag/js/gpt.js';
+
+/** First-party route that serves the GPT bootstrap from the configured `script_url`. */
+const BOOTSTRAP_ROUTE = `${PROXY_PREFIX}/script`;
 
 // ---------------------------------------------------------------------------
 // URL helpers
@@ -87,11 +102,16 @@ function isGptDomainUrl(url: string): boolean {
 }
 
 /**
- * Rewrite a GPT URL to the first-party proxy, preserving the path.
+ * Rewrite a GPT URL to the first-party proxy.
+ *
+ * The bootstrap maps to the fixed script route with its query and without its
+ * fragment, matching the server's HTML rewriter. Every other path is preserved.
  *
  * ```
+ * https://securepubads.g.doubleclick.net/tag/js/gpt.js?network-code=123
+ * → https://publisher.example.com/integrations/gpt/script?network-code=123
  * https://securepubads.g.doubleclick.net/pagead/managed/…
- * → https://publisher.com/integrations/gpt/pagead/managed/…
+ * → https://publisher.example.com/integrations/gpt/pagead/managed/…
  * ```
  */
 function rewriteUrl(originalUrl: string): string {
@@ -102,6 +122,9 @@ function rewriteUrl(originalUrl: string): string {
 
   const protocol = window.location.protocol === 'https:' ? 'https' : 'http';
   const host = window.location.host;
+  if (parsed.pathname.toLowerCase() === BOOTSTRAP_PATH) {
+    return `${protocol}://${host}${BOOTSTRAP_ROUTE}${parsed.search}`;
+  }
   return `${protocol}://${host}${PROXY_PREFIX}${parsed.pathname}${parsed.search}${parsed.hash}`;
 }
 
@@ -220,8 +243,9 @@ function rewriteHtmlString(html: string): string {
   // Fast-path: if the HTML does not reference the GPT domain at all,
   // pass it through unchanged.  This avoids unnecessary DOMParser
   // overhead and, critically, prevents non-GPT document.write calls
-  // from being silently dropped when DOMParser is unavailable.
-  if (!html.includes(GPT_DOMAIN)) return html;
+  // from being silently dropped when DOMParser is unavailable. Hostnames are
+  // case-insensitive, so match the domain regardless of case.
+  if (!html.toLowerCase().includes(GPT_DOMAIN)) return html;
 
   if (typeof DOMParser === 'undefined') {
     log.warn(

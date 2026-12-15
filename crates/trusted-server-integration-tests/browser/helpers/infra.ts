@@ -87,6 +87,28 @@ export function stopContainer(containerId: string): void {
 }
 
 /**
+ * Locate the `generate-viceroy-config` binary.
+ *
+ * Honours `VICEROY_CONFIG_GENERATOR_PATH`, otherwise uses the host-target
+ * debug build under this crate's target directory.
+ */
+export function viceroyConfigGeneratorPath(): string {
+  const configured = process.env.VICEROY_CONFIG_GENERATOR_PATH;
+  if (configured) return configured;
+
+  const host = execFileSync("rustc", ["-vV"], { encoding: "utf-8" }).match(
+    /^host: (.+)$/m,
+  )?.[1];
+  if (!host) throw new Error("Failed to detect Rust host target");
+  return resolve(
+    __dirname,
+    "../../target",
+    host,
+    "debug/generate-viceroy-config",
+  );
+}
+
+/**
  * Spawn a Viceroy process with the given WASM binary on a random port.
  *
  * Mirrors the Rust `FastlyEnvironment::spawn` in `tests/environments/fastly.rs`.
@@ -111,19 +133,7 @@ export async function startViceroy(
   if (options.publicOriginHostname) {
     publicOrigin.hostname = options.publicOriginHostname;
   }
-  let generator = process.env.VICEROY_CONFIG_GENERATOR_PATH;
-  if (!generator) {
-    const host = execFileSync("rustc", ["-vV"], { encoding: "utf-8" }).match(
-      /^host: (.+)$/m,
-    )?.[1];
-    if (!host) throw new Error("Failed to detect Rust host target");
-    generator = resolve(
-      __dirname,
-      "../../target",
-      host,
-      "debug/generate-viceroy-config",
-    );
-  }
+  const generator = viceroyConfigGeneratorPath();
 
   // Retarget the existing envelope after choosing the listener port. Keep the
   // config beside its source so relative Viceroy resource paths still work.
