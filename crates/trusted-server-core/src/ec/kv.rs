@@ -334,11 +334,10 @@ impl KvIdentityGraph {
         if !skipped.is_empty() {
             log::warn!(
                 "Skipped unreadable stored values loading key '{}': {} partner records, \
-                 {} EID entries, {} UIDs, {} fields",
+                 {} EID entries, {} fields",
                 log_id(ec_id),
                 skipped.records,
                 skipped.eids,
-                skipped.uids,
                 skipped.fields
             );
         }
