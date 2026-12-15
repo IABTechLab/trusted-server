@@ -1137,10 +1137,13 @@ function usdFloor(result: unknown): number | undefined {
 /**
  * Reads the USD banner floor Prebid.js computed for one `trustedServer` bid.
  *
- * Prefers the priceFloors wildcard-size floor. Otherwise it sends the lowest
- * per-size floor, but only when every size has one, so no size is held to a
- * floor it doesn't have. Without priceFloors, falls back to a USD
- * `ortb2Imp.bidfloor`.
+ * With priceFloors and parseable banner sizes, it sends the lowest per-size
+ * floor, but only when every size has one, so no size is held to a floor it
+ * doesn't have. A per-size query already falls back to the catch-all rule or
+ * `default` for a size without its own rule. The wildcard-size query is used
+ * only without parseable sizes: priceFloors stores `default` as the all-`*`
+ * rule, so a wildcard query can return a `default` above the floor every size
+ * gets. Without priceFloors, falls back to a USD `ortb2Imp.bidfloor`.
  */
 function auctionFloorFor(bid: TrustedServerBidRequest): number | undefined {
   if (typeof bid.getFloor !== 'function') {
@@ -1150,14 +1153,11 @@ function auctionFloorFor(bid: TrustedServerBidRequest): number | undefined {
   try {
     const query = (size: '*' | BannerSize) =>
       usdFloor(bid.getFloor!({ currency: 'USD', mediaType: 'banner', size }));
-    const wildcard = query('*');
-    if (wildcard !== undefined) return wildcard;
     const sizes = bid.mediaTypes?.banner?.sizes ?? bid.sizes;
-    const floors = (Array.isArray(sizes) ? sizes : [])
-      .map(parseBannerSize)
-      .filter(isDefined)
-      .map(query);
-    return floors.length > 0 && floors.every(isDefined) ? Math.min(...floors) : undefined;
+    const bannerSizes = (Array.isArray(sizes) ? sizes : []).map(parseBannerSize).filter(isDefined);
+    if (bannerSizes.length === 0) return query('*');
+    const floors = bannerSizes.map(query);
+    return floors.every(isDefined) ? Math.min(...floors) : undefined;
   } catch (error) {
     log.debug('[tsjs-prebid] getFloor failed; sending no floor', error);
     return undefined;

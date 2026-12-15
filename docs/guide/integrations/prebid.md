@@ -833,10 +833,14 @@ In auction mode, the shim sends the publisher's Prebid.js floor with each ad
 unit it posts to `/auction`. For the ad unit's `trustedServer` bid:
 
 1. With the `priceFloors` module in the publisher's build, the shim calls
-   `bid.getFloor({ currency: 'USD', mediaType: 'banner', size: '*' })`. If that
-   gives no floor, it calls `getFloor` once per banner size. When every size
-   has a floor, it sends the lowest. When any size has none, it sends no floor,
-   so no size is held to a floor it doesn't have.
+   `bid.getFloor({ currency: 'USD', mediaType: 'banner', size })` once per
+   banner size. A size without its own rule gets the catch-all rule or the
+   floors `default`, as in Prebid.js. When every size has a floor, it sends
+   the lowest. When any size has none, it sends no floor, so no size is held
+   to a floor it doesn't have. Only when the unit has no usable banner size
+   does the shim query `size: '*'`. The shim doesn't query `'*'` alongside the
+   sizes, because `priceFloors` stores `default` as the all-`*` rule: that
+   query returns the `default` even when every size has a lower rule.
 2. Without `priceFloors`, it uses `ortb2Imp.bidfloor` when
    `ortb2Imp.bidfloorcur` is absent or `USD`.
 3. It keeps only a USD floor that is finite and `>= 0`. If `getFloor` throws,

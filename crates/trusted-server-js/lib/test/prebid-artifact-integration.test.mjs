@@ -699,6 +699,53 @@ describe('tsjs-prebid production artifacts', () => {
     }
   }, 60_000);
 
+  it('sends the lowest per-size priceFloors floor, not a higher default', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+
+      loadSynchronousBundle(pageWindow, floorsArtifact);
+      // priceFloors stores `default` as the `*|*` rule, which a wildcard-size
+      // getFloor query matches before any per-size rule.
+      pageWindow.pbjs.setConfig({
+        floors: {
+          data: {
+            currency: 'USD',
+            schema: { fields: ['mediaType', 'size'] },
+            values: { 'banner|300x250': 0.5, 'banner|728x90': 0.8 },
+            default: 1.0,
+          },
+        },
+      });
+      await requestBidsAndWait(pageWindow, {
+        adUnits: [
+          {
+            code: 'ad-slot-1',
+            mediaTypes: {
+              banner: {
+                sizes: [
+                  [300, 250],
+                  [728, 90],
+                ],
+              },
+            },
+            bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+          },
+        ],
+      });
+
+      const [request] = auctionRequests(stubs);
+      const text = request.init?.body ?? request.body ?? (await request.resource.text());
+      const [unit] = JSON.parse(text).adUnits;
+      expect(unit).toMatchObject({ bidfloor: 0.5, bidfloorcur: 'USD' });
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
   it('narrows explicit adUnits by adUnitCodes as Prebid does', async () => {
     const dom = createPage();
     try {

@@ -2880,19 +2880,18 @@ describe('prebid/installPrebidNpm', () => {
         return JSON.parse(spec.buildRequests(bids).data as unknown as string).adUnits;
       }
 
-      it('sends the priceFloors wildcard floor in USD', () => {
+      it('sends the priceFloors wildcard floor in USD when no banner size parses', () => {
         const getFloor = vi.fn(() => ({ currency: 'USD', floor: 1.25 }));
 
-        const [unit] = builtUnits([floorBid({ getFloor })]);
+        const [unit] = builtUnits([floorBid({ getFloor, mediaTypes: { banner: {} } })]);
 
         expect(unit).toMatchObject({ bidfloor: 1.25, bidfloorcur: 'USD' });
         expect(getFloor).toHaveBeenCalledTimes(1);
         expect(getFloor).toHaveBeenCalledWith({ currency: 'USD', mediaType: 'banner', size: '*' });
       });
 
-      it('sends the lowest per-size floor when the wildcard has none and every size has one', () => {
+      it('sends the lowest per-size floor when every size has one', () => {
         const getFloor = vi.fn(({ size }: { size: unknown }) => {
-          if (size === '*') return {};
           const [width] = size as number[];
           return { currency: 'USD', floor: width === 300 ? 0.8 : 0.5 };
         });
@@ -2901,10 +2900,24 @@ describe('prebid/installPrebidNpm', () => {
 
         expect(unit).toMatchObject({ bidfloor: 0.5, bidfloorcur: 'USD' });
         expect(getFloor.mock.calls.map(([params]) => params.size)).toEqual([
-          '*',
           [300, 250],
           [728, 90],
         ]);
+      });
+
+      it('ignores a wildcard default above every per-size floor', () => {
+        // priceFloors stores `default` as the all-`*` rule, so a wildcard
+        // query returns it even though each size has a lower rule.
+        const getFloor = vi.fn(({ size }: { size: unknown }) => {
+          if (size === '*') return { currency: 'USD', floor: 1.0 };
+          const [width] = size as number[];
+          return { currency: 'USD', floor: width === 300 ? 0.5 : 0.8 };
+        });
+
+        const [unit] = builtUnits([floorBid({ getFloor })]);
+
+        expect(unit).toMatchObject({ bidfloor: 0.5, bidfloorcur: 'USD' });
+        expect(getFloor).not.toHaveBeenCalledWith(expect.objectContaining({ size: '*' }));
       });
 
       it.each([
@@ -2914,14 +2927,13 @@ describe('prebid/installPrebidNpm', () => {
         ['a NaN floor', { currency: 'USD', floor: Number.NaN }],
       ])('sends no floor when one size has %s', (_label, unfloored) => {
         const getFloor = vi.fn(({ size }: { size: unknown }) => {
-          if (size === '*') return {};
           const [width] = size as number[];
           return width === 300 ? { currency: 'USD', floor: 0.8 } : unfloored;
         });
 
         const [unit] = builtUnits([floorBid({ getFloor })]);
 
-        expect(getFloor).toHaveBeenCalledTimes(3);
+        expect(getFloor).toHaveBeenCalledTimes(2);
         expect(unit).not.toHaveProperty('bidfloor');
         expect(unit).not.toHaveProperty('bidfloorcur');
       });
