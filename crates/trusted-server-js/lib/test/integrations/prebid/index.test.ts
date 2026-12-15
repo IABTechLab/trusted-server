@@ -3879,6 +3879,38 @@ describe('prebid/installRefreshHandler', () => {
     document.body.appendChild(element);
   }
 
+  it('wraps refresh when the publisher bootstraps GPT after installation', () => {
+    const originalRefresh = vi.fn();
+    const gptSlot = {
+      getSlotElementId: vi.fn(() => 'div-late-gpt'),
+      getTargeting: vi.fn(() => []),
+    };
+    const pubads = { refresh: originalRefresh, getSlots: vi.fn(() => [gptSlot]) };
+
+    // The installer runs as the first pbjs.que entry, before the publisher's
+    // first queue callback has created googletag.
+    installRefreshHandler(750);
+
+    // Publisher bootstrap in a later callback, then GPT loads and drains cmd.
+    type LateGoogletag = { cmd: Array<() => void>; pubads?: () => typeof pubads };
+    const lateWindow = window as unknown as { googletag?: LateGoogletag };
+    lateWindow.googletag = lateWindow.googletag || { cmd: [] };
+    const googletag = lateWindow.googletag;
+    googletag.cmd = googletag.cmd || [];
+    googletag.pubads = () => pubads;
+    const queued = googletag.cmd.splice(0);
+    queued.forEach((fn) => fn());
+
+    pubads.refresh();
+
+    expect(mockRequestBids).toHaveBeenCalledWith(
+      expect.objectContaining({
+        timeout: 750,
+        adUnits: [expect.objectContaining({ code: 'div-late-gpt' })],
+      })
+    );
+  });
+
   it('builds refresh ad units from injected slot metadata', () => {
     const originalRefresh = vi.fn();
     const gptSlot = {

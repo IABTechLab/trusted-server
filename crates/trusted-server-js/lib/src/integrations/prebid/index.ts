@@ -2850,23 +2850,26 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
  * on later publisher refreshes, but stale TS server-side targeting is cleared
  * before fresh Prebid targeting is applied.
  *
- * Must be called after `installPrebidNpm()` and after GPT is loaded.
+ * Must be called after `installPrebidNpm()`. GPT need not be loaded yet: the
+ * installer runs as the first `pbjs.que` entry, which can precede the
+ * publisher's GPT bootstrap, so this creates GPT's standard command-queue stub
+ * (`googletag.cmd = googletag.cmd || []`). The publisher's bootstrap keeps that
+ * queue and GPT drains it whenever it loads.
  * Idempotent: safe to call multiple times — wraps only once via a sentinel.
  */
 export function installRefreshHandler(timeoutMs = 1500): void {
   if (typeof window === 'undefined') return;
-  const g = (
-    window as unknown as {
-      googletag?: {
-        cmd?: { push(fn: () => void): void };
-        pubads?(): {
-          refresh(slots?: unknown[], opts?: unknown): void;
-          getTargeting?(key: string): string[];
-        };
+  const gptWindow = window as unknown as {
+    googletag?: {
+      cmd?: { push(fn: () => void): void };
+      pubads?(): {
+        refresh(slots?: unknown[], opts?: unknown): void;
+        getTargeting?(key: string): string[];
       };
-    }
-  ).googletag;
-  if (!g?.cmd) return;
+    };
+  };
+  const g = (gptWindow.googletag ??= {});
+  g.cmd ??= [];
 
   g.cmd.push(() => {
     const pubads = g.pubads?.();
