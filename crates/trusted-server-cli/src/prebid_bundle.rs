@@ -58,7 +58,11 @@ pub(crate) fn run_bundle(args: &PrebidBundleArgs, out: &mut impl Write) -> Resul
             source.display()
         ))
     })?;
-    if publisher.trim().is_empty() || publisher.starts_with("#!") {
+    // Browsers drop a leading byte-order mark only at the start of a script, so a
+    // hashbang behind one is a syntax error once the installer precedes it. The
+    // mark itself is kept: mid-script it is ordinary ECMAScript whitespace.
+    let script = publisher.trim_start_matches('\u{feff}');
+    if script.trim().is_empty() || script.starts_with("#!") {
         return Err(report_error(format!(
             "{} must contain a nonempty classic Prebid script without a hashbang",
             source.display()
@@ -225,9 +229,24 @@ mod tests {
     #[test]
     fn refuses_missing_empty_and_non_file_input_without_creating_output() {
         let dir = tempfile::tempdir().expect("should make scratch directory");
-        let empty = dir.path().join("empty.js");
-        fs::write(&empty, "").expect("should create empty file");
-        for from_bundle in [dir.path().join("missing"), dir.path().to_path_buf(), empty] {
+        let mut inputs = vec![dir.path().join("missing"), dir.path().to_path_buf()];
+        for (name, contents) in [
+            ("empty.js", ""),
+            ("bom-only.js", "\u{feff}\n"),
+            (
+                "hashbang.js",
+                "#!/usr/bin/env node\nwindow.pbjs.processQueue();\n",
+            ),
+            (
+                "bom-hashbang.js",
+                "\u{feff}#!/usr/bin/env node\nwindow.pbjs.processQueue();\n",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, contents).expect("should create invalid input fixture");
+            inputs.push(path);
+        }
+        for from_bundle in inputs {
             let args = PrebidBundleArgs {
                 from_bundle,
                 out: dir.path().join("out"),
@@ -241,6 +260,35 @@ mod tests {
                 "should not create output on invalid input"
             );
         }
+    }
+
+    #[test]
+    fn keeps_a_leading_byte_order_mark_in_accepted_input() {
+        let dir = tempfile::tempdir().expect("should make scratch directory");
+        let publisher = "\u{feff}window.pbjs.processQueue();\n";
+        let args = PrebidBundleArgs {
+            from_bundle: dir.path().join("publisher.js"),
+            out: dir.path().join("out"),
+        };
+        fs::write(&args.from_bundle, publisher).expect("should write publisher fixture");
+        run_bundle(&args, &mut Vec::new()).expect("should accept a script behind a BOM");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(args.out.join("manifest.json")).expect("should have manifest"),
+        )
+        .expect("should have valid JSON");
+        assert_eq!(manifest["publisherSha256"], sha256(publisher));
+        let bundle = fs::read_to_string(
+            args.out.join(
+                manifest["filename"]
+                    .as_str()
+                    .expect("should identify script"),
+            ),
+        )
+        .expect("should have output script");
+        assert!(
+            bundle.ends_with(publisher),
+            "should preserve the publisher bytes, including the BOM"
+        );
     }
 
     #[test]
