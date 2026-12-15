@@ -185,9 +185,10 @@ proposal's.
 
 Build the production Worker with
 `cargo build --locked --release -p trusted-server-adapter-cloudflare --target wasm32-unknown-unknown`.
-Run `node scripts/test-cloudflare-auction-mtls.mjs <workerd> <production-worker.wasm> <wasm-bindgen>`
-with the pinned Node, the workerd executable bundled with pinned Wrangler,
-OpenSSL and the wasm-bindgen CLI version in `Cargo.lock`. The script uses an
+Run `node scripts/test-cloudflare-auction-mtls.mjs <workerd> <production-worker.wasm> [wasm-bindgen]`
+with the pinned Node, the workerd executable bundled with pinned Wrangler and
+OpenSSL. The optional third argument names the wasm-bindgen CLI, which must be
+the version in `Cargo.lock`; it defaults to `wasm-bindgen` on `PATH`. The script uses an
 isolated local workerd configuration and ephemeral TLS keys. It exercises
 actual certificate presentation at a bidder. Hosted managed certificate
 bindings require separate verification.

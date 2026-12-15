@@ -18,7 +18,22 @@ assert(
   'Usage: node scripts/test-cloudflare-auction-mtls.mjs <workerd> <production-worker.wasm> [wasm-bindgen]'
 )
 
+// spawn runs workerd from the fixture workspace, so resolve an explicit path
+// against the caller's cwd now; a bare name still resolves through PATH.
+const workerd =
+  path.basename(runtime) === runtime ? runtime : path.resolve(runtime)
 const workspace = await mkdtemp(path.join(os.tmpdir(), 'ts-worker-mtls-'))
+const interrupted = new AbortController()
+let activeWorker
+
+function interrupt(signal) {
+  interrupted.abort(
+    new Error('Cloudflare auction mTLS harness interrupted by ' + signal)
+  )
+  activeWorker?.kill('SIGKILL')
+}
+process.on('SIGINT', interrupt)
+process.on('SIGTERM', interrupt)
 const impression = 'auction-slot'
 const loopback = '127.0.0.1'
 
@@ -304,7 +319,8 @@ function consentCookie() {
 }
 
 async function runWorker(port, action) {
-  const child = spawn(runtime, ['serve', 'worker.capnp'], {
+  interrupted.signal.throwIfAborted()
+  const child = spawn(workerd, ['serve', 'worker.capnp'], {
     cwd: workspace,
     stdio: ['ignore', 'ignore', 'pipe'],
   })
@@ -313,6 +329,7 @@ async function runWorker(port, action) {
   child.stderr.setEncoding('utf8').on('data', (chunk) => {
     diagnostics += chunk
   })
+  activeWorker = child
   const stopped = new Promise((resolve) => {
     child.once('error', (error) => {
       spawnError = error
@@ -322,15 +339,19 @@ async function runWorker(port, action) {
   const url = 'http://' + loopback + ':' + port
   try {
     for (let attempt = 0; attempt < 100; attempt++) {
+      interrupted.signal.throwIfAborted()
       if (spawnError) throw spawnError
       assert(child.exitCode === null, 'workerd stopped before startup')
       let response
       try {
         response = await fetch(url + '/ready', {
-          signal: AbortSignal.timeout(500),
+          signal: AbortSignal.any([
+            interrupted.signal,
+            AbortSignal.timeout(500),
+          ]),
         })
       } catch {
-        await delay(100)
+        await delay(100, undefined, { signal: interrupted.signal })
         continue
       }
       const body = await response.text()
@@ -345,6 +366,7 @@ async function runWorker(port, action) {
   } finally {
     child.kill('SIGKILL')
     await stopped
+    activeWorker = undefined
   }
 }
 
@@ -365,7 +387,7 @@ async function auction(url) {
         },
       ],
     }),
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.any([interrupted.signal, AbortSignal.timeout(10_000)]),
   })
   const body = await response.text()
   assert.equal(response.status, 200, body)
@@ -486,4 +508,6 @@ try {
   }
 } finally {
   await rm(workspace, { recursive: true, force: true })
+  process.off('SIGINT', interrupt)
+  process.off('SIGTERM', interrupt)
 }
