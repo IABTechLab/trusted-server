@@ -94,15 +94,27 @@ IP-literal check, through `is_proxy_host_permitted`:
 | `/first-party/proxy` redirect hops | `CreativeHops::apply` from the redirect policy (`proxy.rs:1201`)                | Every followed hop               |
 | `/first-party/sign`                | `proxy.rs:1904`, before minting                                                 | None; signing does not fetch     |
 | Integration proxies, initial fetch | `check_proxy_target` (`proxy.rs:1034`)                                          | Initial integration-mode request |
-| Integration proxies, redirect hops | Redirect policy (`proxy.rs:1170`)                                               | Every followed hop               |
+| Integration proxies, redirect hops | Redirect policy (`proxy.rs:1170`)                                               | Every followed hop (Testlight)   |
 
-Integration-mode callers of `proxy_request` are the GPT, Google Tag Manager,
-Permutive, Prebid external bundle, Testlight and JS asset proxies. Their initial
-targets come from operator configuration, but their redirect targets come from
-the vendor, and they pass `allowed_domains` empty unless they opt in (Prebid and
-Google Tag Manager pass `proxy.allowed_domains`). Applying the new check to the
-same set keeps one rule: a name is refused where its address, written as a
-literal, would be refused.
+Integration-mode callers of `proxy_request` take their initial target from
+operator configuration. Which of them run in open mode, and so reach the
+literal check, depends on the list each passes:
+
+| Integration        | Follows redirects | List passed                                                  | Open mode                   |
+| ------------------ | ----------------- | ------------------------------------------------------------ | --------------------------- |
+| Testlight          | Yes               | Empty                                                        | Initial fetch and every hop |
+| GPT                | No                | Empty                                                        | Initial fetch only          |
+| JS asset proxy     | No                | Empty                                                        | Initial fetch only          |
+| Prebid bundle      | Yes               | `proxy.allowed_domains`, which validation requires non-empty | Never                       |
+| Google Tag Manager | Yes               | Fixed Google hosts plus its upstream host; never empty       | Never                       |
+
+Testlight's redirect targets come from the upstream, not the operator. Applying
+the new check to the same set keeps one rule: a name is refused where its
+address, written as a literal, would be refused.
+
+Permutive does not use `proxy_request`. It sends to its configured upstream
+through the outbound client directly, so it falls under
+[Out of scope](#out-of-scope) with the other operator-configured endpoints.
 
 `/first-party/click` and `/first-party/proxy-rebuild` answer with redirects and
 never fetch the target, so they need nothing.
@@ -237,5 +249,7 @@ That work is a separate change after the repin.
 `docs/guide/configuration.md` and `docs/guide/first-party-proxy.md` now state
 that open mode refuses non-public IP literals but not names that resolve to
 non-public addresses, and that Axum and self-hosted Spin deployments must set
-`proxy.allowed_domains`. Before this change both pages said open mode allowed
-every valid host, which omitted the literal check.
+`proxy.allowed_domains`. `docs/guide/api-reference.md` describes the same
+behavior for `/first-party/sign`, including the `403` for a refused literal.
+Before this change these pages said open mode allowed every valid host, which
+omitted the literal check.
