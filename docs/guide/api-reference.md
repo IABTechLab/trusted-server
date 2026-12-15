@@ -251,7 +251,8 @@ from it. See [Route availability](#route-availability).
       "bidfloor": 0.5,
       "bidfloorcur": "USD"
     }
-  ]
+  ],
+  "config": { "permutive_segments": ["111", "222"] }
 }
 ```
 
@@ -267,6 +268,15 @@ request. JSON can't carry NaN or infinity, and a number too large for a 64-bit
 float, such as `1e400`, fails JSON parsing anywhere in the body. `/auction`
 doesn't apply the `floor_price` of a configured slot with the same ID. See
 [Floor Prices](/guide/auction-orchestration#floor-prices).
+
+`config` is optional auction context. Both `tsjs.requestAds()` and the Prebid
+`trustedServer` adapter send it, built from the context that browser
+integrations such as Permutive register. The Prebid adapter leaves it out when
+no integration returns data. The server keeps only the keys listed in
+[`[auction].allowed_context_keys`](/guide/configuration#auction-configuration),
+which defaults to none, and silently drops the rest and any value of an
+unsupported type. Bidders don't receive the context; only the `adserver_mock`
+mediator reads it.
 
 **Example:**
 

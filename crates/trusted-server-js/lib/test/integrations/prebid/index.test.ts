@@ -192,6 +192,16 @@ interface PrebidTestWindow {
 
 const testWindow = window as unknown as PrebidTestWindow;
 
+// Every bundle shares one context provider map on this global symbol.
+const CONTEXT_PROVIDERS_KEY = Symbol.for('trusted-server.contextProviders');
+
+/** Removes every registered context provider so tests start with none. */
+function clearContextProviders(): void {
+  delete (globalThis as typeof globalThis & { [CONTEXT_PROVIDERS_KEY]?: unknown })[
+    CONTEXT_PROVIDERS_KEY
+  ];
+}
+
 /** Argument type accepted by the shimmed `pbjs.requestBids`. */
 type RequestBidsArg = Parameters<ReturnType<typeof installPrebidNpm>['requestBids']>[0];
 
@@ -317,6 +327,7 @@ import {
   installRefreshHandler,
 } from '../../../src/integrations/prebid/index';
 import { installTsAdInit } from '../../../src/integrations/gpt/index';
+import { registerContextProvider } from '../../../src/core/context';
 import type { AuctionBid } from '../../../src/core/auction';
 import {
   claimFirstImpressionForTrustedServer,
@@ -2435,6 +2446,83 @@ describe('prebid/installPrebidNpm', () => {
       expect(Array.isArray(result)).toBe(false);
       expect(result.method).toBe('POST');
       expect(result.url).toMatch(/\/auction$/);
+    });
+
+    describe('auction context', () => {
+      beforeEach(clearContextProviders);
+      afterEach(clearContextProviders);
+
+      it('sends registered context as config', () => {
+        registerContextProvider('example', () => ({ example_segments: ['111', '222'] }));
+        const spec = getAdapterSpec();
+
+        const payload = JSON.parse(spec.buildRequests(bidRequestsFor('trustedServer')).data);
+
+        expect(payload.config).toEqual({ example_segments: ['111', '222'] });
+      });
+
+      it('reads providers registered after the adapter is installed', () => {
+        const spec = getAdapterSpec();
+        registerContextProvider('late', () => ({ late_key: 'late-value' }));
+
+        const payload = JSON.parse(spec.buildRequests(bidRequestsFor('trustedServer')).data);
+
+        expect(payload.config).toEqual({ late_key: 'late-value' });
+      });
+
+      it('omits config when no provider is registered', () => {
+        const spec = getAdapterSpec();
+
+        const payload = JSON.parse(spec.buildRequests(bidRequestsFor('trustedServer')).data);
+
+        expect(payload).not.toHaveProperty('config');
+      });
+
+      it('omits config when every provider returns undefined', () => {
+        registerContextProvider('empty', () => undefined);
+        const spec = getAdapterSpec();
+
+        const payload = JSON.parse(spec.buildRequests(bidRequestsFor('trustedServer')).data);
+
+        expect(payload).not.toHaveProperty('config');
+      });
+
+      it('builds the request when a provider throws', () => {
+        registerContextProvider('broken', () => {
+          throw new Error('provider failure');
+        });
+        registerContextProvider('working', () => ({ kept_key: true }));
+        const spec = getAdapterSpec();
+
+        const result = spec.buildRequests(bidRequestsFor('trustedServer'));
+
+        expect(result.method).toBe('POST');
+        const payload = JSON.parse(result.data);
+        expect(payload.adUnits[0].code).toBe('div-gpt-1');
+        expect(payload.config).toEqual({ kept_key: true });
+      });
+
+      it('omits config when the only provider throws', () => {
+        registerContextProvider('broken', () => {
+          throw new Error('provider failure');
+        });
+        const spec = getAdapterSpec();
+
+        const result = spec.buildRequests(bidRequestsFor('trustedServer'));
+
+        expect(result.method).toBe('POST');
+        expect(JSON.parse(result.data)).not.toHaveProperty('config');
+      });
+
+      it('builds no request while the auction is off', () => {
+        const provider = vi.fn(() => ({ example_segments: ['111'] }));
+        registerContextProvider('example', provider);
+        testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+        const spec = getAdapterSpec();
+
+        expect(spec.buildRequests(bidRequestsFor('trustedServer'))).toEqual([]);
+        expect(provider).not.toHaveBeenCalled();
+      });
     });
 
     it('buildRequests includes current Prebid EIDs in the /auction payload', () => {
@@ -8645,6 +8733,23 @@ describe('Prebid registered trace transport hooks', () => {
     const [unit] = JSON.parse(request.data as unknown as string).adUnits;
     expect(unit.ext.trusted_server.trace_slot_ref).toBe(SLOT_TOKEN);
     expect(unit).toMatchObject({ bidfloor: 0.6, bidfloorcur: 'USD' });
+  });
+  it('keeps registered auction context on traced requests', () => {
+    // This block doesn't reset the injected config, so another test can leave
+    // the auction switched off.
+    delete testWindow.__tsjs_prebid;
+    clearContextProviders();
+    try {
+      registerContextProvider('example', () => ({ example_segments: ['111', '222'] }));
+      const spec = setup();
+
+      const payload = JSON.parse(spec.buildRequests([original('first')]).data as unknown as string);
+
+      expect(payload.adUnits[0].ext.trusted_server.trace_slot_ref).toBe(SLOT_TOKEN);
+      expect(payload.config).toEqual({ example_segments: ['111', '222'] });
+    } finally {
+      clearContextProviders();
+    }
   });
   it('isolates concurrent request IDs and consumes timeout/error only once before callbacks', () => {
     const spec = setup();
