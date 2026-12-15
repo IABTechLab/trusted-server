@@ -15,6 +15,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { moduleBuildOptions } from '../build-module-options.mjs';
 import {
   buildPublisherPrebid,
+  exampleRtdSubmoduleSource,
   prebidFixtureConsentModules,
   wrapPublisherFixture,
 } from './fixtures/publisher-prebid.mjs';
@@ -28,9 +29,12 @@ let outputDirectory;
 let analyticsArtifact;
 let noAnalyticsArtifact;
 let managedUserIdArtifact;
+let rtdArtifact;
 let serverArtifact;
 let floorsArtifact;
 let shimCode;
+// The EID the test RTD submodule adds to each auction's global first-party data.
+const rtdEid = { source: 'rtd.example.com', uids: [{ id: 'rtd-example-uid', atype: 3 }] };
 let coreCode;
 let permutiveCode;
 
@@ -50,6 +54,13 @@ beforeAll(async () => {
     ...modules,
     'identityLinkIdSystem',
   ]);
+
+  rtdArtifact = await buildPublisherPrebid(
+    outputDirectory,
+    'rtd',
+    [...modules, 'rtdModule'],
+    exampleRtdSubmoduleSource('exampleRtd', [rtdEid])
+  );
 
   serverArtifact = await buildPublisherPrebid(outputDirectory, 'publisher-pbs', [
     ...prebidFixtureConsentModules,
@@ -657,6 +668,45 @@ describe('tsjs-prebid production artifacts', () => {
 
       const bidders = await Promise.all(auctionRequests(stubs).map(postedBidders));
       expect(bidders.flat().sort()).toEqual(['exampleAlias', 'trustedServer']);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  // RTD providers merge EIDs into the auction's copy of the global ortb2
+  // config, which the trustedServer adapter receives as bidderRequest.ortb2.
+  it('forwards an EID an RTD submodule adds to the auction as forwardOnlyEids', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+
+      const configuredEid = {
+        source: 'configured.example.com',
+        uids: [{ id: 'configured-uid', atype: 1 }],
+      };
+      loadSynchronousBundle(pageWindow, rtdArtifact);
+      expect(pageWindow.pbjs.installedModules).toEqual(expect.arrayContaining(['rtdModule']));
+      pageWindow.pbjs.setConfig({
+        ortb2: { user: { ext: { eids: [configuredEid] } } },
+        realTimeData: {
+          auctionDelay: 100,
+          dataProviders: [{ name: 'exampleRtd', waitForIt: true }],
+        },
+      });
+      await requestBidsAndWait(pageWindow, { adUnits: [bannerUnit('ad-slot-1')] });
+
+      const posted = auctionRequests(stubs);
+      expect(posted).toHaveLength(1);
+      const { resource, init, body } = posted[0];
+      const payload = JSON.parse(
+        init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined)
+      );
+      expect(payload.eids).toEqual([configuredEid]);
+      expect(payload.forwardOnlyEids).toEqual([rtdEid]);
+      expect(JSON.stringify(pageWindow.pbjs.getConfig('ortb2'))).not.toContain(rtdEid.source);
       expectNoUnexpectedNetworkActivity(stubs);
     } finally {
       dom.window.close();

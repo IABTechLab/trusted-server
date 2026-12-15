@@ -234,6 +234,17 @@ calls no provider, emits no telemetry event and saves no body EIDs. An enabled
 `/auction` saves only body EIDs; no adapter records the browser's EID cookies
 from it. See [Route availability](#route-availability).
 
+The optional `eids` and `forwardOnlyEids` fields each hold OpenRTB-style EIDs,
+`[{ "source": "...", "uids": [{ "id": "...", "atype": 1 }] }]`. Both pass the
+same identity-consent, opt-out and provider-policy filters and reach bidders as
+`user.eids`, after the EIDs stored in the EC record. `eids` carries the
+browser's persistent IDs and can fill missing partner UIDs in an existing live
+EC record. `forwardOnlyEids` carries IDs found only in the auction's
+first-party data, such as those a Prebid RTD provider adds. They reach bidders
+on this auction only and are never stored. A forward-only uid already in
+`eids` or the stored EIDs is sent once. One for a source an enabled identity
+provider owns is dropped when the EC record already holds that source's value.
+
 **Request Body:**
 
 ```json
@@ -252,7 +263,19 @@ from it. See [Route availability](#route-availability).
       "bidfloorcur": "USD"
     }
   ],
-  "config": { "permutive_segments": ["111", "222"] }
+  "config": { "permutive_segments": ["111", "222"] },
+  "eids": [
+    {
+      "source": "ids.example.com",
+      "uids": [{ "id": "example-uid", "atype": 1 }]
+    }
+  ],
+  "forwardOnlyEids": [
+    {
+      "source": "rtd.example.com",
+      "uids": [{ "id": "example-rtd-uid", "atype": 3 }]
+    }
+  ]
 }
 ```
 

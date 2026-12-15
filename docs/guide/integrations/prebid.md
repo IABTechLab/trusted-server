@@ -879,16 +879,36 @@ with a matching `ts` release to send floors.
 
 ## User ID Modules
 
-Prebid.js can expose publisher-configured User ID Module output via
-`pbjs.getUserIdsAsEids()`. The TSJS Prebid shim reads those current-request
-EIDs after auctions and forwards them to Trusted Server when they are available.
+The TSJS Prebid shim forwards EIDs from three places in Prebid.js:
 
-EIDs that a publisher or an identity SDK sets directly with
-`pbjs.setConfig({ ortb2: { user: { ext: { eids } } } })` are not User ID Module
-output, so `pbjs.getUserIdsAsEids()` does not return them. The shim also reads
-`ortb2.user.ext.eids` from the Prebid config and appends those EIDs after the
-User ID Module ones. A source present in both is forwarded once with its uids
-merged, and a uid already seen for that source is skipped.
+1. **User ID Module.** `pbjs.getUserIdsAsEids()` returns publisher-configured
+   User ID Module output. The shim sends these current-request EIDs in the
+   `/auction` body's `eids`.
+2. **Configured `ortb2`.** EIDs that a publisher or an identity SDK sets
+   directly with `pbjs.setConfig({ ortb2: { user: { ext: { eids } } } })` are not
+   User ID Module output, so `pbjs.getUserIdsAsEids()` does not return them.
+   The shim reads `ortb2.user.ext.eids` from the Prebid config and appends
+   those EIDs to `eids` after the User ID Module ones. A source present in both
+   is forwarded once with its uids merged, and a uid already seen for that
+   source is skipped.
+3. **Auction first-party data (RTD).** Prebid copies the global `ortb2` config
+   into each auction's `ortb2Fragments.global`, and RTD providers merge their
+   data, including EIDs, into that copy, which `pbjs.getConfig('ortb2')` never
+   shows. The `trustedServer` adapter reads them from its bid request
+   (`bidderRequest.ortb2.user.ext.eids`, or `user.eids`) and sends each uid
+   whose source and id are not already in `eids` in a separate `/auction` body
+   field, `forwardOnlyEids`, one entry per source.
+
+Trusted Server forwards `forwardOnlyEids` to bidders on that auction only and
+never stores them in the EC record. They pass the same consent, opt-out and
+provider-policy filters as `eids`. When an enabled identity provider owns a
+source and the EC record already holds its value, the stored value goes to
+bidders and the forward-only uid is dropped. Because the adapter reads its own
+bid request, Prebid's per-bidder `transmitEids` redaction for `trustedServer`
+applies to RTD EIDs. It does not apply to the first two sources, which the shim
+reads directly. A Prebid user ID opt-out (`_pbjs_id_optout`) clears both
+`eids` and `forwardOnlyEids`. RTD EIDs never enter the `ts-eids` cookie, and
+identity mode, which installs no `trustedServer` adapter, does not read them.
 
 User ID submodules come from the publisher's Prebid build. The installer does
 not add a preset or replace the publisher's `userSync` settings.
@@ -1129,11 +1149,11 @@ not passed by this implementation.
 
 Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions:
 
-1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body.
+1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body as `eids`. EIDs found only in the auction's first-party data, such as an RTD provider's, are sent as `forwardOnlyEids` (see [User ID Modules](#user-id-modules)).
 2. **Server-side EIDs from the EC/KV identity graph** are resolved on the edge from the current EC ID.
 3. Trusted Server **merges and deduplicates** both sets before calling Prebid Server.
-4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request.
-5. While `[auction].enabled` is on, explicit `/auction` body EIDs can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules. A turned-off `/auction` answers `404` before it reads the body and saves none. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
+4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request. Forward-only EIDs merge last, after the KV-derived and body EIDs.
+5. While `[auction].enabled` is on, explicit `/auction` body `eids` can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules. A turned-off `/auction` answers `404` before it reads the body and saves none. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
 
 The `ts-eids` cookie also supplies the EID fallback for requests without an EID body, such as `GET /_ts/page-bids`. Identity-graph EID writes follow the same consent rule as bidstream forwarding: under GDPR, TCF Purpose 1 and Purpose 4 must both be consented.
 
@@ -1157,7 +1177,7 @@ sequenceDiagram
     T->>P: OpenRTB request\nuser.eids = merged set
     P-->>T: OpenRTB bid response
     T-->>B: Auction response
-    Note over B,K: /auction may save explicit body EIDs to an existing live row;\nts-eids and sharedId cookie ingestion waits for a document navigation or EC POST
+    Note over B,K: /auction may save explicit body eids (never forwardOnlyEids) to an existing live row;\nts-eids and sharedId cookie ingestion waits for a document navigation or EC POST
 ```
 
 ### Merge and deduplication rules
