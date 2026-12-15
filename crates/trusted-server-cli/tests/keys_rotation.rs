@@ -132,7 +132,11 @@ fn rotate_posts_json_with_credentials_and_prints_the_kids() {
         );
         let body: serde_json::Value =
             serde_json::from_slice(&request.body).expect("should parse body");
-        assert_eq!(body, serde_json::json!({"kid": "ts-2024-02-01"}));
+        assert_eq!(
+            body,
+            serde_json::json!({"kid": "ts-2024-02-01"}),
+            "should send the requested kid"
+        );
         FixtureResponse::html(rotate_success())
     });
 
@@ -176,12 +180,16 @@ fn rotate_without_a_kid_sends_an_empty_object() {
 #[test]
 fn deactivate_without_delete_sends_no_prompt_and_prints_the_result() {
     let server = FixtureServer::start(|request| {
-        assert_eq!(request.path, "/_ts/admin/keys/deactivate");
+        assert_eq!(
+            request.path, "/_ts/admin/keys/deactivate",
+            "should hit deactivate"
+        );
         let body: serde_json::Value =
             serde_json::from_slice(&request.body).expect("should parse body");
         assert_eq!(
             body,
-            serde_json::json!({"kid": "ts-2024-01-01", "delete": false})
+            serde_json::json!({"kid": "ts-2024-01-01", "delete": false}),
+            "should send the kid with delete off"
         );
         FixtureResponse::html(deactivate_success(false))
     });
@@ -236,7 +244,8 @@ fn a_confirmed_or_pre_approved_delete_sends_delete_true() {
                 serde_json::from_slice(&request.body).expect("should parse body");
             assert_eq!(
                 body,
-                serde_json::json!({"kid": "ts-2024-01-01", "delete": true})
+                serde_json::json!({"kid": "ts-2024-01-01", "delete": true}),
+                "should send the kid with delete on"
             );
             FixtureResponse::html(deactivate_success(true))
         });
@@ -247,7 +256,7 @@ fn a_confirmed_or_pre_approved_delete_sends_delete_true() {
         outcome.expect("should delete once confirmed");
         assert_eq!(confirm.asked, !yes, "should prompt only without --yes");
         assert!(rendered.contains("deleted: yes"), "got: {rendered}");
-        assert_eq!(server.request_count(), 1);
+        assert_eq!(server.request_count(), 1, "should send exactly one request");
     }
 }
 
