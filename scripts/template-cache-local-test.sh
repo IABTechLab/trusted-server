@@ -263,8 +263,8 @@ s = replace_once(
     s,
     '[integrations.prebid]\nenabled = false',
     '[integrations.prebid]\nenabled = true\n'
-    'external_bundle_url = "https://assets.example.com/prebid/trusted-prebid-stub.js"',
-    'external_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+    'external_bundle_url = "https://assets.example.com/prebid/trusted-prebid-stub.js"\n'
+    'external_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n'
     'external_bundle_sri = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"',
     "Prebid integration",
 )
