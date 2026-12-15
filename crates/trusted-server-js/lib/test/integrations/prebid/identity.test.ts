@@ -11,6 +11,7 @@ function clearMirror(): void {
 const mirrored = [{ source: 'mirror.example', uids: [{ id: 'server-id', atype: 1 }] }];
 function mockPrebid() {
   type Request = Record<string, unknown>;
+  const que: Array<() => void> = [];
   const hooks: Array<(next: (options: Request) => void, options: Request) => void> = [];
   const requestBids = Object.assign(
     vi.fn(function (this: unknown, options: Request = {}) {
@@ -28,7 +29,10 @@ function mockPrebid() {
   return {
     registerBidAdapter: vi.fn(),
     requestBids,
-    processQueue: vi.fn(),
+    processQueue: vi.fn(() => {
+      for (const callback of que.splice(0)) callback();
+    }),
+    installedModules: ['userId', 'sharedIdSystem', 'consentManagementTcf', 'tcfControl'],
     removeAdUnit: vi.fn(),
     onEvent: vi.fn(),
     setConfig: vi.fn((_config?: Record<string, unknown>) => undefined),
@@ -37,7 +41,7 @@ function mockPrebid() {
       { source: 'native.example', uids: [{ id: 'native-id', atype: 1 }] },
     ]),
     adUnits: [{ code: 'publisher-unit', bids: [{ bidder: 'publisher' }] }],
-    que: [],
+    que,
   };
 }
 let prebid: ReturnType<typeof mockPrebid>;
@@ -53,6 +57,7 @@ beforeEach(async () => {
   prebid = mockPrebid();
   original = prebid.requestBids;
   page.pbjs = prebid;
+  page.tsjs = { version: 'fixture-version' };
   page.__tsjs_prebid = { mode: 'identity' };
   refresh = vi.fn();
   page.googletag = { cmd: { push: (fn: () => void) => fn() }, pubads: () => ({ refresh }) };
@@ -62,6 +67,7 @@ afterEach(() => {
   window.dispatchEvent(new PageTransitionEvent('pagehide'));
   clearMirror();
   delete page.__tsjs_prebid;
+  delete page.tsjs;
   delete page.googletag;
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -79,7 +85,7 @@ describe('identity-only Prebid integration', () => {
   it('captures available native IDs without starting an auction', () => {
     expect(capturedEids()).toEqual(prebid.getUserIdsAsEids());
     expect(original).not.toHaveBeenCalled();
-    expect(prebid.processQueue).toHaveBeenCalledOnce();
+    expect(prebid.processQueue).not.toHaveBeenCalled();
   });
   it('captures delayed IDs and clears withdrawn IDs without any auction', () => {
     prebid.getUserIdsAsEids.mockReturnValue([]);
@@ -207,16 +213,13 @@ describe('identity-only Prebid integration', () => {
     }
   );
 
-  it('captures the publisher queue result before any timer runs', () => {
-    window.dispatchEvent(new PageTransitionEvent('pagehide'));
-    delete page.__tsjsPrebidShimInstalled;
-    prebid.processQueue.mockImplementation(() => {
-      prebid.getUserIdsAsEids.mockReturnValue([
-        { source: 'queued.example', uids: [{ id: 'queued-id', atype: 1 }] },
-      ]);
-    });
-    install();
-    expect(capturedEids()).toEqual(prebid.getUserIdsAsEids());
+  it('captures IDs from queued publisher setup on the next sample', () => {
+    const queued = [{ source: 'queued.example', uids: [{ id: 'queued-id', atype: 1 }] }];
+    prebid.que.push(() => prebid.getUserIdsAsEids.mockReturnValue(queued));
+    prebid.processQueue();
+
+    vi.advanceTimersByTime(1000);
+    expect(capturedEids()).toEqual(queued);
     expect(original).not.toHaveBeenCalled();
   });
 
@@ -350,10 +353,11 @@ describe('identity-only Prebid integration', () => {
     const replacement = vi.fn((command, _version, callback) => {
       if (command === 'addEventListener') callback({ gdprApplies: false }, true);
     });
-    prebid.processQueue.mockImplementation(() => {
+    prebid.que.push(() => {
       page.__tcfapi = replacement;
     });
     install();
+    prebid.processQueue();
     vi.advanceTimersByTime(1000);
     expect(replacement).toHaveBeenCalledWith('addEventListener', 2, expect.any(Function));
     expect(setConfig).toHaveBeenCalledWith({ userSync: { userIds: [{ name: 'sharedId' }] } });

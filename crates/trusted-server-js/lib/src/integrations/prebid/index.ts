@@ -1,6 +1,4 @@
-// Prebid.js integration with auction (default) and identity-only modes.
-// Auction mode registers a custom "trustedServer" bid adapter that routes
-// bid requests through the Trusted Server /auction orchestrator endpoint.
+// Installer for a rehosted publisher Prebid bundle, in auction or identity mode.
 //
 // Instead of using prebidServerBidAdapter (which sends OpenRTB directly to PBS),
 // we register a client-side adapter that:
@@ -9,12 +7,10 @@
 //   3. Parses the OpenRTB seatbid response via core/auction
 //   4. Maps parsed AuctionBids into Prebid bid response objects
 //
-// In auction mode, the requestBids shim adds "trustedServer" to every ad unit
-// so all bids flow through the orchestrator. While the injected config turns the
-// auction off, it removes "trustedServer" instead and sends no /auction request.
-// Identity mode instead merges the server EID mirror into publisher auctions
-// and captures native IDs without changing bidders or GPT refresh, whatever
-// the auction switch says.
+// In auction mode, the requestBids shim folds TS-owned bids into trustedServer
+// and leaves unowned demand native. While the auction is off it removes any
+// trustedServer bid and sends no /auction request. Identity mode merges the
+// server EID mirror and captures native IDs without changing bidders or GPT refresh.
 
 import type _pbjsDefault from 'prebid.js';
 
@@ -59,88 +55,28 @@ type PbjsGlobal = typeof _pbjsDefault & {
   getUserIdsAsEids?: () => unknown[];
 };
 
-// Prebid.js itself is NOT bundled into this module. It is served as the
-// external bundle configured via `integrations.prebid.external_bundle_url`
-// (required whenever the prebid integration is enabled) and owns the
-// `window.pbjs` global. The Rust head injector emits a stub
-// (`window.pbjs = window.pbjs || {que:[],cmd:[]}`) before any script runs and
-// Prebid.js installs its API onto that same object, so capturing the reference
-// at module scope is safe regardless of evaluation order.
-const pbjs: PbjsGlobal = (
-  typeof window !== 'undefined'
-    ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ((window as any).pbjs ??= { que: [], cmd: [] })
-    : { que: [], cmd: [] }
-) as PbjsGlobal;
+// The packager runs this IIFE from the publisher's queue, after the publisher
+// build has initialized window.pbjs. Never create or drain the publisher queue here.
+const pbjs = ((typeof window === 'undefined'
+  ? undefined
+  : (window as { pbjs?: PbjsGlobal }).pbjs) ?? { que: [], cmd: [] }) as PbjsGlobal;
 
-/**
- * Manifest stamped on `window.__tsjs_prebid_bundle` by the external Prebid.js
- * bundle. Module stems and runtime codes remain separate because values such as
- * `rubiconBidAdapter` and `rubicon` are not interchangeable.
- */
-interface ExternalPrebidBundleManifest {
-  schemaVersion: 1;
-  modules: {
-    bidder?: string[];
-    userId?: string[];
-    analytics?: string[];
-  };
-  runtimeCodes: {
-    bidder?: string[];
-    analytics?: string[];
-  };
-}
-
-function parseManifestList(value: unknown): string[] | undefined {
-  if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string')) {
-    return undefined;
+function missingPrebidApis(identityOnly: boolean): string[] {
+  const required = ['requestBids', 'setConfig', 'getConfig'] as const;
+  const missing: string[] = required.filter((name) => typeof pbjs[name] !== 'function');
+  if (identityOnly) {
+    if (typeof pbjs.onEvent !== 'function') missing.push('onEvent');
+    if (typeof (pbjs.requestBids as { before?: unknown } | undefined)?.before !== 'function') {
+      missing.push('requestBids.before');
+    }
+  } else if (typeof pbjs.registerBidAdapter !== 'function') {
+    missing.push('registerBidAdapter');
   }
-  return [...value];
-}
-
-function isManifestContainer(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function getExternalBundleManifest(): ExternalPrebidBundleManifest | undefined {
-  if (typeof window === 'undefined') {
-    return undefined;
-  }
-
-  // Page code can replace this global. Validate each nested list instead of
-  // trusting the generated TypeScript shape.
-  const raw = (window as { __tsjs_prebid_bundle?: unknown }).__tsjs_prebid_bundle;
-  if (!isManifestContainer(raw) || raw.schemaVersion !== 1) {
-    return undefined;
-  }
-
-  const modules = isManifestContainer(raw.modules) ? raw.modules : {};
-  const runtimeCodes = isManifestContainer(raw.runtimeCodes) ? raw.runtimeCodes : {};
-  return {
-    schemaVersion: 1,
-    modules: {
-      bidder: parseManifestList(modules.bidder),
-      userId: parseManifestList(modules.userId),
-      analytics: parseManifestList(modules.analytics),
-    },
-    runtimeCodes: {
-      bidder: parseManifestList(runtimeCodes.bidder),
-      analytics: parseManifestList(runtimeCodes.analytics),
-    },
-  };
-}
-
-/**
- * Whether the captured `window.pbjs` carries the real Prebid.js API rather
- * than the head-injected `{ que, cmd }` stub left behind when the external
- * bundle fails to load.
- */
-function hasPrebidJsApi(): boolean {
-  return typeof (pbjs as { registerBidAdapter?: unknown }).registerBidAdapter === 'function';
+  return missing;
 }
 
 function hasApsRendererApi(): boolean {
-  return typeof (pbjs as { markWinningBidAsUsed?: unknown }).markWinningBidAsUsed === 'function';
+  return typeof pbjs.markWinningBidAsUsed === 'function' && typeof pbjs.onEvent === 'function';
 }
 
 const ADAPTER_CODE = 'trustedServer';
@@ -361,9 +297,8 @@ function managedUserIdEntry(managed: InjectedManagedUserId): PrebidUserIdConfigE
  * Drops managed User ID entries that address a submodule an earlier entry
  * already claimed.
  *
- * `ts prebid client` rejects such a pair, but an operator running a prebuilt
- * external bundle never invokes it, and core's duplicate check compares names
- * rather than the submodules they resolve to. Prebid registers one submodule
+ * Core's duplicate check compares names rather than the submodules they
+ * resolve to. Prebid registers one submodule
  * for a module's name and each of its aliases and reads only the first matching
  * entry, so appending both would silently discard one operator configuration.
  * Dropping the later entry keeps the configuration Prebid sees equal to the one
@@ -418,13 +353,9 @@ function withManagedUserIds(
 
 function readConfiguredUserIdNames(): string[] {
   const getConfig = (pbjs as unknown as { getConfig?: (key?: string) => unknown }).getConfig;
-  if (typeof getConfig !== 'function') {
-    return [];
-  }
-
   try {
-    return configuredUserIdNamesFromConfig(getConfig('userSync.userIds')).concat(
-      configuredUserIdNamesFromConfig(getConfig())
+    return configuredUserIdNamesFromConfig(getConfig?.call(pbjs, 'userSync.userIds')).concat(
+      configuredUserIdNamesFromConfig(getConfig?.call(pbjs))
     );
   } catch (error) {
     log.error('[tsjs-prebid] effective User ID configuration could not be read', error);
@@ -432,38 +363,84 @@ function readConfiguredUserIdNames(): string[] {
   }
 }
 
-/** Warn-once flag for an unstamped User ID manifest; reset by installPrebidNpm. */
-let warnedMissingUserIdManifest = false;
+const USER_ID_MODULE_BY_CONFIG_NAME = new Map(
+  PREBID_USER_ID_MODULE_REGISTRY.flatMap(({ configNames, moduleName }) =>
+    configNames.map((name) => [name.toLowerCase(), moduleName] as const)
+  )
+);
+const USER_ID_MODULES = new Set(['userId', ...USER_ID_MODULE_BY_CONFIG_NAME.values()]);
+const MANAGED_USER_ID_REQUIRED_MODULES = ['userId', 'consentManagementTcf', 'tcfControl'];
+
+function readInstalledModules(): Set<string> | undefined {
+  const modules: unknown = pbjs.installedModules;
+  if (Array.isArray(modules) && modules.every((module) => typeof module === 'string')) {
+    return new Set(modules);
+  }
+  return undefined;
+}
+
+function verifiedManagedUserIds(configured: InjectedManagedUserId[] = []): InjectedManagedUserId[] {
+  if (configured.length === 0) return [];
+
+  const installed = readInstalledModules();
+  if (!installed) {
+    log.warn(
+      '[tsjs-prebid] pbjs.installedModules is unavailable or invalid; skipping managed User IDs'
+    );
+    return [];
+  }
+  const missingRequiredModules = MANAGED_USER_ID_REQUIRED_MODULES.filter(
+    (name) => !installed.has(name)
+  );
+  if (missingRequiredModules.length > 0) {
+    log.warn(
+      `[tsjs-prebid] skipping managed User IDs; missing required Prebid modules: ${missingRequiredModules.join(', ')}`
+    );
+    return [];
+  }
+
+  return dedupeManagedUserIdsBySubmodule(
+    configured.filter(({ name }) => {
+      const module = USER_ID_MODULE_BY_CONFIG_NAME.get(name.toLowerCase());
+      if (module === undefined) {
+        log.warn(`[tsjs-prebid] skipping managed User ID "${name}"; no known Prebid module`);
+      } else if (!installed.has(module)) {
+        log.warn(
+          `[tsjs-prebid] skipping managed User ID "${name}"; missing Prebid module "${module}"`
+        );
+      } else {
+        return true;
+      }
+      return false;
+    })
+  );
+}
+
+/** Warn once about unverifiable configured providers per installation. */
+let warnedUnverifiableUserIdModules = false;
 
 function recordUserIdModuleDiagnostics(): PrebidUserIdDiagnostics {
-  const manifestUserIdModules = getExternalBundleManifest()?.modules.userId;
-  const includedUserIdModules = manifestUserIdModules ?? [];
+  const installed = readInstalledModules();
   const configuredUserIdNames = [...new Set(readConfiguredUserIdNames())].sort();
-  const coveredConfigNames = new Set(
-    PREBID_USER_ID_MODULE_REGISTRY.filter((entry) =>
-      includedUserIdModules.includes(entry.moduleName)
-    ).flatMap((entry) => entry.configNames)
-  );
-  // An absent, unsupported, or malformed manifest must not make every
-  // configured module look absent. Warn once instead of once per module.
-  const missingConfiguredUserIdNames =
-    manifestUserIdModules === undefined
-      ? []
-      : configuredUserIdNames.filter((name) => !coveredConfigNames.has(name));
+  const missingConfiguredUserIdNames = installed
+    ? configuredUserIdNames.filter((name) => {
+        const module = USER_ID_MODULE_BY_CONFIG_NAME.get(name.toLowerCase());
+        return module !== undefined && !installed.has(module);
+      })
+    : [];
   if (
-    manifestUserIdModules === undefined &&
-    configuredUserIdNames.length > 0 &&
-    !warnedMissingUserIdManifest
+    !installed &&
+    !warnedUnverifiableUserIdModules &&
+    configuredUserIdNames.some((name) => USER_ID_MODULE_BY_CONFIG_NAME.has(name.toLowerCase()))
   ) {
-    warnedMissingUserIdManifest = true;
+    warnedUnverifiableUserIdModules = true;
     log.warn(
-      '[tsjs-prebid] external Prebid bundle did not stamp a User ID module manifest; ' +
-        'cannot verify configured User ID modules'
+      '[tsjs-prebid] pbjs.installedModules is unavailable or invalid; cannot verify configured User ID modules'
     );
   }
 
   const diagnostics: PrebidUserIdDiagnostics = {
-    includedModules: [...includedUserIdModules],
+    includedModules: installed ? [...installed].filter((name) => USER_ID_MODULES.has(name)) : [],
     configuredUserIdNames,
     missingConfiguredUserIdNames,
   };
@@ -486,7 +463,7 @@ function recordUserIdModuleDiagnostics(): PrebidUserIdDiagnostics {
   for (const name of missingConfiguredUserIdNames) {
     if (!previouslyMissingConfiguredUserIdNames.has(name)) {
       log.warn(
-        `[tsjs-prebid] configured User ID module "${name}" is not included in the external bundle`
+        `[tsjs-prebid] configured User ID module "${name}" is not installed in the publisher bundle`
       );
     }
   }
@@ -2059,71 +2036,22 @@ function installApsBidResponseRegistry(): void {
   prebid[APS_BID_RESPONSE_LISTENER_SENTINEL] = true;
 }
 
-/**
- * Install the Prebid integration.
- *
- * Auction mode registers the "trustedServer" bid adapter and adds it to
- * publisher auctions. Identity mode merges mirrored EIDs into request-local
- * first-party data and captures native IDs without installing auction hooks.
- *
- * Config resolution (values from later sources override earlier ones):
- * 1. `window.__tsjs_prebid` — injected by the server from trusted-server.toml
- * 2. `config` argument — explicit overrides from the publisher's JS
- *
- * The mode comes only from `window.__tsjs_prebid`. The module-load refresh
- * handler decision reads the same value, so the two cannot disagree.
- *
- * Idempotent per page: a `window.__tsjsPrebidShimInstalled` sentinel makes
- * repeat calls (double script inclusion, a bundle that still carries a
- * baked-in shim) a no-op instead of installing either mode twice.
- */
-export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs {
-  // The prebid integration requires the external Prebid.js bundle
-  // (integrations.prebid.external_bundle_url). When it failed to load (network
-  // error, SRI mismatch) window.pbjs is still the head-injected stub with no
-  // API — installing the integration is impossible, so bail out loudly.
-  if (!hasPrebidJsApi()) {
-    log.error(
-      '[tsjs-prebid] window.pbjs is missing the required Prebid.js API — the external ' +
-        'bundle failed to load or is incompatible. Prebid integration disabled.'
-    );
-    return pbjs;
-  }
-
-  const sentinelWindow =
-    typeof window === 'undefined' ? undefined : (window as { __tsjsPrebidShimInstalled?: boolean });
-  if (sentinelWindow?.__tsjsPrebidShimInstalled) {
-    return pbjs;
-  }
-  if (sentinelWindow) {
-    sentinelWindow.__tsjsPrebidShimInstalled = true;
-  }
-
-  warnedMissingUserIdManifest = false;
-  const injected = getInjectedConfig();
-  const merged: PrebidNpmConfig = {
-    endpoint: config?.endpoint,
-    timeout: config?.timeout ?? injected?.timeout,
-    debug: config?.debug ?? injected?.debug,
-  };
-
+// Configure only TS-managed User ID entries in the publisher's installed modules.
+// Keep the publisher's sync policy and return the consent retry used by both modes.
+function installUserIdModules(configured?: InjectedManagedUserId[]): (() => void) | undefined {
   const managedPbjs = pbjs as typeof pbjs & Record<string, unknown>;
-  const injectedManagedUserIds = injected?.managedUserIds;
+  const managedUserIds = verifiedManagedUserIds(configured);
   let trySeedManagedUserIds: (() => void) | undefined;
-  if (
-    injectedManagedUserIds &&
-    injectedManagedUserIds.length > 0 &&
-    managedPbjs[MANAGED_USER_IDS_SET_CONFIG_SENTINEL] !== true
-  ) {
-    // Resolve submodule ownership once, before any consumer reads the list, so
-    // a dropped entry is reported a single time rather than on every seed.
-    const managedUserIds = dedupeManagedUserIdsBySubmodule(injectedManagedUserIds);
+  if (managedUserIds.length > 0 && managedPbjs[MANAGED_USER_IDS_SET_CONFIG_SENTINEL] !== true) {
     const originalSetConfig = pbjs.setConfig.bind(pbjs);
     const prebidConfigApi = pbjs as typeof pbjs & {
       mergeConfig?: typeof pbjs.setConfig;
     };
-    const originalMergeConfig = prebidConfigApi.mergeConfig?.bind(pbjs);
-    const getConfig = (pbjs as unknown as { getConfig?: PrebidGetConfig }).getConfig;
+    const originalMergeConfig =
+      typeof prebidConfigApi.mergeConfig === 'function'
+        ? prebidConfigApi.mergeConfig.bind(pbjs)
+        : undefined;
+    const getConfig = pbjs.getConfig as PrebidGetConfig;
 
     let automaticTcfConsentActivation: ManagedTcfConsentActivation | undefined;
     // Until CMP discovery resolves, managed entries stay out of every
@@ -2162,7 +2090,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
 
       let effectiveConsentManagement: unknown;
       try {
-        effectiveConsentManagement = getConfig?.call(pbjs, 'consentManagement');
+        effectiveConsentManagement = getConfig.call(pbjs, 'consentManagement');
       } catch (error) {
         log.error(
           '[tsjs-prebid] effective consentManagement configuration could not be read',
@@ -2283,17 +2211,6 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
         getConfig
       );
 
-      if (typeof getConfig !== 'function') {
-        // Without getConfig the effective User ID entries cannot be read, and
-        // seeding the managed entries alone would silently drop every publisher
-        // module already configured. Leave the wrappers installed so the next
-        // publisher userIds call still gets the managed entries.
-        log.error(
-          '[tsjs-prebid] window.pbjs.getConfig is unavailable; managed User ID entries not seeded'
-        );
-        return;
-      }
-
       let effectiveUserIds: PrebidUserIdConfigEntry[] | undefined;
       try {
         effectiveUserIds = configuredUserIdEntries(getConfig.call(pbjs, 'userSync.userIds'));
@@ -2330,7 +2247,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       if (!managedUserIdsDeferred) return;
       let publisherConsentConfigured = false;
       try {
-        const consent = getConfig?.call(pbjs, 'consentManagement');
+        const consent = getConfig.call(pbjs, 'consentManagement');
         publisherConsentConfigured =
           isRecord(consent) && publisherOwnsTcfConsentManagement(consent);
       } catch (error) {
@@ -2402,8 +2319,59 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       // later configuration and auction calls recheck without treating absence
       // as consent.
       retireLateTcfWatch = watchForLateTcfApi(trySeedManagedUserIds);
+      const retryAtLoad = trySeedManagedUserIds;
+      if (document.readyState === 'complete') retryAtLoad();
+      else window.addEventListener('load', retryAtLoad, { once: true });
     }
   }
+  return trySeedManagedUserIds;
+}
+
+function forwardRequestBidsHooks(
+  originalRequestBids: typeof pbjs.requestBids,
+  wrappedRequestBids: typeof pbjs.requestBids
+): void {
+  // Prebid's hook methods live on the original callable, not on a bound
+  // requestBids. Keep them attached to the same hook chain for publisher code.
+  const hookMethods = ['before', 'after', 'getHooks', 'removeAll'] as const;
+  const hookable = originalRequestBids as typeof originalRequestBids &
+    Partial<Record<(typeof hookMethods)[number], (...args: never[]) => unknown>>;
+  for (const name of hookMethods) {
+    const method = hookable[name];
+    if (typeof method === 'function') {
+      Object.defineProperty(wrappedRequestBids, name, { value: method.bind(originalRequestBids) });
+    }
+  }
+}
+
+/**
+ * Install auction or identity behavior once per page.
+ *
+ * The server selects the mode. Explicit configuration overrides auction settings.
+ */
+export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs {
+  const sentinelWindow =
+    typeof window === 'undefined' ? undefined : (window as { __tsjsPrebidShimInstalled?: boolean });
+  if (sentinelWindow?.__tsjsPrebidShimInstalled) return pbjs;
+
+  const injected = getInjectedConfig();
+  const identityOnly = injected?.mode === 'identity';
+  const missingApis = missingPrebidApis(identityOnly);
+  if (missingApis.length > 0) {
+    log.error(
+      `[tsjs-prebid] window.pbjs is missing required Prebid APIs: ${missingApis.join(', ')}`
+    );
+    return pbjs;
+  }
+
+  warnedUnverifiableUserIdModules = false;
+  const merged: PrebidNpmConfig = {
+    endpoint: config?.endpoint,
+    timeout: config?.timeout ?? injected?.timeout,
+    debug: config?.debug ?? injected?.debug,
+  };
+
+  const trySeedManagedUserIds = installUserIdModules(injected?.managedUserIds);
 
   // Prebid also honors a localStorage SharedID opt-out the server cannot see;
   // copy it into the cookie in both modes (SID-2).
@@ -2425,7 +2393,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       ? installEcRouteClient(ecRoutePath, syncPubcidOptOut, hashReporter?.refresh)
       : undefined;
 
-  if (injected?.mode === 'identity') {
+  if (identityOnly) {
     // Native User ID modules enrich after the request hook. Normalize the
     // actual consumers, including PBS's separately serialized FPD fragments.
     pbjs.onEvent('bidRequested', deduplicateBidderEids);
@@ -2448,7 +2416,11 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       if (ortb2 !== opts.ortb2) opts.ortb2 = ortb2 as typeof opts.ortb2;
       next(opts);
     }, 5);
-    pbjs.requestBids = function (requestObj?: Parameters<typeof originalRequestBids>[0]) {
+    const wrappedRequestBids = function (
+      this: typeof pbjs,
+      requestObj?: Parameters<typeof originalRequestBids>[0]
+    ) {
+      syncPubcidOptOut();
       trySeedManagedUserIds?.();
       recordUserIdModuleDiagnostics();
       const opts = { ...(requestObj ?? {}) };
@@ -2461,23 +2433,8 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       };
       return originalRequestBids.call(this, opts);
     };
-    // Keep Prebid's public hook methods connected to the original delegate.
-    Object.defineProperties(
-      pbjs.requestBids,
-      Object.fromEntries(
-        ['before', 'after', 'getHooks', 'removeAll'].map((method) => [
-          method,
-          { get: () => Reflect.get(originalRequestBids, method) },
-        ])
-      )
-    );
+    forwardRequestBidsHooks(originalRequestBids, wrappedRequestBids);
     let sampledTcfApi = (window as { __tcfapi?: unknown }).__tcfapi;
-    pbjs.processQueue();
-    // Retry managed consent at load without changing publisher User Sync
-    // policy. Auction mode's preset formerly provided this retry implicitly.
-    const retryManagedConsent = (): void => trySeedManagedUserIds?.();
-    if (document.readyState === 'complete') retryManagedConsent();
-    else window.addEventListener('load', retryManagedConsent, { once: true });
     installNativeIdCapture(() => {
       const currentTcfApi = (window as { __tcfapi?: unknown }).__tcfapi;
       // A refused, unchanged CMP must not receive a new subscription per tick.
@@ -2492,6 +2449,8 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       hashReporter?.discover();
     });
     recordUserIdModuleDiagnostics();
+    pbjs.requestBids = wrappedRequestBids;
+    if (sentinelWindow) sentinelWindow.__tsjsPrebidShimInstalled = true;
     return pbjs;
   }
 
@@ -2522,7 +2481,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   if (apsRendererSupported) {
     installApsBidResponseRegistry();
   } else {
-    log.warn('[tsjs-prebid] Prebid bundle lacks markWinningBidAsUsed; APS renderer bids disabled');
+    log.warn('[tsjs-prebid] Prebid bundle lacks APS lifecycle APIs; APS renderer bids disabled');
   }
 
   const traceCollector = getActiveTraceCollector();
@@ -2656,7 +2615,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
     },
   });
 
-  const originalRequestBids = pbjs.requestBids.bind(pbjs);
+  const originalRequestBids = pbjs.requestBids;
 
   // Browser demand ownership is explicit. Only validated auction-plan route
   // codes are folded; every other publisher bidder entry remains in Prebid.js.
@@ -2673,7 +2632,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   // so plan-owned server-side bids flow through the /auction orchestrator while
   // every unowned bidder is left untouched. While the auction is off it injects
   // none and removes any present.
-  pbjs.requestBids = function (requestObj?: Parameters<typeof originalRequestBids>[0]) {
+  const wrappedRequestBids = function (requestObj?: Parameters<typeof originalRequestBids>[0]) {
     log.debug('[tsjs-prebid] requestBids called');
     syncPubcidOptOut();
     trySeedManagedUserIds?.();
@@ -2849,7 +2808,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
     };
 
     try {
-      return originalRequestBids(opts);
+      return originalRequestBids.call(pbjs, opts);
     } catch (error) {
       for (const [adUnitCode, token] of firstImpressionTokens) {
         releasePublisherFirstImpressionAuction(window.tsjs!, token);
@@ -2859,7 +2818,9 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
     }
   };
 
-  // Apply initial configuration
+  forwardRequestBidsHooks(originalRequestBids, wrappedRequestBids);
+
+  // Apply initial configuration before publishing the wrapper.
   const pbjsConfig: PbjsConfig & { bidderTimeout?: number } = {
     debug: merged.debug ?? false,
   };
@@ -2868,34 +2829,9 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   }
   pbjs.setConfig(pbjsConfig as PbjsConfig);
 
-  // processQueue() must be called after all modules are loaded when using
-  // prebid.js via NPM.
-  pbjs.processQueue();
   recordUserIdModuleDiagnostics();
-
-  // Validate runtime bidder codes, including aliases such as adform and
-  // adformOpenRTB for the adf module. Module stems are retained separately and
-  // must never be used as bidder codes.
-  const bundledBidderCodes = getExternalBundleManifest()?.runtimeCodes.bidder;
-  if (bundledBidderCodes === undefined) {
-    if (clientSideBidders.size > 0) {
-      log.warn(
-        '[tsjs-prebid] external Prebid bundle did not stamp a supported bidder runtime-code manifest; ' +
-          'cannot verify client_side_bidders adapters'
-      );
-    }
-  } else {
-    for (const bidder of clientSideBidders) {
-      if (!bundledBidderCodes.includes(bidder)) {
-        log.error(
-          `[tsjs-prebid] client-side bidder "${bidder}" has no adapter in the external ` +
-            'Prebid bundle. Add its exact Prebid module stem to ' +
-            '[integrations.prebid.bundle.modules].bidder in trusted-server.toml and ' +
-            'rebuild it with `ts prebid client`.'
-        );
-      }
-    }
-  }
+  pbjs.requestBids = wrappedRequestBids;
+  if (sentinelWindow) sentinelWindow.__tsjsPrebidShimInstalled = true;
 
   log.info('[tsjs-prebid] prebid initialized with trustedServer adapter');
 
@@ -3152,33 +3088,6 @@ export function installRefreshHandler(timeoutMs = 1500): void {
   });
 }
 
-/**
- * Configure identity sync behavior for the generated Prebid User ID modules.
- *
- * The external bundle generator statically imports the selected modules into
- * its generated entry. This post-window-load configuration controls when
- * those modules synchronize identities; it does not select or register modules.
- */
-export function installUserIdModules(): void {
-  if (getInjectedConfig()?.mode === 'identity') return;
-  try {
-    pbjs.setConfig({
-      userSync: {
-        syncEnabled: true,
-        filterSettings: {
-          all: { bidders: '*', filter: 'include' },
-        },
-        auctionDelay: 0,
-        syncsPerBidder: 5,
-        syncDelay: 3000,
-      },
-    });
-    log.info('[tsjs-prebid] userID modules configured');
-  } catch {
-    // pbjs not ready — userID modules will use defaults
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Prebid EID cookie sync
 // ---------------------------------------------------------------------------
@@ -3306,28 +3215,19 @@ function syncPrebidEidsCookie(identityCapture = false): void {
   }
 }
 
-// Self-initialize when loaded in a browser (same pattern as other integrations).
+// The packager has already checked the rehost protocol in this queue callback.
 if (typeof window !== 'undefined') {
-  installPrebidNpm();
-  // When the external bundle failed to load, installPrebidNpm bailed out and
-  // pbjs.requestBids is undefined. Installing the refresh handler anyway
-  // would clear TS-applied GPT targeting on every publisher refresh and then
-  // fail to run the replacement auction — leave GPT untouched instead.
-  if (hasPrebidJsApi() && getInjectedConfig()?.mode !== 'identity') {
-    installRefreshHandler();
-    // The slim-Prebid lazy loader appends this bundle from a window.load
-    // handler, so `load` may already have fired by the time this code runs —
-    // waiting for it again would skip user ID setup entirely on that path.
-    if (document.readyState === 'complete') {
-      installUserIdModules();
-    } else {
-      window.addEventListener(
-        'load',
-        () => {
-          installUserIdModules();
-        },
-        { once: true }
-      );
+  const installerWindow = window as typeof window & { __tsjsPrebidShimInstalled?: boolean };
+  if (typeof window.tsjs?.version !== 'string') {
+    log.error('[tsjs-prebid] window.tsjs core API is unavailable; skipping Prebid installation');
+  } else {
+    try {
+      installPrebidNpm();
+      if (installerWindow.__tsjsPrebidShimInstalled && getInjectedConfig()?.mode !== 'identity') {
+        installRefreshHandler();
+      }
+    } catch (error) {
+      log.error('[tsjs-prebid] Prebid installation failed', error);
     }
   }
 }
