@@ -836,187 +836,7 @@ impl SourcepointIntegration {
 
         *response.body_mut() = EdgeBody::from(rewritten.into_bytes());
     }
-}
 
-/// Formats the reader's location as Sourcepoint's `CC-RR` `geoOverride` value.
-///
-/// A [`PLACEHOLDER_REGIONS`] value counts as a missing region. Sourcepoint
-/// ignores a value without a region, so outside the US a missing or invalid
-/// region becomes [`UNKNOWN_REGION`], which keeps the country decision.
-/// Sourcepoint applies no US rules at all to `US-XX`, so a US reader without a
-/// usable region gets no override, and Sourcepoint decides from the connecting
-/// IP.
-///
-/// # Errors
-///
-/// Returns the [`GeoCodeError`] when the country is unusable, or when a US
-/// reader has no usable region.
-fn sourcepoint_geo_override(geo: &GeoInfo) -> Result<String, GeoCodeError> {
-    let country = geo.normalized_country()?;
-    let region = geo.normalized_region(&country).and_then(|region| {
-        if PLACEHOLDER_REGIONS.contains(&region.as_str()) {
-            Err(GeoCodeError::MissingRegion)
-        } else {
-            Ok(region)
-        }
-    });
-    match region {
-        Ok(region) => Ok(format!("{country}-{region}")),
-        Err(error) if country == "US" => Err(error),
-        Err(_) => Ok(format!("{country}-{UNKNOWN_REGION}")),
-    }
-}
-
-/// Returns `true` when the query already has a [`GEO_OVERRIDE_PARAM`] pair,
-/// as the wrapper sends for a page URL with `_sp_geo_override`.
-fn query_has_geo_override(query: Option<&str>) -> bool {
-    query.is_some_and(|query| {
-        url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == GEO_OVERRIDE_PARAM)
-    })
-}
-
-fn parse_sourcepoint_url(url: &str) -> Option<Url> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Keep in sync with JS normalization in:
-    // crates/trusted-server-js/lib/src/integrations/sourcepoint/script_guard.ts
-    // (protocol-relative + bare-domain handling + host-validation behavior).
-    let normalized = if trimmed.starts_with("//") {
-        format!("https:{trimmed}")
-    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else if is_sourcepoint_bare_host_reference(trimmed) {
-        format!("https://{trimmed}")
-    } else {
-        return None;
-    };
-
-    Url::parse(&normalized).ok()
-}
-
-fn is_sourcepoint_bare_host_reference(value: &str) -> bool {
-    let Some(remainder) = value.strip_prefix(SOURCEPOINT_CDN_HOST) else {
-        return false;
-    };
-
-    remainder
-        .as_bytes()
-        .first()
-        .is_none_or(|byte| matches!(byte, b':' | b'/'))
-}
-
-fn build(
-    settings: &Settings,
-) -> Result<Option<Arc<SourcepointIntegration>>, Report<TrustedServerError>> {
-    let Some(config) =
-        settings.integration_config::<SourcepointConfig>(SOURCEPOINT_INTEGRATION_ID)?
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some(SourcepointIntegration::new(Arc::new(config))))
-}
-
-/// Register the Sourcepoint integration when enabled.
-///
-/// # Errors
-///
-/// Returns an error when the Sourcepoint integration is enabled with invalid
-/// configuration.
-///
-/// # Examples
-///
-/// ```ignore
-/// let registration = sourcepoint::register(&settings)?;
-/// ```
-pub fn register(
-    settings: &Settings,
-) -> Result<Option<IntegrationRegistration>, Report<TrustedServerError>> {
-    let Some(integration) = build(settings)? else {
-        return Ok(None);
-    };
-
-    Ok(Some(
-        IntegrationRegistration::builder(SOURCEPOINT_INTEGRATION_ID)
-            .with_proxy(integration.clone())
-            .with_attribute_rewriter(integration.clone())
-            .with_head_injector(integration)
-            .build(),
-    ))
-}
-
-#[async_trait(?Send)]
-impl IntegrationProxy for SourcepointIntegration {
-    fn integration_name(&self) -> &'static str {
-        SOURCEPOINT_INTEGRATION_ID
-    }
-
-    fn routes(&self) -> Vec<IntegrationEndpoint> {
-        let endpoint_path = format!("/integrations/{SOURCEPOINT_INTEGRATION_ID}/cdn/*");
-        vec![
-            self.get("/cdn/*"),
-            self.post("/cdn/*"),
-            IntegrationEndpoint::new(Method::HEAD, endpoint_path.clone()),
-            IntegrationEndpoint::new(Method::OPTIONS, endpoint_path),
-        ]
-    }
-
-    async fn handle(
-        &self,
-        _settings: &Settings,
-        services: &RuntimeServices,
-        req: Request<EdgeBody>,
-    ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
-        let path = req.uri().path().to_string();
-        let target_path = Self::strip_cdn_prefix(&path).ok_or_else(|| {
-            Report::new(Self::error(format!("Unknown Sourcepoint route: {path}")))
-        })?;
-
-        let mut target_url = self
-            .build_target_url(target_path, req.uri().query())
-            .change_context(Self::error("Failed to build Sourcepoint target URL"))?;
-        // Classify the path Sourcepoint receives, not the incoming one:
-        // `/unified/../wrapper/v2/messages` arrives as a dynamic call.
-        let upstream_path = target_url.path().to_owned();
-
-        // Dynamic calls carry the reader's location, since Sourcepoint would
-        // otherwise locate the edge POP, and skip shared caches so one reader's
-        // answer never reaches another.
-        let dynamic = Self::is_dynamic_path(&upstream_path);
-        if dynamic
-            && !query_has_geo_override(target_url.query())
-            && let Some(geo_override) = Self::reader_geo_override(services)
-        {
-            target_url
-                .query_pairs_mut()
-                .append_pair(GEO_OVERRIDE_PARAM, &geo_override);
-        }
-        let cache_policy = if dynamic {
-            OutboundCachePolicy::Bypass
-        } else {
-            OutboundCachePolicy::PlatformDefault
-        };
-
-        let mut response = self
-            .forward(
-                services,
-                req,
-                &upstream_path,
-                target_url.as_str(),
-                cache_policy,
-            )
-            .await?;
-        if dynamic {
-            enforce_terminal_private_cache_privacy(&mut response);
-        }
-        Ok(response)
-    }
-}
-
-impl SourcepointIntegration {
     /// Sends the request to `target_url` and rewrites the response for the
     /// first-party proxy, applying the static-asset cache policy. The caller
     /// makes dynamic responses private.
@@ -1031,7 +851,9 @@ impl SourcepointIntegration {
         let path = req.uri().path().to_string();
         let method = req.method().clone();
 
-        log::info!("Sourcepoint: proxying {method} {path} → {target_url}");
+        // The upstream URL is not logged: it carries the reader's location and
+        // the query, which can hold account, property and consent IDs.
+        log::info!("Sourcepoint: proxying {method} {path}");
 
         let (req_parts, req_body) = req.into_parts();
 
@@ -1234,6 +1056,184 @@ impl SourcepointIntegration {
         // semantics; default public caching is only applied to successful
         // responses.
         self.apply_cache_headers(&mut response, forwarded_cookies);
+        Ok(response)
+    }
+}
+
+/// Formats the reader's location as Sourcepoint's `CC-RR` `geoOverride` value.
+///
+/// A [`PLACEHOLDER_REGIONS`] value counts as a missing region. Sourcepoint
+/// ignores a value without a region, so outside the US a missing or invalid
+/// region becomes [`UNKNOWN_REGION`], which keeps the country decision.
+/// Sourcepoint applies no US rules at all to `US-XX`, so a US reader without a
+/// usable region gets no override, and Sourcepoint decides from the connecting
+/// IP.
+///
+/// # Errors
+///
+/// Returns the [`GeoCodeError`] when the country is unusable, or when a US
+/// reader has no usable region.
+fn sourcepoint_geo_override(geo: &GeoInfo) -> Result<String, GeoCodeError> {
+    let country = geo.normalized_country()?;
+    let region = geo.normalized_region(&country).and_then(|region| {
+        if PLACEHOLDER_REGIONS.contains(&region.as_str()) {
+            Err(GeoCodeError::MissingRegion)
+        } else {
+            Ok(region)
+        }
+    });
+    match region {
+        Ok(region) => Ok(format!("{country}-{region}")),
+        Err(error) if country == "US" => Err(error),
+        Err(_) => Ok(format!("{country}-{UNKNOWN_REGION}")),
+    }
+}
+
+/// Returns `true` when the query already has a [`GEO_OVERRIDE_PARAM`] pair,
+/// as the wrapper sends for a page URL with `_sp_geo_override`.
+fn query_has_geo_override(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == GEO_OVERRIDE_PARAM)
+    })
+}
+
+fn parse_sourcepoint_url(url: &str) -> Option<Url> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Keep in sync with JS normalization in:
+    // crates/trusted-server-js/lib/src/integrations/sourcepoint/script_guard.ts
+    // (protocol-relative + bare-domain handling + host-validation behavior).
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if is_sourcepoint_bare_host_reference(trimmed) {
+        format!("https://{trimmed}")
+    } else {
+        return None;
+    };
+
+    Url::parse(&normalized).ok()
+}
+
+fn is_sourcepoint_bare_host_reference(value: &str) -> bool {
+    let Some(remainder) = value.strip_prefix(SOURCEPOINT_CDN_HOST) else {
+        return false;
+    };
+
+    remainder
+        .as_bytes()
+        .first()
+        .is_none_or(|byte| matches!(byte, b':' | b'/'))
+}
+
+fn build(
+    settings: &Settings,
+) -> Result<Option<Arc<SourcepointIntegration>>, Report<TrustedServerError>> {
+    let Some(config) =
+        settings.integration_config::<SourcepointConfig>(SOURCEPOINT_INTEGRATION_ID)?
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some(SourcepointIntegration::new(Arc::new(config))))
+}
+
+/// Register the Sourcepoint integration when enabled.
+///
+/// # Errors
+///
+/// Returns an error when the Sourcepoint integration is enabled with invalid
+/// configuration.
+///
+/// # Examples
+///
+/// ```ignore
+/// let registration = sourcepoint::register(&settings)?;
+/// ```
+pub fn register(
+    settings: &Settings,
+) -> Result<Option<IntegrationRegistration>, Report<TrustedServerError>> {
+    let Some(integration) = build(settings)? else {
+        return Ok(None);
+    };
+
+    Ok(Some(
+        IntegrationRegistration::builder(SOURCEPOINT_INTEGRATION_ID)
+            .with_proxy(integration.clone())
+            .with_attribute_rewriter(integration.clone())
+            .with_head_injector(integration)
+            .build(),
+    ))
+}
+
+#[async_trait(?Send)]
+impl IntegrationProxy for SourcepointIntegration {
+    fn integration_name(&self) -> &'static str {
+        SOURCEPOINT_INTEGRATION_ID
+    }
+
+    fn routes(&self) -> Vec<IntegrationEndpoint> {
+        let endpoint_path = format!("/integrations/{SOURCEPOINT_INTEGRATION_ID}/cdn/*");
+        vec![
+            self.get("/cdn/*"),
+            self.post("/cdn/*"),
+            IntegrationEndpoint::new(Method::HEAD, endpoint_path.clone()),
+            IntegrationEndpoint::new(Method::OPTIONS, endpoint_path),
+        ]
+    }
+
+    async fn handle(
+        &self,
+        _settings: &Settings,
+        services: &RuntimeServices,
+        req: Request<EdgeBody>,
+    ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+        let path = req.uri().path().to_string();
+        let target_path = Self::strip_cdn_prefix(&path).ok_or_else(|| {
+            Report::new(Self::error(format!("Unknown Sourcepoint route: {path}")))
+        })?;
+
+        let mut target_url = self
+            .build_target_url(target_path, req.uri().query())
+            .change_context(Self::error("Failed to build Sourcepoint target URL"))?;
+        // Classify the path Sourcepoint receives, not the incoming one:
+        // `/unified/../wrapper/v2/messages` arrives as a dynamic call.
+        let upstream_path = target_url.path().to_owned();
+
+        // Dynamic calls carry the reader's location, since Sourcepoint would
+        // otherwise locate the edge POP, and skip shared caches so one reader's
+        // answer never reaches another.
+        let dynamic = Self::is_dynamic_path(&upstream_path);
+        if dynamic
+            && !query_has_geo_override(target_url.query())
+            && let Some(geo_override) = Self::reader_geo_override(services)
+        {
+            target_url
+                .query_pairs_mut()
+                .append_pair(GEO_OVERRIDE_PARAM, &geo_override);
+        }
+        let cache_policy = if dynamic {
+            OutboundCachePolicy::Bypass
+        } else {
+            OutboundCachePolicy::PlatformDefault
+        };
+
+        let mut response = self
+            .forward(
+                services,
+                req,
+                &upstream_path,
+                target_url.as_str(),
+                cache_policy,
+            )
+            .await?;
+        if dynamic {
+            enforce_terminal_private_cache_privacy(&mut response);
+        }
         Ok(response)
     }
 }
