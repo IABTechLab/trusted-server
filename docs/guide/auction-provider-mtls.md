@@ -240,8 +240,11 @@ EDGEZERO_MTLS_HOSTS_AUCTION_PROVIDERS_BLUE = "https://pbs.example.com"
 EDGEZERO_MTLS_HOSTS_AUCTION_PROVIDERS_GREEN = "https://pbs.example.com"
 ```
 
-Add the variables to the environment's existing `[vars]` table. A multiline
-value can list one exact HTTPS origin per line. Each origin must also be
+The example above applies to the default environment. Merge the host variables
+into its existing `[vars]` table. For `wrangler deploy --env <name>`, put the
+certificates in `[[env.<name>.mtls_certificates]]` and the host variables in
+`[env.<name>.vars]`. A multiline value can list one exact HTTPS origin per
+line. Each origin must also be
 permitted by the app's outbound host policy. Use an origin that accepts Worker
 mTLS traffic. Cloudflare reports HTTP 520 when an mTLS request targets a
 Cloudflare-proxied destination.
