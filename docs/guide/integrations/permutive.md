@@ -140,17 +140,37 @@ flowchart TB
     C --> D{"Key in auction.allowed_context_keys?"}
     D -- no --> X["Dropped"]
     D -- yes --> E["Typed per-bidder value, unlisted paths dropped"]
-    E --> F{"Bidder routed to this Prebid Server provider?"}
+    E --> K{"Consent lets this request's EIDs reach bidders?"}
+    K -- no --> X
+    K -- yes --> F{"Bidder routed to this Prebid Server provider?"}
     F -- no --> X
     F -- yes --> G["ext.prebid.bidderconfig entry for that bidder"]
     E -. never .-> H["APS and standard providers"]
 ```
 
+### Consent
+
+Per-bidder data is audience data, so Trusted Server sends it only when consent
+would also let the request's EIDs reach bidders. Prebid Server gets no
+`bidderconfig` entry when any of these holds:
+
+- GDPR applies and the TCF consent doesn't grant both Purpose 1 (store and
+  access information) and Purpose 4 (personalised ads), GDPR applies with no TC
+  string, or the TC string has expired.
+- The reader opted out through GPC, a GPP US section or the US Privacy string.
+- The request comes from a US state and carries no consent signal, or its
+  jurisdiction is unknown.
+
+The auction still runs where the consent rules allow it; only the Permutive
+data is withheld. This covers what Prebid in the page checks for the same data:
+Permutive's module needs Purpose 1, and Prebid's `transmitUfpd` activity needs
+Purpose 4 with its TCF control module and no opt-out with its US consent
+modules. Permutive's
+`enforceVendorConsent` param isn't applied to data sent through Trusted
+Server, which needs Purposes 1 and 4 whether or not it is set.
+
 Things to check before you allow the key:
 
-- In the browser, Prebid decides for each bidder whether it may receive user
-  first-party data (its `transmitUfpd` activity). Trusted Server doesn't repeat
-  that check for data it sends to Prebid Server.
 - Each fragment repeats the bidder's cohort IDs in `user.data`, `user.keywords`,
   `user.ext.data` and `site.ext`. With many bidders and the default `maxSegs`
   of 500 the context grows quickly, and `/auction` rejects a body over 256 KiB.

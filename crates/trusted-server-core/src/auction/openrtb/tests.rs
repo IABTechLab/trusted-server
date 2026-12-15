@@ -2129,10 +2129,20 @@ fn permutive_plan() -> AuctionPlan {
 }
 
 /// Build every provider's request for `bidder_params` and `context`, keyed by
-/// provider ID.
+/// provider ID, for a reader who grants TCF Purposes 1 and 4.
 fn permutive_bodies(
     bidder_params: &Value,
     context: HashMap<String, crate::auction::context::ContextValue>,
+) -> BTreeMap<String, Value> {
+    permutive_bodies_with_consent(bidder_params, context, Some(purpose_one_and_four_consent()))
+}
+
+/// Build every provider's request for `bidder_params`, `context` and
+/// `consent`, keyed by provider ID.
+fn permutive_bodies_with_consent(
+    bidder_params: &Value,
+    context: HashMap<String, crate::auction::context::ContextValue>,
+    consent: Option<ConsentContext>,
 ) -> BTreeMap<String, Value> {
     let plan = permutive_plan();
     let mut request = canonical_parity_auction_request();
@@ -2141,6 +2151,7 @@ fn permutive_bodies(
         json!({"bidderParams": bidder_params}),
     )]);
     request.context = context;
+    request.user.consent = consent;
     let inbound = Request::builder()
         .uri("https://publisher.example/auction")
         .body(EdgeBody::empty())
@@ -2279,5 +2290,42 @@ fn aps_and_standard_requests_carry_no_permutive_data() {
                 "{provider} should carry no Permutive data: found {absent}"
             );
         }
+    }
+}
+
+#[test]
+fn pbs_bidderconfig_carries_no_permutive_data_without_consent() {
+    let us_opt_out = ConsentContext {
+        jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+        gpc: true,
+        ..Default::default()
+    };
+    let gdpr_without_tcf = ConsentContext {
+        jurisdiction: Jurisdiction::Gdpr,
+        gdpr_applies: true,
+        ..Default::default()
+    };
+    for (case, consent) in [
+        ("without a consent context", None),
+        (
+            "with TCF Purpose 1 but not Purpose 4",
+            Some(purpose_one_only_consent()),
+        ),
+        ("when GDPR applies without TCF", Some(gdpr_without_tcf)),
+        ("with GPC in a US state", Some(us_opt_out)),
+    ] {
+        let bodies =
+            permutive_bodies_with_consent(&all_bidder_params(), permutive_context(), consent);
+        let pbs = &bodies["fictional-pbs"];
+
+        assert_eq!(
+            pbs["ext"]["prebid"],
+            json!({"debug": true, "returnallbidstatus": true}),
+            "should write no bidderconfig {case}"
+        );
+        assert!(
+            !pbs.to_string().contains("2000000"),
+            "should carry no Permutive cohort {case}"
+        );
     }
 }

@@ -581,6 +581,11 @@ fn apply_prebid(
 /// each entry names the bidder as the impressions do. Data for bidders this
 /// request doesn't route is dropped. `permutive_segments` is never read here.
 ///
+/// The data is audience data, so it goes only where consent would also let the
+/// request's EIDs reach bidders (see
+/// [`allows_bidder_audience_data`](crate::consent::allows_bidder_audience_data)).
+/// A request with no consent context sends none.
+///
 /// # Errors
 ///
 /// Returns an auction error when a fragment cannot be serialized.
@@ -595,6 +600,11 @@ fn permutive_bidder_config(
     else {
         return Ok(None);
     };
+    let consent = input.common_request().user.consent.as_ref();
+    if !consent.is_some_and(crate::consent::allows_bidder_audience_data) {
+        log::debug!("Prebid request: Permutive first-party data withheld by consent");
+        return Ok(None);
+    }
     let mut entries = Vec::new();
     for bidder in routed_bidders {
         let Some(fragment) = fragments.get(bidder) else {

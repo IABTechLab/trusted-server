@@ -1216,7 +1216,10 @@ one `ext.prebid.bidderconfig` entry for each bidder it routes in that request:
 `ext.prebid` fields such as `debug` stay as they were. Fragments for bidders
 the request doesn't route there are dropped, APS gets nothing, and
 `permutive_segments` never reaches a bidder. Without the key, the request is
-unchanged.
+unchanged. The entries are written only when consent would also let the
+request's EIDs reach bidders: TCF Purposes 1 and 4 where GDPR applies, no GPC
+or US opt-out, and a known jurisdiction (see
+[Consent](/guide/integrations/permutive#consent)).
 
 In practice, this gives operators both:
 

@@ -3397,8 +3397,11 @@ mod tests {
     const PERMUTIVE_PBS_ENDPOINT: &str = "https://pbs.example/openrtb2/auction";
 
     /// Send one `/auction` request carrying Permutive context through a Prebid
-    /// Server provider and return the outbound bid request.
-    async fn permutive_pbs_bid_request(allowed_context_keys: &[&str]) -> serde_json::Value {
+    /// Server provider under `consent` and return the outbound bid request.
+    async fn permutive_pbs_bid_request(
+        allowed_context_keys: &[&str],
+        consent: ConsentContext,
+    ) -> serde_json::Value {
         let provider_id: crate::auction::plan::ProviderId =
             "fictional-pbs".parse().expect("should parse provider");
         let mut settings = create_test_settings();
@@ -3441,7 +3444,7 @@ mod tests {
             ScriptedReply::status(StatusCode::NO_CONTENT),
         );
         let services = build_services_with_outbound_client(&bidders, &clock);
-        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+        let mut ec_context = EcContext::new_for_test(None, consent);
         let fragment = json!({
             "user": {
                 "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
@@ -3490,8 +3493,11 @@ mod tests {
 
     #[tokio::test]
     async fn allowed_permutive_bidder_ortb2_reaches_prebid_server_bidderconfig() {
-        let sent =
-            permutive_pbs_bid_request(&["permutive_segments", "permutive_bidder_ortb2"]).await;
+        let sent = permutive_pbs_bid_request(
+            &["permutive_segments", "permutive_bidder_ortb2"],
+            non_regulated_consent(),
+        )
+        .await;
 
         assert_eq!(
             sent["ext"]["prebid"]["bidderconfig"],
@@ -3511,8 +3517,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn permutive_bidder_ortb2_is_withheld_from_an_opted_out_reader() {
+        // GPC in a US state still runs the auction, but withholds audience data.
+        let sent = permutive_pbs_bid_request(
+            &["permutive_segments", "permutive_bidder_ortb2"],
+            ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpc: true,
+                ..ConsentContext::default()
+            },
+        )
+        .await;
+
+        assert_eq!(
+            sent["ext"]["prebid"],
+            json!({}),
+            "should write no bidderconfig when consent withholds audience data"
+        );
+        assert!(
+            !sent.to_string().contains("20000001"),
+            "should carry no Permutive cohort"
+        );
+    }
+
+    #[tokio::test]
     async fn permutive_bidder_ortb2_without_the_allowed_key_changes_nothing() {
-        let sent = permutive_pbs_bid_request(&["permutive_segments"]).await;
+        let sent =
+            permutive_pbs_bid_request(&["permutive_segments"], non_regulated_consent()).await;
 
         assert_eq!(
             sent["ext"]["prebid"],

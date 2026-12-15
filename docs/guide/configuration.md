@@ -3196,7 +3196,9 @@ The Permutive integration sends two:
 allowed_context_keys = ["permutive_segments", "permutive_bidder_ortb2"]
 ```
 
-The server keeps only the `ortb2` paths Permutive writes and drops the rest. See
+The server keeps only the `ortb2` paths Permutive writes and drops the rest,
+and sends `permutive_bidder_ortb2` to bidders only when consent would also let
+the request's EIDs reach them. See
 [Permutive data in auctions](/guide/integrations/permutive#permutive-data-in-auctions).
 
 ### Provider map
