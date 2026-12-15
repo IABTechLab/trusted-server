@@ -425,7 +425,8 @@ through its response API. Click redirects retain their separate existing navigat
 An empty or omitted `proxy.identity_endpoints` grants no EC disclosure. Images,
 CSS, scripts, and iframe HTML receive no automatic EC merely because they are
 proxied. File extensions and pixel detection do not grant identity. Fetch
-permission remains separate: empty `allowed_domains` permits valid hosts, while
+permission remains separate: empty `allowed_domains` permits valid hosts other
+than non-public IP literals, while
 empty `identity_endpoints` denies identity everywhere.
 
 Configure only reviewed HTTPS origin/path destinations:
@@ -575,7 +576,7 @@ allowed_domains = [
 Matching uses ASCII case-folding (`to_ascii_lowercase`). Internationalized domain names in Punycode form, such as `xn--bcher-kva.example.com`, are matched literally. The Unicode label and its Punycode equivalent are different strings, so add the Punycode form to `allowed_domains` when needed.
 :::
 
-**Default behavior**: When `allowed_domains` is omitted or empty, every valid host is permitted for signing, the initial fetch, and redirects, except an IP-literal host that is not publicly routable, such as a loopback, private or link-local address. Host names are not resolved, so a name whose DNS points at such an address is still fetched. This default exists for development convenience and **must be overridden in production**, especially on Axum and self-hosted Spin, where the proxy fetches from inside your network.
+**Default behavior**: When `allowed_domains` is omitted or empty, every valid host is permitted for signing, the initial fetch, and redirects, except an IP-literal host that is not publicly routable, such as a loopback, private or link-local address. Host names are not resolved, so Trusted Server does not refuse a name whose DNS points at such an address. This default exists for development convenience and **must be overridden in production**, especially on Axum and self-hosted Spin, where the proxy fetches from inside your network.
 
 ::: danger Production Recommendation
 Always set `allowed_domains` explicitly in production deployments. Without an allowlist, clients can sign and fetch valid URLs for arbitrary hosts, including redirect targets.

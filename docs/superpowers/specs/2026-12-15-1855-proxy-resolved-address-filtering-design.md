@@ -2,6 +2,9 @@
 
 **Issue:** [IABTechLab/trusted-server#1855](https://github.com/IABTechLab/trusted-server/issues/1855)
 
+**EdgeZero request:** [IABTechLab/edgezero#612](https://github.com/IABTechLab/edgezero/issues/612),
+implemented in [IABTechLab/edgezero#613](https://github.com/IABTechLab/edgezero/pull/613)
+
 **Date:** 2026-12-15
 
 **Status:** Proposed
@@ -18,14 +21,21 @@ also be refused when its host name resolves to a non-public address.
 - The check runs at connection time, on the address actually dialed, for the
   initial fetch and for every redirect hop.
 - It applies to exactly the requests that today's IP-literal check covers, and
-  only in open mode (`proxy.allowed_domains` empty). A non-empty allowlist keeps
-  its current meaning: the operator decides alone.
+  only in open mode: when the host list the caller passes to the proxy is empty.
+  For `/first-party/proxy` and `/first-party/sign` that list is
+  `proxy.allowed_domains`; Testlight, GPT and the JS asset proxy always pass an
+  empty list. A non-empty list keeps its current meaning: the operator decides
+  alone.
 - It belongs in EdgeZero's native outbound client, as an option Trusted Server
   sets on each request. Trusted Server cannot implement it: core never sees the
   resolved address.
 - Until EdgeZero ships it, operators of Axum and self-hosted Spin deployments
-  must set `proxy.allowed_domains`. A Spin host can also block private networks
-  in its runtime configuration. The operator documentation says so.
+  must set `proxy.allowed_domains`, which closes the gap for
+  `/first-party/proxy` and `/first-party/sign`. It does not cover Testlight's
+  redirect hops, which follow the upstream's `Location` with an empty list; an
+  operator who enables Testlight there relies on its upstream. A Spin host can
+  also block private networks in its runtime configuration. The operator
+  documentation says so.
 
 The rest of this document records the reasons, the surfaces in scope, the
 platform facts behind each adapter row, and the requirement handed to EdgeZero.
@@ -33,8 +43,8 @@ platform facts behind each adapter row, and the requirement handed to EdgeZero.
 ## Problem
 
 `is_proxy_host_permitted` (`crates/trusted-server-core/src/proxy.rs:1589`)
-refuses an IP-literal host that is not publicly routable when
-`proxy.allowed_domains` is empty. `is_non_public_ip_literal` and
+refuses an IP-literal host that is not publicly routable when the host list it
+is given is empty. `is_non_public_ip_literal` and
 `is_non_public_ipv4` (`proxy.rs:1597-1627`) define the refused set:
 
 - IPv4: loopback (`127.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`,
@@ -112,9 +122,10 @@ Testlight's redirect targets come from the upstream, not the operator. Applying
 the new check to the same set keeps one rule: a name is refused where its
 address, written as a literal, would be refused.
 
-Permutive does not use `proxy_request`. It sends to its configured upstream
-through the outbound client directly, so it falls under
-[Out of scope](#out-of-scope) with the other operator-configured endpoints.
+Permutive, Lockr, DataDome, Didomi and Sourcepoint do not use `proxy_request`.
+They send to their configured upstreams through the outbound client directly,
+so they fall under [Out of scope](#out-of-scope) with the other
+operator-configured endpoints.
 
 `/first-party/click` and `/first-party/proxy-rebuild` answer with redirects and
 never fetch the target, so they need nothing.
@@ -128,9 +139,13 @@ other auction providers, identity and partner-sync endpoints, and asset-route
 origins. Filtering at the client level would break them, which is why the
 EdgeZero option is per request.
 
-DNS-rebinding protection for allowlisted hosts is also out of scope. With a
-non-empty `proxy.allowed_domains`, every fetched host, including each redirect
-hop, is a name the operator approved, and its DNS is the operator's.
+DNS-rebinding protection for allowlisted hosts is also out of scope. When the
+list a request passes is non-empty, every fetched host, including each redirect
+hop, is a name the operator approved, and its DNS is the operator's. That holds
+for `/first-party/proxy`, the Prebid bundle and Google Tag Manager. Testlight
+passes an empty list, so its hops stay in open mode whatever
+`proxy.allowed_domains` holds, and are covered by the EdgeZero option, not by
+the allowlist.
 
 ## Adapter facts
 
@@ -157,8 +172,9 @@ the resolved address, so the EdgeZero Spin adapter cannot filter it. The Spin
 host can: the runtime-config table `[outbound_networking]` accepts
 `block_networks`, a list of CIDRs or the word `private`, checked against the
 resolved socket address before connecting. It was added in Spin v3.3.0 and is
-present at the pinned v4.1.0
-(`crates/factor-outbound-networking/src/runtime_config/spin.rs`). It is a
+present at the pinned v4.1.0 (in the Spin repository,
+`spinframework/spin`, at
+`crates/factor-outbound-networking/src/runtime_config/spin.rs`). It is a
 host-wide setting, so it also blocks configured private origins, and `private`
 means "not globally routable", a wider set than Trusted Server's. Spin operators
 whose configured origins are all public can set
@@ -166,14 +182,18 @@ whose configured origins are all public can set
 
 **Fastly.** The EdgeZero Fastly adapter registers a dynamic backend from the
 URL host (`crates/edgezero-adapter-fastly/src/outbound.rs:672-680` at
-`cfcbfd2`) with no address check. Fastly's backend guide does not say whether a
-dynamic backend may target a private or loopback address. Either way the
+`cfcbfd2`) with no address check. Fastly's
+[backend documentation](https://www.fastly.com/documentation/guides/integrations/non-fastly-services/developer-guide-backends/)
+does not say whether a dynamic backend may target a private or loopback
+address. Either way the
 connection leaves Fastly's network, which does not contain the operator's
 internal services. This stays unknown until Fastly confirms it.
 
-**Cloudflare.** Cloudflare's Workers known-issues page says subrequests to an
-IP address fail with error 1003, and it does not say what happens to a name
-that resolves to a private address. The connection leaves Cloudflare's network,
+**Cloudflare.** Cloudflare's
+[Workers known issues](https://developers.cloudflare.com/workers/platform/known-issues/)
+page says Workers subrequests can only be made to URLs, not to IP addresses
+directly. It does not say what happens to a name that resolves to a private
+address. The connection leaves Cloudflare's network,
 not the operator's. This stays unknown until Cloudflare confirms it.
 
 The decision therefore asks EdgeZero only for the Axum client, documents the
@@ -236,9 +256,12 @@ EdgeZero is asked for the following. API shape is EdgeZero's choice.
 ## Trusted Server work after EdgeZero ships
 
 - Set the option on creative-mode and integration-mode requests, and on each
-  followed hop, when `allowed_domains` is empty.
+  followed hop, when the host list passed to the request is empty. That
+  includes every Testlight hop.
 - Map the refusal to `TrustedServerError::AllowlistViolation`, the `403` a
   refused literal gets today.
+- Set the option only where the adapter supports it. Under edgezero#613 the
+  Fastly, Cloudflare and Spin adapters reject a request that sets it.
 - Add Axum route tests: a name resolving to loopback is refused in open mode
   and fetched when allowlisted; a public-to-loopback redirect is refused.
 
@@ -249,7 +272,8 @@ That work is a separate change after the repin.
 `docs/guide/configuration.md` and `docs/guide/first-party-proxy.md` now state
 that open mode refuses non-public IP literals but not names that resolve to
 non-public addresses, and that Axum and self-hosted Spin deployments must set
-`proxy.allowed_domains`. `docs/guide/api-reference.md` describes the same
+`proxy.allowed_domains`, and that integration proxies such as Testlight pass
+their own list. `docs/guide/api-reference.md` describes the same
 behavior for `/first-party/sign`, including the `403` for a refused literal.
 Before this change these pages said open mode allowed every valid host, which
 omitted the literal check.

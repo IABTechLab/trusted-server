@@ -86,8 +86,9 @@ pub enum TrustedServerError {
     #[display("Forbidden: {message}")]
     Forbidden { message: String },
 
-    /// A proxy host was blocked by `proxy.allowed_domains`.
-    #[display("Proxy host `{host}` blocked: host not in proxy.allowed_domains")]
+    /// A proxy host was blocked by its host list, or, when that list is empty,
+    /// because it is an IP literal that is not publicly routable.
+    #[display("Proxy host `{host}` blocked by the proxy host policy")]
     AllowlistViolation { host: String },
 
     /// Settings parsing or validation failed.
