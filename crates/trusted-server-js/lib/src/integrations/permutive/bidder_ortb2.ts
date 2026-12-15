@@ -14,6 +14,15 @@ const CUSTOM_COHORTS_KEYWORD = 'permutive';
 const RTD_CONFIG_CACHE_KEY = 'permutive-prebid-rtd';
 const UNKNOWN_IAB_SEGMENT_ID = '_unknown_';
 
+/**
+ * Largest serialized size, in UTF-8 bytes, of the per-bidder fragments sent to
+ * `/auction`: half of the server's 256 KiB body limit, leaving the rest for ad
+ * units, other context and EIDs. Each fragment repeats the bidder's cohorts in
+ * several places, so many bidders with many cohorts could otherwise push the
+ * body over the limit and lose the whole auction to a 413.
+ */
+export const MAX_PERMUTIVE_BIDDER_ORTB2_BYTES = 128 * 1024;
+
 type JsonRecord = Record<string, unknown>;
 
 /** One `user.data` entry. */
@@ -317,21 +326,80 @@ export function computePermutiveBidderOrtb2(
   return result;
 }
 
+function hasCohorts(fragments: Record<string, PermutiveBidderOrtb2>): boolean {
+  return Object.values(fragments).some((fragment) =>
+    fragment.user.data.some((data) => data.segment.length > 0)
+  );
+}
+
+function jsonBytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length;
+}
+
+function longestCohortList(segmentData: PermutiveSegmentData): number {
+  return Math.max(
+    segmentData.ac.length,
+    ...CUSTOM_COHORT_BIDDERS.map((bidder) => segmentData[bidder].length),
+    segmentData.ssp.cohorts.length,
+    ...Object.values(segmentData.topics).map((ids) => ids.length)
+  );
+}
+
+/** Fragments for `moduleConfig` with every cohort list capped at `maxSegs`. */
+function fragmentsAtMaxSegs(
+  moduleConfig: JsonRecord,
+  maxSegs: unknown
+): Record<string, PermutiveBidderOrtb2> {
+  const params = isPlainObject(moduleConfig.params) ? moduleConfig.params : {};
+  return computePermutiveBidderOrtb2(
+    { ...moduleConfig, params: { ...params, maxSegs } },
+    getPermutiveSegmentData(maxSegs)
+  );
+}
+
 /**
  * Per-bidder `ortb2` fragments for the current page, keyed by Prebid.js bidder
  * code, or `undefined` when no bidder has any Permutive cohort.
+ *
+ * Fragments that serialize to more than `maxBytes` are recomputed with
+ * `maxSegs` halved until they fit, so each still equals what Permutive's
+ * module writes at that `maxSegs`. When even one cohort per list doesn't fit,
+ * no fragments are sent.
  */
 export function getPermutiveBidderOrtb2(
-  win: Window = window
+  win: Window = window,
+  maxBytes: number = MAX_PERMUTIVE_BIDDER_ORTB2_BYTES
 ): Record<string, PermutiveBidderOrtb2> | undefined {
   const moduleConfig = getPermutiveModuleConfig(win);
-  const params = moduleConfig.params as JsonRecord;
-  const fragments = computePermutiveBidderOrtb2(
-    moduleConfig,
-    getPermutiveSegmentData(params.maxSegs)
-  );
-  const hasCohorts = Object.values(fragments).some((fragment) =>
-    fragment.user.data.some((data) => data.segment.length > 0)
-  );
-  return hasCohorts ? fragments : undefined;
+  const configuredMaxSegs = (moduleConfig.params as JsonRecord).maxSegs;
+  let fragments = fragmentsAtMaxSegs(moduleConfig, configuredMaxSegs);
+  if (!hasCohorts(fragments)) return undefined;
+  let bytes = jsonBytes(fragments);
+  if (bytes <= maxBytes) return fragments;
+
+  // Start from the longest list actually sent, so each halving shrinks it.
+  const sent = longestCohortList(getPermutiveSegmentData(configuredMaxSegs));
+  let maxSegs =
+    typeof configuredMaxSegs === 'number' && Number.isFinite(configuredMaxSegs)
+      ? Math.min(Math.floor(configuredMaxSegs), sent)
+      : sent;
+  const originalBytes = bytes;
+  while (maxSegs > 1) {
+    maxSegs = Math.floor(maxSegs / 2);
+    fragments = fragmentsAtMaxSegs(moduleConfig, maxSegs);
+    bytes = jsonBytes(fragments);
+    if (bytes <= maxBytes) {
+      log.debug('permutive: trimmed bidder ortb2 to fit the auction body', {
+        originalBytes,
+        bytes,
+        maxSegs,
+      });
+      return hasCohorts(fragments) ? fragments : undefined;
+    }
+  }
+  log.debug('permutive: bidder ortb2 too large for the auction body, omitting it', {
+    originalBytes,
+    maxBytes,
+  });
+  return undefined;
 }

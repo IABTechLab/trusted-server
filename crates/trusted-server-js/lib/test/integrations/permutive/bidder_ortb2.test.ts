@@ -5,6 +5,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  MAX_PERMUTIVE_BIDDER_ORTB2_BYTES,
   computePermutiveBidderOrtb2,
   getPermutiveBidderOrtb2,
   getPermutiveModuleConfig,
@@ -225,6 +226,29 @@ describe('Permutive bidder ortb2 matches Prebid permutiveRtdProvider', () => {
     expect(Object.keys(expected).sort()).toEqual(['ix', 'openx', 'pubmatic']);
   });
 
+  it('lowers maxSegs to fit the auction body budget, as Prebid writes at that maxSegs', () => {
+    // Ten bidders with 500 cohorts each serialize to several hundred KiB.
+    const cohorts = Array.from({ length: 500 }, (_, i) => String(20000000 + i));
+    seed({ _pcrprs: cohorts, _pssps: { ssps: [], cohorts: [] } });
+    const acBidders = Array.from({ length: 10 }, (_, i) => `exampleBidder${i}`);
+    const provider = { name: 'permutive', params: { acBidders } };
+    setPublisherProvider(provider);
+    expect(JSON.stringify(prebidBidderOrtb2(provider)).length).toBeGreaterThan(
+      MAX_PERMUTIVE_BIDDER_ORTB2_BYTES
+    );
+
+    const trimmed = getPermutiveBidderOrtb2();
+
+    expect(JSON.stringify(trimmed).length).toBeLessThanOrEqual(MAX_PERMUTIVE_BIDDER_ORTB2_BYTES);
+    // 500 halves to 250, which is still too large, then to 125.
+    const atHalf = { name: 'permutive', params: { acBidders, maxSegs: 250 } };
+    const atQuarter = { name: 'permutive', params: { acBidders, maxSegs: 125 } };
+    expect(JSON.stringify(prebidBidderOrtb2(atHalf)).length).toBeGreaterThan(
+      MAX_PERMUTIVE_BIDDER_ORTB2_BYTES
+    );
+    expect(trimmed).toEqual(prebidBidderOrtb2(atQuarter));
+  });
+
   it('with malformed storage values', () => {
     seed({
       _pcrprs: 'not-json',
@@ -274,6 +298,33 @@ describe('getPermutiveBidderOrtb2', () => {
       },
     };
     expect(Object.keys(getPermutiveBidderOrtb2() ?? {})).toEqual(['ix']);
+  });
+
+  it('returns fragments under the byte budget unchanged', () => {
+    seed(fullStorage);
+    setPublisherProvider({ name: 'permutive', params: { acBidders: ['appnexus'] } });
+    const fragments = getPermutiveBidderOrtb2();
+    expect(getPermutiveBidderOrtb2(window, JSON.stringify(fragments).length)).toEqual(fragments);
+  });
+
+  it('omits the fragments when one cohort per list still exceeds the budget', () => {
+    seed(fullStorage);
+    setPublisherProvider({ name: 'permutive', params: { acBidders: ['appnexus'] } });
+    expect(getPermutiveBidderOrtb2(window, 100)).toBeUndefined();
+  });
+
+  it('halves from the longest cohort list when maxSegs is larger', () => {
+    seed({ _pcrprs: ['20000001', '20000002', '20000003', '20000004'] });
+    const provider = { name: 'permutive', params: { acBidders: ['appnexus'], maxSegs: 1000 } };
+    setPublisherProvider(provider);
+    const atTwo = computePermutiveBidderOrtb2(
+      { params: { acBidders: ['appnexus'], maxSegs: 2 } },
+      getPermutiveSegmentData(2)
+    );
+    // Four cohorts don't fit; two do. Halving from maxSegs 1000 instead of the
+    // four cohorts sent would step 7, 3, 1 and skip 2.
+    const budget = JSON.stringify(atTwo).length;
+    expect(getPermutiveBidderOrtb2(window, budget)).toEqual(atTwo);
   });
 
   it('stops at a malformed transformation like Prebid', () => {

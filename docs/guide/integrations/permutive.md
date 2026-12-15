@@ -169,11 +169,16 @@ modules. Permutive's
 `enforceVendorConsent` param isn't applied to data sent through Trusted
 Server, which needs Purposes 1 and 4 whether or not it is set.
 
-Things to check before you allow the key:
+### Size
 
-- Each fragment repeats the bidder's cohort IDs in `user.data`, `user.keywords`,
-  `user.ext.data` and `site.ext`. With many bidders and the default `maxSegs`
-  of 500 the context grows quickly, and `/auction` rejects a body over 256 KiB.
+Each fragment repeats the bidder's cohort IDs in `user.data`, `user.keywords`,
+`user.ext.data` and `site.ext`, so the data grows with bidders times cohorts.
+The integration keeps `permutive_bidder_ortb2` within 128 KiB of JSON, half of
+the 256 KiB `/auction` body limit. When the fragments are larger, it
+recomputes them with `maxSegs` halved until they fit: each bidder gets fewer
+cohorts, but the same data Permutive's module would write at that `maxSegs`.
+If one cohort per list still doesn't fit, it sends no per-bidder data. Either
+way the auction runs.
 
 ## Features
 
