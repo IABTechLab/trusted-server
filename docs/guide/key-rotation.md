@@ -529,16 +529,18 @@ Regular rotation on a fixed schedule:
 
 ```bash
 #!/bin/bash
+# TRUSTED_SERVER_ADMIN_PASSWORD comes from the job's environment, not the command line
+set -euo pipefail
+
 # Rotate signing keys
-curl -X POST https://your-domain/_ts/admin/keys/rotate
+ts keys rotate --service https://edge.example.com
 
 # Wait 30 days grace period
 sleep $((30 * 24 * 60 * 60))
 
-# Deactivate old key
+# Delete the old key; --yes because cron has no terminal to confirm on
 OLD_KEY=$(date -d '90 days ago' +ts-%Y-%m-%d)
-curl -X POST https://your-domain/_ts/admin/keys/deactivate \
-  -d "{\"kid\": \"$OLD_KEY\", \"delete\": true}"
+ts keys deactivate --service https://edge.example.com --kid "$OLD_KEY" --delete --yes
 ```
 
 ### Strategy 2: On-Demand Rotation
@@ -705,14 +707,13 @@ If a key is compromised:
 1. **Immediate**: Rotate to new key
 
 ```bash
-curl -X POST /_ts/admin/keys/rotate
+ts keys rotate --service https://edge.example.com
 ```
 
 2. **Urgent**: Deactivate compromised key
 
 ```bash
-curl -X POST /_ts/admin/keys/deactivate \
-  -d '{"kid": "compromised-key", "delete": false}'
+ts keys deactivate --service https://edge.example.com --kid compromised-key
 ```
 
 3. **Investigation**: Review logs for misuse
@@ -722,8 +723,7 @@ curl -X POST /_ts/admin/keys/deactivate \
 5. **Cleanup**: Delete compromised key after investigation
 
 ```bash
-curl -X POST /_ts/admin/keys/deactivate \
-  -d '{"kid": "compromised-key", "delete": true}'
+ts keys deactivate --service https://edge.example.com --kid compromised-key --delete
 ```
 
 ### Access Control

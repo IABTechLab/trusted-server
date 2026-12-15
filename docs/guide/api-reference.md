@@ -1569,7 +1569,8 @@ Basic Authentication password under `admin_password`.
 **Usage:**
 
 ```bash
-curl -u 'admin:<resolved-admin-password>' https://edge.example.com/_ts/admin/keys/rotate
+# TRUSTED_SERVER_ADMIN_PASSWORD holds the resolved admin password
+ts keys rotate --service https://edge.example.com
 ```
 
 **Protected Endpoints:**
