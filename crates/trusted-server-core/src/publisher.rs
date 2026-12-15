@@ -8333,7 +8333,6 @@ mod tests {
     use std::sync::Arc;
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[path = "owner_tests.rs"]
     mod owner_tests;
 
     /// [`EcKvStore`] that records how many origin requests the upstream had
