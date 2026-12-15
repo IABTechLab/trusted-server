@@ -24,9 +24,10 @@ pub const PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY: &str = "permutive_bidder_ortb2";
 ///
 /// Replaces raw `serde_json::Value` so that consumers get compile-time
 /// exhaustiveness checks. The `#[serde(untagged)]` attribute preserves
-/// wire-format compatibility — the JS client sends plain JSON arrays, strings,
-/// numbers or objects which serde maps to the matching variant in declaration
-/// order.
+/// wire-format compatibility — the JS client sends plain JSON arrays, strings
+/// or numbers which serde maps to the matching variant in declaration order.
+/// Parse a client value with [`ContextValue::from_keyed_value`], which admits
+/// per-bidder objects only under [`PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum ContextValue {
@@ -38,9 +39,31 @@ pub enum ContextValue {
     Number(f64),
     /// Per-bidder `OpenRTB` first-party data keyed by Prebid.js bidder code.
     ///
-    /// The only variant that accepts a JSON object, so it comes last and
-    /// never shadows the scalar and list variants above.
+    /// Never deserialized from an arbitrary value: only
+    /// [`ContextValue::from_keyed_value`] builds it, and only for
+    /// [`PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY`]. An object under any other key
+    /// is rejected rather than read as Permutive data.
+    #[serde(skip_deserializing)]
     BidderOrtb2(BidderOrtb2Fragments),
+}
+
+impl ContextValue {
+    /// Parse the value a client sent under context key `key`.
+    ///
+    /// [`PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY`] holds per-bidder data
+    /// ([`ContextValue::BidderOrtb2`]) and nothing else. Every other key
+    /// accepts a string list, a string or a number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the value doesn't have the shape its key admits.
+    pub fn from_keyed_value(key: &str, value: Value) -> Result<Self, serde_json::Error> {
+        if key == PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY {
+            serde_json::from_value(value).map(Self::BidderOrtb2)
+        } else {
+            serde_json::from_value(value)
+        }
+    }
 }
 
 /// Per-bidder `OpenRTB` first-party data fragments, keyed by Prebid.js bidder
@@ -511,7 +534,9 @@ mod tests {
     }
 
     fn parse_bidder_ortb2(value: serde_json::Value) -> BidderOrtb2Fragments {
-        match serde_json::from_value::<ContextValue>(value).expect("should parse context value") {
+        match ContextValue::from_keyed_value(PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY, value)
+            .expect("should parse context value")
+        {
             ContextValue::BidderOrtb2(fragments) => fragments,
             other => panic!("should parse as per-bidder ortb2, got {other:?}"),
         }
@@ -612,8 +637,31 @@ mod tests {
             json!({"appnexus": {"user": {"id": "x"}, "device": {}}}),
         ] {
             assert!(
-                serde_json::from_value::<ContextValue>(value.clone()).is_err(),
+                ContextValue::from_keyed_value(PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY, value.clone())
+                    .is_err(),
                 "should reject {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_permutive_key_admits_per_bidder_objects() {
+        let fragments = json!({"appnexus": permutive_fragment(&["1"])});
+        for key in ["permutive_segments", "other_integration"] {
+            assert!(
+                ContextValue::from_keyed_value(key, fragments.clone()).is_err(),
+                "should reject an object under {key}"
+            );
+        }
+        assert!(
+            serde_json::from_value::<ContextValue>(fragments).is_err(),
+            "should never deserialize an object without its key"
+        );
+        for value in [json!(["1"]), json!("1"), json!(1)] {
+            assert!(
+                ContextValue::from_keyed_value(PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY, value.clone())
+                    .is_err(),
+                "should reject {value} under the per-bidder key"
             );
         }
     }
@@ -632,7 +680,7 @@ mod tests {
         ];
         for (value, expected) in cases {
             assert_eq!(
-                serde_json::from_value::<ContextValue>(value.clone()).expect("should parse"),
+                ContextValue::from_keyed_value("segments", value.clone()).expect("should parse"),
                 expected,
                 "should parse {value} as before"
             );

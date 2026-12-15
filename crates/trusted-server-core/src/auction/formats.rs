@@ -309,7 +309,7 @@ pub fn convert_tsjs_to_auction_request(
     {
         for (key, value) in obj {
             if settings.auction.allowed_context_keys.contains(key) {
-                match serde_json::from_value::<ContextValue>(value.clone()) {
+                match ContextValue::from_keyed_value(key, value.clone()) {
                     Ok(cv) => {
                         context.insert(key.clone(), cv);
                     }
@@ -1461,6 +1461,21 @@ mod tests {
         assert!(
             auction_request.context.contains_key("permutive_segments"),
             "should keep the allowed key"
+        );
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_drops_objects_under_other_keys() {
+        let mut settings = make_settings();
+        settings.auction.allowed_context_keys = BTreeSet::from(["other_integration".to_string()]);
+        let fragments = permutive_bidder_ortb2_config()["permutive_bidder_ortb2"].clone();
+        let body = make_banner_body(Some(json!({ "other_integration": fragments })));
+
+        let auction_request = convert_body_to_auction_request(&body, &settings);
+
+        assert!(
+            auction_request.context.is_empty(),
+            "should drop an object under a key other than permutive_bidder_ortb2"
         );
     }
 

@@ -2049,23 +2049,26 @@ fn permutive_fragment(cohort: &str) -> Value {
 /// Context carrying both Permutive keys, with fragments for routed and
 /// unrouted bidders.
 fn permutive_context() -> HashMap<String, crate::auction::context::ContextValue> {
-    let parse = |value: Value| {
-        serde_json::from_value::<crate::auction::context::ContextValue>(value)
+    let parse = |key: &str, value: Value| {
+        crate::auction::context::ContextValue::from_keyed_value(key, value)
             .expect("should parse context value")
     };
     HashMap::from([
         (
             "permutive_segments".to_string(),
-            parse(json!(["90000001", "90000002"])),
+            parse("permutive_segments", json!(["90000001", "90000002"])),
         ),
         (
             "permutive_bidder_ortb2".to_string(),
-            parse(json!({
-                "alphaBidder": permutive_fragment("20000001"),
-                "betaBidder": permutive_fragment("20000002"),
-                "directBidder": permutive_fragment("20000003"),
-                "unroutedBidder": permutive_fragment("20000004")
-            })),
+            parse(
+                "permutive_bidder_ortb2",
+                json!({
+                    "alphaBidder": permutive_fragment("20000001"),
+                    "betaBidder": permutive_fragment("20000002"),
+                    "directBidder": permutive_fragment("20000003"),
+                    "unroutedBidder": permutive_fragment("20000004")
+                }),
+            ),
         ),
     ])
 }
@@ -2254,8 +2257,11 @@ fn pbs_request_has_no_bidderconfig_without_routed_permutive_data() {
         &all_bidder_params(),
         HashMap::from([(
             "permutive_bidder_ortb2".to_string(),
-            serde_json::from_value(json!({"unroutedBidder": permutive_fragment("20000004")}))
-                .expect("should parse context value"),
+            crate::auction::context::ContextValue::from_keyed_value(
+                "permutive_bidder_ortb2",
+                json!({"unroutedBidder": permutive_fragment("20000004")}),
+            )
+            .expect("should parse context value"),
         )]),
     );
 
