@@ -2702,14 +2702,18 @@ See [Google Tag Manager](/guide/integrations/google_tag_manager).
 
 **Section**: `[integrations.gpt]`
 
-| Field                     | Type           | Default                 | Contract                                               |
-| ------------------------- | -------------- | ----------------------- | ------------------------------------------------------ |
-| `enabled`                 | Boolean        | `true`                  | Enable GPT when the section exists                     |
-| `gam_attribution_enabled` | Boolean        | `false`                 | Add page-level `ts=true` targeting                     |
-| `script_url`              | URL            | Google's secure GPT URL | Bootstrap source                                       |
-| `cache_ttl_seconds`       | Integer        | `3600`                  | `60..=86400` seconds                                   |
-| `rewrite_script`          | Boolean        | `true`                  | Rewrite matching GPT script URLs                       |
-| `slim_prebid_url`         | String or null | `null`                  | Optional tsjs-prebid bundle loaded after `window.load` |
+| Field                     | Type           | Default                 | Contract                                   |
+| ------------------------- | -------------- | ----------------------- | ------------------------------------------ |
+| `enabled`                 | Boolean        | `true`                  | Enable GPT when the section exists         |
+| `gam_attribution_enabled` | Boolean        | `false`                 | Add page-level `ts=true` targeting         |
+| `script_url`              | URL            | Google's secure GPT URL | Bootstrap source                           |
+| `cache_ttl_seconds`       | Integer        | `3600`                  | `60..=86400` seconds                       |
+| `rewrite_script`          | Boolean        | `true`                  | Rewrite matching GPT script URLs           |
+| `slim_prebid_url`         | String or null | `null`                  | Optional script loaded after `window.load` |
+
+`slim_prebid_url` does not deliver the Trusted Server Prebid installer, which
+ships inside the packaged Prebid artifact. A URL that still points at the
+retired standalone route, `/static/tsjs=tsjs-prebid.min.js`, receives a 404.
 
 See [GPT](/guide/integrations/gpt).
 
