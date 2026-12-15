@@ -71,11 +71,4 @@ The user approved completing Gate 1’s structured failure diagnostics before th
 
 The existing parent issue #1235 tracks this phase; no separate tracking issue is needed.
 
-## Review log
-
-- Round 1 (2026-10-28, fresh independent AI source review of implementation `8a797dbcb` and this phase spec): found the inherited structured-failure-diagnostic promise unimplemented and the pagination claim inconsistent with the fail-closed single-page limit. The user approved implementing the diagnostic requirement before rehearsal; corrected the plan to its actual 100-record bound. Clarified native reproduction, build-only JS settings and public build metadata. Historical `.13` remains attributed only to its exact source.
-
-- Round 2 (2026-10-28, fresh independent AI source review of `8a797dbcb` plus the structured-diagnostic changes): no blocking spec findings. Confirmed the complete single-page transfer bound, native-once build scope, build-only configuration/privacy disclosure and typed diagnostic contract against source. Tests, final implementation/security review, exact-head CI and the current-input rehearsal remain separately recorded gates.
-
-- Round 3 (2026-11-12, independent AI source review of the deployment-package amendment): found that package-only inequality lost structured mismatch classification, retained Cargo-parser tests were missing, and unused fixture files survived the removal. Added package-specific measured failure facts and a command regression, ported the relevant parser tests, and removed the remaining fixtures. Added exact SPDX-subject coverage and offline package verification.
-- Round 4 (2026-11-12, independent AI follow-up source review): no remaining blocking design findings. Confirmed both role validation calls, four-input Fastly provenance, two-subject SPDX, 19-file publication and the deferred-producer boundary. Local checks, current-head hosted CI and signed-publication rehearsal remain separate evidence.
+The [Phase 2 design review log](https://github.com/IABTechLab/trusted-server/pull/1449) is in the pull request description.
