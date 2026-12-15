@@ -827,6 +827,57 @@ registered by the publisher's build. The installer preserves all unowned
 demand. Keeping a native adapter in the script does not send it a second bid
 request for a TS-owned code.
 
+## Price Floors
+
+In auction mode, the shim sends the publisher's Prebid.js floor with each ad
+unit it posts to `/auction`. For the ad unit's `trustedServer` bid:
+
+1. With the `priceFloors` module in the publisher's build, the shim calls
+   `bid.getFloor({ currency: 'USD', mediaType: 'banner', size })` once per
+   banner size. A size without its own rule gets the catch-all rule or the
+   floors `default`, as in Prebid.js. When every size has a floor, it sends
+   the lowest. When any size has none, it sends no floor, so no size is held
+   to a floor it doesn't have. Only when the unit has no usable banner size
+   does the shim query `size: '*'`. The shim doesn't query `'*'` alongside the
+   sizes, because `priceFloors` stores `default` as the all-`*` rule: that
+   query returns the `default` even when every size has a lower rule.
+2. Without `priceFloors`, it uses `ortb2Imp.bidfloor` when
+   `ortb2Imp.bidfloorcur` is absent or `USD`.
+3. It keeps only a USD floor that is finite and `>= 0`. If `getFloor` throws,
+   it logs at debug and sends no floor.
+
+The floor travels as the ad unit's `bidfloor` and `bidfloorcur`. The server
+sends it to every provider as `imp.bidfloor` but doesn't drop winning bids
+below it. Prebid.js enforces its floors on the bids that come back to the
+browser, using each bid's own size, the `enforcement` settings
+(`enforceJS`, `enforceBidders`, `floorDeals`) and bid adjustments, which a
+single server-side floor can't reproduce. Native browser bidders use the
+publisher's floors directly.
+
+Limits:
+
+- Floors are computed for the bidder `trustedServer`, because the shim folds
+  the server-side bidders into it. Floor rules keyed on a bidder code match
+  `trustedServer`, not the folded bidders, and per-bidder bid adjustments for
+  the folded codes don't change the floor.
+- One floor goes with each ad unit, for banner only. When sizes have different
+  floors, bidders receive the lowest, and a unit with an unfloored size sends
+  bidders no floor. Per-format floors (`imp.banner.format[].ext.bidfloor`) are
+  not sent.
+- The server returns one winning bid per ad unit. If that bid fails the
+  floor for its own size in Prebid.js, the unit gets no `trustedServer` bid,
+  even when a lower bid of another size would have met that size's floor.
+- `/auction` doesn't return a bid's deal ID, so Prebid.js floors deal bids
+  from `trustedServer` even when `floorDeals` is false.
+- The shim asks for USD. With floor data in another currency, Prebid.js
+  converts it only when its currency module can; otherwise it returns the
+  original currency, and the shim sends no floor.
+- `/auction` doesn't apply `floor_price` from a configured slot with the same
+  ID. See [Floor Prices](/guide/auction-orchestration#floor-prices).
+
+The shim is part of the packaged artifact, so repackage the publisher's bundle
+with a matching `ts` release to send floors.
+
 ## User ID Modules
 
 Prebid.js can expose publisher-configured User ID Module output via
@@ -1189,7 +1240,7 @@ and shared request construction uses
 The shared OpenRTB driver builds Prebid Server requests:
 
 - Converts ad slots to OpenRTB `imp` objects with bidder params
-- Sets bid floor and currency (`bidfloor`/`bidfloorcur`) from slot configuration
+- Sets bid floor and currency (`bidfloor`/`bidfloorcur`) from the slot floor: a configured slot's `floor_price` or an `/auction` ad unit's `bidfloor` (see [Price Floors](#price-floors))
 - Marks impressions as `secure: 1` (HTTPS-only creatives)
 - Sets `tagid` from the slot ID
 - Adds site metadata with publisher domain, a validated publisher-owned page URL with query and fragment removed, `site.publisher` from the domain, and the browser `Referer` as `site.ref`. Removing query and fragment data from `site.page` can reduce contextual targeting or per-page reporting for sites whose page identity depends on query parameters

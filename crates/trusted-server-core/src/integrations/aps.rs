@@ -1973,7 +1973,8 @@ mod tests {
         aps_user_eids, assert_no_user_eids, canonical_parity_auction_request,
     };
     use crate::auction::types::{
-        AdFormat, AdSlot, AuctionContext, AuctionRequest, BidStatus, PublisherInfo, UserInfo,
+        AdFormat, AdSlot, AuctionContext, AuctionRequest, BidStatus, FloorEnforcement,
+        PublisherInfo, UserInfo,
     };
     use crate::integrations::IntegrationDocumentState;
     use crate::platform::test_support::{build_services_with_outbound_client, noop_services};
@@ -2008,6 +2009,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: Some(1.0),
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],

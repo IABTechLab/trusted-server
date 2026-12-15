@@ -455,6 +455,7 @@ fn eligible_banner_slot(slot: &AdSlot) -> Option<AdSlot> {
         id: slot.id.clone(),
         formats,
         floor_price: slot.floor_price,
+        floor_enforcement: slot.floor_enforcement,
         targeting: slot.targeting.clone(),
         bidders: HashMap::new(),
     })
@@ -573,7 +574,9 @@ mod tests {
     use crate::auction::plan::{
         AuctionPlanConfig, BidderRouteConfig, NotificationConfig, ProviderConfig,
     };
-    use crate::auction::types::{AdFormat, DeviceInfo, PublisherInfo, SiteInfo, UserInfo};
+    use crate::auction::types::{
+        AdFormat, DeviceInfo, FloorEnforcement, PublisherInfo, SiteInfo, UserInfo,
+    };
     use http::HeaderName;
     use serde_json::{Map, json};
 
@@ -676,6 +679,7 @@ mod tests {
                 height: 250,
             }],
             floor_price: Some(0.5),
+            floor_enforcement: FloorEnforcement::Enforced,
             targeting: HashMap::new(),
             bidders,
         }

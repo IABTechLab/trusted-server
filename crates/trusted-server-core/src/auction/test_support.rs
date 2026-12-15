@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 
 use super::AuctionContext;
 use crate::auction::types::{
-    AdFormat, AdSlot, AuctionRequest, DeviceInfo, MediaType, PublisherInfo, UserInfo,
+    AdFormat, AdSlot, AuctionRequest, DeviceInfo, FloorEnforcement, MediaType, PublisherInfo,
+    UserInfo,
 };
 use crate::consent::ConsentContext;
 use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
@@ -68,6 +69,7 @@ pub(crate) fn canonical_parity_auction_request() -> AuctionRequest {
                 },
             ],
             floor_price: Some(1.0),
+            floor_enforcement: FloorEnforcement::Enforced,
             targeting: HashMap::new(),
             bidders: HashMap::from([(
                 "trustedServer".to_string(),
