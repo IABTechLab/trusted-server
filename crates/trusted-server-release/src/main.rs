@@ -5,13 +5,7 @@ mod error;
 mod inspect;
 mod ordinary;
 mod package;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "bounded process APIs are exercised by safety tests"
-    )
-)]
+mod phase1;
 mod process;
 
 use std::ffi::OsString;
@@ -38,6 +32,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Reject planted operator configuration values in final executables.
+    Check {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Validate final format, platform compatibility and native build version.
+    Smoke {
+        binary: PathBuf,
+        target: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+    /// Bind the locked Cargo and npm inventories to a final binary.
+    Merge {
+        cargo: PathBuf,
+        npm: PathBuf,
+        binary: PathBuf,
+        output: PathBuf,
+    },
+    /// Verify and complete the SPDX document for a final binary.
+    ValidateSpdx {
+        spdx: PathBuf,
+        binary: PathBuf,
+        inventory: PathBuf,
+        #[arg(long)]
+        npm_version: String,
+    },
+    /// Download only exact, current-run GitHub artifact transfers.
+    OrdinaryFetch {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        archives: PathBuf,
+    },
     /// Package the exact Wasm with the fixed service-neutral release manifest.
     PackFastlyPackage {
         #[arg(long)]
@@ -125,6 +155,41 @@ fn run(
         Report::new(ReleaseError::Usage).attach(format!("invalid invocation: {}", error.kind()))
     })?;
     match cli.command {
+        Command::Check { files } => {
+            phase1::check(&files)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Smoke {
+            binary,
+            target,
+            source,
+            manifest,
+        } => {
+            phase1::smoke(&binary, &target, &source, &manifest)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Merge {
+            cargo,
+            npm,
+            binary,
+            output,
+        } => {
+            phase1::merge(&cargo, &npm, &binary, &output)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ValidateSpdx {
+            spdx,
+            binary,
+            inventory,
+            npm_version,
+        } => {
+            phase1::validate_spdx(&spdx, &binary, &inventory, &npm_version)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::OrdinaryFetch { input, archives } => {
+            ordinary::acquire_transfers(&input, &archives)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::PackFastlyPackage { wasm, output } => {
             package::build_package(&wasm, &output)?;
             Ok(ExitCode::SUCCESS)

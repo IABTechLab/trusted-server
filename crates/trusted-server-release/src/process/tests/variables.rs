@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Names that inject code or configuration; rejected even as secrets.
+/// Names that inject code or configuration.
 const INJECTION_NAMES: [&str; 54] = [
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
@@ -60,7 +60,7 @@ const INJECTION_NAMES: [&str; 54] = [
     "_JAVA_OPTIONS",
 ];
 
-/// Credential names accepted only through `secret_environment`.
+/// Credential names blocked from subprocess environments.
 const CREDENTIAL_NAMES: [&str; 12] = [
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -147,18 +147,11 @@ fn injection_variables_are_rejected() {
             !format!("{plain:?}").contains("/tmp/fixture.so"),
             "should not echo the rejected value"
         );
-        let secret = BoundedCommand::new(&test_binary(), dir.path(), limits(SLACK))
-            .expect("should accept an absolute program")
-            .secret_environment(name, "/tmp/fixture.so");
-        assert!(
-            secret.is_err(),
-            "should reject {name} as a secret variable too"
-        );
     }
 }
 
 #[test]
-fn credentials_require_secret_classification() {
+fn credentials_are_rejected() {
     let dir = workspace();
     for name in CREDENTIAL_NAMES {
         let plain = BoundedCommand::new(&test_binary(), dir.path(), limits(SLACK))
@@ -166,12 +159,8 @@ fn credentials_require_secret_classification() {
             .environment(name, "credential");
         assert!(
             plain.is_err(),
-            "should refuse {name} through the plain environment"
+            "should refuse to pass {name} to a subprocess"
         );
-        let secret = BoundedCommand::new(&test_binary(), dir.path(), limits(SLACK))
-            .expect("should accept an absolute program")
-            .secret_environment(name, "credential");
-        assert!(secret.is_ok(), "should accept {name} as a secret variable");
     }
 }
 

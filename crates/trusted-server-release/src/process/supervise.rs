@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use error_stack::Report;
 
-use super::{Cancellation, ProcessFailure, ProcessOutcome, Stream, process_error};
+use super::{ProcessFailure, ProcessOutcome, Stream, process_error};
 use crate::error::ReleaseError;
 
 /// Bounded wait for reaping, group disappearance and pipe closure after a kill.
@@ -17,14 +17,13 @@ use crate::error::ReleaseError;
 /// group closes its pipes promptly, so anything still holding them after this
 /// grace has escaped the group.
 pub(super) const KILL_GRACE: Duration = Duration::from_secs(2);
-/// Supervisor polling interval for leader status, deadlines and cancellation.
+/// Supervisor polling interval for leader status and deadlines.
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Stop conditions observed while the leader runs.
 pub(super) struct Watch<'a> {
     pub(super) overflow: &'a Receiver<Stream>,
     pub(super) deadline: Instant,
-    pub(super) cancellation: Option<&'a Cancellation>,
 }
 
 /// Returns whether the leader has exited, leaving it unreaped.
@@ -67,9 +66,6 @@ fn wait_for_leader(pid: libc::pid_t, watch: &Watch<'_>) -> io::Result<Option<Pro
         }
         if leader_exited(pid)? {
             return Ok(None);
-        }
-        if watch.cancellation.is_some_and(Cancellation::is_cancelled) {
-            return Ok(Some(ProcessOutcome::Cancelled));
         }
         if Instant::now() >= watch.deadline {
             return Ok(Some(ProcessOutcome::TimedOut));

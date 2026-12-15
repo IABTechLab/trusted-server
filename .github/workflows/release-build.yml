@@ -14,24 +14,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Read pinned Node version
-        id: tools
-        run: echo "node=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ steps.tools.outputs.node }}
       - run: bash scripts/release/test-companion-workflow.sh
-      - run: node --test scripts/release/phase1.test.mjs
+      - run: bash scripts/release/test-release-workflow.sh
+      - run: bash scripts/release/test-publish.sh
       # Refuse a tag the publisher would reject before building and signing.
       - name: Refuse non-SemVer release tags
         if: startsWith(github.ref, 'refs/tags/')
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          node --input-type=module -e "
-          import { isReleaseTag } from './scripts/release/publish.mjs'
-          if (!isReleaseTag(process.env.RELEASE_TAG)) throw Error('Release tags must be vMAJOR.MINOR.PATCH[-PRERELEASE]')
-          "
+        run: bash scripts/release/release-tag.sh "$RELEASE_TAG"
       # The publisher requires a lightweight tag at the built commit. Refuse an
       # annotated tag here, before signing writes public attestations for it.
       - name: Refuse annotated release tags
@@ -255,6 +246,14 @@ jobs:
           RUST_VERSION: ${{ steps.tools.outputs.rust }}
           BUILD_TARGET: ${{ matrix.target }}
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "$BUILD_TARGET"
+      - name: Build the release producer separately
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/release-producer-target
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo build --package trusted-server-release --release --target "$BUILD_TARGET" --locked
       - name: Build and generate the build inventory in a clean environment
         shell: bash
         env:
@@ -262,13 +261,14 @@ jobs:
           BUILD_TARGET: ${{ matrix.target }}
           RELEASE_ASSET: ${{ matrix.asset }}
           SOURCE_COMMIT: ${{ github.sha }}
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/release-producer-target/${{ matrix.target }}/release/trusted-server-release
         run: |
           set -euo pipefail
           env -i PATH="$PATH" HOME="$HOME" \
             CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$RUNNER_TEMP" \
-            SOURCE_COMMIT="$SOURCE_COMMIT" \
+            SOURCE_COMMIT="$SOURCE_COMMIT" ORDINARY_RELEASE_PRODUCER="$ORDINARY_RELEASE_PRODUCER" \
             bash scripts/release/phase1-build.sh "$BUILD_PACKAGE" "$BUILD_TARGET" "$RELEASE_ASSET"
       # Only the tag-triggered signing job reads these; a main push is a build
       # and smoke check.
@@ -352,9 +352,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          node scripts/release/phase1.mjs ordinary-fetch \
+          env -i GH_TOKEN="$GH_TOKEN" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" LC_ALL=C TZ=UTC \
             "$RUNNER_TEMP/ordinary-compare-tool/x86_64-unknown-linux-gnu/release/trusted-server-release" \
-            "$RUNNER_TEMP/ordinary-inputs" "$RUNNER_TEMP/ordinary-archives"
+            ordinary-fetch --input "$RUNNER_TEMP/ordinary-inputs" --archives "$RUNNER_TEMP/ordinary-archives"
       - name: Compare every final byte and seal only a real matched companion
         id: comparison
         run: |

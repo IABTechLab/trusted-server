@@ -90,15 +90,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           shellcheck scripts/release/phase1-build.sh scripts/release/validate-fastly-package.sh \
-            scripts/release/test-companion-workflow.sh
+            scripts/release/publish.sh scripts/release/release-tag.sh scripts/release/test-*.sh
 
       - name: Test that Fastly companion creation fails closed
         if: ${{ !cancelled() }}
         run: bash scripts/release/test-companion-workflow.sh
 
-      - name: Test release producer scripts
+      - name: Test release signing and publication scripts
         if: ${{ !cancelled() }}
-        run: node --test scripts/release/phase1.test.mjs
+        run: |
+          bash scripts/release/test-release-workflow.sh
+          bash scripts/release/test-publish.sh
+          bash scripts/release/test-producer.sh
 
       - name: Run shellcheck (native AWS runtime wrapper)
         if: ${{ !cancelled() }}

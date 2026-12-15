@@ -8,7 +8,7 @@
 
 Before signing a release, build `trusted-server-fastly.wasm` twice in separate fresh hosted jobs and require equality of every final byte. Build and compare `trusted-server-fastly.tar.gz` as well, using the fixed service-neutral manifest and normalized archive metadata. Publish the real result as `trusted-server-fastly.wasm.rebuild-check.json`. The canonical build remains the released binary.
 
-The [Phase 1 spec](2026-10-09-1235-release-attestation-design.md) remains the baseline. The [Gate 1 plan and rehearsal history](../plans/binary-attestations-phase2-fastly-integration.md) record earlier decisions and results. The Phase 3 Gate 2/3 proposals require separate approval.
+The [Phase 1 spec](2026-10-09-1235-release-attestation-design.md) remains the baseline. The Phase 3 Gate 2/3 proposals require separate approval. Gate 1 approval, implementation history and rehearsal evidence are recorded on #1449 and #1235.
 
 ## Release path and authority
 
@@ -43,7 +43,7 @@ The existing `RELEASE_PUBLICATION_ENABLED` variable still gates signing/publicat
 
 ## Limits and failure handling
 
-The unused controlled producer graph, its tests, schemas, fixtures and `jsonschema` dependency are deferred to the phase that enables them. Phase 2 retains ordinary measurement/comparison, strict JSON and bounded I/O/process helpers, Cargo-message/path checks and Fastly package production/inspection. The lock starts from `main`, preserving its shipped dependency versions. Ordinary equality does not establish controlled material/tool/boundary qualification, complete composition, a release index or SLSA Level 3. GNU masking WIP is excluded. Each role builds with its own fresh Cargo home, remapped to `/cargo-home`, so dependency source paths do not depend on the runner's home directory; both jobs still share the runner user and hosted image.
+The unused controlled producer graph, its tests, schemas, fixtures and `jsonschema` dependency are deferred to the phase that enables them. Phase 2 retains ordinary measurement/comparison, strict JSON and bounded I/O/process helpers, Cargo-message/path checks and Fastly package production/inspection. The release tools use the workspace lockfile and preserve the shipped version selections. Ordinary equality does not establish controlled material/tool/boundary qualification, complete composition, a release index or SLSA Level 3. GNU masking WIP is excluded. Each role builds with its own fresh Cargo home, remapped to `/cargo-home`, so dependency source paths do not depend on the runner's home directory; both jobs still share the runner user and hosted image.
 
 Input, transfer, comparison or signing failure prevents release. A real mismatch requires a decision; exclusions and weaker equality are prohibited. Existing drafts/releases are refused rather than overwritten. A failure after publication leaves an immutable release and requires the guide's read-only recovery commands, never a replacement under the same tag.
 
@@ -63,9 +63,9 @@ Regression coverage must reject a package-only mismatch despite equal wasm, chan
 
 ## Verification and readiness
 
-Pure tests cover strict documents, source/tool/JS/environment joins, archive validation, atomic output and failure cleanup. Hosted process tests cover subprocess behavior, cancellation and negative comparator behavior, and contract tests require the real sign and publication jobs to skip after a failed comparison; local process tests are not substituted for hosted evidence. Release CI (every push to `main` and every `v*` tag) builds all four binaries and the additional Fastly reproduction; pull requests run the release script and producer tests and pack the production Fastly Wasm. The pinned Fastly packaging route runs read-only in CI without deployment or local configuration changes.
+Pure tests cover strict documents, source/tool/JS/environment joins, archive validation, atomic output and failure cleanup. Hosted process tests cover subprocess deadlines, output caps, descendant cleanup and negative comparator behavior, and contract tests require the real sign and publication jobs to skip after a failed comparison; local process tests are not substituted for hosted evidence. Release CI (every push to `main` and every `v*` tag) builds all four binaries and the additional Fastly reproduction; pull requests run the release script and producer tests and pack the production Fastly Wasm. The pinned Fastly packaging route runs read-only in CI without deployment or local configuration changes.
 
-The release rehearsal must verify all 19 files, immutable/prerelease/not-Latest state, actual A/B joins, both predicates and identities online/offline for all four binaries, companion provenance, SPDX equality, sums, native smoke and pinned Fastly packaging. Exact-source rehearsal evidence is recorded in #1449 comments and the [compatibility and rehearsal record](../plans/binary-attestations-phase2-fastly-integration.md#compatibility-and-rehearsal-record).
+The release rehearsal must verify all 19 files, immutable/prerelease/not-Latest state, actual A/B joins, both predicates and identities online/offline for all four binaries, companion provenance, SPDX equality, sums, native smoke and pinned Fastly packaging. Exact-source rehearsal evidence is recorded in #1449 and #1235.
 
 The user approved completing Gate 1’s structured failure diagnostics before the fresh rehearsal. Typed rejection checks classify a separate canonical diagnostic, capped at 4,096 bytes, with actual measured facts or explicit `unavailable` fields. It remains a CI-only failure artifact alongside bounded stderr, never a signed or published companion. Writer failure cannot change the failed result. The negative hosted fixture must observe `mismatched` at stage `bytes`.
 

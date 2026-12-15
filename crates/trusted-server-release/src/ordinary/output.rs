@@ -9,7 +9,7 @@ use std::os::unix::fs::{
 };
 use std::path::{Path, PathBuf};
 
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use serde_json::Value;
 
 use super::transfer::Checked;
@@ -84,9 +84,13 @@ fn invalid() -> Report<ReleaseError> {
     Report::new(ReleaseError::Document).attach("ordinary fresh output cannot be sealed")
 }
 
+fn io_error(error: std::io::Error) -> Report<ReleaseError> {
+    Report::new(error).change_context(ReleaseError::Output)
+}
+
 fn same_directory(held: &fs::File, path: &Path) -> Result<(), Report<ReleaseError>> {
-    let before = held.metadata().map_err(|_| invalid())?;
-    let now = fs::symlink_metadata(path).map_err(|_| invalid())?;
+    let before = held.metadata().map_err(io_error)?;
+    let now = fs::symlink_metadata(path).map_err(io_error)?;
     require(
         now.is_dir()
             && (before.dev(), before.ino(), before.uid()) == (now.dev(), now.ino(), now.uid()),
@@ -99,7 +103,7 @@ fn directory(path: &Path) -> Result<fs::File, Report<ReleaseError>> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-        .map_err(|_| invalid())
+        .map_err(io_error)
 }
 
 fn persist(
@@ -139,34 +143,34 @@ fn persist_with_checkpoints(
     fs::DirBuilder::new()
         .mode(0o700)
         .create(output)
-        .map_err(|_| invalid())?;
+        .map_err(io_error)?;
     let held_output = directory(output)?;
     same_directory(&held_parent, parent)?;
     let destination = output.join(name);
     let mut temporary = tempfile::Builder::new()
         .prefix(".ordinary-")
         .tempfile_in(output)
-        .map_err(|_| invalid())?;
+        .map_err(io_error)?;
     temporary
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|_| invalid())?;
-    temporary.write_all(&bytes).map_err(|_| invalid())?;
-    temporary.as_file().sync_all().map_err(|_| invalid())?;
+        .map_err(io_error)?;
+    temporary.write_all(&bytes).map_err(io_error)?;
+    temporary.as_file().sync_all().map_err(io_error)?;
     same_directory(&held_parent, parent)?;
     same_directory(&held_output, output)?;
     let persisted = temporary
         .persist_noclobber(&destination)
-        .map_err(|_| invalid())?;
+        .map_err(|error| io_error(error.error))?;
     let verification = (|| {
         checkpoint(WriteCheckpoint::Persisted, output)?;
-        held_output.sync_all().map_err(|_| invalid())?;
-        held_parent.sync_all().map_err(|_| invalid())?;
+        held_output.sync_all().map_err(io_error)?;
+        held_parent.sync_all().map_err(io_error)?;
         same_directory(&held_parent, parent)?;
         same_directory(&held_output, output)?;
         let retained = documents::read_bounded(&destination, role)?;
         let entries = fs::read_dir(output)
-            .map_err(|_| invalid())?
+            .map_err(io_error)?
             .take(2)
             .map(|entry| entry.map(|entry| entry.file_name()));
         require(
@@ -193,11 +197,11 @@ fn remove_owned_result(
     persisted: &fs::File,
     name: &str,
 ) -> Result<(), Report<ReleaseError>> {
-    let own = persisted.metadata().map_err(|_| invalid())?;
+    let own = persisted.metadata().map_err(io_error)?;
     if own.nlink() == 0 {
         return Ok(());
     }
-    let name = CString::new(name).map_err(|_| invalid())?;
+    let name = CString::new(name).change_context(ReleaseError::Output)?;
     // SAFETY: the directory descriptor is live and the name is NUL-terminated.
     // O_NOFOLLOW prevents opening a replacement symlink's target.
     let descriptor = unsafe {
@@ -207,13 +211,13 @@ fn remove_owned_result(
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
-    require(
-        descriptor >= 0,
-        "ordinary rollback cannot locate its owned result",
-    )?;
+    if descriptor < 0 {
+        return Err(io_error(std::io::Error::last_os_error())
+            .attach("ordinary rollback cannot locate its owned result"));
+    }
     // SAFETY: openat returned a new owned descriptor, not held by another File.
     let retained = unsafe { fs::File::from_raw_fd(descriptor) };
-    let current = retained.metadata().map_err(|_| invalid())?;
+    let current = retained.metadata().map_err(io_error)?;
     require(
         current.is_file() && (current.dev(), current.ino()) == (own.dev(), own.ino()),
         "ordinary rollback refuses a replacement result",
@@ -221,10 +225,13 @@ fn remove_owned_result(
     // SAFETY: the held directory and NUL-terminated leaf remain live; no parent
     // path is traversed, even if the output root was renamed or replaced.
     let removed = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
-    require(removed == 0, "ordinary owned result cannot be removed")?;
-    directory.sync_all().map_err(|_| invalid())?;
+    if removed != 0 {
+        return Err(io_error(std::io::Error::last_os_error())
+            .attach("ordinary owned result cannot be removed"));
+    }
+    directory.sync_all().map_err(io_error)?;
     require(
-        persisted.metadata().map_err(|_| invalid())?.nlink() == 0,
+        persisted.metadata().map_err(io_error)?.nlink() == 0,
         "ordinary result still has an unknown filesystem link",
     )
 }
@@ -233,9 +240,7 @@ fn exact_entry(
     entries: impl Iterator<Item = std::io::Result<std::ffi::OsString>>,
     expected: &str,
 ) -> Result<bool, Report<ReleaseError>> {
-    let entries = entries
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
+    let entries = entries.collect::<Result<Vec<_>, _>>().map_err(io_error)?;
     Ok(entries.len() == 1 && entries[0] == expected)
 }
 

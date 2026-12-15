@@ -11,7 +11,7 @@ use super::{diagnostic, inputs, normalization, output, require, root, run, trans
 use crate::documents::{self, Role};
 use crate::error::ReleaseError;
 
-const ARCHIVES: [&str; 4] = [
+pub(super) const ARCHIVES: [&str; 4] = [
     "canonical.zip",
     "canonical-observation.zip",
     "reproduction.zip",
@@ -35,7 +35,7 @@ pub(crate) fn prepare_rustflags(
     Ok(flags.arguments[1].clone())
 }
 
-fn directory(path: &Path) -> Result<(), Report<ReleaseError>> {
+pub(super) fn directory(path: &Path) -> Result<(), Report<ReleaseError>> {
     require(
         path.to_str().is_some_and(root)
             && std::fs::canonicalize(path).is_ok_and(|resolved| resolved == path)
@@ -44,7 +44,7 @@ fn directory(path: &Path) -> Result<(), Report<ReleaseError>> {
     )
 }
 
-fn bind(input: &Path) -> Result<run::Bindings, Report<ReleaseError>> {
+pub(super) fn bind(input: &Path) -> Result<run::Bindings, Report<ReleaseError>> {
     transfer_root(input)?;
     let context = transfer_read(&input.join("context.json"), Role::Metadata)?;
     let jobs = transfer_read(&input.join("jobs.json"), Role::Metadata)?;

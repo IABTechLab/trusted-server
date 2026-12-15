@@ -12,9 +12,9 @@ The tag caller is `.github/workflows/release.yml`. Its local reusable
 revision. The reusable workflow is the certificate signer and provenance builder;
 the caller remains the publication owner. Build jobs have no signing authority,
 and signing jobs do not check out, compile or execute the downloaded binaries.
-The caller's publication job checks out only `scripts/release/publish.mjs`, its
-release-notes template and `.tool-versions` from the tagged commit, and runs
-them with the pinned Node and a checksum-verified GitHub CLI 2.102.0.
+The caller's publication job checks out only the Bash publisher, shared tag
+validator and release-notes template from the tagged commit. It invokes the
+GitHub release API and a checksum-verified GitHub CLI 2.102.0.
 
 ## Platforms and coverage
 

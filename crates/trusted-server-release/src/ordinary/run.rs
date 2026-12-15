@@ -96,11 +96,11 @@ fn json(bytes: &[u8]) -> Result<Value, Report<ReleaseError>> {
     })
 }
 
-fn positive(id: u64) -> bool {
+pub(super) fn positive(id: u64) -> bool {
     (1..=MAX_ID).contains(&id)
 }
 
-fn repository(repository: &str) -> bool {
+pub(super) fn repository(repository: &str) -> bool {
     repository.len() <= 200
         && repository.split('/').count() == 2
         && repository.split('/').all(|part| {
