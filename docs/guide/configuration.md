@@ -1710,10 +1710,11 @@ or a `Domain` shared by both hosts.
 Each response keeps its own per-page values. A `[response_headers]` entry for
 the same header still replaces the rewritten value.
 
-Only response headers are covered. A `<meta http-equiv="refresh">` or
-`<meta http-equiv="Content-Security-Policy">` tag in the page body keeps its
-origin URLs, so the browser can still navigate to the origin or block rewritten
-resources. Deliver these as headers on proxied pages.
+The page-body counterparts follow the same rules. The `content` of a meta tag
+whose `http-equiv` is `refresh`, `Content-Security-Policy` or
+`Content-Security-Policy-Report-Only` is rewritten as its response header
+would be, including the loop guard for a refresh to the current URL under
+another scheme.
 
 ::: warning CSP and injected scripts
 Host rewriting only adds serving-host sources. It does not authorize inline

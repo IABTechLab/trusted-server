@@ -673,6 +673,7 @@ impl PublisherBodyProcessor {
                 origin_host: &params.origin_host,
                 request_host: &params.request_host,
                 request_scheme: &params.request_scheme,
+                request_path_and_query: &params.request_path_and_query,
                 settings,
                 integration_registry,
                 ad_slots_script: params.ad_slots_script.as_deref().map(str::to_string),
@@ -1254,6 +1255,7 @@ struct HtmlStreamProcessorParams<'a> {
     origin_host: &'a str,
     request_host: &'a str,
     request_scheme: &'a str,
+    request_path_and_query: &'a str,
     settings: &'a Settings,
     integration_registry: &'a IntegrationRegistry,
     ad_slots_script: Option<String>,
@@ -1450,7 +1452,8 @@ fn create_html_stream_processor_with_document_state(
         params.origin_host,
         params.request_host,
         params.request_scheme,
-    );
+    )
+    .with_request_path_and_query(params.request_path_and_query);
 
     let assembly_mode = effective_assembly_mode(params.settings, params.shared_template_authorized);
     // A deliverable skipped trace auction needs the request-only body seam even
@@ -1655,6 +1658,8 @@ pub struct OwnedProcessResponseParams {
     pub(crate) origin_url: String,
     pub(crate) request_host: String,
     pub(crate) request_scheme: String,
+    /// Path and query of the request being answered, for the meta refresh loop guard.
+    pub(crate) request_path_and_query: String,
     pub(crate) content_type: String,
     /// Authoritative origin status exposed to terminal integrations.
     pub(crate) response_status: StatusCode,
@@ -2183,6 +2188,10 @@ fn build_template_assembly_params(
         origin_url: settings.publisher.origin_url.clone(),
         request_host: request_host.to_string(),
         request_scheme: request_scheme.to_string(),
+        // Assembly splices the stored template and runs no HTML rewrite. Meta tags
+        // were rewritten, with the loop guard, when the template was stored under
+        // this same request path.
+        request_path_and_query: String::new(),
         content_type: entry.metadata.content_type.clone(),
         // The template already carries the head seam; re-injecting would duplicate it.
         ad_slots_script: None,
@@ -3175,6 +3184,7 @@ pub async fn stream_publisher_body_async<W: Write>(
         origin_host: &params.origin_host,
         request_host: &params.request_host,
         request_scheme: &params.request_scheme,
+        request_path_and_query: &params.request_path_and_query,
         settings,
         integration_registry,
         ad_slots_script: params.ad_slots_script.as_deref().map(str::to_string),
@@ -5762,6 +5772,7 @@ pub async fn handle_publisher_request(
                     origin_url: settings.publisher.origin_url.clone(),
                     request_host: request_host.to_string(),
                     request_scheme: request_scheme.to_string(),
+                    request_path_and_query: request_path_and_query.clone(),
                     content_type,
                     ad_slots_script: ad_slots_script.clone(),
                     ad_bids_state: ad_bids_state.clone(),
@@ -9596,6 +9607,7 @@ mod tests {
             origin_url: settings.publisher.origin_url.clone(),
             request_host: settings.publisher.domain.clone(),
             request_scheme: "https".to_owned(),
+            request_path_and_query: String::from("/"),
             content_type: "application/json".to_owned(),
             ad_slots_script: None,
             ad_bids_state: AdBidsState::default(),
@@ -10709,6 +10721,7 @@ mod tests {
                 origin_host: "origin.example.com",
                 request_host: "publisher.example.com",
                 request_scheme: "https",
+                request_path_and_query: "/",
                 settings: &settings,
                 integration_registry: &registry,
                 ad_slots_script: None,
@@ -10869,6 +10882,8 @@ mod tests {
                 origin_host: "origin.example.com".to_string(),
                 request_host: "example.com".to_string(),
                 request_scheme: "https".to_string(),
+                origin_scheme: "https".to_string(),
+                request_path_and_query: String::new(),
                 integrations: IntegrationRegistry::empty_for_tests(),
                 ad_slots_script,
                 ad_bids_state,
@@ -22430,6 +22445,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "text/html; charset=utf-8".to_string(),
             ad_slots_script: None,
             ad_bids_state: AdBidsState::default(),
@@ -22562,6 +22578,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/css".to_string(),
                 ad_slots_script: None,
                 ad_bids_state: AdBidsState::default(),
@@ -22631,6 +22648,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/css".to_string(),
                 ad_slots_script: None,
                 ad_bids_state: AdBidsState::default(),
@@ -22703,6 +22721,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/css".to_string(),
                 ad_slots_script: None,
                 ad_bids_state: AdBidsState::default(),
@@ -22775,6 +22794,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/css".to_string(),
                 ad_slots_script: None,
                 ad_bids_state: AdBidsState::default(),
@@ -22847,6 +22867,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/css".to_string(),
                 ad_slots_script: None,
                 ad_bids_state: AdBidsState::default(),
@@ -22900,6 +22921,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "text/css".to_string(),
             ad_slots_script: None,
             ad_bids_state: AdBidsState::default(),
@@ -23125,6 +23147,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/html; charset=utf-8".to_string(),
                 ad_slots_script: Some(
                     r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
@@ -23205,6 +23228,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/html; charset=utf-8".to_string(),
                 ad_slots_script: Some(
                     r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
@@ -23291,6 +23315,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/css".to_string(),
                 ad_slots_script: None,
                 ad_bids_state: AdBidsState::default(),
@@ -23369,6 +23394,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "text/css".to_string(),
             ad_slots_script: None,
             ad_bids_state: AdBidsState::default(),
@@ -24689,6 +24715,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_host: "origin.example.com",
             request_host: "proxy.example.com",
             request_scheme: "https",
+            request_path_and_query: "/",
             settings: &settings,
             integration_registry: &control_registry,
             ad_slots_script: html_stream_params("", None).ad_slots_script,
@@ -25348,6 +25375,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "text/html; charset=utf-8".to_string(),
             ad_slots_script: Some(
                 r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
@@ -25963,6 +25991,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
                 request_scheme: "https".to_string(),
+                request_path_and_query: String::from("/"),
                 content_type: "text/html; charset=utf-8".to_string(),
                 ad_slots_script: None,
                 ad_bids_state: AdBidsState::default(),
@@ -26166,6 +26195,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "text/html; charset=utf-8".to_string(),
             ad_slots_script: Some(
                 r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
@@ -26251,6 +26281,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "Text/HTML; Charset=utf-8".to_string(),
             ad_slots_script: Some(
                 r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
@@ -26319,6 +26350,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "text/html".to_string(),
             ad_slots_script: None,
             ad_bids_state: AdBidsState::default(),
@@ -26404,6 +26436,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "text/html; charset=utf-8".to_string(),
             ad_slots_script: None,
             ad_bids_state: AdBidsState::default(),
@@ -26475,6 +26508,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
             request_scheme: "https".to_string(),
+            request_path_and_query: String::from("/"),
             content_type: "text/html".to_string(),
             ad_slots_script: None,
             ad_bids_state: AdBidsState::default(),

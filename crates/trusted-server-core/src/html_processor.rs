@@ -22,6 +22,7 @@ use crate::integrations::{
     IntegrationHtmlContext, IntegrationRegistry, IntegrationScriptContext, ScriptRewriteAction,
 };
 use crate::publisher::build_empty_bids_script;
+use crate::response_header_rewrite::{OriginHeaderRewrite, rewrite_origin_urls_in_meta};
 use crate::settings::Settings;
 use crate::streaming_processor::{HtmlRewriterAdapter, StreamProcessor};
 use crate::tsjs;
@@ -105,6 +106,14 @@ pub struct HtmlProcessorConfig {
     pub origin_host: String,
     pub request_host: String,
     pub request_scheme: String,
+    /// Scheme Trusted Server uses to fetch the publisher origin.
+    pub origin_scheme: String,
+    /// Path and query of the request being answered (`/page?x=1`).
+    ///
+    /// A `<meta http-equiv="refresh">` to this URL on the origin under another
+    /// scheme is left unchanged, as for the `Refresh` header, because rewriting
+    /// it would loop. Empty when unknown, which disables that guard.
+    pub request_path_and_query: String,
     /// Effective configured browser-facing origin, independent of the request origin.
     ///
     /// Use [`Self::from_settings`] to resolve the normalized setting or domain fallback.
@@ -152,6 +161,9 @@ impl HtmlProcessorConfig {
             origin_host: origin_host.to_owned(),
             request_host: request_host.to_owned(),
             request_scheme: request_scheme.to_owned(),
+            origin_scheme: url::Url::parse(&settings.publisher.origin_url)
+                .map_or_else(|_| String::from("https"), |url| url.scheme().to_owned()),
+            request_path_and_query: String::new(),
             public_origin: settings.publisher.effective_public_origin(),
             integrations: integrations.clone(),
             ad_slots_script: None,
@@ -194,6 +206,16 @@ impl HtmlProcessorConfig {
         self
     }
 
+    /// Set the path and query of the request being answered.
+    ///
+    /// Enables the loop guard for `<meta http-equiv="refresh">` rewriting; see
+    /// [`HtmlProcessorConfig::request_path_and_query`].
+    #[must_use]
+    pub fn with_request_path_and_query(mut self, request_path_and_query: &str) -> Self {
+        request_path_and_query.clone_into(&mut self.request_path_and_query);
+        self
+    }
+
     /// Attach the request-scoped conditional diagnostics decision.
     #[must_use]
     pub fn with_gpt_diagnostics(mut self, decision: Option<GptDiagnosticsRequestDecision>) -> Self {
@@ -223,6 +245,31 @@ impl HtmlProcessorConfig {
     pub fn with_datadome_client_tag_suppression(mut self, suppress: bool) -> Self {
         self.suppress_datadome_client_side_tag = suppress;
         self
+    }
+}
+
+/// Owned origin-to-serving-host mapping for `<meta http-equiv>` rewriting.
+struct MetaRewrite {
+    origin_host: String,
+    request_host: String,
+    request_scheme: String,
+    origin_scheme: String,
+    request_path_and_query: String,
+}
+
+impl MetaRewrite {
+    fn as_rewrite(&self) -> OriginHeaderRewrite<'_> {
+        OriginHeaderRewrite {
+            origin_host: &self.origin_host,
+            // Only `Location` reads the outbound `Host` and the request method,
+            // and no meta tag maps to `Location`.
+            origin_host_header: &self.origin_host,
+            request_host: &self.request_host,
+            request_scheme: &self.request_scheme,
+            origin_scheme: &self.origin_scheme,
+            request_path_and_query: &self.request_path_and_query,
+            request_is_get_or_head: true,
+        }
     }
 }
 
@@ -319,6 +366,14 @@ pub(crate) fn create_html_processor_with_document_state(
         origin_host: config.origin_host.clone(),
         request_host: config.request_host.clone(),
         request_scheme: config.request_scheme.clone(),
+    });
+
+    let meta_rewrite = Rc::new(MetaRewrite {
+        origin_host: config.origin_host.clone(),
+        request_host: config.request_host.clone(),
+        request_scheme: config.request_scheme.clone(),
+        origin_scheme: config.origin_scheme.clone(),
+        request_path_and_query: config.request_path_and_query.clone(),
     });
 
     let injected_tsjs = Rc::new(Cell::new(false));
@@ -693,6 +748,25 @@ pub(crate) fn create_html_processor_with_document_state(
                 Ok(())
             }
         }),
+        // Rewrite origin URLs in `<meta http-equiv>` refresh and CSP tags with the
+        // same rules as their response headers.
+        element!("meta[http-equiv][content]", {
+            let meta_rewrite = meta_rewrite.clone();
+            move |el| {
+                let (Some(http_equiv), Some(content)) =
+                    (el.get_attribute("http-equiv"), el.get_attribute("content"))
+                else {
+                    return Ok(());
+                };
+                if let Some(rewritten) =
+                    rewrite_origin_urls_in_meta(&http_equiv, &content, &meta_rewrite.as_rewrite())
+                {
+                    log::debug!("Rewriting publisher origin URLs in `{http_equiv}` meta tag");
+                    el.set_attribute("content", &rewritten)?;
+                }
+                Ok(())
+            }
+        }),
     ];
 
     // A response-bound nonce is only safe for the response that carried it, and the
@@ -843,6 +917,8 @@ mod tests {
             origin_host: "origin.example.com".to_owned(),
             request_host: "test.example.com".to_owned(),
             request_scheme: "https".to_owned(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::default(),
             ad_slots_script: None,
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1026,6 +1102,100 @@ mod tests {
 
         assert!(processed.contains("keep-me"));
         assert!(!processed.contains("remove-me"));
+    }
+
+    fn process_with_config(config: HtmlProcessorConfig, html: &str) -> String {
+        let processor = create_html_processor(config);
+        let pipeline_config = PipelineConfig {
+            input_compression: Compression::None,
+            output_compression: Compression::None,
+            chunk_size: 8192,
+        };
+        let mut pipeline = StreamingPipeline::new(pipeline_config, processor);
+        let mut output = Vec::new();
+        pipeline
+            .process(Cursor::new(html.as_bytes()), &mut output)
+            .expect("should process HTML");
+        String::from_utf8(output).expect("should produce valid UTF-8")
+    }
+
+    #[test]
+    fn meta_csp_gains_serving_host_sources() {
+        let html = r#"<html><head><meta http-equiv="Content-Security-Policy" content="img-src https://origin.example.com; report-uri https://origin.example.com/csp"><meta http-equiv="content-security-policy-report-only" content="script-src origin.example.com"></head><body><img src="https://origin.example.com/a.png"></body></html>"#;
+
+        let processed = process_with_config(create_test_config(), html);
+
+        assert!(
+            processed.contains(
+                r#"content="img-src https://origin.example.com https://test.example.com; report-uri https://origin.example.com/csp""#
+            ),
+            "should add a serving-host source beside the origin and leave report-uri alone: {processed}"
+        );
+        assert!(
+            processed.contains(r#"content="script-src origin.example.com test.example.com""#),
+            "should rewrite a report-only meta policy case-insensitively: {processed}"
+        );
+        assert!(
+            processed.contains(r#"<img src="https://test.example.com/a.png">"#),
+            "should still rewrite the image source: {processed}"
+        );
+    }
+
+    #[test]
+    fn meta_refresh_target_is_rewritten_to_serving_host() {
+        let html = r#"<html><head><meta http-equiv="Refresh" content="0; url=https://origin.example.com/refreshed.html"></head><body></body></html>"#;
+
+        let processed = process_with_config(create_test_config(), html);
+
+        assert!(
+            processed.contains(r#"content="0; url=https://test.example.com/refreshed.html""#),
+            "should rewrite the refresh target to the serving host: {processed}"
+        );
+    }
+
+    #[test]
+    fn meta_refresh_keeps_scheme_change_to_current_request() {
+        let html = r#"<html><head><meta http-equiv="refresh" content="0; url=http://origin.example.com/current?page=1"></head><body></body></html>"#;
+        let config = create_test_config().with_request_path_and_query("/current?page=1");
+
+        let processed = process_with_config(config, html);
+
+        assert!(
+            processed.contains(r#"content="0; url=http://origin.example.com/current?page=1""#),
+            "should keep a scheme-change refresh to the current URL to avoid a loop: {processed}"
+        );
+    }
+
+    #[test]
+    fn meta_refresh_rewrites_same_scheme_reload_of_current_request() {
+        let html = r#"<html><head><meta http-equiv="refresh" content="30; url=https://origin.example.com/current?page=1"></head><body></body></html>"#;
+        let config = create_test_config().with_request_path_and_query("/current?page=1");
+
+        let processed = process_with_config(config, html);
+
+        assert!(
+            processed.contains(r#"content="30; url=https://test.example.com/current?page=1""#),
+            "should rewrite a same-scheme periodic reload, as for the header: {processed}"
+        );
+    }
+
+    #[test]
+    fn unrelated_meta_tags_are_left_unchanged() {
+        let html = r#"<html><head><meta http-equiv="refresh" content="0; url=https://other.example.com/"><meta name="description" content="https://origin.example.com/"><meta http-equiv="X-UA-Compatible" content="https://origin.example.com/"></head><body></body></html>"#;
+
+        let processed = process_with_config(create_test_config(), html);
+
+        assert!(
+            processed.contains(r#"content="0; url=https://other.example.com/""#),
+            "should not rewrite another host's refresh target: {processed}"
+        );
+        assert_eq!(
+            processed
+                .matches(r#"content="https://origin.example.com/""#)
+                .count(),
+            2,
+            "should not rewrite meta tags that mirror no rewritten header: {processed}"
+        );
     }
 
     #[test]
@@ -1867,6 +2037,8 @@ mod tests {
             origin_host: "origin.example.com".to_string(),
             request_host: "example.com".to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::empty_for_tests(),
             ad_slots_script: Some(
                 r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
@@ -1999,6 +2171,8 @@ mod tests {
             origin_host: "origin.example.com".to_string(),
             request_host: "example.com".to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::empty_for_tests(),
             ad_slots_script: Some(
                 r#"<script>(window.tsjs=window.tsjs||{}).adSlots=[];</script>"#.to_string(),
@@ -2040,6 +2214,8 @@ mod tests {
             origin_host: "origin.example.com".to_string(),
             request_host: "example.com".to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::empty_for_tests(),
             ad_slots_script: Some(
                 r#"<script>(window.tsjs=window.tsjs||{}).adSlots=[];</script>"#.to_string(),
@@ -2082,6 +2258,8 @@ mod tests {
             origin_host: "origin.test-publisher.example.com".to_string(),
             request_host: request_host.to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::default(),
             ad_slots_script: None,
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -2138,6 +2316,8 @@ mod tests {
             origin_host: "origin.example.com".to_string(),
             request_host: "example.com".to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::empty_for_tests(),
             ad_slots_script: Some(
                 r#"<script>(window.tsjs=window.tsjs||{}).adSlots=[];</script>"#.to_string(),
@@ -2172,6 +2352,8 @@ mod tests {
             origin_host: "origin.example.com".to_string(),
             request_host: "example.com".to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::empty_for_tests(),
             ad_slots_script: None,
             ad_bids_state: state,
@@ -2199,6 +2381,8 @@ mod tests {
             origin_host: "origin.example.com".to_string(),
             request_host: "example.com".to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::empty_for_tests(),
             ad_slots_script: None,
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -2462,6 +2646,8 @@ mod tests {
             origin_host: "origin.example.com".to_string(),
             request_host: "example.com".to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations: IntegrationRegistry::empty_for_tests(),
             ad_slots_script: None,
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
