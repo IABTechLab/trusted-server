@@ -257,7 +257,12 @@ where
         serde_json::from_str::<SuccessFlag>(&response.body).is_ok_and(|flag| flag.success);
     if status.is_success() && reported_success {
         return serde_json::from_str::<T>(&response.body).or_else(|error| {
-            cli_error(format!("{operation} returned an invalid response: {error}"))
+            // `success: true` means the service applied the change, so a retry could rotate
+            // twice.
+            cli_error(format!(
+                "the service reported that the {operation} succeeded, but its response could \
+                 not be read ({error}); check its state before retrying"
+            ))
         });
     }
 

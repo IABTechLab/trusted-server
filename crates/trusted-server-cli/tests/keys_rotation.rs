@@ -627,3 +627,24 @@ fn a_truncated_reply_warns_that_the_service_may_have_applied_the_request() {
         "should say the service answered and may have applied it: {error}"
     );
 }
+
+#[test]
+fn a_success_reply_that_does_not_parse_says_the_change_was_applied() {
+    let server = FixtureServer::start(|_request| {
+        FixtureResponse::html(
+            serde_json::json!({"success": true, "new_kid": "ts-2024-02-01"}).to_string(),
+        )
+    });
+
+    let (outcome, rendered) = run_with(
+        rotate(&server, None),
+        &mut ScriptedConfirm::new(false, false),
+    );
+
+    let error = outcome.expect_err("should exit non-zero when the reply does not parse");
+    assert!(
+        error.contains("reported that the key rotation succeeded"),
+        "should say the rotation ran, so the operator does not retry it: {error}"
+    );
+    assert!(rendered.is_empty(), "should print no success output");
+}
