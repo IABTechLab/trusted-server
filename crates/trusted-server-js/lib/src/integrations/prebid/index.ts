@@ -25,6 +25,7 @@ import {
 } from '../../core/first_impression';
 import { log } from '../../core/log';
 import { buildAdRequest, parseAuctionResponse } from '../../core/auction';
+import { collectContext } from '../../core/context';
 import { registerApsPrebidRenderer, validateApsRenderer } from '../aps/render';
 import type { AuctionBid, AuctionEid } from '../../core/auction';
 import type { AuctionSlot, TsjsApi } from '../../core/types';
@@ -2617,6 +2618,11 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
         eids: auctionEids,
         floors: auctionFloors(validBidRequests),
       });
+      // Same registry as core `requestAds`: providers in other bundles (such as
+      // Permutive) register on a shared global map. The server keeps only
+      // `auction.allowed_context_keys` and doesn't forward `config` to bidders.
+      const config = collectContext();
+      if (Object.keys(config).length > 0) payload.config = config;
       const traceCarry = activeTracePending ? prepareTraceAuctionRequest(payload) : undefined;
       let traceHandle: TracePendingHandle | undefined;
       if (activeTracePending && traceCarry) {
