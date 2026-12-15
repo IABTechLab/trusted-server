@@ -114,6 +114,9 @@ impl AdminClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| format!("failed to build the HTTP client: {error}"))?;
+            // Only a POST can change the service's state; a lookup that loses its reply is
+            // safe to retry, so it gets no warning.
+            let may_change_state = matches!(request, AdminRequest::PostJson { .. });
             let (endpoint, builder) = match request {
                 AdminRequest::Get { path, cookie } => {
                     let endpoint = self.endpoint(path);
@@ -141,6 +144,8 @@ impl AdminClient {
                     let error = describe_cause(&error.without_url());
                     if is_connect {
                         format!("could not reach {endpoint}: {error}")
+                    } else if !may_change_state {
+                        format!("sent the request to {endpoint} but got no response ({error})")
                     } else {
                         // The request may have been delivered: a key rotation is not
                         // idempotent, so the operator must check before retrying rather
@@ -154,6 +159,11 @@ impl AdminClient {
             let status = response.status();
             let body = response.text().await.map_err(|error| {
                 let error = describe_cause(&error.without_url());
+                if !may_change_state {
+                    return format!(
+                        "{endpoint} answered {status} but its body could not be read ({error})"
+                    );
+                }
                 // A status line means the service handled the request, so a retry could
                 // apply a rotation twice.
                 format!(

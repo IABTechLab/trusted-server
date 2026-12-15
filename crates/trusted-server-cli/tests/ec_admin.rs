@@ -603,3 +603,37 @@ fn both_json_modes_preserve_response_escaping_and_formatting() {
         );
     }
 }
+
+#[test]
+fn a_lookup_that_loses_its_reply_gets_no_retry_warning() {
+    // A connection closed with no answer, then a `200` whose body is cut short.
+    let replies: [(&[u8], &str); 2] = [
+        (b"", "got no response"),
+        (
+            b"HTTP/1.1 200 OK\r\ncontent-length: 400\r\n\r\n{\"ec\"",
+            "answered 200 OK",
+        ),
+    ];
+    for (reply, expected) in replies {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("should bind a listener");
+        let service = format!(
+            "http://{}",
+            listener.local_addr().expect("should read the address")
+        );
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("should accept the request");
+            let mut request = [0_u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let _ = std::io::Write::write_all(&mut stream, reply);
+        });
+
+        let (outcome, _) = run_to_string(EcCommand::Show(show_args(service, &ec_id(), false)));
+        worker.join().expect("should finish the fixture");
+
+        let error = outcome.expect_err("should fail when the reply is lost");
+        assert!(
+            error.contains(expected) && !error.contains("may have applied"),
+            "should report a lost lookup reply without a side-effect warning: {error}"
+        );
+    }
+}
