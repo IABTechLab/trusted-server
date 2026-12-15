@@ -3,7 +3,7 @@
 **Issue:** [IABTechLab/trusted-server#1855](https://github.com/IABTechLab/trusted-server/issues/1855)
 
 **EdgeZero request:** [IABTechLab/edgezero#612](https://github.com/IABTechLab/edgezero/issues/612),
-implemented in [IABTechLab/edgezero#613](https://github.com/IABTechLab/edgezero/pull/613)
+proposed implementation in [IABTechLab/edgezero#613](https://github.com/IABTechLab/edgezero/pull/613)
 
 **Date:** 2026-12-15
 
@@ -19,33 +19,35 @@ proxied fetch that Trusted Server refuses today for a non-public IP literal must
 also be refused when its host name resolves to a non-public address.
 
 - The check runs at connection time, on the address actually dialed, for the
-  initial fetch and for every redirect hop.
+  initial fetch and for every redirect hop. A name with both public and
+  non-public records connects only to a public address; it is refused when
+  every address it resolves to is non-public.
 - It applies to exactly the requests that today's IP-literal check covers, and
   only in open mode: when the host list the caller passes to the proxy is empty.
   For `/first-party/proxy` and `/first-party/sign` that list is
   `proxy.allowed_domains`; Testlight, GPT and the JS asset proxy always pass an
-  empty list. A non-empty list keeps its current meaning: the operator decides
-  alone.
+  empty list. A non-empty list keeps its current meaning: the operator has
+  chosen to trust those names, including whoever controls their DNS.
 - It belongs in EdgeZero's native outbound client, as an option Trusted Server
   sets on each request. Trusted Server cannot implement it: core never sees the
   resolved address.
 - Until EdgeZero ships it, operators of Axum and self-hosted Spin deployments
-  must set `proxy.allowed_domains`, which closes the gap for
-  `/first-party/proxy` and `/first-party/sign`. It does not cover Testlight's
-  redirect hops, which follow the upstream's `Location` with an empty list; an
-  operator who enables Testlight there relies on its upstream. A Spin host can
-  also block private networks in its runtime configuration. The operator
-  documentation says so.
+  must set `proxy.allowed_domains`. That closes the gap for `/first-party/proxy`
+  and `/first-party/sign` as far as the DNS of the listed names can be trusted.
+  It does not cover Testlight's redirect hops, which follow the upstream's
+  `Location` with an empty list; an operator who enables Testlight there relies
+  on its upstream. A Spin host can also block private networks in its runtime
+  configuration. `docs/guide/configuration.md` says both.
 
 The rest of this document records the reasons, the surfaces in scope, the
 platform facts behind each adapter row, and the requirement handed to EdgeZero.
 
 ## Problem
 
-`is_proxy_host_permitted` (`crates/trusted-server-core/src/proxy.rs:1589`)
+`is_proxy_host_permitted` (`crates/trusted-server-core/src/proxy.rs:1596`)
 refuses an IP-literal host that is not publicly routable when the host list it
 is given is empty. `is_non_public_ip_literal` and
-`is_non_public_ipv4` (`proxy.rs:1597-1627`) define the refused set:
+`is_non_public_ipv4` (`proxy.rs:1613-1643`) define the refused set:
 
 - IPv4: loopback (`127.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`,
   `192.168.0.0/16`), link-local (`169.254.0.0/16`), unspecified, broadcast,
@@ -101,10 +103,10 @@ IP-literal check, through `is_proxy_host_permitted`:
 | Surface                            | Check today                                                                     | Fetch that needs the option      |
 | ---------------------------------- | ------------------------------------------------------------------------------- | -------------------------------- |
 | `/first-party/proxy` initial fetch | `CreativeHops::apply` → `CompiledProxyPolicy::evaluate` (`proxy_policy.rs:280`) | Initial creative-mode request    |
-| `/first-party/proxy` redirect hops | `CreativeHops::apply` from the redirect policy (`proxy.rs:1201`)                | Every followed hop               |
-| `/first-party/sign`                | `proxy.rs:1904`, before minting                                                 | None; signing does not fetch     |
-| Integration proxies, initial fetch | `check_proxy_target` (`proxy.rs:1034`)                                          | Initial integration-mode request |
-| Integration proxies, redirect hops | Redirect policy (`proxy.rs:1170`)                                               | Every followed hop (Testlight)   |
+| `/first-party/proxy` redirect hops | `CreativeHops::apply` from the redirect policy (`proxy.rs:1208`)                | Every followed hop               |
+| `/first-party/sign`                | `proxy.rs:1920`, before minting                                                 | None; signing does not fetch     |
+| Integration proxies, initial fetch | `check_proxy_target` (`proxy.rs:1035`)                                          | Initial integration-mode request |
+| Integration proxies, redirect hops | Redirect policy (`proxy.rs:1174`)                                               | Every followed hop (Testlight)   |
 
 Integration-mode callers of `proxy_request` take their initial target from
 operator configuration. Which of them run in open mode, and so reach the
@@ -122,7 +124,7 @@ Testlight's redirect targets come from the upstream, not the operator. Applying
 the new check to the same set keeps one rule: a name is refused where its
 address, written as a literal, would be refused.
 
-Permutive, Lockr, DataDome, Didomi and Sourcepoint do not use `proxy_request`.
+Permutive, Lockr, DataDome, Didomi and Sourcepoint fetch without `proxy_request`.
 They send to their configured upstreams through the outbound client directly,
 so they fall under [Out of scope](#out-of-scope) with the other
 operator-configured endpoints.
@@ -141,8 +143,10 @@ EdgeZero option is per request.
 
 DNS-rebinding protection for allowlisted hosts is also out of scope. When the
 list a request passes is non-empty, every fetched host, including each redirect
-hop, is a name the operator approved, and its DNS is the operator's. That holds
-for `/first-party/proxy`, the Prebid bundle and Google Tag Manager. Testlight
+hop, is a name the operator chose to trust, and so is whoever controls its DNS:
+the operator for its own hosts, a vendor for a creative CDN, Google for Google
+Tag Manager's fixed hosts. That holds for `/first-party/proxy`, the Prebid
+bundle and Google Tag Manager. Testlight
 passes an empty list, so its hops stay in open mode whatever
 `proxy.allowed_domains` holds, and are covered by the EdgeZero option, not by
 the allowlist.
@@ -181,7 +185,7 @@ whose configured origins are all public can set
 `block_networks = ["private"]`; others set `proxy.allowed_domains`.
 
 **Fastly.** The EdgeZero Fastly adapter registers a dynamic backend from the
-URL host (`crates/edgezero-adapter-fastly/src/outbound.rs:672-680` at
+URL host (`crates/edgezero-adapter-fastly/src/outbound.rs:666-680` at
 `cfcbfd2`) with no address check. Fastly's
 [backend documentation](https://www.fastly.com/documentation/guides/integrations/non-fastly-services/developer-guide-backends/)
 does not say whether a dynamic backend may target a private or loopback
@@ -215,9 +219,9 @@ over a private network on purpose. Rejected in favour of a per-request option.
 **Filter allowlisted hosts too, with an operator opt-out.** This would also
 cover an allowlisted name whose DNS later points inside. It adds a
 configuration switch, breaks deployments that allowlist an internal asset host,
-and guards only against the operator's own DNS. Rejected; the literal check
-already treats a non-empty allowlist as the operator's decision, and the
-resolved-address check follows it.
+and guards only against the DNS of names the operator already chose to trust.
+Rejected; the literal check already treats a non-empty allowlist as the
+operator's decision, and the resolved-address check follows it.
 
 **Require `proxy.allowed_domains` on native adapters.** Making open mode a
 validation error on Axum closes the gap without EdgeZero work, but it removes
@@ -233,8 +237,8 @@ EdgeZero is asked for the following. API shape is EdgeZero's choice.
 
 - **R1. Per-request destination policy.** An `OutboundRequest` option that
   refuses a connection whose remote address is in the refused set above. Off by
-  default. It applies to the request it is set on, and Trusted Server sets it
-  again on each followed hop.
+  default. It applies to the request it is set on and to each followed hop,
+  either kept by EdgeZero's redirect replay or set again by Trusted Server.
 - **R2. Checked on the dialed address.** The check runs on every address the
   client tries for that request, after resolution and before connecting, so
   happy-eyeballs fallback and multiple records cannot slip past it. A check on
@@ -255,9 +259,11 @@ EdgeZero is asked for the following. API shape is EdgeZero's choice.
 
 ## Trusted Server work after EdgeZero ships
 
-- Set the option on creative-mode and integration-mode requests, and on each
-  followed hop, when the host list passed to the request is empty. That
-  includes every Testlight hop.
+- Set the option on creative-mode and integration-mode requests when the host
+  list passed to the request is empty. Under edgezero#613 a prepared redirect
+  replay keeps the option, and Trusted Server's creative hop rebuilds the next
+  request from that prepared request, so every hop, including each Testlight
+  hop, carries it.
 - Map the refusal to `TrustedServerError::AllowlistViolation`, the `403` a
   refused literal gets today.
 - Set the option only where the adapter supports it. Under edgezero#613 the
@@ -272,8 +278,9 @@ That work is a separate change after the repin.
 `docs/guide/configuration.md` and `docs/guide/first-party-proxy.md` now state
 that open mode refuses non-public IP literals but not names that resolve to
 non-public addresses, and that Axum and self-hosted Spin deployments must set
-`proxy.allowed_domains`, and that integration proxies such as Testlight pass
-their own list. `docs/guide/api-reference.md` describes the same
+`proxy.allowed_domains`. `docs/guide/configuration.md` also says that
+integration proxies such as Testlight pass their own list, and that a Spin host
+can set `block_networks`. `docs/guide/api-reference.md` describes the same
 behavior for `/first-party/sign`, including the `403` for a refused literal.
 Before this change these pages said open mode allowed every valid host, which
 omitted the literal check.
