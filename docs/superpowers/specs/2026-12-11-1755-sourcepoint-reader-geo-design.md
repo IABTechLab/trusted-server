@@ -139,9 +139,11 @@ For dynamic requests, the handler builds the upstream query this way.
    - Country: trim, uppercase, exactly two ASCII letters, and not `XX` or `ZZ`.
      Anything else means no country.
    - Region: trim and uppercase. Strip a leading `<country>-` prefix. Accept 1
-     to 3 ASCII alphanumerics. Didomi rejects anything else. Outside the US,
-     Sourcepoint turns a missing, empty or invalid region, or one with a
-     different country prefix, into `XX`. A US reader without a usable region
+     to 3 ASCII alphanumerics. Didomi rejects anything else. Sourcepoint also
+     treats the placeholders `XX` and `AOL` (Fastly's value for AOL dial-up
+     addresses) as missing. Outside the US, Sourcepoint turns a missing,
+     empty or invalid region, or one with a different country prefix, into
+     `XX`. A US reader without a usable region
      gets no override, because `US-XX` turns off Sourcepoint's US rules
      entirely, while the US edge address still gets national `usnat`. That
      case logs at `debug` with reason `missing_region` or `invalid_region`,

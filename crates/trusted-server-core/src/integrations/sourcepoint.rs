@@ -72,6 +72,10 @@ const GEO_OVERRIDE_PARAM: &str = "geoOverride";
 /// Region placeholder Sourcepoint accepts for country-level targeting.
 const UNKNOWN_REGION: &str = "XX";
 
+/// Region values that name no real subdivision: [`UNKNOWN_REGION`], and `AOL`,
+/// which Fastly's geolocation data gives for AOL dial-up addresses.
+const PLACEHOLDER_REGIONS: &[&str] = &[UNKNOWN_REGION, "AOL"];
+
 /// File extensions of shareable static CDN assets, compared ignoring ASCII case.
 const STATIC_ASSET_EXTENSIONS: &[&str] = &[
     "js", "mjs", "css", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "woff", "woff2", "ttf",
@@ -839,11 +843,12 @@ impl SourcepointIntegration {
 
 /// Formats the reader's location as Sourcepoint's `CC-RR` `geoOverride` value.
 ///
-/// Sourcepoint ignores a value without a region, so outside the US a missing
-/// or invalid region becomes [`UNKNOWN_REGION`], which keeps the country
-/// decision. Sourcepoint applies no US rules at all to `US-XX`, so a US reader
-/// without a usable region gets no override, and Sourcepoint decides from the
-/// connecting IP.
+/// A [`PLACEHOLDER_REGIONS`] value counts as a missing region. Sourcepoint
+/// ignores a value without a region, so outside the US a missing or invalid
+/// region becomes [`UNKNOWN_REGION`], which keeps the country decision.
+/// Sourcepoint applies no US rules at all to `US-XX`, so a US reader without a
+/// usable region gets no override, and Sourcepoint decides from the connecting
+/// IP.
 ///
 /// # Errors
 ///
@@ -851,7 +856,14 @@ impl SourcepointIntegration {
 /// reader has no usable region.
 fn sourcepoint_geo_override(geo: &GeoInfo) -> Result<String, GeoCodeError> {
     let country = geo.normalized_country()?;
-    match geo.normalized_region(&country) {
+    let region = geo.normalized_region(&country).and_then(|region| {
+        if PLACEHOLDER_REGIONS.contains(&region.as_str()) {
+            Err(GeoCodeError::MissingRegion)
+        } else {
+            Ok(region)
+        }
+    });
+    match region {
         Ok(region) => Ok(format!("{country}-{region}")),
         Err(error) if country == "US" => Err(error),
         Err(_) => Ok(format!("{country}-{UNKNOWN_REGION}")),
@@ -1430,6 +1442,12 @@ mod tests {
             (
                 "/wrapper/v2/meta-data?accountId=1",
                 GeoResult::Value(Some(GeoInfo::country_region("US", None))),
+                "/wrapper/v2/meta-data?accountId=1",
+                OutboundCachePolicy::Bypass,
+            ),
+            (
+                "/wrapper/v2/meta-data?accountId=1",
+                GeoResult::Value(Some(GeoInfo::country_region("US", Some("AOL".into())))),
                 "/wrapper/v2/meta-data?accountId=1",
                 OutboundCachePolicy::Bypass,
             ),
@@ -2785,8 +2803,13 @@ mod tests {
             ("US", Some("US-CA"), Ok("US-CA")),
             ("DE", None, Ok("DE-XX")),
             ("DE", Some("FR-IDF"), Ok("DE-XX")),
+            ("DE", Some("aol"), Ok("DE-XX")),
             ("US", None, Err(GeoCodeError::MissingRegion)),
             ("US", Some("CAL1"), Err(GeoCodeError::InvalidRegion)),
+            ("US", Some("XX"), Err(GeoCodeError::MissingRegion)),
+            ("US", Some("US-XX"), Err(GeoCodeError::MissingRegion)),
+            ("US", Some("aol"), Err(GeoCodeError::MissingRegion)),
+            ("US", Some("tx"), Ok("US-TX")),
             ("XX", Some("BE"), Err(GeoCodeError::InvalidCountry)),
         ] {
             let geo = GeoInfo::country_region(country, region.map(str::to_string));
