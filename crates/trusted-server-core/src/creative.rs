@@ -601,6 +601,27 @@ fn takes_bare_string_urls(name: &str) -> bool {
     name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set")
 }
 
+/// Reads an attribute's value as the browser will use it.
+///
+/// `lol_html` returns attribute values with HTML entities still encoded, so
+/// `?a=1&amp;b=2` would otherwise be parsed and signed with a parameter named
+/// `amp;b`. Every URL check and rewrite must run on the decoded value.
+fn decoded_attribute<H: lol_html::HandlerTypes>(
+    el: &lol_html::html_content::Element<'_, '_, H>,
+    name: &str,
+) -> Option<String> {
+    el.get_attribute(name)
+        .map(|value| html_escape::decode_html_entities(&value).into_owned())
+}
+
+/// Encodes a decoded attribute value for writing back into markup.
+///
+/// `lol_html` escapes only `"` in values it writes, so `&` must be escaped here
+/// to keep query separators from being read as entity starts.
+fn encode_attribute(value: &str) -> String {
+    html_escape::encode_double_quoted_attribute(value).into_owned()
+}
+
 /// Prefixes a controlled root-relative Trusted Server endpoint with its browser-facing origin.
 #[inline]
 pub(crate) fn first_party_url(public_origin: &str, path: &str) -> String {
@@ -962,7 +983,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                         "poster",
                         "xlink:href",
                     ] {
-                        if let Some(val) = el.get_attribute(attr_name) {
+                        if let Some(val) = decoded_attribute(el, attr_name) {
                             let lower = val.trim().to_ascii_lowercase();
                             // Strip executable URI schemes. data:image/svg+xml is blocked
                             // even though it starts with "data:image/" because SVG can
@@ -986,7 +1007,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                     // imagesrcset appears on <link> and <source> elements; <link> is already
                     // removed above, but <source> is not, so both attributes are checked here.
                     for attr_name in ["srcset", "imagesrcset"] {
-                        if let Some(val) = el.get_attribute(attr_name) {
+                        if let Some(val) = decoded_attribute(el, attr_name) {
                             let is_dangerous = val.split(',').any(|entry| {
                                 let url = entry
                                     .trim()
@@ -1013,7 +1034,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                     // expression() is IE6-8 only, and downstream rendering still happens
                     // inside a sandboxed iframe. This check is defense-in-depth for
                     // obvious patterns.
-                    if let Some(style) = el.get_attribute("style") {
+                    if let Some(style) = decoded_attribute(el, "style") {
                         let lower = style.to_ascii_lowercase();
                         if lower.contains("expression(")
                             || lower.contains("javascript:")
@@ -1366,23 +1387,24 @@ fn rewrite_creative_html_impl(
         element_content_handlers.extend([
             // Image src + data-src
             element!("img", |el| {
-                if let Some(src) = el.get_attribute("src")
+                if let Some(src) = decoded_attribute(el, "src")
                     && let Some(p) = proxy_if_abs(settings, &src, base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
-                if let Some(dsrc) = el.get_attribute("data-src")
+                if let Some(dsrc) = decoded_attribute(el, "data-src")
                     && let Some(p) = proxy_if_abs(settings, &dsrc, base_origin)
                 {
-                    let _ = el.set_attribute("data-src", &p);
+                    let _ = el.set_attribute("data-src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // External scripts
             element!("script[src]", |el| {
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("src"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "src"), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
@@ -1399,47 +1421,51 @@ fn rewrite_creative_html_impl(
                     || rel.contains("preload")
                     || rel.contains("prefetch"))
                     && let Some(p) =
-                        proxied_attr_value(settings, el.get_attribute("href"), base_origin)
+                        proxied_attr_value(settings, decoded_attribute(el, "href"), base_origin)
                 {
-                    let _ = el.set_attribute("href", &p);
+                    let _ = el.set_attribute("href", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // Media sources
             element!("video[src], audio[src], source[src]", |el| {
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("src"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "src"), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // Object/embed
             element!("object[data]", |el| {
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("data"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "data"), base_origin)
                 {
-                    let _ = el.set_attribute("data", &p);
+                    let _ = el.set_attribute("data", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             element!("embed[src]", |el| {
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("src"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "src"), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // Input type=image
             element!("input[src]", |el| {
-                if let Some(t) = el.get_attribute("type") {
+                if let Some(t) = decoded_attribute(el, "type") {
                     if !t.eq_ignore_ascii_case("image") {
                         return Ok(());
                     }
                 } else {
                     return Ok(());
                 }
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("src"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "src"), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
@@ -1449,9 +1475,9 @@ fn rewrite_creative_html_impl(
                 |el| {
                     for attr in ["href", "xlink:href"] {
                         if let Some(p) =
-                            proxied_attr_value(settings, el.get_attribute(attr), base_origin)
+                            proxied_attr_value(settings, decoded_attribute(el, attr), base_origin)
                         {
-                            let _ = el.set_attribute(attr, &p);
+                            let _ = el.set_attribute(attr, &encode_attribute(&p));
                         }
                     }
                     Ok(())
@@ -1459,10 +1485,10 @@ fn rewrite_creative_html_impl(
             ),
             // Inline style url(...)
             element!("[style]", |el| {
-                if let Some(st) = el.get_attribute("style") {
+                if let Some(st) = decoded_attribute(el, "style") {
                     let rewritten = rewrite_style_attribute_urls(settings, &st, base_origin);
                     if rewritten != st {
-                        let _ = el.set_attribute("style", &rewritten);
+                        let _ = el.set_attribute("style", &encode_attribute(&rewritten));
                     }
                 }
                 Ok(())
@@ -1478,28 +1504,28 @@ fn rewrite_creative_html_impl(
             }),
             // iframes
             element!("iframe", |el| {
-                if let Some(src) = el.get_attribute("src")
+                if let Some(src) = decoded_attribute(el, "src")
                     && let Some(p) = proxy_if_abs(settings, src.as_str(), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // srcset + imagesrcset
             element!("[srcset]", |el| {
-                if let Some(srcset) = el.get_attribute("srcset") {
+                if let Some(srcset) = decoded_attribute(el, "srcset") {
                     let rewritten = rewrite_srcset(settings, &srcset, base_origin);
                     if rewritten != srcset {
-                        let _ = el.set_attribute("srcset", &rewritten);
+                        let _ = el.set_attribute("srcset", &encode_attribute(&rewritten));
                     }
                 }
                 Ok(())
             }),
             element!("[imagesrcset]", |el| {
-                if let Some(srcset) = el.get_attribute("imagesrcset") {
+                if let Some(srcset) = decoded_attribute(el, "imagesrcset") {
                     let rewritten = rewrite_srcset(settings, &srcset, base_origin);
                     if rewritten != srcset {
-                        let _ = el.set_attribute("imagesrcset", &rewritten);
+                        let _ = el.set_attribute("imagesrcset", &encode_attribute(&rewritten));
                     }
                 }
                 Ok(())
@@ -1510,12 +1536,12 @@ fn rewrite_creative_html_impl(
         element_content_handlers.push(
             // Click-through links
             element!("a[href], area[href]", |el| {
-                if let Some(href) = el.get_attribute("href")
+                if let Some(href) = decoded_attribute(el, "href")
                     && let Some(target) = click_target(settings, &href)
                 {
                     let click = build_click_url(settings, target.as_str(), base_origin);
-                    let _ = el.set_attribute("href", &click);
-                    let _ = el.set_attribute("data-tsclick", &click);
+                    let _ = el.set_attribute("href", &encode_attribute(&click));
+                    let _ = el.set_attribute("data-tsclick", &encode_attribute(&click));
                 }
                 Ok(())
             }),
@@ -2045,8 +2071,8 @@ mod tests {
 
     // Keep the policy matrix's byte-for-byte baseline, changing only the general
     // auction output to absolute endpoints. The inline origin and signatures stay unchanged.
-    const MATRIX_DEFAULT_AUCTION_OUTPUT: &str = r#"<html><head><style>.b{background:url("/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><script src="/static/tsjs=tsjs-unified.min.js" id="trustedserver-js"></script><img src="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
-    const MATRIX_DEFAULT_INLINE_OUTPUT: &str = r#"<html><head><style>.b{background:url("https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><img src="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
+    const MATRIX_DEFAULT_AUCTION_OUTPUT: &str = r#"<html><head><style>.b{background:url("/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><script src="/static/tsjs=tsjs-unified.min.js" id="trustedserver-js"></script><img src="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&amp;tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&amp;tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&amp;tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&amp;tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&amp;tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&amp;tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&amp;tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
+    const MATRIX_DEFAULT_INLINE_OUTPUT: &str = r#"<html><head><style>.b{background:url("https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><img src="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&amp;tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&amp;tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&amp;tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&amp;tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&amp;tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&amp;tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&amp;tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
 
     #[test]
     fn base_target_is_kept_when_the_base_url_is_dropped() {
@@ -3118,6 +3144,120 @@ mod tests {
         );
     }
 
+    fn decoded_attribute_values(output: &str, attribute: &str) -> Vec<String> {
+        output
+            .split(&format!(" {attribute}=\""))
+            .skip(1)
+            .map(|rest| {
+                let raw = rest.split('"').next().expect("should close attribute");
+                html_escape::decode_html_entities(raw).into_owned()
+            })
+            .collect()
+    }
+
+    fn assert_signs_decoded_target(settings: &Settings, signed: &str, path: &str) {
+        let parsed = url::Url::parse(signed).expect("should emit absolute URL");
+        assert_eq!(parsed.path(), path, "should use the selected endpoint");
+        let pairs = parsed.query_pairs().into_owned().collect::<Vec<_>>();
+        let expected = [
+            ("tsurl".to_owned(), "https://ad.example/p".to_owned()),
+            ("x".to_owned(), "1".to_owned()),
+            ("y".to_owned(), "2".to_owned()),
+            (
+                "tstoken".to_owned(),
+                crate::http_util::compute_encrypted_sha256_token(
+                    settings,
+                    "https://ad.example/p?x=1&y=2",
+                ),
+            ),
+        ];
+        assert_eq!(
+            pairs, expected,
+            "should sign and forward the entity-decoded query `x=1&y=2`"
+        );
+    }
+
+    #[test]
+    fn entity_encoded_asset_url_is_decoded_before_signing() {
+        let settings = crate::test_support::tests::create_test_settings();
+
+        let out =
+            rewrite_creative_html(&settings, r#"<img src="https://ad.example/p?x=1&amp;y=2">"#);
+
+        assert!(
+            !out.contains("amp%3B"),
+            "should not sign an encoded entity as part of a parameter name: {out}"
+        );
+        assert!(
+            out.contains("&amp;tstoken="),
+            "should escape query separators written into the attribute: {out}"
+        );
+        let img = out
+            .split("<img")
+            .nth(1)
+            .expect("should keep the img element");
+        let srcs = decoded_attribute_values(img, "src");
+        let [src] = srcs.as_slice() else {
+            panic!("should emit one img src: {out}");
+        };
+        assert_signs_decoded_target(&settings, src, "/first-party/proxy");
+    }
+
+    #[test]
+    fn entity_encoded_click_url_is_decoded_before_signing() {
+        let mut settings = crate::test_support::tests::create_test_settings();
+        settings.auction.rewrite_clicks = Some(true);
+
+        let out = rewrite_creative_html(
+            &settings,
+            r#"<a href="https://ad.example/p?x=1&amp;y=2">ad</a>"#,
+        );
+
+        assert!(
+            !out.contains("amp%3B"),
+            "should not sign an encoded entity as part of a parameter name: {out}"
+        );
+        for attribute in ["href", "data-tsclick"] {
+            let values = decoded_attribute_values(&out, attribute);
+            let [value] = values.as_slice() else {
+                panic!("should emit one {attribute}: {out}");
+            };
+            assert_signs_decoded_target(&settings, value, "/first-party/click");
+        }
+    }
+
+    #[test]
+    fn entity_encoded_srcset_and_style_urls_are_decoded_before_signing() {
+        let settings = crate::test_support::tests::create_test_settings();
+
+        let out = rewrite_creative_html(
+            &settings,
+            r#"<img srcset="https://ad.example/p?x=1&amp;y=2 2x"><div style="background:url(https://ad.example/p?x=1&amp;y=2)"></div>"#,
+        );
+
+        assert!(
+            !out.contains("amp%3B"),
+            "should decode entities in srcset and style attributes: {out}"
+        );
+        assert_eq!(
+            out.matches("&amp;tstoken=").count(),
+            2,
+            "should escape separators in both rewritten attributes: {out}"
+        );
+    }
+
+    #[test]
+    fn sanitizer_checks_entity_decoded_attribute_values() {
+        let out = sanitize_creative_html(
+            r#"<a href="javascript&colon;alert(1)">x</a><img src="&#106;avascript:alert(1)">"#,
+        );
+
+        assert!(
+            !out.to_ascii_lowercase().contains("alert"),
+            "should strip schemes hidden behind HTML entities: {out}"
+        );
+    }
+
     #[test]
     fn rewrites_style_block_url_variants() {
         let settings = crate::test_support::tests::create_test_settings();
@@ -4065,7 +4205,8 @@ mod tests {
                         .split('"')
                         .next()
                         .expect("should close attribute");
-                    let parsed = url::Url::parse(value).expect("should emit absolute URL");
+                    let decoded = html_escape::decode_html_entities(value);
+                    let parsed = url::Url::parse(&decoded).expect("should emit absolute URL");
                     assert_eq!(
                         parsed.origin().ascii_serialization(),
                         expected_origin,
