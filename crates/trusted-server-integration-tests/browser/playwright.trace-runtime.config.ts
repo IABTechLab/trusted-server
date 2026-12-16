@@ -36,6 +36,10 @@ export default defineConfig({
   use: {
     baseURL: url.origin,
     headless: true,
+    // Keep localhost's cookie origin on the IPv4 listener owned by Rust.
+    launchOptions: {
+      args: ['--host-resolver-rules=MAP localhost 127.0.0.1'],
+    },
     viewport: { width: 390, height: 844 },
     acceptDownloads: true,
     screenshot: 'only-on-failure',
