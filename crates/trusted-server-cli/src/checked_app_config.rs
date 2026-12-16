@@ -7,12 +7,11 @@
 //! provider-specific setting error then fails the command before deploy.
 //!
 //! `push` and `diff` name a target adapter, and [`adapter_support`] decides
-//! what they check beyond that. Only the Fastly adapter presents client
-//! certificates, so for every other adapter [`NoMtlsAppConfig`] also rejects
-//! auction providers that set `mtls`. Cloudflare and Spin run no identity
-//! providers either, so for them [`ProviderlessAppConfig`] also rejects every
-//! enabled provider. `validate` names no adapter and stays adapter-agnostic:
-//! it accepts both.
+//! what they check beyond that. [`NonFastlyAppConfig`] rejects auction
+//! client certificates and Image Optimizer routes, both supported only on
+//! Fastly. Cloudflare and Spin run no identity providers either, so for
+//! them [`ProviderlessAppConfig`] also rejects every enabled provider.
+//! Untargeted `validate` stays adapter-agnostic.
 
 use std::borrow::Cow;
 
@@ -74,8 +73,8 @@ pub(crate) enum AdapterSupport {
     /// Runs identity providers and presents auction client certificates:
     /// [`CheckedAppConfig`].
     ProvidersAndMtls,
-    /// Runs identity providers but presents no client certificates:
-    /// [`NoMtlsAppConfig`].
+    /// Runs identity providers but supports neither mTLS nor Image Optimizer:
+    /// [`NonFastlyAppConfig`].
     ProvidersOnly,
     /// Runs neither: [`ProviderlessAppConfig`].
     Neither,
@@ -83,11 +82,8 @@ pub(crate) enum AdapterSupport {
 
 /// What the named target adapter runs.
 ///
-/// Fastly runs identity providers and presents auction client certificates.
-/// Axum runs the shared identity coordinators but refuses to start with an
-/// auction provider that sets `mtls`. Cloudflare, Spin and any other adapter
-/// refuse to start with an enabled identity provider or with an `mtls`
-/// auction provider.
+/// Only Fastly supports Image Optimizer and auction client certificates.
+/// Only Fastly and Axum run identity providers.
 pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
     match adapter {
         "fastly" => AdapterSupport::ProvidersAndMtls,
@@ -96,23 +92,25 @@ pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
     }
 }
 
-/// [`CheckedAppConfig`] for a target adapter that cannot present client
-/// certificates: validation also rejects every auction provider that sets
-/// `mtls`, so `ts config push` and `diff` fail before deploying a config the
-/// adapter would refuse.
+/// [`CheckedAppConfig`] for adapters without client certificates or Image Optimizer.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct NoMtlsAppConfig(CheckedAppConfig);
+pub(crate) struct NonFastlyAppConfig(CheckedAppConfig);
 
-impl NoMtlsAppConfig {
+impl NonFastlyAppConfig {
     fn settings(&self) -> &Settings {
         self.0.settings()
     }
 }
 
-impl Validate for NoMtlsAppConfig {
+impl Validate for NonFastlyAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = self.0.validate().err().unwrap_or_default();
+        if let Err(report) = self.settings().proxy.reject_image_optimizer("target") {
+            let mut error = ValidationError::new("trusted_server_adapter_image_optimizer");
+            error.message = Some(Cow::Owned(report.current_context().to_string()));
+            errors.add("asset_routes", error);
+        }
         // A plan that fails to compile is already reported by the core checks.
         if let Ok(plan) = compile_auction_plan(self.settings())
             && let Err(report) = reject_auction_mtls(&plan, "target")
@@ -129,18 +127,18 @@ impl Validate for NoMtlsAppConfig {
     }
 }
 
-impl AppConfigMeta for NoMtlsAppConfig {
+impl AppConfigMeta for NonFastlyAppConfig {
     fn secret_fields() -> Vec<SecretField> {
         CheckedAppConfig::secret_fields()
     }
 }
 
-/// [`NoMtlsAppConfig`] for a target adapter that also runs no identity
+/// [`NonFastlyAppConfig`] for a target adapter that also runs no identity
 /// providers: validation also rejects every enabled provider, so `ts config
 /// push` and `diff` fail before deploying a config the adapter would refuse.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct ProviderlessAppConfig(NoMtlsAppConfig);
+pub(crate) struct ProviderlessAppConfig(NonFastlyAppConfig);
 
 impl Validate for ProviderlessAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
@@ -160,7 +158,7 @@ impl Validate for ProviderlessAppConfig {
 
 impl AppConfigMeta for ProviderlessAppConfig {
     fn secret_fields() -> Vec<SecretField> {
-        NoMtlsAppConfig::secret_fields()
+        NonFastlyAppConfig::secret_fields()
     }
 }
 
@@ -275,18 +273,17 @@ mod tests {
     fn target_errors(adapter: &str, config: &str) -> Option<ValidationErrors> {
         match adapter_support(adapter) {
             AdapterSupport::ProvidersAndMtls => validate_as::<CheckedAppConfig>(config),
-            AdapterSupport::ProvidersOnly => validate_as::<NoMtlsAppConfig>(config),
+            AdapterSupport::ProvidersOnly => validate_as::<NonFastlyAppConfig>(config),
             AdapterSupport::Neither => validate_as::<ProviderlessAppConfig>(config),
         }
     }
 
-    fn validate_as<T: Validate + serde::de::DeserializeOwned>(
+    fn validate_as<T: Validate + AppConfigMeta + serde::de::DeserializeOwned>(
         config: &str,
     ) -> Option<ValidationErrors> {
-        toml::from_str::<T>(config)
-            .expect("should parse app config")
-            .validate()
-            .err()
+        let typed = toml::from_str::<T>(config).expect("should parse app config");
+        // Push and diff validate references, not the secret values resolved at startup.
+        edgezero_core::app_config::validate_excluding_secrets(&typed).err()
     }
 
     /// The first validation message under `field`, when there is one.
@@ -311,6 +308,64 @@ mod tests {
                 adapter_support(adapter),
                 expected,
                 "should map the {adapter} adapter"
+            );
+        }
+    }
+
+    #[test]
+    fn only_fastly_targets_accept_enabled_image_optimizer_routes() {
+        let config_with = |enabled: &str| {
+            format!(
+                r#"
+                [[handlers]]
+                path = "^/_ts/admin"
+                username = "admin"
+                password = "handler_password"
+
+                [publisher]
+                domain = "publisher.example.com"
+                cookie_domain = ".publisher.example.com"
+                origin_url = "https://origin.publisher.example.com"
+                proxy_secret = "publisher_proxy_secret"
+
+                [ec]
+                passphrase = "ec_passphrase"
+
+                [[proxy.asset_routes]]
+                prefix = "/photos/"
+                origin_url = "https://assets.example.com"
+                [proxy.asset_routes.image_optimizer]
+                {enabled}
+                region = "us_east"
+                profile_set = "photos"
+                [image_optimizer.profile_sets.photos]
+                default_profile = "default"
+                [image_optimizer.profile_sets.photos.profiles]
+                default = "width=640"
+                "#
+            )
+        };
+        let config = config_with("");
+        let disabled = config_with("enabled = false");
+        assert!(
+            target_errors("fastly", &config).is_none(),
+            "Fastly should accept Image Optimizer"
+        );
+        assert!(
+            validate_as::<CheckedAppConfig>(&config).is_none(),
+            "untargeted validation should accept the config"
+        );
+        for adapter in ["axum", "cloudflare", "spin"] {
+            let errors = target_errors(adapter, &config);
+            let message = field_message(errors.as_ref(), "asset_routes")
+                .expect("should reject Image Optimizer, enabled by default");
+            assert!(
+                message.contains("/photos/") && message.contains("image_optimizer"),
+                "{adapter} should name the unsupported route: {message}"
+            );
+            assert!(
+                target_errors(adapter, &disabled).is_none(),
+                "{adapter} should accept disabled Image Optimizer"
             );
         }
     }

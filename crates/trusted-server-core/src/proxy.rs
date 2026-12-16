@@ -33,7 +33,7 @@ use crate::constants::{
 use crate::creative::{CreativeCssProcessor, CreativeHtmlProcessor, first_party_url};
 use crate::ec::{EcContext, log_id};
 use crate::edge_cookie::get_ec_id;
-use crate::error::TrustedServerError;
+use crate::error::{TrustedServerError, http_error};
 use crate::outbound::{
     BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, OutboundRequestSource,
     REDIRECT_CHAIN_DEADLINE, STREAMED_TIMEOUT, buffered, outbound_error, outbound_request,
@@ -168,7 +168,7 @@ pub const ASSET_NO_STORE_PRIVATE_CACHE_CONTROL: &str = NO_STORE_PRIVATE_CACHE_CO
 
 /// Cache policy metadata emitted by the asset proxy handler.
 ///
-/// The Fastly router finalizes standard response headers after the asset handler
+/// Each adapter finalizes standard response headers after the asset handler
 /// returns. This typed policy lets the router reapply protected cache directives
 /// without depending on an exact header string set by the handler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,8 +181,7 @@ pub enum AssetProxyCachePolicy {
     ///
     /// The adapter must call [`Self::apply_after_route_finalization`] after
     /// standard response and privacy finalization, passing its runtime
-    /// [`EdgeCacheHeader`]. Asset rehosting is Fastly-only today; a future
-    /// adapter must preserve this finalization step to emit its edge directive.
+    /// [`EdgeCacheHeader`] to emit its edge directive.
     Normalized(CachePolicy),
 }
 
@@ -1438,6 +1437,28 @@ async fn preflight_s3_origin_for_image_optimizer(
     response.apply_no_store_private_policy();
 
     Ok(Some(response))
+}
+
+/// Dispatch a matched asset route without buffering or publisher finalization.
+///
+/// The adapter applies the attached [`AssetProxyCachePolicy`] after standard
+/// response headers, including on a locally generated proxy error.
+pub async fn dispatch_asset_fallback(
+    settings: &Settings,
+    services: &RuntimeServices,
+    req: Request<EdgeBody>,
+    route: &ProxyAssetRoute,
+) -> Response<EdgeBody> {
+    let (mut response, policy) =
+        match handle_asset_proxy_request(settings, services, req, route).await {
+            Ok(asset) => {
+                let policy = asset.cache_policy();
+                (asset.into_response(), policy)
+            }
+            Err(report) => (http_error(&report), AssetProxyCachePolicy::NoStorePrivate),
+        };
+    response.extensions_mut().insert(policy);
+    response
 }
 
 /// Proxy a configured first-party asset path to its matched asset origin.

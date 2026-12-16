@@ -9,7 +9,7 @@ use edgezero_cli::args::{
 use trusted_server_core::constants::TS_GIT_VERSION;
 
 use crate::checked_app_config::{
-    AdapterSupport, CheckedAppConfig, NoMtlsAppConfig, ProviderlessAppConfig, adapter_support,
+    AdapterSupport, CheckedAppConfig, NonFastlyAppConfig, ProviderlessAppConfig, adapter_support,
 };
 use crate::commands::audit::{AuditArgs, run_audit};
 use crate::commands::config::ad_templates::{AdTemplatesCommand, run_ad_templates};
@@ -178,7 +178,7 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
                     edgezero_cli::run_config_diff_typed::<CheckedAppConfig>(&args)
                 }
                 AdapterSupport::ProvidersOnly => {
-                    edgezero_cli::run_config_diff_typed::<NoMtlsAppConfig>(&args)
+                    edgezero_cli::run_config_diff_typed::<NonFastlyAppConfig>(&args)
                 }
                 AdapterSupport::Neither => {
                     edgezero_cli::run_config_diff_typed::<ProviderlessAppConfig>(&args)
@@ -199,7 +199,7 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
                 edgezero_cli::run_config_push_typed::<CheckedAppConfig>(&args)
             }
             AdapterSupport::ProvidersOnly => {
-                edgezero_cli::run_config_push_typed::<NoMtlsAppConfig>(&args)
+                edgezero_cli::run_config_push_typed::<NonFastlyAppConfig>(&args)
             }
             AdapterSupport::Neither => {
                 edgezero_cli::run_config_push_typed::<ProviderlessAppConfig>(&args)

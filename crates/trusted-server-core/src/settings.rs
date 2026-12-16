@@ -2874,6 +2874,27 @@ impl Proxy {
         Ok(())
     }
 
+    /// Reject enabled Image Optimizer routes on adapters without Fastly Image Optimizer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error naming the unsupported route prefix.
+    pub fn reject_image_optimizer(&self, adapter: &str) -> Result<(), Report<TrustedServerError>> {
+        if let Some(route) = self
+            .asset_routes
+            .iter()
+            .find(|route| route.image_optimizer_enabled())
+        {
+            return Err(Report::new(TrustedServerError::Configuration {
+                message: format!(
+                    "proxy.asset_routes prefix `{}` enables image_optimizer, but the {adapter} adapter does not support it (Fastly only)",
+                    route.prefix
+                ),
+            }));
+        }
+        Ok(())
+    }
+
     /// Return the immutable identity policy prepared for this configuration.
     ///
     /// Call [`Self::prepare_runtime`] after any programmatic endpoint changes.
@@ -4478,6 +4499,20 @@ impl Settings {
         path: &str,
     ) -> Result<Option<CachePolicy>, Report<TrustedServerError>> {
         self.cache.asset_policy_for_path(path)
+    }
+
+    /// Match an asset fallback only for the two supported read methods.
+    #[must_use]
+    pub fn asset_route_for_request(
+        &self,
+        method: &http::Method,
+        path: &str,
+    ) -> Option<&ProxyAssetRoute> {
+        if matches!(*method, http::Method::GET | http::Method::HEAD) {
+            self.asset_route_for_path(path)
+        } else {
+            None
+        }
     }
 
     /// Resolve the longest matching asset route for the request path.

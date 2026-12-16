@@ -72,7 +72,11 @@ use trusted_server_core::test_support::scripted_client::{
 /// `Settings::ADMIN_ENDPOINTS` and the default config, so the canonical
 /// `/_ts/admin/keys/*` routes are auth-gated exactly as in production.
 fn test_settings() -> Settings {
-    Settings::from_toml(
+    test_settings_with("")
+}
+
+fn test_settings_with(extra: &str) -> Settings {
+    Settings::from_toml(&format!(
         r#"
             [[handlers]]
             path = "^/_ts/admin"
@@ -90,8 +94,9 @@ fn test_settings() -> Settings {
 
             [auction]
             enabled = true
+            {extra}
         "#,
-    )
+    ))
     .expect("should parse parity test settings")
 }
 
@@ -1442,6 +1447,318 @@ async fn send_raw(address: SocketAddr, request: &str) -> String {
     String::from_utf8_lossy(&response).into_owned()
 }
 
+fn routers_with_services(
+    settings: Settings,
+    services: trusted_server_core::platform::RuntimeServices,
+) -> Vec<(&'static str, RouterService)> {
+    vec![
+        (
+            "Axum",
+            AxumApp::routes_with_settings_and_services(settings.clone(), services.clone())
+                .expect("should build Axum routes"),
+        ),
+        (
+            "Cloudflare",
+            CloudflareApp::routes_with_settings_and_services(settings.clone(), services.clone())
+                .expect("should build Cloudflare routes"),
+        ),
+        (
+            "Spin",
+            SpinApp::routes_with_settings_and_services(settings, services)
+                .expect("should build Spin routes"),
+        ),
+    ]
+}
+
+mod asset_routes {
+    use super::*;
+    use edgezero_core::body::Body;
+    use edgezero_core::outbound::OutboundCachePolicy;
+    use http::{Method, StatusCode};
+    use trusted_server_core::test_support::s3_sigv4_authorization;
+
+    const ROUTES: &str = r#"
+        [integrations.js_asset_proxy]
+        enabled = true
+        [[integrations.js_asset_proxy.assets]]
+        path = "/assets/vendor.js"
+        origin_url = "https://vendor.example.com/script.js"
+
+        [[proxy.asset_routes]]
+        prefix = "/"
+        origin_url = "https://assets.example.com"
+        [proxy.asset_routes.image_optimizer]
+        enabled = false
+        region = "us_east"
+        profile_set = "unused"
+
+        [[proxy.asset_routes]]
+        prefix = "/private/"
+        origin_url = "https://bucket.example.com:8443"
+        path_pattern = "^/private/(.*)$"
+        target_path = "/objects/$1"
+
+        [proxy.asset_routes.auth]
+        type = "s3_sigv4"
+        region = "us-east-1"
+        access_key_id = "example-id"
+        secret_access_key = "example-secret"
+        origin_query = "strip"
+
+        [[cache.asset_rules]]
+        id = "scripts"
+        enabled = true
+        path_globs = ["/assets/**/*.js"]
+        fingerprint_style = "hex"
+        visibility = "public"
+        browser_ttl_seconds = 300
+        edge_ttl_seconds = 600
+        immutable = true
+    "#;
+
+    fn routers(
+        client: &ScriptedHttpClient,
+        clock: &TestClock,
+    ) -> Vec<(&'static str, RouterService)> {
+        routers_with_services(
+            test_settings_with(ROUTES),
+            nextjs_auction::services_with_outbound_client(client, clock),
+        )
+    }
+
+    async fn send(
+        router: &RouterService,
+        method: Method,
+        path: &str,
+    ) -> edgezero_core::http::Response {
+        let req = request_builder()
+            .method(method)
+            .uri(format!("https://test-publisher.example.com{path}"))
+            .header("host", "test-publisher.example.com")
+            .header("accept-encoding", "br, gzip")
+            .body(Body::empty())
+            .expect("should build asset request");
+        router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("should dispatch request")
+    }
+
+    #[tokio::test]
+    async fn streams_plain_assets_and_finalizes_cache_headers() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        for (adapter, router) in routers(&client, &clock) {
+            let polls = Arc::new(AtomicUsize::new(0));
+            client.respond_to(
+                Method::GET,
+                "https://assets.example.com/assets/app.0123abcd.js?v=1",
+                ScriptedReply::status(StatusCode::OK)
+                    .header("set-cookie", "origin=1")
+                    .header("clear-site-data", "\"*\"")
+                    .header("strict-transport-security", "max-age=1")
+                    .header("cache-control", "no-store")
+                    .chunks(vec!["first".into(), "second".into()])
+                    .counting_body_polls(&polls),
+            );
+            let response = send(&router, Method::GET, "/assets/app.0123abcd.js?v=1").await;
+            assert_eq!(response.status(), 200, "{adapter} should proxy the asset");
+            assert!(
+                response.body().is_stream(),
+                "{adapter} should retain the stream"
+            );
+            assert_eq!(
+                polls.load(Ordering::SeqCst),
+                0,
+                "{adapter} should not read ahead"
+            );
+            let sent = client.requests();
+            let origin = sent.last().expect("should send an asset request");
+            assert_eq!(
+                origin.headers.contains_key("accept-encoding"),
+                adapter != "Cloudflare",
+                "{adapter} should forward only the client's encoding preference"
+            );
+            let headers = response.headers();
+            for name in ["set-cookie", "clear-site-data", "strict-transport-security"] {
+                assert!(!headers.contains_key(name), "{adapter} should strip {name}");
+            }
+            if adapter == "Cloudflare" {
+                assert_eq!(headers["cloudflare-cdn-cache-control"], "max-age=600");
+                assert_eq!(headers["cache-control"], "public, max-age=300, immutable");
+            } else {
+                assert_eq!(
+                    headers["cache-control"],
+                    "public, max-age=300, s-maxage=600, immutable"
+                );
+            }
+            let bytes = response
+                .into_body()
+                .into_bytes_bounded(32)
+                .await
+                .expect("should read stream");
+            assert_eq!(
+                bytes, "firstsecond",
+                "{adapter} should preserve both chunks"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn signs_the_final_origin_request_and_bypasses_cache_for_head() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        for (adapter, router) in routers(&client, &clock) {
+            for method in [Method::GET, Method::HEAD] {
+                let before = client.requests().len();
+                client.respond_to(
+                    method.clone(),
+                    "https://bucket.example.com:8443/objects/a%20b.jpg",
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("content-length", "3")
+                        .header("cache-control", "private")
+                        .body("raw"),
+                );
+                let response = send(&router, method.clone(), "/private/a%20b.jpg?drop=1").await;
+                assert_eq!(
+                    response.status(),
+                    200,
+                    "{adapter} should use the longer prefix"
+                );
+                assert_eq!(response.headers()["content-length"], "3");
+                assert_eq!(response.headers()["cache-control"], "private");
+                let requests = client.requests();
+                assert_eq!(requests.len(), before + 1, "{adapter} should not preflight");
+                let req = &requests[before];
+                assert_eq!(req.method, method);
+                assert_eq!(req.host_authority, "bucket.example.com:8443");
+                assert_eq!(
+                    req.uri
+                        .path_and_query()
+                        .expect("should have a path")
+                        .as_str(),
+                    "/objects/a%20b.jpg"
+                );
+                let expected = s3_sigv4_authorization(
+                    &method,
+                    &req.host_authority,
+                    req.uri.path(),
+                    req.headers["x-amz-date"]
+                        .to_str()
+                        .expect("should have a signing date"),
+                    "us-east-1",
+                    "example-id",
+                    "example-secret",
+                )
+                .expect("should recompute the signature");
+                assert_eq!(
+                    req.headers["authorization"], expected,
+                    "{adapter} should sign the sent request"
+                );
+                let bytes = response
+                    .into_body()
+                    .into_bytes_bounded(3)
+                    .await
+                    .expect("should read body");
+                if method == Method::HEAD {
+                    assert_eq!(req.cache_policy, OutboundCachePolicy::Bypass);
+                    assert!(bytes.is_empty(), "{adapter} HEAD should have no body");
+                } else {
+                    assert_eq!(req.cache_policy, OutboundCachePolicy::PlatformDefault);
+                    assert_eq!(bytes, "raw");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn catch_all_respects_local_routes_and_non_asset_methods() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        for (adapter, router) in routers(&client, &clock) {
+            let before = client.requests().len();
+            let js = send(&router, Method::GET, "/static/tsjs=tsjs-unified.js").await;
+            assert_eq!(js.status(), 200, "{adapter} should serve local JS");
+            assert_eq!(
+                client.requests().len(),
+                before,
+                "{adapter} should not proxy local JS"
+            );
+            client.respond_to(
+                Method::GET,
+                "https://vendor.example.com/script.js",
+                ScriptedReply::status(StatusCode::OK).body("vendor"),
+            );
+            let vendor = send(&router, Method::GET, "/assets/vendor.js").await;
+            assert_eq!(
+                vendor.status(),
+                200,
+                "{adapter} should prefer the integration route"
+            );
+            client.respond_to(
+                Method::POST,
+                "https://origin.test-publisher.example.com/assets/upload",
+                ScriptedReply::status(StatusCode::NO_CONTENT),
+            );
+            let post = send(&router, Method::POST, "/assets/upload").await;
+            assert_eq!(
+                post.status(),
+                204,
+                "{adapter} should send POST to the publisher"
+            );
+            client.respond_to(
+                Method::GET,
+                "https://assets.example.com/assets/unavailable",
+                ScriptedReply::error(EdgeError::bad_gateway("example transport failure")),
+            );
+            let failure = send(&router, Method::GET, "/assets/unavailable").await;
+            assert_eq!(
+                failure.status(),
+                502,
+                "{adapter} should handle asset errors locally"
+            );
+            assert_eq!(failure.headers()["cache-control"], "no-store, private");
+        }
+    }
+
+    #[test]
+    fn startup_rejects_enabled_image_optimizer_by_prefix() {
+        let settings = test_settings_with(
+            r#"
+            [[proxy.asset_routes]]
+            prefix = "/photos/"
+            origin_url = "https://assets.example.com"
+            [proxy.asset_routes.image_optimizer]
+            region = "us_east"
+            profile_set = "photos"
+            [image_optimizer.profile_sets.photos]
+            default_profile = "default"
+            [image_optimizer.profile_sets.photos.profiles]
+            default = "width=640"
+        "#,
+        );
+        for (adapter, result) in [
+            ("Axum", AxumApp::routes_with_settings(settings.clone())),
+            (
+                "Cloudflare",
+                CloudflareApp::routes_with_settings(settings.clone()),
+            ),
+            ("Spin", SpinApp::routes_with_settings(settings)),
+        ] {
+            let error = result
+                .err()
+                .expect("should reject Image Optimizer")
+                .current_context()
+                .to_string();
+            assert!(
+                error.contains("/photos/") && error.contains("image_optimizer"),
+                "{adapter} should identify the unsupported route: {error}"
+            );
+        }
+    }
+}
+
 /// A known non-regulated location permits the fixture's server-side auction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_buffers_nextjs_auction_output() {
@@ -2079,32 +2396,6 @@ mod trace_parity {
             })
             .build();
         (routers_with_services(settings, services), script)
-    }
-
-    fn routers_with_services(
-        settings: Settings,
-        services: RuntimeServices,
-    ) -> Vec<(&'static str, RouterService)> {
-        vec![
-            (
-                "Axum",
-                AxumApp::routes_with_settings_and_services(settings.clone(), services.clone())
-                    .expect("should build Axum trace routes"),
-            ),
-            (
-                "Cloudflare",
-                CloudflareApp::routes_with_settings_and_services(
-                    settings.clone(),
-                    services.clone(),
-                )
-                .expect("should build Cloudflare trace routes"),
-            ),
-            (
-                "Spin",
-                SpinApp::routes_with_settings_and_services(settings, services)
-                    .expect("should build Spin trace routes"),
-            ),
-        ]
     }
 
     #[tokio::test]

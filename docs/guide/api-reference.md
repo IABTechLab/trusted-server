@@ -72,7 +72,7 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/verify-signature`                    | `POST`                                                     | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/{*rest}`                             | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | template       | `publisher_fallback`                         | publisher fallback    | publisher fallback    | publisher fallback    | publisher fallback    |
 | normal  | `/`                                    | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `publisher_fallback`                         | publisher fallback    | publisher fallback    | publisher fallback    | publisher fallback    |
-| normal  | `<proxy.asset_routes[].prefix>{*rest}` | `GET`, `HEAD`                                              | config derived | `settings.proxy.asset_routes[]`              | real                  | —                     | —                     | —                     |
+| normal  | `<proxy.asset_routes[].prefix>{*rest}` | `GET`, `HEAD`                                              | config derived | `settings.proxy.asset_routes[]`              | real                  | real                  | real                  | real                  |
 | startup | `/health`                              | `GET`, `HEAD`                                              | literal        | `startup_error`                              | real (`200`)          | real (`200`)          | real (`200`)          | real (`200`)          |
 | startup | `/ready`                               | `GET`, `HEAD`                                              | literal        | `startup_error`                              | unavailable (`503`)   | unavailable (`503`)   | unavailable (`503`)   | unavailable (`503`)   |
 | startup | `/{*rest}`                             | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | template       | `startup_error`                              | startup error (`503`) | startup error (`503`) | startup error (`503`) | startup error (`503`) |
@@ -1275,14 +1275,17 @@ https://edge.example.com/_ts/debug/ja4`.
 
 ### GET or HEAD `<proxy.asset_routes[].prefix>{path}`
 
-**Contract:** Fastly-only and registered once for each
-`[[proxy.asset_routes]]` entry. Auth: optional S3 SigV4 origin credentials,
+**Contract:** All four adapters match the longest configured
+`[[proxy.asset_routes]]` prefix after built-in and integration routes and
+before publisher fallback. Image Optimizer is Fastly-only.
+Auth: optional S3 SigV4 origin credentials,
 which authenticate Trusted Server to the origin rather than the caller.
 Request body: not applicable. The route maps the remainder of the path and the
 configured query policy to the selected origin, preserves range and conditional
-request semantics, and returns the origin status/body after stripping unsafe
-response headers. Cache behavior follows the route's normalized cache policy;
-credentialed or otherwise private responses are forced `private, no-store`.
+request semantics, and streams the origin body after stripping unsafe
+response headers. `HEAD` returns headers only. Origin cache headers apply
+unless overridden by a matching [asset cache rule](/guide/configuration#cache-asset-rules)
+or response privacy policy. S3 signing alone does not make a response private.
 No dedicated CORS grant or rate limiter is installed. Example: if the prefix is
 `/assets/`, request `curl -I https://edge.example.com/assets/logo.svg`.
 

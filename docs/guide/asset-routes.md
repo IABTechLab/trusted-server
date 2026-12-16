@@ -4,9 +4,11 @@ Asset routes proxy selected first-party paths to an alternate asset origin. They
 
 Asset routes are separate from signed `/first-party/proxy` URLs. They match configured path prefixes directly, do not require `tstoken`, and are intended for publisher-owned asset paths such as images and static files.
 
+Fastly, Axum, Cloudflare, and Spin all support plain routes and private S3 origins. **Image Optimizer is Fastly-only.** For other targets, `ts config push`, `ts config diff`, and adapter startup reject a route with Image Optimizer enabled and name its prefix. A route-level `image_optimizer` table enables it by default; omit the table or set `enabled = false` to serve raw assets.
+
 ## Request flow
 
-For a matching `GET` or `HEAD` request, Trusted Server runs this sequence:
+Built-in routes, dynamic Trusted Server JavaScript, and integration routes take precedence. Before falling back to the publisher, Trusted Server checks `GET` and `HEAD` requests in this order:
 
 1. Match the longest configured `proxy.asset_routes` prefix.
 2. Optionally rewrite the request path with `path_pattern` and `target_path`.
@@ -15,7 +17,11 @@ For a matching `GET` or `HEAD` request, Trusted Server runs this sequence:
 5. For S3-authenticated requests with Image Optimizer enabled, preflight the original object with an uncached signed `HEAD` before invoking IO.
 6. Add origin authentication headers when the route configures auth.
 7. Send the request to the resolved backend origin, with the Image Optimizer options when enabled.
-8. Return the origin status, body, and safe headers.
+8. Return the origin status and safe headers, stripping `Set-Cookie`, `Strict-Transport-Security`, and `Clear-Site-Data`. Stream the body without publisher processing. A `HEAD`, `204`, or `304` has no body.
+
+Cloudflare Workers replace the client's `Accept-Encoding` header. For raw assets the Cloudflare adapter requests `identity` from the origin rather than asking for a compression format the client might not support. Stored objects with a fixed content encoding still pass through unchanged.
+
+Matching `cache.asset_rules` can override the origin's cache headers on successful responses and `304`. Fastly uses `Surrogate-Control` for the edge TTL, Cloudflare uses `Cloudflare-CDN-Cache-Control`, and Axum and Spin use `s-maxage` in `Cache-Control`.
 
 On Fastly, the signed preflight bypasses the readthrough cache so the cache cannot change its method after signing. A successful or `304` preflight allows the final IO request to use its normal caching path. Even when the optimized image is already cached, each qualifying request first waits for an uncached origin `HEAD`. Account for that S3 request volume, cost, and latency. Origin throttling or unavailability can prevent a cached derivative from being served.
 
@@ -23,7 +29,7 @@ An unsuccessful preflight does not invoke IO. For a `HEAD` client, Trusted Serve
 
 Requests without effective IO do not preflight. Signed raw `HEAD` requests also bypass the readthrough cache, including SVG/SVGZ, debug-bypassed requests, and routes with absent or disabled IO. Raw `GET` requests retain normal readthrough caching.
 
-The origin query policy runs before S3 signing, so the signature covers the exact URL sent to S3. Image Optimizer options stay separate from the origin URL. They go on the final `GET` or `HEAD` as EdgeZero Image Optimizer options, never on the S3 preflight `HEAD`. EdgeZero's Fastly client applies them; the Axum, Cloudflare, and Spin clients reject them before sending.
+The origin query policy runs before S3 signing, so the signature covers the exact URL sent to S3. Image Optimizer options stay separate from the origin URL. They go on the final `GET` or `HEAD` as EdgeZero Image Optimizer options, never on the S3 preflight `HEAD`. EdgeZero's Fastly client applies them.
 
 ## Basic route
 
@@ -79,12 +85,12 @@ secret_access_key = "s3_secret_access_key"
 ### S3 requirements
 
 - `origin_url` must be the real S3 host that AWS validates in the SigV4 canonical request.
-- Use `https` origins for authenticated routes. `http` origins are accepted by the generic asset route validator, but they would send SigV4 headers in clear text.
+- S3-authenticated routes require an `https` origin.
 - S3 support is for `GET` and `HEAD` asset reads.
 - Signing uses header-based AWS SigV4, not presigned URLs.
 - The signer uses `x-amz-content-sha256: UNSIGNED-PAYLOAD`.
 - Credential references resolve from the logical `trusted_server_secrets` store while runtime settings are built. Signing performs no request-time secret-store reads.
-- Successful authenticated S3 responses preserve the origin `Cache-Control`; configure object cache headers intentionally.
+- Unless a cache rule overrides it, successful authenticated S3 responses preserve the origin `Cache-Control`; configure object cache headers intentionally.
 - Existing client `Authorization` and `x-amz-*` signing headers are replaced before signing.
 
 ### Secret store values
@@ -97,7 +103,7 @@ Credential fields contain secret key references:
 | `secret_access_key` | `secret_access_key` | AWS secret access key                |
 | `session_token`     | unset               | Optional AWS temporary session token |
 
-Place those values in the logical `trusted_server_secrets` store. Adapter configuration maps that logical ID to an environment-specific physical store such as Fastly `ts_secrets`. The legacy `secret_store` field is accepted for one migration release but ignored and omitted from newly pushed config.
+Place those values in the logical `trusted_server_secrets` store. Adapter configuration maps that logical ID to an environment-specific physical store such as Fastly `ts_secrets`. On Spin, declare each credential reference as an encoded secret variable and bind it to the component, following the examples in `crates/trusted-server-adapter-spin/spin.toml`. The legacy `secret_store` field is accepted for one migration release but ignored and omitted from newly pushed config.
 
 ## Origin query policy
 
