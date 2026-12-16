@@ -2623,7 +2623,17 @@ fn parse_planned_prebid_bid(
         .and_then(Json::as_f64)
         .filter(|price| price.is_finite() && *price >= 0.0)
         .ok_or(BidRejectionReason::InvalidBid)?;
-    let creative = bid.get("adm").and_then(Json::as_str).map(String::from);
+    // Only an absent creative may use the raw PBS Cache copy. Do not
+    // turn malformed, supplied markup into a cache-only bid.
+    let creative = bid
+        .get("adm")
+        .map(|value| {
+            value
+                .as_str()
+                .map(String::from)
+                .ok_or(BidRejectionReason::InvalidBid)
+        })
+        .transpose()?;
     let cache_entry = bid
         .get("ext")
         .and_then(|ext| ext.get("prebid"))
@@ -2641,17 +2651,31 @@ fn parse_planned_prebid_bid(
                 .map_err(|error| log::debug!("PBS cache URL parse failed: {error}"))
                 .ok()
         })
+        // The page bridge reconstructs https://<host><path>?uuid=<id>.
+        .filter(|url| {
+            let mut query = url.query_pairs();
+            let supported_query = match query.next() {
+                None => true,
+                Some((key, value)) => {
+                    key == "uuid"
+                        && cache_id.as_deref() == Some(value.as_ref())
+                        && query.next().is_none()
+                }
+            };
+            supported_query
+                && url.scheme() == "https"
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
         .map(|url| {
-            let host = url.host_str().map(String::from);
-            let path = url.path().to_string();
-            let path = (!path.is_empty() && path != "/").then_some(path);
-            (host, path)
+            let host = url[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
+            let path = (url.path() != "/").then(|| url.path().to_owned());
+            (Some(host), path)
         })
         .unwrap_or((None, None));
-    if cache_id.is_some() && cache_host.is_none() {
-        log::warn!(
-            "PBS bid has cache UUID but cache URL could not be parsed — creative will fail to render for slot '{slot_id}'"
-        );
+    if cache_id.is_some() && cache_path.is_none() {
+        log::debug!("PBS cache URL is not usable by the page bridge for slot '{slot_id}'");
     }
 
     Ok(AuctionBid {

@@ -11,7 +11,7 @@ use serde::Serialize;
 use uuid::Uuid;
 use web_time::Instant;
 
-use crate::auction::orchestrator::OrchestrationResult;
+use crate::auction::orchestrator::{DeliveryPath, OrchestrationResult};
 use crate::auction::types::{AuctionRequest, AuctionResponse, Bid, BidStatus, MediaType};
 use crate::ec::EcContext;
 use crate::error::TrustedServerError;
@@ -749,38 +749,52 @@ fn push_bid_rows(
     delivered_winner_slots: Option<&HashSet<String>>,
 ) {
     let mut matched_wins = HashSet::new();
-    // Local ranking clones the selected bid, so its winner has an exact provider
-    // match. Mediation may rewrite the ID or price; only those slots fall back to
-    // the looser provider association.
+    // A rejected bid can share the fallback's seat, IDs and price. Local
+    // winners are verbatim clones, so match the entire bid. Only mediation
+    // may rewrite fields and require the looser provider association.
+    let path = match observation.auction_source {
+        AuctionSource::AuctionApi => DeliveryPath::Auction,
+        AuctionSource::InitialNavigation | AuctionSource::SpaNavigation => DeliveryPath::Page,
+    };
+    let mediated = result
+        .mediator_response
+        .as_ref()
+        .is_some_and(|response| response.status == BidStatus::Success);
+    let eligible = |bid: &Bid| path.mediator_candidate(bid);
     let exact_winner_slots = result
-        .winning_bids
+        .provider_responses
         .iter()
-        .filter(|(_, winning)| {
-            result
-                .provider_responses
-                .iter()
-                .flat_map(|response| &response.bids)
-                .any(|bid| is_exact_winning_bid(bid, winning))
+        .filter(|response| mediated && response.status == BidStatus::Success)
+        .flat_map(|response| &response.bids)
+        .filter(|bid| {
+            eligible(bid)
+                && result
+                    .winning_bids
+                    .get(&bid.slot_id)
+                    .is_some_and(|winning| is_exact_winning_bid(bid, winning))
         })
-        .map(|(slot_id, _)| slot_id.as_str())
+        .map(|bid| bid.slot_id.as_str())
         .collect::<HashSet<_>>();
 
     for response in &result.provider_responses {
         for bid in &response.bids {
-            let matched_slot = result
-                .winning_bids
-                .iter()
-                .find(|(slot_id, winning)| {
-                    delivered_winner_slots.is_none_or(|slots| slots.contains(*slot_id))
-                        && !matched_wins.contains(*slot_id)
-                        && bid_matches_winning_bid(bid, winning)
-                        && (is_exact_winning_bid(bid, winning)
-                            || !exact_winner_slots.contains(slot_id.as_str()))
-                })
-                .map(|(slot_id, winning)| (slot_id.clone(), winning));
-            let (is_win, price) = if let Some((slot_id, winning)) = matched_slot {
-                matched_wins.insert(slot_id);
-                (1, bid.price.or(winning.price))
+            let slot = &bid.slot_id;
+            let winner = result.winning_bids.get(slot).filter(|winning| {
+                response.status == BidStatus::Success
+                    && delivered_winner_slots.is_none_or(|slots| slots.contains(slot))
+                    && !matched_wins.contains(slot)
+                    && if mediated {
+                        eligible(bid)
+                            && bid_matches_winning_bid(bid, winning)
+                            && (!exact_winner_slots.contains(slot.as_str())
+                                || is_exact_winning_bid(bid, winning))
+                    } else {
+                        bid == *winning
+                    }
+            });
+            let (is_win, price) = if let Some(winning) = winner {
+                matched_wins.insert(slot.clone());
+                (1, winning.price)
             } else {
                 (0, bid.price)
             };
@@ -1112,7 +1126,7 @@ mod tests {
             slot_id: slot_id.to_owned(),
             price,
             currency: "USD".to_owned(),
-            creative: None,
+            creative: Some("<div>ad</div>".to_owned()),
             adomain: Some(vec!["advertiser.example".to_owned()]),
             bidder: bidder.to_owned(),
             returned_seat: None,
@@ -1665,9 +1679,54 @@ mod tests {
     }
 
     #[test]
+    fn mediated_win_cannot_credit_a_bid_excluded_before_mediation() {
+        let request = test_request("mediated");
+        let mut unsupported = bid("slot-1", "shared", None, Some(5.0));
+        unsupported.creative = None;
+        let eligible = bid("slot-1", "shared", None, Some(3.0));
+        let mut winner = eligible.clone();
+        winner.bid_id = Some("mediator-id".to_owned());
+        let result = OrchestrationResult {
+            provider_responses: vec![
+                AuctionResponse::success("first", vec![unsupported], 1),
+                AuctionResponse::success("second", vec![eligible], 1),
+            ],
+            mediator_response: Some(AuctionResponse::success(
+                "mediator",
+                vec![winner.clone()],
+                2,
+            )),
+            winning_bids: HashMap::from([("slot-1".to_owned(), winner)]),
+            total_time_ms: 3,
+            metadata: HashMap::new(),
+        };
+        let events = build_auction_events(
+            AuctionObservationContext::for_test(AuctionSource::AuctionApi, "/auction", 1),
+            AuctionTerminalOutcome::Completed {
+                request: &request,
+                result: &result,
+                delivered_winner_slots: None,
+            },
+        );
+        let bids = events
+            .rows()
+            .iter()
+            .filter(|row| row.event_kind == "bid")
+            .map(|row| (row.provider.as_deref(), row.price_cpm, row.is_win))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bids,
+            [
+                (Some("first"), Some(5.0), Some(0)),
+                (Some("second"), Some(3.0), Some(1))
+            ]
+        );
+    }
+
+    #[test]
     fn mediated_win_marks_original_bid_once() {
         let request = test_request("req");
-        let mut original_bid = bid("slot-1", "example-bidder", Some("ad-1"), None);
+        let mut original_bid = bid("slot-1", "example-bidder", Some("ad-1"), Some(3.0));
         original_bid.bid_id = Some("original-bid".to_owned());
         let provider_success = AuctionResponse::success("prebid", vec![original_bid], 42);
         let mut mediator_bid = bid("slot-1", "example-bidder", Some("ad-1"), Some(2.0));
@@ -1707,7 +1766,7 @@ mod tests {
         assert_eq!(
             winning_rows[0].price_cpm,
             Some(2.0),
-            "should copy mediator decoded price onto original null-price bid"
+            "should report the mediated price on the selected source bid"
         );
     }
 
