@@ -58,6 +58,7 @@ pub use template_cache::{
 };
 pub use timer::PlatformTimer;
 pub use traits::{PlatformConfigStore, PlatformGeo, PlatformSecretStore};
+pub(crate) use types::GeoCodeError;
 pub use types::{
     ClientInfo, GeoCoordinates, GeoInfo, RuntimeServices, RuntimeServicesBuilder, StoreId,
     StoreName,
