@@ -181,7 +181,8 @@ pub fn build_runtime_services(
 /// `cf-ipcountry` is available on all plans. `cf-ipcity`, `cf-ipcontinent`,
 /// `cf-iplatitude`, and `cf-iplongitude` require an Enterprise plan. Absent or
 /// unparseable values are absent. Coordinates are available only when both
-/// values parse. Country code `XX` is treated as absent.
+/// values parse. Only ISO-assigned countries are retained; Cloudflare's `XX`
+/// (unknown) and `T1` (Tor) yield no geo result.
 struct CloudflareGeo {
     country: String,
     city: Option<String>,
@@ -211,7 +212,7 @@ fn build_geo(ctx: &edgezero_core::context::RequestContext) -> CloudflareGeo {
     let country = headers
         .get("cf-ipcountry")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty() && *s != "XX")
+        .filter(|country| edgezero_core::geo::CountryCode::new(country).is_ok())
         .unwrap_or("")
         .to_string();
     let city = headers
@@ -489,10 +490,14 @@ mod tests {
     }
 
     #[test]
-    fn build_geo_treats_xx_as_absent() {
-        let ctx = make_ctx_with_header("cf-ipcountry", "XX");
-        let geo = build_geo(&ctx);
-        assert!(geo.country.is_empty(), "XX should be treated as absent");
+    fn build_geo_lookup_returns_none_for_invalid_countries() {
+        for country in ["T1", "XK", "XX", ""] {
+            let ctx = make_ctx_with_header("cf-ipcountry", country);
+            let geo = build_geo(&ctx)
+                .lookup(None)
+                .expect("should perform geo lookup");
+            assert!(geo.is_none(), "should return no geo for {country:?}");
+        }
     }
 
     #[test]
@@ -557,12 +562,13 @@ mod tests {
                 true,
                 false,
             ),
-            (Some("XK"), Jurisdiction::NonRegulated, true, true),
-            (Some("T1"), Jurisdiction::NonRegulated, true, true),
             (Some("JP"), Jurisdiction::NonRegulated, true, true),
             (Some("DE"), Jurisdiction::Gdpr, false, false),
             (Some("GB"), Jurisdiction::Gdpr, false, false),
+            (Some("T1"), Jurisdiction::Unknown, false, false),
+            (Some("XK"), Jurisdiction::Unknown, false, false),
             (Some("XX"), Jurisdiction::Unknown, false, false),
+            (Some(""), Jurisdiction::Unknown, false, false),
             (None, Jurisdiction::Unknown, false, false),
         ];
         let actual: Vec<_> = expected
