@@ -288,6 +288,116 @@ mod tests {
         settings
     }
 
+    #[test]
+    fn execution_selection_blob_preserves_remote_and_refuses_internal() {
+        for execution in ["remote", "auctioneer"] {
+            let mut data =
+                serde_json::to_value(test_settings()).expect("should serialize test settings");
+            data["auction"]["providers"] = serde_json::json!({"pbs-main": {
+                "execution": execution, "protocol": "openrtb-2.6",
+                "profile": "prebid-server", "endpoint": "https://prebid.example.com/auction"
+            }});
+            let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
+            let encoded = serde_json::to_string(&envelope)
+                .expect("should encode an integrity-valid envelope");
+            let result = settings_from_config_blob(
+                &encoded,
+                &EchoSecretStore,
+                &StoreName::from("ts_secrets"),
+            );
+            if execution == "remote" {
+                let settings =
+                    result.expect("should load explicit remote execution from a verified blob");
+                let serialized = serde_json::to_value(settings).expect("should serialize settings");
+                assert!(
+                    serialized["auction"]["providers"]["pbs-main"]
+                        .get("execution")
+                        .is_none(),
+                    "should normalize remote execution through the real blob extraction path"
+                );
+            } else {
+                let error = result
+                    .expect_err("should reject unavailable internal execution in a verified blob");
+                assert!(
+                    format!("{error:?}").contains("AuctioneerUnavailable"),
+                    "should preserve the engine-unavailable diagnostic through blob extraction: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "auctioneer")]
+    #[derive(Default)]
+    struct AuctioneerSecretSpy(std::sync::Mutex<Vec<String>>);
+
+    #[cfg(feature = "auctioneer")]
+    #[async_trait::async_trait(?Send)]
+    impl PlatformSecretStore for AuctioneerSecretSpy {
+        fn get_bytes(
+            &self,
+            store: &StoreName,
+            key: &str,
+        ) -> Result<Vec<u8>, Report<PlatformError>> {
+            self.0
+                .lock()
+                .expect("should lock secret reads")
+                .push(key.to_owned());
+            EchoSecretStore.get_bytes(store, key)
+        }
+
+        async fn create(
+            &self,
+            store: &StoreId,
+            name: &str,
+            value: &str,
+        ) -> Result<(), Report<PlatformError>> {
+            EchoSecretStore.create(store, name, value).await
+        }
+
+        async fn delete(&self, store: &StoreId, name: &str) -> Result<(), Report<PlatformError>> {
+            EchoSecretStore.delete(store, name).await
+        }
+    }
+
+    #[cfg(feature = "auctioneer")]
+    #[test]
+    fn auctioneer_config_blob_keeps_bidder_credentials_deferred() {
+        let mut original = test_settings();
+        original.publisher.proxy_secret = Redacted::new("unit-test-proxy-secret".to_owned());
+        let mut data = serde_json::to_value(&original).expect("should encode host settings");
+        data["auctioneer"] = serde_json::json!({
+            "schema_version": 1,
+            "bidders": {"example-bidder": {
+                "implementation": "rubicon",
+                "settings": {"region": "na", "credentials_secret": "example-auctioneer-credential"}
+            }}
+        });
+        let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
+        let encoded =
+            serde_json::to_string(&envelope).expect("should encode integrity-valid envelope");
+        let store = AuctioneerSecretSpy::default();
+        let settings = settings_from_config_blob(&encoded, &store, &StoreName::from("ts_secrets"))
+            .expect("should load staged policy through the real blob path");
+        let reads = store.0.lock().expect("should inspect secret reads");
+        assert!(
+            reads.iter().any(|key| key == "unit-test-proxy-secret"),
+            "should exercise the eager host secret resolver as a positive control"
+        );
+        assert!(
+            !reads
+                .iter()
+                .any(|key| key == "example-auctioneer-credential"),
+            "should keep bidder credentials out of eager resolution"
+        );
+        let reconstructed =
+            serde_json::to_value(settings).expect("should serialize reconstructed policy");
+        assert_eq!(
+            reconstructed["auctioneer"]["bidders"]["example-bidder"]["settings"]["credentials_secret"],
+            "example-auctioneer-credential",
+            "should preserve the deferred reference in shared settings"
+        );
+    }
+
     struct EchoSecretStore;
 
     #[async_trait::async_trait(?Send)]

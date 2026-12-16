@@ -591,7 +591,10 @@ pub fn register_providers(
 mod tests {
     use super::*;
     use crate::auction::context::ContextValue;
+    use crate::auction::formats::convert_to_openrtb_response;
+    use crate::auction::orchestrator::OrchestrationResult;
     use crate::auction::types::*;
+    use crate::test_support::tests::create_test_settings;
 
     fn create_test_auction_request() -> AuctionRequest {
         AuctionRequest {
@@ -754,6 +757,75 @@ mod tests {
     }
 
     #[test]
+    fn openrtb_shared_types_preserves_empty_mediator_seat_and_valid_sibling() {
+        let provider = AdServerMockProvider::new(AdServerMockConfig::default());
+        let payload = json!({
+            "seatbid": [
+                {"seat": "", "bid": [{
+                    "id": "empty-seat-bid", "impid": "header-banner", "price": 3.5,
+                    "adm": "<div>Ad</div>", "w": 728, "h": 90
+                }]},
+                {"seat": "fictional-bidder", "bid": [{
+                    "id": "sibling-bid", "impid": "sibling-slot", "price": 2.5,
+                    "adm": "<div>Sibling</div>", "w": 728, "h": 90
+                }]}
+            ]
+        });
+        let admitted = provider.parse_mediation_response(&payload, 1, &BidIndex::new(), None);
+        assert_eq!(admitted.bids.len(), 2, "should retain both admitted bids");
+        assert!(
+            admitted.bids[0].bidder.is_empty(),
+            "should preserve admitted empty seat"
+        );
+        let result = OrchestrationResult {
+            provider_responses: vec![],
+            winning_bids: admitted
+                .bids
+                .iter()
+                .cloned()
+                .map(|bid| (bid.slot_id.clone(), bid))
+                .collect(),
+            mediator_response: Some(admitted),
+            total_time_ms: 1,
+            metadata: HashMap::new(),
+        };
+        let mut settings = create_test_settings();
+        settings.auction.sanitize_creatives = false;
+        settings.auction.rewrite_creatives = false;
+        settings.auction.rewrite_clicks = Some(false);
+        let response =
+            convert_to_openrtb_response(&result, &settings, &create_test_auction_request(), true)
+                .expect("should deliver admitted mediator winners");
+        let bytes = response
+            .into_body()
+            .into_bytes()
+            .expect("should read output");
+        let wire: Json = serde_json::from_slice(&bytes).expect("should decode output");
+        let seats = wire["seatbid"]
+            .as_array()
+            .expect("should retain seat population");
+        assert_eq!(seats.len(), 2, "should deliver both seeded winners");
+        for (bid_id, expected_seat) in [("empty-seat-bid", ""), ("sibling-bid", "fictional-bidder")]
+        {
+            let seat = seats
+                .iter()
+                .find(|seat| seat["bid"][0]["id"] == bid_id)
+                .expect("should retain seeded bid");
+            assert_eq!(
+                seat.get("seat"),
+                Some(&json!(expected_seat)),
+                "should preserve explicit seat presence"
+            );
+        }
+        let encoded = String::from_utf8(bytes.to_vec()).expect("should emit UTF-8 JSON");
+        assert_eq!(
+            encoded.matches("\"seat\":").count(),
+            2,
+            "should emit exactly one seat key per delivered seat"
+        );
+    }
+
+    #[test]
     fn test_parse_mediation_response() {
         let config = AdServerMockConfig::default();
         let provider = AdServerMockProvider::new(config);
@@ -841,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_mediation_response_restores_original_bid_render_fields() {
+    fn openrtb_shared_types_admission_mediator_restores_original_bid_render_fields() {
         let provider = AdServerMockProvider::new(AdServerMockConfig::default());
         let mediation_response = json!({
             "id": "test-auction-123",
@@ -955,6 +1027,84 @@ mod tests {
             bid.returned_seat.as_deref(),
             Some("upstream-seat"),
             "should restore returned seat only from the matched original bid"
+        );
+
+        let sibling_response = json!({
+            "id": "unrelated-response",
+            "seatbid": [{"seat": "prebid", "bid": [{
+                "id": null,
+                "impid": "header-banner",
+                "adm": "<script>do-not-forward</script>",
+                "w": 728,
+                "h": 90,
+                "crid": "mocktioneer-creative",
+                "adomain": ["example.com"],
+                "nurl": "https://untrusted.example/win",
+                "ext": {"unknown": {"private": "do-not-forward"}}
+            }, {
+                "id": "malformed-dimensions",
+                "impid": "header-banner",
+                "price": 99.0,
+                "w": 0,
+                "h": 90,
+                "crid": "mocktioneer-creative"
+            }]}]
+        });
+        let parsed = provider.parse_mediation_response(&sibling_response, 42, &bid_index, None);
+
+        assert_eq!(
+            parsed.status,
+            BidStatus::Success,
+            "should retain the valid mediator sibling"
+        );
+        assert_eq!(
+            parsed.bids.len(),
+            1,
+            "should reject only the malformed dimensions"
+        );
+        assert_eq!(
+            parsed.bids[0].returned_seat.as_deref(),
+            Some("upstream-seat"),
+            "should restore the original upstream seat"
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed.bids).expect("should serialize mediated bids"),
+            json!([{
+                "slot_id": "header-banner",
+                "price": null,
+                "currency": "USD",
+                "creative": null,
+                "adomain": ["example.com"],
+                "bidder": "mocktioneer",
+                "width": 728,
+                "height": 90,
+                "nurl": "https://ssp.example/win",
+                "burl": "https://ssp.example/bill",
+                "bid_id": "source-bid-id",
+                "ad_id": "bid-impression-id",
+                "creative_id": "source-creative-id",
+                "renderer": {
+                    "type": "aps",
+                    "version": 1,
+                    "accountId": "example-account",
+                    "bidId": "source-bid-id",
+                    "creativeId": "source-creative-id",
+                    "tagType": "iframe",
+                    "creativeUrl": "https://creative.example/render",
+                    "aaxResponse": "fictional-base64",
+                    "width": 728,
+                    "height": 90
+                },
+                "cache_id": "cache-uuid",
+                "cache_host": "cache.example",
+                "cache_path": "/cache",
+                "metadata": {}
+            }]),
+            "should preserve omitted price, fallback identity and all source-owned render fields"
+        );
+        assert!(
+            parsed.metadata.is_empty(),
+            "should not forward mediator extensions"
         );
     }
 
@@ -1440,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_mediation_response_accepts_u32_max_dimensions() {
+    fn openrtb_shared_types_admission_mediator_accepts_u32_max_dimensions() {
         // u32::MAX is the largest representable dimension and must be accepted,
         // pinning the upper boundary of the oversized-dimension check.
         let config = AdServerMockConfig::default();

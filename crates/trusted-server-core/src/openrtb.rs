@@ -1,17 +1,90 @@
+use auctioneer_openrtb::ext::bid::ExtBid as SharedBidExt;
+use auctioneer_openrtb::ext::imp::ImpExt as SharedImpExt;
+use auctioneer_openrtb::ext::misc::{RegsExt as SharedRegsExt, UserExt as SharedUserExt};
+use auctioneer_openrtb::types::bid_request::BidRequestExt;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 
 use crate::auction::types::{BidRenderer, OrchestratorExt};
 
-pub type OpenRtbRequest = trusted_server_openrtb::BidRequest;
-pub type OpenRtbResponse = trusted_server_openrtb::BidResponse;
-pub type OpenRtbBid = trusted_server_openrtb::Bid;
+pub type OpenRtbRequest = auctioneer_openrtb::types::bid_request::BidRequest;
+/// Shared `OpenRTB` response wire model.
+pub type OpenRtbResponse = auctioneer_openrtb::types::bid_response::BidResponse;
+/// Shared `OpenRTB` bid wire model.
+pub type OpenRtbBid = auctioneer_openrtb::types::bid_response::Bid;
 /// `OpenRTB` 2.6 `user.eids` entry.
-pub type OpenRtbEid = trusted_server_openrtb::Eid;
+pub type OpenRtbEid = auctioneer_openrtb::types::user::Eid;
+/// An identifier in the shared `OpenRTB` EID wire model.
+pub type OpenRtbUid = auctioneer_openrtb::types::user::EidUid;
 
-pub use trusted_server_openrtb::{
-    Banner, Bid, BidResponse, Device, Format, Geo, Imp, Publisher, Regs, SeatBid, Site, ToExt, User,
-};
+pub use auctioneer_openrtb::types::bid_request::{Banner, Format, Imp};
+pub use auctioneer_openrtb::types::bid_response::{Bid, BidResponse, SeatBid};
+pub use auctioneer_openrtb::types::device::{Device, Geo};
+pub use auctioneer_openrtb::types::field::JsonField;
+pub use auctioneer_openrtb::types::inventory::{Publisher, Site};
+pub use auctioneer_openrtb::types::regs::Regs;
+pub use auctioneer_openrtb::types::user::User;
+
+/// Serialize a host-owned extension, omitting objects with no selected fields.
+///
+/// Extension types opt in explicitly so unrelated serializable types do not
+/// acquire this helper.
+pub trait ToExt: Serialize {
+    /// Return the nonempty JSON object, or `None` for empty or invalid output.
+    #[inline]
+    fn to_ext(&self) -> Option<Map<String, Value>> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) if !map.is_empty() => Some(map),
+            _ => None,
+        }
+    }
+}
+
+/// Preserve selected bid extensions without interpreting named engine fields.
+pub(crate) fn bid_extension(other: Map<String, Value>) -> SharedBidExt {
+    SharedBidExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Preserve already-selected request extensions without engine interpretation.
+pub(crate) fn request_extension(other: Map<String, Value>) -> BidRequestExt {
+    BidRequestExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Preserve already-selected impression extensions without engine interpretation.
+pub(crate) fn impression_extension(other: Map<String, Value>) -> SharedImpExt {
+    SharedImpExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Preserve the host's permitted user extension fields and their placement.
+pub(crate) fn user_extension(other: Map<String, Value>) -> SharedUserExt {
+    SharedUserExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Preserve the host's consent extension fields and their placement.
+pub(crate) fn regs_extension(other: Map<String, Value>) -> SharedRegsExt {
+    SharedRegsExt {
+        other,
+        ..Default::default()
+    }
+}
+
+/// Encode already-normalized extension JSON for shared UID storage.
+pub(crate) fn uid_extension(value: &Value) -> Option<Box<RawValue>> {
+    serde_json::value::to_raw_value(value).ok()
+}
 
 /// Convert a `u32` value to `i32` for `OpenRTB` fields, logging a warning and
 /// returning `None` if the value exceeds `i32::MAX`.
@@ -136,33 +209,40 @@ pub struct Uid {
 /// extension is dropped.
 impl From<&Eid> for OpenRtbEid {
     fn from(eid: &Eid) -> Self {
+        let mut other = Map::new();
+        if let Some(inserter) = &eid.inserter {
+            other.insert("inserter".to_owned(), Value::String(inserter.clone()));
+        }
+        if let Some(matcher) = &eid.matcher {
+            other.insert("matcher".to_owned(), Value::String(matcher.clone()));
+        }
+        if let Some(method) = eid.mm {
+            other.insert("mm".to_owned(), Value::from(method));
+        }
+        if let Some(extension) = eid.ext.as_ref().and_then(Value::as_object) {
+            other.insert("ext".to_owned(), Value::Object(extension.clone()));
+        }
         Self {
-            inserter: eid.inserter.clone(),
             source: Some(eid.source.clone()),
-            matcher: eid.matcher.clone(),
-            mm: eid.mm,
-            uids: eid
-                .uids
-                .iter()
-                .map(trusted_server_openrtb::Uid::from)
-                .collect(),
-            ext: object_ext(eid.ext.as_ref()),
+            uids: (!eid.uids.is_empty()).then(|| eid.uids.iter().map(OpenRtbUid::from).collect()),
+            other,
         }
     }
 }
 
-impl From<&Uid> for trusted_server_openrtb::Uid {
+impl From<&Uid> for OpenRtbUid {
     fn from(uid: &Uid) -> Self {
         Self {
-            id: Some(uid.id.clone()),
+            id: uid.id.clone(),
             atype: uid.atype,
-            ext: object_ext(uid.ext.as_ref()),
+            ext: uid
+                .ext
+                .as_ref()
+                .filter(|value| value.is_object())
+                .and_then(uid_extension),
+            ..Default::default()
         }
     }
-}
-
-fn object_ext(ext: Option<&Value>) -> Option<trusted_server_openrtb::Object> {
-    ext.and_then(Value::as_object).cloned()
 }
 
 /// Builds the `OpenRTB` 2.6 `user.eids` list from resolved EIDs.
@@ -294,25 +374,246 @@ pub struct TraceResponseExt {
 
 #[cfg(test)]
 mod tests {
+    use core::any::TypeId;
+
     use super::*;
     use crate::auction::types::OrchestratorExt;
 
     #[test]
+    fn openrtb_shared_types_request_has_upstream_type_identity() {
+        assert_eq!(
+            TypeId::of::<OpenRtbRequest>(),
+            TypeId::of::<auctioneer_openrtb::types::bid_request::BidRequest>(),
+            "should use the shared request type in default builds"
+        );
+    }
+
+    #[test]
+    fn openrtb_shared_types_identity_entities_have_upstream_type_identity() {
+        assert_eq!(
+            TypeId::of::<OpenRtbEid>(),
+            TypeId::of::<auctioneer_openrtb::types::user::Eid>(),
+            "should use the shared EID type"
+        );
+        assert_eq!(
+            TypeId::of::<OpenRtbUid>(),
+            TypeId::of::<auctioneer_openrtb::types::user::EidUid>(),
+            "should use the shared UID type"
+        );
+    }
+
+    #[test]
+    fn openrtb_shared_types_response_entities_have_upstream_type_identity() {
+        assert_eq!(
+            TypeId::of::<OpenRtbResponse>(),
+            TypeId::of::<auctioneer_openrtb::types::bid_response::BidResponse>(),
+            "should use the shared response type in default builds"
+        );
+        assert_eq!(
+            TypeId::of::<OpenRtbBid>(),
+            TypeId::of::<auctioneer_openrtb::types::bid_response::Bid>(),
+            "should use the shared bid type"
+        );
+        assert_eq!(
+            TypeId::of::<SeatBid>(),
+            TypeId::of::<auctioneer_openrtb::types::bid_response::SeatBid>(),
+            "should use the shared seat type"
+        );
+    }
+
+    #[test]
+    fn openrtb_shared_types_response_currency_preserves_omission_and_value() {
+        for populated in [false, true] {
+            let mut response = auctioneer_openrtb::types::bid_response::BidResponse {
+                id: "auction-1".to_owned(),
+                ..Default::default()
+            };
+            if populated {
+                response
+                    .seatbid
+                    .push(auctioneer_openrtb::types::bid_response::SeatBid {
+                        seat: "bidder-a".to_owned(),
+                        bid: vec![auctioneer_openrtb::types::bid_response::Bid {
+                            id: "bid-1".to_owned(),
+                            impid: "slot-1".to_owned(),
+                            price: 1.25,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+            }
+            let omitted = serde_json::to_value(&response).expect("should serialize response");
+            assert!(
+                omitted.get("cur").is_none(),
+                "should omit unspecified currency"
+            );
+            response.cur = "USD".to_owned();
+            let explicit = serde_json::to_value(&response).expect("should serialize currency");
+            assert_eq!(explicit["cur"], "USD", "should preserve explicit currency");
+            assert_eq!(
+                explicit.get("seatbid"),
+                omitted.get("seatbid"),
+                "should preserve bids"
+            );
+        }
+    }
+
+    #[test]
+    fn openrtb_shared_types_preserves_openrtb_26_privacy_dooh_and_refresh_fields() {
+        let payload = serde_json::json!({
+            "id": "request-1",
+            "imp": [
+                {
+                    "id": "imp-1",
+                    "banner": {
+                        "w": 300_i32,
+                        "h": 250_i32
+                    },
+                    "qty": {
+                        "multiplier": 14.2_f64,
+                        "sourcetype": 1_i32,
+                        "vendor": "measurement.example"
+                    },
+                    "dt": 1_735_689_600_000.0_f64,
+                    "refresh": {
+                        "refsettings": [
+                            {
+                                "reftype": 1_i32,
+                                "minint": 30_i32
+                            }
+                        ],
+                        "count": 2_i32
+                    },
+                    "video": {
+                        "mimes": ["video/mp4"],
+                        "durfloors": [
+                            {
+                                "mindur": 1_i32,
+                                "bidfloor": 5.0_f64
+                            }
+                        ]
+                    }
+                }
+            ],
+            "dooh": {
+                "id": "screen-group-1",
+                "venuetype": ["retail"],
+                "venuetypetax": 1_i32,
+                "domain": "inventory.example"
+            },
+            "regs": {
+                "gpp": "DBABMA~CPXxRfAPXxRfAAfKABENB-CgAAAAAAAAAAYgAAAAAAAA",
+                "gpp_sid": [7_i32],
+                "gdpr": 1_i32
+            },
+            "acat": ["IAB1"]
+        });
+
+        let bid_request: OpenRtbRequest =
+            serde_json::from_value(payload.clone()).expect("should deserialize OpenRTB 2.6 fields");
+        let serialized =
+            serde_json::to_value(&bid_request).expect("should serialize OpenRTB 2.6 fields");
+
+        assert_eq!(
+            serialized["regs"]["gpp"], payload["regs"]["gpp"],
+            "should preserve regs.gpp"
+        );
+        assert_eq!(
+            serialized["regs"]["gpp_sid"], payload["regs"]["gpp_sid"],
+            "should preserve regs.gpp_sid"
+        );
+        assert_eq!(
+            serialized["regs"]["gdpr"], payload["regs"]["gdpr"],
+            "should preserve regs.gdpr"
+        );
+        assert_eq!(
+            serialized["acat"], payload["acat"],
+            "should preserve bidrequest.acat"
+        );
+        assert_eq!(
+            serialized["dooh"], payload["dooh"],
+            "should preserve bidrequest.dooh"
+        );
+        assert_eq!(
+            serialized["imp"][0]["qty"], payload["imp"][0]["qty"],
+            "should preserve imp.qty"
+        );
+        assert_eq!(
+            serialized["imp"][0]["dt"], payload["imp"][0]["dt"],
+            "should preserve imp.dt"
+        );
+        assert_eq!(
+            serialized["imp"][0]["refresh"], payload["imp"][0]["refresh"],
+            "should preserve imp.refresh"
+        );
+        assert_eq!(
+            serialized["imp"][0]["video"]["durfloors"], payload["imp"][0]["video"]["durfloors"],
+            "should preserve video.durfloors"
+        );
+    }
+
+    #[test]
+    fn openrtb_shared_types_bid_extension_preserves_selected_json_shapes() {
+        for key in ["prebid", "origbidcpm", "origbidcur", "host_selected"] {
+            for value in [
+                Value::Null,
+                serde_json::json!(true),
+                serde_json::json!(1.25),
+                serde_json::json!("selected"),
+                serde_json::json!([1, null]),
+                serde_json::json!({"targeting": {"key": "value"}}),
+            ] {
+                let response = OpenRtbBid {
+                    id: "bid-1".to_owned(),
+                    impid: "slot-1".to_owned(),
+                    price: 1.25,
+                    ext: Some(bid_extension(Map::from_iter([(
+                        key.to_owned(),
+                        value.clone(),
+                    )]))),
+                    ..Default::default()
+                };
+                let encoded =
+                    serde_json::to_string(&response).expect("should serialize selected extension");
+                let wire: Value = serde_json::from_str(&encoded).expect("should decode output");
+                assert_eq!(
+                    wire["ext"],
+                    serde_json::json!({key: value}),
+                    "should preserve selected extension shape"
+                );
+                assert_eq!(
+                    encoded.matches(&format!("\"{key}\":")).count(),
+                    1,
+                    "should emit each selected key exactly once"
+                );
+            }
+        }
+        let bid = OpenRtbBid {
+            id: "bid-1".to_owned(),
+            impid: "slot-1".to_owned(),
+            price: 1.25,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(bid).expect("should serialize bid without extensions");
+        assert!(wire.get("ext").is_none(), "should retain absent extension");
+    }
+
+    #[test]
     fn openrtb_response_round_trips_with_struct_literals() {
         let bid = OpenRtbBid {
-            id: Some("bidder-a-slot-1".to_owned()),
-            impid: Some("slot-1".to_owned()),
-            price: Some(1.25),
+            id: "bidder-a-slot-1".to_owned(),
+            impid: "slot-1".to_owned(),
+            price: 1.25,
             adm: Some("<div>Test Creative HTML</div>".to_owned()),
             crid: Some("bidder-a-creative".to_owned()),
             w: Some(300),
             h: Some(250),
-            adomain: vec!["example.com".to_owned()],
+            other: Map::from_iter([("adomain".to_owned(), serde_json::json!(["example.com"]))]),
             ..Default::default()
         };
 
         let seatbid = SeatBid {
-            seat: Some("bidder-a".to_owned()),
+            seat: "bidder-a".to_owned(),
             bid: vec![bid],
             ..Default::default()
         };
@@ -332,9 +633,9 @@ mod tests {
         .to_ext();
 
         let response = OpenRtbResponse {
-            id: Some("auction-1".to_owned()),
+            id: "auction-1".to_owned(),
             seatbid: vec![seatbid],
-            ext,
+            ext: ext.map(Value::Object),
             ..Default::default()
         };
 
@@ -379,11 +680,12 @@ mod tests {
         };
         let regs = Regs {
             coppa: None,
-            gdpr: Some(true),
+            gdpr: Some(1),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
-            ext: ext.to_ext(),
+            gpp_sid: ext.gpp_sid.clone(),
+            ext: ext.to_ext().map(regs_extension),
+            ..Default::default()
         };
 
         let serialized = serde_json::to_value(&regs).expect("should serialize");
@@ -432,8 +734,9 @@ mod tests {
             gdpr: None,
             us_privacy: None,
             gpp: ext.gpp.clone(),
-            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
-            ext: ext.to_ext(),
+            gpp_sid: ext.gpp_sid.clone(),
+            ext: ext.to_ext().map(regs_extension),
+            ..Default::default()
         };
 
         let serialized = serde_json::to_value(&regs).expect("should serialize");
@@ -482,7 +785,8 @@ mod tests {
                     consented_providers: Some("2~2628.2316~dv.".to_owned()),
                 }),
             }
-            .to_ext(),
+            .to_ext()
+            .map(user_extension),
             ..Default::default()
         };
 

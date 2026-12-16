@@ -8,7 +8,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 export CLIPPY_CONF_DIR="$root/scripts/clippy-runtime-env"
-shared=(-p trusted-server-core -p trusted-server-js -p trusted-server-openrtb)
+shared=(-p trusted-server-core -p trusted-server-js)
 lints=(-A clippy::all -D clippy::disallowed_methods -D clippy::disallowed_types)
 
 cargo clippy --locked "${shared[@]}" -p trusted-server-adapter-axum \

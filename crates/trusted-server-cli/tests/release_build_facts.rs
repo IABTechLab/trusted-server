@@ -94,10 +94,15 @@ fn actual_cli_version_reads_all_owning_facts_and_ignores_external_tags() {
         );
     }
     let expected = format!(
-        "ts package={} source={} target={} variant=default\n",
+        "ts package={} source={} target={} variant={}\n",
         env!("CARGO_PKG_VERSION"),
         TS_GIT_VERSION.unwrap_or("unknown"),
         env!("TRUSTED_SERVER__BUILD_TARGET"),
+        if trusted_server_core::auctioneer_policy::CONFIG_AVAILABLE {
+            "auctioneer-config"
+        } else {
+            "default"
+        },
     );
     let directory = tempfile::tempdir().expect("should create outside-checkout fixture");
     for tag in ["v1.2.3", "v1.2.4"] {

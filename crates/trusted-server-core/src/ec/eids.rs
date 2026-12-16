@@ -263,6 +263,25 @@ mod tests {
     }
 
     #[test]
+    fn openrtb_shared_types_preserves_eid_header_json_bytes() {
+        let eids = [Eid::new(
+            "identity.example",
+            vec![Uid {
+                id: "fictional-uid".to_owned(),
+                atype: Some(1),
+                ext: Some(serde_json::json!({"z": 2, "a": 1})),
+            }],
+        )];
+        let (encoded, truncated) = encode_eids_header(&eids).expect("should encode identity");
+        assert!(!truncated, "should retain the complete valid identity");
+        assert_eq!(
+            BASE64.decode(encoded).expect("should decode identity header"),
+            br#"[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1,"ext":{"a":1,"z":2}}]}]"#,
+            "should preserve exact JSON bytes and canonical extension object ordering"
+        );
+    }
+
+    #[test]
     fn encode_eids_header_truncates_when_too_large() {
         let eids: Vec<Eid> = (0..64)
             .map(|idx| {

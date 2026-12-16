@@ -1,4 +1,4 @@
-name: "Run Format"
+name: 'Run Format'
 
 on:
   push:
@@ -56,9 +56,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: git fetch --no-tags --depth=1 origin 7a0ecb4cbfa39af3d83f7e1ed2733d7eabdc4cb1
 
+      - name: Lint the policy test selection helper
+        if: ${{ !cancelled() }}
+        run: shellcheck scripts/test-auctioneer-config.sh
+
       - name: Test the guard
         if: ${{ !cancelled() }}
-        run: node --test scripts/check-ci-node-pin.test.mjs
+        run: node --test scripts/check-ci-node-pin.test.mjs scripts/test-auctioneer-config.test.mjs
 
       # Every job that compiles trusted-server-core also runs the TSJS build, so
       # it must set up the `.tool-versions` Node first (see issue #1204).
@@ -136,9 +140,9 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           target: wasm32-wasip1,wasm32-unknown-unknown,aarch64-unknown-linux-gnu
-          components: "clippy, rustfmt"
+          components: 'clippy, rustfmt'
           cache-key: cargo-clippy
-          save-cache: "true"
+          save-cache: 'true'
 
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
@@ -213,15 +217,13 @@ jobs:
       - name: Run host-target CLI clippy
         run: cargo clippy --package trusted-server-cli --target x86_64-unknown-linux-gnu --all-targets --all-features -- -D warnings
 
-      # The codegen crate is a workspace member but is not a default member and
-      # is not covered by any adapter-scoped alias, so lint it explicitly.
-      - name: Run host-target OpenRTB codegen clippy
-        run: cargo clippy --package trusted-server-openrtb-codegen --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
-
       # These core tests are native-only, so clippy-fastly compiles them
       # to empty crates. Lint them on the host.
       - name: Run host-target core build-digest and AWS config test clippy
         run: cargo clippy --package trusted-server-core --target x86_64-unknown-linux-gnu --test template_build_digest --test aws_example_config -- -D warnings
+
+      - name: Lint native core policy-staging code and tests
+        run: cargo clippy --locked --package trusted-server-core --target x86_64-unknown-linux-gnu --features auctioneer --all-targets -- -D warnings
 
   format-typescript:
     runs-on: ubuntu-latest
@@ -236,7 +238,7 @@ jobs:
       - name: Retrieve Node.js version
         id: node-version
         working-directory: .
-        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> $GITHUB_OUTPUT
+        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Use Node.js
@@ -271,7 +273,7 @@ jobs:
       - name: Retrieve Node.js version
         id: node-version
         working-directory: .
-        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> $GITHUB_OUTPUT
+        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Use Node.js

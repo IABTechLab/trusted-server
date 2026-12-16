@@ -11,6 +11,9 @@ version = { workspace = true }
 workspace = true
 
 [dependencies]
+auctioneer-config = { workspace = true, optional = true }
+auctioneer-bidder = { workspace = true, optional = true }
+auctioneer-openrtb = { workspace = true }
 async-trait = { workspace = true }
 async-stream = { workspace = true }
 base64 = { workspace = true }
@@ -39,13 +42,12 @@ matchit = { workspace = true }
 mime = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 toml = { workspace = true }
 trusted-server-js = { workspace = true }
-trusted-server-openrtb = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }
 uuid = { workspace = true }
@@ -64,6 +66,8 @@ chrono = { workspace = true, features = ["wasmbind"] }
 
 [features]
 default = []
+# Shared policy authoring only; internal execution remains unavailable.
+auctioneer = ["dep:auctioneer-config", "dep:auctioneer-bidder"]
 # Exposes test-only constructors (e.g. `IntegrationRegistry::from_request_filters`)
 # so downstream crates can build registries with stub integrations in their tests.
 test-utils = []

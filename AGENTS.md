@@ -134,11 +134,9 @@ cargo clippy-cloudflare-wasm
 cargo clippy-spin-native
 cargo clippy-spin-wasm
 
-# The CLI and the OpenRTB codegen crate are host-target members that no adapter
-# alias covers. CI lints both with the Linux triple pinned; these aliases omit
-# `--target` so they reproduce it on any host.
+# The CLI is a host-target member that no adapter alias covers. CI lints it
+# with the Linux triple pinned; this alias omits `--target` for local use.
 cargo clippy-cli
-cargo clippy-codegen
 
 # The native-only core build-digest and AWS example tests are outside the adapter lint aliases.
 cargo clippy -p trusted-server-core --test template_build_digest --test aws_example_config -- -D warnings
@@ -397,7 +395,7 @@ adding a per-job one, and check total cache size before adding any.
 Every PR must pass:
 
 1. `cargo fmt --all -- --check`
-2. `cargo clippy-fastly && cargo clippy-axum && cargo clippy-cloudflare && cargo clippy-cloudflare-wasm && cargo clippy-spin-native && cargo clippy-spin-wasm && cargo clippy-cli && cargo clippy-codegen`
+2. `cargo clippy-fastly && cargo clippy-axum && cargo clippy-cloudflare && cargo clippy-cloudflare-wasm && cargo clippy-spin-native && cargo clippy-spin-wasm && cargo clippy-cli`
 3. `cargo test-fastly && cargo test-fastly-reuse && cargo test-axum && cargo test-cloudflare && cargo test-spin`, then the Axum Geo feature suites `cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront` and `cargo test --locked -p trusted-server-adapter-axum --features geo-kv`
 4. `cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity --test adapter_identity_guard`
 5. JS build and test (`cd crates/trusted-server-js/lib && npx vitest run`)
