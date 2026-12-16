@@ -3418,6 +3418,11 @@ for compatibility with existing configurations. Set it to `false` to stop
 publisher HTML and SPA page-bids template delivery while retaining the slot
 configuration and direct `POST /auction` endpoint.
 
+Each slot `id` must be unique across all creative opportunities, even when the
+page patterns do not overlap. If set, `auction_timeout_ms` must be greater than
+zero. Omit it to use `[auction].timeout_ms` for page and page-bids auctions.
+Direct `POST /auction` requests always use the global timeout.
+
 #### Publisher document cache policy
 
 For a successful GET publisher document, Trusted Server applies the

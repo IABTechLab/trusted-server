@@ -11450,6 +11450,64 @@ gam_network_id = "21765378893"
     }
 
     #[test]
+    fn settings_rejects_zero_creative_opportunity_auction_timeout() {
+        let toml = format!(
+            r#"{}
+[creative_opportunities]
+gam_network_id = "12345"
+auction_timeout_ms = 0
+"#,
+            crate_test_settings_str()
+        );
+        let err = Settings::from_toml(&toml).expect_err("should reject a zero timeout override");
+        assert!(
+            format!("{err:?}").contains("auction_timeout_ms must be greater than zero"),
+            "error should identify the invalid timeout override, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn settings_rejects_duplicate_creative_opportunity_slot_ids() {
+        assert_creative_opportunity_slot_config_rejected(
+            r#"
+id = "header"
+page_patterns = ["/news/*"]
+formats = [{ width = 728, height = 90 }]
+
+[[creative_opportunities.slot]]
+id = "header"
+page_patterns = ["/sports/*"]
+formats = [{ width = 300, height = 250 }]
+"#,
+            "duplicate slot id `header`",
+        );
+    }
+
+    #[test]
+    fn settings_accepts_distinct_creative_opportunity_slots_without_timeout_override() {
+        let toml = creative_opportunity_settings_toml(
+            r#"
+id = "header"
+page_patterns = ["/"]
+formats = [{ width = 728, height = 90 }]
+
+[[creative_opportunities.slot]]
+id = "sidebar"
+page_patterns = ["/"]
+formats = [{ width = 300, height = 250 }]
+"#,
+        );
+        let settings = Settings::from_toml(&toml).expect("should accept distinct slot IDs");
+        let config = settings
+            .creative_opportunities
+            .expect("should have creative opportunities");
+        assert_eq!(
+            config.auction_timeout_ms, None,
+            "should leave the global timeout in effect"
+        );
+    }
+
+    #[test]
     fn settings_rejects_creative_opportunity_slot_without_page_patterns() {
         assert_creative_opportunity_slot_config_rejected(
             r#"
