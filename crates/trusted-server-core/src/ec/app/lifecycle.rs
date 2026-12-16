@@ -134,11 +134,10 @@ impl IdentityApp {
     ) {
         if !allowed
             || !is_navigation_request(request)
-            || (matches!(*request.method(), Method::GET | Method::HEAD)
-                && self
-                    .settings
-                    .asset_route_for_path(request.uri().path())
-                    .is_some())
+            || self
+                .settings
+                .asset_route_for_request(request.method(), request.uri().path())
+                .is_some()
         {
             return;
         }

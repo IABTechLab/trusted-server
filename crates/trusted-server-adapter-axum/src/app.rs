@@ -28,8 +28,8 @@ use trusted_server_core::integrations::{
     RequestFilterRegistryOutcome,
 };
 use trusted_server_core::proxy::{
-    handle_first_party_click, handle_first_party_proxy, handle_first_party_proxy_rebuild,
-    handle_first_party_proxy_sign,
+    dispatch_asset_fallback, handle_first_party_click, handle_first_party_proxy,
+    handle_first_party_proxy_rebuild, handle_first_party_proxy_sign,
 };
 use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
@@ -83,6 +83,7 @@ fn build_state_with_services(
     settings
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Native)?;
+    settings.proxy.reject_image_optimizer("Axum")?;
     settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Axum")?;
@@ -202,7 +203,7 @@ enum EcRoute {
 }
 
 // ---------------------------------------------------------------------------
-// Fallback dispatcher (tsjs / integration proxy / publisher)
+// Fallback dispatcher (tsjs / integration proxy / asset / publisher)
 // ---------------------------------------------------------------------------
 
 async fn dispatch_fallback(
@@ -372,6 +373,16 @@ async fn dispatch_ec_route(
                 }))
             }),
         EcRoute::Publisher => {
+            if let Some(route) = state.settings.asset_route_for_request(&method, &path) {
+                // Skip page identity and EC finalization, but keep filter response headers.
+                let mut response =
+                    dispatch_asset_fallback(&state.settings, services, req, route).await;
+                if !effects.response_headers.is_empty() {
+                    response.extensions_mut().insert(effects);
+                }
+                return Ok(response);
+            }
+
             // An unrouted path in the Trusted Server namespace is answered
             // locally below and is no page load, so it gets no identity work.
             if !reaches_trusted_server_namespace(&path) {
